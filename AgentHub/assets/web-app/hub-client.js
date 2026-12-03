@@ -3662,7 +3662,7 @@ function applyLiveCitationHandoff(messages, live) {
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
 
-function refreshHistoryRanges(previous, history, messages) {
+function refreshHistoryRanges(previous, history, messages, { replace = false } = {}) {
   const retained = new Map();
   for (const range of previous) {
     for (const message of range.messages) {
@@ -3687,7 +3687,7 @@ function refreshHistoryRanges(previous, history, messages) {
           ? { responseAnnotationBatches: prior.responseAnnotationBatches } : {}) }
       : message;
   });
-  const ranges = previous.filter(range => range.start < history.start);
+  const ranges = replace ? [] : previous.filter(range => range.start < history.start);
   const older = ranges.at(-1);
   if (older && older.end >= history.start) {
     ranges[ranges.length - 1] = { ...older, end: history.end,
@@ -3919,7 +3919,13 @@ function applyOpened(result, {
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
-    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
+    const provisionalRange = previousPage?.recoveryDeferred ? previousPage.ranges.at(-1) : null;
+    // Recovery may have inserted a turn inside the overlapping cold page.
+    // Use the canonical order rather than appending the restored turn.
+    const replacesProvisional = provisionalRange && history.recoveryDeferred !== true
+      && provisionalRange.start < history.end && provisionalRange.end >= history.start;
+    const priorRanges = result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [];
+    const ranges = refreshHistoryRanges(priorRanges, history, newest, { replace: replacesProvisional });
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
@@ -3930,6 +3936,7 @@ function applyOpened(result, {
       messageTotal: history.messageTotal,
       nextBefore: ranges.at(-1).nextBefore,
       loading: !settleHistory && history.nextBefore != null,
+      recoveryDeferred: history.recoveryDeferred === true,
       version: history.version ?? "",
     });
   }
@@ -4366,7 +4373,7 @@ function selectChatTask({ id, selectionStarted }) {
                 syncHistoryPagination(id);
               }
               if (stillOpening() && selectedTaskId === id) {
-                void settleOpenedTaskHistory(id, identity, { preserveScroll: true });
+                void settleOpenedTaskHistory(id, identity, { preserveScroll: true, traceId });
               }
             };
             if (document.hidden) settle();
@@ -4443,8 +4450,9 @@ function selectChatTask({ id, selectionStarted }) {
 
 agentHub.on("task:select", selectChatTask);
 
-async function settleOpenedTaskHistory(id, identity, { preserveScroll = false } = {}) {
+async function settleOpenedTaskHistory(id, identity, { preserveScroll = false, traceId } = {}) {
   await enqueueTaskHistoryLoad(id, identity, {
+    traceId,
     refreshSource: true,
     onlyWhenSelected: true,
     preserveScroll,
@@ -4464,6 +4472,40 @@ function mergeHistoryLoadRequest(previous, next) {
     preserveScroll: previous.preserveScroll || next.preserveScroll,
     onlyWhenSelected: previous.onlyWhenSelected && next.onlyWhenSelected,
   };
+}
+
+async function extendSettledHistoryToReadingAnchor(id, identity, history, { traceId, signal }) {
+  const page = historyPageByTask.get(id);
+  if (!page?.recoveryDeferred || history.recoveryDeferred || !sameIdentity(page.identity, identity)
+    || !Number.isSafeInteger(history.start) || history.start < 1 || !Number.isSafeInteger(history.end)
+    || !Array.isArray(history.items) || history.items.length !== history.end - history.start) return history;
+  const anchorId = agentHub.currentChatReadingAnchor(id);
+  const anchor = anchorId && historyWindowByTask.get(id)?.find(message => message.id === anchorId);
+  if (!anchor?.turnId) return history;
+  const isAnchorTurn = item => item.id === anchor.turnId
+    && (item.provider ?? identity.provider) === anchor.provider
+    && (item.threadId ?? identity.threadId) === anchor.threadId;
+  if (history.items.some(isAnchorTurn)) return history;
+
+  // Recovery moved the window past the reader. Read the adjacent canonical
+  // range before swapping pages so the render can keep its existing anchor.
+  // The byte budget can shorten text without invalidating either range.
+  const settled = await settleOptionalRead(() => backgroundHttpScheduler.run(() =>
+    control("task-history", {
+      ...identity, before: history.start, limit: 30, clientTraceId: traceId,
+    }, { signal })));
+  const older = settled.value;
+  if (!historyMatchesIdentity(older, identity)
+    || historyPageByTask.get(id) !== page || older.total !== history.total
+    || older.end !== history.start || !Number.isSafeInteger(older.start) || older.start < 0
+    || !Array.isArray(older.items)
+    || older.items.length !== older.end - older.start) return history;
+  const anchorIndex = older.items.findIndex(isAnchorTurn);
+  if (anchorIndex < 0) return history;
+  const start = older.start + anchorIndex;
+  return { ...history, start, nextBefore: start || null,
+    ...(older.transportTruncated ? { transportTruncated: true } : {}),
+    items: [...older.items.slice(anchorIndex), ...history.items] };
 }
 
 function enqueueTaskHistoryLoad(id, identity, {
@@ -4542,7 +4584,7 @@ function enqueueTaskHistoryLoad(id, identity, {
             decision: settled.status === "rejected" ? "failed" : current ? "current" : "superseded",
             count: settled.value?.items?.length ?? 0 });
         if (settled.status === "rejected" || !current) continue;
-        const history = verifiedTaskHistory(settled.value, pending.identity);
+        let history = verifiedTaskHistory(settled.value, pending.identity);
         const sameBinding = sameIdentity(taskIdentity(id), history);
         commandTrace.record("ui-control", "history-binding-decision", 0, pending.traceId,
           { ...stableIdentity(history), clientAssetRevision: "hub333.history.1",
@@ -4554,6 +4596,16 @@ function enqueueTaskHistoryLoad(id, identity, {
           if (page) page.version = history.version;
           agentHub.settleChatReadingPosition(id, history);
           continue;
+        }
+        if (historyPageByTask.get(id)?.recoveryDeferred) {
+          if (controller) state.selectionRead = { identity: pending.identity, controller };
+          history = await extendSettledHistoryToReadingAnchor(id, pending.identity, history,
+            { traceId: pending.traceId, signal: controller?.signal });
+          if (controller) state.selectionRead = null;
+          if (controller?.signal.aborted || !currentHistoryRequest(request)
+            || !sameIdentity(taskIdentity(id), history)
+            || (pending.onlyWhenSelected && selectedTaskId !== id)
+            || (id === selectedTaskId && directChatRoute())) continue;
         }
         let preparedHistory = null;
         const pageBeforeProof = historyPageByTask.get(id);
@@ -4783,8 +4835,16 @@ agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, it
 
 agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
   const identity = historyRequestIdentity(id);
-  const page = historyPageByTask.get(id);
+  let page = historyPageByTask.get(id);
   if (!identity || !page || page.nextBefore == null || page.loading) return;
+  if (page.recoveryDeferred) {
+    // Successful recovery may insert turns before this provisional cursor.
+    // Page only from the refreshed canonical range for the selected Thread.
+    await (historyLoadStates.get(id)?.running ?? settleOpenedTaskHistory(id, identity, { preserveScroll: true }));
+    page = historyPageByTask.get(id);
+    if (selectedTaskId !== id || !sameIdentity(page?.identity, identity)
+      || page.recoveryDeferred || page.nextBefore == null || page.loading) return;
+  }
   const requestedBefore = Number(page.nextBefore);
   if (!Number.isSafeInteger(requestedBefore) || requestedBefore < 1) return;
   const request = beginHistoryRequest(id, identity);

@@ -37,6 +37,7 @@ export class ManagedRunHistoryService {
     terminalRevision = null,
     completedAt = null,
     historyOnly = false,
+    onHistoryWriteTiming,
   } = {}) {
     if (!run?.threadId || !turnId) return;
     // Служебная свёртка контекста Claude не является ходом разговора.
@@ -187,8 +188,13 @@ export class ManagedRunHistoryService {
         const preparedAt = performance.now();
         advancePreparePhase(null, preparedAt);
         prepareMs = preparedAt - traceStartedAt;
+      }
+      if (traceStartedAt !== null || onHistoryWriteTiming) {
         await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
-          onTiming: (timing) => { writeTiming = timing; },
+          onTiming: timing => {
+            writeTiming = timing;
+            onHistoryWriteTiming?.(timing);
+          },
         });
       } else {
         await this.taskSyncStore.recordHistory(run, history, snapshot);

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
+import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 
@@ -91,6 +92,89 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
     }
     assert.deepEqual(errors, []);
   } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
+test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const commands = [];
+  let release;
+  let canonicalStart;
+  const writerHeld = new Promise(resolve => { release = resolve; });
+  const complete = Array.from({ length: 41 }, (_, i) => ({
+    id: `b-${i}`, completed: true, terminalRevision: 1, messages: [
+      { role: "agent", phase: "final", itemId: `answer-${i}`,
+        text: i >= 11 ? "答".repeat(i === 11 ? 39_900 : 39_300) : `Answer ${i}. ${"Sample paragraph. ".repeat(12)}` },
+    ],
+  }));
+  try {
+    const errors = await openClientEventFixture(page, {
+      surface: "web", localWeb: true, fixtureHistory: history("a"), assetOverrides,
+    });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      commands.push(params);
+      if (!params.coldHistory && params.before == null) await writerHeld;
+      const turns = params.coldHistory ? complete.filter(turn => turn.id !== "b-20") : complete;
+      const end = params.before ?? turns.length;
+      const start = Math.max(0, end - params.limit);
+      const result = fitTaskHistoryPayload({
+        provider: "codex", threadId: "thread-b", streamId: "stream-b", start, end,
+        total: turns.length, messageTotal: turns.length, nextBefore: start || null,
+        version: params.coldHistory ? "provisional-b" : `canonical-b-${end}`,
+        ...(params.coldHistory ? { recoveryDeferred: true } : {}), items: turns.slice(start, end),
+      }, { maxBytes: 3_500_000, preferCompleteTail: params.coldHistory === true, includeTruncationProof: true });
+      if (!params.coldHistory && params.before == null) {
+        assert.equal(result.transportTruncated, true);
+        assert.equal(result.end, 41);
+        canonicalStart = result.start;
+        // The release source can shorten a final. dev can instead preserve it
+        // on the next page. Both policies move the canonical boundary.
+        assert.ok(canonicalStart === 11 || canonicalStart === 12);
+        if (canonicalStart === 11) {
+          const final = result.items[0].messages[0];
+          assert.ok(final.text.length < complete[11].messages[0].text.length);
+          assert.match(final.transportOriginalTextSha256, /^[a-f0-9]{64}$/u);
+        }
+      }
+      return route.fulfill({ json: { ok: true, result } });
+    });
+    await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="b-40"]').first().waitFor();
+    const ids = () => page.evaluate(() => window.__clientProjectionFixture.messages["stream-b"].map(m => m.turnId));
+    assert.deepEqual(await ids(), complete.filter(turn => turn.id !== "b-20").slice(-30).map(turn => turn.id));
+    const readRetainedAnswer = () => page.evaluate(() => {
+      const message = window.__clientProjectionFixture.messages["stream-b"].find(item => item.itemId === "answer-11");
+      return { length: message?.text.length, hasProof: Boolean(message?.transportOriginalTextSha256) };
+    });
+    const completeAnswer = { length: complete[11].messages[0].text.length, hasProof: false };
+    assert.deepEqual(await readRetainedAnswer(), completeAnswer);
+    const anchor = log.locator('[data-turn-id="b-10"]').first();
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    });
+    const control = page.locator("[data-history-load]");
+    await control.click();
+    assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
+    release();
+    await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
+    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [canonicalStart, 10],
+      "the anchor is read at the canonical boundary, then pagination starts before it");
+    assert.deepEqual(await ids(), complete.map(turn => turn.id));
+    assert.deepEqual(await readRetainedAnswer(), completeAnswer,
+      "the existing hash proof preserves a fully loaded answer across shortened history");
+    const first = commands.find(params => params.coldHistory);
+    assert.ok(commands.some(params => params.refreshSource && params.clientTraceId === first.clientTraceId));
+    assert.deepEqual(errors, []);
+  } finally {
+    release();
     await page.unrouteAll({ behavior: "wait" });
     await browser.close();
   }
