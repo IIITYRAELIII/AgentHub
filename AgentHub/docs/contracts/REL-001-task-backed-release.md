@@ -371,6 +371,13 @@ original journal and Git objects. It may prepare against newer dev only before
 a target is admitted. Historical captures and issued conflict checkouts retain
 their original format and owner. See ADR-HUB-584.
 
+A repeated Test can use the sealed agreed main for selected-content replay when
+Git finds exactly that main and one earlier result of the same Task as the two
+common bases. The earlier result requires a committed Test receipt and its
+matching prepared journal. The recorded Test commit must have the exact tree
+and ordered parents and belong to the current dev history. A new original seals
+that evidence at preparation. Existing originals keep their recorded authority.
+
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
@@ -523,6 +530,20 @@ Every actual ordered merge parent, automatic tree, resolution binding and
 selected result is checked. Normal issued resolution continuation stays within
 the original native owner namespace and finite lock ownership; unresolved
 checkouts remain available for their supported continuation.
+
+When a sealed older publication precedes the Task Claim, native Test replays
+from the Claim if it matches the main commit of the original Integrate and
+belongs to the unique common history of the exact source and dev parents.
+The common base can prove that ancestry without replacing the Claim as the
+start of the full selected delta.
+
+When a rebuild replays a previously accepted Task result, the Git owner can
+read its exact prior resolution through the confirmed checkpoint and manifest
+chain. This proves an omission only for complete, identical lines independently
+added by both current Git conflict stages. The retained copy must match the
+accepted location between the same unique anchors, and all other automatic
+clean content must remain byte-exact. The binding is verified on reopen
+against the same Task, result, manifest digest, historical parents and tree.
 
 The existing independently verified automatic absence, contained publication
 replay, ordered later automatic/resolution proof and exact literal duplicate
