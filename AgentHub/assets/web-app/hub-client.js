@@ -738,6 +738,7 @@ const attachmentThumbnailUrls = new Map();
 const attachmentThumbnailLoads = new Map();
 const unavailableAttachmentThumbnailIds = new Set();
 const MAX_CACHED_ATTACHMENT_THUMBNAILS = 96;
+const queuedAttachmentThumbnails = new Map();
 
 function rememberUnavailableAttachmentThumbnail(id) {
   unavailableAttachmentThumbnailIds.delete(id);
@@ -1842,17 +1843,17 @@ window.addEventListener("message", (event) => {
   }
 });
 
+function readRemoteResultResponse(commandId, init, traceId) {
+  return hubFetch(`/api/control/result?id=${encodeURIComponent(commandId)}&waitMs=${REMOTE_WAIT_MS}`, {
+    headers: authorizationHeaders(), cache: "no-store", ...init,
+  }, true, traceId);
+}
+
 async function waitRemoteResult(commandId, timeoutMs = DEFAULT_CONTROL_TIMEOUT_MS) {
   await localSessionReady;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const response = await hubFetch(
-      `/api/control/result?id=${encodeURIComponent(commandId)}&waitMs=${REMOTE_WAIT_MS}`,
-      {
-        headers: authorizationHeaders(),
-        cache: "no-store",
-      },
-    );
+    const response = await readRemoteResultResponse(commandId);
     const payload = await response.json().catch(() => ({}));
     if (response.status === 202 || payload.pending) {
       await new Promise((resolve) => window.setTimeout(resolve, REMOTE_RESULT_FALLBACK_POLL_MS));
@@ -2120,7 +2121,7 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
   };
 }
 
-async function httpControl(action, params = {}, signal) {
+async function httpControl(action, params = {}, signal, { previewAccess } = {}) {
   if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
@@ -2137,7 +2138,7 @@ async function httpControl(action, params = {}, signal) {
   } else {
     await localSessionReady;
   }
-  const commandId = crypto.randomUUID();
+  const commandId = previewAccess?.commandId ?? crypto.randomUUID();
   const tracedControl = Boolean(interactiveTrigger) || ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
@@ -2211,7 +2212,7 @@ async function httpControl(action, params = {}, signal) {
     };
   }
   return payload.pending && payload.id
-    ? waitRemoteResult(
+    ? (previewAccess?.readPending ?? waitRemoteResult)(
         payload.id,
         LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       )
@@ -5875,6 +5876,240 @@ async function attachmentThumbnailUrl(attachment) {
     attachmentThumbnailLoads.delete(id);
   }
 }
+
+async function loadQueuedAttachmentThumbnail(entry, { id, commandId, record }) {
+  const { signal } = entry.controller;
+  const hasView = () => {
+    for (const isCurrent of entry.viewers) if (isCurrent()) return true;
+    return false;
+  };
+  const wait = delay => signal.aborted ? Promise.resolve() : new Promise(resolve => {
+    const finish = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, delay);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+  const phase = async (name, operation) => {
+    const started = performance.now();
+    try {
+      signal.throwIfAborted();
+      const value = await operation();
+      signal.throwIfAborted();
+      if (name === "headers" && !value.ok) {
+        void value.body?.cancel().catch(() => {});
+        const error = new Error();
+        error.statusCode = value.status;
+        const retryAfter = value.headers.get("Retry-After");
+        if (retryAfter) {
+          error.retryAfterMs = /^\d+$/u.test(retryAfter) ? Number(retryAfter) * 1_000 : Date.parse(retryAfter) - Date.now();
+        }
+        throw error;
+      }
+      record(name, performance.now() - started, "succeeded",
+        name === "headers" ? { statusCode: value.status } : {});
+      return value;
+    } catch (error) {
+      record(name, performance.now() - started, "failed", {
+        failureKind: error?.name === "TimeoutError" ? "timeout"
+          : signal.aborted ? "aborted" : "error",
+        ...(Number.isInteger(error?.statusCode) ? { statusCode: error.statusCode } : {}),
+      });
+      throw error;
+    }
+  };
+  const remote = entry.remote;
+  const readPending = async (resultId) => {
+    if (resultId !== remote.commandId) throw new Error("Unexpected preview access result ID");
+    remote.pendingId = resultId;
+    while (hasView()) {
+      const payload = await phase("access-result", async () => {
+        const response = await readRemoteResultResponse(resultId, { signal }, commandId);
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => {});
+          throw httpControlError(response.status);
+        }
+        const result = await response.json().catch(error => { throw markConnectionFailure(error); });
+        if (result?.id !== resultId || result.ok === false) throw new Error("Unexpected preview access result");
+        return result;
+      });
+      if (!payload.pending) return payload.result;
+      await wait(REMOTE_RESULT_FALLBACK_POLL_MS);
+    }
+    return null;
+  };
+  for (let retryDelayMs = 500; ; retryDelayMs = Math.min(30_000, retryDelayMs * 2)) {
+    let objectUrl;
+    try {
+      if (!remote.url) {
+        const viaBridge = !remote.commandId && vscode && window.__agentHubDirectTransport?.ready?.() !== true;
+        const access = await phase("access", async () => {
+          const params = { id, clientTraceId: commandId };
+          // The VS Code open action opens the original file. Preview access
+          // over its bridge must use the existing read-only resolver.
+          if (viaBridge) return bridgeCall("resolve-attachment", params);
+          if (!remote.commandId) remote.commandId = crypto.randomUUID();
+          if (remote.pendingId) return readPending(remote.pendingId);
+          return httpControl("open-attachment", { ...params, preview: true }, undefined, {
+            previewAccess: { commandId: remote.commandId, readPending },
+          });
+        });
+        if (!access && !hasView()) return null;
+        const resolved = viaBridge ? access?.url : attachmentAccessUrl(access);
+        if (!resolved || /id=$/u.test(resolved)) throw new Error();
+        remote.url = resolved;
+        if (!viaBridge && !access?.url && Number.isSafeInteger(access?.expiresAt) && access.expiresAt > 0) {
+          remote.expiresAt = access.expiresAt;
+        }
+      }
+      const url = remote.url;
+      if (sameOriginResource(url) && !/^(?:blob|data):/iu.test(url)) {
+        await phase("session", () => localSessionReady);
+        const response = await phase("headers", () => hubFetch(url, {
+          headers: authorizationHeaders(), cache: "no-store", signal,
+        }, true, commandId));
+        const timings = response.headers.get("Server-Timing") || "";
+        for (const match of timings.matchAll(/(?:^|,)\s*(thumbnail-queue|thumbnail-generation);dur=(\d+(?:\.\d+)?)(?=\s*(?:,|$))/gu)) {
+          record(match[1] === "thumbnail-queue" ? "generate-wait" : "generate", Number(match[2]), "succeeded");
+        }
+        const blob = await phase("body", async () => {
+          const body = await response.blob().catch(error => { throw markConnectionFailure(error); });
+          if (!body.type.toLowerCase().startsWith("image/")) throw new Error();
+          return body;
+        });
+        objectUrl = URL.createObjectURL(blob);
+      }
+      const image = await phase("decode", async () => {
+        const image = new Image();
+        const retire = () => image.removeAttribute("src");
+        signal.addEventListener("abort", retire, { once: true });
+        image.src = objectUrl ?? url;
+        try {
+          await image.decode();
+          return image;
+        } finally {
+          signal.removeEventListener("abort", retire);
+        }
+      });
+      entry.objectUrl = objectUrl;
+      return { source: objectUrl ?? url, image };
+    } catch (error) {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (signal.aborted) return { source: "", failureKind: "aborted" };
+      if (error?.statusCode === 404 && remote.expiresAt <= Date.now() && !remote.renewed) {
+        // Only a previously issued, now expired view grants a new access load.
+        // The original attachment identity remains the input of that load.
+        if (!hasView()) return null;
+        Object.assign(remote, { url: "", expiresAt: Infinity, pendingId: "", commandId: "", renewed: true });
+        record("renew", 0, "succeeded");
+        continue;
+      }
+      if (!isConnectionFailure(error) && ![408, 429, 500, 502, 503, 504].includes(error?.statusCode)) {
+        return { source: "", failureKind: error?.name === "TimeoutError" ? "timeout" : "error" };
+      }
+      if (!hasView()) return null;
+      const delay = Math.max(retryDelayMs, Math.min(2_147_483_647, error.retryAfterMs || 0));
+      await wait(delay);
+      if (signal.aborted || !hasView()) return null;
+      record("retry", Math.min(delay, 86_400_000), "succeeded");
+    }
+  }
+}
+
+function releaseRetiredQueueThumbnailUrl(entry) {
+  if (entry.retired && !entry.mounts && entry.objectUrl) {
+    URL.revokeObjectURL(entry.objectUrl);
+    entry.objectUrl = null;
+  }
+}
+
+function trimQueuedAttachmentThumbnails() {
+  // A suspended remote entry still owns its admission ID. Only disposable
+  // results and suspensions without issued access belong to the image cache.
+  const disposable = entry => entry.result || (entry.suspended && !entry.remote.commandId);
+  let count = 0;
+  for (const entry of queuedAttachmentThumbnails.values()) if (disposable(entry)) count += 1;
+  for (const [key, entry] of queuedAttachmentThumbnails) {
+    if (count <= MAX_CACHED_ATTACHMENT_THUMBNAILS) return;
+    if (!disposable(entry) || entry.viewers.size) continue;
+    queuedAttachmentThumbnails.delete(key);
+    count -= 1;
+    entry.retired = true;
+    releaseRetiredQueueThumbnailUrl(entry);
+  }
+}
+
+agentHub.on("attachment:queue-thumbnail", (detail) => void (async () => {
+  const { attachment, attachmentIndex, source, queue, observedAfterMs, isCurrent, render } = detail;
+  const commandId = boundedTraceIdentifier(queue.commandId);
+  const id = String(attachment?.id ?? "").trim();
+  const key = JSON.stringify([queue.taskId, queue.commandId || queue.itemId, attachmentIndex, id]);
+  let entry = queuedAttachmentThumbnails.get(key);
+  if (entry && entry.source !== source) {
+    if (!entry.result) entry.controller.abort();
+    entry.superseded = true;
+    entry.retired = true;
+    releaseRetiredQueueThumbnailUrl(entry);
+    queuedAttachmentThumbnails.delete(key);
+    entry = null;
+  }
+  if (!entry) {
+    const operationSpanId = commandTrace.newId();
+    const record = (phase, duration, outcome, metadata = {}) => {
+      if (!commandId) return;
+      commandTrace.record(phase === "render" || phase === "decode" || phase === "observe" ? "ui-render" : "ui-control",
+        `queue-thumbnail-${phase}`, duration, commandId, {
+          attachmentIndex, operationSpanId, trigger: phase === "retry" ? "retry" : "visible", ...metadata,
+        }, Date.now(), outcome);
+    };
+    const started = performance.now();
+    entry = { source, controller: new AbortController(), record, started, viewers: new Set(), mounts: 0,
+      remote: { url: source, expiresAt: Infinity } };
+    queuedAttachmentThumbnails.set(key, entry);
+    const queueAgeMs = Date.now() - Date.parse(String(queue.createdAt ?? ""));
+    record("observe", observedAfterMs, "succeeded",
+      queueAgeMs >= 0 && queueAgeMs <= 86_400_000 ? { queueAgeMs } : {});
+  }
+  entry.viewers.add(isCurrent);
+  if (!entry.promise || entry.suspended) {
+    entry.suspended = false;
+    entry.promise = loadQueuedAttachmentThumbnail(entry, { id, commandId, record: entry.record }).then((result) => {
+      entry.result = result;
+      entry.suspended = !result;
+      releaseRetiredQueueThumbnailUrl(entry);
+      return result;
+    });
+  }
+  try {
+    const result = await entry.promise;
+    if (!result || entry.superseded) return;
+    const retainUrl = entry.objectUrl ? () => {
+      entry.mounts += 1;
+      return () => {
+        entry.mounts -= 1;
+        releaseRetiredQueueThumbnailUrl(entry);
+      };
+    } : null;
+    const afterImageLoad = (isImageCurrent) => {
+      if (!commandId || entry.painted || entry.paintPending) return;
+      entry.paintPending = true;
+      if (!commandTrace.afterPaint("ui-render", "queue-thumbnail-paint", entry.started, commandId,
+        { attachmentIndex, trigger: "visible" }, null, isImageCurrent, outcome => {
+          entry.paintPending = false;
+          entry.painted = outcome === "succeeded";
+        })) entry.paintPending = false;
+    };
+    if (!render(result, retainUrl, afterImageLoad) || entry.rendered) return;
+    entry.rendered = true;
+    entry.record("render", performance.now() - entry.started, result.source ? "succeeded" : "failed",
+      result.source ? {} : { failureKind: result.failureKind });
+  } finally {
+    entry.viewers.delete(isCurrent);
+    trimQueuedAttachmentThumbnails();
+  }
+})());
 
 function blobDataUrl(blob) {
   return new Promise((resolve, reject) => {

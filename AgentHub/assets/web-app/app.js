@@ -9378,6 +9378,7 @@ function renderQueueForTask(taskId, container) {
       return (Number.isFinite(leftAt) ? leftAt : Number.POSITIVE_INFINITY)
         - (Number.isFinite(rightAt) ? rightAt : Number.POSITIVE_INFINITY);
     });
+  for (const node of container.querySelectorAll(".attachment-loading")) attachmentThumbnailObserver?.unobserve(node);
   container.replaceChildren();
   container.hidden = queued.length === 0;
   if (queued.length === 0) return;
@@ -9533,7 +9534,13 @@ function renderQueueForTask(taskId, container) {
     container.append(el("div", { class: "queue-item", "data-queue-id": entry.id }, [
       content,
       Array.isArray(entry.attachments) && entry.attachments.length
-        ? renderAttachmentStrip(entry.attachments, { readOnly: true })
+        ? renderAttachmentStrip(entry.attachments, {
+          readOnly: true,
+          queue: {
+            taskId, itemId: entry.id, commandId: entry.clientUserMessageId || entry.clientMessageId,
+            createdAt: entry.createdAt,
+          },
+        })
         : null,
       el("span", { class: "queue-actions" }, actions),
     ]));
@@ -9969,8 +9976,14 @@ const attachmentThumbnailObserver = typeof window.IntersectionObserver === "func
   }, { rootMargin: "160px" })
   : null;
 
+function loadVisibleAttachmentThumbnail(node, load) {
+  node.__agentHubLoadThumbnail = load;
+  if (attachmentThumbnailObserver) attachmentThumbnailObserver.observe(node);
+  else window.queueMicrotask(load);
+}
+
 function observeAttachmentThumbnail(node, item) {
-  const load = () => {
+  loadVisibleAttachmentThumbnail(node, () => {
     if (!node.isConnected) return;
     emit("attachment:thumbnail", {
       attachment: item,
@@ -9999,13 +10012,74 @@ function observeAttachmentThumbnail(node, item) {
         }));
       },
     });
-  };
-  node.__agentHubLoadThumbnail = load;
-  if (attachmentThumbnailObserver) attachmentThumbnailObserver.observe(node);
-  else window.queueMicrotask(load);
+  });
 }
 
-function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
+const mountedQueueThumbnailUrls = new Map();
+function releaseMountedQueueThumbnailUrl(node) {
+  const release = mountedQueueThumbnailUrls.get(node);
+  if (!release) return;
+  mountedQueueThumbnailUrls.delete(node);
+  release();
+}
+
+const queueThumbnailUnmounts = new MutationObserver((mutations) => {
+  for (const mutation of mutations) {
+    for (const subtree of mutation.removedNodes) {
+      if (subtree.nodeType !== Node.ELEMENT_NODE || subtree.isConnected) continue;
+      releaseMountedQueueThumbnailUrl(subtree);
+      for (const node of subtree.querySelectorAll(".queue-thumbnail")) {
+        releaseMountedQueueThumbnailUrl(node);
+      }
+    }
+  }
+  if (!mountedQueueThumbnailUrls.size) queueThumbnailUnmounts.disconnect();
+});
+
+function renderQueueAttachmentThumbnail(node, attachment, source, queue, attachmentIndex) {
+  node.classList.add("queue-thumbnail");
+  const observedAt = performance.now();
+  loadVisibleAttachmentThumbnail(node, () => {
+    if (!node.isConnected) return;
+    emitIntent("attachment:queue-thumbnail", {
+      attachment, source, queue, attachmentIndex,
+      observedAfterMs: performance.now() - observedAt,
+      isCurrent: () => node.isConnected,
+      render: (preview, retainUrl, afterImageLoad) => {
+        if (!node.isConnected) return false;
+        releaseMountedQueueThumbnailUrl(node);
+        if (retainUrl) {
+          if (!mountedQueueThumbnailUrls.size) {
+            queueThumbnailUnmounts.observe(document.body, { childList: true, subtree: true });
+          }
+          mountedQueueThumbnailUrls.set(node, retainUrl());
+        } else if (!mountedQueueThumbnailUrls.size) {
+          queueThumbnailUnmounts.disconnect();
+        }
+        node.classList.remove("attachment-loading");
+        if (preview.source) {
+          const image = preview.image ?? el("img");
+          preview.image = null;
+          image.alt = attachment.name || "вложение";
+          const paint = () => afterImageLoad(() => image.isConnected && image.naturalWidth > 0);
+          image.addEventListener("load", paint, { once: true });
+          if (!image.src) image.src = preview.source;
+          node.replaceChildren(image);
+          if (image.complete && image.naturalWidth > 0) {
+            image.removeEventListener("load", paint);
+            paint();
+          }
+        } else {
+          node.replaceChildren(el("span", { class: "attachment-load-label", text: "Превью недоступно" }));
+        }
+        return true;
+      },
+    });
+  });
+  return node;
+}
+
+function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, queue }) {
   const strip = el("div", { class: "attachment-strip" });
   const gallery = resourceInteractions.imageGallery(items);
   items.forEach((item, index) => {
@@ -10052,8 +10126,9 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
     const source = item.dataUrl || item.thumbnailUrl || item.url || "";
     const image = resourceInteractions.isImageAttachment(item);
     const missing = readOnly && (item.missing || (!source && !item.id));
+    const queueThumbnail = queue && image && !missing;
     const thumb = el(readOnly ? "button" : "div", {
-      class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${readOnly && image && !source && item.id ? " attachment-loading" : ""}`,
+      class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${queueThumbnail || (readOnly && image && !source && item.id) ? " attachment-loading" : ""}`,
       title: readOnly
         ? (missing ? "Файл недоступен" : (image ? "Открыть изображение" : `Скачать ${item.name || "файл"}`))
         : item.name || "",
@@ -10066,12 +10141,12 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
       } : {}),
     }, missing
       ? [el("span", { class: "attachment-missing-label", text: "Файл недоступен" })]
-      : image && source
+      : image && source && !queueThumbnail
         ? [el("img", { src: source, alt: item.name || "вложение", loading: "lazy" })]
         : image
           ? [el("span", {
             class: "attachment-load-label",
-            text: readOnly && item.id ? "Загрузка" : "Открыть",
+            text: queueThumbnail || (readOnly && item.id) ? "Загрузка" : "Открыть",
           })]
           : [el("span", { class: "attachment-file-card" }, [
             el("span", {
@@ -10099,6 +10174,10 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
           interaction: window.AgentHubCommandTrace.interactionFor(event),
         });
       });
+    }
+    if (queueThumbnail) {
+      strip.append(renderQueueAttachmentThumbnail(thumb, item, source, queue, index));
+      return;
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
     if (!readOnly) {

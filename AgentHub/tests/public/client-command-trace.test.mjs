@@ -132,6 +132,27 @@ test("upload HTTP correlation and failed receipt status survive the existing bou
   assert.equal(JSON.stringify(spans).includes("private upstream"), false);
 });
 
+test("queued thumbnail failure and recovered paint survive a reporter outage under their original message ID", async () => {
+  const storage = new Map(), first = fixture(storage);
+  first.trace.bindReporter(async () => { throw new Error("reporter unavailable"); });
+  const original = "queued-preview-original";
+  first.trace.record("ui-control", "queue-thumbnail-headers", 9, original,
+    { statusCode: 503, attachmentIndex: 1 }, first.wallNow(), "failed");
+  first.trace.record("ui-render", "queue-thumbnail-paint", 525, original,
+    { attachmentIndex: 1 }, first.wallNow(), "succeeded");
+  await first.trace.flush();
+  const restored = fixture(storage), events = [];
+  restored.trace.bindReporter(async batch => events.push(...batch.events));
+  await restored.trace.flush();
+  const spans = clientPerformanceTraceSpans({ events });
+  assert.deepEqual(spans.map(span => [span.commandId, span.outcome, span.metadata.action, span.metadata.attachmentIndex]), [
+    [original, "failed", "queue-thumbnail-headers", 1],
+    [original, "succeeded", "queue-thumbnail-paint", 1],
+  ]);
+  assert.equal(spans[0].metadata.statusCode, 503);
+  assert.equal(restored.trace.diagnostics().pending, 0);
+});
+
 test("expired upload traces cannot poison fresh traces after a same-page outage", async () => {
   const { trace, storage, advanceWall, wallNow } = fixture();
   const staleId = "123e4567-e89b-12d3-a456-426614174010";

@@ -943,6 +943,8 @@ test("Mini App serves only safe persistent message attachment names", async () =
         etag: '"thumbnail-test"',
         file: thumbnail,
         type: "image/webp",
+        generationWaitMs: 1.25,
+        generationMs: 12.5,
       }),
     },
   });
@@ -957,11 +959,13 @@ test("Mini App serves only safe persistent message attachment names", async () =
     assert.equal(image.status, 200);
     assert.equal(image.headers.get("content-type"), "image/png");
     assert.equal(image.headers.get("content-length"), "2784684");
+    assert.equal(image.headers.get("server-timing"), null);
     assert.deepEqual(Buffer.from(await image.arrayBuffer()), body);
     const preview = await fetch(`${address.url}api/message-attachment/message-1.png?preview=1`);
     assert.equal(preview.status, 200);
     assert.equal(preview.headers.get("content-type"), "image/webp");
     assert.equal(preview.headers.get("etag"), '"thumbnail-test"');
+    assert.equal(preview.headers.get("server-timing"), "thumbnail-queue;dur=1.25, thumbnail-generation;dur=12.50");
     assert.match(preview.headers.get("cache-control"), /immutable/u);
     assert.equal(await preview.text(), "small-preview");
     assert.equal((await fetch(

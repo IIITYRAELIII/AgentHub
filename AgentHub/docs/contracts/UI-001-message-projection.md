@@ -124,6 +124,13 @@ address before the next snapshot. An old durable replay or a Worker relay
 acknowledgement alone cannot provide this live queue projection. A later
 authoritative read and the existing provider/terminal reducer take precedence.
 
+A visible queued image shares one preview read across snapshots of the same
+original and attachment. A slow response can still display the image when it
+arrives. After a transient failure, a connected preview retries sequentially
+with backoff; this leaves the message, original attachment action, Task
+references and delivery state intact. A superseded source cannot render into a
+newer card.
+
 The Task card's operation action exposes explicit interruption of a bound
 claim/workflow attempt, including pending and UNKNOWN. It reaches the same
 authenticated owner while the original UI/control mutation waits. Requested

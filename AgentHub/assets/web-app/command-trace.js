@@ -45,6 +45,10 @@
       && event.outcome === "failed")
     || (event?.stage === "ui-control" && event.metadata?.action === "http-history-resource"
       && event.metadata?.trigger === "exact-quote")
+    || (event?.stage === "ui-control" && event.outcome === "failed"
+      && ["queue-thumbnail-access", "queue-thumbnail-access-result", "queue-thumbnail-session",
+        "queue-thumbnail-headers", "queue-thumbnail-body"].includes(event.metadata?.action))
+    || (event?.stage === "ui-render" && event.outcome === "succeeded" && event.metadata?.action === "queue-thumbnail-paint")
     || ["ui-control", "ui-render"].includes(event?.stage)
       && ["startup-health-authenticated", "startup-health-headers", "startup-health-body", "startup-health-read", "startup-health-paint", "startup-first-working-paint"].includes(event?.metadata?.action);
 
