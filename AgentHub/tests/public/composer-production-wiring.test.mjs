@@ -52,6 +52,49 @@ test("production Stream header follows saved model while idle and keeps active t
   } finally { await browser.close(); }
 });
 
+test("web send reports attempt timings for the exact original and HTTP request", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  const traceEvents = [];
+  let send;
+  try {
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/command-trace/client-events") {
+        traceEvents.push(...request.postDataJSON().events);
+      } else if (url.pathname === "/api/control" && request.method() === "POST") {
+        const body = request.postDataJSON();
+        if (body.action === "send-message") send = { body, trace: url.searchParams.get("controlTrace") };
+      }
+    });
+    await openFixture(page, { surface: "web" });
+    await page.evaluate(() => localStorage.setItem("fixture:send-mode", "accept"));
+    const reply = page.waitForResponse(response => new URL(response.url()).pathname === "/api/control"
+      && response.request().postDataJSON()?.action === "send-message");
+    await submit(page, { text: "trace fixture canary" });
+    await (await reply).finished();
+    await page.waitForFunction(() => document.querySelector("[data-composer-input]")?.value === "");
+    await page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const trace = window.AgentHubCommandTrace;
+      for (let attempt = 0; attempt < 12 && trace.diagnostics().pending; attempt++) await trace.flush();
+    });
+    const { clientHttpRequestId, params } = send.body;
+    assert.ok(clientHttpRequestId);
+    assert.equal(send.trace, clientHttpRequestId);
+    const span = traceEvents.find(event => event.metadata?.action === "http-control-resource"
+      && event.metadata.trigger === "send-message" && event.metadata.httpRequestId === clientHttpRequestId);
+    assert.equal(span?.commandId, params.clientUserMessageId);
+    assert.equal(span.outcome, "succeeded");
+    assert.equal(span.metadata.fetchCount, 1);
+    assert.ok(Number.isSafeInteger(span.metadata.fetchInvokedAtMs));
+    assert.equal(JSON.stringify(span).includes("trace fixture canary"), false);
+  } finally {
+    await page.close();
+    await browser.close();
+  }
+});
+
 test("successful message admission renders the receipt without an acceptance toast", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {

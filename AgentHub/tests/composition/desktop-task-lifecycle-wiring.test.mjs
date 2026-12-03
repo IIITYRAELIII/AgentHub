@@ -149,7 +149,7 @@ async function composedBoardFixture(t) {
       backgroundJobs: { size: 0, mediaSize: 0, speechSize: 0 } },
     provider: {}, clients: { desktopMessageReceipts: receipts },
     presentation: { samePath: (a, b) => a === b }, repositories: {},
-    serverControlController: { snapshot: async () => ({}) },
+    serverControlController: { projectSnapshot: () => ({}), refreshSnapshotSettings: () => {} },
     desktopCommandsPort: { api: {}, bind(value) { bound = value; } },
   });
   return { snapshot: (options) => bound.snapshot(options), boardReads: () => boardReads,
@@ -226,7 +226,7 @@ test("Android bridge HTTP reconnect removes the exact delivered steer card", { t
   await page.route("**/api/snapshot*", route => read({
     knownVersion: new URL(route.request().url()).searchParams.get("knownVersion") ?? "",
   }).then(value => sendJSON(route, value)));
-  await page.route("**/api/control", async route => {
+  await page.route(url => url.pathname === "/api/control", async route => {
     const { action, params } = route.request().postDataJSON();
     if (action === "snapshot") return sendJSON(route, { ok: true, result: await read(params) });
     if (action !== "send-message") return route.fallback();
@@ -237,7 +237,7 @@ test("Android bridge HTTP reconnect removes the exact delivered steer card", { t
     f.receipts.reserve({ ...identity, clientUserMessageId: id }, "exact-intake", queued);
     return sendJSON(route, { ok: true, result: queued });
   });
-  const intake = page.waitForResponse(response => response.url().endsWith("/api/control")
+  const intake = page.waitForResponse(response => new URL(response.url()).pathname === "/api/control"
     && response.request().postDataJSON()?.action === "send-message");
   await submit(page, { text });
   await (await intake).finished();
