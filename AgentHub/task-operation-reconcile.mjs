@@ -76,7 +76,8 @@ try {
     recordEvent: (event) => workspaceCatalogStore.recordWorkspaceEvent(event),
   });
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir: config.dataDir });
-  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir });
+  const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir,
+    readAcceptedAwaitOutcome: id => taskBoardStore.lifecycleOutcome(id) });
   const releasePlanner = new TaskCompositionPlanService({ taskBoard, taskGitWorkspaces });
   const releasePreflight = new TaskIntegrationService({
     releasePlanner,

@@ -451,7 +451,8 @@ export async function createHubInfrastructure({
     readClaimCustodyNamespace: taskId => workspaceCatalogStore.claimCustodyNamespaceForTask(taskId) });
   const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir,
     readPreparationAuthority: root => workspaceCatalogStore.preparationIsolationAuthority(root),
-    readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id) });
+    readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id),
+    readAcceptedAwaitOutcome: id => taskBoardStore.lifecycleOutcome(id) });
   const registeredReleaseProjectRoots = workspaceCatalogStore.hierarchy()
     .filter((workspace) => workspace.settings?.releaseWorkflowEnabled === true)
     .map((workspace) => ({

@@ -507,6 +507,18 @@ publication once after the mutable adoption and historical checks, using the
 same record for the publish base and metadata. Each effect boundary reads the
 live inputs again.
 
+For a historical Claim in an approved common Git migration, Accept can use
+the reviewed main to check the selected Task's inherited release metadata and
+replay its own content delta.
+The original successful Integrate receipt, native journal, selected result,
+Claim, repository and exact dev merge must bind that same approved main. Keep
+the composition, published and retained-content bases from the confirmed
+PreRelease. Full rebuilds use this same proof for each exact selected result
+whose Claim predates the reviewed main. Reread the original evidence at
+promotion, on resume and when validating the prepared or retained selection.
+This compatibility applies to
+retained versioned Tasks from before source-only projection.
+
 ## Native content and conflict preservation
 
 Task composition includes the exact selected result commits. A source branch
