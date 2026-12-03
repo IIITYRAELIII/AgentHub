@@ -3,7 +3,8 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import path from "node:path";
 import { packageFile } from "../filesystem/runtime-package-target.mjs";
-import { acknowledgeScopedBackupDeletionFault } from "../filesystem/sealed-runtime-executor.mjs";
+import { acknowledgeScopedBackupDeletionFault, scopedBackupDeletionFaulted } from "../filesystem/sealed-runtime-executor.mjs";
+import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { deleteVerifiedWindowsEntry } from "./windows-delete-verified-entry.mjs";
 import { installerStorageDigest, installerStorageDisposed, installerWorkerRetired, sealAutonomousInstallerStorage,
   installerCustodyCurrent, installerPhysicalRuntimeRoot } from "./autonomous-installer-storage.mjs";
@@ -301,9 +302,11 @@ export class RuntimeUpdateBackupRetention {
   }
 
   #save(operationId, progress) {
-    const child = this.store.getReadonly(operationId);
-    const result = this.store.transition(operationId, { metadata: { updateBackupPrune: progress } }, { expectedRevision: child.revision });
-    if (!result.applied) throw new Error("backup-retirement-cas");
+    const expectedRevision = this.store.getReadonly(operationId).revision;
+    return this.store.runMaintenanceMutation(() => {
+      const result = this.store.transition(operationId, { metadata: { updateBackupPrune: progress } }, { expectedRevision });
+      if (!result.applied) throw new Error("backup-retirement-cas");
+    }, { requestId: operationId });
   }
 
   async #effect({ candidate, binding, operationId }, reconcile) {
@@ -333,7 +336,7 @@ export class RuntimeUpdateBackupRetention {
         // that positive receipt on SAME child; never rediscover or delete again.
         receipt = { sourceId: binding.sourceId, proofDigest: binding.proofDigest, entries: progress.next,
           root: binding.root, logicalBytes: progress.proof.entries.reduce((n, e) => n + (e.directory ? 0 : Number(e.size)), 0) };
-        progress.receipt = receipt; delete progress.proof; this.#save(operationId, progress);
+        progress.receipt = receipt; delete progress.proof; await this.#save(operationId, progress);
       }
       if (receipt?.proofDigest !== binding.proofDigest || receipt.sourceId !== binding.sourceId
         || receipt.entries !== progress.next || progress.intent !== null) throw Error("backup-completion-receipt-changed");
@@ -347,8 +350,8 @@ export class RuntimeUpdateBackupRetention {
         : original.operation.status !== "succeeded" || original.operation.outcome !== "succeeded"))
       return { status: "unknown", reason: "backup-source-changed" };
     const rootIntentAbsent = record?.missing && !record.duplicated && progress?.intent
-      && progress.next === progress.proof.entries.length - 1
-      && progress.proof.entries[progress.next].file === binding.root.file;
+      && progress.next === progress.proof?.entries?.length - 1
+      && progress.proof.entries[progress.next]?.file === binding.root.file;
     if (!progress?.complete && (!record || (record.protected && !rootIntentAbsent)
       || (!progress?.next && !progress?.intent && !live.candidates.some(e => e.id === candidate.id)))) {
       return { status: "unknown", reason: "backup-retirement-no-longer-eligible" };
@@ -359,10 +362,14 @@ export class RuntimeUpdateBackupRetention {
       const proof = await this.#capture(original);
       if (digest(proof) !== binding.proofDigest) return { status: "unknown", reason: "backup-preview-changed" };
       progress = { proof, next: 0, intent: null, complete: false, logicalBytes: 0 };
-      this.#save(operationId, progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
+      await this.#save(operationId, progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
     }
-    const { entries, parents } = progress.proof;
     if (digest(progress.proof) !== binding.proofDigest) return { status: "unknown", reason: "backup-owner-proof-changed" };
+    const { entries, parents } = progress.proof;
+    if (!Number.isSafeInteger(progress.next) || progress.next < 0 || progress.next > entries.length
+      || progress.intent && (progress.next === entries.length || progress.intent.next !== progress.next)) {
+      return { status: "unknown", reason: "backup-entry-intent-changed" };
+    }
     const checkParents = async target => {
       if (!await installerCustodyCurrent(original.evidence, this.runtimeRoot, this.store)) throw Error("backup-custody-current-changed");
       await assertDirectories(parents.filter(p => p.file !== target.file));
@@ -371,17 +378,39 @@ export class RuntimeUpdateBackupRetention {
       }
     };
     let used = 0, bytes = 0;
+    const confirmRemoval = async target => {
+      const removedBytes = target.directory ? 0 : Number(target.size);
+      progress = { ...progress, next: progress.next + 1, intent: null,
+        logicalBytes: (progress.logicalBytes ?? 0) + removedBytes };
+      await this.#save(operationId, progress);
+      bytes += removedBytes;
+    };
+    const observeIntent = async target => {
+      await checkParents(target);
+      const info = await lstat(target.file, { bigint: true }).catch(error => { if (missing(error)) return null; throw error; });
+      if (info) {
+        const matches = !info.isSymbolicLink() && same(target, pin(info)) && info.nlink === 1n
+          && (target.directory ? info.isDirectory() : info.isFile() && String(info.size) === target.size);
+        return { status: "unknown", reason: "backup-delete-unconfirmed", logicalBytes: bytes,
+          observation: matches ? "entry-present" : "entry-changed" };
+      }
+      await checkParents(target);
+      await confirmRemoval(target);
+      return null;
+    };
     if (progress.intent) {
       const target = entries[progress.next];
-      await checkParents(target);
-      const info = await lstat(target.file).catch(error => { if (missing(error)) return null; throw error; });
-      if (info) return { status: "unknown", reason: "backup-delete-unconfirmed" };
-      bytes += target.directory ? 0 : Number(target.size);
-      progress.logicalBytes = (progress.logicalBytes ?? 0) + bytes;
-      progress.next++; progress.intent = null; this.#save(operationId, progress);
+      const unresolved = await observeIntent(target);
+      if (unresolved) return unresolved;
     }
+    let recoveredReply = false;
     while (progress.next < entries.length && used < this.maxEntries) {
       if (this.isStopping()) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      // Discovery can see the same original again in this lease. An executor
+      // that has already joined on a fault cannot admit the next entry here.
+      if (scopedBackupDeletionFaulted(operationId)) {
+        return { status: "partial", logicalBytes: bytes, reason: "backup-delete-producer-joined" };
+      }
       const target = entries[progress.next];
       await checkParents(target);
       const info = await lstat(target.file, { bigint: true });
@@ -390,21 +419,39 @@ export class RuntimeUpdateBackupRetention {
         throw new Error("backup-entry-changed");
       }
       if (target.directory && (await readdir(target.file)).length) throw new Error("backup-directory-not-empty");
-      progress.intent = { next: progress.next }; this.#save(operationId, progress);
+      progress.intent = { next: progress.next };
+      await this.#save(operationId, progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
-      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
-      bytes += target.directory ? 0 : Number(target.size); used++;
-      progress.logicalBytes = (progress.logicalBytes ?? 0) + (target.directory ? 0 : Number(target.size));
-      progress.next++; progress.intent = null; this.#save(operationId, progress);
+      if (this.isStopping()) {
+        progress.intent = null;
+        await this.#save(operationId, progress);
+        return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      }
+      try {
+        await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
+      } catch (error) {
+        acknowledgeScopedBackupDeletionFault(operationId, error);
+        const unresolved = await observeIntent(target);
+        if (unresolved) return unresolved;
+        recoveredReply = true;
+        break;
+      }
+      await confirmRemoval(target);
+      used++;
     }
-    if (progress.next < entries.length) return { status: "partial", logicalBytes: bytes };
+    if (progress.next < entries.length) return { status: "partial", logicalBytes: bytes,
+      ...(recoveredReply ? { reason: "backup-delete-absence-confirmed" } : {}) };
     progress.complete = true;
     progress.receipt = { sourceId: binding.sourceId, proofDigest: binding.proofDigest, entries: entries.length,
       logicalBytes: progress.logicalBytes ?? 0, root: binding.root };
     delete progress.proof; // Completed child keeps its bound receipt, not a second full file inventory.
-    this.#save(operationId, progress);
-    await this.#inventory();
+    await this.#save(operationId, progress);
+    try { await this.#inventory(); }
+    catch {
+      // The completed original is authoritative even when the next census fails.
+      this.#last = { ...this.#last, state: "deferred", reason: "backup-census-unavailable", limitMet: false };
+    }
     return { status: "removed", logicalBytes: bytes };
   }
 
@@ -413,16 +460,21 @@ export class RuntimeUpdateBackupRetention {
     let result;
     try { result = await this.#effect(input, reconcile); return result; }
     catch (error) {
-      this.#last = { ...this.#last, state: "failed", reason: "backup-delete-unconfirmed", limitMet: false };
-      result = { status: "unknown", reason: "backup-delete-unconfirmed" };
+      result = { status: "unknown", reason: "backup-delete-unconfirmed",
+        observation: sqliteContention(error) ? "checkpoint-busy" : "proof-unavailable" };
       acknowledgeScopedBackupDeletionFault(input.operationId, error);
       return result;
     } finally {
+      if (result?.status === "unknown") {
+        this.#last = { ...this.#last, state: "failed", reason: result.reason,
+          observation: result.observation, limitMet: false };
+      }
       this.#last.elapsedMs = performance.now() - started;
       try {
         const logged = this.trace?.recordBestEffort({ commandId: input.operationId, stage: "storage-update-artifact-prune", transport: "server-runtime",
           outcome: result?.status === "unknown" ? "unknown" : "succeeded", observedAtMs: Date.now(), monotonicDurationMs: this.#last.elapsedMs,
-          metadata: { logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
+           metadata: { logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
+             ...(result?.observation ? { observation: result.observation } : {}),
             reconciliation: reconcile, artifactClass: input.binding?.evidenceDigest ? 0 : input.candidate.id.includes(":installer:") ? 1 : 2 } });
         logged?.catch?.(() => {});
       } catch { /* Diagnostic only; never repeat/change the owning effect. */ }

@@ -216,6 +216,10 @@ export function executeScopedBackupDeletion(source, executable, environment, ope
   return executeScopedRetirement("backup", source, executable, environment, validate, null, { operationId, entry });
 }
 
+export function scopedBackupDeletionFaulted(operationId) {
+  return scopes.getStore()?.failedKeys.has(backupDeletionKey(operationId)) === true;
+}
+
 export function acknowledgeScopedBackupDeletionFault(operationId, error) {
   const scope = scopes.getStore();
   const key = backupDeletionKey(operationId);

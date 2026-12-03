@@ -862,6 +862,11 @@ Unknown deletion is never repeated: same-child absence readback under unchanged
 parents may advance; an existing/replaced entry remains UNKNOWN. Partial batches
 continue only their not-yet-admitted entries. Errors never imply a successful cap,
 and neither ancestry checks nor hashing claim an atomic filesystem snapshot.
+When the native deletion joins with a lost reply, the owner may confirm absence
+and save progress immediately. A faulted producer cannot admit the next entry
+within that scope. SQLite contention retries the original progress checkpoint
+without retrying deletion. A failed follow-up census cannot undo an already
+committed deletion receipt.
 
 
 `restart-package` is an authenticated local action on the existing restart
