@@ -3420,8 +3420,8 @@ function mergeNewestHistory(previous, newest) {
 
 // Keep the loaded ranges in history order. Pagination walks back from the
 // newest range, so an older retained page cannot hide a gap in front of it.
-function refreshHistoryRanges(previous, history, messages) {
-  const ranges = previous.filter(range => range.start < history.start);
+function refreshHistoryRanges(previous, history, messages, { replace = false } = {}) {
+  const ranges = replace ? [] : previous.filter(range => range.start < history.start);
   const older = ranges.at(-1);
   if (older && older.end >= history.start) {
     ranges[ranges.length - 1] = { ...older, end: history.end,
@@ -3657,8 +3657,8 @@ function applyOpened(result, {
     // Use the canonical order rather than appending the restored turn.
     const replacesProvisional = provisionalRange && history.recoveryDeferred !== true
       && provisionalRange.start < history.end && provisionalRange.end >= history.start;
-    const retainRanges = !(replacesProvisional || result.focusedTurn && !exactNavigation?.turnTarget);
-    const ranges = refreshHistoryRanges(retainRanges ? previousPage?.ranges ?? [] : [], history, newest);
+    const priorRanges = result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [];
+    const ranges = refreshHistoryRanges(priorRanges, history, newest, { replace: replacesProvisional });
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
