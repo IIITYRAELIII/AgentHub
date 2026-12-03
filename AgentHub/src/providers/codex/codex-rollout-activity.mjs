@@ -1448,9 +1448,68 @@ export function parseCodexRolloutRunning(text) {
   return parseCodexRolloutActivity(text).running;
 }
 
+function completedCodexFinalItem(entry) {
+  const payload = entry?.type === "event_msg" ? entry.payload : null;
+  const item = payload?.type === "item_completed" ? payload.item : null;
+  return item?.type === "AgentMessage" && item.phase === "final_answer" ? item : null;
+}
+
+function isEmptyCodexTextItem(content, type) {
+  return Array.isArray(content) && content.length > 0
+    && content.every((part) => part?.type === type && part.text === "");
+}
+
+function codexRecordMayGenerateAttachments(entry) {
+  const payload = entry?.payload;
+  if (entry?.type === "turn_context" || entry?.type === "token_usage_record") return false;
+  if (entry?.type === "event_msg") {
+    if (["token_count", "thread_settings_applied"].includes(payload?.type)) return false;
+    return payload?.type !== "item_completed"
+      || !["UserMessage", "AgentMessage", "Reasoning", "Plan"].includes(payload.item?.type);
+  }
+  if (entry?.type !== "response_item") return true;
+  if (payload?.type === "reasoning") return false;
+  if (payload?.type !== "message") return true;
+  if (["user", "system", "developer"].includes(payload.role)) return false;
+  return !isEmptyCodexTextItem(payload.content, "output_text");
+}
+
+function codexEmptyFinalProof(lines, terminalIndex, threadId, turnId, maximumLineBytes) {
+  let sawEmptyFinal = false;
+  let mayHaveAttachments = false;
+  for (let index = terminalIndex - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.length || line.length > maximumLineBytes) return null;
+    let entry;
+    try { entry = JSON.parse(line.toString("utf8")); } catch { return null; }
+    const payload = entry?.payload;
+    if (entry?.type === "event_msg") {
+      if (payload?.type === "task_started") {
+        return payload.turn_id === turnId && sawEmptyFinal ? { mayHaveAttachments } : null;
+      }
+      if (payload?.type === "task_complete" || payload?.type === "turn_aborted") return null;
+      const item = completedCodexFinalItem(entry);
+      if (item) {
+        if (payload.thread_id !== threadId || payload.turn_id !== turnId
+          || !isEmptyCodexTextItem(item.content, "Text")) return null;
+        sawEmptyFinal = true;
+      }
+      if (payload?.type === "agent_message" && codexAssistantResponseProjection(payload.message).text.trim()
+        && !["commentary", "partial_answer"].includes(payload.phase)) return null;
+    } else if (entry?.type === "response_item" && payload?.type === "message"
+      && payload.role === "assistant" && payload.phase === "final_answer"
+      && !isEmptyCodexTextItem(payload.content, "output_text")) return null;
+    mayHaveAttachments ||= codexRecordMayGenerateAttachments(entry);
+  }
+  return null;
+}
+
+// A null result is positive evidence of an empty final. An empty string leaves
+// the answer unresolved and allows the caller to recover late provider output.
 export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId, {
   tailBytes = CODEX_ROLLOUT_TAIL_BYTES,
   maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
+  onEmptyFinalProof,
 } = {}) {
   if (!rolloutPath || !threadId || !turnId) return "";
   const handle = await open(rolloutPath, "r");
@@ -1475,14 +1534,43 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
     const lines = completeJsonlLines(tail.subarray(0, read), {
       startsAtZero: start === 0 || preceding[0] === 0x0a,
     });
+    let sawLaterFinal = false;
+    let sawLaterAttachment = false;
+    let sawUnscopedLaterAttachment = read < tail.length || (read > 0 && tail[read - 1] !== 0x0a);
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index];
-      if (!line.length || line.length > maximumLineBytes) continue;
+      if (!line.length) continue;
+      if (line.length > maximumLineBytes) {
+        sawUnscopedLaterAttachment = true;
+        continue;
+      }
       let entry;
-      try { entry = JSON.parse(line.toString("utf8")); } catch { continue; }
+      try { entry = JSON.parse(line.toString("utf8")); } catch {
+        sawUnscopedLaterAttachment = true;
+        continue;
+      }
       if (entry?.type !== "event_msg" || entry.payload?.type !== "task_complete"
-        || entry.payload?.turn_id !== turnId) continue;
+        || entry.payload?.turn_id !== turnId) {
+        const owner = codexEntryTurnId(entry);
+        if (owner === turnId && completedCodexFinalItem(entry)) sawLaterFinal = true;
+        if (entry?.type === "event_msg" && entry.payload?.type === "task_started") {
+          sawUnscopedLaterAttachment = false;
+        } else if (owner === turnId && codexRecordMayGenerateAttachments(entry)) {
+          sawLaterAttachment = true;
+        } else if (!owner && codexRecordMayGenerateAttachments(entry)) {
+          sawUnscopedLaterAttachment = true;
+        }
+        continue;
+      }
       if (entry.payload.error) return "";
+      if (entry.payload.last_agent_message === null && !sawLaterFinal) {
+        const proof = codexEmptyFinalProof(lines, index, threadId, turnId, maximumLineBytes);
+        if (proof) {
+          onEmptyFinalProof?.({ mayHaveAttachments: proof.mayHaveAttachments
+            || sawLaterAttachment || sawUnscopedLaterAttachment });
+          return null;
+        }
+      }
       return codexAssistantResponseProjection(entry.payload.last_agent_message).text.trim();
     }
     return "";

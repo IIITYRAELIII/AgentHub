@@ -317,7 +317,9 @@ export class CodexTaskSnapshotService {
     return { ...snapshot, completed: true, active: false, status: rolloutState.terminalStatus };
   }
 
-  async completedAnswer(run, completedTurnId, eventTurn = null) {
+  async completedAnswer(run, completedTurnId, eventTurn = null, {
+    measure = (_stage, operation) => operation(), onEmptyFinal,
+  } = {}) {
     const turnId = String(completedTurnId ?? "").trim();
     if (!turnId) return "";
     const eventStatus = String(eventTurn?.status ?? "").trim().toLowerCase();
@@ -325,12 +327,12 @@ export class CodexTaskSnapshotService {
     let rolloutPath = "";
     const rolloutAnswer = async ({ includeLatest = false } = {}) => {
       try {
-        rolloutPath ||= await this.#d.knownRolloutPath(run.threadId);
+        rolloutPath ||= await measure("codex-terminal-answer-path", () => this.#d.knownRolloutPath(run.threadId));
         if (!rolloutPath) return "";
         const activity = this.#d.readStoppedTurnRollout && run.turnId === turnId
           && normalizeProviderRunTerminalStatus(eventStatus) === "aborted"
           ? await this.#d.readStoppedTurnRollout(run, turnId, rolloutPath)
-          : await this.#d.readRolloutActivity(rolloutPath);
+          : await measure("codex-terminal-answer-rollout", () => this.#d.readRolloutActivity(rolloutPath));
         return String(
           activity?.finalMessages?.[turnId]
           || (includeLatest ? activity?.latestMessages?.[turnId] : "")
@@ -347,11 +349,19 @@ export class CodexTaskSnapshotService {
     if (eventStatus === "completed" && turnId
       && typeof this.#d.readCompletedTurnAnswer === "function") {
       try {
-        rolloutPath = await this.#d.knownRolloutPath(run.threadId);
+        const threadId = run.threadId;
+        rolloutPath = await measure("codex-terminal-answer-path", () => this.#d.knownRolloutPath(threadId));
+        let proof;
         const completed = rolloutPath
-          ? await this.#d.readCompletedTurnAnswer(rolloutPath, run.threadId, turnId)
+          ? await measure("codex-terminal-answer-tail", () => this.#d.readCompletedTurnAnswer(
+              rolloutPath, threadId, turnId, { onEmptyFinalProof: (value) => { proof = value; } },
+            ))
           : "";
         if (completed) return completed;
+        if (completed === null && !codexExplicitFinalTurnAnswer(eventTurn)) {
+          if (proof && run.threadId === threadId && run.turnId === turnId) onEmptyFinal?.(proof);
+          return "";
+        }
       } catch (error) {
         this.#d.logger?.warn?.(
           `Cannot read Codex completed rollout answer ${turnId}: ${error.message}`,
@@ -366,10 +376,10 @@ export class CodexTaskSnapshotService {
       try {
         answer = await rolloutAnswer({ includeLatest: interrupted });
         if (answer) return answer;
-        const result = await this.#d.readThread(run.threadId, {
+        const result = await measure("codex-terminal-answer-thread", () => this.#d.readThread(run.threadId, {
           fresh: true,
           priority: "interactive",
-        });
+        }));
         const completedTurn = (result.thread?.turns ?? [])
           .find((turn) => String(turn?.id ?? "") === turnId);
         answer = codexExplicitFinalTurnAnswer(completedTurn);

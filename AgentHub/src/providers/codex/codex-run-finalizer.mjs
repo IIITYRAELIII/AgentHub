@@ -79,6 +79,7 @@ export class CodexRunFinalizer {
     deliver,
     silent = false,
     description = "финальный ответ Codex",
+    emptyFinalWithoutAttachments = false,
   } = {}) {
     if (await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-finalizer-check-internal",
@@ -127,7 +128,9 @@ export class CodexRunFinalizer {
         metadata: { ...workerTrace.metadata, queueWaitMs, readMs, returnMs },
       });
     } : undefined;
-    const responseAttachments = await measureCodexTerminalPhase(
+    const skipAttachmentProbe = emptyFinalWithoutAttachments && !tracker.imageGenerationCount
+      && !run.generatedImageSources?.length;
+    const responseAttachments = skipAttachmentProbe ? [] : await measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
         foreground: true, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
