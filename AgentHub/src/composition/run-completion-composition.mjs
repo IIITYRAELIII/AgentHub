@@ -56,6 +56,7 @@ export function createRunCompletionComposition({
   changedFilesForRun,
   persistManagedRunHistory,
   resolveCodexTerminalAttachments,
+  readCodexGeneratedImages,
   runtimeStateStore,
   commandTrace = null,
   wakeDeferredInputs = () => {},
@@ -151,6 +152,8 @@ export function createRunCompletionComposition({
     markRunCompleted: (run) => managedRunLifecycle.markCompleted(run),
     completeRun: (run) => managedRunLifecycle.complete(run),
     resolveTerminalAttachments: resolveCodexTerminalAttachments,
+    readGeneratedImages: readCodexGeneratedImages,
+    repairTerminalAttachments: (...args) => turnEndDelivery.reconcileResponseAttachments(...args),
   });
 
   return {

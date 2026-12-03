@@ -323,6 +323,7 @@ export class CodexTaskSnapshotService {
     const eventStatus = String(eventTurn?.status ?? "").trim().toLowerCase();
     const interrupted = eventStatus && eventStatus !== "completed";
     let rolloutPath = "";
+    let triedProviderRollout = false;
     const rolloutAnswer = async ({ includeLatest = false } = {}) => {
       try {
         rolloutPath ||= await this.#d.knownRolloutPath(run.threadId);
@@ -374,6 +375,16 @@ export class CodexTaskSnapshotService {
           .find((turn) => String(turn?.id ?? "") === turnId);
         answer = codexExplicitFinalTurnAnswer(completedTurn);
         if (answer) fallbackAnswer = answer;
+        if (!rolloutPath && !triedProviderRollout && eventStatus === "completed" && this.#d.readCompletedTurnAnswer
+          && result.thread?.id === run.threadId && result.thread.path && run.turnId === turnId) {
+          triedProviderRollout = true;
+          const { id: threadId, path } = result.thread;
+          const exact = await this.#d.readCompletedTurnAnswer(path, threadId, turnId);
+          if (exact) {
+            if (run.threadId === threadId && run.turnId === turnId) run.rolloutPath = path;
+            return exact;
+          }
+        }
       } catch (error) {
         this.#d.logger?.warn?.(
           `Cannot read completed Codex turn ${completedTurnId ?? "unknown"}: ${error.message}`,

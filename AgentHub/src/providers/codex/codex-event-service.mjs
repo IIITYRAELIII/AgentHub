@@ -252,11 +252,15 @@ export class CodexEventService {
       }
     }
     if (run) {
-      // A terminal snapshot can recover an item whose individual notification
-      // was lost. Both observations share the durable question identity.
-      const questionItems = method === "item/completed" ? [params.item]
+      // The terminal snapshot can recover an item whose individual notification was lost.
+      const completedItems = method === "item/completed" ? [params.item]
         : method === "turn/completed" ? params.turn?.items ?? [] : [];
-      for (const item of questionItems) {
+      let generatedImages = false;
+      for (const item of completedItems) {
+        if (item?.type === "imageGeneration" && run.status === "running") {
+          generatedImages = true;
+          d.observeGeneratedImage?.(run, params.threadId, eventTurnId, item, params.completedAtMs);
+        }
         if (item?.type !== "agentMessage" || !item.questions?.length) continue;
         await measureCodexTerminalPhase(
           terminalTrace ? d.commandTrace : null, run, eventTurnId, "codex-terminal-question",
@@ -264,6 +268,9 @@ export class CodexEventService {
             asyncItem: item, threadId: params.threadId, turnId: eventTurnId,
           }, run),
         );
+      }
+      if (generatedImages && method === "turn/completed" && params.turn?.itemsView === "full") {
+        d.confirmGeneratedImages?.(run, params.threadId, params.turn);
       }
     }
     if (method !== "mcpServer/elicitation/request" && [
