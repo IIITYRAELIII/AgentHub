@@ -63,7 +63,7 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   page.setDefaultTimeout(5000);
   await page.addInitScript(() => {
     const key = "agentHub.notifications.v1";
-    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ bank: "prism", volume: 39 }));
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ bank: "prism", volume: 39, sound: false }));
     window.notices = [];
     window.sounds = [];
     window.Notification = class {
@@ -87,7 +87,7 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, localWeb: true });
   const open = () => page.locator('[data-panel-open="settings"]:visible').first().click();
   const switches = page.locator("[data-notice-switch]");
-  const toggle = key => page.locator(`label:has([data-notice-switch="${key}"])`).click();
+  const toggle = key => page.locator(`label:has([data-notice-switch="${key}"]) .switch-track`).click();
   const section = page.locator("[data-notice-section]");
   const volume = section.getByRole("slider");
   const task = initial.tasks[1];
@@ -106,10 +106,21 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   }
   await open();
   assert.equal(await section.evaluate(el => el.previousElementSibling.querySelector("h3").textContent), "Интерфейс");
-  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false, true, true]);
-  assert.equal(await volume.inputValue(), "39");
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false, true]);
+  assert.equal(await volume.inputValue(), "0");
   assert.equal(await section.getByRole("combobox").count(), 0);
   assert.equal(await section.getByRole("button", { name: /Прослушать/ }).count(), 0);
+  const help = section.getByLabel("Что такое системные уведомления");
+  const hint = section.getByRole("tooltip");
+  await help.hover();
+  await hint.waitFor({ state: "visible" });
+  assert.match(await hint.innerText(), /рабочем столе.*вкладка Hub в фоне.*VS Code/u);
+  await volume.hover();
+  await hint.waitFor({ state: "hidden" });
+  await help.focus();
+  await help.press("Enter");
+  assert.equal(await section.locator("details").getAttribute("open"), "");
+  await help.press("Enter");
   const allow = section.getByRole("button", { name: "Разрешить", exact: true });
   await toggle("enabled");
   async function checkCollapsed() {
@@ -123,14 +134,16 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   await open();
   await checkCollapsed();
   await toggle("enabled");
-  assert.equal(await volume.inputValue(), "39");
+  assert.equal(await volume.inputValue(), "0");
+  await volume.focus();
+  await volume.press("ArrowRight");
   await allow.click();
   await allow.waitFor({ state: "hidden" });
   initial.pendingApprovals.push(question("new"));
   final("disabled-by-default", true);
   await publish("question-only");
   await page.waitForFunction(() => window.notices.length === 1);
-  assert.deepEqual(await page.evaluate(() => window.sounds), [["ocean-question", .39]]);
+  assert.deepEqual(await page.evaluate(() => window.sounds), [["ocean-question", .01]]);
   await toggle("interstream");
   await toggle("reply");
   await volume.focus();
@@ -144,25 +157,18 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   assert.equal(await page.evaluate(() => window.notices.length), 1);
   await page.reload();
   await open();
-  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true, true, false]);
+  assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true, false]);
   await allow.click();
   await toggle("system");
-  await toggle("sound");
+  assert.equal(await volume.inputValue(), "1");
+  await volume.focus();
+  await volume.press("Home");
   initial.pendingApprovals = [question("baseline")];
   final("visual-only", true);
   await publish("visual-only");
   await page.waitForFunction(() => window.notices.length === 1);
   assert.deepEqual(await page.evaluate(() => window.sounds), []);
   assert.equal(await page.evaluate(() => window.notices[0][1]), true);
-  await toggle("sound");
-  assert.equal(await volume.inputValue(), "1");
-  await volume.focus();
-  await volume.press("Home");
-  final("enabled-interstream", true);
-  await publish("muted-interstream");
-  await page.waitForFunction(() => window.notices.length === 2);
-  assert.deepEqual(await page.evaluate(() => window.notices.slice(1)), [["Межпоточный ответ · Workspace - Stream B", true]]);
-  assert.deepEqual(await page.evaluate(() => window.sounds), []);
   await toggle("enabled");
   initial.pendingApprovals.push(question("master-off"));
   await publish("master-off");
@@ -171,8 +177,8 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   final("direct-off", false);
   initial.pendingApprovals.push(question("master-on"));
   await publish("master-on");
-  await page.waitForFunction(() => window.notices.length >= 3);
-  assert.deepEqual(await page.evaluate(() => window.notices.slice(1).map(n => n[0])), [
+  await page.waitForFunction(() => window.notices.length >= 2);
+  assert.deepEqual(await page.evaluate(() => window.notices.map(n => n[0])), [
     "Межпоточный ответ · Workspace - Stream B", "Вопрос агента · Workspace - Stream A",
   ]);
   assert.deepEqual(errors, []);

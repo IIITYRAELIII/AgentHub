@@ -1077,7 +1077,7 @@ Client preferences enable notifications, direct replies and questions by default
 Interstream-only finals are opt-in. Pending question identities and exact finals
 are observed even while disabled, so changing preferences does not replay them.
 Ocean supplies a distinct sound for each event, including for profiles with a
-previously saved sound set. Sound and system notices can be toggled independently.
+previously saved sound set. Volume controls sound independently of the system notification switch.
 While notifications are disabled, the settings card shows only its master
 switch. Re-enabling restores the controls with their saved values.
 See [ADR-HUB-634](../decisions/ADR-HUB-634-notification-settings.md). Volume zero mutes the browser

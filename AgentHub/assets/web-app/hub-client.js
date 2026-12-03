@@ -252,12 +252,12 @@ const noticePreferences = window.AgentHubAnswerNotifications.preferences();
 const noticeSection = document.querySelector("[data-notice-section]");
 const volumeInput = noticeSection.querySelector("[data-notice-volume]");
 const volumeLevel = noticeSection.querySelector("[data-notice-level]");
-function renderNoticeVolume(volume, soundEnabled) {
+function renderNoticeVolume(volume) {
   volumeInput.value = String(volume);
   volumeLevel.value = volume + "%";
   volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
   for (const sound of noticeSection.querySelectorAll("[data-answer-notification-sound]")) {
-    sound.volume = soundEnabled ? volume / 100 : 0;
+    sound.volume = volume / 100;
   }
 }
 function renderNoticeSettings() {
@@ -266,7 +266,7 @@ function renderNoticeSettings() {
   for (const toggle of noticeSection.querySelectorAll("[data-notice-switch]")) {
     toggle.checked = settings[toggle.dataset.noticeSwitch];
   }
-  renderNoticeVolume(settings.volume, settings.sound);
+  renderNoticeVolume(settings.volume);
 }
 renderNoticeSettings();
 syncAnswerPermission();
@@ -277,7 +277,7 @@ noticeSection.addEventListener("change", ({ target }) => {
 });
 volumeInput.addEventListener("input", () => {
   noticePreferences.update("volume", volumeInput.valueAsNumber);
-  renderNoticeVolume(volumeInput.valueAsNumber, noticePreferences.get().sound);
+  renderNoticeVolume(volumeInput.valueAsNumber);
 });
 window.addEventListener("storage", event => {
   if (event.key === window.AgentHubAnswerNotifications.storageKey || event.key === null) {
@@ -292,7 +292,7 @@ permissionButton?.addEventListener("click", async () => {
 });
 const chimeAttempts = new WeakMap();
 async function playAnswerSound(kind, settings) {
-  if (!settings.sound || !settings.volume) return false;
+  if (!settings.volume) return false;
   const sound = noticeSection.querySelector(`[data-answer-notification-sound="ocean-${kind}"]`);
   if (!sound) return false;
   let deadline;
@@ -331,7 +331,7 @@ const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
       const started = await playing;
       const current = noticePreferences.get();
       if (!current.enabled || !current[kind] || !current.system) return;
-      try { new notifications(label, { silent: started || !current.sound || current.volume === 0, tag: key }); }
+      try { new notifications(label, { silent: started || current.volume === 0, tag: key }); }
       catch { agentHub.toast(label); }
     } else agentHub.toast(label);
   },

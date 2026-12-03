@@ -10748,6 +10748,11 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   display: none;
 }
 
+.notice-system-setting details:hover::details-content,
+.notice-system-setting details:focus-within::details-content {
+  content-visibility: visible;
+}
+
 .notice-volume {
   grid-template-columns: auto minmax(0, 1fr) 4ch;
 }

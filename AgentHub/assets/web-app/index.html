@@ -2098,16 +2098,17 @@
             <span class="switch-text">О межпоточном ответе</span>
             <span class="switch-track" aria-hidden="true"></span>
           </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="sound" checked>
-            <span class="switch-text">Звук</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="system" checked>
-            <span class="switch-text">Системные уведомления</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
+          <div class="workspace-task-workflow-setting notice-system-setting">
+            <label class="setting-switch workspace-task-workflow-switch">
+              <input type="checkbox" data-notice-switch="system" aria-describedby="notice-system-hint" checked>
+              <span class="switch-text">Системные уведомления</span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <details class="workspace-task-workflow-help-popover">
+              <summary class="workspace-task-workflow-help" aria-label="Что такое системные уведомления" aria-describedby="notice-system-hint">?</summary>
+              <div id="notice-system-hint" class="workspace-task-workflow-tooltip" role="tooltip">Показывать уведомления о выбранных событиях на рабочем столе, даже когда вкладка Hub в фоне. В VS Code уведомления появляются в окне редактора.</div>
+            </details>
+          </div>
           <label class="setting-row notice-volume">
             <span class="setting-name">Громкость</span>
             <input type="range" min="0" max="100" value="65" data-notice-volume>
