@@ -1260,7 +1260,6 @@ async function activateCommonPreRelease(f, requestId) {
   const preview = await runtimeMaintenance("prerelease-worktree-migrate", input);
   const result = await runtimeMaintenance("prerelease-worktree-migrate", { ...input, expectedDigest: preview.digest });
   assert.equal(result.phase, "succeeded");
-  return result;
 }
 
 test("ordinary Accept rechecks a retained migration pin before Task CAS", async t => {
@@ -1273,11 +1272,11 @@ test("ordinary Accept rechecks a retained migration pin before Task CAS", async 
   });
   const first = await f.testedTask("First", "shared.txt", "retained\n");
   await accept(first, "accept-before-migration");
-  const { retainedRef, plan } = await activateCommonPreRelease(f, "retained-migration");
+  await activateCommonPreRelease(f, "retained-migration");
   const before = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
   const manifest = JSON.parse(await readFile(before.manifestFile, "utf8"));
   assert.equal(manifest.retainedReleasePaths, undefined);
-  assert.equal(manifest.worktreeMigration.retainedRef, retainedRef);
+  const { retainedRef, head: migrationHead } = manifest.worktreeMigration;
   const checkpoint = await readFile(before.checkpointFile);
   const result = task => f.taskBoard.task(task.id).gitReferences[0].resultCommit;
   const next = await f.testedTask("Next", "shared.txt", "retained\nnew edit\n",
@@ -1285,15 +1284,19 @@ test("ordinary Accept rechecks a retained migration pin before Task CAS", async 
 
   const prepare = f.releaseGitWorkspaces.prepareCandidate.bind(f.releaseGitWorkspaces);
   let promoted = false;
-  f.releaseGitWorkspaces.prepareCandidate = input => prepare({ ...input,
-    commitPrepared: async (...args) => {
-      assert.equal(await git(before.releaseRoot, "rev-parse", "PreRelease"), args[0].preReleaseHead);
-      promoted = true;
-      await git(before.releaseRoot, "update-ref", retainedRef, result(next), plan.head);
-      try { return await input.commitPrepared(...args); }
-      finally { await git(before.releaseRoot, "update-ref", retainedRef, plan.head, result(next)); }
-    },
-  });
+  let commitPrepared;
+  const moveMigrationPin = async (prepared, ...args) => {
+    assert.equal(await git(before.releaseRoot, "rev-parse", "PreRelease"), prepared.preReleaseHead);
+    promoted = true;
+    await git(before.releaseRoot, "update-ref", retainedRef, result(next), migrationHead);
+    try { return await commitPrepared(prepared, ...args); }
+    finally { await git(before.releaseRoot, "update-ref", retainedRef, migrationHead, result(next)); }
+  };
+  f.releaseGitWorkspaces.prepareCandidate = input => {
+    if (input.commitPrepared === moveMigrationPin) return prepare(input);
+    commitPrepared = input.commitPrepared;
+    return prepare({ ...input, commitPrepared: moveMigrationPin });
+  };
   await assert.rejects(accept(next, "accept-with-moved-migration"), /Migrated PreRelease pin changed/u);
   assert.equal(promoted, true);
   assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
