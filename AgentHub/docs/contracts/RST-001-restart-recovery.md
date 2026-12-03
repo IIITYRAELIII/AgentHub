@@ -972,11 +972,12 @@ security context are explicit v1 bounds; other layouts/authority refuse.
 
 ### Autonomous explicitly requested recipient update (ADR-HUB-467)
 
-The common recipient entry permanently offers "Дождаться текущих ходов"
+The common recipient entry offers "Дождаться ходов, если Hub умеет ждать"
 (`--mode wait`) and "Завершить все ходы" (`--mode force`). The selected mode is
-part of the immutable request and maintenance binding through independent
-worker dispatch. There is no version-specific wrapper or implicit wait-to-force
-transition. Without an explicit CLI mode an interactive entry offers both
+part of the immutable request through independent worker dispatch. The
+maintenance binding retains both requested and effective modes when an
+unsupported predecessor requires the selected-runtime force path. Without an
+explicit CLI mode an interactive entry offers both
 buttons; cancellation and noninteractive missing choice admit no dispatch.
 
 Wait requires a live authenticated selected runtime with fenced drain. With
@@ -987,10 +988,23 @@ admissions and commits the same original's stopping phase in one synchronous
 idle decision. An earlier admission keeps the original waiting. Admission
 after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
-queue. Protocol 1 originals keep their original fenced wait behavior so an
-older installer and a newer runtime can still interoperate. Unknown activity,
-changed identity or unavailable fenced drain refuses before native retirement,
-preserving the live old Hub. Explicit force is still a separate choice.
+queue on protocol 2. The verified published 2.1.31 build 29931213 also supports
+wait via its protocol 1 journal fence. Its waiting original closes admission
+to new turns and leaves input in the durable queue. The installer observes the
+same Ready process and original with admission closed and no active, unknown
+or pending work, then commits stopping at the observed revision before native
+retirement. A joined refusal releases that original. This predecessor path
+is defined in ADR-HUB-639. A verified calendar runtime predating the wait
+protocol, or the exact live authenticated runtime explicitly lacking the
+capability in its health response, uses the existing selected-runtime force
+path. It records why it cannot wait before native stop. Ambiguous identity,
+malformed capability and unknown activity during an admitted wait refuse before
+native retirement. Once wait is negotiated there is no escalation.
+Calendar eligibility requires a valid date. In force mode a joined refusal
+before the first native stop keeps the original process selection and settles
+only that operation by CAS. This also covers a lost reply after the retiring
+checkpoint commits. An unconfirmed settlement leaves the original for
+readback. Neither outcome enters process retirement again.
 See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation
