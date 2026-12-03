@@ -272,14 +272,15 @@ to truncate or infer an annotation source.
   Ordinary user messages keep the existing height-based disclosure and
   authorship still comes from the canonical projection (ADR-HUB-535).
 
-- Copying a selected ordered list inside one message preserves its visible
-  ordinals in plain text, including a non-one start, selected item values,
-  nesting and selected line breaks. Partial selection includes only the selected
-  item text and retains its source ordinal. Ctrl+C and the message selection
-  menu share this clipboard projection. Quote source offsets/hashes and the
-  whole-message Markdown copy remain unchanged. Editable controls, selections
-  outside messages and plain text without ordered items keep native copying;
-  this introduces no keyboard shortcut or general clipboard interception.
+- Copying selected whole items of an ordered list inside one message preserves
+  their source ordinals, including a non-one start, explicit item values and
+  nesting. A fragment inside an item includes only its selected content and has
+  no list marker in plain text or HTML. Partial edges of a multi-item selection
+  follow the same rule. Selected spaces and line breaks stay intact. Ctrl+C and
+  the message selection menu share the plain-text projection. Quote source
+  offsets/hashes and the whole-message Markdown copy remain unchanged. Editable
+  controls, selections outside messages and plain text without ordered items
+  keep native copying (ADR-HUB-621).
 
 A message, live-answer or queue update in one supplementary visible Stream
 refreshes that column without replacing the other current columns. Their scroll,

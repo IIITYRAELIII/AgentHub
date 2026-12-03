@@ -1270,7 +1270,11 @@ html[data-view="chat"][data-surface][data-theme] {
 .msg-reasoning ul,
 .msg-reasoning ol {
   margin: 12px 0;
-  padding-left: 18px;
+}
+
+.msg-body ol,
+.msg-reasoning ol {
+  padding-left: 2.25em;
 }
 
 .msg-body ul,
