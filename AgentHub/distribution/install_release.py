@@ -1333,19 +1333,47 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
     panel_proofs = {}
+    exited_panels = {}
     started = time.monotonic(); deadline = started + 45
     metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0,
                    nativeStopAttempted=False)
     def budget():
         if time.monotonic() >= deadline:
             raise RuntimeError("Selected process retirement did not converge")
+    def observe_panel_exit(pid):
+        proof = panel_proofs.get(pid)
+        if proof is None:
+            return
+        handle, identity, _ = proof
+        try:
+            exited = process_exited(handle)
+        except OSError as error:
+            raise RetirementScopeChanged("Independent native panel exit is unproved") from error
+        if exited:
+            exited_panels.setdefault(pid, set()).add(int(identity["created"])//10)
+            k.CloseHandle(handle)
+            del panel_proofs[pid]
+    def is_exited_panel(pid, row):
+        if pid not in exited_panels:
+            return False
+        try:
+            return int(row.get("Created") or 0)//10 in exited_panels[pid]
+        except (TypeError, ValueError):
+            return False
     def snapshot():
         budget(); before = time.monotonic()
         try:
             rows = {int(row["ProcessId"]): row for row in process_snapshot()}
+            for pid in list(panel_proofs):
+                observe_panel_exit(pid)
             hosts = set()
             panels = set()
             for pid, row in rows.items():
+                # WMI can repeat an old row after the native object has exited.
+                # Only this exact birth is excluded if Windows reuses its PID.
+                if is_exited_panel(pid, row):
+                    panels.add(pid)
+                    continue
                 image = row.get("ExecutablePath")
                 if not image or Path(image).resolve() != root/"AgentHub.RuntimeHost.exe":
                     continue
@@ -1354,15 +1382,6 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     if same_pid and int(row["Created"])//10 != int(expected_host["created"])//10:
                         raise RetirementScopeChanged("Selected native Host changed before retirement")
                     previous_panel = panel_proofs.get(pid)
-                    if previous_panel and process_exited(previous_panel[0]):
-                        # The retained native object, not absence from WMI,
-                        # allows a stale row for a closed panel to be ignored.
-                        k.CloseHandle(previous_panel[0])
-                        del panel_proofs[pid]
-                        if int(row["Created"])//10 == int(previous_panel[1]["created"])//10:
-                            panels.add(pid)
-                            continue
-                        previous_panel = None
                     args = command_arguments(row["CommandLine"]) if row.get("CommandLine") else []
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     raise RetirementScopeChanged("Native Host identity is unavailable") from error
@@ -1372,6 +1391,10 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
                         raise RetirementScopeChanged("Independent native panel ownership is unproved") from error
                     if proof is None:
+                        observe_panel_exit(pid)
+                        if is_exited_panel(pid, row):
+                            panels.add(pid)
+                            continue
                         raise RetirementScopeChanged("Independent native panel ownership is unproved")
                     if previous_panel:
                         k.CloseHandle(proof[0])
@@ -1386,14 +1409,10 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                 hosts.add(pid)
             if len(hosts) > 1:
                 raise RetirementScopeChanged("Multiple native Hosts match the selected installation")
-            for pid, (handle, _, _) in panel_proofs.items():
-                if pid not in panels:
-                    try:
-                        exited = process_exited(handle)
-                    except OSError as error:
-                        raise RetirementScopeChanged("Independent native panel exit is unproved") from error
-                    if not exited:
-                        raise RetirementScopeChanged("Independent native panel disappeared from process discovery")
+            for pid in panel_proofs.keys() - panels:
+                observe_panel_exit(pid)
+                if pid in panel_proofs:
+                    raise RetirementScopeChanged("Independent native panel disappeared from process discovery")
             return rows, panels
         finally:
             metrics["snapshotCalls"] += 1

@@ -672,7 +672,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
         for scenario in ("panel", "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
                          "missing-child", "lost-evidence", "unreadable-owner", "changed-birth", "wrong-parent",
                          "in-job", "reused-selected-pid", "missing-panel-fresh", "missing-image-fresh",
-                         "new-panel-child-fresh", "closed-panel-fresh", "closed-panel-stale-row"):
+                         "new-panel-child-fresh", "closed-panel-fresh", "closed-panel-stale-row",
+                         "closed-panel-reused-pid"):
             with self.subTest(scenario=scenario):
                 hub = row(101, 0, host_image)
                 hub_node = row(102, 101, node_image, root/"agent-hub-main.mjs")
@@ -701,15 +702,17 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     nonlocal snapshot_count
                     snapshot_count += 1
                     if snapshot_count == 2:
-                        if scenario in ("closed-panel-fresh", "closed-panel-stale-row"):
+                        if scenario.startswith("closed-panel"):
                             live.difference_update({103, 104, 105})
-                            if scenario == "closed-panel-stale-row":
-                                return [rows[pid] for pid in live] + [panel]
                         if scenario == "new-panel-child-fresh":
                             rows[107] = row(107, 103, node_image, entry)
                             live.remove(104)
                             live.add(107)
                     observed = {pid: rows[pid] for pid in live}
+                    if scenario == "closed-panel-stale-row" and snapshot_count in (2, 3):
+                        observed[103] = panel
+                    if scenario == "closed-panel-reused-pid" and snapshot_count == 2:
+                        observed[103] = dict(row(103, 0, host_image), Created="40000")
                     if snapshot_count > 1:
                         if scenario == "lost-evidence":
                             observed.pop(104, None)
