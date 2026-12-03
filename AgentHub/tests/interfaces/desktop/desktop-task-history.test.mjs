@@ -756,7 +756,7 @@ test("desktop history replaces an enriched App Server source occurrence", () => 
   assert.deepEqual(users[0].origin, { streamId: "desktop-owner" });
 });
 
-test("manual DashBot history settles older completed turns after the first page without projecting the active one", async (t) => {
+test("the first DashBot click shows the bounded history while older turns are still loading", { timeout: 20_000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-history-"));
   const rolloutPath = path.join(directory, "rollout.jsonl");
   const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
@@ -801,6 +801,7 @@ test("manual DashBot history settles older completed turns after the first page 
   const reads = [];
   const releaseOlder = Promise.withResolvers();
   const startedOlder = Promise.withResolvers();
+  const importedOlder = Promise.withResolvers();
   const { desktopTaskHistory, calls } = fixture({
     entries: [binding],
     backgroundVisibility: () => ({ thread: ref => ref.threadId === "thread-1" }),
@@ -811,7 +812,9 @@ test("manual DashBot history settles older completed turns after the first page 
         startedOlder.resolve();
         await releaseOlder.promise;
       }
-      return view.readHistory(target, options);
+      const result = await view.readHistory(target, options);
+      if (options.fullHistory) importedOlder.resolve();
+      return result;
     },
     latestMessage: () => ({ turnId: "turn-live", text: "Live answer", updatedAt: "2026-07-30T11:00:00Z" }),
   });
@@ -819,21 +822,41 @@ test("manual DashBot history settles older completed turns after the first page 
   const cold = await desktopTaskHistory({ ...query, coldHistory: true });
   assert.equal(cold.total, 0);
   assert.deepEqual(reads, []);
-  const first = await desktopTaskHistory(query);
-  assert.deepEqual(first.items.map(turn => turn.id), ["second-done"]);
-  assert.deepEqual(reads, [false]);
-  const settling = desktopTaskHistory({ ...query, refreshSource: true, preferLocalHistory: true });
+  const followup = { ...query, refreshSource: true, preferLocalHistory: true };
+  const settling = desktopTaskHistory({ ...followup, knownVersion: cold.version });
+  let first;
   try {
-    await Promise.race([
-      startedOlder.promise,
-      settling.then(() => assert.fail("History finished before requesting the older rollout")),
+    first = await Promise.race([
+      settling,
+      // The response must settle while the full reader is still held.
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error("Page is waiting on the older rollout")), 5_000);
+        settling.then(() => clearTimeout(timer), () => clearTimeout(timer));
+      }),
     ]);
+    assert.deepEqual(first.items.map(turn => turn.id), ["second-done"]);
+    assert.equal(first.total, 1);
+    assert.equal(first.sourceFresh, false);
+    assert.ok(first.sourceRefreshId);
+    await startedOlder.promise;
+    assert.deepEqual(reads, [false, true]);
     assert.deepEqual(store.history(binding).map(turn => turn.id).sort(), ["second-done", "turn-live"]);
+    const pending = await desktopTaskHistory({
+      ...followup, knownVersion: first.version, sourceRefreshId: first.sourceRefreshId,
+    });
+    assert.equal(pending.notModified, true);
+    assert.equal(pending.sourceFresh, false);
+    assert.equal(pending.sourceRefreshId, first.sourceRefreshId);
   } finally {
     releaseOlder.resolve();
   }
-  const page = await settling;
+  await importedOlder.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  const page = await desktopTaskHistory({
+    ...followup, knownVersion: first.version, sourceRefreshId: first.sourceRefreshId,
+  });
   assert.deepEqual(reads, [false, true]);
+  assert.equal(page.sourceFresh, true);
   assert.equal(calls.merged, null);
   assert.equal(page.total, 2);
   assert.deepEqual(page.items.map(turn => turn.id), ["second-done"]);

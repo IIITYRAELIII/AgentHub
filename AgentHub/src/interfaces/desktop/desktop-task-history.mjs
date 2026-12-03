@@ -780,14 +780,16 @@ export function createDesktopTaskHistoryFactory({
     // The client settles the source after the initial page paints. A retained
     // page also sends its known version. Only those reads need the older rollout.
     const fullHistory = completedOnly && params.before == null && !deferProviderRefresh
+      && !params.focusTurnId && !repairSubagentTurnIds.length
       && (params.refreshSource === true || Boolean(params.knownVersion));
-    const preferLocal = !completedOnly && params.refreshSource === true && params.preferLocalHistory === true
+    const preferLocal = (fullHistory || (params.refreshSource === true && params.preferLocalHistory === true))
       && params.before == null && !params.focusTurnId && !repairSubagentTurnIds.length
       && typeof historyReader.refresh === "function";
     const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
     const refreshBeforePage = preferLocal ? refreshes.get(refreshKey) : null;
     const refreshWasSettled = refreshBeforePage && !refreshBeforePage.operation;
-    const requestedRefreshResult = settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
+    const requestedRefreshResult = fullHistory && !refreshBeforePage?.fullHistory
+      ? null : settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
     const readLocalPage = () => typeof historyReader.readPage === "function"
       ? measure("history-local-read", () => historyReader.readPage(threadBindings, {
         timing,
@@ -798,7 +800,13 @@ export function createDesktopTaskHistoryFactory({
       }))
       : null;
     let pagedHistory = preferLocal || completedOnly ? await readLocalPage() : null;
-    const replyFromLocalPage = preferLocal && Boolean(pagedHistory?.items.length);
+    // Import the bounded tail before deferring the older prefix. The local
+    // index can be empty or contain only previously visited turns.
+    if (preferLocal && fullHistory && !refreshBeforePage?.fullHistory) {
+      await measure("history-provider-refresh", () => scheduleRefresh(currentThreadBinding));
+      pagedHistory = await readLocalPage();
+    }
+    const replyFromLocalPage = preferLocal && (fullHistory || Boolean(pagedHistory?.items.length));
     if (!replyFromLocalPage) {
       const loadCompletedHistory = completedOnly && !pagedHistory?.items.length
         && !deferProviderRefresh && params.before == null;
@@ -845,7 +853,7 @@ export function createDesktopTaskHistoryFactory({
       );
       threadHistory = await visibleProviderHistory(threadBinding.provider, threadHistory,
         (turn) => noteLegacyProbe(threadBinding, turn));
-      if (currentThread && !deferProviderRefresh) scheduleRefresh(threadBinding);
+      if (currentThread && !deferProviderRefresh && !replyFromLocalPage) scheduleRefresh(threadBinding);
       for (const item of threadHistory) {
         if (completedOnly && !completedHistoryTurn(item)) continue;
         history.push(item);
@@ -1037,9 +1045,10 @@ export function createDesktopTaskHistoryFactory({
         sourceFresh = requestedRefreshResult.sourceFresh;
       } else {
         let refresh = refreshes.get(refreshKey);
-        if (!refresh || (refresh === refreshBeforePage && refreshWasSettled)) {
+        if (!refresh || (fullHistory && !refresh.fullHistory) || (refresh === refreshBeforePage && refreshWasSettled)) {
           scheduleRefresh(currentThreadBinding, {
             force: true,
+            fullHistory,
             measureDeferredRefresh: (read) => measure("history-provider-refresh", read),
           });
           refresh = refreshes.get(refreshKey);
@@ -1369,7 +1378,10 @@ export function createDesktopTaskHistoryFactory({
       .digest("base64url")
       .slice(0, HISTORY_VERSION_LENGTH));
     // This request's refresh outcome also matters when its page bytes match.
-    const refreshOutcome = typeof sourceFresh === "boolean" ? { sourceFresh } : {};
+    const refreshOutcome = {
+      ...(typeof sourceFresh === "boolean" ? { sourceFresh } : {}),
+      ...(sourceRefreshId ? { sourceRefreshId } : {}),
+    };
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),
