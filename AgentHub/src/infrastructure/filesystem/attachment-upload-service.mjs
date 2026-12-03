@@ -1,5 +1,5 @@
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, rename, rm, open, link, opendir, stat } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, open, link, lstat, opendir, stat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -10,6 +10,7 @@ import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
 const HASH = /^[a-f0-9]{64}$/u;
 const TOMBSTONE_MS = 7 * 24 * 60 * 60 * 1000;
+const RETIRED_STAGING_PREFIX = ".retired-";
 function failure(message, statusCode = 400, state = null) {
   return Object.assign(new Error(message), { statusCode, ...(state ? { state } : {}) });
 }
@@ -79,17 +80,26 @@ export class AttachmentUploadService {
   #readyVerifications = new Map();
   #pendingCancels = new Map();
   #cleanupPending = null;
+  #retiredStaging = new Set();
+  #reclaimPending = null;
   #readStream;
+  #removeStaging;
+  #renameStaging;
   #timer;
   #cursor = null;
   #closed = false;
 
-  constructor({ attachmentDirectory, limits = attachmentUploadLimits(), now = Date.now, cleanupIntervalMs = 60_000, readStream = createReadStream }) {
+  constructor({
+    attachmentDirectory, limits = attachmentUploadLimits(), now = Date.now, cleanupIntervalMs = 60_000,
+    readStream = createReadStream, removeStaging = rm, renameStaging = rename,
+  }) {
     this.#root = path.resolve(attachmentDirectory);
     this.#staging = path.join(this.#root, ".uploads");
     this.#limits = { ...limits };
     this.#now = now;
     this.#readStream = readStream;
+    this.#removeStaging = removeStaging;
+    this.#renameStaging = renameStaging;
     this.#timer = setInterval(() => {
       if (this.#closed || this.#cleanupPending) return;
       this.#cleanupPending = this.#cleanupNextUser().catch(() => {}).finally(() => { this.#cleanupPending = null; });
@@ -139,21 +149,80 @@ export class AttachmentUploadService {
     await durableWrite(temporary, JSON.stringify(records));
     await measured("storageRename", () => rename(temporary, path.join(directory, "index.json")));
   }
+  #queueStagingReclaim(directory) {
+    this.#retiredStaging.add(directory);
+    this.#startStagingReclaim();
+  }
+
+  #startStagingReclaim() {
+    if (this.#reclaimPending || !this.#retiredStaging.size) return;
+    this.#reclaimPending = observations.exit(async () => {
+      for (const directory of this.#retiredStaging) {
+        try {
+          await this.#removeStaging(directory, { recursive: true, force: true });
+        } catch { /* The existing periodic cleanup will retry the detached directory. */ }
+        this.#retiredStaging.delete(directory);
+      }
+    }).finally(() => {
+      this.#reclaimPending = null;
+      this.#startStagingReclaim();
+    });
+  }
+
+  #retiredStagingPath(user, uploadId) {
+    return path.join(this.#directory(user), RETIRED_STAGING_PREFIX + this.#id(uploadId));
+  }
+
+  async #hasStaging(user, uploadId) {
+    const original = path.join(this.#directory(user), this.#id(uploadId));
+    for (const directory of [this.#retiredStagingPath(user, uploadId), original]) {
+      try {
+        await measured("storageStagingQuota", () => lstat(directory));
+        return true;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    return false;
+  }
+
+  async #detachStaging(user, uploadId, stage) {
+    const original = path.join(this.#directory(user), this.#id(uploadId));
+    const detached = this.#retiredStagingPath(user, uploadId);
+    try {
+      await measured("storageCleanup", () => measured(stage, () => this.#renameStaging(original, detached)));
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    // A retry or new upload only uses the original ID path. The detached path
+    // remains discoverable by the cleanup owner if the process exits here.
+    this.#queueStagingReclaim(detached);
+  }
+
   async #expire(user, records) {
     const now = this.#now();
-    const expired = records.filter((record) => record.status !== "expired" && record.expiresAt <= now);
-    const purged = records.filter((record) => record.status === "expired" && record.tombstoneUntil <= now);
-    if (!expired.length && !purged.length) return records;
-    for (const record of expired) {
-      await measured("storageCleanup", () => rm(path.join(this.#directory(user), this.#id(record.uploadId)), { recursive: true, force: true }));
+    const retained = [];
+    let changed = false;
+    for (let record of records) {
+      if (record.status !== "expired" && record.expiresAt <= now) {
+        await this.#detachStaging(user, record.uploadId, "storageExpiryDetach");
+        const stagingSize = await this.#hasStaging(user, record.uploadId) ? record.size : 0;
+        record = { uploadId: record.uploadId, status: "expired", received: [], expiresAt: record.expiresAt,
+          tombstoneUntil: now + TOMBSTONE_MS, ...(stagingSize > 0 ? { stagingSize } : {}) };
+        changed = true;
+      } else if (record.stagingSize > 0 && !await this.#hasStaging(user, record.uploadId)) {
+        const { stagingSize, ...cleared } = record;
+        record = cleared;
+        changed = true;
+      }
+      if (record.status === "expired" && record.tombstoneUntil <= now && !(record.stagingSize > 0)) {
+        changed = true;
+      } else {
+        retained.push(record);
+      }
     }
-    const retained = records.filter((record) => record.expiresAt > now || record.status === "expired" && record.tombstoneUntil > now)
-      .map((record) => record.expiresAt > now ? record : {
-        uploadId: record.uploadId, status: "expired", received: [], expiresAt: record.expiresAt,
-        tombstoneUntil: record.tombstoneUntil ?? now + TOMBSTONE_MS,
-      });
-    retained.push(...expired.map((record) => ({ uploadId: record.uploadId, status: "expired", received: [],
-      expiresAt: record.expiresAt, tombstoneUntil: now + TOMBSTONE_MS })));
+    if (!changed) return records;
     await this.#save(user, retained);
     return retained;
   }
@@ -165,11 +234,26 @@ export class AttachmentUploadService {
     const entry = await this.#cursor.read();
     if (!entry) { await this.#cursor.close(); this.#cursor = null; return; }
     if (entry.isDirectory() && HASH.test(entry.name)) {
-      await this.#run(entry.name, async () => this.#expire(entry.name, await this.#load(entry.name)));
+      const user = entry.name;
+      await this.#run(user, async () => {
+        const records = await this.#expire(user, await this.#load(user));
+        const reclaimable = new Set(records.filter((record) => record.status === "ready"
+          || record.stagingSize > 0).map((record) => record.uploadId));
+        const directory = this.#directory(user);
+        for (const child of await readdir(directory, { withFileTypes: true })) {
+          if (!child.isDirectory()) continue;
+          if (child.name.startsWith(RETIRED_STAGING_PREFIX)
+            && UUID.test(child.name.slice(RETIRED_STAGING_PREFIX.length))) {
+            this.#queueStagingReclaim(path.join(directory, child.name));
+          } else if (reclaimable.has(child.name)) {
+            await this.#detachStaging(user, child.name, "storageReadyDetach").catch(() => {});
+          }
+        }
+      });
     }
   }
   #view(record) {
-    const { wholeUpload, ...receipt } = record;
+    const { wholeUpload, stagingSize, ...receipt } = record;
     return { ...this.capabilities(), ...receipt, received: receipt.received.map((part) => ({ ...part })) };
   }
   #target(user, record) {
@@ -244,8 +328,12 @@ export class AttachmentUploadService {
       return { records, record: previous };
     }
     if (attemptedAtMs !== undefined && now >= attemptedAtMs + this.#limits.ttlMs) throw failure("Upload attempt expired", 410, "expired");
-    const active = records.filter((item) => item.status === "uploading" || item.status === "ready");
-    if (active.length >= this.#limits.maxUploads || active.reduce((total, item) => total + item.size, 0) + size > this.#limits.maxTotalBytes) {
+    // Expiration and cancellation release quota after the cleanup owner has
+    // removed both possible staging paths.
+    const reserved = records.filter((item) => item.status === "uploading" || item.status === "ready"
+      || item.stagingSize > 0);
+    if (reserved.length >= this.#limits.maxUploads
+      || reserved.reduce((total, item) => total + (item.stagingSize ?? item.size), 0) + size > this.#limits.maxTotalBytes) {
       throw failure("Upload quota exceeded", 429);
     }
     const record = { uploadId, name, type, size, status: "uploading", received: [], attemptedAtMs,
@@ -277,7 +365,7 @@ export class AttachmentUploadService {
       const temporary = path.join(directory, `single-${randomUUID()}.tmp`);
       await durableWrite(temporary, body);
       record.received = parts;
-      return this.#publishReady(user, records, record, directory, temporary, sha256);
+      return this.#publishReady(user, records, record, temporary, sha256);
     }, timings);
   }
   async status(userId, uploadId, timings = null) {
@@ -370,7 +458,7 @@ export class AttachmentUploadService {
         this.#assertImage(record, prefix);
         await measured("storageSync", () => output.sync());
       } finally { await measured("storageClose", () => output.close()); }
-      return this.#publishReady(user, records, record, directory, temporary, sha256);
+      return this.#publishReady(user, records, record, temporary, sha256);
     }, timings);
   }
 
@@ -380,7 +468,7 @@ export class AttachmentUploadService {
     }
   }
 
-  async #publishReady(user, records, record, directory, temporary, sha256) {
+  async #publishReady(user, records, record, temporary, sha256) {
     const target = this.#target(user, record);
     try { await measured("storagePublish", () => link(temporary, target)); }
     catch (error) {
@@ -390,7 +478,9 @@ export class AttachmentUploadService {
     record.status = "ready"; record.path = target; record.sha256 = sha256;
     delete record.wholeUpload;
     await this.#save(user, records);
-    await measured("storageCleanup", () => rm(directory, { recursive: true, force: true }));
+    // The durable receipt already names the verified hard link. A staging
+    // rename failure must not invalidate it; the sweep still owns cleanup.
+    await this.#detachStaging(user, record.uploadId, "storageReadyDetach").catch(() => {});
     return this.#view(record);
   }
   async cancel(userId, uploadId, timings = null) {
@@ -398,10 +488,11 @@ export class AttachmentUploadService {
     const key = `${user}:${id}`;
     const result = this.#run(user, async () => {
       const { records, record } = await this.#record(user, id);
+      if (await this.#hasStaging(user, id)) record.stagingSize = record.size;
       record.status = "cancelled";
       delete record.path; delete record.sha256;
       await this.#save(user, records);
-      await measured("storageCleanup", () => rm(path.join(this.#directory(user), id), { recursive: true, force: true }));
+      await measured("storageCleanup", () => this.#removeStaging(path.join(this.#directory(user), id), { recursive: true, force: true }));
       return this.#view(record);
     }, timings);
     this.#pendingCancels.set(key, result);
@@ -414,6 +505,7 @@ export class AttachmentUploadService {
     clearInterval(this.#timer);
     this.#closed = true;
     await Promise.allSettled([...this.#queues.values(), ...this.#statusReads, this.#cleanupPending]);
+    while (this.#reclaimPending) await this.#reclaimPending;
     await this.#cursor?.close();
     this.#cursor = null;
   }
