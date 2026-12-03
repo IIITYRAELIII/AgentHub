@@ -7,8 +7,9 @@ const commandTrace = window.AgentHubCommandTrace;
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub500.client.1";
+const clientAssetRevision = "hub637.client.1";
 const documentInstanceId = commandTrace.newId();
+commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
 try {
   previousDocumentInstanceId = String(sessionStorage.getItem("agent-hub-client-document-id") ?? "");
