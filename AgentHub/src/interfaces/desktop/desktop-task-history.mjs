@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
 import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
 import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
@@ -416,6 +417,43 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
+export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
+  const recover = async (identity) => {
+    try {
+      return await turnEndDelivery.restoreMissingHistoryTurn(identity);
+    } catch (error) {
+      warn("Cannot recover missing terminal history", error?.code ?? error?.name);
+    }
+  };
+  return {
+    async readExactHistoryTurn(identity) {
+      const retained = taskSyncStore.historyTurn(identity);
+      if (retained || !identity.requireUnique) return retained;
+      const recovered = await recover(identity);
+      const current = taskSyncStore.historyTurn(identity);
+      if (current || !recovered) return current;
+      // Exact citations can address a durable turn older than the rolling page.
+      // An ambiguous retained turn must still fail closed.
+      return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
+    },
+    async readHistoryPage(references, options) {
+      // Repair before publishing a first-page cursor. An existing cursor still
+      // addresses the same ordered positions on its subsequent page reads.
+      if (options?.before == null) {
+        const repair = async () => {
+          const candidates = taskSyncStore.missingRecentHistoryTurns(references, {
+            maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+          });
+          for (const identity of candidates) await recover(identity);
+        };
+        if (options?.timing) await options.timing.measure("history-missing-turn-recovery", repair);
+        else await repair();
+      }
+      return taskSyncStore.readHistoryPage(references, options);
+    },
+  };
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
@@ -694,18 +732,21 @@ export function createDesktopTaskHistoryFactory({
       const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
       if (matches.length > 1) return result;
       let message = matches[0];
-      // Older rollout history used a synthetic final ID. Only the exact native
-      // completion of this turn can prove the alias. Keep the saved locator as
-      // the response identity so its original three browser checks still apply.
-      if (!message && provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(source.itemId)
-        && turn.completed === true && !turn.active && turn.status === "completed") {
+      // Restoring a missing turn can materialize its native final in place of
+      // the rollout projection used when a quote was selected. In either
+      // direction only the exact completion from this Thread proves the alias.
+      if (!message && provider === "codex" && turn.completed === true && !turn.active && turn.status === "completed") {
+        const rolloutFinal = `${source.turnId}:rollout-agent:final`;
         const finals = messages.filter(candidate => candidate.role === "agent" && candidate.kind !== "subagent"
           && ["final", "final_answer", "finalAnswer"].includes(candidate.phase));
-        if (finals.length !== 1 || finals[0].itemId !== `${source.turnId}:rollout-agent:final`) return result;
+        if (finals.length !== 1) return result;
         const final = finals[0];
+        const nativeId = source.itemId === rolloutFinal ? final.itemId
+          : final.itemId === rolloutFinal ? source.itemId : null;
+        if (!/^msg_[a-z0-9_-]+$/iu.test(nativeId ?? "")) return result;
         const nativeText = await measure("history-annotation-native-final", () =>
           historyReader.readCodexAnnotationSource?.({
-            threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId,
+            threadId: selectedThreadId, turnId: source.turnId, itemId: nativeId,
           }, turn.startedAt));
         if (!nativeText || nativeText !== final.text) return result;
         message = final;
@@ -729,6 +770,7 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        ...(message.itemId !== source.itemId ? { retainedItemId: message.itemId } : {}),
         text: String(message.text ?? ""),
         ...(source.version === BODY_SOURCE_VERSION ? {} : {
           reasoning: String(message.reasoning ?? ""),

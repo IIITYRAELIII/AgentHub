@@ -1,3 +1,4 @@
+import { createDesktopHistoryProjection } from "../interfaces/desktop/desktop-task-history.mjs";
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
@@ -291,8 +292,10 @@ export function createDesktopShellComposition({
       readCachedHistory,
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
-      readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
+      ...createDesktopHistoryProjection({
+        taskSyncStore, turnEndDelivery, warn: (...args) => console.warn(...args),
+      }),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();
         let file;
@@ -318,7 +321,6 @@ export function createDesktopShellComposition({
           }
         }
       },
-      readHistoryPage: (...args) => taskSyncStore.readHistoryPage(...args),
       refreshHistory,
       attachmentImporter: importCodexDesktopAttachments,
       warn: (...args) => console.warn(...args),

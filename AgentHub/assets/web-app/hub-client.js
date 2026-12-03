@@ -3667,9 +3667,11 @@ function focusedHistoryMessages(focusedTurn) {
 
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
+  const citationItem = focused?.citationItem;
   if (focused?.turnTarget && base.some(message => message.threadId === focused.turnTarget.threadId
     && message.provider === focused.turnTarget.provider && message.turnId === focused.turnId
-    && message.role === "agent" && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
+    && (citationItem ? message.itemId === citationItem.itemId && message.role === citationItem.role : message.role === "agent")
+    && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
   return focused && !focused.searchHit ? mergeNewestHistory(base, focused.messages) : base;
 }
 
@@ -4680,6 +4682,32 @@ agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject 
       throw new Error("Сервер вернул другую страницу действий");
     }
     resolve(page);
+  }).catch(reject);
+});
+
+agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, current, resolve, reject }) => {
+  const id = selectedTaskId;
+  const navigation = navigationIntents.capture();
+  const turnTarget = { provider: source.provider, threadId: source.threadId, turnId: source.turnId };
+  void control("task-history", {
+    provider: turnTarget.provider, threadId: turnTarget.threadId, streamId,
+    focusTurnId: turnTarget.turnId, limit: 1, refreshSource: false, includeActive: false,
+    ...(commandId ? { clientTraceId: commandId } : {}),
+  }).then(history => {
+    const turn = history?.focusedItem;
+    if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId || history?.streamId !== streamId
+      || turn?.id !== turnTarget.turnId || turn?.provider !== turnTarget.provider
+      || turn.threadId !== turnTarget.threadId
+      || turn.messages?.filter(message => message.itemId === source.itemId && message.role === source.role).length !== 1) {
+      resolve(false);
+      return;
+    }
+    const messages = historyMessages({ items: [turn] }).map(({ historyOrder, ...message }) => message);
+    focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget,
+      citationItem: { itemId: source.itemId, role: source.role }, messages });
+    historyByTask.set(id, displayedHistory(id));
+    renderTaskMessages(id, { preserveScroll: true });
+    resolve(true);
   }).catch(reject);
 });
 
