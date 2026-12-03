@@ -7141,7 +7141,11 @@ function measureUserMessageDisclosure(article) {
   return { article, body, bubble, overflows };
 }
 
-function updateUserMessageDisclosure(measurement) {
+function updateUserMessageDisclosure(article) {
+  applyUserMessageDisclosure(measureUserMessageDisclosure(article));
+}
+
+function applyUserMessageDisclosure(measurement) {
   if (!measurement) return;
   const { article, body, bubble, overflows } = measurement;
   const id = messageDisclosureId(article);
@@ -7210,7 +7214,7 @@ function scheduleUserMessageDisclosureSync(roots = null) {
     pendingUserMessageDisclosureArticles.clear();
     // Measure the whole list before toggling classes or mounting controls.
     const measurements = Array.from(articles, measureUserMessageDisclosure);
-    for (const measurement of measurements) updateUserMessageDisclosure(measurement);
+    for (const measurement of measurements) applyUserMessageDisclosure(measurement);
   });
 }
 
@@ -8867,7 +8871,7 @@ function focusResponseAnnotationCard(button) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);
     body.classList.remove("is-collapsed");
-    updateUserMessageDisclosure(measureUserMessageDisclosure(article));
+    updateUserMessageDisclosure(article);
   }
   target.classList.remove("is-citation-target");
   window.requestAnimationFrame(() => {
