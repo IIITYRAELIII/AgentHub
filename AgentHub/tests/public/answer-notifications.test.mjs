@@ -115,12 +115,20 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   await help.hover();
   await hint.waitFor({ state: "visible" });
   assert.match(await hint.innerText(), /рабочем столе.*вкладка Hub в фоне.*VS Code/u);
+  const triggerBox = await help.boundingBox();
+  const hintBox = await hint.boundingBox();
+  assert.ok(hintBox.y >= triggerBox.y + triggerBox.height - 1);
+  await page.mouse.move(triggerBox.x + triggerBox.width / 2, hintBox.y + hintBox.height / 2, { steps: 20 });
+  assert.equal(await hint.isVisible(), true);
   await volume.hover();
   await hint.waitFor({ state: "hidden" });
   await help.focus();
   await help.press("Enter");
   assert.equal(await section.locator("details").getAttribute("open"), "");
-  await help.press("Enter");
+  await help.press("Escape");
+  await hint.waitFor({ state: "hidden" });
+  assert.equal(await help.evaluate(el => el === document.activeElement), true);
+  assert.equal(await section.locator("details").getAttribute("open"), null);
   const allow = section.getByRole("button", { name: "Разрешить", exact: true });
   await toggle("enabled");
   async function checkCollapsed() {

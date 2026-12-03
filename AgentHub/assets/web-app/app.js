@@ -11621,7 +11621,21 @@ function trustedDeviceRow(device, revoked) {
   ].filter(Boolean));
 }
 
+const noticeHelp = settingsPanel.querySelector(".notice-system-setting details");
+const noticeHelpTrigger = noticeHelp.querySelector("summary");
+const noticeHint = noticeHelp.querySelector('[role="tooltip"]');
+
+function resetNoticeHelp() {
+  noticeHelp.open = false;
+  delete noticeHelp.dataset.dismissed;
+}
+
+for (const type of ["pointerenter", "focus", "click"]) {
+  noticeHelpTrigger.addEventListener(type, () => { delete noticeHelp.dataset.dismissed; });
+}
+
 function closePanel() {
+  resetNoticeHelp();
   const returnFocus = settingsPanelReturnFocus;
   settingsPanelReturnFocus = null;
   modalOverlays?.deactivateOverlay(panelScrim);
@@ -12564,6 +12578,13 @@ document.addEventListener("keydown", (event) => {
      панель под ним остаётся: иначе форма шаблонов, открытая из настроек,
      уносила бы за собой и сами настройки. */
   if (document.querySelector("dialog[open]")) return;
+  if (!settingsPanel.hidden && noticeHint.getClientRects().length) {
+    event.preventDefault();
+    noticeHelp.open = false;
+    noticeHelpTrigger.focus({ preventScroll: true });
+    noticeHelp.dataset.dismissed = "";
+    return;
+  }
   if (!dialog.hidden) closeDialog(null);
   if (!settingsPanel.hidden) closePanel();
 });
