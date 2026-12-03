@@ -3519,13 +3519,18 @@ function applyLiveCitationHandoff(messages, live) {
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
 
-function refreshHistoryRanges(previous, history, messages) {
+function refreshHistoryRanges(previous, history, messages, { addressedMessages = [] } = {}) {
   const retained = new Map();
   for (const range of previous) {
     for (const message of range.messages) {
       if (message.role === "agent" && message.kind !== "subagent") {
         retained.set(message.id, retained.has(message.id) ? null : message);
       }
+    }
+  }
+  for (const message of addressedMessages) {
+    if (message.role === "agent" && message.kind !== "subagent" && !retained.has(message.id)) {
+      retained.set(message.id, message);
     }
   }
   messages = messages.map(message => {
@@ -3577,12 +3582,26 @@ function displayHistoryRanges(id, ranges) {
   const messages = ranges.length === 1 ? ranges[0].messages : ranges.flatMap(range => range.messages);
   const base = projectCanonicalMessages(messages);
   if (ranges.length === 1) ranges[0].messages = base;
+  const focused = focusedHistoryWindowByTask.get(id);
+  if (focused?.addressedCanonical) {
+    const canon = new Map(base.map(message => [message.id, message]));
+    focused.messages = focused.messages.map(message => {
+      const current = canon.get(message.id);
+      return current && current.terminalRevision >= message.terminalRevision ? current : message;
+    });
+  }
   historyWindowByTask.set(id, base);
   historyByTask.set(id, displayedHistory(id, base));
 }
 
 function setFocusedHistoryWindow(id, result, exactNavigation) {
   if (!result?.focusedTurn || !exactNavigation) return;
+  const target = exactNavigation.turnTarget;
+  const focus = result.history?.focusedItem;
+  const revision = Number(target?.revision || result.focusedTurn.terminalRevision);
+  const exactCompletedTurn = target && focus?.id === target.turnId && focus.provider === target.provider
+    && focus.threadId === target.threadId && focus.completed === true
+    && focus.terminalRevision > 0 && (!revision || focus.terminalRevision === revision);
   focusedHistoryWindowByTask.set(id, {
     streamId: String(result.history?.streamId ?? exactNavigation.streamId ?? ""),
     pinId: String(exactNavigation.pinId ?? ""),
@@ -3592,7 +3611,10 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     role: String(exactNavigation.role ?? ""),
     ...(exactNavigation.turnTarget ? { turnTarget: exactNavigation.turnTarget } : {}),
     ...(exactNavigation.priorityFinal ? { priorityFinal: exactNavigation.priorityFinal } : {}),
-    messages: focusedHistoryMessages(result.focusedTurn),
+    addressedCanonical: Boolean(exactCompletedTurn),
+    messages: exactCompletedTurn
+      ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
+      : focusedHistoryMessages(result.focusedTurn),
   });
 }
 
@@ -3774,7 +3796,9 @@ function applyOpened(result, {
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
-    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
+    const focused = focusedHistoryWindowByTask.get(id);
+    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [],
+      history, newest, { addressedMessages: focused?.addressedCanonical ? focused.messages : [] });
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
@@ -3823,9 +3847,12 @@ function applyOpened(result, {
     && message.turnUserSlot === "root" && message.provider === finalMessage.provider
     && message.threadId === finalMessage.threadId && message.turnId === finalMessage.turnId);
   if (rootUser?.clientUserMessageId) {
+    const incomingReferences = incoming === newest ? finalMessage.responseAnnotationReferences
+      : incoming.find((message) => message.id === finalMessage.id)?.responseAnnotationReferences;
     const metadata = { streamId: history.streamId, provider: finalMessage.provider,
       threadId: finalMessage.threadId, turnId: finalMessage.turnId,
-      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId };
+      terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId,
+      ...(Array.isArray(incomingReferences) ? { historyCitationReferenceCount: incomingReferences.length } : {}) };
     commandTrace.record("ui-control", "history-retrieved", 0, rootUser.clientUserMessageId,
       metadata, historyReceivedAtMs);
     if (selectedTaskId === id && document.documentElement.dataset.view === "chat"
@@ -3836,8 +3863,8 @@ function applyOpened(result, {
       const terminalNode = Array.from(document.querySelectorAll("[data-chat-pane] [data-message-id]"))
         .find((node) => node.dataset.messageId === finalMessage.id);
       commandTrace.afterPaint("ui-render", "history-terminal-paint", historyProjectionStarted,
-        rootUser.clientUserMessageId, metadata, finalMessage.responseAnnotationReferences?.length
-          ? () => citationPaintResult(terminalNode?.querySelector(".msg-body")) : null,
+        rootUser.clientUserMessageId, metadata,
+        () => citationPaintResult(terminalNode?.querySelector(".msg-body")),
         () => navigationIntents.current(navigationGeneration)
           && selectedTaskId === id && document.documentElement.dataset.view === "chat"
           && window.location.hash === route && historyPageByTask.get(id) === page
@@ -4619,11 +4646,12 @@ agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
     // old result must not alter the pagination and scroll of the new task.
     if (historyPageByTask.get(id) !== page) return;
     const nextBefore = history.nextBefore;
+    const focused = focusedHistoryWindowByTask.get(id);
     const ranges = refreshHistoryRanges(page.ranges.slice(0, -1), {
       ...history,
       nextBefore: Number.isSafeInteger(nextBefore) && nextBefore >= 0 && nextBefore < requestedBefore
         ? nextBefore : (returnedStart > 0 ? returnedStart : null),
-    }, historyMessages(history));
+    }, historyMessages(history), { addressedMessages: focused?.addressedCanonical ? focused.messages : [] });
     const newest = page.ranges.at(-1);
     const loaded = ranges.at(-1);
     if (loaded.end >= newest.start) {

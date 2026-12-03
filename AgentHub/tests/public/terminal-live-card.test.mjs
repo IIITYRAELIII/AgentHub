@@ -362,19 +362,21 @@ test("two exact batches survive a terminal history handoff and sparse same-revis
     await targets("[data-chat-live]").first().waitFor();
     assert.deepEqual(await getTargets("[data-chat-live]"), expected);
 
-    const show = async (history) => {
+    const show = async (history, serviceUpdate) => {
+      if (serviceUpdate) history.items[0].messages[2] = { ...users[2], text: serviceUpdate };
       await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
       await page.locator("[data-stream-task-id='stream-b']").first().click();
       await page.locator("[data-stream-task-id='stream-a']").first().click();
       await page.waitForFunction(version => document.querySelector("[data-chat-log] [data-item-id='" + version + "']"),
         history.items[0].messages.at(-1).itemId);
+      if (serviceUpdate) await page.locator("[data-chat-log]").getByText(serviceUpdate, { exact: true }).waitFor({ state: "attached" });
       await afterPaint(page);
     };
     await show(historyOf("two-first-body-only", exactFinal));
     assert.deepEqual(await getTargets("[data-chat-log]"), expected, "history before idle keeps the live exact references");
     await show(historyOf("two-verified", { ...exactFinal, responseAnnotationReferences: references }));
     assert.deepEqual(await getTargets("[data-chat-log]"), expected);
-    await show(historyOf("two-late-body-only", exactFinal));
+    await show(historyOf("two-late-body-only", { ...exactFinal, phase: "final" }), "New workflow status");
     assert.deepEqual(await getTargets("[data-chat-log]"), expected, "a later same-revision read keeps confirmed references");
     for (const [index, user] of [[0, users[1]], [1, users[0]]]) {
       await targets("[data-chat-log]").nth(index).click();
