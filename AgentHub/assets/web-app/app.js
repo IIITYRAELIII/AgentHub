@@ -1538,13 +1538,17 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
 /* Возврат узла в документ перезапускает его анимации, поэтому уже пройденное
    время восстанавливается сразу после вставки. */
 function resumeAdoptedCardAnimations() {
+  const updates = [];
   for (const { node, times } of adoptedCardAnimations) {
     if (!node.isConnected) continue;
     for (const animation of node.getAnimations?.({ subtree: true }) ?? []) {
       const time = times.get(statusAnimationKey(animation));
-      if (time === undefined) continue;
-      try { animation.currentTime = time; } catch { /* анимация уже недоступна */ }
+      if (time !== undefined) updates.push({ animation, time });
     }
+  }
+  // Reading the next card's animations can flush styles dirtied by a seek.
+  for (const { animation, time } of updates) {
+    try { animation.currentTime = time; } catch { /* анимация уже недоступна */ }
   }
   adoptedCardAnimations = [];
 }
@@ -4544,18 +4548,16 @@ function syncStreamTabsOverflow() {
     return;
   }
   overflow.hidden = false;
+  const availableWidth = track.clientWidth;
+  const widths = groups.map(group => group.getBoundingClientRect().width);
   let used = 0;
   let visible = 0;
-  let exhausted = false;
-  groups.forEach((group, index) => {
-    const width = group.getBoundingClientRect().width;
-    const fits = !exhausted && (index === 0 || used + width <= track.clientWidth);
-    group.hidden = !fits;
-    if (fits) {
-      used += width;
-      visible += 1;
-    } else exhausted = true;
-  });
+  for (const width of widths) {
+    if (visible && used + width > availableWidth) break;
+    used += width;
+    visible += 1;
+  }
+  groups.forEach((group, index) => { group.hidden = index >= visible; });
   const hidden = Math.max(0, groups.length - visible);
   count.textContent = String(hidden);
   overflow.hidden = hidden === 0;
@@ -7129,14 +7131,20 @@ function syncDeferredUserMessageBody(body, expanded) {
   state.expanded = expanded;
 }
 
-function updateUserMessageDisclosure(article) {
+function measureUserMessageDisclosure(article) {
   const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (!body) return;
   const bubble = article.querySelector(".msg-user-bubble");
   if (!bubble) return;
-  const id = messageDisclosureId(article);
   const deferred = deferredUserMessageBodyRenderers.has(body);
   const overflows = deferred || hasCollapsedOverflow(body.scrollHeight, USER_MESSAGE_COLLAPSE_HEIGHT_PX);
+  return { article, body, bubble, overflows };
+}
+
+function updateUserMessageDisclosure(measurement) {
+  if (!measurement) return;
+  const { article, body, bubble, overflows } = measurement;
+  const id = messageDisclosureId(article);
   const existing = article.querySelector("[data-message-disclosure]");
   if (!overflows) {
     body.classList.remove("is-collapsed");
@@ -7200,9 +7208,9 @@ function scheduleUserMessageDisclosureSync(roots = null) {
       : [...pendingUserMessageDisclosureArticles];
     syncAllUserMessageDisclosures = false;
     pendingUserMessageDisclosureArticles.clear();
-    for (const article of articles) {
-      updateUserMessageDisclosure(article);
-    }
+    // Measure the whole list before toggling classes or mounting controls.
+    const measurements = Array.from(articles, measureUserMessageDisclosure);
+    for (const measurement of measurements) updateUserMessageDisclosure(measurement);
   });
 }
 
@@ -8859,7 +8867,7 @@ function focusResponseAnnotationCard(button) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);
     body.classList.remove("is-collapsed");
-    updateUserMessageDisclosure(article);
+    updateUserMessageDisclosure(measureUserMessageDisclosure(article));
   }
   target.classList.remove("is-citation-target");
   window.requestAnimationFrame(() => {
@@ -13330,20 +13338,24 @@ const AgentHub = {
     const next = { ...state.selection, ...incoming };
     if (sameData(state.selection, next)) return;
     state.selection = next;
+    const previousActivityPeriod = activityRecentPeriodMinutes;
     if (Object.hasOwn(incoming, "activityRecentMinutes")) {
-      applyActivityRecentPeriod(incoming.activityRecentMinutes, { update: true });
+      applyActivityRecentPeriod(incoming.activityRecentMinutes);
     }
-    if (Object.hasOwn(incoming, "streamOrderMode")) {
-      applyStreamOrderMode(incoming.streamOrderMode, { update: true });
+    const hasStreamOrder = Object.hasOwn(incoming, "streamOrderMode");
+    if (hasStreamOrder) {
+      applyStreamOrderMode(incoming.streamOrderMode, { update: !state.selectedId });
     }
     window.AgentHubStreamTabs.applyStreamCardSettings(incoming);
     renderOptions();
-    if (pinnedWorkspaceStreamsChanged) {
-      renderStreamTabs();
+    if (pinnedWorkspaceStreamsChanged || previousActivityPeriod !== activityRecentPeriodMinutes) {
       renderActivityRail();
     }
     if (state.selectedId) renderChat();
-    else renderComposerQuickMessages();
+    else {
+      if (pinnedWorkspaceStreamsChanged && !hasStreamOrder) renderStreamTabs();
+      renderComposerQuickMessages();
+    }
     if (claudeUsageChanged && journalHtml) void renderJournal();
   },
   setSelectionPending(key, pending, mutationId = "") {

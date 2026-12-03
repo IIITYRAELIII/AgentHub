@@ -97,6 +97,11 @@
   :root[data-stream-status-effect="dynamic"] [data-running] > .stream-effect-layer > .stream-run-track {
     animation: stream-track-clockwise 2s linear infinite;
   }
+  :root[data-theme="nexus"][data-stream-status-effect="dynamic"]
+    [data-running][data-interstream-run] > .stream-effect-layer > .stream-run-track {
+    /* Sample the SVG dots less often while keeping the two-second lap. */
+    animation-timing-function: steps(30, end);
+  }
   :root[data-stream-status-effect="dynamic"] [data-maintenance] > .stream-effect-layer > .stream-maintenance-track {
     animation: stream-track-clockwise 10s linear infinite reverse;
   }
