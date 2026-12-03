@@ -1500,6 +1500,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
     pinCache = false,
     reparseTail = false,
+    fullHistory = false,
     pinCacheState = null,
     exactTerminalTurnId = "",
     activityOnly = false,
@@ -1562,7 +1563,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
   // An empty rollout can be the gap before Codex writes the new history.
   const sourceAvailability = info.size === 0 ? { sourceUnavailable: true } : null;
-  if (nowMs - info.mtimeMs > freshnessMs) {
+  if (!fullHistory && nowMs - info.mtimeMs > freshnessMs) {
     const cached = cachedActivity(normalized, shouldPinCache());
     return ({
       running: false,
@@ -1601,7 +1602,8 @@ export async function readCodexRolloutActivityOnCurrentThread(
     });
   }
   const identityCached = cachedActivity(normalized, shouldPinCache());
-  const cached = reparseTail ? null : identityCached;
+  // An unchanged tail cache cannot certify coverage of the older prefix.
+  const cached = reparseTail || (fullHistory && !identityCached?.sourceStartedAtZero) ? null : identityCached;
   const cachedExactTerminalKnown = !requestedTerminalTurnId
     || (cached?.terminalStatusesByTurnId ?? []).some(([turnId]) => turnId === requestedTerminalTurnId)
     || (cached?.scannedTerminalTurnIds ?? []).includes(requestedTerminalTurnId);
@@ -1674,7 +1676,8 @@ export async function readCodexRolloutActivityOnCurrentThread(
   const lastSeenAtByTurnId = new Map(appendOnly ? cached.lastSeenAtByTurnId : []);
   const observationStart = appendOnly
     ? cached.size
-    : Math.max(0, info.size - Math.max(1, Number(tailBytes) || CODEX_ROLLOUT_TAIL_BYTES));
+    : fullHistory ? 0
+      : Math.max(0, info.size - Math.max(1, Number(tailBytes) || CODEX_ROLLOUT_TAIL_BYTES));
   const metadata = {
     requireSourceProvenance: true,
     inferActiveTurns: !appendOnly && observationStart > 0,
@@ -2038,6 +2041,7 @@ function codexActivityReadKey(rolloutPath, {
   tailBytes,
   maximumLineBytes,
   reparseTail,
+  fullHistory,
   exactTerminalTurnId,
 }) {
   return [
@@ -2046,6 +2050,7 @@ function codexActivityReadKey(rolloutPath, {
     `tail:${String(tailBytes)}`,
     `line:${String(maximumLineBytes)}`,
     `reparse:${reparseTail === true}`,
+    `full:${fullHistory === true}`,
     `terminal:${String(exactTerminalTurnId ?? "").trim()}`,
   ].join("\u0000");
 }
@@ -2069,6 +2074,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
     pinCache = false,
     reparseTail = false,
+    fullHistory = false,
     exactTerminalTurnId = "",
   } = options;
   if (!normalized) {
@@ -2079,6 +2085,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
       maximumLineBytes,
       pinCache,
       reparseTail,
+      fullHistory,
       exactTerminalTurnId,
     });
   }
@@ -2087,6 +2094,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     tailBytes,
     maximumLineBytes,
     reparseTail,
+    fullHistory,
     exactTerminalTurnId,
   });
   const active = codexActivityReadsInFlight.get(key);
@@ -2106,6 +2114,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     maximumLineBytes,
     pinCache: initiallyPinned,
     reparseTail,
+    fullHistory,
     exactTerminalTurnId,
   }).then(async (activity) => {
     if (pinCacheState.requested && !initiallyPinned) {

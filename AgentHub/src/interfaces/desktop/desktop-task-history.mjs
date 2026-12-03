@@ -505,23 +505,25 @@ export function createDesktopTaskHistoryFactory({
   }
 
   function scheduleRefresh(binding, {
-    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null,
+    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null, fullHistory = false,
   } = {}) {
     if (typeof historyReader.refresh !== "function") return null;
     const key = `${binding.provider}:${binding.threadId}`;
     const previous = refreshes.get(key);
     if (previous?.operation) {
       const pending = previous.operation;
-      return repairSubagentTurnIds.length
-        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds }))
+      return repairSubagentTurnIds.length || (fullHistory && !previous.fullHistory)
+        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds, fullHistory }))
         : pending;
     }
-    if (!force && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
+    if (!force && !(fullHistory && !previous?.fullHistory)
+      && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
     const refresh = {
       epoch: previous?.epoch ?? randomUUID(),
       generation: (previous?.generation ?? 0) + 1,
       successfulGeneration: previous?.successfulGeneration ?? 0,
       startedAt: Date.now(),
+      fullHistory,
       result: null,
       operation: null,
     };
@@ -530,6 +532,7 @@ export function createDesktopTaskHistoryFactory({
       const refreshed = await historyReader.refresh(binding, {
         repairSubagentTurnIds,
         ...(completedOnly ? { completedOnly: true } : {}),
+        ...(fullHistory ? { fullHistory: true } : {}),
       });
       if (Array.isArray(refreshed?.history)) {
         cacheHistory(
@@ -774,7 +777,11 @@ export function createDesktopTaskHistoryFactory({
       throw new Error("Invalid subagent recovery turn IDs");
     }
     const refreshRequested = params.refreshSource === true || repairSubagentTurnIds.length > 0;
-    const preferLocal = params.refreshSource === true && params.preferLocalHistory === true
+    // The client settles the source after the initial page paints. A retained
+    // page also sends its known version. Only those reads need the older rollout.
+    const fullHistory = completedOnly && params.before == null && !deferProviderRefresh
+      && (params.refreshSource === true || Boolean(params.knownVersion));
+    const preferLocal = !completedOnly && params.refreshSource === true && params.preferLocalHistory === true
       && params.before == null && !params.focusTurnId && !repairSubagentTurnIds.length
       && typeof historyReader.refresh === "function";
     const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
@@ -795,9 +802,9 @@ export function createDesktopTaskHistoryFactory({
     if (!replyFromLocalPage) {
       const loadCompletedHistory = completedOnly && !pagedHistory?.items.length
         && !deferProviderRefresh && params.before == null;
-      if (refreshRequested || loadCompletedHistory) {
+      if (refreshRequested || loadCompletedHistory || fullHistory) {
         sourceFresh = await measure("history-provider-refresh",
-          () => scheduleRefresh(currentThreadBinding, { force: refreshRequested, repairSubagentTurnIds }));
+          () => scheduleRefresh(currentThreadBinding, { force: refreshRequested, repairSubagentTurnIds, fullHistory }));
         pagedHistory = await readLocalPage();
       } else if (!completedOnly) {
         pagedHistory = await readLocalPage();

@@ -33,6 +33,9 @@ can save the binding. The durable Stream remains in Other. Manual opening
 shows its completed conversation history. The catalog entry carries no
 running, recent or unread activity, and terminal delivery produces no
 notification. Internal rollout and delivery traces remain available.
+The first history page uses the local index or the bounded rollout tail.
+After that page, the existing source refresh imports older completed turns
+before calculating the revised SQLite page and its cursor.
 
 The trace joins relay bytes, timing, durable intake, result and model phases
 through the original command UUID. Neither byte progress nor a provider turn
