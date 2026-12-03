@@ -15,6 +15,7 @@ import { assertInstalledLocalSourceBaseline } from "../../../src/infrastructure/
 import { LOCAL_SOURCE_BASELINE_PROVENANCE, localSourceSelectionHash } from "../../../src/domain/release-base-provenance.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { projectTaskSource } from "../../../src/infrastructure/filesystem/task-source-projection.mjs";
 
 const exec = promisify(execFile);
 async function fixture(t, directory = null) {
@@ -236,6 +237,41 @@ test("three selected results share only immutable metadata reads inside each fre
   f.calls.length = 0;
   await assert.rejects(check(), /selected-2 changes release-owned package-version metadata/u);
   assert.equal(f.calls.filter(args => args.includes("ls-tree") && args.includes(published)).length, 1);
+});
+
+test("source-only histories reuse Git objects within one proof and verify changed input afresh", async t => {
+  const f = await fixture(t);
+  const manifest = JSON.stringify({ name: "agent-hub", version: "2.0.0" });
+  const lock = JSON.stringify({ name: "agent-hub", version: "2.0.0", packages: {
+    "": { name: "agent-hub", version: "2.0.0" },
+  } });
+  await f.save("AgentHub/package.json", manifest);
+  await f.save("AgentHub/package-lock.json", lock);
+  const agreed = await f.commit();
+  const projected = await projectTaskSource(f.git, agreed);
+  const tasks = [];
+  for (const id of ["one", "two", "three"]) {
+    await f.git(["checkout", "--detach", projected]);
+    await f.save(id + ".txt", id);
+    tasks.push({ taskId: id, baseCommit: agreed, resultCommit: await f.commit() });
+  }
+  const verify = git => assertNativeTaskHistories({ git, baseCommit: agreed, tasks });
+  const projectionWrites = () => f.calls.filter(args => args[0] === "mktree" || args[0] === "hash-object");
+  for (let run = 0; run < 2; run++) {
+    f.calls.length = 0;
+    await verify(f.git);
+    assert.equal(projectionWrites().length, 5);
+    const blobReads = f.calls.filter(args => args[0] === "cat-file" && args[1] === "blob").map(args => args[2]);
+    assert.equal(blobReads.length, 4);
+    assert.equal(new Set(blobReads).size, blobReads.length);
+  }
+  await assert.rejects(verify((args, options) => args[0] === "mktree"
+    ? Promise.reject(new Error("projection store unavailable")) : f.git(args, options)), /projection store unavailable/u);
+  await verify(f.git);
+
+  await f.save("AgentHub/package.json", manifest);
+  tasks[2] = { ...tasks[2], resultCommit: await f.commit() };
+  await assert.rejects(verify(f.git), /Source-only Task result restores release metadata/u);
 });
 
 for (const directory of ["CHANGELOG.md", "package.json", "package-lock.json"]) {

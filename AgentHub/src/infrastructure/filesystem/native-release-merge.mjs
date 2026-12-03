@@ -18,6 +18,47 @@ import { normalizedNativeResolutionReview, nativeResolutionReviewDeclaration } f
 // publication or ref-promotion authority. The application retains those leases.
 export const NATIVE_RELEASE_POLICY = "main-selected-git-merge-v1";
 const ROOT_CHANGELOG = "CHANGELOG.md";
+const compositionObjectBudget = 8 * 1024 * 1024;
+const compositionObjectOid = /^[a-f0-9]{40}$/u;
+const compositionProjectionWrites = new Set([
+  ["hash-object", "-w", "--stdin"],
+  ["hash-object", "-t", "commit", "-w", "--stdin"],
+  ["mktree", "-z"],
+].map(args => JSON.stringify(args)));
+
+// Each verifier owns one bounded cache for its Git object database.
+// The exact selection, conflict replay and mutable authority are still
+// checked by their existing owners on every invocation.
+function withCompositionObjects(git) {
+  const answers = new Map();
+  let retainedBytes = 0;
+  return async (args, options) => {
+    const [command, kind, object] = args;
+    const optionCount = Object.keys(options ?? {}).length;
+    const objectRead = args.length === 3 && compositionObjectOid.test(object ?? "")
+      && (command === "cat-file" && kind === "blob" || command === "ls-tree" && kind === "-z");
+    const writeKey = optionCount === 1 && typeof options.input === "string" ? JSON.stringify(args) : null;
+    const projectionWrite = compositionProjectionWrites.has(writeKey);
+    if (!(objectRead && optionCount === 1 && options.rawOutput === true || projectionWrite)) {
+      return git(args, options);
+    }
+    const key = projectionWrite ? writeKey + "\0" + options.input : command + ":" + object;
+    const saved = answers.get(key);
+    if (saved !== undefined) return Buffer.isBuffer(saved) ? Buffer.from(saved) : saved;
+    const result = await git(args, options);
+    const reusable = projectionWrite
+      ? typeof result === "string" && compositionObjectOid.test(result)
+      : Buffer.isBuffer(result);
+    if (reusable) {
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(result);
+      if (retainedBytes + bytes <= compositionObjectBudget) {
+        answers.set(key, Buffer.isBuffer(result) ? Buffer.from(result) : result);
+        retainedBytes += bytes;
+      }
+    }
+    return result;
+  };
+}
 
 function ownsTaskMerge(identity) {
   return identity?.policy === NATIVE_RELEASE_POLICY || identity?.policy === "native-dev-merge-v1";
@@ -294,6 +335,7 @@ async function testedPublication({ git, task, taskBase, projectRoot, authority, 
 
 export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
   testRepositoryRoot = null, onVerified = null }) {
+  if (tasks.length > 1) git = withCompositionObjects(git);
   const evidence = onVerified ? [] : null;
   const histories = [];
   const ancestry = new Map();
@@ -1241,6 +1283,7 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
 
 export async function assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree,
   identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null }) {
+  if (identity?.policy === NATIVE_RELEASE_POLICY && tasks.length > 1) git = withCompositionObjects(git);
   const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
     manualCompatibilityReview, verifyManualReview, root, retainedContent });
@@ -1501,7 +1544,8 @@ export async function mergeSelectedResults({
     await verifyNativeObjects({ repository, identityHash, storage: state.objectStorage,
       inputs: [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])] });
   }
-  const git = (args, options) => gitAt(repository, args, options);
+  const invokeGit = (args, options) => gitAt(repository, args, options);
+  const git = identity.policy === NATIVE_RELEASE_POLICY && tasks.length > 1 ? withCompositionObjects(invokeGit) : invokeGit;
   const keepChangelog = state.keepTaskChangelog === true && ownsTaskMerge(identity);
   const projections = new Map();
   const projectionFor = result => {
@@ -1631,17 +1675,19 @@ export async function mergeSelectedResults({
   let prefix = baseCommit;
   const resolutions = [];
   const adopted = adoptedPrefixProof?.mergesHash === taskGitIdentityHash(state.merges) ? adoptedPrefixProof : null;
-  for (const [index, step] of state.merges.entries()) {
-    if (step.taskId !== tasks[index].taskId || step.resultCommit !== tasks[index].resultCommit) {
-      throw failure("Native merge journal selection changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  await measureTaskOperation("native:merge-journal-proof", async () => {
+    for (const [index, step] of state.merges.entries()) {
+      if (step.taskId !== tasks[index].taskId || step.resultCommit !== tasks[index].resultCommit) {
+        throw failure("Native merge journal selection changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+      }
+      const resolution = adopted ? adopted.resolutions[index] : await verifyStep(prefix, step.resultCommit, step.commit,
+        { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
+          keepChangelog: keepChangelog || ownsTaskMerge(identity) && step.keptChangelog === true });
+      if (resolution) resolutions.push(resolution);
+      prefix = step.commit;
     }
-    const resolution = adopted ? adopted.resolutions[index] : await verifyStep(prefix, step.resultCommit, step.commit,
-      { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
-        keepChangelog: keepChangelog || ownsTaskMerge(identity) && step.keptChangelog === true });
-    if (resolution) resolutions.push(resolution);
-    prefix = step.commit;
-  }
-  if (prefix !== state.head) throw failure("Native merge journal prefix changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+    if (prefix !== state.head) throw failure("Native merge journal prefix changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  });
   while (state.next < tasks.length) {
     const task = tasks[state.next];
     const mergeInput = await taskSourceMergeInput(git, state.head, task.resultCommit, await projectionFor(task.resultCommit));

@@ -14,7 +14,7 @@ const AGGREGATE_STAGES = new Set([...AGGREGATE_AWAITS, "git-child", "owned-comma
   "native-retire:archive-lease-wait", "native-retire:archive-intake", "native-retire:archive-verification", "native-retire:native-call",
   "native:object-pool", "native:object-import", "native:object-inventory", "native:object-pack-indexes", "native:object-aliases",
   "native:object-closure", "native:object-pool-projection", "native:object-connectivity", "native:object-link-readback",
-  "native:release-inputs", "native:merge", "native:prefix-recheck",
+  "native:release-inputs", "native:merge", "native:prefix-recheck", "native:merge-journal-proof",
   "native:reuse-lookup", "native:reuse-directory", "native:reuse-journal", "native:reuse-legacy-binding",
   "native:accepted-prefix",
   "release:primary-root", "release:primary-revisions", "release:primary-worktrees", "release:primary-dirty",
