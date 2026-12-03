@@ -1394,10 +1394,14 @@ phases. The browser measures request-to-headers, body transfer and JSON
 parsing separately when its resource timing includes the matching HTTP
 request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
-is exclusive network time. When a fitted history page can carry the complete
-requested or newest final, trimming optional activity detail and older turns
-takes precedence over shortening that final. A cold chat page requests up to 30 turns. The
-first page on loopback uses identity encoding when accepted. Remote first pages
+is exclusive network time. History fitting trims optional detail and moves
+older turns behind the page cursor before shortening a completed turn's visible
+final that fits on its own. This also applies to scrollback. A cold chat page
+requests up to 30 turns. The first page on loopback uses identity encoding
+when accepted. Versioned history reserves the version and focus fields in the
+same response budget. History and live snapshots omit action bodies. Opening
+the actions disclosure reads its exact turn or group through a separate
+bounded task history request without waiting to show reasoning. Remote first pages
 up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
 archive pages retain negotiated compression. An exact trace group uses
 identity on loopback when accepted. A forwarded exact trace group uses the

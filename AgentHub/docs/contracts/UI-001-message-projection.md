@@ -201,6 +201,18 @@ animation or an active claim in Stream history.
 
 ## Explicit Codex trace details
 
+Chat history, live snapshots and reasoning pages carry an ordered timeline
+of reasoning references and counts for consecutive actions. Comparable
+native positions retain the recorded start order. A reasoning or user
+follow-up boundary ends an action series. Each series has one "Вызовы
+инструментов (N)" disclosure at its original position. Reasoning renders
+independently. Action details are read for the exact Stream, provider, Thread,
+turn and series only when that series opens. Dots occupy only its action
+list until the addressed page arrives. See ADR-HUB-606.
+An archived disclosure and its action continuations use the displayed trace
+page's verified source prefix. Appending to the source keeps that prefix
+readable. Rewriting the prefix makes those detail requests fail.
+
 A shortened rollout preview exposes “All stages” only on explicit expansion.
 Detail pages do not replace canonical messages or turn identity. For new trace
 quotes, the existing version-1 source locator may carry an exact traceGroupId;

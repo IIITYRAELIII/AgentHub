@@ -63,6 +63,61 @@ test("page fitting preserves a short complete final before trimming activity det
   }
 });
 
+test("latest and older history pages keep all visible finals before optional activity detail", () => {
+  const requested = [3478, 1537, 2064, 1233].map((bytes, index) => {
+    const text = "А".repeat(Math.floor((bytes - 1) / 2)) + "x".repeat(bytes % 2 ? 1 : 2);
+    const user = { role: "user", text: "request",
+      responseAnnotations: [{ text: "exact quote", source: { messageKey: "source", contentHash: "exact" } }] };
+    const final = { itemId: `final-${index}`, role: "agent", phase: "final_answer", text };
+    return { provider: "codex", threadId: "thread", id: `turn-${index}`, terminalRevision: 2,
+      completed: true, answer: text,
+      activities: Array.from({ length: 10 }, () => ({ detail: "x".repeat(1550) })),
+      activityGroups: [{ phase: "commentary", sourceItemId: "commentary", reasoning: "x".repeat(1400) }],
+      messages: index === 1 ? [user, { role: "agent", itemId: "commentary", phase: "commentary", text: "commentary" }]
+        : [user, final, { role: "agent", kind: "subagent", text: "subagent" }],
+    };
+  });
+  const options = { maxBytes: 65_536, includeTruncationProof: true };
+  for (const [start, total] of [[6, 10], [2, 10]]) {
+    const page = { start, end: start + requested.length, nextBefore: start, total, items: requested };
+    const fitted = fitTaskHistoryPayload(page, options);
+    assert.ok(utf8ByteLength(JSON.stringify(fitted)) <= options.maxBytes);
+    assert.equal(fitted.transportTruncated, true);
+    assert.deepEqual([fitted.start, fitted.end, fitted.nextBefore], [page.start, page.end, page.nextBefore]);
+    assert.equal(fitted.items.length, requested.length);
+    for (const [index, item] of fitted.items.entries()) {
+      const original = requested[index];
+      assert.deepEqual([item.id, item.provider, item.threadId, item.terminalRevision],
+        [original.id, original.provider, original.threadId, original.terminalRevision]);
+      assert.deepEqual(item.messages[0], original.messages[0]);
+      if (index === 1) {
+        assert.equal(item.answer === original.answer, true, item.id);
+        assert.equal(item.transportOriginalAnswerSha256, undefined);
+      } else {
+        assert.equal(item.messages[1].text === original.messages[1].text, true, item.id);
+        assert.equal(item.messages[1].transportOriginalTextSha256, undefined);
+      }
+    }
+  }
+});
+
+test("history pagination leaves independently fitting finals intact when their combined text exceeds the budget", () => {
+  const items = ["oldest", "middle", "newest"].map(id => ({
+    id, completed: true, messages: [{ itemId: id + "-final", role: "agent", phase: "final",
+      text: id + " " + "А".repeat(18_000) }],
+  }));
+  const read = before => fitTaskHistoryPayload({
+    start: 0, end: before, total: items.length, nextBefore: null, items: items.slice(0, before),
+  }, { maxBytes: 65_536, includeTruncationProof: true });
+  const newest = read(items.length);
+  const middle = read(newest.nextBefore);
+  const oldest = read(middle.nextBefore);
+  assert.deepEqual([newest, middle, oldest].map(page => [page.start, page.end, page.nextBefore]),
+    [[2, 3, 2], [1, 2, 1], [0, 1, null]]);
+  assert.deepEqual([...oldest.items, ...middle.items, ...newest.items], items);
+  for (const page of [newest, middle, oldest]) assert.ok(utf8ByteLength(JSON.stringify(page)) <= 65_536);
+});
+
 test("page fitting shrinks the unused answer field before the displayed exact final", () => {
   const answer = "А".repeat(20_000);
   const knownFinal = { provider: "codex", threadId: "thread", turnId: "turn", revision: 2 };

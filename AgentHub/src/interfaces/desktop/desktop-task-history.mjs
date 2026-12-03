@@ -10,7 +10,8 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
-import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
+import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
+import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
   BODY_SOURCE_VERSION,
   normalizedResponseAnnotations,
@@ -44,7 +45,39 @@ import { codexVisualizationIdentity } from "../../domain/codex-visualization-ref
 
 const MAX_CACHED_HISTORIES = 12;
 const HISTORY_VERSION_LENGTH = 22;
+const HISTORY_VERSION_BYTES = Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH;
 const MAX_CACHED_TURNS_PER_HISTORY = 40;
+const MIN_HISTORY_BYTES = 64 * 1_024;
+
+function historyResponseBytes(value) {
+  return Math.min(Math.max(Number(value) || 3_500_000, MIN_HISTORY_BYTES), 3_500_000);
+}
+
+function fitActivityPage(identity, request, activities, maxBytes) {
+  const { offset = 0 } = request;
+  const generation = createHash("sha256").update(JSON.stringify(activities.map(activity => activity.id))).digest("base64url");
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > activities.length
+    || (offset > 0 && request.generation !== generation)) {
+    throw new Error("Список действий изменился. Открой его заново.");
+  }
+  const page = { turnId: request.turnId, scope: request.scope, groupId: request.groupId ?? "",
+    offset, generation, nextOffset: null, entries: [] };
+  const result = { ...identity, activityPage: page };
+  let entriesBytes = 0;
+  for (let index = offset; index < activities.length; index += 1) {
+    const bytes = utf8ByteLength(JSON.stringify(activities[index])) + (index > offset ? 1 : 0);
+    const nextOffset = index + 1 < activities.length ? index + 1 : null;
+    const envelope = { ...result, activityPage: { ...page, nextOffset, entries: [] } };
+    if (utf8ByteLength(JSON.stringify(envelope)) + entriesBytes + bytes > maxBytes) {
+      if (!page.entries.length) throw new TaskHistoryResponseBudgetError(maxBytes);
+      break;
+    }
+    entriesBytes += bytes;
+    page.entries.push(activities[index]);
+    page.nextOffset = nextOffset;
+  }
+  return result;
+}
 
 function annotationRequest(message, receipt) {
   return receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest;
@@ -589,7 +622,7 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    if (!params.visualization && !params.annotationSource) scheduleCatalogRefresh();
+    if (!params.visualization && !params.annotationSource && !params.activityPage) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
@@ -678,6 +711,70 @@ export function createDesktopTaskHistoryFactory({
         precedingAnnotations: precedingAnnotations.map(({ text, ...user }) => user) } };
       return Buffer.byteLength(JSON.stringify(legacy)) <= maxBytes ? legacy : result;
     }
+    if (params.activityPage) {
+      const request = params.activityPage;
+      const { turnId, scope, groupId } = request;
+      const archive = scope === "archive" || scope === "archive-series";
+      const source = threadBindings.find(thread => thread.provider === provider && thread.threadId === selectedThreadId);
+      if ((!selectedStreamId && binding.streamId) || !source || typeof turnId !== "string" || !turnId || turnId.length > 200
+        || !["turn", "grouped", "group", "series", "archive", "archive-series"].includes(scope)
+        || ((scope === "group" || scope === "series" || archive)
+          ? typeof groupId !== "string" || !groupId || groupId.length > 300
+          : groupId != null && groupId !== "")) {
+        throw new Error("Некорректный источник выполненных действий");
+      }
+      const readActivities = async () => {
+        if (archive) {
+          if (provider !== "codex") throw new Error("Архив действий недоступен");
+          const { generation, sourceSize, sourceHash, offset: archiveOffset } = request.archiveSource ?? {};
+          if (typeof generation !== "string" || !generation || !Number.isSafeInteger(sourceSize) || sourceSize <= 0
+            || typeof sourceHash !== "string" || !sourceHash
+            || (scope === "archive-series" && (!Number.isSafeInteger(archiveOffset) || archiveOffset < 0))) {
+            throw new Error("Некорректный источник архива действий");
+          }
+          const page = await historyReader.refresh(source, {
+            tracePage: { turnId, generation, sourceSize, sourceHash,
+              ...(scope === "archive-series" ? { offset: archiveOffset } : { groupId }) },
+          });
+          if (page?.turnId !== turnId || page.generation !== generation || page.sourceSize !== sourceSize
+            || page.sourceHash !== sourceHash) throw new Error("Группа действий недоступна");
+          if (scope === "archive-series") {
+            const actions = page.offset === archiveOffset && turnActivitySeries({ activityGroups: page.groups }).series.get(groupId);
+            if (!actions) throw new Error("Группа действий недоступна");
+            return actions;
+          }
+          const groups = page.groups?.filter(group => group.id === groupId) ?? [];
+          if (groups.length !== 1) throw new Error("Группа действий недоступна");
+          return groups[0].activities ?? [];
+        }
+        const run = runs.forTask(source);
+        const isCurrentRun = run && taskRunIsActive(run) && run.provider === provider && run.threadId === selectedThreadId
+          && (run.turnId ?? run.id) === turnId;
+        const durable = isCurrentRun ? null : await historyReader.readTurn?.({ provider, threadId: selectedThreadId, turnId });
+        const key = `${provider}:${selectedThreadId}`;
+        const cached = isCurrentRun ? null : readCachedTurn(providerHistories, key, turnId);
+        const turn = isCurrentRun ? run : durable
+          ? mergeCachedTaskHistory(cached ? [cached] : [], [durable])[0]
+          : cached ?? readCachedTurn(hydratedHistories, key, turnId);
+        if (!turn) throw new Error("Действия этого хода недоступны");
+        if (scope === "series") {
+          const actions = turnActivitySeries(turn).series.get(groupId);
+          if (!actions) throw new Error("Группа действий недоступна");
+          return actions;
+        }
+        if (scope === "turn") return turn.activities ?? [];
+        const groups = turn.activityGroups ?? [];
+        if (scope === "grouped") return groups.flatMap(group => group.activities ?? []);
+        const matches = groups.filter(group => group.id === groupId);
+        if (matches.length !== 1) throw new Error("Группа действий недоступна");
+        return matches[0].activities ?? [];
+      };
+      const activities = await measure("history-activity-read", readActivities);
+      return sync("history-activity-fit", () => fitActivityPage(
+        { provider, threadId: selectedThreadId, streamId: selectedStreamId }, request,
+        activities, historyResponseBytes(params.maxResponseBytes),
+      ));
+    }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
       const source = threadBindings.find((thread) => thread.provider === provider && thread.threadId === selectedThreadId);
@@ -746,9 +843,10 @@ export function createDesktopTaskHistoryFactory({
         throw error;
       }
       const presentationStarted = performance.now();
-      const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
+      const { activityGroups: groups = [], activityTimeline } = turnActivityPreview({ activityGroups: tracePage.groups });
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
-      return { provider, threadId: selectedThreadId, tracePage: { ...tracePage, groups } };
+      return { provider, threadId: selectedThreadId,
+        tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
@@ -1112,10 +1210,7 @@ export function createDesktopTaskHistoryFactory({
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),
           startedAt: item.startedAt ?? null,
           completedAt: item.completedAt ?? null,
-          activities: Array.isArray(item.activities) ? item.activities : [],
-          ...(Array.isArray(item.activityGroups) && item.activityGroups.length
-            ? { activityGroups: item.activityGroups.map(assistantTraceAnnotationPresentation) }
-            : {}),
+          ...turnActivityPreview(item),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
               (Array.isArray(item.messages) ? item.messages : []).map((message) => {
@@ -1318,25 +1413,25 @@ export function createDesktopTaskHistoryFactory({
       const fitOptions = {
         ownedProjection: true,
         includeTruncationProof: true,
+        reservedBytes: HISTORY_VERSION_BYTES,
         ...(deferProviderRefresh ? {
           preferCompleteTail: true,
           knownFinal: params.knownFinal ?? entry.latestFinal,
-          reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
         } : {}),
       };
-      const maxBytes = Math.min(
-        Math.max(Number(params.maxResponseBytes) || 3_500_000, 64 * 1_024),
-        3_500_000,
-      );
+      const maxBytes = historyResponseBytes(params.maxResponseBytes);
       if (!focused) return responseBudget.fit(payload, { ...fitOptions, maxBytes });
       // The selected turn has a bounded share of the same transport budget.
+      const focusBytes = Math.min(256 * 1_024, Math.floor(maxBytes / 2));
       const focus = responseBudget.fit({ items: [focused] }, {
-        maxBytes: Math.min(256 * 1_024, maxBytes / 2),
+        maxBytes: Math.max(focusBytes, MIN_HISTORY_BYTES),
+        reservedBytes: Math.max(0, MIN_HISTORY_BYTES - focusBytes),
       });
       const focusPayload = { focusedItem: focus.items[0] };
       const history = responseBudget.fit(payload, {
         ...fitOptions,
-        maxBytes: maxBytes - Buffer.byteLength(JSON.stringify(focusPayload), "utf8"),
+        maxBytes,
+        reservedBytes: HISTORY_VERSION_BYTES + Buffer.byteLength(JSON.stringify(focusPayload), "utf8") - 1,
       });
       return { ...history, ...focusPayload };
     });

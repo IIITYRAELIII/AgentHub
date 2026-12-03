@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
-import { normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
+import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
 
 const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
 
@@ -307,4 +308,107 @@ export function codexItemActivity(item, completed) {
   const subagent = codexSubagentActivity(item, completed);
   if (subagent) return { ...base, ...subagent };
   return null;
+}
+
+function mergeMatchingExchangePredecessors(left, right) {
+  for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
+    if (left?.[key] && right[key]) return left[key] === right[key] ? { ...left, ...right } : null;
+  }
+  return null;
+}
+
+/** Comparable native start positions refine the retained sequence. Legacy records keep their slots. */
+export function turnActivitySeries({ activities, activityGroups, userMessages, messages }) {
+  const groups = Array.isArray(activityGroups) ? activityGroups : [];
+  const grouped = groups.some(group => group.activities?.length);
+  const timeline = [];
+  const series = new Map();
+  if (!grouped && !activities?.length) return { timeline, series };
+  const events = groups.flatMap((group, groupIndex) => [
+    ...(String(group.reasoning ?? "").trim() ? [{ groupIndex, order: group.nativeOrder }] : []),
+    ...(grouped ? (group.activities ?? []).map((activity, index) => ({
+      activity, order: activity.nativeOrder, groupId: group.id ?? groupIndex, activityIndex: index,
+    })) : []),
+  ]);
+  if (!grouped) events.push(...activities.map((activity, index) => ({
+    activity, order: activity.nativeOrder, groupId: null, activityIndex: index,
+  })));
+  const sequences = new Map();
+  for (const [slot, event] of events.entries()) {
+    const { sequence, index } = event.order ?? {};
+    if (!sequence || !Number.isSafeInteger(index)) continue;
+    if (!sequences.has(sequence)) sequences.set(sequence, { entries: [], ordered: true });
+    const position = sequences.get(sequence);
+    if (position.entries.at(-1)?.index > index) position.ordered = false;
+    position.entries.push({ slot, event, index });
+  }
+  for (const { entries, ordered } of sequences.values()) {
+    if (ordered) continue;
+    const sorted = entries.toSorted((a, b) => a.index - b.index);
+    for (const [i, { slot }] of entries.entries()) events[slot] = sorted[i].event;
+  }
+  let pending = [];
+  let anchor = null;
+  const users = Array.isArray(userMessages) ? userMessages : Array.isArray(messages) ? messages : [];
+  let precedingUser = normalizedResponseAnnotationTarget(users.find(user =>
+    user?.role === "user" && user.providerAccepted !== false));
+  const firstCallOccurrences = new Map();
+  function flush() {
+    if (!pending.length) return;
+    // The address follows the first call. Growth of the series is checked by the separate page generation.
+    const first = pending[0];
+    const firstCall = JSON.stringify([first.groupId, first.activity.id ?? first.activityIndex]);
+    const occurrence = firstCallOccurrences.get(firstCall) ?? 0;
+    firstCallOccurrences.set(firstCall, occurrence + 1);
+    const seriesId = createHash("sha256")
+      .update(firstCall).update(":").update(String(occurrence))
+      .digest("base64url");
+    const clientId = anchor?.clientUserMessageId;
+    // A provider item ID may be reused by another user message in the same turn.
+    const placement = clientId && users.some(user =>
+      user?.role === "user" && user.providerAccepted !== false && user.clientUserMessageId === clientId)
+      ? { clientUserMessageId: clientId } : anchor;
+    timeline.push({ seriesId, count: pending.length, ...(placement ? { exchangeAfterUser: placement } : {}) });
+    series.set(seriesId, pending.map(event => event.activity));
+    pending = [];
+    anchor = null;
+  }
+  for (const event of events) {
+    if (!event.activity) {
+      if (event.groupIndex == null) continue;
+      flush();
+      timeline.push({ groupIndex: event.groupIndex });
+      const observedUser = normalizedResponseAnnotationTarget(groups[event.groupIndex].exchangeAfterUser);
+      if (observedUser) precedingUser = mergeMatchingExchangePredecessors(precedingUser, observedUser) ?? observedUser;
+      continue;
+    }
+    const nextAnchor = normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser);
+    if (nextAnchor) {
+      // A matching partial observation adds aliases without discarding the known user identity.
+      const matching = mergeMatchingExchangePredecessors(precedingUser, nextAnchor);
+      if (pending.length && precedingUser && !matching) flush();
+      precedingUser = matching ?? nextAnchor;
+      anchor = precedingUser;
+    }
+    pending.push(event);
+  }
+  flush();
+  return { timeline, series };
+}
+
+/** Details stay on the run/turn. Chat projections carry descriptors, never action bodies. */
+export function turnActivityPreview(turn = {}) {
+  const { activities, activityGroups } = turn;
+  const activityCount = Array.isArray(activities) ? activities.length : 0;
+  const { timeline, series } = turnActivitySeries(turn);
+  return {
+    ...(activityCount ? { activityCount } : {}),
+    ...(series.size ? { activityTimeline: timeline } : {}),
+    ...(Array.isArray(activityGroups) && activityGroups.length ? {
+      activityGroups: activityGroups.map(({ activities: entries, ...group }) => assistantTraceAnnotationPresentation({
+        ...structuredClone(group),
+        ...(entries?.length ? { activityCount: entries.length } : {}),
+      })),
+    } : {}),
+  };
 }

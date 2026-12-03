@@ -1,4 +1,5 @@
-import { assistantTraceAnnotationPresentation, codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { turnActivityPreview } from "../../domain/run-activity.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
@@ -24,7 +25,6 @@ import { deferredLaunchWaitReason } from "../../application/deferred-input-contr
 import { createSnapshotCollectionDelta } from "./snapshot-collection-delta.mjs";
 import { deferredInputAttachments } from "./deferred-input-presentation-service.mjs";
 
-const MAX_COMPACT_ACTIVITY_DETAIL_CHARS = 1_200;
 const TRACE_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const traceId = (value) => {
   const text = String(value ?? "").trim();
@@ -428,7 +428,7 @@ export function createDesktopSnapshotFactory({
     };
   }
 
-  function desktopRunSnapshot(run, { compactSnapshot = false, operationKind = "" } = {}) {
+  function desktopRunSnapshot(run, { operationKind = "" } = {}) {
     if (!run) return null;
     const promptReceipt = receipts.forMessage?.(run);
     const promptDisplay = receiptUserDisplay(promptReceipt, run);
@@ -447,22 +447,6 @@ export function createDesktopSnapshotFactory({
     const responseProjection = codexAssistantResponseProjection(
       run.responseText, run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences,
     );
-    const compactActivity = (activity) => {
-      const cloned = structuredClone(activity);
-      if (!compactSnapshot || typeof cloned?.detail !== "string") return cloned;
-      if (cloned.detail.length <= MAX_COMPACT_ACTIVITY_DETAIL_CHARS) return cloned;
-      return {
-        ...cloned,
-        detail: `${cloned.detail.slice(0, MAX_COMPACT_ACTIVITY_DETAIL_CHARS)}…`,
-      };
-    };
-    const activityGroups = (Array.isArray(run.activityGroups) ? run.activityGroups : []).map((group) => assistantTraceAnnotationPresentation({
-      ...structuredClone(group),
-      activities: (Array.isArray(group?.activities) ? group.activities : []).map(compactActivity),
-    }));
-    const activities = compactSnapshot && activityGroups.length
-      ? []
-      : (Array.isArray(run.activities) ? run.activities : []).map(compactActivity);
     const runUserMessages = Array.isArray(run.userMessages) ? run.userMessages : [];
     const turnReceiptsValue = receipts.forTurn?.({
       provider: run.provider,
@@ -612,10 +596,7 @@ export function createDesktopSnapshotFactory({
       startedAt: run.startedAt ?? null,
       providerConnection: run.providerStart?.connection ?? null,
       lastActivityAt: run.lastMeaningfulProgressAt ?? run.progressHeartbeatAt ?? run.startedAt ?? null,
-      activities,
-      ...(activityGroups.length
-        ? { activityGroups }
-        : {}),
+      ...turnActivityPreview(run),
       context: desktopContextSnapshot(run.threadId, run.turnId),
     };
   }
@@ -758,7 +739,6 @@ export function createDesktopSnapshotFactory({
       maintenance: maintenance.entryFor?.(task) ?? null,
       context,
       run: desktopRunSnapshot(visibleRun, {
-        compactSnapshot,
         operationKind: visibleRun ? "user-turn" : "",
       }),
     };

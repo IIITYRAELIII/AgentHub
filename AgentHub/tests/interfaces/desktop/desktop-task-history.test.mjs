@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { ManagedRunHistoryService } from "../../../src/application/managed-run-history-service.mjs";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
+import { fitTaskHistoryPayload } from "../../../src/domain/response-budget.mjs";
+import { turnActivityPreview } from "../../../src/domain/run-activity.mjs";
+import { readCodexTracePage } from "../../../src/providers/codex/codex-trace-page.mjs";
 import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -238,7 +241,7 @@ function fixture(overrides = {}) {
     responseBudget: {
       fit: (payload, options) => {
         calls.fit = options;
-        return payload;
+        return state.fit ? state.fit(payload, options) : payload;
       },
     },
     attachmentImporter: async (sources) => {
@@ -797,7 +800,7 @@ test("desktop task history resolves selection and merges the active run", async 
     id: "client-4.png",
     type: "image/png",
   }]);
-  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, maxBytes: 3_500_000 });
+  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: 35, maxBytes: 3_500_000 });
   assert.match(result.version, /^[A-Za-z0-9_-]{22}$/u);
 });
 
@@ -1800,8 +1803,9 @@ test("desktop task history overlays a saved final before provider hydration catc
 
   assert.equal(result.items[0].answer, "Сохранённый финальный ответ");
   assert.equal(result.items[0].messages.at(-1).text, "Сохранённый финальный ответ");
-  assert.equal(result.items[0].activities.length, 105);
-  assert.deepEqual(result.items[0].activityGroups, state.history[3].activityGroups);
+  assert.equal(result.items[0].activityCount, 105);
+  assert.equal(result.items[0].activities, undefined);
+  assert.deepEqual(result.items[0].activityGroups, [{ id: "group-1", reasoning: "Проверяю.", activityCount: 1 }]);
   assert.equal(result.items[0].completed, true);
   assert.equal(typeof desktopTaskHistory, "function");
 });
@@ -2146,9 +2150,181 @@ test("desktop task history preserves pagination, field limits and response budge
   assert.equal(result.nextBefore, 1);
   assert.equal(result.items[0].answer.length, 1_000);
   assert.equal(result.items[0].messages[1].text.length, 1_000);
-  assert.equal(result.items[0].activities.length, 105);
+  assert.equal(result.items[0].activityCount, 105);
+  assert.equal(result.items[0].activities, undefined);
   assert.equal(result.items[0].messages.some((message) => message.role === "tool"), false);
-  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, maxBytes: 64 * 1_024 });
+  assert.deepEqual(calls.fit, { ownedProjection: true, includeTruncationProof: true, reservedBytes: 35, maxBytes: 64 * 1_024 });
+});
+
+test("scrollback fits the full versioned payload at all transport caps", async () => {
+  const { desktopTaskHistory, state } = fixture({ run: null });
+  const final = 'Ответ "🌙"\\\u0001'.repeat(800);
+  state.history = [0, 1, 2].map(index => ({
+    id: `retained-${index}`, completed: true, terminalRevision: 1,
+    messages: [{ itemId: `user-${index}`, role: "user", text: "Question" },
+      { itemId: `final-${index}`, role: "agent", phase: "final", text: final }],
+    ...(index === 0 ? { activityGroups: [{ id: "reasoning", reasoning: "x", activities: [] }] } : {}),
+  }));
+  const request = { provider: "codex", threadId: "thread-1", before: 2, limit: 2 };
+  const unbounded = await desktopTaskHistory(request);
+  const fullBytes = value => Buffer.byteLength(JSON.stringify(value));
+  const withoutVersion = { ...unbounded, version: undefined };
+  state.fit = fitTaskHistoryPayload;
+  for (const maxResponseBytes of [65_536, 850_000, 3_500_000]) {
+    state.history[0].activityGroups[0].reasoning = "x".repeat(maxResponseBytes - fullBytes(withoutVersion) - 3);
+    const result = await desktopTaskHistory({ ...request, maxResponseBytes });
+    assert.ok(fullBytes(result) <= maxResponseBytes);
+    assert.equal(result.version.length, 22);
+    assert.deepEqual(result.items.map(item => item.messages.at(-1).text), [final, final]);
+    assert.deepEqual([result.start, result.end, result.nextBefore], [0, 2, null]);
+  }
+  state.history[0].activityGroups[0].reasoning = "x".repeat(90_000);
+  const focused = await desktopTaskHistory({ ...request, focusTurnId: "retained-0", maxResponseBytes: 65_536 });
+  assert.ok(fullBytes(focused) <= 65_536);
+  assert.equal(focused.focusedItem.id, "retained-0");
+  assert.equal(focused.focusedItem.messages.at(-1).text, final);
+});
+
+test("activity detail loads only by exact Stream and turn and paginates without duplicating reasoning", async () => {
+  const actions = Array.from({ length: 30 }, (_, index) => ({
+    id: `action-${index}`, type: "tool", label: "MCP call", detail: '"\\\r\n🌙'.repeat(630),
+  }));
+  const turn = { id: "turn-addressed", completed: true, terminalRevision: 1,
+    messages: [{ itemId: "final-addressed", role: "agent", phase: "final", text: "Answer" }],
+    activities: actions, activityGroups: [{ id: "commentary-addressed", reasoning: "Retained thought", activities: actions }],
+  };
+  const exactReads = [];
+  const { desktopTaskHistory, state, calls } = fixture({ run: null, history: [turn], fit: fitTaskHistoryPayload,
+    readTurn: async identity => {
+      exactReads.push(identity);
+      return identity.turnId === turn.id ? turn : null;
+    },
+  });
+  state.entries = [{ ...state.entries[0], streamId: "stream-addressed" }];
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-addressed" };
+  const preview = await desktopTaskHistory({ ...identity, coldHistory: true });
+  assert.deepEqual(exactReads, []);
+  assert.equal(preview.items[0].activities, undefined);
+  assert.equal(preview.items[0].activityCount, 30);
+  assert.deepEqual(preview.items[0].activityGroups, [{ id: "commentary-addressed", reasoning: "Retained thought", activityCount: 30 }]);
+  assert.ok(!JSON.stringify(preview).includes("MCP call"));
+  const request = { ...identity, maxResponseBytes: 65_536 };
+  const activityPage = { turnId: turn.id, scope: "grouped", offset: 0 };
+  const first = await desktopTaskHistory({ ...request, activityPage });
+  assert.deepEqual(exactReads, [{ provider: "codex", threadId: "thread-1", turnId: turn.id }]);
+  assert.ok(first.activityPage.nextOffset > 0);
+  assert.equal(first.tracePage, undefined);
+  assert.ok(!JSON.stringify(first).includes("Retained thought"));
+  const entries = [...first.activityPage.entries];
+  for (let offset = first.activityPage.nextOffset; offset != null;) {
+    const result = await desktopTaskHistory({ ...request, activityPage: { ...activityPage, offset, generation: first.activityPage.generation } });
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= request.maxResponseBytes);
+    entries.push(...result.activityPage.entries);
+    offset = result.activityPage.nextOffset;
+  }
+  assert.deepEqual(entries, actions);
+  const [{ groupIndex }, { seriesId, count }] = preview.items[0].activityTimeline;
+  assert.equal(groupIndex, 0);
+  assert.equal(count, actions.length);
+  const seriesPage = { ...activityPage, scope: "series", groupId: seriesId };
+  const series = (await desktopTaskHistory({ ...request, activityPage: seriesPage })).activityPage;
+  assert.deepEqual(series.entries, first.activityPage.entries);
+  assert.equal(series.nextOffset, first.activityPage.nextOffset);
+  await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...seriesPage, groupId: "foreign-series" } }), /Группа действий недоступна/u);
+  assert.equal(calls.refreshes, 0);
+  await assert.rejects(() => desktopTaskHistory({ ...request, threadId: "foreign-thread", activityPage }), /Некорректный источник/u);
+  await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, scope: "group", groupId: "foreign-group" } }), /Группа действий недоступна/u);
+  await assert.rejects(() => desktopTaskHistory({ ...request, activityPage: { ...activityPage, offset: 1, generation: "stale" } }), /Список действий изменился/u);
+});
+
+test("a published live series address survives append while continuation remains exact", async () => {
+  const { desktopTaskHistory, state } = fixture({ fit: fitTaskHistoryPayload });
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-addressed" };
+  state.entries = [{ ...state.entries[0], streamId: identity.streamId }];
+  const action = index => ({ id: `call-${index}`, type: "tool", label: `Call ${index}` });
+  const first = { ...action(1), exchangeAfterUser: { clientUserMessageId: "client-live",
+    itemId: "saved-root", sourceOccurrenceId: "retained-root" } };
+  const partial = { ...action(4), exchangeAfterUser: { itemId: "saved-root" } };
+  const second = { ...action(2), exchangeAfterUser: { clientUserMessageId: "client-live", itemId: "native-root" } };
+  const afterSteer = { ...action(5), exchangeAfterUser: { clientUserMessageId: "client-steer", itemId: "native-root" } };
+  const following = action(3);
+  const group = { id: "first", reasoning: "First thought", activities: [first] };
+  Object.assign(state.run, { ...identity, status: "running",
+    activities: [first, following], activityGroups: [group,
+      { id: "following", reasoning: "Second thought", activities: [following] }],
+  });
+  const series = () => turnActivityPreview(state.run).activityTimeline.filter(item => item.seriesId);
+  const [published, other] = series();
+  const activityPage = { turnId: state.run.turnId, scope: "series", groupId: published.seriesId, offset: 0 };
+  const original = (await desktopTaskHistory({ ...identity, activityPage })).activityPage;
+  assert.deepEqual(original.entries, [first]);
+  // The actual handler sees the appended action by the time the earlier click arrives.
+  group.activities.push(partial, second, afterSteer);
+  const appended = (await desktopTaskHistory({ ...identity, activityPage })).activityPage;
+  assert.deepEqual(appended.entries, [first, partial, second]);
+  assert.equal(series()[0].seriesId, published.seriesId);
+  const [, steerSeries, followingSeries] = series();
+  assert.equal(steerSeries.exchangeAfterUser.clientUserMessageId, "client-steer");
+  assert.equal(followingSeries.seriesId, other.seriesId);
+  assert.deepEqual((await desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
+    groupId: steerSeries.seriesId } })).activityPage.entries, [afterSteer]);
+  await assert.rejects(() => desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
+    offset: 1, generation: original.generation } }), /Список действий изменился/u);
+  assert.deepEqual((await desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
+    groupId: other.seriesId } })).activityPage.entries, [following]);
+  await assert.rejects(() => desktopTaskHistory({ ...identity, activityPage: { ...activityPage,
+    groupId: "foreign-series" } }), /Группа действий недоступна/u);
+});
+
+test("archived activity reads allow append and reject rewritten bytes under the same action IDs", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-archive-activities-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const identity = { provider: "codex", threadId: "thread-1", streamId: "stream-archive" };
+  const turnId = "turn-archive";
+  const line = row => JSON.stringify(row) + "\n";
+  const action = (callId, name) => line({ type: "response_item",
+    payload: { type: "function_call", call_id: callId, name, arguments: "{}" } });
+  const prefix = line({ type: "session_meta", payload: { id: identity.threadId } })
+    + line({ type: "event_msg", payload: { type: "task_started", turn_id: turnId } });
+  const original = prefix + action("action-1", "fixture_before");
+  const appended = action("action-2", "fixture_append");
+  await writeFile(rollout, original);
+  const { desktopTaskHistory, state } = fixture({ run: null,
+    refresh: (owner, { tracePage }) => {
+      assert.equal(owner.threadId, identity.threadId);
+      return readCodexTracePage(rollout, tracePage);
+    },
+  });
+  state.entries = [{ ...state.entries[0], streamId: identity.streamId }];
+  const { tracePage } = await desktopTaskHistory({ ...identity, tracePage: { turnId, offset: 0 } });
+  const { generation, sourceSize, sourceHash } = tracePage;
+  const group = tracePage.groups.find(value => value.activityCount === 1);
+  assert.ok(group);
+  assert.equal(group.activities, undefined);
+  const activityPage = { turnId, scope: "archive", groupId: group.id, offset: 0,
+    archiveSource: { generation, sourceSize, sourceHash } };
+  const read = page => desktopTaskHistory({ ...identity, activityPage: page });
+  const first = (await read(activityPage)).activityPage;
+  assert.equal(first.entries.length, 1);
+  const seriesRequest = { ...activityPage, scope: "archive-series", groupId: tracePage.activityTimeline[0].seriesId,
+    archiveSource: { ...activityPage.archiveSource, offset: tracePage.offset } };
+  assert.deepEqual((await read(seriesRequest)).activityPage.entries, first.entries);
+  await appendFile(rollout, appended);
+  assert.deepEqual((await read(activityPage)).activityPage, first);
+  assert.deepEqual((await read(seriesRequest)).activityPage.entries, first.entries);
+  const continued = { ...activityPage, offset: 1, generation: first.generation };
+  assert.deepEqual((await read(continued)).activityPage.entries, []);
+
+  await writeFile(rollout, prefix + action("action-1", "fixture_after_") + appended);
+  const rewritten = (await desktopTaskHistory({ ...identity, tracePage: { turnId, offset: 0 } })).tracePage;
+  await assert.rejects(() => read(seriesRequest), /Trace source (?:prefix |range )?changed/u);
+  assert.equal(rewritten.groups[0].id, group.id);
+  assert.notEqual(rewritten.sourceHash, sourceHash);
+  for (const request of [activityPage, continued]) {
+    await assert.rejects(() => read(request), /Trace source (?:prefix )?changed/u);
+  }
+  await assert.rejects(() => read({ ...activityPage, archiveSource: undefined }), /Некорректный источник архива/u);
 });
 
 test("desktop task history can await provider hydration for a completed image response", async () => {

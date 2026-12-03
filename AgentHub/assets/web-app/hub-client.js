@@ -1398,6 +1398,8 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       text: replacement.answer,
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
+      activityCount: existingAgent?.activityCount,
+      activityTimeline: existingAgent?.activityTimeline,
       activityGroups: Array.isArray(existingAgent?.activityGroups) ? existingAgent.activityGroups : [],
       turnStartedAt: existingAgent?.turnStartedAt ?? null,
       turnCompletedAt: replacement.time,
@@ -1664,6 +1666,8 @@ function updateLiveMessage(taskIdValue, selected) {
     text: response,
     attachments: attachmentViews(run.responseAttachments),
     activities: run.activities ?? [],
+    activityCount: run.activityCount,
+    activityTimeline: run.activityTimeline,
     activityGroups: run.activityGroups ?? [],
     responsePhase: run.responsePhase ?? "",
     responseAnnotationReferences: Array.isArray(run.responseAnnotationReferences)
@@ -4471,6 +4475,22 @@ agentHub.on("history:annotation-source", ({ source, streamId, commandId, resolve
       throw new Error("Annotation source identity mismatch");
     }
     resolve(result.annotationSource);
+  }).catch(reject);
+});
+
+agentHub.on("history:activity-page", ({ identity, activityPage, resolve, reject }) => {
+  const { provider, threadId, streamId } = identity;
+  void control("task-history", { provider, threadId, streamId, activityPage }).then(result => {
+    const page = result?.activityPage;
+    if (result?.provider !== provider || result.threadId !== threadId || result.streamId !== streamId
+      || page?.turnId !== activityPage.turnId || page.scope !== activityPage.scope
+      || page.groupId !== (activityPage.groupId ?? "") || page.offset !== activityPage.offset
+      || typeof page.generation !== "string" || (activityPage.generation && page.generation !== activityPage.generation)
+      || !Array.isArray(page.entries) || (page.nextOffset != null
+        && (!page.entries.length || page.nextOffset !== page.offset + page.entries.length))) {
+      throw new Error("Сервер вернул другую страницу действий");
+    }
+    resolve(page);
   }).catch(reject);
 });
 
