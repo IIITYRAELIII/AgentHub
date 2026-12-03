@@ -1030,15 +1030,13 @@ test("versioned direct shell assets are complete, immutable, and cross-origin re
     assert.match(response.headers.get("cache-control"), /immutable/u);
     assert.equal(body.length, source.length);
     assert.equal(createHash("sha256").update(body).digest("hex"), createHash("sha256").update(source).digest("hex"));
-    for (const bank of ["ocean", "contour", "ion", "prism", "orbit"]) {
-      for (const event of ["reply", "question", "interstream"]) {
-        const asset = `sounds/${bank}-${event}.wav`;
-        const sound = await fetch(`${address.url}${asset}`);
-        assert.equal(sound.status, 200);
-        assert.equal(sound.headers.get("content-type"), "audio/wav");
-        assert.deepEqual(Buffer.from(await sound.arrayBuffer()),
-          await readFile(path.resolve(import.meta.dirname, "../../../assets/web-app", asset)));
-      }
+    for (const event of ["reply", "question", "interstream"]) {
+      const asset = `sounds/ocean-${event}.wav`;
+      const sound = await fetch(`${address.url}${asset}`);
+      assert.equal(sound.status, 200);
+      assert.equal(sound.headers.get("content-type"), "audio/wav");
+      assert.deepEqual(Buffer.from(await sound.arrayBuffer()),
+        await readFile(path.resolve(import.meta.dirname, "../../../assets/web-app", asset)));
     }
   } finally {
     await server.close();

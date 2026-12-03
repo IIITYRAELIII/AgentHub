@@ -251,14 +251,13 @@ function syncAnswerPermission() {
 const noticePreferences = window.AgentHubAnswerNotifications.preferences();
 const noticeSection = document.querySelector("[data-notice-section]");
 const volumeInput = noticeSection.querySelector("[data-notice-volume]");
-const bankSelect = noticeSection.querySelector("[data-notice-bank]");
 const volumeLevel = noticeSection.querySelector("[data-notice-level]");
-function renderNoticeVolume(volume) {
+function renderNoticeVolume(volume, soundEnabled) {
   volumeInput.value = String(volume);
   volumeLevel.value = volume + "%";
   volumeInput.setAttribute("aria-valuetext", volumeLevel.value);
   for (const sound of noticeSection.querySelectorAll("[data-answer-notification-sound]")) {
-    sound.volume = volume / 100;
+    sound.volume = soundEnabled ? volume / 100 : 0;
   }
 }
 function renderNoticeSettings() {
@@ -267,29 +266,24 @@ function renderNoticeSettings() {
   for (const toggle of noticeSection.querySelectorAll("[data-notice-switch]")) {
     toggle.checked = settings[toggle.dataset.noticeSwitch];
   }
-  bankSelect.value = settings.bank;
-  bankSelect.__themedSelect?.render();
-  renderNoticeVolume(settings.volume);
+  renderNoticeVolume(settings.volume, settings.sound);
 }
 renderNoticeSettings();
 syncAnswerPermission();
 noticeSection.addEventListener("change", ({ target }) => {
-  if (target.dataset.noticeSwitch) noticePreferences.update(target.dataset.noticeSwitch, target.checked);
-  if (target === bankSelect) noticePreferences.update("bank", bankSelect.value);
+  if (!target.dataset.noticeSwitch) return;
+  noticePreferences.update(target.dataset.noticeSwitch, target.checked);
+  renderNoticeSettings();
 });
 volumeInput.addEventListener("input", () => {
   noticePreferences.update("volume", volumeInput.valueAsNumber);
-  renderNoticeVolume(volumeInput.valueAsNumber);
+  renderNoticeVolume(volumeInput.valueAsNumber, noticePreferences.get().sound);
 });
 window.addEventListener("storage", event => {
   if (event.key === window.AgentHubAnswerNotifications.storageKey || event.key === null) {
     noticePreferences.reload();
     renderNoticeSettings();
   }
-});
-noticeSection.addEventListener("click", event => {
-  const preview = event.target.closest("[data-notice-preview]");
-  if (preview) void playAnswerSound(preview.dataset.noticePreview, noticePreferences.get());
 });
 permissionButton?.addEventListener("click", async () => {
   try { await notifications.requestPermission(); }
@@ -298,8 +292,8 @@ permissionButton?.addEventListener("click", async () => {
 });
 const chimeAttempts = new WeakMap();
 async function playAnswerSound(kind, settings) {
-  if (!settings.volume) return false;
-  const sound = noticeSection.querySelector(`[data-answer-notification-sound="${settings.bank}-${kind}"]`);
+  if (!settings.sound || !settings.volume) return false;
+  const sound = noticeSection.querySelector(`[data-answer-notification-sound="ocean-${kind}"]`);
   if (!sound) return false;
   let deadline;
   try {
@@ -331,10 +325,13 @@ const observeReadyAnswers = window.AgentHubAnswerNotifications.create({
     const titles = { reply: "Ответ готов", question: "Вопрос агента", interstream: "Межпоточный ответ" };
     const label = `${titles[kind]} · ${stream}`;
     const playing = playAnswerSound(kind, settings);
+    if (!settings.system) return;
     if (vscode) vscode.postMessage({ type: "agenthub:answer-ready", stream, kind });
     else if (notifications?.permission === "granted") {
       const started = await playing;
-      try { new notifications(label, { silent: started || noticePreferences.get().volume === 0, tag: key }); }
+      const current = noticePreferences.get();
+      if (!current.enabled || !current[kind] || !current.system) return;
+      try { new notifications(label, { silent: started || !current.sound || current.volume === 0, tag: key }); }
       catch { agentHub.toast(label); }
     } else agentHub.toast(label);
   },
