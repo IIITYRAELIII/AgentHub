@@ -99,11 +99,12 @@ receipts retain the item, even if its first readback fails. An unknown cancel
 result does not create that suppression. Existing snapshot generation fencing
 still rejects late responses.
 
-Desktop snapshots carry Task titles and revisioned deferred presentation, with
-full raw text and descriptions available through the existing addressed Task
-read. Full Task APIs retain their complete presentation. Until a matching full
-read succeeds, the Task editor cannot save an absent description. This projection
-does not truncate the canonical text or change the Desktop response size bound.
+Desktop snapshots carry the Task title, workflow status and at most 320
+characters of the description for the first visible frame. The addressed Task
+read provides revisioned details and the full description. Until that read
+matches, the Task editor cannot save the preview as a description. Updating the
+displayed workflow status refreshes the closed selector without emitting a user
+change event. Full Task APIs retain their complete presentation.
 See ADR-HUB-422-addressed-queue-receipts.
 
 A queued command is waiting even when its conflict kind is `message-intake`.

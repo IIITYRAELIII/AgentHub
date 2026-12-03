@@ -41,17 +41,22 @@ export class DesktopTaskBoardController {
     };
   }
 
-  read({ id, operationRequestId, argumentsHash, archivePreviewPage } = {}) {
+  read({ id, operationRequestId, argumentsHash, archivePreviewPage } = {}, context = null) {
     if (archivePreviewPage) return { archivePreviewPage: this.hubMcpService.readDesktopArchivePreviewPage(
       { id }, operationRequestId, argumentsHash, archivePreviewPage,
     ) };
     const operation = operationRequestId
       ? this.hubMcpService.readDesktopTaskOperation({ id }, operationRequestId, argumentsHash) : null;
+    const timing = context?.boardTiming;
+    const readCard = () => timing
+      ? timing.sync("task-card-read", () => this.taskBoard.card(id)) : this.taskBoard.card(id);
     let task = null;
-    try { if (id) task = this.taskBoard.card(id); }
+    try { if (id) task = readCard(); }
     catch (error) { if (!operation?.taskOperation?.terminal) throw error; }
-    if (!operation && !task) task = this.taskBoard.card(id);
-    return { task, taskOperations: id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [],
+    if (!operation && !task) task = readCard();
+    const readOperations = () => id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [];
+    const taskOperations = timing ? timing.sync("task-card-operation-read", readOperations) : readOperations();
+    return { task, taskOperations,
       ...(operation ? { operation } : {}) };
   }
 

@@ -62,6 +62,7 @@ test("Desktop snapshot transports deferred Task presentation within the existing
     assert.equal(Object.hasOwn(task, "rawText"), false);
     assert.equal(Object.hasOwn(task, "correctedText"), false);
     assert.equal(Object.hasOwn(task, "description"), false);
+    assert.equal(task.descriptionPreview, details.slice(0, 320));
   }
   const addressed = summaries[0];
   const read = await callDesktopControl("task-read", { id: addressed.id }, { runtimeRoot: directory });

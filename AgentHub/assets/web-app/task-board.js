@@ -451,6 +451,7 @@
     const status = taskWorkflowStatus(task);
     const statusChanged = !pending && control.value !== status;
     if (statusChanged) control.value = status;
+    if (optionsChanged || statusChanged) control.__themedSelect?.render();
     return { optionsChanged, statusChanged };
   }
 
@@ -1672,6 +1673,7 @@
 
   function closeTaskCard() {
     taskDetailsOpening += 1;
+    taskCardOpeningTrace = null;
     openTaskDetails.clear();
     pendingTaskDetails.clear();
     taskCardBackdrop?.remove();
@@ -1994,6 +1996,19 @@
   const openTaskDetails = new Map();
   const pendingTaskDetails = new Map();
   let taskDetailsOpening = 0;
+  let taskCardOpeningTrace = null;
+
+  function traceFirstTaskCardFrame(task) {
+    const opening = taskCardOpeningTrace;
+    if (!opening || opening.sent || !taskCardModal?.open
+      || (task.presentationDeferred && !task.descriptionPreview)) return;
+    opening.sent = true;
+    const trace = window.AgentHubCommandTrace;
+    trace.afterPaint("ui-render", "task-card-first-paint", opening.started, opening.id, {
+      render: task.presentationDeferred ? "summary" : "full",
+    }, null, () => taskCardOpeningTrace === opening && state.openTaskId === task.id
+      && taskCardModal.open && taskCardModal.getClientRects().length > 0);
+  }
 
   function requestOpenTaskDetails() {
     const task = state.tasks.find(item => item.id === state.openTaskId);
@@ -2001,7 +2016,7 @@
       || pendingTaskDetails.get(task.id)?.revision === task.detailsRevision) return;
     const request = { revision: task.detailsRevision, opening: taskDetailsOpening };
     pendingTaskDetails.set(task.id, request);
-    emit("read", { id: task.id, ...request });
+    emit("read", { id: task.id, ...request, clientTraceId: taskCardOpeningTrace?.id });
   }
 
   function renderOpenTaskCard() {
@@ -2020,7 +2035,11 @@
     const previewDescription = document.querySelector("[data-task-preview-description]");
     if (previewNumber) previewNumber.textContent = task.taskNumber || "";
     if (previewTitle) previewTitle.textContent = task.title || task.text;
-    if (previewDescription) previewDescription.textContent = task.description || "Описание пока не добавлено.";
+    if (previewDescription) {
+      previewDescription.textContent = task.presentationDeferred
+        ? task.descriptionPreview || "Загружаю описание…"
+        : task.description || "Описание пока не добавлено.";
+    }
     taskCardStatus.closest(".task-card-status-field").hidden = task.bucket === "backlog";
     syncTaskStatusControl(taskCardStatus, task, state.statusLanguage, {
       pending: state.savingStatusTaskId === task.id,
@@ -2152,11 +2171,18 @@
     ]);
     taskCardActions.replaceChildren(node("div", { class: "task-primary-actions" }, actions), lifecycle);
     syncTaskCardBackdrop();
+    traceFirstTaskCardFrame(task);
   }
 
-  function openTaskCard(task, { modal = false } = {}) {
+  function openTaskCard(task, { modal = false, sourceEvent } = {}) {
     taskCardOpener = document.activeElement?.closest?.("[data-board-task-id]") ?? null;
     taskDetailsOpening += 1;
+    const trace = window.AgentHubCommandTrace;
+    const interaction = sourceEvent && trace.interactionFor(sourceEvent);
+    taskCardOpeningTrace = {
+      id: interaction?.commandId || trace.currentId() || trace.newId(),
+      started: interaction?.started ?? trace.now(),
+    };
     // Full history belongs only to the open card, never to every card visited.
     pendingTaskDetails.clear();
     openTaskDetails.clear();
@@ -2172,6 +2198,7 @@
     setTaskCardOriginalExpanded(false);
     renderOpenTaskCard();
     syncTaskCardPlacement();
+    traceFirstTaskCardFrame(task);
     if (taskCardContent) taskCardContent.scrollTop = 0;
     scheduleTaskCardEditorSizing();
     requestOpenTaskDetails();
@@ -2279,12 +2306,12 @@
         if (boardRow && event.detail === 1) firstBoardClick = {
           card, id: task.id, x: event.clientX, y: event.clientY,
         };
-        openTaskCard(state.tasks.find((candidate) => candidate.id === task.id) ?? task);
+        openTaskCard(state.tasks.find((candidate) => candidate.id === task.id) ?? task, { sourceEvent: event });
       },
       onkeydown: (event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
-        openTaskCard(task, { modal: boardRow && event.shiftKey });
+        openTaskCard(task, { modal: boardRow && event.shiftKey, sourceEvent: event });
       },
       ondragstart: attachable ? (event) => {
         window.AgentHubCommandTrace.measure("ui-interaction", "task-drag-start", () => {
@@ -3304,7 +3331,8 @@
       const started = trace?.now();
       renderOpenTaskCard();
       if (commandId) trace.afterPaint("ui-render", "task-card-details", started, commandId,
-        { count: result.task?.workLog?.length || 0 });
+        { count: result.task?.workLog?.length || 0 }, null,
+        () => taskDetailsOpening === opening && state.openTaskId === id);
     },
     showDiff({ id, generation, result, error }) {
       if (id !== state.openTaskId || generation !== diffGeneration || !taskCardDiff) return;

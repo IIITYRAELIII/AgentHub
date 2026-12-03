@@ -114,13 +114,15 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "runtime-health",
   "send-message",
   "open-turn",
+  "workspace-message-open",
+  "board-task-read",
   "open-task",
   "select-task",
   "cancel-run",
   "deferred-input",
   "move-stream",
 ]);
-const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
+const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -542,7 +544,9 @@ async function sendBoundedFile(
   contentType,
   method = "GET",
   headers = {},
+  timing = null,
 ) {
+  timing?.responseBody({ responseBytes: bytes });
   response.writeHead(200, {
     ...responseHeaders(contentType),
     "Content-Length": String(bytes),
@@ -1413,7 +1417,9 @@ export class MiniAppServer {
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
             ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
             ...(timing && traceSelection ? { selectionTiming: timing } : {}),
-            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
+            ...(timing && action === "board-task-read" ? { boardTiming: timing } : {}),
+            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task"
+              || action === "workspace-message-open") ? { historyTiming: timing } : {}),
           },
         });
         const loopback = loopbackRequest(request);
@@ -1557,8 +1563,15 @@ export class MiniAppServer {
         json(response, 403, { error: "Локальные файлы Workspace доступны только локальному Agent Hub." }, method);
         return;
       }
+      const timing = preview ? createHttpReadTiming({
+        commandId: request.headers["x-agent-hub-trace-id"], route: "attachment-preview", response,
+        record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: { render: mode },
+      }) : null;
       try {
-        const file = await resolveWorkspaceFile(url.searchParams.get("path"));
+        const resolveFile = () => resolveWorkspaceFile(url.searchParams.get("path"));
+        const file = await (timing ? timing.measure("attachment-file-resolve", resolveFile) : resolveFile());
         const headers = { "Content-Disposition": downloadDisposition(file.name) };
         if (!preview) {
           await sendBoundedFile(response, file.target, file.bytes, file.type, method, headers);
@@ -1579,7 +1592,7 @@ export class MiniAppServer {
             json(response, 413, { error: "Файл слишком большой для предпросмотра" }, method);
             return;
           }
-          await sendBoundedFile(response, file.target, file.bytes, "application/octet-stream", method, headers);
+          await sendBoundedFile(response, file.target, file.bytes, "application/octet-stream", method, headers, timing);
           return;
         }
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
@@ -1587,7 +1600,7 @@ export class MiniAppServer {
           json(response, 415, { error: "Формат изображения не поддерживается" }, method);
           return;
         }
-        await sendBoundedFile(response, file.target, file.bytes, type, method, headers);
+        await sendBoundedFile(response, file.target, file.bytes, type, method, headers, timing);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
         json(response, 404, { error: imagePreview ? "Изображение недоступно"
@@ -1760,6 +1773,12 @@ export class MiniAppServer {
         return;
       }
       if (!await this.#authorize(request, response)) return;
+      const timing = createHttpReadTiming({
+        commandId: request.headers["x-agent-hub-trace-id"], route: "attachment-preview", response,
+        record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: { render: "attachment" },
+      });
       if (!this.#attachmentDirectory) {
         json(response, 503, { error: "Хранилище вложений недоступно." }, method);
         return;
@@ -1792,7 +1811,7 @@ export class MiniAppServer {
           });
           return;
         }
-        const info = await stat(target);
+        const info = await (timing ? timing.measure("attachment-file-stat", () => stat(target)) : stat(target));
         if (!info.isFile() || info.size < 1 || info.size > this.#attachmentUploadLimits.maxBytes) {
           throw new Error("Вложение отсутствует или повреждено");
         }
@@ -1800,7 +1819,7 @@ export class MiniAppServer {
           "Cache-Control": "private, max-age=300",
           "X-Content-Type-Options": "nosniff",
           ...(metadata.isImage ? {} : { "Content-Disposition": downloadDisposition(metadata.name) }),
-        });
+        }, timing);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
         json(response, 404, { error: "Вложение не найдено." }, method);

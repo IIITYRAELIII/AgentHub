@@ -9,12 +9,21 @@ Workspace search writes the full addressed URL so a copied address can restore
 the same item. Ordinary external links and browser modifier clicks keep their
 usual navigation.
 
+When the addressed Thread is in the current snapshot, the initial browser
+response carries the exact focus and one bounded local history page. The
+ordered selection still commits before the response. The remaining context
+and snapshot refresh follow the first frame and remain bound to that
+navigation. Other callers can still request the complete open response.
+
 Document previews share the attachment viewer and its generation, deadline,
 cleanup, and return focus. They read attachment bytes through the current
 resource authority or the explicitly requested Workspace document route.
 The Workspace endpoint uses the same authenticated session modes as image
 preview and serves only supported file extensions as sandboxed attachments.
 Original download and editor opening remain separate explicit actions.
+The local browser can read a stored attachment through its authenticated
+attachment route directly. Remote attachment publication and the VS Code
+bridge keep their separate authorities.
 The VS Code panel reads stored documents by attachment ID over the existing
 chunked extension bridge, including when the Web App is disabled. The host
 reads only regular files in its attachment directory under the viewer's byte

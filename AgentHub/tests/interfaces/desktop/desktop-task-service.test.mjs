@@ -633,6 +633,43 @@ test("Desktop turn open verifies task ownership before returning the body", asyn
   assert.equal(calls.some(([name]) => name === "dispatch"), true);
 });
 
+test("addressed first paint reads one page while activating the exact binding without a snapshot", { timeout: 3000 }, async () => {
+  const { service } = fixture();
+  let releaseActivation;
+  const activationBlocked = new Promise(resolve => { releaseActivation = resolve; });
+  let notifyHistory;
+  const historyStarted = new Promise(resolve => { notifyHistory = resolve; });
+  const stages = [];
+  const context = { historyTiming: {
+    sync: (stage, operation) => { stages.push(stage); return operation(); },
+    measure: (stage, operation) => { stages.push(stage); return operation(); },
+  } };
+  service.dispatchCommand = (_name, params, passedContext) => service.select(params, passedContext);
+  service.activateBinding = async () => { await activationBlocked; return { changed: true }; };
+  service.snapshot = () => assert.fail("addressed first paint must not build the board snapshot");
+  service.refreshCatalog = () => assert.fail("cached identity must not launch discovery in this response");
+  service.taskHistory = async (params, readContext) => {
+    notifyHistory();
+    assert.equal(readContext.historyTiming, context.historyTiming);
+    assert.equal(readContext.addressedFirstPaint, true);
+    assert.equal(params.limit, 1);
+    assert.equal(params.focusTurnId, "turn-1");
+    assert.equal(params.refreshSource, false);
+    return { provider: "codex", threadId: "thread-1", streamId: "stream-1",
+      items: [{ id: "latest" }], focusedItem: { id: params.focusTurnId }, nextBefore: 7 };
+  };
+  const opening = service.openTurn({ streamId: "stream-1", turnId: "turn-1",
+    limit: 20, preferFastFocus: true }, context);
+  await Promise.race([historyStarted, opening]);
+  releaseActivation();
+  const result = await opening;
+  assert.equal(result.historyContextDeferred, true);
+  assert.equal(result.snapshotDeferred, true);
+  assert.equal(result.focusedTurn.turnId, "turn-1");
+  assert.equal(result.history.nextBefore, 7);
+  assert.ok(stages.includes("open-turn-history-response"));
+});
+
 test("Desktop turn deep link resolves a historical Thread after Stream rebirth", async () => {
   const { service, calls } = fixture();
   const current = {

@@ -129,6 +129,11 @@ async function fixture(t, surface, { preload = false, unaddressedItems = false, 
       if (action === "workspace-message-search") return { ok: true, result: await search.workspaceMessageSearch(params) };
       calls.push(params);
       const result = await desktop.openTurn(params);
+      if (params.preferFastFocus) {
+        assert.equal(result.snapshotDeferred, true);
+        assert.equal(result.historyContextDeferred, true);
+        assert.ok(result.history.items.length <= 1);
+      }
       if (held.has(params.itemId)) await held.get(params.itemId);
       const streamId = params.streamId ?? (params.taskThreadId === other.threadId ? other.streamId : current.streamId);
       assert.equal(result.history.streamId, streamId);
@@ -312,6 +317,7 @@ test("chat Markdown links focus retained turns and exact messages in the current
   await exactTarget(f, "other", "codex", "thread-b");
   assert.equal(f.calls.at(-1).itemId, "hit-other");
   assert.equal(f.calls.at(-1).role, "agent");
+  assert.equal(f.calls.at(-1).preferFastFocus, true);
   assert.match(new URL(f.page.url()).hash, /\/message\/agent\/hit-other$/u);
   assert.equal(f.page.context().pages().length, pages);
 });

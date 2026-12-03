@@ -820,6 +820,7 @@ const COMPACT_TASK_COLUMNS = `
   updated_at_ms, started_at_ms, completed_at_ms, row_revision, release_revision,
   start_request_id, start_stream_name, start_destination_stream_id, start_effect_state,
   start_effect_owner_id, board_order,
+  substr(description, 1, 320) AS description,
   CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
 `;
 

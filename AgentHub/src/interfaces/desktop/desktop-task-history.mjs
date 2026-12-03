@@ -589,7 +589,7 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    if (!params.visualization && !params.annotationSource) scheduleCatalogRefresh();
+    if (!params.visualization && !params.annotationSource && !context?.addressedFirstPaint) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
