@@ -4501,6 +4501,9 @@ function renderActivityRail() {
   };
   activityStreamList.replaceChildren(...sections.active.map(renderEntry));
   activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  window.AgentHubCommandTrace.countStreamCardRenders({
+    activity: sections.active.length + sections.recent.length,
+  });
   traceActivityRail();
   resumeAdoptedCardAnimations();
   applyActivityRailState();
@@ -4726,6 +4729,7 @@ function renderStreamTabs() {
   }, [overflowButton, overflowMenu]);
   streamTabs.dataset.workspaceId = workspaceId;
   streamTabs.replaceChildren(leftControls, track, overflow);
+  window.AgentHubCommandTrace.countStreamCardRenders({ tabs: groups.length });
   reusableStreamTabs = new Map();
   resumeAdoptedCardAnimations();
   streamTabs.hidden = false;
