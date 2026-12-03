@@ -291,6 +291,36 @@ async function retainedReleasePathIndex(git, baseCommit, tasks, head) {
   return paths;
 }
 
+async function retainedMigrationRechecks({ git, manifest, head, readEvidence }) {
+  const rechecks = [];
+  const seen = new Set();
+  while (manifest) {
+    const pin = manifest.worktreeMigration;
+    if (pin) {
+      if (pin.head !== head || !/^[a-f0-9]{40}$/u.test(pin.tree ?? "")
+          || !/^refs\/agent-hub\/prerelease-migrations\/[a-f0-9]{64}$/u.test(pin.retainedRef ?? "")) {
+        throw new Error("Migrated PreRelease pin changed");
+      }
+      const verify = async () => {
+        const current = await git(["rev-parse", `${pin.retainedRef}^{commit}`, `${pin.retainedRef}^{tree}`],
+          { acceptableExitCodes: [128] });
+        if (String(current).split(/\r?\n/u).join(" ") !== `${pin.head} ${pin.tree}`) {
+          throw new Error("Migrated PreRelease pin changed");
+        }
+      };
+      await verify();
+      rechecks.push(verify);
+    }
+    const append = manifest.commonGitAppend;
+    if (!append?.previousManifestHash) break;
+    if (seen.has(append.previousManifestHash)) throw new Error("Shared PreRelease evidence cycle");
+    seen.add(append.previousManifestHash);
+    head = append.previousHead;
+    manifest = await readEvidence(append.previousManifestHash);
+  }
+  return rechecks;
+}
+
 function releaseContentWitness(git, head, manifest, readEvidence) {
   if (!/^[a-f0-9]{40}$/u.test(head ?? "")) throw new Error("Prepared PreRelease proof has no exact head");
   const tasks = normalizedFrozenTasks(manifest.tasks);
@@ -2393,8 +2423,14 @@ export class TaskIntegrationGitService {
         baseCommit: mergeBase, tasks: mergeTasks, ...(commonGitAppend ? { commonGitAppend } : awaitAppend ? { awaitAppend } : {}) };
       const retainedTasks = commonGitAppend ? tasks.filter(task => task.taskId !== commonGitAppend.taskId) : [];
       let releasePaths = sealedManifest?.retainedReleasePaths;
+      let retainedMigrationChecks = [];
       const verifyCommonRetained = (git, head, tree) => commonGitAppend ? measureTaskOperation("native:await-retained", async () => {
         if (prefix) {
+          const sameSharedSelection = clone.shared && stableManifest(retainedTasks) === stableManifest(prefix.tasks);
+          if (sameSharedSelection) {
+            retainedMigrationChecks = await measureTaskOperation("native:await-retained-evidence",
+              () => retainedMigrationRechecks({ git: historyGit, manifest: prefix.manifest, head: prefix.head, readEvidence }));
+          }
           const { retained, changed } = await measureTaskOperation("native:await-retained-paths", async () => {
             const retained = Array.isArray(prefix.manifest.retainedReleasePaths)
               ? new Set(prefix.manifest.retainedReleasePaths)
@@ -2405,11 +2441,11 @@ export class TaskIntegrationGitService {
           });
           // The previous terminal proof already verifies its exact tree. Only
           // changes to that selected path set can invalidate the saved proof.
-          if (!changed.some(file => retained.has(file))) return;
+          if ((!clone.shared || sameSharedSelection) && !changed.some(file => retained.has(file))) return;
           // A legacy manifest can reconstruct the index from the same exact
           // commits. The terminal proof binds the unchanged tree. Replay
           // includes all changed paths, including rename destinations.
-          if (clone.shared && stableManifest(retainedTasks) === stableManifest(prefix.tasks)) {
+          if (sameSharedSelection) {
             return measureTaskOperation("native:await-retained-delta",
               () => assertRetainedReleasePathDelta({ git: historyGit, tasks: retainedTasks, head, tree,
                 contentBase: prior.baseCommit, paths: changed, prefix: { head: prefix.head, tree: prefix.tree } }));
@@ -2734,6 +2770,7 @@ export class TaskIntegrationGitService {
         }
         await validatePreparationMain();
         await verifyReviewedHistoryBase();
+        for (const recheck of retainedMigrationChecks) await recheck();
         if (reviewedAwaitContinuation) {
           await promotionLease.assertOwned();
           await assertPreparationProcessOwned();
@@ -2935,10 +2972,11 @@ export class TaskIntegrationGitService {
         } } : {}),
         releaseGitCommonDir: clone.releaseGitCommonDir, primaryGitCommonDir: initial.commonDir,
         primaryPreserved: true, legacyLinkedHolders: initial.legacyLinkedHolders,
-        ...((preparedPromotion || nativeAwaitRecovery || localSource || reviewedHistoryBase) ? { verifyNativeAwaitAuthority: async () => {
-          await validate(reviewedHistoryBase && prefix ? { final: true } : undefined);
-          if (preparedPromotion) await verifyPromotedCheckout();
-        } } : {}),
+        ...((preparedPromotion || nativeAwaitRecovery || localSource || reviewedHistoryBase || retainedMigrationChecks.length)
+          ? { verifyNativeAwaitAuthority: async () => {
+            await validate({ final: Boolean(prefix && (reviewedHistoryBase || retainedMigrationChecks.length)) });
+            if (preparedPromotion) await verifyPromotedCheckout();
+          } } : {}),
       };
       const finalInputsChecked = canWitness && typeof validateBeforeCommit === "function";
       try {
