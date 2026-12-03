@@ -2866,7 +2866,9 @@ export class HubMcpService {
   }
 
   #activeRunSummaries(workspaceId) {
+    const background = this.workspaceCatalog.backgroundVisibility?.().thread;
     return this.#activeRuns().flatMap((run) => {
+      if (background?.(run)) return [];
       const resolved = this.workspaceCatalog.resolveThread({ provider: run.provider, threadId: run.threadId });
       if (!resolved || resolved.workspaceId !== workspaceId) return [];
       return [{
@@ -2969,9 +2971,10 @@ export class HubMcpService {
     const completedTurns = records
       .map((record) => boundedCompletedTurn(record, includeBody === true));
     const completedIdentities = new Set(completedTurns.flatMap(turnIdentityAliases));
+    const background = this.workspaceCatalog.backgroundVisibility?.().thread;
     const activeRuns = this.#activeRuns()
       .filter((run) => {
-        if (!activeRun(run)) return false;
+        if (!activeRun(run) || background?.(run)) return false;
         if (String(run?.streamId ?? "").trim() === target.stream.id) return true;
         return this.workspaceCatalog.resolveThread({
           provider: run?.provider,

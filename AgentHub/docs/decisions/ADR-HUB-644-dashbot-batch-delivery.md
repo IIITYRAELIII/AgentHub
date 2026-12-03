@@ -26,6 +26,13 @@ interrupted model call are eligible for startup recovery.
 The catalog verifies Thread ownership and persists the pointer atomically. A
 result that returns after a Thread move is discarded.
 
+DashBot classifies in the background. The catalog recognizes existing service
+Streams and Threads by their stored identities. A new Codex Thread carries
+the DashBot source marker in its first rollout record, before the classifier
+can save the binding. Public catalog, snapshot, history, search and
+notification projections omit these identities, including in views that show
+ordinary hidden Threads. Internal rollout and delivery traces remain available.
+
 The trace joins relay bytes, timing, durable intake, result and model phases
 through the original command UUID. Neither byte progress nor a provider turn
 is evidence of a delivered Telegram notification.

@@ -55,6 +55,7 @@ export function createDesktopReadSystemWiring({
 
   const read = createDesktopReadComposition({
     snapshot: {
+      backgroundVisibility: services.backgroundVisibility,
       clock: {
         nowMs: () => Date.now(),
         nowIso: () => new Date().toISOString(),
@@ -172,6 +173,7 @@ export function createDesktopReadSystemWiring({
       lastTaskMessage: services.lastTaskMessage,
     },
     history: {
+      backgroundVisibility: services.backgroundVisibility,
       selection: {
         activeProvider: state.activeProvider,
         threadId: state.threadId,

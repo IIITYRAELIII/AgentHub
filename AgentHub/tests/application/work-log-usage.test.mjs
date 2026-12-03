@@ -57,6 +57,50 @@ test("service usage is counted once but stays out of the ordinary journal and se
   assert.equal(probe.accountAttribution, "unknown");
 });
 
+test("the public journal and search drop already rendered DashBot rows by Thread identity", () => {
+  const completedAt = "2026-09-20T12:00:00.000Z";
+  const record = (threadId, turnId, title) => incomingLedgerRecord({
+    provider: "codex", threadId, taskThreadId: threadId, turnId, title,
+    projectRoot: process.cwd(), completedAt, startedAt: completedAt,
+  });
+  const bot = record("dashbot-id", "service-turn", "Matching service task");
+  const user = record("user-id", "user-turn", "Matching ordinary task");
+  const turns = Object.fromEntries([bot, user].map(item => [workLogTurnKey(item), item]));
+  const isBackgroundThread = ref => ref.threadId === "dashbot-id";
+  const journal = projectWorkLogUsage("# Глобальный журнал работ\n", turns);
+  assert.match(journal, /service-turn/u);
+  const visible = projectWorkLogUsage(journal, turns, { isBackgroundThread });
+  assert.doesNotMatch(visible, /service-turn|dashbot-id/u);
+  assert.match(visible, /user-turn/u);
+  assert.deepEqual(searchWorkLogRecords(turns, "Matching", { isBackgroundThread }).map(item => item.threadId), ["user-id"]);
+});
+
+test("the journal worker rebuilds old indexed rows when the DashBot binding appears", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-journal-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "local" });
+  const store = WorkLogUsageStore({ ledgerFile: path.join(root, "legacy.json"),
+    databaseFile, defaultProjectRoot: root, usageSyncStore: worker });
+  t.after(async () => {
+    await store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  for (const id of ["service", "ordinary"]) {
+    await store.recordAutomaticAndProject({
+      provider: "codex", threadId: id, turnId: `${id}-turn`, projectRoot: root,
+      completedAt: "2026-09-20T12:00:00.000Z", estimatedCredits: 1,
+      text: "Synthetic", resolveAccount: false, deferProjection: true,
+    });
+  }
+  await worker.projectJournal({ projectRoots: [root] });
+  assert.match(JSON.stringify(await store.journalSnapshot()), /service-turn/u);
+  await worker.projectJournal({ projectRoots: [root], dashBotThreadIds: ["service"] });
+  const snapshot = JSON.stringify(await store.journalSnapshot());
+  assert.doesNotMatch(snapshot, /service-turn/u);
+  assert.match(snapshot, /ordinary-turn/u);
+  assert.equal(Object.keys((await store.ledgerSnapshot()).turns).length, 2);
+});
+
 test("history and journal include numerical QU for Terra, Fast, zero-price Spark and ImageGen estimates", () => {
   const base = { provider: "codex", threadId: "thread-qu-models", taskThreadId: "thread-qu-models",
     projectRoot: process.cwd(), startedAt: "2026-09-29T10:00:00.000Z",

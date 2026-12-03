@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { assertCodexModelAvailable } from "../domain/agent-runtime-settings.mjs";
+import { DASHBOT_THREAD_SOURCE } from "../domain/task-board-task.mjs";
 
 import { CODEX_TASK_SOURCE_KINDS } from "./codex/codex-subagent-accounting.mjs";
 import { codexThreadSandboxSettings } from "./codex/codex-sandbox.mjs";
@@ -38,6 +39,8 @@ export class CodexProviderTaskService {
   #nameCreatedThread;
   #pendingCreatedThread;
   #discoverLocalTasks;
+  #backgroundVisibility;
+  #readRolloutSession;
   #logWarn;
 
   constructor(options = {}) {
@@ -61,6 +64,8 @@ export class CodexProviderTaskService {
     this.#nameCreatedThread = options.nameCreatedThread;
     this.#pendingCreatedThread = options.pendingCreatedThread ?? (() => null);
     this.#discoverLocalTasks = options.discoverLocalTasks ?? null;
+    this.#backgroundVisibility = options.backgroundVisibility ?? (() => ({ thread: () => false }));
+    this.#readRolloutSession = options.readRolloutSession ?? (() => null);
     if (this.#discoverLocalTasks !== null && typeof this.#discoverLocalTasks !== "function") {
       throw new TypeError("discoverLocalTasks must be a function");
     }
@@ -120,6 +125,9 @@ export class CodexProviderTaskService {
   }
 
   async discoverTasks() {
+    const { thread: background } = this.#backgroundVisibility();
+    const hidden = (row) => (row.threadSource ?? row.thread_source) === DASHBOT_THREAD_SOURCE
+      || background({ provider: "codex", threadId: row.id ?? row.threadId });
     if (this.#discoverLocalTasks) {
       try {
         const localTasks = (await this.#discoverLocalTasks())
@@ -133,7 +141,7 @@ export class CodexProviderTaskService {
               updatedAt: Number.isFinite(timestamp) ? timestamp / 1_000 : 0,
             };
           })
-          .filter((thread) => thread.id);
+          .filter((thread) => thread.id && !hidden(thread));
         if (localTasks.some((thread) => belongsToProject(thread.cwd, this.#activeProjectRoot()))) {
           return localTasks;
         }
@@ -159,7 +167,14 @@ export class CodexProviderTaskService {
         sortDirection: "desc",
         sourceKinds: CODEX_TASK_SOURCE_KINDS,
       });
-      threads.push(...(result?.data ?? []));
+      const visible = await Promise.all((result?.data ?? []).filter(row => !hidden(row)).map(async row => {
+        if (row.path && !(row.threadSource ?? row.thread_source) && (row.source === "exec" || !row.source)) {
+          const session = await this.#readRolloutSession(row.path);
+          if (session?.threadId === row.id && hidden(session)) return null;
+        }
+        return row;
+      }));
+      threads.push(...visible.filter(Boolean));
       cursor = result?.nextCursor ?? null;
     } while (cursor);
     return threads;

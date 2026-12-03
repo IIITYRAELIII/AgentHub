@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { captureProcess } from "../../infrastructure/process/process-capture.mjs";
-import { DASHBOT_THREAD_META_KEY, DEFAULT_DASHBOT_TRIAGE_MODEL, TELEGRAM_BUNDLE_TRIAGE_INSTRUCTIONS } from "../../domain/task-board-task.mjs";
+import {
+  DASHBOT_STREAM_META_KEY, DASHBOT_THREAD_META_KEY, DASHBOT_THREAD_SOURCE,
+  DEFAULT_DASHBOT_TRIAGE_MODEL, TELEGRAM_BUNDLE_TRIAGE_INSTRUCTIONS,
+} from "../../domain/task-board-task.mjs";
 import { resolveCodexExecutable } from "./codex-invocation.mjs";
 
-const DASHBOT_STREAM_META_KEY = "task_board.spark_stream_id";
 const DASHBOT_STREAM_NAME = "DashBot";
 
 const OUTPUT_SCHEMA = Object.freeze({
@@ -97,21 +99,21 @@ export function ensureDashBotStream(workspaceCatalog, {
   const storedStreamId = String(workspaceCatalog.meta(DASHBOT_STREAM_META_KEY) ?? "").trim();
   const storedStream = storedStreamId ? workspaceCatalog.stream(storedStreamId) : null;
   const existing = storedStream?.workspaceId === experiments.id && storedStream.archivedAtMs == null
-    ? storedStream
-    : workspaceCatalog.hierarchy()
-    .find((workspace) => workspace.id === experiments.id)?.streams
-    .find((stream) => stream.name === DASHBOT_STREAM_NAME);
-  const stream = existing ?? workspaceCatalog.createStream({
-    workspaceId: experiments.id,
-    name: DASHBOT_STREAM_NAME,
-    settings: {
-      provider: "codex",
-      model,
-      project: projectRoot,
-      sandbox: "read-only",
-    },
+    ? storedStream : null;
+  const stream = workspaceCatalog.transaction(() => {
+    const bound = existing ?? workspaceCatalog.createStream({
+      workspaceId: experiments.id,
+      name: DASHBOT_STREAM_NAME,
+      settings: {
+        provider: "codex",
+        model,
+        project: projectRoot,
+        sandbox: "read-only",
+      },
+    });
+    workspaceCatalog.registerDashBotStream(bound.id);
+    return bound;
   });
-  if (storedStreamId !== stream.id) workspaceCatalog.setMeta(DASHBOT_STREAM_META_KEY, stream.id);
   if (stream.settings?.model !== model || stream.settings?.provider !== "codex" || stream.settings?.sandbox !== "read-only") {
     workspaceCatalog.updateStreamSettings(stream.id, { ...stream.settings, provider: "codex", model, sandbox: "read-only" });
   }
@@ -185,6 +187,7 @@ export class CodexSparkTaskClassifier {
       ] : [
         ...this.executableArgs,
         "exec",
+        "--thread-source", DASHBOT_THREAD_SOURCE,
         "--sandbox", "read-only",
         "--color", "never",
         "--cd", this.projectRoot,

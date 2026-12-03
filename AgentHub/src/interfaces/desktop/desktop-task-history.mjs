@@ -461,6 +461,7 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
+  backgroundVisibility = () => null,
   historyReader,
   runs,
   historyMerger,
@@ -673,6 +674,9 @@ export function createDesktopTaskHistoryFactory({
     const selectedThreadId = String(params.threadId ?? selection.threadId() ?? "").trim();
     if (!["codex", "claude"].includes(provider) || !selectedThreadId) {
       throw new Error("Укажите корректный поток");
+    }
+    if (backgroundVisibility()?.thread({ provider, threadId: selectedThreadId, streamId: selectedStreamId })) {
+      throw new Error("Поток не найден в локальном каталоге");
     }
     const limit = Math.max(1, Math.min(Number(params.limit) || 10, 30));
 

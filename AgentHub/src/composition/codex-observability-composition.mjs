@@ -3,6 +3,7 @@ import path from "node:path";
 import { turnEndKey } from "../application/turn-end-notifications.mjs";
 import { fallbackTurnEndMessage } from "../application/turn-end-delivery-service.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
+import { DASHBOT_THREAD_SOURCE } from "../domain/task-board-task.mjs";
 import { taskGitDiff } from "../infrastructure/filesystem/task-git-diff.mjs";
 import {
   backupCodexHistoricalReconciliation,
@@ -54,6 +55,7 @@ export function createCodexAccountingResolutionPorts(accounting) {
 
 export function createCodexObservabilityComposition({
   config,
+  backgroundVisibility = () => null,
   sendRpc,
   scheduleDeferredRestartIfReady,
   taskRuns,
@@ -244,14 +246,24 @@ export function createCodexObservabilityComposition({
       await saveState();
       console.log(`Retracted premature Codex terminal turn ${identity.turnId}`);
     },
-    resolveProject: (thread) => resolveCodexJournalProject(thread, {
-      findProject,
-      readSession: readCodexRolloutSession,
-      resolveParentProject: (providerTaskId) => {
-        const parent = resolveTaskByProviderRef({ provider: "codex", providerTaskId });
-        return parent ? findProject(parent.projectRoot) : null;
-      },
-    }),
+    resolveProject: async (thread) => {
+      const { id, path: file, source } = thread;
+      const threadSource = thread.threadSource ?? thread.thread_source;
+      if (threadSource === DASHBOT_THREAD_SOURCE || backgroundVisibility()?.thread({
+        provider: "codex", threadId: id, taskThreadId: thread.parentThreadId,
+      })) return null;
+      const session = !threadSource && file && (source === "exec" || !source)
+        ? await readCodexRolloutSession(file) : null;
+      if (session?.threadId === id && session.threadSource === DASHBOT_THREAD_SOURCE) return null;
+      return resolveCodexJournalProject(thread, {
+        findProject,
+        readSession: session ? () => session : readCodexRolloutSession,
+        resolveParentProject: (providerTaskId) => {
+          const parent = resolveTaskByProviderRef({ provider: "codex", providerTaskId });
+          return parent ? findProject(parent.projectRoot) : null;
+        },
+      });
+    },
     reconcile: (...args) => terminalReconciliation.reconcile(...args),
     discoverHistoricalThreads: () => discoverCodexRollouts(),
     discoverSupplementalThreads: () => discoverCodexSubagentRollouts(),

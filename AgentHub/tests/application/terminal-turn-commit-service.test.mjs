@@ -165,6 +165,31 @@ test("exact later provider abort corrects one committed revision without replayi
   assert.equal(projections.length, 1);
 });
 
+test("DashBot keeps terminal diagnostics while suppressing fresh and recovered notifications", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-terminal-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const store = new ProviderTurnTerminalStore({ dataDir });
+  const terminal = new TerminalTurnCommitService({ store });
+  const bot = { provider: "codex", threadId: "dashbot", turnId: "existing" };
+  const channels = { telegram: { requested: true, message: "Synthetic answer" } };
+  const commit = (owner, identity) => owner.commit({
+    ...identity, status: "completed", finalAnswer: "Synthetic answer",
+  }, { channelIntents: channels });
+  const previous = await commit(terminal, bot);
+  assert.equal(previous.outbox.channels.telegram.state, "intent");
+  const reopened = new TerminalTurnCommitService({
+    store: new ProviderTurnTerminalStore({ dataDir }),
+    isBackgroundThread: value => value.threadId === bot.threadId,
+  });
+  const fresh = await commit(reopened, { ...bot, turnId: "fresh" });
+  assert.equal(fresh.outbox.channels.telegram.state, "not-requested");
+  assert.equal((await reopened.get(bot)).payload.completion.finalAnswer, "Synthetic answer");
+  assert.equal(await reopened.authorizeTelegramOutboxAttempt(previous.outbox, { deliveryId: "old" }), false);
+  const ordinary = await commit(reopened, { ...bot, threadId: "ordinary", turnId: "ordinary" });
+  assert.equal(ordinary.outbox.channels.telegram.state, "intent");
+  assert.equal(await reopened.authorizeTelegramOutboxAttempt(ordinary.outbox, { deliveryId: "ordinary" }), true);
+});
+
 test("status correction never creates a new Telegram identity or revokes uncertain old delivery", async (t) => {
   for (const state of ["intent", "uncertain", "acked"]) {
     const dataDir = await mkdtemp(path.join(os.tmpdir(), `hub-correction-${state}-`));

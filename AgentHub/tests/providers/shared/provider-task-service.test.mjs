@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { ClaudeProviderTaskService, CodexProviderTaskService } from "../../../src/providers/provider-task-service.mjs";
+import { readCodexRolloutSession } from "../../../src/providers/codex/codex-turn-usage.mjs";
 
 test("Codex task service creates, names and discovers tasks through its port", async () => {
   const calls = [];
@@ -130,6 +134,39 @@ test("Codex task discovery falls back before a project has its first rollout", a
 
   assert.deepEqual(await service.discoverTasks(), [{ id: "new-thread" }]);
   assert.deepEqual(calls, ["thread/list"]);
+});
+
+test("local and RPC discovery exclude unsaved service rollouts and keep an ordinary DashBot", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-discovery-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "rollout.jsonl");
+  await writeFile(file, JSON.stringify({
+    type: "session_meta", payload: { id: "fresh", cwd: dir, source: "exec", thread_source: "agent-hub-dashbot" },
+  }) + "\n");
+  const ordinary = { id: "user", threadId: "user", title: "DashBot", cwd: dir };
+  const legacy = { id: "legacy", threadId: "legacy", cwd: dir };
+  let local = true;
+  const service = new CodexProviderTaskService({
+    transportRunning: () => true,
+    startTransport: async () => {},
+    initialize: async () => {},
+    sendRpc: async () => ({ data: [legacy, { id: "fresh", path: file, source: "exec" }, ordinary] }),
+    selection: { setThread() {}, setTitle() {} },
+    bindCreatedThread() {},
+    sandboxMode: () => "read-only",
+    invalidateCatalog() {},
+    restoreSettings() {},
+    updateSettings: async () => {},
+    clearLatestDiff() {},
+    saveState: async () => {},
+    discoverLocalTasks: async () => local ? [legacy, await readCodexRolloutSession(file), ordinary] : [],
+    backgroundVisibility: () => ({ thread: ref => ref.threadId === "legacy" }),
+    readRolloutSession: readCodexRolloutSession,
+    activeProjectRoot: () => dir,
+  });
+  assert.deepEqual((await service.discoverTasks()).map(item => item.id), ["user"]);
+  local = false;
+  assert.deepEqual((await service.discoverTasks()).map(item => item.id), ["user"]);
 });
 
 test("Codex task service binds and persists the created Thread before post-create setup", async () => {
