@@ -8631,6 +8631,16 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   text-align: center;
 }
 
+.live-turn-layout:not([hidden]) {
+  display: contents;
+}
+
+.turn-history-items .msg,
+.turn-history-items .msg-stack {
+  max-width: 100%;
+  min-width: 0;
+}
+
 .msg {
   background: var(--card-bg);
   border: 1px solid var(--card-border);

@@ -5,11 +5,23 @@ import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarge
 
 const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
 
+export function normalizedNativeTraceOrder(value) {
+  const { sequence, index } = value ?? {};
+  return typeof sequence === "string" && /^[\da-f-]{36}$/u.test(sequence)
+    && Number.isSafeInteger(index) && index >= 0 ? { sequence, index } : undefined;
+}
+
 function normalizedRunActivity(activity, fallbackId) {
   const id = String(activity.id ?? "").trim()
     || fallbackId;
+  const exchangeAfterUser = normalizedResponseAnnotationTarget(activity.exchangeAfterUser);
+  const nativeOrder = normalizedNativeTraceOrder(activity.nativeOrder);
+  const sourceItemId = normalizedResponseAnnotationItemId(activity.sourceItemId);
   return {
     id,
+    ...(sourceItemId ? { sourceItemId } : {}),
+    ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
+    ...(nativeOrder ? { nativeOrder } : {}),
     type: String(activity.type ?? "stage"),
     label: String(activity.label ?? "Действие"),
     detail: String(activity.detail ?? ""),
@@ -47,8 +59,14 @@ function currentRunActivityGroup(run) {
   return group;
 }
 
+export function latestTurnExchangeUser(messages) {
+  const user = (messages ?? []).findLast(message => message?.role === "user");
+  return normalizedResponseAnnotationTarget(user);
+}
+
 export function upsertRunReasoningBlock(run, {
-  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "", responseAnnotationTarget,
+  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "",
+  responseAnnotationTarget, exchangeAfterUser, nativeOrder,
 } = {}) {
   if (!run) return null;
   const groupKind = phase === "partial_answer" ? phase : kind === "commentary" ? "commentary" : "reasoning";
@@ -63,6 +81,10 @@ export function upsertRunReasoningBlock(run, {
     groups.push(group);
   }
   if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
+  const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
+  if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
+  const position = normalizedNativeTraceOrder(nativeOrder);
+  if (position && !group.nativeOrder) group.nativeOrder = position;
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
@@ -72,13 +94,49 @@ export function upsertRunReasoningBlock(run, {
   return group;
 }
 
-export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
+function uniqueTraceSources(entries) {
+  const sources = new Map();
+  for (const entry of entries) {
+    const sourceItemId = normalizedResponseAnnotationItemId(entry?.sourceItemId);
+    if (sourceItemId) sources.set(sourceItemId, sources.has(sourceItemId) ? null : entry);
+  }
+  return sources;
+}
+
+export function preserveRunActivityNativeOrder(previous, groups) {
+  const previousEntries = Array.isArray(previous) ? previous : [];
+  if (!groups.length || !previousEntries.some(group => group.nativeOrder
+    || group.activities?.some(activity => activity.nativeOrder))) return groups;
+  const activities = entries => entries.flatMap(group => group.activities ?? []);
+  const previousGroups = uniqueTraceSources(previousEntries);
+  const previousActivities = uniqueTraceSources(activities(previousEntries));
+  const currentGroups = uniqueTraceSources(groups);
+  const currentActivities = uniqueTraceSources(activities(groups));
+  function preserve(entry, prior, incoming) {
+    const sourceItemId = normalizedResponseAnnotationItemId(entry.sourceItemId);
+    if (incoming.get(sourceItemId) !== entry) return entry;
+    const corresponding = prior.get(sourceItemId);
+    const nativeOrder = normalizedNativeTraceOrder(corresponding?.nativeOrder);
+    const exchangeAfterUser = normalizedResponseAnnotationTarget(corresponding?.exchangeAfterUser);
+    // Wire start order can survive a snapshot written in completion order.
+    return corresponding?.id === entry.id && nativeOrder && exchangeAfterUser
+      ? { ...entry, nativeOrder, exchangeAfterUser } : entry;
+  }
+  return groups.map(group => ({
+    ...preserve(group, previousGroups, currentGroups),
+    activities: (group.activities ?? []).map(activity => preserve(activity, previousActivities, currentActivities)),
+  }));
+}
+
+export function preserveRunActivityAnnotationTargets(run, groups, owner = null) {
   const values = Array.isArray(groups) ? groups : [];
   if (!run?.provider || !run.threadId || !run.turnId
-    || owner.provider && owner.provider !== run.provider
-    || owner.threadId && owner.threadId !== run.threadId
-    || owner.turnId && owner.turnId !== run.turnId) return values;
-  return values.map((group) => {
+    || owner?.provider && owner.provider !== run.provider
+    || owner?.threadId && owner.threadId !== run.threadId
+    || owner?.turnId && owner.turnId !== run.turnId) return values;
+  const projected = !owner || owner.turnId === run.turnId
+    ? preserveRunActivityNativeOrder(run.activityGroups, values) : values;
+  return projected.map((group) => {
     const nativeItemId = normalizedResponseAnnotationItemId(group?.sourceItemId);
     if (!nativeItemId) return group;
     const items = (run.responseItems ?? []).filter(item => item.id === nativeItemId && item.turnId === run.turnId);
@@ -86,7 +144,9 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
     if (items.length > 1 || previous.length > 1) return group;
     const captured = preferredResponseAnnotationTarget(previous[0]?.responseAnnotationTarget, items[0]?.responseAnnotationTarget);
     const target = preferredResponseAnnotationTarget(captured, group.responseAnnotationTarget);
-    return target ? { ...group, responseAnnotationTarget: target } : group;
+    const exchangeAfterUser = group.exchangeAfterUser ?? (!previous[0]?.nativeOrder ? previous[0]?.exchangeAfterUser : null);
+    return { ...group, ...(target ? { responseAnnotationTarget: target } : {}),
+      ...(exchangeAfterUser ? { exchangeAfterUser } : {}) };
   });
 }
 
@@ -125,7 +185,12 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
     // A tool still present in another observed group keeps that fresh
     // position. Retain the older copy only when it is absent from the snapshot.
     const observedElsewhere = new Set(next.flatMap(candidate => (candidate.activities ?? []).map(activity => activity.id)));
-    activities = activities.map(activity => known.has(activity.id) ? { ...known.get(activity.id), ...activity } : activity);
+    activities = activities.map(activity => {
+      const previousActivity = known.get(activity.id);
+      if (!previousActivity) return activity;
+      const { sourceItemId, nativeOrder, exchangeAfterUser, ...details } = previousActivity;
+      return { ...details, ...(!nativeOrder && exchangeAfterUser ? { exchangeAfterUser } : {}), ...activity };
+    });
     let before = activities.length;
     for (const activity of [...owned].reverse()) {
       const existing = activity.id ? activities.findIndex(candidate => candidate.id === activity.id) : -1;
@@ -145,6 +210,9 @@ export function replaceRunActivityGroups(run, groups) {
     id: String(group?.id ?? `group:${index}`),
     ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
       ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
+    ...(Object.hasOwn(group ?? {}, "exchangeAfterUser")
+      ? { exchangeAfterUser: normalizedResponseAnnotationTarget(group.exchangeAfterUser) } : {}),
+    ...(normalizedNativeTraceOrder(group?.nativeOrder) ? { nativeOrder: normalizedNativeTraceOrder(group.nativeOrder) } : {}),
     ...(normalizedResponseAnnotationItemId(group?.sourceItemId)
       ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
     reasoning: String(group?.reasoning ?? ""),
@@ -251,6 +319,7 @@ export function codexItemActivity(item, completed) {
   const itemId = String(item.id ?? item.itemId ?? "").trim();
   const base = {
     id: `item:${itemId || `${item.type ?? "stage"}:${String(item.command ?? item.tool ?? "").slice(0, 80)}`}`,
+    ...(normalizedResponseAnnotationItemId(itemId) ? { sourceItemId: itemId } : {}),
     status: completed ? "completed" : "running",
   };
   if (item.type === "commandExecution") {

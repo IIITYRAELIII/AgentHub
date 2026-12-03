@@ -14,7 +14,7 @@ import {
   withoutClaudeResumePreludes,
 } from "../domain/claude-transcript.mjs";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
-import { codexAssistantResponseProjection, bindResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
+import { codexAssistantResponseProjection, bindResponseAnnotationTarget, normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
 import { normalizedResponseAnnotations, normalizedResponseAnnotationItemId } from "../domain/response-annotation-source.mjs";
 import {
   hasCanonicalUserMessages,
@@ -122,6 +122,12 @@ function textContent(content) {
     .map((item) => String(item.text).trim())
     .join("\n")
     .trim();
+}
+
+export function codexNativeExchangeUser(item) {
+  if (codexSubagentNotificationDetails(textContent(item?.content))) return null;
+  if (!item?.content?.length) return undefined;
+  return normalizedResponseAnnotationTarget({ itemId: item.id, clientUserMessageId: item.clientId }) ?? undefined;
 }
 
 function messageItemId(turnId, role, item, index) {
@@ -363,14 +369,18 @@ export function codexTurnActivityGroups(turn) {
   const groups = [];
   let current = null;
   const annotationMessages = [];
+  let exchangeAfterUser = null;
   for (const [index, item] of (Array.isArray(turn?.items) ? turn.items : []).entries()) {
     if (item?.type === "userMessage") {
-      const annotations = responseAnnotationDetails(textContent(item.content))?.items;
-      if (annotations?.length) annotationMessages.push({
-        role: "user", itemId: messageItemId(turn?.id, "user", item, index),
-        clientUserMessageId: item.clientId, sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index),
-        responseAnnotations: annotations,
-      });
+      const text = textContent(item.content);
+      const annotations = responseAnnotationDetails(text)?.items;
+      const userIdentity = {
+        itemId: messageItemId(turn?.id, "user", item, index),
+        clientUserMessageId: item.clientId,
+        sourceOccurrenceId: codexAppServerOccurrenceId(turn?.id, item, index),
+      };
+      if (!codexSubagentNotificationDetails(text)) exchangeAfterUser = normalizedResponseAnnotationTarget(userIdentity);
+      if (annotations?.length) annotationMessages.push({ ...userIdentity, role: "user", responseAnnotations: annotations });
     }
     const reasoning = codexVisibleReasoning(item);
     if (reasoning) {
@@ -379,6 +389,7 @@ export function codexTurnActivityGroups(turn) {
       current = {
         id: `${phase === "partial_answer" ? phase : item.type === "agentMessage" ? "commentary" : "reasoning"}:${boundedTraceId(item.id ?? index)}`,
         ...(["commentary", "partial_answer"].includes(phase) ? { phase } : {}),
+        ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
         ...(normalizedResponseAnnotationItemId(item.id) ? { sourceItemId: normalizedResponseAnnotationItemId(item.id) } : {}),
         reasoning,
         ...(target ? { responseAnnotationTarget: target } : {}),
@@ -393,7 +404,12 @@ export function codexTurnActivityGroups(turn) {
       current = { id: `activity:${String(item?.id ?? index)}`, reasoning: "", activities: [] };
       groups.push(current);
     }
-    current.activities.push(activity);
+    const sourceItemId = normalizedResponseAnnotationItemId(item?.id);
+    current.activities.push({
+      ...activity,
+      ...(sourceItemId ? { sourceItemId } : {}),
+      ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
+    });
   }
   return groups;
 }

@@ -970,6 +970,7 @@ function mergeLiveUserMessages(messages, {
   userMessages = [],
   prompt = "",
   promptAuthor = "",
+  promptOrigin = null,
   clientUserMessageId = "",
   submittedAt = null,
   startedAt = null,
@@ -977,13 +978,15 @@ function mergeLiveUserMessages(messages, {
   attachments = [],
 } = {}) {
   const values = Array.isArray(messages) ? messages.slice() : [];
-  const live = Array.isArray(userMessages) && userMessages.length
+  const hasLiveItems = Array.isArray(userMessages) && userMessages.length > 0;
+  const live = hasLiveItems
     ? userMessages
     : String(prompt ?? "").trim()
       ? [{
           itemId: `${String(turnId ?? "active-turn")}:live:user`,
           clientUserMessageId,
           text: prompt,
+          ...(promptOrigin ? { kind: "interstream", origin: promptOrigin } : {}),
         }]
       : [];
   for (const [index, message] of live.entries()) {
@@ -1049,13 +1052,22 @@ function mergeLiveUserMessages(messages, {
       (clientKey && clientIdentityKey(existing) === clientKey)
       || (itemKey && identityKey(existing) === itemKey)
     ));
-    const fallbackDuplicateIndex = duplicateIndex < 0
-      && role === "user"
-      && turnUserSlot === "root"
-      && !candidate.origin
-      && sameTurnUsers.length > 0
-      ? values.indexOf(sameTurnUsers[0])
-      : duplicateIndex;
+    let fallbackDuplicateIndex = duplicateIndex;
+    if (duplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
+      if (!candidate.origin && sameTurnUsers.length > 0) {
+        fallbackDuplicateIndex = values.indexOf(sameTurnUsers[0]);
+      } else if (!hasLiveItems && originRequestId && resolvedClientUserMessageId === "mcp:" + originRequestId) {
+        // Only a canonical root with an explicit slot can identify an unaliased provider item.
+        const roots = sameTurnUsers.filter((existing) => existing.projectionAuthority === "canonical"
+          && existing.turnUserSlot === "root" && !existing.turnUserSlotInferred);
+        const root = roots[0];
+        if (roots.length === 1 && String(root.itemId ?? "").trim()
+          && submissionIdentityKeys(root).every((key) => key === "submission:" + resolvedClientUserMessageId)
+          && (!root.origin || String(root.origin.requestId ?? "").trim() === originRequestId)) {
+          fallbackDuplicateIndex = values.indexOf(root);
+        }
+      }
+    }
     if (fallbackDuplicateIndex < 0) {
       values.push(candidate);
       continue;
@@ -1066,6 +1078,7 @@ function mergeLiveUserMessages(messages, {
       ...candidate,
       id: existing.id ?? candidate.id,
       itemId: existing.itemId || candidate.itemId,
+      ...(duplicateIndex >= 0 && existing.turnUserSlot === "root" ? { turnUserSlot: "root" } : {}),
       clientUserMessageId: existing.clientUserMessageId || candidate.clientUserMessageId,
       author: candidate.author === "Вы" && String(existing.author ?? "").trim()
         ? existing.author
@@ -1621,8 +1634,25 @@ function historicalAgentResponseVisible(turn) {
 function historicalMessagesForDisplay(item) {
   const messages = Array.isArray(item?.messages) ? item.messages : [];
   const phaseGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
-  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent"
-    && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId));
+  const answer = String(item.answer ?? "");
+  const answerBody = answer.trim();
+  let answerRepeatsCommentary = false;
+  const parentAgents = messages.filter((message) => {
+    if (message?.role !== "agent" || message.kind === "subagent") return false;
+    if (phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)) {
+      return false;
+    }
+    if (item.provider !== "codex" || message.phase || !message.itemId || message.attachments?.length) return true;
+    // Older managed history copied the selected commentary into a phase-less
+    // answer. Only a group for the exact same item can account for that copy.
+    const body = String(message.text ?? "").trim();
+    const repeatsCommentary = body && phaseGroups.some(group => (
+      group.phase === "commentary" && group.sourceItemId === message.itemId
+      && String(group.responseAnnotationPresentation?.text ?? group.reasoning ?? "").trim() === body
+    ));
+    if (repeatsCommentary && body === answerBody) answerRepeatsCommentary = true;
+    return !repeatsCommentary;
+  });
   const visibleAgent = historicalAgentResponseVisible(item)
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
@@ -1637,31 +1667,41 @@ function historicalMessagesForDisplay(item) {
       itemId: `${item.id}:prompt`,
       role: "user",
       author: item.promptAuthor,
+      ...(item.promptOrigin ? {
+        kind: "interstream",
+        origin: item.promptOrigin,
+        ...(item.promptOrigin.requestId ? { clientUserMessageId: "mcp:" + item.promptOrigin.requestId } : {}),
+      } : {}),
       text: item.prompt,
       responseAnnotations: item.promptAnnotations,
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
+  const fallbackAnswer = answerRepeatsCommentary ? "" : answer;
+  if (!visibleAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
     || item.activityCount > 0
     || phaseGroups.some(group => group.activityCount > 0
       || (["commentary", "partial_answer"].includes(group.phase) && group.reasoning)))) {
     visible.push({
       itemId: `${item.id}:answer`,
       role: "agent",
-      text: String(item.answer ?? ""),
-      traceOnly: !String(item.answer ?? "").trim(),
-      ...(item.transportOriginalAnswerSha256
+      text: fallbackAnswer,
+      traceOnly: !fallbackAnswer.trim(),
+      ...(fallbackAnswer.trim() && item.transportOriginalAnswerSha256
         ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
     });
   }
   let userIndex = 0;
   return visible.map((message) => {
     if (message?.role !== "user") return message;
-    const turnUserSlot = String(message?.turnUserSlot ?? "").trim()
-      || (userIndex === 0 ? "root" : "steer");
+    const explicitSlot = String(message?.turnUserSlot ?? "").trim();
+    const turnUserSlot = explicitSlot || (userIndex === 0 ? "root" : "steer");
     userIndex += 1;
-    return { ...message, turnUserSlot };
+    return {
+      ...message,
+      turnUserSlot,
+      ...(!explicitSlot && turnUserSlot === "root" ? { turnUserSlotInferred: true } : {}),
+    };
   });
 }
 
@@ -1850,7 +1890,10 @@ function createHistoryMessageProjection({
       semanticSlot: String(message.semanticSlot ?? ""),
       pinEligible: message.pinEligible === true,
       clientUserMessageId: String(message.clientUserMessageId ?? ""),
+      ...(message.submissionId ? { submissionId: String(message.submissionId) } : {}),
+      sourceOccurrenceId: String(message.sourceOccurrenceId ?? ""),
       turnUserSlot: String(message.turnUserSlot ?? ""),
+      ...(message.turnUserSlotInferred ? { turnUserSlotInferred: true } : {}),
       role: message.role,
       operationKind: String(item.operationKind ?? "user-turn"),
       ...(item.operationKindMigrationGuard

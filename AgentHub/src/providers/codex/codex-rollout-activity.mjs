@@ -24,6 +24,7 @@ import {
   visibleCodexAssistantText,
 } from "../../domain/codex-response-annotation.mjs";
 import { interstreamMessageDetails } from "../../domain/interstream-message.mjs";
+import { latestTurnExchangeUser } from "../../domain/run-activity.mjs";
 import { codexParentThreadId } from "./codex-subagent-accounting.mjs";
 import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
@@ -824,8 +825,10 @@ function rolloutToolActivity(entry) {
     tool: completed ? "Инструмент завершён" : "Используется инструмент",
   };
   const id = boundedTraceId(payload.id ?? payload.call_id ?? `${payloadType}:${tool}`);
+  const sourceItemId = normalizedResponseAnnotationItemId(payload.id);
   return {
     id: `item:${id}`,
+    ...(sourceItemId ? { sourceItemId } : {}),
     type,
     label: labels[type],
     detail: tool,
@@ -911,6 +914,8 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
       const group = { ...projected, activities: [] };
       const target = responseAnnotationTargetForMessages(metadata.userMessages.get(turnId));
       if (target) group.responseAnnotationTarget = target;
+      const predecessor = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+      if (predecessor) group.exchangeAfterUser = predecessor;
       groups.push(group);
       index.byId.set(id, group);
     }
@@ -923,10 +928,11 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
     const current = mutableGroup(groups.at(-1));
     const activities = codexActivityIndex(index, current);
     const existing = activities.get(activity.id) ?? -1;
-    if (existing >= 0) current.activities[existing] = activity;
+    if (existing >= 0) current.activities[existing] = { ...current.activities[existing], ...activity };
     else {
       activities.set(activity.id, current.activities.length);
-      current.activities.push(activity);
+      const predecessor = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+      current.activities.push(predecessor ? { ...activity, exchangeAfterUser: predecessor } : activity);
       if (current.activities.length > CODEX_TRACE_ACTIVITIES_PER_GROUP_LIMIT) {
         current.activities.shift();
         current.omittedActivities = (current.omittedActivities ?? 0) + 1;

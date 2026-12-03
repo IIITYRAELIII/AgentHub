@@ -3,15 +3,35 @@ import test from "node:test";
 import path from "node:path";
 import os from "node:os";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
+import { mergeCanonicalUserMessages } from "../../src/domain/canonical-user-messages.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+
+const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
+
+async function checkTurnCard(card) {
+  const view = await card.evaluate((article) => {
+    const history = article.querySelector(":scope > details[data-turn-history], :scope > [data-live-trace] > [data-turn-history]");
+    const body = article.querySelector(":scope > .msg-body");
+    const { backgroundColor, backgroundImage, borderTopWidth } = getComputedStyle(article);
+    return { historyInside: Boolean(history), bodyAfter: Boolean(history?.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING),
+      backgroundColor, backgroundImage, borderTopWidth };
+  });
+  assert.equal(view.historyInside, true);
+  assert.equal(view.bodyAfter, true);
+  assert.ok(view.backgroundImage !== "none" || view.backgroundColor !== "rgba(0, 0, 0, 0)",
+    "the themed answer card has a visible background");
+  assert.notEqual(view.borderTopWidth, "0px", "the answer keeps its themed border");
+  return view;
+}
 
 test("rollout observer through desktop and shipped client renders exact commentary and final owners", async () => {
   const text = "Equal text belongs to distinct provider items.";
@@ -42,9 +62,10 @@ test("rollout observer through desktop and shipped client renders exact commenta
     const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: history });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
-    await page.waitForFunction(() => document.querySelector("[data-chat-live]")?.innerText
+    const layout = page.locator("[data-live-turn-layout]");
+    await page.waitForFunction(() => document.querySelector("[data-live-turn-layout]")?.innerText
       .includes("Equal text belongs to distinct provider items."));
-    assert.equal((await card.innerText()).split(text).length - 1, 1);
+    assert.equal((await layout.innerText()).split(text).length - 1, 1);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
       path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "rollout-commentary.png"),
@@ -56,8 +77,8 @@ test("rollout observer through desktop and shipped client renders exact commenta
     next.version = "rollout-second";
     next.tasks[0].run = { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" };
     await applyFixtureSnapshot(page, next);
-    await page.waitForFunction(() => document.querySelectorAll("[data-chat-live] .turn-trace-reasoning").length === 2);
-    assert.equal((await card.innerText()).split(text).length - 1, 2,
+    await page.waitForFunction(() => document.querySelectorAll("[data-live-turn-layout] .turn-trace-reasoning").length === 2);
+    assert.equal((await layout.innerText()).split(text).length - 1, 2,
       "two equal commentary items remain distinct");
 
     activity = parseCodexRolloutActivity(source + message("comment-two", "commentary", text)
@@ -69,7 +90,7 @@ test("rollout observer through desktop and shipped client renders exact commenta
     await applyFixtureSnapshot(page, final);
     await page.waitForFunction(() => !document.querySelector("[data-chat-live] [data-live-body]").hidden);
     assert.equal(await card.locator("[data-live-body]").innerText(), text);
-    assert.equal((await card.innerText()).split(text).length - 1, 3,
+    assert.equal((await layout.innerText()).split(text).length - 1, 3,
       "the distinct streaming final remains visible beside both commentary items");
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
@@ -79,6 +100,18 @@ test("rollout observer through desktop and shipped client renders exact commenta
     await browser.close();
   }
 });
+
+async function followCollapsedInterStreamCitation({ page, control, itemId }) {
+  const report = page.locator('article[data-item-id="' + itemId + '"]');
+  const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
+  assert.equal(await disclosure.getAttribute("aria-expanded"), "false");
+  assert.equal(await report.locator(".msg-annotation-content").count(), 0);
+
+  await control.focus();
+  await page.keyboard.press("Enter");
+  await report.locator('.msg-annotation-content.is-citation-target[data-response-annotation-index="1"]').waitFor();
+  assert.equal(await report.getByRole("button", { name: "Свернуть", exact: true }).getAttribute("aria-expanded"), "true");
+}
 
 test("commentary citation reaches the quoted user through live and streaming final", { timeout: 30_000 }, async () => {
   const raw = 'The correction is ready. :agent-annotation{index="1"}';
@@ -95,7 +128,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
     runs: { titleFor: () => "Quoted reply" },
     context: { latestUsage: () => null, compactionFor: () => null },
   });
-  const user = { id: 'quoted-user', role: 'user', itemId: 'quoted-user', provider: 'codex',
+  const user = { id: 'quoted-user', role: 'user', itemId: 'quoted-user', provider: 'codex', kind: "interstream", author: "S8",
     threadId: 'thread-a', turnId, text: 'Check this change',
     responseAnnotations: [{ text: 'Apply the correction', annotation: 'Is this ready?' }] };
   const live = desktopRunSnapshot(run, { operationKind: 'user-turn' });
@@ -119,8 +152,9 @@ test("commentary citation reaches the quoted user through live and streaming fin
         const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: history });
         if (width === 390) await page.evaluate(() => window.AgentHub.showSelectedTask());
         else await page.locator("[data-stream-task-id='stream-a']").first().click();
-        const trace = page.locator('[data-chat-live] .turn-trace-reasoning');
+        const trace = page.locator('[data-live-turn-layout] [data-turn-history] .turn-trace-reasoning');
         await trace.waitFor({ state: 'visible' });
+        await checkTurnCard(page.locator("[data-chat-live]"));
         assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
         assert.equal(await trace.locator('[data-response-citation-index="1"]').count(), 0);
         value.version = 'quoted-full-commentary';
@@ -132,8 +166,7 @@ test("commentary citation reaches the quoted user through live and streaming fin
         assert.ok((await trace.locator('code').allTextContents()).includes(':agent-annotation{index="2"}'));
         assert.ok((await trace.locator('code').allTextContents()).some(text => text.includes(':agent-annotation{index="3"}')));
         const link = trace.locator('[data-response-citation-index="1"]');
-        await link.focus(); await page.keyboard.press('Enter');
-        await page.locator('.msg-annotation-content.is-citation-target').waitFor();
+        await followCollapsedInterStreamCitation({ page, control: link, itemId: user.itemId });
         const next = structuredClone(value);
         next.version = 'quoted-final';
         activity = parseCodexRolloutActivity(source + message('quoted-final', 'final_answer', raw));
@@ -156,7 +189,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
   const raw = 'A saved reply. :agent-annotation{index="1"}';
   const activity = parseCodexRolloutActivity(start() + message('saved-comment', 'commentary', raw));
   const groups = activity.activityGroups[turnId];
-  const user = { role: 'user', itemId: 'saved-user', text: 'Check the saved reply',
+  const user = { role: 'user', itemId: 'saved-user', kind: "interstream", author: "S8", text: 'Check the saved reply',
     responseAnnotations: [{ text: 'Exact quoted change', annotation: 'Please check' }] };
   const directory = await mkdtemp(path.join(os.tmpdir(), 'hub-comment-citation-'));
   const binding = { provider: 'codex', threadId: 'thread-a', streamId: 'stream-a', projectRoot: directory };
@@ -199,7 +232,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
           if (reload) await view.reload({ waitUntil: 'load' });
           if (width === 390) await view.evaluate(() => window.AgentHub.showSelectedTask());
           else await view.locator("[data-stream-task-id='stream-a']").first().click();
-          const disclosure = view.locator('details.turn-trace');
+          const disclosure = view.locator('details[data-turn-history]');
           await disclosure.locator('summary').click();
           const trace = disclosure.locator('.turn-trace-reasoning');
           const control = trace.locator('[data-response-citation-index="1"]');
@@ -207,8 +240,7 @@ test("commentary citations survive SQLite history and addressed trace pages with
           assert.ok((await control.innerText()).includes('Please check'));
           assert.equal((await control.innerText()).includes('Wrong later target'), false);
           assert.equal((await trace.innerText()).includes(':agent-annotation'), false);
-          await control.focus(); await view.keyboard.press('Enter');
-          await view.locator('.msg-annotation-content.is-citation-target').waitFor();
+          await followCollapsedInterStreamCitation({ page: view, control, itemId: user.itemId });
         }
         assert.equal(await view.title(), 'Agent Hub');
         assert.deepEqual(errors, []);
@@ -227,7 +259,11 @@ test("linked commentary can be quoted again and its exact source reopened after 
   const raw = 'The correction is ready. :agent-annotation{index="1"}';
   const selectedText = 'The correction is ready.';
   const activity = parseCodexRolloutActivity(start() + message('requote-comment', 'commentary', raw));
-  const group = activity.activityGroups[turnId][0];
+  const group = {
+    ...activity.activityGroups[turnId][0],
+    responseAnnotationTarget: { itemId: "requote-user" },
+    exchangeAfterUser: { itemId: "requote-user" },
+  };
   const { desktopRunSnapshot } = createDesktopSnapshotFactory({
     runs: { titleFor: () => '' }, context: { latestUsage: () => null, compactionFor: () => null },
   });
@@ -236,7 +272,7 @@ test("linked commentary can be quoted again and its exact source reopened after 
   const firstUser = { role: 'user', itemId: 'requote-user', text: 'Check',
     responseAnnotations: [{ text: 'Original source', annotation: 'Exact user comment' }] };
   const value = snapshot(); value.tasks[0].running = true;
-  value.tasks[0].run = { ...live, projectionState: 'active' };
+  value.tasks[0].run = { ...live, prompt: firstUser.text, userMessages: [firstUser], projectionState: 'active' };
   const initialHistory = { provider: 'codex', threadId: 'thread-a', streamId: 'stream-a', start: 0, end: 1,
     total: 1, messageTotal: 1, version: 'requote-live', items: [{ id: turnId, active: true, messages: [firstUser] }] };
   const browser = await launchBrowser();
@@ -251,10 +287,10 @@ test("linked commentary can be quoted again and its exact source reopened after 
     try {
       const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: initialHistory });
       await page.locator('[data-stream-task-id="stream-a"]').first().click();
-      await page.locator('[data-chat-live] [data-response-citation-index="1"]').waitFor();
+      await page.locator('[data-live-turn-layout] [data-response-citation-index="1"]').waitFor();
       const result = await page.evaluate(async ({ group, selectedText }) => {
         window.AgentHub.on('history:trace-page', ({ resolve }) => resolve({ groups: [group] }));
-        const surface = document.querySelector('[data-chat-live] .turn-trace-reasoning');
+        const surface = document.querySelector('[data-live-turn-layout] .turn-trace-reasoning');
         const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(surface, 0, selectedText.length);
         getSelection().removeAllRanges(); getSelection().addRange(range);
         const selection = selectedQuotableSelection();
@@ -319,20 +355,238 @@ test("linked commentary can be quoted again and its exact source reopened after 
 });
 
 
+
+test("the live card keeps its theme and shows a single current action at the bottom", { timeout: 30_000 }, async () => {
+  const registry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
+    ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
+  const value = snapshot();
+  Object.assign(value.tasks[0], { running: true, run: {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    projectionState: "active", operationKind: "user-turn", stage: "Этап завершён.",
+  } });
+  const browser = await launchBrowser();
+  try {
+    for (const [id, width] of [["nexus", 1280], ["orbit", 390]]) {
+      const narrow = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: narrow, hasTouch: narrow });
+      page.setDefaultTimeout(4_000);
+      try {
+        const errors = await openFixture(page, { fixtureSnapshot: value,
+          themeRegistry: { ...registry, themes: registry.themes.filter(theme => theme.id === id) } });
+        if (narrow) await page.evaluate(() => window.AgentHub.showSelectedTask());
+        else await page.locator("[data-stream-task-id='stream-a']").first().click();
+        const card = page.locator("[data-chat-live]");
+        await card.getByText("Этап завершён.", { exact: true }).waitFor();
+        assert.equal(await card.locator("[data-live-stage]").textContent(), "Готовит ответ");
+        assert.equal(await card.locator("[data-live-body]").isVisible(), false);
+        assert.equal(await page.locator("[data-live-turn-layout] [data-turn-history]").count(), 0);
+        const metrics = await card.evaluate((node) => {
+          const { backgroundColor, backgroundImage, borderTopWidth, paddingLeft } = getComputedStyle(node);
+          return { backgroundColor, backgroundImage, borderTopWidth, paddingLeft,
+            display: getComputedStyle(node.parentElement).display };
+        });
+        assert.equal(metrics.display, "contents");
+        assert.ok(metrics.backgroundImage !== "none" || metrics.backgroundColor !== "rgba(0, 0, 0, 0)",
+          `${id} stage displays its card background before any answer`);
+        if (id === "nexus") assert.match(metrics.backgroundColor, /^rgb\(/u, "Nexus has a solid base");
+        assert.notEqual(metrics.borderTopWidth, "0px");
+        assert.notEqual(metrics.paddingLeft, "0px");
+        assert.deepEqual(errors, []);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `stage-only-${id}.png`),
+        });
+        const working = structuredClone(value);
+        working.version = "running-tool";
+        Object.assign(working.tasks[0].run, {
+          stage: "Проверяю текущий файл",
+          response: "Текст ответа",
+          responsePhase: "final_answer",
+          activityGroups: [{ id: "commentary", reasoning: "Видимый комментарий", activities: [
+            { id: "past", label: "Завершённый инструмент", detail: "previous_tool", status: "completed" },
+            { id: "current", label: "Выполняется инструмент", detail: "current_tool", status: "running" },
+          ] }],
+        });
+        await applyFixtureSnapshot(page, working);
+        await card.getByText("Видимый комментарий", { exact: true }).waitFor();
+        await card.getByText("Текст ответа", { exact: true }).waitFor();
+        const action = card.locator("[data-live-stage-detail]:visible");
+        assert.equal(await action.count(), 1);
+        assert.equal(await action.textContent(), "Проверяю текущий файл");
+        assert.equal(await action.evaluate(node => node === node.parentElement.lastElementChild), true);
+        assert.equal(await card.locator(".activity-item, summary").count(), 0);
+        assert.equal(await action.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+        const next = structuredClone(working);
+        next.version = "next-tool";
+        next.tasks[0].run.stage = "";
+        next.tasks[0].run.activityGroups[0].activities[1].status = "completed";
+        next.tasks[0].run.activityGroups[0].activities.push({
+          id: "next", label: "Выполняется инструмент", detail: "next_tool\nВнутренний вывод", status: "running",
+        });
+        await applyFixtureSnapshot(page, next);
+        await card.getByText("Выполняется инструмент · next_tool", { exact: true }).waitFor();
+        assert.equal(await action.count(), 1);
+        assert.equal(await card.locator(".activity-item, summary").count(), 0);
+        assert.deepEqual(errors, []);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `current-action-${id}.png`),
+        });
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
+test("a tool-only live preview opens omitted commentary on demand", { timeout: 25_000 }, async () => {
+  const fixtureSnapshot = snapshot();
+  Object.assign(fixtureSnapshot.tasks[0], { running: true, run: {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    projectionState: "active", operationKind: "user-turn", stage: "Ход выполняется",
+    activityGroups: [{ id: "latest-tool", reasoning: "", omittedGroupsBefore: 2, activities: [
+      { id: "current", label: "Выполняется инструмент", detail: "current_tool", status: "running" },
+    ] }],
+  } });
+  const browser = await launchBrowser();
+  try {
+    for (const width of [1280, 390]) {
+      const mobile = width === 390;
+      const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile });
+      page.setDefaultTimeout(4_000);
+      const reads = [];
+      try {
+        const errors = await openFixture(page, { fixtureSnapshot, tracePageReader: params => {
+          reads.push(params);
+          return { provider: params.provider, threadId: params.threadId, tracePage: {
+            turnId: params.tracePage.turnId, offset: 0, generation: "fixture", sourceHash: "fixture",
+            groups: [{ id: "old-commentary", reasoning: "Earlier visible agent commentary", phase: "commentary", activities: [] }],
+          } };
+        } });
+        if (mobile) await page.evaluate(() => window.AgentHub.showSelectedTask());
+        else await page.locator("[data-stream-task-id='stream-a']").first().click();
+        const card = page.locator("[data-chat-live]");
+        const action = card.getByText("Выполняется инструмент · current_tool", { exact: true });
+        await action.waitFor();
+        const archive = card.locator("details.turn-trace-archive");
+        assert.equal(await archive.count(), 1);
+        assert.equal(await archive.evaluate(node => node.open), false);
+        assert.equal(await card.locator(".activity-item").count(), 0);
+        assert.equal(await card.getByText("Earlier visible agent commentary", { exact: true }).count(), 0);
+        assert.equal(reads.length, 0);
+
+        await archive.getByText("Все этапы", { exact: true }).click();
+        await archive.getByText("Earlier visible agent commentary", { exact: true }).waitFor();
+        assert.equal(reads.length, 1);
+        assert.deepEqual([reads[0].provider, reads[0].threadId, reads[0].tracePage.turnId, reads[0].tracePage.offset],
+          ["codex", "thread-a", turnId, 0]);
+        assert.equal(await action.count(), 1);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
+test("late visible native reasoning stays before the tools and clarification that followed its start", { timeout: 20_000 }, async () => {
+  const identity = { provider: "codex", threadId: "thread-a", turnId };
+  const streamId = "stream-a";
+  const sequence = "97a2d709-bb56-4fdc-8dcb-ffd31d7442ae";
+  const root = { ...identity, id: "native-root", role: "user", text: "Initial prompt", turnUserSlot: "root" };
+  const steer = { ...identity, id: "native-steer", role: "user", text: "Follow-up", turnUserSlot: "steer" };
+  const users = [root, steer].map(user => ({ ...user, itemId: user.id, providerAccepted: true }));
+  const tool = (id, detail, index, itemId) => ({
+    id, detail, type: "command", label: "Tool", status: "completed",
+    ...(Number.isInteger(index) ? { nativeOrder: { sequence, index }, exchangeAfterUser: { itemId } } : {}),
+  });
+  const first = tool("first", "Tool before follow-up", 1, root.id);
+  const last = tool("last", "Tool after follow-up", 2, steer.id);
+  const legacyFirst = tool("legacy-first", "Legacy entry one");
+  const legacySecond = tool("legacy-second", "Legacy entry two");
+  const summary = { id: "reasoning:late", sourceItemId: "late", reasoning: "Earlier reasoning received late",
+    nativeOrder: { sequence, index: 0 }, exchangeAfterUser: { itemId: root.id }, activities: [] };
+  const activities = entries => ({ id: "tool-group", reasoning: "", activities: entries });
+  const raw = [activities([first, legacyFirst, last, legacySecond]), summary];
+  const canonical = [{ ...summary, activities: [legacyFirst, first, legacySecond, last] }];
+  const expected = [summary.reasoning, legacyFirst.detail, first.detail, legacySecond.detail, steer.text, last.detail];
+  const readOrder = (panel) => panel.locator(".turn-trace-reasoning, .turn-history-user .msg-body, .activity-detail")
+    .evaluateAll(entries => entries.map(entry => entry.innerText.trim()));
+  const history = { ...identity, streamId, start: 0, end: 1, total: 1, messageTotal: 2,
+    version: "native-order", items: [{ id: turnId, active: true, prompt: root.text, messages: users }] };
+  const active = snapshot();
+  Object.assign(active.tasks[0], { running: true, run: { ...identity, operationKind: "user-turn",
+    projectionState: "active", stage: "Ход выполняется", activityGroups: raw, userMessages: users } });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { fixtureSnapshot: active, fixtureHistory: history });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    const live = page.locator("[data-chat-live] [data-turn-history]");
+    await live.getByText(summary.reasoning, { exact: true }).waitFor();
+    await live.getByText(steer.text, { exact: true }).waitFor();
+    assert.deepEqual(await readOrder(live), [summary.reasoning, steer.text]);
+    await page.close();
+    const cold = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const retainedErrors = await openFixture(cold, { fixtureHistory: {
+      ...history, version: "native-order-saved", messageTotal: 3, items: [{ id: turnId, completed: true,
+        prompt: root.text, answer: "A completed final", activityGroups: canonical,
+        messages: [...users, { role: "agent", itemId: "saved", text: "A completed final" }] }],
+    } });
+    await cold.locator("[data-stream-task-id='stream-a']").first().click();
+    const saved = cold.locator("details[data-turn-history]");
+    await saved.locator("summary").click();
+    assert.deepEqual(await readOrder(saved), expected);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(retainedErrors, []);
+  } finally { await browser.close(); }
+});
+
 test("phased Codex output stays ordered through tools, final delivery and interrupted history", { timeout: 45_000 }, async () => {
   const shared = "Equal text in separate provider items.";
-  const user = row("response_item", {
-    type: "message", role: "user", id: "phase-user",
+  const browserControl = '::browser-complete{title="Проверил доступ к браузеру"}';
+  const user = (id, text) => row("response_item", {
+    type: "message", role: "user", id,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
-    content: [{ type: "input_text", text: "Show your progress." }],
+    content: [{ type: "input_text", text }],
   });
   const tool = (id, name) => row("response_item", {
     type: "function_call", id, call_id: id, name,
     internal_chat_message_metadata_passthrough: { turn_id: turnId },
   });
-  const commentary = start() + user + message("phase-comment", "commentary", shared) + tool("phase-tool-a", "first_check");
-  const partial = commentary + message("phase-part-one", "partial_answer", shared)
-    + tool("phase-tool-b", "second_check") + message("phase-part-two", "partial_answer", shared);
+  const commentary = start() + user("phase-user", "Show your progress.")
+    + message("phase-comment", "commentary", shared)
+    + message("phase-browser-control", "commentary", browserControl)
+    + tool("phase-tool-a", "first_check");
+  const partial = commentary + user("steer-one", "First follow-up.")
+    + message("phase-part-one", "partial_answer", shared)
+    + tool("phase-tool-b", "second_check") + user("steer-two", "Second follow-up.")
+    + tool("phase-tool-c", "check_after_steer")
+    + message("phase-part-two", "partial_answer", shared);
+  const commentaryOrder = ["phase-comment", "phase-browser-control"];
+  const exchangeOrder = [...commentaryOrder, "steer-one", "phase-part-one", "steer-two", "phase-part-two"];
+  const exchangeIds = (panel) => panel.locator("[data-turn-history-item]")
+    .evaluateAll(nodes => nodes.map(node => node.dataset.turnHistoryItem));
+  const assertRightAlignedFollowups = async (panel) => {
+    const bounds = await panel.evaluate((node) => {
+      const { x, width } = (node.querySelector(".turn-history-items") ?? node).getBoundingClientRect();
+      return { x, width };
+    });
+    assert.ok(bounds);
+    for (const id of ["steer-one", "steer-two"]) {
+      const bubble = await panel.locator(`[data-turn-history-item="${id}"] .msg-user-bubble`).boundingBox();
+      assert.ok(bubble, `${id} is visible`);
+      assert.ok(bubble.x > bounds.x + 12, `${id} is inset from the left of the timeline`);
+      assert.ok(Math.abs(bubble.x + bubble.width - bounds.x - bounds.width) <= 2,
+        `${id} is aligned to the right of the timeline (bubble: ${bubble.x + bubble.width}, timeline: ${bounds.x + bounds.width})`);
+    }
+  };
+  const assertToolOrder = async (panel) => {
+    const chronological = await panel.innerText();
+    for (const [first, second] of [
+      ["first_check", "First follow-up."],
+      ["First follow-up.", "second_check"],
+      ["second_check", "Second follow-up."],
+      ["Second follow-up.", "check_after_steer"],
+    ]) {
+      assert.ok(chronological.includes(first) && chronological.indexOf(first) < chronological.indexOf(second),
+        `${first} must precede ${second}`);
+    }
+  };
   const final = partial + message("phase-final", "final_answer", "A separate final.");
   let activity = parseCodexRolloutActivity(commentary);
   const service = observer(async () => activity);
@@ -346,7 +600,12 @@ test("phased Codex output stays ordered through tools, final delivery and interr
   });
   async function project(source, version) {
     activity = parseCodexRolloutActivity(source);
-    service.applyObserved(run, await service.read(run));
+    const observation = await service.read(run);
+    service.applyObserved(run, observation);
+    run.promptPreview ||= observation.prompt;
+    run.userMessages = mergeCanonicalUserMessages(run.userMessages, observation.userMessages, {
+      authority: observation.userMessageSnapshotAuthority,
+    });
     const value = snapshot();
     value.version = version;
     value.tasks[0].running = true;
@@ -360,29 +619,74 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(4_000);
-    const errors = await openFixture(page, { fixtureSnapshot: await project(commentary, "phase-comment"),
+    const themeRegistry = loadThemeRegistry(process.env.AGENT_HUB_TEST_WEB_APP_ROOT
+      ?? path.resolve(import.meta.dirname, "../../assets/web-app"));
+    const nexus = { ...themeRegistry, themes: themeRegistry.themes.filter(theme => theme.id === "nexus") };
+    const twoActiveTurns = async (source, version) => {
+      const value = await project(source, version);
+      const { run: firstRun } = value.tasks[0];
+      const other = value.tasks[1];
+      const secondRun = {
+        ...firstRun,
+        streamId: other.streamId,
+        threadId: other.threadId,
+        turnId: "phase-other-turn",
+        userMessages: [],
+        prompt: "Other task",
+        activityGroups: [{ id: "commentary:other", sourceItemId: "other", phase: "commentary",
+          reasoning: "Progress in the other turn.", activities: [] }],
+      };
+      value.tasks[1] = { ...other, running: true, run: secondRun };
+      return value;
+    };
+    const errors = await openFixture(page, { themeRegistry: nexus,
+      fixtureSnapshot: await twoActiveTurns(commentary, "phase-comment"),
       fixtureHistory: { ...binding, start: 0, end: 1, total: 1, version: "phase-history", items: codexRolloutHistory(activity) } });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
-    await card.getByText(shared, { exact: true }).waitFor();
-    assert.equal(await card.getByText("По ходу работы", { exact: true }).count(), 0);
+    const exchange = page.locator("[data-live-turn-layout] [data-turn-history]");
+    await exchange.getByText(shared, { exact: true }).waitFor();
+    await exchange.getByText(browserControl, { exact: true }).waitFor();
+    assert.equal(await page.getByText(browserControl, { exact: true }).count(), 1);
+    assert.equal(await exchange.getByText("По ходу работы", { exact: true }).count(), 0);
+    assert.equal(await page.locator("html").getAttribute("data-theme"), "nexus");
+    const waiting = await checkTurnCard(card);
+    assert.match(waiting.backgroundImage, /^linear-gradient\(/u);
+    assert.match(waiting.backgroundColor, /^rgb\(/u, "Nexus has a solid base");
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
 
-    await applyFixtureSnapshot(page, await project(partial, "phase-partial"));
-    await card.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
-    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await card.locator("summary").count(), 0, "live history has no disclosure");
+    await applyFixtureSnapshot(page, await twoActiveTurns(partial, "phase-partial"));
+    await exchange.locator('[data-turn-history-item="steer-two"]').waitFor();
+    await page.locator("[data-stream-task-id='stream-b']").first().click();
+    await exchange.getByText("Progress in the other turn.", { exact: true }).waitFor();
+    assert.equal(await exchange.getByText("Second follow-up.", { exact: true }).count(), 0);
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    await exchange.locator('[data-turn-history-item="steer-two"]').waitFor();
+    await exchange.getByText("Промежуточный ответ", { exact: true }).nth(1).waitFor();
+    assert.deepEqual(await exchangeIds(exchange), exchangeOrder);
+    assert.equal(await page.getByText("Show your progress.", { exact: true }).count(), 1);
+    assert.equal(await page.getByText("First follow-up.", { exact: true }).count(), 1);
+    assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
     assert.equal(await card.locator("[data-live-body]").isVisible(), false);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.equal(await page.locator("[data-chat-stop]").filter({ visible: true }).count(), 1);
-    const groups = await card.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
-    assert.deepEqual(groups, ["commentary:phase-comment", "partial_answer:phase-part-one", "partial_answer:phase-part-two"]);
-    const blocks = card.locator(".turn-trace-block");
-    await blocks.nth(1).locator("summary").click();
-    await blocks.nth(1).getByText("second_check", { exact: false }).first().waitFor();
+    const groups = await exchange.locator(".turn-trace-reasoning").evaluateAll(nodes => nodes.map(node => node.dataset.traceGroupId));
+    assert.deepEqual(groups, [
+      "commentary:phase-comment", "commentary:phase-browser-control",
+      "partial_answer:phase-part-one", "partial_answer:phase-part-two",
+    ]);
+    assert.equal(await exchange.locator(".activity-item").count(), 0);
+    await assertRightAlignedFollowups(exchange);
 
     await applyFixtureSnapshot(page, await project(final, "phase-final"));
     await card.locator("[data-live-body]").getByText("A separate final.").waitFor();
-    assert.equal(await card.getByText(shared, { exact: true }).count(), 3);
+    const streaming = await checkTurnCard(card);
+    assert.equal(streaming.backgroundImage, waiting.backgroundImage);
+    assert.equal(streaming.backgroundColor, waiting.backgroundColor);
+    assert.equal(await exchange.getByText(shared, { exact: true }).count(), 3);
+    assert.equal(await exchange.locator(".activity-item").count(), 0);
+    assert.equal(await card.locator("summary").count(), 0);
     assert.equal(await page.getByText("Ответ готов", { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
@@ -422,15 +726,60 @@ test("phased Codex output stays ordered through tools, final delivery and interr
         settled.tasks[0].run = null;
         await applyFixtureSnapshot(page, settled);
         await page.locator("[data-chat-stop]").filter({ visible: true }).waitFor({ state: "detached" });
+        const historyPanel = page.locator("[data-chat-log] [data-turn-history]");
+        await historyPanel.waitFor();
+        assert.equal(await historyPanel.evaluate(node => node.open), false);
+        const settledCard = page.locator("[data-chat-log] article[data-role='agent']")
+          .filter({ hasText: "A separate final." });
+        const retained = await checkTurnCard(settledCard);
+        assert.equal(retained.backgroundImage, streaming.backgroundImage);
+        assert.equal(retained.backgroundColor, streaming.backgroundColor);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "phased-output-settled.png"),
+        });
+        await historyPanel.locator("summary").click();
+        assert.match((await historyPanel.locator("summary").innerText()).replace(/\s+/gu, " "), /^Выполненные действия \(9\)$/u);
+        assert.equal(await settledCard.locator(":scope > .msg-body").isVisible(), true);
+        assert.equal(await settledCard.locator("details[data-turn-history]").count(), 1);
+        assert.equal(await settledCard.locator(":scope > .msg-body").evaluate((body) => (
+          window.AgentHubMessageDisclosure.responseAnnotationSurfaceLocator(body.parentElement, body).surfaceIndex
+        )), 0, "nested follow-up bodies cannot change the final answer citation locator");
+        assert.deepEqual(await exchangeIds(historyPanel), exchangeOrder);
+        await assertToolOrder(historyPanel);
+        await assertRightAlignedFollowups(historyPanel);
+        if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "right-followups-history.png"),
+        });
       }
       const saved = await browser.newPage({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true });
       saved.setDefaultTimeout(4_000);
-      const savedErrors = await openFixture(saved, { fixtureHistory: history });
+      const savedErrors = await openFixture(saved, { fixtureHistory: history, themeRegistry: nexus });
       for (const reload of [false, true]) {
         if (reload) await saved.reload({ waitUntil: "load" });
         await saved.evaluate(() => window.AgentHub.showSelectedTask());
-        await saved.getByText(shared, { exact: true }).first().waitFor();
-        assert.equal(await saved.getByText("По ходу работы", { exact: true }).count(), 0);
+        const panel = saved.locator("[data-chat-log] [data-turn-history]");
+        await panel.waitFor();
+        assert.equal(await panel.evaluate(node => node.open), false);
+        if (expectedFinal) {
+          const savedCard = saved.locator("[data-chat-log] article[data-role='agent']")
+            .filter({ hasText: "A separate final." });
+          const mobile = await checkTurnCard(savedCard);
+          assert.equal(mobile.backgroundImage, streaming.backgroundImage);
+          assert.equal(await savedCard.locator(":scope > .msg-body").isVisible(), true);
+        }
+        await panel.locator("summary").click();
+        await panel.locator('[data-turn-history-item="phase-comment"]').waitFor();
+        assert.deepEqual(await exchangeIds(panel), partialCount ? exchangeOrder : commentaryOrder);
+        if (partialCount) {
+          await assertToolOrder(panel);
+          await assertRightAlignedFollowups(panel);
+          const actions = await panel.locator('[data-turn-history-item="steer-one"] .msg-actions').boundingBox();
+          const following = await panel.locator('[data-turn-history-item="phase-part-one"]').boundingBox();
+          assert.ok(actions.y + actions.height <= following.y, "input actions cannot cover the following answer");
+        }
+        assert.equal(await panel.getByText("По ходу работы", { exact: true }).count(), 0);
+        assert.equal(await panel.getByText(browserControl, { exact: true }).count(), 1);
+        assert.equal(await saved.getByText(browserControl, { exact: true }).count(), 1);
         assert.equal(await saved.getByText("Промежуточный ответ", { exact: true }).count(), partialCount);
         assert.equal(await saved.getByText(shared, { exact: true }).count(), 1 + partialCount);
         assert.equal(await saved.getByText("A separate final.", { exact: true }).count(), expectedFinal ? 1 : 0);
@@ -447,4 +796,60 @@ test("phased Codex output stays ordered through tools, final delivery and interr
     store?.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("Inter-Stream follow-ups keep their compact disclosure in live and retained turn cards", { timeout: 30_000 }, async () => {
+  const identity = { provider: "codex", threadId: "thread-a", turnId };
+  const root = { ...identity, role: "user", itemId: "root", text: "Initial prompt", turnUserSlot: "root" };
+  const followup = { ...identity, role: "user", itemId: "foreign-followup", turnUserSlot: "steer",
+    kind: "interstream", author: "S8", text: "Short title\n\nBody only after expansion." };
+  const direct = { ...identity, role: "user", itemId: "direct-followup", turnUserSlot: "steer",
+    text: "My first paragraph.\n\nMy second paragraph." };
+  const users = [root, followup, direct].map(user => ({ ...user, providerAccepted: true }));
+  const history = { ...identity, streamId: "stream-a", start: 0, end: 1, total: 1, messageTotal: 3,
+    version: "interstream-followups", items: [{ id: turnId, active: true, prompt: root.text, messages: users }] };
+  const active = snapshot();
+  Object.assign(active.tasks[0], { running: true, run: { ...identity, operationKind: "user-turn",
+    projectionState: "active", stage: "Ход выполняется", userMessages: users } });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true });
+    const errors = await openFixture(page, { fixtureSnapshot: active, fixtureHistory: history });
+    await page.evaluate(() => window.AgentHub.showSelectedTask());
+    const live = page.locator("[data-chat-live] [data-turn-history]");
+    const report = panel => panel.locator('[data-item-id="foreign-followup"]');
+    const more = panel => report(panel).getByRole("button", { name: "Показать ещё", exact: true });
+    await live.getByText("Служебное · S8", { exact: true }).waitFor();
+    assert.equal(await more(live).getAttribute("aria-expanded"), "false");
+    assert.equal(await report(live).getByText("Body only after expansion.", { exact: true }).count(), 0);
+    const ordinary = live.locator('[data-item-id="direct-followup"]');
+    await ordinary.getByText("My second paragraph.", { exact: true }).waitFor();
+    assert.equal(await ordinary.locator("[data-message-disclosure]").count(), 0);
+
+    await more(live).click();
+    await report(live).getByText("Body only after expansion.", { exact: true }).waitFor();
+    const next = structuredClone(active);
+    next.version = "interstream-live-refresh";
+    next.tasks[0].run.activityGroups = [{ id: "another-comment", phase: "commentary",
+      reasoning: "New commentary after the report was opened.", activities: [] }];
+    await applyFixtureSnapshot(page, next);
+    await live.getByText("New commentary after the report was opened.", { exact: true }).waitFor();
+    assert.equal(await report(live).getByRole("button", { name: "Свернуть" }).getAttribute("aria-expanded"), "true");
+
+    const saved = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const savedErrors = await openFixture(saved, { fixtureHistory: { ...history,
+      version: "interstream-retained", messageTotal: 4, items: [{ id: turnId, completed: true,
+        prompt: root.text, answer: "The turn is finished.", messages: [...users,
+          { role: "agent", itemId: "final", text: "The turn is finished." }] }],
+    } });
+    await saved.locator("[data-stream-task-id='stream-a']").first().click();
+    const retained = saved.locator("details[data-turn-history]");
+    await retained.locator("summary").click();
+    assert.equal(await more(retained).getAttribute("aria-expanded"), "false");
+    assert.equal(await report(retained).getByText("Body only after expansion.", { exact: true }).count(), 0);
+    await more(retained).click();
+    await report(retained).getByText("Body only after expansion.", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(savedErrors, []);
+  } finally { await browser.close(); }
 });

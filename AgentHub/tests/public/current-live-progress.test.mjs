@@ -70,6 +70,10 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const visibleMs = performance.now() - applyAt;
     assert.match(await live.innerText(), /Current progress continues/u);
+    const action = live.locator("[data-live-stage-detail]")
+      .filter({ hasText: "Выполняется команда: synthetic-check" });
+    await action.waitFor({ state: "visible" });
+    assert.equal(await live.locator(".activity-item").count(), 0);
     const command = live.getByText("shell_command", { exact: true });
     // Activity bodies are lazy until their real disclosure opens.
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, 0);
@@ -129,6 +133,8 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     await page.reload();
     if (width === 390) await page.locator("[data-mobile-button='chat']").click();
     await live.waitFor({ state: "visible" });
+    await action.waitFor({ state: "visible" });
+    assert.equal(await live.locator("details[open] > summary, .activity-item").count(), 0);
     assert.equal(await live.count(), 1);
     assert.equal(await page.getByText("Previous final", { exact: true }).count(), 1);
     assert.equal((await bridgeCalls(page, "send-message")).length, 0);

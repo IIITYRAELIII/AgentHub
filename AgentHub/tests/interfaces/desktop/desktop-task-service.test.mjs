@@ -959,6 +959,7 @@ test("terminal normalization carries interstream identity into focused turn disp
 
   assert.equal(result.focusedTurn.prompt, "Review the release.");
   assert.equal(result.focusedTurn.promptAuthor, "Agent HUB - Release Manager (Sol)");
+  assert.deepEqual(result.focusedTurn.promptOrigin, { ...messageOrigin, kind: "interstream" });
 });
 
 test("Desktop turn open preserves an envelope-shaped literal without trusted identity", async () => {

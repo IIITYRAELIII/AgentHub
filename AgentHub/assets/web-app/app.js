@@ -7074,6 +7074,8 @@ function renderedMessageTarget(identity) {
 function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const target = renderedMessageTarget(identity);
   if (!target) return false;
+  const exchange = target.closest("details[data-turn-history]");
+  if (exchange) exchange.open = true;
   chatLog.querySelectorAll("[data-search-match], [data-pin-highlight]").forEach((node) => {
     node.removeAttribute("data-search-match");
     node.removeAttribute("data-pin-highlight");
@@ -7157,9 +7159,7 @@ function updateUserMessageDisclosure(article) {
     return;
   }
 
-  const expanded = Boolean(id && expandedUserMessageIds.has(id));
-  syncDeferredUserMessageBody(body, expanded);
-  body.classList.toggle("is-collapsed", !expanded);
+  const interstream = article.classList.contains("msg-interstream");
   const button = existing ?? el("button", {
     type: "button",
     class: "msg-disclosure",
@@ -7176,18 +7176,21 @@ function updateUserMessageDisclosure(article) {
       ),
     );
   };
-  renderButton(expanded);
-  button.setAttribute("aria-expanded", String(expanded));
+  const setExpanded = (expanded) => {
+    syncDeferredUserMessageBody(body, expanded);
+    body.classList.toggle("is-collapsed", !expanded);
+    if (interstream) bubble.toggleAttribute("data-interstream-collapsed", !expanded);
+    renderButton(expanded);
+    button.setAttribute("aria-expanded", String(expanded));
+  };
+  setExpanded(Boolean(id && expandedUserMessageIds.has(id)));
   button.onclick = () => {
     const nextExpanded = body.classList.contains("is-collapsed");
-    syncDeferredUserMessageBody(body, nextExpanded);
-    body.classList.toggle("is-collapsed", !nextExpanded);
     if (id) {
       if (nextExpanded) expandedUserMessageIds.add(id);
       else expandedUserMessageIds.delete(id);
     }
-    renderButton(nextExpanded);
-    button.setAttribute("aria-expanded", String(nextExpanded));
+    setExpanded(nextExpanded);
   };
   if (!existing) bubble.append(button);
 }
@@ -7336,7 +7339,7 @@ function patchRenderedMessage(node, message) {
   }
 }
 
-function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = []) {
+function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = [], history) {
   const withDiff = index === lastAgentIndex && Boolean(taskDiff);
   let renderedMessage = citationPresentations.length
     ? { ...message, responseCitationPresentations: citationPresentations }
@@ -7346,12 +7349,13 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
       activityGroups: message.activityGroups.map((group) => traceCitationPresentation(group, message)),
     };
   }
+  if (history) renderedMessage = { ...renderedMessage, turnHistory: history };
   return {
     key: MessageView.messageKey(message, index),
     signature: MessageView.messageContentSignature(renderedMessage, {
       withDiff,
       diffText: taskDiff?.text ?? "",
-    }),
+    }) + (history ? JSON.stringify(history.items.flatMap(({ user }) => user ? [user] : [])) : ""),
     message: renderedMessage,
     withDiff,
     taskDiff,
@@ -7461,6 +7465,26 @@ function renderMessagesContent({
   }
   const taskDiff = state.taskDiffs.get(taskId);
   const messageOffset = Math.max(0, allMessages.length - messages.length);
+  const exchangeUsers = turnExchangeUsers(messages);
+  const inlineUsers = new Set();
+  const turnHistories = new Map();
+  const live = state.live.get(taskId);
+  const liveTurn = turnExchangeKey(live);
+  const hasLive = liveTurn && liveCardHasContent(live);
+  const takeTurnHistory = (owner) => {
+    const history = turnHistoryPlan(owner, exchangeUsers);
+    for (const item of history.items) if (item.user) inlineUsers.add(item.user);
+    return history;
+  };
+  if (hasLive) takeTurnHistory(live);
+  const lastAgentByTurn = new Map();
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)) {
+      lastAgentByTurn.set(turn, message);
+    }
+  }
+  for (const message of lastAgentByTurn.values()) turnHistories.set(message, takeTurnHistory(message));
   const citationsFor = (index) => MessageView.responseCitationPresentations(
     allMessages,
     messageOffset + index,
@@ -7468,9 +7492,9 @@ function renderMessagesContent({
   let prependedNodes = null;
   let newTailMessages = 0;
   const added = Math.min(messages.length, Math.max(0, Number(prependedCount) || 0));
-  if (!ownerChanged && added > 0 && added < messages.length) {
+  if (!ownerChanged && inlineUsers.size === 0 && added > 0 && added < messages.length) {
     const prefixSpecs = messages.slice(0, added).map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message))
     ));
     const expectedExistingKeys = messages.slice(added).map((message, index) => (
       MessageView.messageKey(message, added + index)
@@ -7483,9 +7507,9 @@ function renderMessagesContent({
     );
   }
   if (prependedNodes == null) {
-    const specs = messages.map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
-    ));
+    const specs = messages.flatMap((message, index) => inlineUsers.has(message) ? [] : [
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message)),
+    ]);
     newTailMessages = !ownerChanged && !tailLimit && !incrementalPrepend && !stickToBottom
       ? specs.filter((spec, index) => index >= previousMessageKeys.size
         && !previousMessageKeys.has(String(spec?.key ?? ""))).length
@@ -7663,8 +7687,8 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
-function desktopFileLink(raw, fileContext = currentFileLinkContext()) {
-  const resolved = resourceInteractions.resolveFileReference(raw, fileContext);
+function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
+  const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
   return {
     candidates: resolved.candidates,
@@ -7744,7 +7768,7 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
@@ -7767,7 +7791,7 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
-  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
+  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7799,8 +7823,9 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
         target.append(el("span", attributes));
       }
     } else if (token.startsWith("`")) {
-      const value = token.slice(1, -1);
-      const targetLink = desktopFileLink(value, fileContext);
+      const width = token.match(/^`+/u)[0].length;
+      const value = token.slice(width, -width);
+      const targetLink = width === 1 ? desktopFileLink(value, fileContext) : null;
       const code = el("code", { text: value });
       if (targetLink) {
         const link = el("a", {
@@ -7832,48 +7857,26 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
   target.append(document.createTextNode(text.slice(cursor)));
 }
 
-function appendReportPreviewLine(target, line) {
+function appendReportPreviewLine(target, line, end, resolveLink) {
   let cursor = 0;
-  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line, end)) {
     const before = line.slice(0, index);
     if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
     if (token.startsWith("*")) {
       const width = token.startsWith("**") ? 2 : 1;
       target.append(line.slice(cursor, index + width));
-      appendReportPreviewLine(target, token.slice(width, -width));
+      const content = token.slice(width, -width);
+      appendReportPreviewLine(target, content, content.length, resolveLink);
       target.append(token.slice(-width));
     } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
       target.append(line.slice(cursor, index));
-      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+      appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions: false });
     } else {
       continue;
     }
     cursor = index + token.length;
   }
-  target.append(line.slice(cursor));
-}
-
-function renderDeferredMessagePreview(target, source, message) {
-  const preview = el("p", { class: "msg-deferred-preview" });
-  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
-    preview.textContent = source;
-  } else {
-    let fence = null;
-    const lines = source.split(/(\r\n?|\n)/u);
-    for (let index = 0; index < lines.length; index += 2) {
-      if (index) preview.append(lines[index - 1]);
-      const line = lines[index];
-      if (fence) {
-        preview.append(line);
-        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
-      } else if ((fence = MessageView.markdownFenceStart(line))) {
-        preview.append(line);
-      } else {
-        appendReportPreviewLine(preview, line);
-      }
-    }
-  }
-  target.append(preview);
+  target.append(line.slice(cursor, end));
 }
 
 function markdownTableCells(line) {
@@ -8357,6 +8360,7 @@ function activityFeedNode(activities, {
 function visibleTurnTraceGroups(groups) {
   return (Array.isArray(groups) ? groups : []).filter((group) => (
     String(group?.reasoning ?? "").trim() || activityCountOf(group) > 0
+    || Number(group?.omittedGroupsBefore) > 0
   ));
 }
 
@@ -8404,6 +8408,133 @@ function traceOutputNodes(group, identity) {
   const body = traceReasoningNode(group, identity);
   if (!label) return [body];
   return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
+}
+
+function turnExchangeKey(message) {
+  const provider = String(message?.provider ?? "");
+  const thread = String(message?.threadId ?? "");
+  const turn = String(message?.turnId ?? "");
+  return provider && thread && turn ? JSON.stringify([provider, thread, turn]) : "";
+}
+
+function turnExchangeUsers(messages) {
+  const users = new Map();
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (!turn || message.role !== "user" || message.providerAccepted === false) continue;
+    if (!users.has(turn)) users.set(turn, []);
+    users.get(turn).push(message);
+  }
+  return users;
+}
+
+function turnHistoryPlan(owner, exchangeUsers) {
+  const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
+  const steers = users.filter(message => message.turnUserSlot === "steer");
+  const groups = visibleTurnTraceGroups(owner.activityGroups);
+  const hasToolTimeline = Array.isArray(owner.activityTimeline);
+  const perPhaseActions = groups.some(group => group.phase === "partial_answer");
+  const items = [];
+  let placedSteers = 0;
+  function place(item, anchor) {
+    if (anchor) {
+      const matches = users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
+        .some(key => anchor[key] && user[key] === anchor[key]));
+      if (matches.length === 1) {
+        const slot = steers.indexOf(matches[0]) + 1;
+        while (placedSteers < slot) items.push({ user: steers[placedSteers++] });
+      }
+    }
+    items.push(item);
+  }
+  const entries = hasToolTimeline ? activityTimelineItems(owner.activityGroups, owner.activityTimeline)
+    : groups.length ? groups.flatMap(group => [
+    ...(String(group.reasoning ?? "").trim() || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
+    ...(group.activities ?? []).map(activity => ({ activity })),
+  ]) : (owner.activities ?? []).map(activity => ({ activity }));
+  const positioned = new Map();
+  for (const [slot, entry] of entries.entries()) {
+    if (hasToolTimeline) break;
+    const position = (entry.group ?? entry.activity).nativeOrder;
+    if (!position?.sequence || !Number.isSafeInteger(position.index)) continue;
+    if (!positioned.has(position.sequence)) positioned.set(position.sequence, []);
+    positioned.get(position.sequence).push({ slot, entry, index: position.index });
+  }
+  // Late text may materialize an earlier item. Reorder only comparable native
+  // entries, leaving legacy entries and other observation sequences in place.
+  for (const sequence of positioned.values()) {
+    const ordered = sequence.toSorted((a, b) => a.index - b.index);
+    for (const [index, { slot }] of sequence.entries()) entries[slot] = ordered[index].entry;
+  }
+  for (const entry of entries) place(entry, (entry.group ?? entry.activity ?? entry.series).exchangeAfterUser);
+  while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
+  return { items, groups, perPhaseActions, hasToolTimeline };
+}
+
+function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds } = {}) {
+  const omission = traceOmissionNode(history.groups, owner);
+  const nodes = history.items.map(({ user, group, activity, series }) => {
+    if (series) return toolSeriesNode(series, owner, { actionFeeds });
+    if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
+    if (group) {
+      const actions = !history.hasToolTimeline && history.perPhaseActions && group.activityCount > 0
+        ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
+          scope: "group", existing: actionFeeds?.get(group.id) }) : null;
+      return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
+        ...traceOutputNodes(group, owner),
+        ...(actions ? [actions] : []),
+      ]);
+    }
+    const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
+    return el("section", { class: "turn-history-user",
+      "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
+  }).filter(Boolean);
+  return omission ? [omission, ...nodes] : nodes;
+}
+
+function turnHistoryActionOptions(history, owner) {
+  if (history.hasToolTimeline) return null;
+  const grouped = history.groups.some(group => group.activityCount > 0);
+  if (grouped && history.perPhaseActions) return null;
+  const count = grouped
+    ? history.groups.reduce((total, group) => total + (group.activityCount ?? 0), 0)
+    : owner.activityCount;
+  return count ? { count, scope: grouped ? "grouped" : "turn" } : null;
+}
+
+function turnHistoryActionFeed(history, owner, actionFeeds) {
+  const options = turnHistoryActionOptions(history, owner);
+  if (!options) return null;
+  const groupId = TURN_TRACE_ACTIVITY_GROUP_ID;
+  const actions = activityFeedNode(null, { ...options, identity: owner, groupId, existing: actionFeeds?.get(groupId) });
+  actions?.classList.add("turn-trace-activities");
+  return actions;
+}
+
+function savedTurnHistoryNode(history, owner, options) {
+  const actionOptions = turnHistoryActionOptions(history, owner);
+  if (!actionOptions && !history.items.length && history.groups.every(group => !group.omittedGroupsBefore && !group.omittedActivities)) return null;
+  const actions = actionOptions ? el("div", { class: "activity-list" }) : null;
+  const content = el("div", { class: "turn-history-items turn-trace-groups", "data-deferred-disclosure-content": "" });
+  const details = el("details", { class: "turn-trace", "data-turn-history": "" }, [
+    activityDisclosureSummary({ count: history.items.length + (actionOptions?.count ?? 0) }),
+    content,
+  ]);
+  const render = (target) => {
+    target.replaceChildren(...turnHistoryEntries(history, owner, options));
+    if (actions) target.append(actions);
+  };
+  if (history.items.some(item => item.user)) {
+    // Exact user messages must be addressable by pins, search and citations
+    // while the completed turn's history is closed.
+    render(content);
+  } else {
+    configureDeferredDisclosure(details, content, render);
+  }
+  if (actions) {
+    configureActionDisclosure(details, actions, owner, actionOptions.scope, "", undefined, { inline: true });
+  }
+  return details;
 }
 
 function activityTimelineItems(groups, timeline) {
@@ -8691,7 +8822,7 @@ function renderMessageActions(message, role) {
 }
 
 function syncMessagePinActions() {
-  for (const button of chatLog.querySelectorAll("[data-message-pin]")) {
+  for (const button of chatScroll.querySelectorAll("[data-message-pin]")) {
     const article = button.closest(".msg-stack")?.querySelector("[data-message-key]");
     const messageKey = String(article?.dataset.messageKey ?? "");
     const pinned = pinsForTask().some((pin) => pin.messageKey === messageKey);
@@ -8717,6 +8848,7 @@ function syncAnswerEnd(article, message) {
 function renderMessage(message, { readOnly = false, task = currentTask() } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
+  const interstream = role === "user" && message.kind === "interstream";
   const subagent = role === "agent" && message.kind === "subagent";
   const subagentTitle = subagent ? subagentResponseTitle(message) : "";
   const article = el(subagent ? "details" : "article", {
@@ -8804,7 +8936,22 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
+      renderPreview: (target) => {
+        const { text, sourceLine } = deferredPreview;
+        const preview = el("p", { class: "msg-deferred-preview" });
+        if (sourceLine && text.includes("](") && !MessageView.markdownFenceStart(sourceLine)) {
+          let fileContext;
+          appendReportPreviewLine(preview, sourceLine, text.length, (raw) => {
+            const value = markdownLinkValue(raw);
+            const taskLink = TaskReferences.link(value);
+            if (taskLink) return taskLink;
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task), { rejectExternalUris: true });
+          });
+        } else {
+          preview.textContent = text;
+        }
+        target.append(preview);
+      },
       renderFull: renderBody,
     });
   } else renderBody(body);
@@ -8818,7 +8965,9 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     }
   }
   const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
-  const trace = turnTraceNode(traceIdentity);
+  const trace = message.turnHistory
+    ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })
+    : turnTraceNode(traceIdentity);
   if (trace) article.append(trace);
   else {
     const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
@@ -8829,6 +8978,10 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     : null;
   if (!maintenance && role === "user") {
     article.append(el("div", { class: "msg-user-bubble" }, [body, attachmentStrip]));
+    if (interstream) {
+      article.classList.add("msg-interstream");
+      updateUserMessageDisclosure(article);
+    }
   } else if (!maintenance) {
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
@@ -9089,13 +9242,17 @@ function focusResponseAnnotationCard(button) {
   const targetKey = String(button?.dataset?.responseCitationTarget ?? "");
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
-  const root = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === targetKey);
-  const target = root?.querySelector?.(
+  const root = renderedResponseAnnotationSourceRoot(targetKey);
+  const article = root?.matches(".msg-user") ? root : root?.querySelector(":scope > .msg-user");
+  if (!article) return false;
+  materializeDeferredCitationSource(article, "message-body");
+  const target = article.querySelector(
     `.msg-annotation-content[data-response-annotation-index="${index}"]`,
   );
   if (!target) return false;
-  const article = target.closest(".msg-user");
-  const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
+  const exchange = article.closest("details[data-turn-history]");
+  if (exchange) exchange.open = true;
+  const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);
@@ -9150,7 +9307,8 @@ function sourceMessageProjection(source) {
 
 function renderedResponseAnnotationSourceRoot(renderedKey) {
   if (!renderedKey) return null;
-  const historyRoot = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === renderedKey);
+  const historyRoot = Array.from(chatScroll.querySelectorAll("[data-message-key]"))
+    .find((node) => node.dataset.messageKey === renderedKey);
   if (historyRoot) return historyRoot;
   return chatLive.dataset?.messageKey === renderedKey ? chatLive : null;
 }
@@ -9164,7 +9322,8 @@ function revealResponseCitationSource(article, surface) {
 
 function materializeDeferredCitationSource(article, surfaceKind) {
   if (!article || surfaceKind !== "message-body") return;
-  const body = article.querySelector(".msg-body[data-deferred-message-body]");
+  const body = [...article.querySelectorAll(".msg-body[data-deferred-message-body]")]
+    .find(node => node.closest("[data-role]") === article);
   if (!body || !deferredUserMessageBodyRenderers.has(body)) return;
   const disclosure = article.querySelector("[data-message-disclosure]");
   if (body.classList.contains("is-collapsed") && disclosure) disclosure.click();
@@ -9269,8 +9428,9 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
   }
   let recoveredTraceSurface = null;
+  const findSourceSurface = () => responseAnnotationSourceSurface(article, source);
   if (source.traceGroupId && article) {
-    let surface = responseAnnotationSourceSurface(article, source);
+    const surface = findSourceSurface();
     let group = surface && traceDetailSources.get(surface);
     const previewContent = group && responseAnnotationSourceContent(
       { ...projection.message, activityGroups: [group] }, source,
@@ -9310,6 +9470,8 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
   surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
+  const surfaceExchange = surface.closest("details[data-turn-history]");
+  if (surfaceExchange) surfaceExchange.open = true;
   revealResponseCitationSource(article, surface);
   highlight.first.scrollIntoView({ behavior: "smooth", block: "center" });
   surface.focus({ preventScroll: true });
@@ -9358,7 +9520,7 @@ function liveCardHasContent(live) {
   ));
 }
 
-function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask()) {
+function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), history) {
   if (!node || !liveCardHasContent(live)) return false;
   const visibleText = liveTextAfterMessages(live);
   node.querySelector("[data-live-author]").textContent = live.author || fallbackAuthor;
@@ -9377,16 +9539,22 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     durationNode.textContent = durationLabel;
     durationNode.hidden = !durationLabel;
   }
-  const groups = (live.activityTimeline ? live.activityGroups ?? [] : visibleTurnTraceGroups(live.activityGroups))
+  const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
+  const groups = (history ? [] : live.activityTimeline ? live.activityGroups ?? [] : visibleGroups)
     .map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
-  const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: groups });
-  stageDetail.textContent = standaloneStageDetail;
-  stageDetail.hidden = !standaloneStageDetail;
+  const activeActivity = history?.items.findLast(({ activity }) =>
+    activity?.status === "running" || activity?.status === "waiting")?.activity;
+  const currentAction = history
+    ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
+      .filter(Boolean).join(" · ")
+    : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
+  stageDetail.textContent = currentAction;
+  stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
-  const standaloneReasoning = groups.length ? "" : live.reasoning || "";
+  const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
-  const activities = Array.isArray(live.activities) ? live.activities : [];
+  const activities = !history && Array.isArray(live.activities) ? live.activities : [];
   const historyMessages = state.messages.get(state.selectedId) ?? [];
   const liveMessage = {
     ...live,
@@ -9422,11 +9590,23 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
   const traceOwner = [liveMessage.streamId, liveMessage.provider, liveMessage.threadId, liveMessage.turnId];
-  liveCardRenderController.reconcile(node, "trace", {
-    ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline,
-  }, () => {
+  const historyItems = history?.items.filter(item => !item.activity).map(item => item.group
+    ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
+  liveCardRenderController.reconcile(node, "trace",
+    history ? [traceOwner, historyItems, liveMessage.activityCount, history.perPhaseActions,
+      history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
+        [id, activityCount, omittedGroupsBefore, omittedActivities])]
+      : { ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline }, () => {
     const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
       details => [details.dataset.traceGroupId, details]));
+    if (history) {
+      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage, { actionFeeds });
+      const activity = turnHistoryActionFeed(history, liveMessage, actionFeeds);
+      if (activity) entries.push(activity);
+      liveTrace.replaceChildren(...(entries.length
+        ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
+      return;
+    }
     const openGroupIds = new Set(Array.from(
       liveTrace.querySelectorAll("details[data-trace-group-id][open]"),
       (details) => details.dataset.traceGroupId,
@@ -9446,7 +9626,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       stage: renderParts.traceSummary.stageDetail,
     });
   });
-  liveTrace.hidden = groups.length === 0 && !live.activityTimeline?.length;
+  liveTrace.hidden = history ? !liveTrace.firstElementChild : groups.length === 0 && !live.activityTimeline?.length;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
@@ -9474,6 +9654,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     });
     attachmentStrip.hidden = liveAttachments.length === 0;
   }
+  if (history) return true;
   const activityFeed = node.querySelector("[data-activity-feed]");
   liveCardRenderController.reconcile(node, "activity-feed", { ...renderParts.activityFeed, owner: traceOwner,
     lazy: live.activityCount != null, timeline: Boolean(live.activityTimeline) }, () => {
@@ -9516,15 +9697,21 @@ function renderLive() {
   };
   const stickToBottom = scrollSnapshot?.pinned || chatIsNearBottom();
   const live = state.live.get(state.selectedId);
+  const layout = chatLive.parentElement;
   if (!liveCardHasContent(live)) {
     chatLive.hidden = true;
+    layout.hidden = true;
     if (stickToBottom) pinChatToBottom();
     else window.requestAnimationFrame(restoreScroll);
     scheduleUnderfilledHistoryLoad();
     return;
   }
   chatLive.hidden = false;
-  populateLiveCard(chatLive, live);
+  layout.hidden = false;
+  const messages = MessageView.conversationSurfaceMessages(state.messages.get(state.selectedId) ?? []);
+  const history = turnHistoryPlan(live, turnExchangeUsers(messages));
+  populateLiveCard(chatLive, live, undefined, undefined, history);
+  syncMessagePinActions();
   if (stickToBottom) pinChatToBottom();
   else window.requestAnimationFrame(restoreScroll);
   scheduleUnderfilledHistoryLoad();
@@ -10847,7 +11034,7 @@ document.addEventListener("copy", (event) => {
   if (event.defaultPrevented || !event.clipboardData) return;
   if (document.activeElement?.matches("input, textarea, [contenteditable]:not([contenteditable='false'])")) return;
   const selection = selectedMessageDomRange();
-  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-chat-live]")) return;
+  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-live-turn-layout]")) return;
   const clipboard = MessageView.messageSelectionClipboard(selection.startSurface, selection.range);
   if (!clipboard) return;
   event.clipboardData.setData("text/plain", clipboard.text);
@@ -10870,8 +11057,10 @@ document.addEventListener("selectionchange", () => {
 });
 
 function sourceMessageForSelection(selection) {
+  const group = traceDetailSources.get(selection?.surface);
   let renderedRoot = selection?.message ?? null;
-  while (renderedRoot && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
+  while (renderedRoot && !renderedRoot.dataset?.messageKey
+    && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
   }
   const renderedKey = String(renderedRoot?.dataset?.messageKey ?? "");
@@ -10881,7 +11070,6 @@ function sourceMessageForSelection(selection) {
     MessageView.messageKey(message, messageIndex) === renderedKey
   ));
   if (index < 0) return null;
-  const group = traceDetailSources.get(selection.surface);
   const groupIdentity = group
     ? responseAnnotationSourceIdentity({ ...messages[index], activityGroups: [group] }, { traceGroupId: group.id })
     : null;
@@ -13441,10 +13629,15 @@ const AgentHub = {
   /** Живой ход: { author, stage, reasoning, text } или null, чтобы скрыть. */
   setLive(taskId, live) {
     const next = live ?? null;
-    if (sameData(state.live.get(taskId) ?? null, next)) return;
+    const previous = state.live.get(taskId) ?? null;
+    if (sameData(previous, next)) return;
+    const turnChanged = turnExchangeKey(previous) !== turnExchangeKey(next);
     state.live.set(taskId, next);
     mobileDialogs?.sync();
-    if (taskId === state.selectedId) renderLive();
+    if (taskId === state.selectedId) {
+      if (turnChanged) renderMessages({ preserveTop: true });
+      renderLive();
+    }
     else refreshSupplementaryStreamChat(taskId);
   },
   setSearchResults(query, results) {
