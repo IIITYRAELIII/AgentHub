@@ -4971,6 +4971,8 @@ function acknowledgeQueueThrough(id, final, trigger = "explicit") {
 }
 
 agentHub.on("answer:seen", ({ id, final }) => {
+  if (id !== selectedTaskId && !(visibleStreamTaskIds.size > 1
+    && visibleStreamTaskIds.has(id) && visibleStreamTaskIds.has(selectedTaskId))) return;
   const current = snapshotTask(lastSnapshot, id);
   if (!unreadAnswerQueue(current)?.some(answer => readMarker.finalIdentity(answer) === readMarker.finalIdentity(final))) return;
   void acknowledgeQueueThrough(id, final, "visible-end").catch(() => {});
