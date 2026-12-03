@@ -235,7 +235,9 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
           const text = cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
-          if (!["user", "agent"].includes(role) || !text) return [];
+          if (!["user", "agent"].includes(role)) return [];
+          const attachments = cleanAttachments(message?.attachments);
+          if (!text && (role !== "user" || !attachments.length)) return [];
           const itemId = cleanText(message?.itemId, 200);
           const kind = cleanText(message?.kind, 40);
           const rawAuthor = cleanText(message?.author, 1_000);
@@ -292,7 +294,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
             ...(cleanText(message?.responseAnnotationRequest, 12_000)
               ? { responseAnnotationRequest: cleanText(message.responseAnnotationRequest, 12_000) }
               : {}),
-            attachments: cleanAttachments(message?.attachments),
+            attachments,
           }];
         }),
       };
