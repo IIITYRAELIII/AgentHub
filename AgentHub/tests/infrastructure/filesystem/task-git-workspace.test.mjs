@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, lstat, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { access, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2386,6 +2386,25 @@ for (const conflicts of [false, true]) {
       await writeFile(guardFile, guard);
       await assert.rejects(synchronize(owner()), { code: "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT" });
       await assert.rejects(checkCopy({ ...completedCheckpoint, journalSha256: "1".repeat(64) }), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      if (process.platform === "win32") {
+        for (const relative of ["refs/heads", "objects/pack"]) {
+          const replaced = path.join(copyRoot, ".git", relative);
+          const aside = replaced + "-independent";
+          await rename(replaced, aside);
+          try {
+            await symlink(path.join(root, ".git", relative), replaced, "junction");
+            try {
+              await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+            } finally { await unlink(replaced); }
+          } finally { await rename(aside, replaced); }
+        }
+      }
+      const pointer = path.join(copiedDev.projectRoot, ".git");
+      const alias = path.join(dataDir, "shared-git-pointer");
+      await link(pointer, alias);
+      try {
+        await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      } finally { await unlink(alias); }
       const checkpointResult = await checkCopy(completedCheckpoint);
       assert.equal(checkpointResult.status, "already_synchronized");
       assert.equal(checkpointResult.headCommit, outcome.headCommit);

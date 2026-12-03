@@ -3310,6 +3310,39 @@ export class TaskGitWorkspaceService {
         || identity.previousMainCommit !== previousMainCommit || identity.localMainCommit !== expectedMainCommit
         || identity.publishedRevision !== expectedMainCommit || identity.devCommit !== expectedDevCommit) throw refuse();
     const target = completedAgreedMainSyncTarget(journal, identity, this.devBranch);
+    const expectedCommon = path.join(repoRoot, ".git");
+    const inspectGitCustody = async (directory, pointer = null) => {
+      await assertPlainIsolationPath(directory);
+      const top = await lstat(directory, { bigint: true });
+      if (!top.isDirectory() || !top.ino) throw refuse();
+      const fingerprint = createHash("sha256");
+      const observe = (file, info) => {
+        fingerprint.update(JSON.stringify([file, String(info.dev), String(info.ino), String(info.nlink),
+          String(info.birthtimeNs), String(info.ctimeNs), String(info.size)]));
+      };
+      if (pointer) {
+        const info = await lstat(pointer, { bigint: true });
+        if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw refuse();
+        observe(pointer, info);
+      }
+      const visit = async (directory, info) => {
+        observe(directory, info);
+        for (const name of (await readdir(directory)).sort()) {
+          const file = path.join(directory, name);
+          const entry = await lstat(file, { bigint: true });
+          if (entry.isSymbolicLink() || entry.dev !== top.dev || !entry.ino) throw refuse();
+          if (entry.isDirectory()) await visit(file, entry);
+          else {
+            if (!entry.isFile() || entry.nlink !== 1n) throw refuse();
+            observe(file, entry);
+          }
+        }
+      };
+      await visit(directory, top);
+      return { physical: `${top.dev}:${top.ino}`, fingerprint: fingerprint.digest("hex") };
+    };
+    // The top-level common directory alone cannot identify shared refs or packs.
+    await inspectGitCustody(expectedCommon);
     const devRoot = await worktreeForBranch(repoRoot, this.devBranch);
     if (!devRoot || !pathInside(this.devWorktreesRoot, devRoot)) throw refuse();
     const git = (args, options) => this.#runOwned([
@@ -3320,14 +3353,16 @@ export class TaskGitWorkspaceService {
       "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"];
     const inspect = async () => {
       await assertPlainIsolationPath(devRoot);
-      const directories = await git(["rev-parse", "--path-format=absolute", "--git-common-dir",
+      const pointer = path.join(devRoot, ".git");
+      const custody = await inspectGitCustody(expectedCommon, pointer);
+      if (!/^.+:\d+:\d+$/u.test(identity.commonDirectory ?? "")
+          || identity.commonDirectory.endsWith(`:${custody.physical}`)) throw refuse();
+      const directories = await git(["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-toplevel",
         ...unsafePaths.flatMap(name => ["--git-path", name])]);
-      const [common, ...statePaths] = directories.split(/\r?\n/u);
-      if (statePaths.length !== unsafePaths.length || !samePath(common, path.join(repoRoot, ".git"))) throw refuse();
-      await assertPlainIsolationPath(path.join(common, "objects", "info"));
-      const entry = await lstat(common, { bigint: true });
-      if (!entry.ino || !/^.+:\d+:\d+$/u.test(identity.commonDirectory ?? "")
-          || identity.commonDirectory.endsWith(`:${entry.dev}:${entry.ino}`)) throw refuse();
+      const [common, linked, worktree, ...statePaths] = directories.split(/\r?\n/u);
+      if (statePaths.length !== unsafePaths.length || !samePath(common, expectedCommon)
+          || !samePath(path.dirname(linked), path.join(expectedCommon, "worktrees"))
+          || !samePath(worktree, devRoot)) throw refuse();
       const states = await Promise.all(statePaths.map(gitPath => lstat(gitPath)
         .catch(error => { if (error.code !== "ENOENT") throw error; })));
       if (states.some(Boolean)) throw refuse();
@@ -3338,7 +3373,8 @@ export class TaskGitWorkspaceService {
           || await git(["rev-parse", "refs/heads/main^{commit}"]) !== identity.publishedRevision
           || await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree
           || await git(["status", "--porcelain=v1", "--ignore-submodules=none", "--untracked-files=all"])) throw refuse();
-      return `${entry.dev}:${entry.ino}`;
+      if ((await inspectGitCustody(expectedCommon, pointer)).fingerprint !== custody.fingerprint) throw refuse();
+      return custody.fingerprint;
     };
     const physical = await inspect();
     await readJournal();
