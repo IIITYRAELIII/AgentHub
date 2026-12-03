@@ -844,6 +844,7 @@ function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, convers
 
 const firstResponsePaints = new Map();
 const terminalCitationPaints = new Map();
+const finalResponsePhases = new Set(["final", "final_answer", "finalAnswer"]);
 
 function citationPaintResult(node) {
   const textRendered = Boolean(node?.textContent?.trim() && node.getClientRects().length);
@@ -923,7 +924,7 @@ function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
       && message.turnId === terminal.turnId && Number(message.terminalRevision) > 0
       && (revision === null || Number(message.terminalRevision) === revision)
       && String(message.text ?? "").trim() === answer
-      && (message.semanticSlot === "final" || ["final", "final_answer", "finalAnswer"].includes(message.phase)
+      && (message.semanticSlot === "final" || finalResponsePhases.has(message.phase)
         || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)))) {
       matches.push(index);
     }
@@ -1702,12 +1703,11 @@ function updateLiveMessage(taskIdValue, selected) {
   const reportedPhase = run.responsePhase ?? "";
   const references = Array.isArray(run.responseAnnotationReferences)
     ? window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences) : null;
-  const finalPhases = ["final", "final_answer", "finalAnswer"];
   // A thin snapshot may omit both phase and citation metadata for the exact
   // final already on screen. An explicit phase or any identity/body change
   // still decides independently of the previous live projection.
-  const sameLiveFinal = finalPhases.includes(previousLive?.responsePhase)
-    && (!reportedPhase || finalPhases.includes(reportedPhase)) && run.responseItemId
+  const sameLiveFinal = finalResponsePhases.has(previousLive?.responsePhase)
+    && (!reportedPhase || finalResponsePhases.has(reportedPhase)) && run.responseItemId
     && previousLive.itemId === run.responseItemId && previousLive.turnId === run.turnId
     && previousLive.provider === selected.provider && previousLive.threadId === selected.threadId
     && previousLive.text === response;
@@ -3368,7 +3368,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
-        if (live?.responseAnnotationReferences?.length && ["final", "final_answer", "finalAnswer"].includes(live.responsePhase)) {
+        if (live?.responseAnnotationReferences?.length && finalResponsePhases.has(live.responsePhase)) {
           observeTerminalCitationPaint(stableTaskId, live, task.run?.clientUserMessageId, liveStarted, "live-final",
             ".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
         }
@@ -3509,7 +3509,7 @@ function mergeNewestHistory(previous, newest) {
 // newest range, so an older retained page cannot hide a gap in front of it.
 function applyLiveCitationHandoff(messages, live) {
   if (!live?.itemId || !live.responseAnnotationReferences?.length
-    || !["final", "final_answer", "finalAnswer"].includes(live.responsePhase)) return messages;
+    || !finalResponsePhases.has(live.responsePhase)) return messages;
   const slot = canonicalTerminalCitationSlot(messages, live, String(live.text ?? "").trim(), null);
   const final = messages[slot];
   const codexAlias = live.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(live.itemId)
@@ -3536,6 +3536,8 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
   messages = messages.map(message => {
     if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
+    const samePhase = message.phase === prior?.phase
+      || (finalResponsePhases.has(message.phase) && finalResponsePhases.has(prior?.phase));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
     return prior?.responseAnnotationReferences?.length
@@ -3543,7 +3545,7 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
       && message.terminalRevision > 0 && message.terminalRevision === prior.terminalRevision
       && message.provider === prior.provider && message.threadId === prior.threadId
       && message.turnId === prior.turnId && message.itemId && message.itemId === prior.itemId
-      && message.phase === prior.phase && message.text === prior.text
+      && samePhase && message.text === prior.text
       ? { ...message, responseAnnotationReferences: prior.responseAnnotationReferences,
         ...(prior.responseAnnotationBatches?.length && !message.responseAnnotationBatches?.length
           ? { responseAnnotationBatches: prior.responseAnnotationBatches } : {}) }

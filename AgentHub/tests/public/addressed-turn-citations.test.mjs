@@ -5,7 +5,12 @@ import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/de
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
-test("an addressed completed turn outside the page opens its canonical citation and hands off to pagination", { timeout: 35_000 }, async () => {
+test("an addressed completed turn outside the page opens its citation and hands off to pagination", { timeout: 35_000 },
+  () => checkAddressedCitationAfterPagination("final"));
+test("a paginated commentary item cannot inherit the addressed final citation", { timeout: 35_000 },
+  () => checkAddressedCitationAfterPagination("commentary"));
+
+async function checkAddressedCitationAfterPagination(pagedPhase) {
   const initial = snapshot();
   const binding = initial.tasks[0];
   const { provider, threadId } = binding;
@@ -46,7 +51,10 @@ test("an addressed completed turn outside the page opens its canonical citation 
         const start = Math.max(0, end - limit);
         const items = turns.slice(start, end).map(turn => ({ provider, threadId, turn: structuredClone(turn) }));
         const pagedFinal = before && items.find(item => item.turn.id === turnId)?.turn.messages[1];
-        if (pagedFinal) delete pagedFinal.responseAnnotationReferences;
+        if (pagedFinal) {
+          pagedFinal.phase = pagedPhase;
+          delete pagedFinal.responseAnnotationReferences;
+        }
         return { total: turns.length, messageTotal: turns.length + 1, start, end, items };
       },
       readTurn: identity => {
@@ -113,7 +121,12 @@ test("an addressed completed turn outside the page opens its canonical citation 
     });
     await page.waitForFunction(() => document.querySelector("[data-history-loader]")?.hidden === true);
     assert.ok(calls.pages.some(before => before > 0));
-    await check();
+    if (pagedPhase === "commentary") {
+      await agent.waitFor();
+      assert.equal(await agent.getAttribute("data-item-id"), final.itemId);
+      assert.equal(await citation.count(), 0);
+      assert.equal(await agent.count(), 1);
+    } else await check();
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
-});
+}
