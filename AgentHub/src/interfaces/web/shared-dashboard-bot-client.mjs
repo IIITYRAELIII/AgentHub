@@ -29,10 +29,14 @@ const COMMAND_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9
 const HUB_ID_PATTERN = COMMAND_ID_PATTERN;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const ATTACHMENT_TIMEOUT_MS = 60_000;
+const ATTACHMENT_CHUNK_BODY_TIMEOUT_MS = 12_000;
+// The Worker makes a failed claim available after its 30-second lease.
+const ATTACHMENT_RETRY_WINDOW_MS = 60_000;
 const ATTACHMENT_COMMAND_CONCURRENCY = 3;
 const ATTACHMENT_CHUNK_CONCURRENCY = 8;
 const ATTACHMENT_TRANSPORT_PROTOCOL = "agent-hub-attachment-chunks-v1";
 const ATTACHMENT_TRANSPORT_CHUNK_BYTES = 16 * 1024;
+const ATTACHMENT_RESUME_CHUNK_LIMIT = Math.ceil(MAX_ATTACHMENT_BYTES / ATTACHMENT_TRANSPORT_CHUNK_BYTES);
 const ATTACHMENT_TRANSPORT_MANIFEST_MAX_BYTES = 24 * 1024;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const ATTACHMENT_ERROR_CODES = new Set([
@@ -54,6 +58,7 @@ function retryableCommandError(error) {
   const message = String(error?.message ?? error ?? "");
   return error?.retryable === true
     || attachmentErrorCode(error) !== null
+    || status === 429
     || status >= 500
     || ["AbortError", "TimeoutError"].includes(name)
     || /(?:aborted|timeout|timed out|fetch failed|network|socket|econn|etimedout)/iu.test(message);
@@ -114,6 +119,9 @@ export class SharedDashboardBotClient {
   #attachmentTimeoutMs;
   #activeAttachmentRequests = 0;
   #attachmentResponses = new WeakMap();
+  #attachmentChunks = new Map();
+  #attachmentChunkBytes = 0;
+  #attachmentRetries = new Map();
   #wakeChannel;
   #closed = false;
   #loop = null;
@@ -290,7 +298,7 @@ export class SharedDashboardBotClient {
     return { id, userId, action: "board-task-ingest", params };
   }
 
-  async #attachmentResponse(payload, consume) {
+  async #attachmentResponse(payload, consume, timeoutMs = this.#attachmentTimeoutMs) {
     const started = performance.now();
     const diagnostic = {
       ...(COMMAND_ID_PATTERN.test(String(payload.commandId ?? "")) ? { commandId: payload.commandId } : {}),
@@ -298,27 +306,31 @@ export class SharedDashboardBotClient {
       mode: payload.mode === "chunk" ? "chunk" : "manifest",
       page: Number.isSafeInteger(payload.page) ? payload.page : null,
       index: Number.isSafeInteger(payload.index) ? payload.index : null,
+      offset: Number.isSafeInteger(payload.offset) ? payload.offset : null,
       phase: "headers", headersMs: null, bodyMs: null, status: null, bytes: 0,
       activeAtStart: ++this.#activeAttachmentRequests,
     };
     try {
       const response = await this.#signedFetch("/api/dashboard-bot/attachment/pull", payload, {
-        timeoutMs: this.#attachmentTimeoutMs,
+        timeoutMs,
       });
       diagnostic.headersMs = Math.round(performance.now() - started);
       diagnostic.status = response.status;
+      const prepareMs = response.headers.get("X-Agent-Hub-Attachment-Prepare-Ms");
+      if (prepareMs !== null && /^\d{1,5}$/u.test(prepareMs)) diagnostic.workerPrepareMs = Number(prepareMs);
       diagnostic.phase = "response";
       this.#attachmentResponses.set(response, diagnostic);
       if (!response.ok) {
         const result = await response.json().catch(() => ({}));
         const error = new Error(`Shared Dashboard bot attachment download failed: ${result?.error ?? `HTTP ${response.status}`}`);
         error.status = response.status;
+        error.retryAfterMs = retryAfterMilliseconds(response.headers.get("Retry-After"));
         throw error;
       }
       const value = await consume(response);
       // One manifest page and the first chunk sample per attachment; the outer
       // download span covers all chunks without a span per ordinary chunk.
-      if (payload.mode === "manifest" || payload.index === 0) {
+      if (payload.mode === "manifest" || payload.index === 0 || payload.offset) {
         this.#recordTrace({ commandId: payload.commandId, stage: "dashboard-attachment-transport", transport: "shared-dashboard-bot", outcome: "succeeded", observedAtMs: Date.now(), monotonicDurationMs: Math.max(0, performance.now() - started), metadata: diagnostic });
       }
       return value;
@@ -439,35 +451,88 @@ export class SharedDashboardBotClient {
     return page;
   }
 
+  #attachmentChunkKey(command, id, manifest, descriptor) {
+    return JSON.stringify([command.id, command.userId, id, manifest.hash, descriptor.index, descriptor.hash]);
+  }
+
+  #rememberAttachmentChunk(key, body = null) {
+    this.#attachmentChunkBytes -= this.#attachmentChunks.get(key)?.length ?? 0;
+    this.#attachmentChunks.delete(key);
+    if (!body?.length) return;
+    while (this.#attachmentChunkBytes + body.length > MAX_ATTACHMENT_BYTES
+        || this.#attachmentChunks.size >= ATTACHMENT_RESUME_CHUNK_LIMIT) {
+      const oldest = this.#attachmentChunks.keys().next().value;
+      this.#attachmentChunkBytes -= this.#attachmentChunks.get(oldest).length;
+      this.#attachmentChunks.delete(oldest);
+    }
+    this.#attachmentChunks.set(key, body);
+    this.#attachmentChunkBytes += body.length;
+  }
+
   async #downloadAttachmentChunk({ command, descriptor, id, manifest }) {
+    const key = this.#attachmentChunkKey(command, id, manifest, descriptor);
+    const saved = this.#attachmentChunks.get(key);
+    if (saved?.length === descriptor.size) return saved;
+    try {
+      return await this.#fetchAttachmentChunk({ command, descriptor, id, manifest, key, saved });
+    } catch (error) {
+      const progress = this.#attachmentChunks.get(key);
+      if (!error.attachmentTransport || error.retryAfterMs || error.status === 429
+          || (progress?.length ?? 0) <= (saved?.length ?? 0) || this.#closed) throw error;
+      // One immediate resume on new bytes; repeated stalls yield to the relay.
+      return this.#fetchAttachmentChunk({ command, descriptor, id, manifest, key, saved: progress },
+        Math.min(this.#attachmentTimeoutMs, ATTACHMENT_CHUNK_BODY_TIMEOUT_MS));
+    }
+  }
+
+  #fetchAttachmentChunk({ command, descriptor, id, manifest, key, saved }, timeoutMs) {
     return this.#attachmentResponse({
       id,
       userId: command.userId,
       commandId: command.id,
       mode: "chunk",
       index: descriptor.index,
+      ...(saved ? { offset: saved.length } : {}),
     }, async (response) => {
+      // Older Workers ignore offset and return the entire authenticated chunk.
+      const prefix = response.status === 206 ? saved : null;
+      const offset = prefix?.length ?? 0;
+      const remaining = descriptor.size - offset;
       const advertisedLength = Number(response.headers.get("Content-Length"));
       if (
-        response.headers.get("X-Agent-Hub-Attachment-Protocol") !== ATTACHMENT_TRANSPORT_PROTOCOL
+        (response.status !== 200 && (response.status !== 206 || !prefix
+          || response.headers.get("Content-Range") !== `bytes ${offset}-${descriptor.size - 1}/${descriptor.size}`))
+        || response.headers.get("X-Agent-Hub-Attachment-Protocol") !== ATTACHMENT_TRANSPORT_PROTOCOL
         || response.headers.get("X-Agent-Hub-Attachment-Id") !== id
         || response.headers.get("X-Agent-Hub-Attachment-Hash") !== manifest.hash
         || Number(response.headers.get("X-Agent-Hub-Chunk-Index")) !== descriptor.index
         || Number(response.headers.get("X-Agent-Hub-Chunk-Count")) !== manifest.count
         || response.headers.get("X-Agent-Hub-Chunk-Hash") !== descriptor.hash
-        || advertisedLength !== descriptor.size
+        || advertisedLength !== remaining
       ) {
         throw new Error("Shared Dashboard bot returned invalid attachment chunk metadata");
       }
-      const body = await this.#readAttachmentBody(response, ATTACHMENT_TRANSPORT_CHUNK_BYTES);
-      if (
-        body.length !== descriptor.size
-        || createHash("sha256").update(body).digest("hex") !== descriptor.hash
-      ) {
-        throw new Error("Shared Dashboard bot returned a damaged attachment chunk");
+      const join = (suffix) => prefix ? Buffer.concat([prefix, suffix]) : suffix;
+      const rememberPartial = (suffix) => {
+        const partial = join(suffix);
+        if (partial.length > (saved?.length ?? 0)) this.#rememberAttachmentChunk(key, partial);
+      };
+      const suffix = await this.#readAttachmentBody(response, remaining, rememberPartial);
+      if (suffix.length !== remaining) {
+        rememberPartial(suffix);
+        throw Object.assign(new Error("Shared Dashboard bot attachment chunk ended early"),
+          { code: "UND_ERR_RESPONSE_CONTENT_LENGTH_MISMATCH" });
       }
+      const body = join(suffix);
+      if (createHash("sha256").update(body).digest("hex") !== descriptor.hash) {
+        this.#rememberAttachmentChunk(key);
+        throw Object.assign(new Error("Shared Dashboard bot returned a damaged attachment chunk"), {
+          retryable: Boolean(prefix),
+        });
+      }
+      this.#rememberAttachmentChunk(key, body);
       return body;
-    });
+    }, timeoutMs);
   }
 
   async #downloadAttachmentChunks({ command, descriptors, id, manifest }) {
@@ -565,7 +630,7 @@ export class SharedDashboardBotClient {
     if (completed) return target;
     const chunks = await this.#downloadAttachmentChunks({ command, descriptors, id, manifest: first });
     const body = Buffer.concat(chunks, first.size);
-    return this.#storeDownloadedAttachment({
+    const stored = await this.#storeDownloadedAttachment({
       body,
       command,
       contentType,
@@ -573,9 +638,11 @@ export class SharedDashboardBotClient {
       id,
       originalName: first.name,
     });
+    for (const descriptor of descriptors) this.#rememberAttachmentChunk(this.#attachmentChunkKey(command, id, first, descriptor));
+    return stored;
   }
 
-  async #readAttachmentBody(response, maxBytes = MAX_ATTACHMENT_BYTES) {
+  async #readAttachmentBody(response, maxBytes = MAX_ATTACHMENT_BYTES, rememberPartial = null) {
     const diagnostic = this.#attachmentResponses.get(response);
     const started = performance.now();
     if (diagnostic) diagnostic.phase = "body";
@@ -583,15 +650,17 @@ export class SharedDashboardBotClient {
     const reader = response.body.getReader();
     const chunks = [];
     let length = 0;
+    const timeoutMs = rememberPartial ? Math.min(this.#attachmentTimeoutMs, ATTACHMENT_CHUNK_BODY_TIMEOUT_MS)
+      : this.#attachmentTimeoutMs;
     let timeoutTimer = null;
     const timeout = new Promise((_, reject) => {
       timeoutTimer = setTimeout(() => {
         const error = new Error(
-          `Shared Dashboard bot attachment body timed out after ${this.#attachmentTimeoutMs} ms`,
+          `Shared Dashboard bot attachment body timed out after ${timeoutMs} ms`,
         );
         error.name = "TimeoutError";
         reject(error);
-      }, this.#attachmentTimeoutMs);
+      }, timeoutMs);
     });
     try {
       while (true) {
@@ -607,6 +676,9 @@ export class SharedDashboardBotClient {
       }
       return Buffer.concat(chunks, length);
     } catch (error) {
+      if (rememberPartial && length > 0 && length < maxBytes && retryableCommandError(error)) {
+        rememberPartial(Buffer.concat(chunks, length));
+      }
       void reader.cancel(error).catch(() => {});
       throw error;
     } finally {
@@ -663,6 +735,9 @@ export class SharedDashboardBotClient {
       outcome = { id: command.id, userId: command.userId, ok: true, result: result ?? null };
     } catch (error) {
       if (retryableCommandError(error)) {
+        if (error.attachmentTransport) {
+          this.#attachmentRetries.set(command.id, Date.now() + ATTACHMENT_RETRY_WINDOW_MS);
+        }
         return {
           handled: 0,
           retryError: persistentRetryableError(error, "Shared Dashboard bot command will be retried"),
@@ -679,6 +754,7 @@ export class SharedDashboardBotClient {
       };
     }
     await this.#measure(outcome, "dashboard-result", {}, () => this.#signedRequest("/api/dashboard-bot/result", outcome));
+    this.#attachmentRetries.delete(outcome.id);
     return { handled: 1, retryError: null };
   }
 
@@ -794,14 +870,29 @@ export class SharedDashboardBotClient {
   async #run() {
     while (!this.#closed) {
       try {
+        const now = Date.now();
+        for (const [id, until] of this.#attachmentRetries) {
+          if (until <= now) this.#attachmentRetries.delete(id);
+        }
         const handled = await this.poll();
         const recoveredAttempts = this.#backoff.success();
         if (recoveredAttempts > 0) {
           this.#logger.info?.(`Shared Dashboard bot recovered after ${recoveredAttempts} failed polls.`);
         }
-        if (handled === 0) await this.#wakeChannel.wait();
+        if (handled === 0) {
+          await this.#wakeChannel.wait({ maxWaitMs: this.#attachmentRetries.size ? this.#retryMs : null });
+        }
       } catch (error) {
-        if (this.#closed || error?.name === "AbortError") break;
+        if (this.#closed) break;
+        if (error.attachmentTransport && !error.retryAfterMs && error.status !== 429) {
+          this.#backoff.success();
+          this.#recordTrace({ commandId: error.attachmentTransport.commandId, stage: "dashboard-attachment-retry",
+            outcome: "queued", transport: "shared-dashboard-bot", observedAtMs: Date.now(),
+            metadata: { maxWaitMs: this.#retryMs, attachmentId: error.attachmentTransport.attachmentId } });
+          await this.#wakeChannel.wait({ maxWaitMs: this.#retryMs });
+          continue;
+        }
+        if (error?.name === "AbortError" && !error.attachmentTransport) break;
         const retry = this.#backoff.failure({ minimumMs: error?.retryAfterMs });
         if (error?.status !== 409) {
           this.#logger.warn(
@@ -839,5 +930,8 @@ export class SharedDashboardBotClient {
     this.#abortController?.abort();
     await this.#loop?.catch(() => {});
     this.#loop = null;
+    this.#attachmentChunks.clear();
+    this.#attachmentChunkBytes = 0;
+    this.#attachmentRetries.clear();
   }
 }

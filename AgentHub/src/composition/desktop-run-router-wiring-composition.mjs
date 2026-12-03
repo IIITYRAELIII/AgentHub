@@ -298,7 +298,7 @@ export function createDesktopRunRouterWiring({
       messagePinSet: (params) => services.streamMessagePins.set(params),
       messagePinsClear: (params) => services.streamMessagePins.clear(params),
       boardTaskCreate: (params, context) => taskBoardController.create(params, { ...context, taskOperationReceipt: true }),
-      boardTaskIngest: (params) => taskBoardController.ingest(params),
+      boardTaskIngest: (params, context) => taskBoardController.ingest(params, context),
       boardTaskUpdate: (params, context) => taskBoardController.update(params, { ...context, taskOperationReceipt: true }),
       boardTaskRead: (params) => taskBoardController.read(params),
       boardTaskOperationCancel: (params) => taskBoardController.cancelOperation(params),

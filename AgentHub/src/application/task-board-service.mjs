@@ -23,6 +23,7 @@ function publicTaskCard(task) {
   const sourceDetails = { ...(task.sourceDetails ?? {}) };
   const attachments = taskAttachmentDescriptors(task);
   delete sourceDetails.attachments;
+  delete sourceDetails.dashboardCommandId;
   return { ...task, sourceDetails, attachments, text: taskDisplayText(task) };
 }
 
@@ -635,12 +636,14 @@ export class TaskBoardService {
         text: task.rawText,
         workspaces,
         inputKind: task.sourceDetails?.bundleId ? "telegram-forward-bundle" : "plain",
+        ...(task.sourceDetails?.dashboardCommandId ? { commandId: task.sourceDetails.dashboardCommandId } : {}),
       });
       const confidence = Math.max(0, Math.min(1, Number(result?.confidence) || 0));
       const suggestedWorkspace = workspaces.find((workspace) => workspace.id === result?.workspaceId) ?? null;
       const wantsNotes = result?.category === "note";
       const autoPlace = confidence >= this.autoPlaceConfidence && (wantsNotes || suggestedWorkspace);
       await this.store.applyTriage(id, {
+        expectedRawText: task.rawText,
         title: result?.title,
         description: result?.description,
         correctedText: result?.correctedText || task.rawText,
@@ -653,7 +656,7 @@ export class TaskBoardService {
         autoPlace,
       });
     } catch (error) {
-      await this.store.markTriageFailed(id, error);
+      await this.store.markTriageFailed(id, error, { expectedRawText: task.rawText });
       throw error;
     }
   }

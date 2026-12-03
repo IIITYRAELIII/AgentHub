@@ -1,6 +1,5 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { isRetiredCodexModel } from "../domain/agent-runtime-settings.mjs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -328,8 +327,7 @@ export async function createHubInfrastructure({
     globalFile: path.join(config.dataDir, "global-pre-turn-instructions.md"),
   });
   await startupStep("pre-turn-guide", () => preTurnInstructions.loadGuide());
-  const triageEnabled = config.taskBoard.triageEnabled && !isRetiredCodexModel(config.taskBoard.triageModel ?? "gpt-5.3-codex-spark");
-  const dashBotStream = triageEnabled
+  const dashBotStream = config.taskBoard.triageEnabled
     ? await startupStep("dashbot-stream", () => rawWorkspaceCatalogStore.runMutation(() => ensureDashBotStream(rawWorkspaceCatalogStore, {
       model: config.taskBoard.triageModel,
       projectRoot: config.projectRoot,
@@ -359,15 +357,16 @@ export async function createHubInfrastructure({
     workspaceCatalog: workspaceCatalogStore,
     streamId: dashBotTerraStream.id,
   });
-  const taskClassifier = triageEnabled
+  const taskClassifier = dashBotStream
     ? new CodexSparkTaskClassifier({
       requestedExecutable: config.codexExecutable,
       executableArgs: config.codexExecutableArgs,
       projectRoot: config.projectRoot,
-      model: config.taskBoard.triageModel,
+      model: dashBotStream.settings.model,
       stopProcess: (worker) => stopProcessTree(worker.pid),
       workspaceCatalog: workspaceCatalogStore,
       streamId: dashBotStream.id,
+      commandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span),
     })
     : null;
   const taskBoard = new TaskBoardService({
@@ -377,7 +376,6 @@ export async function createHubInfrastructure({
     autoPlaceConfidence: config.taskBoard.autoPlaceConfidence,
     recordEvent: (event) => workspaceCatalogStore.recordWorkspaceEvent(event),
   });
-  await startupStep("task-board-recovery", () => recoverTaskBoardStartup(taskBoard));
   const workLogUsageIdentityStore = await usageSyncIdentity(config, agentHubRoot);
   const workLogUsageRemoteConfigStore = new UsageSyncRemoteConfigStore({
     file: path.join(config.dataDir, "usage-sync-remote.json"),
@@ -558,6 +556,7 @@ export async function createHubInfrastructure({
     instanceId: serverInstanceId, releaseId: serverReleaseId,
     readHealth: () => agentHubRuntimeHealth.snapshot() });
   await startupStep("command-trace-initialize", () => commandTrace.initialize());
+  await startupStep("task-board-recovery", () => recoverTaskBoardStartup(taskBoard));
   for (const record of startupRecords) record(commandTrace.service);
   workLogUsageSyncStore.setTraceService(commandTrace.service);
   workLogUsageStore.setTraceService(commandTrace.service);

@@ -1870,12 +1870,12 @@ export class TaskBoardStore {
 
   markTriageRunning(id) {
     return this.#withDatabase((database) => {
-      this.#taskRow(database, id);
-      database.prepare(`
+      const { changes } = database.prepare(`
         UPDATE hub_board_tasks
         SET triage_status = 'running', triage_error = NULL, updated_at_ms = ?
-        WHERE id = ?
+        WHERE id = ? AND status != 'done' AND triage_status IN ('pending', 'running')
       `).run(this.now(), String(id));
+      if (!changes) return null;
       return taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(String(id)));
     });
   }
@@ -1917,6 +1917,7 @@ export class TaskBoardStore {
   }
 
   applyTriage(id, {
+    expectedRawText,
     title,
     description,
     correctedText,
@@ -1938,6 +1939,11 @@ export class TaskBoardStore {
       database.exec("BEGIN IMMEDIATE");
       try {
         const current = this.#taskRow(database, taskId);
+        if (expectedRawText !== undefined && (current.triage_status !== "running"
+            || current.status === "done" || current.raw_text !== expectedRawText)) {
+          database.exec("ROLLBACK");
+          return null;
+        }
         const canAutoPlace = autoPlace
           && current.placement_source === "default"
           && current.bucket === "backlog"
@@ -1984,14 +1990,15 @@ export class TaskBoardStore {
     });
   }
 
-  markTriageFailed(id, error) {
+  markTriageFailed(id, error, { expectedRawText } = {}) {
     return this.#withDatabase((database) => {
       this.#taskRow(database, id);
       database.prepare(`
         UPDATE hub_board_tasks
         SET triage_status = 'failed', triage_error = ?, updated_at_ms = ?
-        WHERE id = ?
-      `).run(String(error?.message ?? error ?? "Неизвестная ошибка").slice(0, 2000), this.now(), String(id));
+        WHERE id = ? AND (? IS NULL OR (triage_status = 'running' AND status != 'done' AND raw_text = ?))
+      `).run(String(error?.message ?? error ?? "Неизвестная ошибка").slice(0, 2000), this.now(), String(id),
+        expectedRawText ?? null, expectedRawText ?? null);
       return taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(String(id)));
     });
   }

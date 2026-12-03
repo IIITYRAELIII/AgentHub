@@ -304,12 +304,16 @@ function attachmentTransportJson(payload) {
   });
 }
 
-function attachmentTransportChunkResponse(metadata, descriptor, body) {
-  return new Response(body, {
+function attachmentTransportChunkResponse(metadata, descriptor, body, { offset = 0, preparationMs } = {}) {
+  const suffix = body.subarray(offset);
+  return new Response(suffix, {
+    status: offset ? 206 : 200,
     headers: {
       "Cache-Control": "no-store",
       "Content-Type": "application/octet-stream",
-      "Content-Length": String(body.byteLength),
+      "Content-Length": String(suffix.byteLength),
+      ...(offset ? { "Content-Range": `bytes ${offset}-${body.byteLength - 1}/${body.byteLength}` } : {}),
+      ...(preparationMs == null ? {} : { "X-Agent-Hub-Attachment-Prepare-Ms": String(preparationMs) }),
       "X-Agent-Hub-Attachment-Protocol": ATTACHMENT_TRANSPORT_PROTOCOL,
       "X-Agent-Hub-Attachment-Id": metadata.id,
       "X-Agent-Hub-Attachment-Hash": metadata.hash,
@@ -3399,12 +3403,18 @@ export class JournalStore extends DurableObject {
     if (payload.mode === "chunk") {
       try {
         const index = Number(payload.index);
+        const offset = payload.offset ?? 0;
+        const started = performance.now();
         const body = await this.#attachmentTransportChunk(manifest, index);
+        if (!Number.isSafeInteger(offset) || offset < 0 || offset >= body.byteLength) {
+          throw new RangeError("invalid attachment chunk offset");
+        }
+        const hash = await sha256(body);
         return attachmentTransportChunkResponse(metadata, {
           index,
           size: body.byteLength,
-          hash: await sha256(body),
-        }, body);
+          hash,
+        }, body, { offset, preparationMs: Math.round(performance.now() - started) });
       } catch (error) {
         return json({ error: error.message }, error instanceof RangeError ? 400 : 503);
       }
@@ -5343,6 +5353,7 @@ export default {
               mode: payload.mode,
               page: payload.page,
               index: payload.index,
+              offset: payload.offset,
             }),
           }),
         }), "attachment-pull");

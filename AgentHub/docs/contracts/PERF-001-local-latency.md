@@ -396,6 +396,10 @@ publication, local intake and remote result confirmation. Started/terminal pairs
 share an operation span ID, UTC start and monotonic duration. Transport samples
 separate headers/body and retain bounded counts, HTTP status and allowlisted
 cause codes; ordinary successful chunks do not each create a trace span.
+Suffix responses carry the exact offset and the Durable Object's measured
+chunk preparation time. The client separately records the short retry window
+and traces model classification with the same original command ID. The
+classification duration is independent of the intake and result spans.
 Raw text, sender identity, filenames/paths, URLs, file bytes and credentials are
 excluded. Throwing, rejected or unavailable telemetry cannot change delivery.
 The existing trace worker persists failures as well as success; retention and

@@ -203,6 +203,43 @@ test("a Telegram text reply retriages the same Task with the clarification", asy
   assert.equal(service.snapshot().length, 1);
 });
 
+test("a DashBot result for the old text leaves a newer clarification pending", { timeout: 3_000 }, async (t) => {
+  const firstStarted = Promise.withResolvers();
+  const allowFirst = Promise.withResolvers();
+  const secondStarted = Promise.withResolvers();
+  const allowSecond = Promise.withResolvers();
+  const calls = [];
+  const service = await fixture(t, async ({ text }) => {
+    calls.push(text);
+    if (calls.length === 1) {
+      firstStarted.resolve();
+      await allowFirst.promise;
+      return { title: "Устаревший результат", correctedText: "Старый текст", category: "task" };
+    }
+    secondStarted.resolve();
+    await allowSecond.promise;
+    return { title: "Актуальный результат", correctedText: text, category: "task" };
+  });
+  try {
+    const task = await service.create({ text: "Старый текст", source: "telegram",
+      sourceDetails: { chatId: 42, userId: 42, messageId: 1 } });
+    await firstStarted.promise;
+    await service.appendSourceMessage({ source: "telegram", chatId: 42, userId: 42, messageId: 1, text: "Новое уточнение" });
+    allowFirst.resolve();
+    await secondStarted.promise;
+    assert.match(calls[1], /Новое уточнение/u);
+    assert.notEqual(service.task(task.id).title, "Устаревший результат");
+    allowSecond.resolve();
+    await service.waitForTriage();
+    assert.equal(service.task(task.id).title, "Актуальный результат");
+    assert.equal(calls.length, 2);
+  } finally {
+    allowFirst.resolve();
+    allowSecond.resolve();
+    await service.waitForTriage();
+  }
+});
+
 test("disabled Spark leaves new Tasks idle and clears recovered triage", async () => {
   let disabled = 0;
   const created = [];

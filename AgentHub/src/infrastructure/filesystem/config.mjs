@@ -13,6 +13,7 @@ import {
   normalizeCodexSandboxMode,
 } from "../../domain/agent-runtime-settings.mjs";
 import { fileTransferPolicy } from "../../domain/file-transfer.mjs";
+import { DEFAULT_DASHBOT_TRIAGE_MODEL } from "../../domain/task-board-task.mjs";
 import { defaultRuntimeRoot, runtimeLayout } from "./runtime-layout.mjs";
 
 export const AGENT_HUB_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -118,7 +119,7 @@ function contextAutomationSettings(value) {
   };
 }
 
-function taskBoardSettings(value) {
+function taskBoardSettings(value, sharedDashboardEnabled) {
   const source = value == null ? {} : value;
   if (!source || typeof source !== "object" || Array.isArray(source)) {
     throw new Error("taskBoard must be an object");
@@ -127,10 +128,11 @@ function taskBoardSettings(value) {
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
     throw new Error("taskBoard.autoPlaceConfidence must be between 0 and 1");
   }
+  const configuredModel = String(source.triageModel ?? "").trim();
+  const availableModel = configuredModel && !isRetiredCodexModel(configuredModel) ? configuredModel : null;
   return {
-    triageEnabled: source.triageEnabled !== false && !isRetiredCodexModel(source.triageModel ?? "gpt-5.3-codex-spark"),
-    triageModel: String(source.triageModel ?? "gpt-5.3-codex-spark").trim()
-      || "gpt-5.3-codex-spark",
+    triageEnabled: source.triageEnabled !== false && (source.triageEnabled === true || sharedDashboardEnabled || Boolean(availableModel)),
+    triageModel: availableModel ?? DEFAULT_DASHBOT_TRIAGE_MODEL,
     autoPlaceConfidence: confidence,
     bugReportWorkspaceName: String(source.bugReportWorkspaceName ?? "").replace(/\s+/gu, " ").trim(),
   };
@@ -799,7 +801,7 @@ export async function loadConfig({ configFile } = {}) {
       enabled: false,
     }),
     contextAutomation: contextAutomationSettings(raw.contextAutomation),
-    taskBoard: taskBoardSettings(raw.taskBoard),
+    taskBoard: taskBoardSettings(raw.taskBoard, components.sharedDashboardBot),
     diagnostics: {
       sentry: sentrySettings(diagnosticsRaw.sentry, { projectRoot }),
     },
