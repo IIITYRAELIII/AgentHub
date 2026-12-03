@@ -220,7 +220,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     text: `${history.items[0].answer}\n\n[canonical-mime](${linkedUrl})\n\n[mismatched-mime](${linkedUrl}?other=1)`,
     attachments: [
       { id: linkedId, name: "linked.gif", url: linkedUrl, type: "image/gif", isImage: true },
-      { id: docxId, name: "report.docx", url: `/api/message-attachment/${docxId}`,
+      { id: docxId, name: "report.docx",
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
     ],
   }];
@@ -320,8 +320,12 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(await page.evaluate(() => window.documentPreviewExecuted), undefined);
     assert.equal(await preview.locator("script,img,iframe,[onclick]").count(), 0);
     await closeDocument();
+    const storedDocumentResponse = page.waitForResponse(response => response.url().endsWith(`/api/message-attachment/${docxId}`));
     await page.getByRole("button", { name: "Открыть report.docx" }).click();
     await preview.getByRole("heading", { name: "Документ Word" }).waitFor();
+    const storedDocument = await storedDocumentResponse;
+    assert.ok(storedDocument.request().headers()["x-agent-hub-trace-id"]);
+    assert.equal(calls.includes("open-attachment"), false);
     assert.equal(await preview.locator("strong").textContent(), "Жирный текст");
     await closeDocument();
     await documentLink("paper.pdf").click();

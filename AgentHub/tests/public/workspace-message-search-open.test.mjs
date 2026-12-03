@@ -129,6 +129,11 @@ async function fixture(t, surface, { preload = false, unaddressedItems = false, 
       if (action === "workspace-message-search") return { ok: true, result: await search.workspaceMessageSearch(params) };
       calls.push(params);
       const result = await desktop.openTurn(params);
+      if (params.preferFastFocus) {
+        assert.equal(result.snapshotDeferred, true);
+        assert.equal(result.historyContextDeferred, true);
+        assert.ok(result.history.items.length <= 1);
+      }
       if (held.has(params.itemId)) await held.get(params.itemId);
       const streamId = params.streamId ?? (params.taskThreadId === other.threadId ? other.streamId : current.streamId);
       assert.equal(result.history.streamId, streamId);
@@ -312,6 +317,56 @@ test("chat Markdown links focus retained turns and exact messages in the current
   await exactTarget(f, "other", "codex", "thread-b");
   assert.equal(f.calls.at(-1).itemId, "hit-other");
   assert.equal(f.calls.at(-1).role, "agent");
+  assert.equal(f.calls.at(-1).preferFastFocus, true);
   assert.match(new URL(f.page.url()).hash, /\/message\/agent\/hit-other$/u);
   assert.equal(f.page.context().pages().length, pages);
 });
+
+for (const supersede of [false, true]) {
+  test(`hidden addressed navigation ${supersede ? "drops superseded context" : "loads context once when shown"}`,
+    { timeout: 35_000 }, async (t) => {
+      const { page } = await fixture(t, "web", { links: true, preload: true });
+      await page.evaluate(() => {
+        let hidden = false;
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => hidden ? "hidden" : "visible" });
+        window.__setAddressedVisibility = (visible) => {
+          hidden = !visible;
+          document.dispatchEvent(new Event("visibilitychange"));
+        };
+        window.__addressedContextReads = [];
+        const bridge = window.__fixtureBridge;
+        const post = bridge.postMessage.bind(bridge);
+        bridge.postMessage = (message) => {
+          if (message.action === "task-history" && message.params.streamId === "stream-b") {
+            window.__addressedContextReads.push(message.params.threadId);
+          }
+          return post(message);
+        };
+        const hideOnFocus = (event) => {
+          if (event.target.dataset.itemId !== "hit-other") return;
+          document.removeEventListener("focusin", hideOnFocus);
+          requestAnimationFrame(() => window.__setAddressedVisibility(false));
+        };
+        document.addEventListener("focusin", hideOnFocus);
+      });
+      await page.getByRole("link", { name: "Сообщение в другом чате" }).click();
+      await page.waitForFunction(() => document.hidden);
+      assert.deepEqual(await page.evaluate(() => window.__addressedContextReads), []);
+      if (supersede) {
+        await page.evaluate(() => { location.hash = "#/chat/codex/thread-a"; });
+        await page.waitForURL(/\/thread-a$/u);
+      }
+      await page.evaluate(() => {
+        window.__setAddressedVisibility(true);
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      if (!supersede) await page.waitForFunction(() => window.__addressedContextReads.length > 0);
+      await page.evaluate(() => {
+        window.__setAddressedVisibility(false);
+        window.__setAddressedVisibility(true);
+        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      assert.deepEqual(await page.evaluate(() => window.__addressedContextReads), supersede ? [] : ["thread-b"]);
+    });
+}
