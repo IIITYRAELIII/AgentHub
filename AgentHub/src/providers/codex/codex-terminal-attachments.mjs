@@ -96,6 +96,7 @@ export function createCodexGeneratedImageCapture({ importAttachments, commandTra
     return {
       attachments,
       expectedCount: files.length,
+      sources: [...images.files.keys()].map(value => ({ type: "generated-path", value })),
       complete: images.complete,
       ...(attachments.length < files.length
         ? { finish: async () => { await Promise.all(files.map((file) => file.done)); return available(); } }
@@ -116,7 +117,7 @@ export function createCodexTerminalAttachmentResolver({
 }) {
   return async function resolveCodexTerminalAttachments(run, turnId, {
     foreground = false, onRolloutTiming, onRolloutLookup, imageGenerationCount = 0,
-    verifySnapshotCompleteness = false,
+    verifySnapshotCompleteness = false, onSettled,
   } = {}) {
     let bestAttachments = [];
     try {
@@ -130,12 +131,18 @@ export function createCodexTerminalAttachmentResolver({
         if (typeof importAttachments !== "function") return [];
         const attachments = await importAttachments(exactSources);
         bestAttachments = Array.isArray(attachments) ? attachments.map((attachment) => ({ ...attachment })) : [];
+        if (onSettled && run.nativeCaptureComplete === true) {
+          if (bestAttachments.filter(item => !item.missing).length >= Math.max(exactSources.length, imageGenerationCount)) {
+            onSettled();
+          }
+          return bestAttachments;
+        }
         if (!verifySnapshotCompleteness) return bestAttachments;
       }
       // A Stop hook captured an exact set at its own position in the rollout.
       // Keep that set as a seed when the caller has evidence of later outputs.
       const observedSources = verifySnapshotCompleteness
-        ? new Map(exactSources.map((source) => [source.value, source])) : null;
+        ? new Map(exactSources.map((source) => [generatedImagePathIdentity(source.value), source])) : null;
       const delays = run?.historicalRecovery === true ? retryDelaysMs.slice(0, 1) : retryDelaysMs;
       for (const retryDelayMs of delays) {
         if (retryDelayMs > 0) await wait(retryDelayMs);
@@ -145,6 +152,7 @@ export function createCodexTerminalAttachmentResolver({
             : await knownRolloutPath?.(run?.threadId, run?.startedAt));
         if (!rolloutPath) continue;
         const options = {
+          ...(onSettled ? { exactTerminalTurnId: normalizedTurnId } : {}),
           freshnessMs: Number.POSITIVE_INFINITY,
           tailBytes: CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES,
           reparseTail: true,
@@ -153,18 +161,25 @@ export function createCodexTerminalAttachmentResolver({
           ? await readTerminalRolloutActivity(rolloutPath, options, onRolloutTiming)
           : await readRolloutActivity(rolloutPath, options);
         const sources = codexTerminalAttachmentSources(activity, normalizedTurnId);
-        for (const source of sources) observedSources?.set(source.value, source);
+        for (const source of sources) observedSources?.set(generatedImagePathIdentity(source.value), source);
         const imageTools = imageGenerationTools(activity, normalizedTurnId);
-        const aborted = activity?.terminalStatusesByTurnId?.[normalizedTurnId] === "aborted";
+        const terminalStatus = activity?.terminalStatusesByTurnId?.[normalizedTurnId];
+        const aborted = terminalStatus === "aborted";
+        const finalObserved = exactTurnFinalized(activity, normalizedTurnId);
         const pendingImage = (aborted || verifySnapshotCompleteness) && (activity?.ambiguousGeneratedImageOwner
           || activity?.pendingGeneratedImageTurnIds?.includes(normalizedTurnId));
-        const expectedImages = Math.max(aborted ? imageGenerationCount || 0 : 0,
+        const expectedImages = Math.max(aborted || onSettled ? imageGenerationCount || 0 : 0,
           imageTools.filter((item) => item.status === "completed").length);
         if (!sources.length) {
           const settled = aborted
             ? !activity.sourceUnavailable && !pendingImage && !imageTools.length
-            : exactTurnFinalized(activity, normalizedTurnId);
-          if (settled && !pendingImage && expectedImages === 0) return verifySnapshotCompleteness ? bestAttachments : [];
+            : finalObserved || Boolean(onSettled && terminalStatus);
+          const availableCount = onSettled ? bestAttachments.filter(item => !item.missing).length : 0;
+          if (settled && !activity.sourceUnavailable && !pendingImage
+            && availableCount >= Math.max(expectedImages, onSettled ? observedSources?.size ?? 0 : 0)) {
+            onSettled?.();
+            return verifySnapshotCompleteness ? bestAttachments : [];
+          }
           continue;
         }
         if (typeof importAttachments !== "function") return [];
@@ -178,6 +193,7 @@ export function createCodexTerminalAttachmentResolver({
             bestAttachments = [...byId.values()];
             const availableCount = bestAttachments.filter((attachment) => !attachment.missing).length;
             if (!pendingImage && availableCount >= Math.max(expectedImages, observedSources.size)) {
+              if (!activity.sourceUnavailable && (finalObserved || terminalStatus)) onSettled?.();
               return bestAttachments;
             }
           } else {

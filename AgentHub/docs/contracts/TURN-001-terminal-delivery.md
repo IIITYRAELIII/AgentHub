@@ -302,6 +302,12 @@ terminal.
 - A later user turn cannot suppress or mutate the previous terminal entity.
 - Projection overlays the exact latest terminal independently of a later active
   turn, so both entities remain visible in provider sequence.
+- Managed Codex completion commits the final and known response attachments
+  with the exact pending discovery record. It releases admission before
+  optional rollout discovery. This discovery resumes after Ready on restart,
+  reads only the committed turn, and can add attachments in a later revision.
+  It never restarts the provider turn or delays the next admission. A failed
+  or incomplete scan retains the record and retries outside the terminal transaction.
 - Generated response attachments belong to the exact provider turn and are
   materialized into both the terminal completion and its history snapshot.
   Importing a file for live history is not evidence that terminal persistence

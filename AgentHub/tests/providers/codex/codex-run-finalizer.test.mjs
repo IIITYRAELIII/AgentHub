@@ -8,6 +8,7 @@ import { ManagedRunLifecycleService } from "../../../src/application/managed-run
 import { StreamContextMaintenanceService } from "../../../src/application/stream-context-maintenance-service.mjs";
 import { StreamMaintenanceRegistry } from "../../../src/application/stream-maintenance-registry.mjs";
 import { DeferredInputStore } from "../../../src/application/deferred-input-store.mjs";
+import { TaskRunRegistry } from "../../../src/domain/task-runs.mjs";
 import { CodexCompletionService } from "../../../src/providers/provider-completion-services.mjs";
 
 function fixture({
@@ -387,6 +388,59 @@ for (const rejectReleaseSave of [false, true]) test(
     const outcome = await finalizing;
     if (rejectReleaseSave) assert.match(outcome.error?.message ?? "", /admission state unavailable/u);
     else assert.equal(outcome.result, "sent");
+  }
+});
+
+test("CodexRunFinalizer releases attachment recovery only after the original admission is free", async (t) => {
+  for (const failAt of ["before-status", "terminal-save", "release-save"]) {
+    await t.test(failAt, async () => {
+      const state = fixture();
+      const value = { ...run(), id: "original-run", status: "finishing" };
+      const taskRuns = new TaskRunRegistry([value]);
+      const failure = new Error(failAt);
+      const noop = () => {};
+      let saves = 0;
+      const lifecycle = new ManagedRunLifecycleService({
+        taskRuns, currentTarget: noop, findProject: noop, codexSettings: noop, currentPreferences: noop,
+        normalizeCodexModel: noop, modelLabel: noop, persistTaskDiff: noop, syncRun: noop,
+        invalidateCatalog: noop, scheduleProgressStart: noop, clearSelectedDiff: noop,
+        clearApprovals: noop, pauseObservation: noop, pauseClaude: noop, stopTyping: noop,
+        prepareAdmission: noop, revokeAdmission: noop, completionAborted: noop, afterCompletion: noop,
+        async beforeCompletion() {
+          if (failAt === "before-status") throw failure;
+        },
+        async saveState() {
+          saves++;
+          if ((failAt === "terminal-save" && saves === 1) || (failAt === "release-save" && saves === 2)) {
+            throw failure;
+          }
+        },
+      });
+      state.finalizer.markRunCompleted = (run) => lifecycle.markCompleted(run);
+      state.finalizer.completeRun = (run) => lifecycle.complete(run);
+      state.finalizer.holdAttachmentRecovery = (identity) => {
+        assert.equal(turnEndKey(identity), turnEndKey(value));
+        state.events.push(["hold"]);
+        return () => state.events.push(["recover"]);
+      };
+
+      await assert.rejects(state.finalizer.finalize(value, {
+        answer: "Final", tracker: { imageGenerationCount: 1 },
+      }), (error) => error === failure);
+
+      const next = { ...run(), id: "next-run", turnId: "next-turn", status: "running" };
+      const events = state.events.map(([name]) => name);
+      if (failAt === "before-status") {
+        assert.equal(taskRuns.forTask(value), value);
+        assert.throws(() => taskRuns.add(next), /already running/u);
+        assert.deepEqual(events, ["record", "hold", "commit"]);
+      } else {
+        assert.equal(taskRuns.forTask(value), null);
+        assert.equal(taskRuns.forEvent(value), failAt === "terminal-save" ? value : null);
+        assert.equal(taskRuns.add(next), next);
+        assert.deepEqual(events, ["record", "hold", "commit", "recover"]);
+      }
+    });
   }
 });
 

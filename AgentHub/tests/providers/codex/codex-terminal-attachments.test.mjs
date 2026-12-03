@@ -490,12 +490,14 @@ test("known ImageGen recovery imports exact parser provenance without rereading 
 
 test("background completeness verification keeps Stop hook sources and reads the exact late image", async () => {
   const early = { type: "generated-path", value: "C:/generated/early.png" };
+  const savedEarly = { ...early, value: "c:/generated/early.png" };
   const late = { type: "generated-path", value: "C:/generated/late.png" };
   const calls = [];
+  let settled = 0;
   const resolver = createCodexTerminalAttachmentResolver({
     readRolloutActivity: async (file) => {
       calls.push(["background", file]);
-      return { generatedImageSources: {
+      return { terminalStatusesByTurnId: { "turn-1": "completed" }, generatedImageSources: {
         "turn-1": [early, late],
         "other-turn": [{ type: "generated-path", value: "C:/generated/other.png" }],
       } };
@@ -503,15 +505,16 @@ test("background completeness verification keeps Stop hook sources and reads the
     readTerminalRolloutActivity: async () => assert.fail("verification used the foreground reader"),
     importAttachments: async (sources) => {
       calls.push(["import", sources.map(({ value }) => value)]);
-      return sources.map(({ value }) => ({ id: value }));
+      return sources.map(({ value }) => ({ id: path.win32.basename(value) }));
     },
     retryDelaysMs: [0],
   });
-  const result = await resolver({ rolloutPath: "C:/rollout.jsonl", generatedImageSources: [early] },
-    "turn-1", { verifySnapshotCompleteness: true });
-  assert.deepEqual(result, [{ id: early.value }, { id: late.value }]);
+  const result = await resolver({ rolloutPath: "C:/rollout.jsonl", generatedImageSources: [savedEarly] },
+    "turn-1", { verifySnapshotCompleteness: true, onSettled: () => { settled++; } });
+  assert.deepEqual(result, [{ id: "early.png" }, { id: "late.png" }]);
+  assert.equal(settled, 1);
   assert.deepEqual(calls, [
-    ["import", [early.value]],
+    ["import", [savedEarly.value]],
     ["background", "C:/rollout.jsonl"],
     ["import", [early.value, late.value]],
   ]);
