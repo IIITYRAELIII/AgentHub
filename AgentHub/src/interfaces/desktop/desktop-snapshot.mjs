@@ -426,11 +426,16 @@ export function createDesktopSnapshotFactory({
     const prompt = promptBody?.text ?? displayUserPrompt(
       trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
     );
-    const responseItem = (Array.isArray(run.responseItems) ? run.responseItems : [])
-      .find((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
-    const responseProjection = codexAssistantResponseProjection(
-      run.responseText, run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences,
-    );
+    const responseItems = (Array.isArray(run.responseItems) ? run.responseItems : [])
+      .filter((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
+    const responseItem = responseItems[0];
+    const exactItemReferences = responseItems.length === 1 && run.provider === "codex" && run.turnId && run.responseItemId
+      && responseItem?.turnId === run.turnId && responseItem.text === run.responseText
+      && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
+      ? responseItem.responseAnnotationReferences : null;
+    const runReferences = run.responseAnnotationReferences;
+    const responseProjection = codexAssistantResponseProjection(run.responseText,
+      runReferences?.length ? runReferences : exactItemReferences ?? runReferences ?? responseItem?.responseAnnotationReferences);
     const compactActivity = (activity) => {
       const cloned = structuredClone(activity);
       if (!compactSnapshot || typeof cloned?.detail !== "string") return cloned;

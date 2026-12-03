@@ -1067,6 +1067,30 @@ test("desktopRunSnapshot exposes live response citation references", () => {
   assert.deepEqual(desktopRunSnapshot(run).responseAnnotationReferences, [{ index: 1 }]);
 });
 
+test("desktopRunSnapshot publishes both exact native final citations even if the run summary is sparse", () => {
+  const { desktopRunSnapshot, run } = fixture();
+  const references = ["second-batch", "first-batch"].map((clientUserMessageId, index) => ({
+    index: 1, position: { start: index ? 524 : 34, end: index ? 532 : 42 },
+    target: { clientUserMessageId, batchScoped: true, explicitBatch: true },
+  }));
+  const answer = "A".repeat(34) + "Цитата 1" + "\n\n" + "B".repeat(480) + "Цитата 1";
+  const item = { id: run.responseItemId, turnId: run.turnId, phase: "final_answer",
+    text: answer, responseAnnotationReferences: references };
+  Object.assign(run, { responseText: answer, responseAnnotationReferences: [], responseItems: [item] });
+  for (const compactSnapshot of [false, true]) {
+    const snapshot = desktopRunSnapshot(run, { compactSnapshot });
+    assert.equal(snapshot.response, answer);
+    assert.deepEqual(snapshot.responseAnnotationReferences, references);
+  }
+  for (const mismatch of [{ turnId: "foreign-turn" }, { id: "foreign-item" }, { text: answer + " changed" },
+    { phase: "commentary" }]) {
+    run.responseItems = [{ ...item, ...mismatch }];
+    assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+  }
+  run.responseItems = [item, { ...item }];
+  assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+});
+
 test("desktopRunSnapshot exposes generated response attachments without aliasing the run", () => {
   const { desktopRunSnapshot, run } = fixture();
   run.responseAttachments = [{ id: "generated-one.png", type: "image/png" }];
