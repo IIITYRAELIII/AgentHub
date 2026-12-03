@@ -1306,7 +1306,7 @@ test("ordinary Accept rechecks a retained migration pin before Task CAS", async 
   f.releaseGitWorkspaces.prepareCandidate = prepare;
   await accept(next, "accept-after-restoring-migration");
   const after = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
-  assert.deepEqual(after.frozenTasks.map(task => task.resultCommit).sort(), [result(first), result(next)].sort());
+  assert.deepEqual(after.manifest.tasks.map(task => task.resultCommit).sort(), [result(first), result(next)].sort());
   assert.equal(await git(after.releaseRoot, "show", "PreRelease:shared.txt"), "retained\nnew edit");
 });
 
