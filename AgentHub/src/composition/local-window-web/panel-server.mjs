@@ -29,7 +29,6 @@ const terminal = new Set(["ready", "stopped", "failed", "superseded", "interrupt
 const assets = new Map(await Promise.all([
   ["/", "local-window/panel.html", "text/html; charset=utf-8"],
   ["/panel.js", "local-window/panel.js", "text/javascript; charset=utf-8"],
-  ["/manual-locks.js", "local-window/manual-locks.js", "text/javascript; charset=utf-8"],
   ["/panel.css", "local-window/panel.css", "text/css; charset=utf-8"],
   ["/agent-hub-mark.png", "web-app/agent-hub-mark.png", "image/png"],
 ].map(async ([url, filename, type]) => {
@@ -42,7 +41,7 @@ const trace = new CommandTraceService({ store: traceStore, logger: { warn() {} }
 const control = new LocalWindowControl({ runtimeRoot, trace });
 const handleManualLock = createManualLockRoutes({ runtimeRoot, origin, token });
 let active;
-let lastError = null;
+let commandError = null;
 
 function operationInfo(operation) {
   if (!operation) return null;
@@ -79,14 +78,20 @@ async function readCommand(request) {
 }
 
 async function perform(command) {
+  let originalAction;
   try {
     if (command.action === "reconcile") {
       const { operation } = await control.status();
-      if (operation?.id !== command.id || terminal.has(operation.phase)) throw new Error("The original command changed or already finished.");
+      const current = operation?.id === command.id;
+      const original = current ? operation : await control.readOriginal(command.id).catch(() => null);
+      if (original?.id === command.id) originalAction = original.action;
+      if (!current || !originalAction || terminal.has(operation.phase)) {
+        throw new Error("The original command changed or already finished.");
+      }
     }
     await control.request(command, ({ operation }) => { active = operationInfo(operation); });
   } catch (error) {
-    lastError = error.message;
+    commandError = { id: command.id, action: command.action, originalAction, message: error.message };
   } finally {
     active = null;
   }
@@ -129,7 +134,7 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     catch { return json(response, 400, { error: "Invalid panel command." }); }
     if (active && active.id !== command.id) return json(response, 409, { error: "Another command is in progress." });
     if (!active) {
-      lastError = null;
+      commandError = null;
       active = { id: command.id, action: command.action, phase: "submitting" };
       void perform(command);
     }
@@ -139,7 +144,7 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     if (await handleManualLock(request, response)) return;
     if (request.method === "GET" && request.url === "/api/status") {
       const { state, release, commit, operation } = await control.status();
-      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, error: lastError });
+      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, commandError });
     }
     if (request.method === "GET" && request.url === "/api/branches") {
       return json(response, 200, await control.request({ action: "branches" }));

@@ -95,7 +95,7 @@ async function startPanel(t, runtimeRoot) {
   return origin;
 }
 
-test("the local panel entry can retire an exact lock in a real browser while Hub IPC is absent", { timeout: 30_000 }, async t => {
+test("the local lock API retires an exact lock and reads back a lost reply while Hub IPC is absent", { timeout: 30_000 }, async t => {
   const { chromium } = await import("playwright");
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-lock-"));
   const lockPath = path.join(runtimeRoot, "data", "journal.sqlite.lock");
@@ -104,6 +104,7 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const unauthenticated = await fetch(origin + "/api/locks");
   assert.equal(unauthenticated.status, 403);
+  assert.equal((await fetch(origin + "/manual-locks.js")).status, 404);
   const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -115,6 +116,29 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
       "content-type": "application/json" }, body: "{}",
   });
   assert.equal(forbidden.status, 403);
+  const inventory = async () => {
+    const response = await fetch(origin + "/api/locks", { headers: { "x-panel-token": token } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const observed = await inventory();
+  assert.equal(observed.desktopStatus, "unknown");
+  const original = observed.locks.find(row => row.owner?.operationId === "stopped-journal");
+  assert.ok(original?.actions.includes("retire"));
+  const command = { action: "retire", original, requestId: randomUUID() };
+  const submit = () => page.evaluate(async command => {
+    try {
+      const response = await fetch("/api/locks", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Panel-Token": document.querySelector('meta[name="panel-token"]').content,
+        },
+        body: JSON.stringify(command),
+      });
+      return { status: response.status, result: await response.json() };
+    } catch { return null; }
+  }, command);
   let lost = false;
   await page.route("**/api/locks", async route => {
     if (route.request().method() === "POST" && !lost) {
@@ -123,15 +147,13 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
       await route.abort();
     } else await route.continue();
   });
-  await page.getByText("Управление Hub недоступно. Показаны локальные данные.").waitFor();
-  await page.getByText(/stopped-journal/u).waitFor();
-  await page.getByRole("button", { name: "Освободить блокировку" }).click();
-  await page.getByRole("button", { name: "Подтвердить" }).click();
-  await page.getByText(/Результат неизвестен/u).waitFor();
+  assert.equal(await submit(), null);
   await page.reload();
-  await page.getByRole("button", { name: /Проверить результат · Освободить блокировку/u }).click();
-  await page.getByText("Исходная блокировка снята.").waitFor();
-  await page.getByText(/stopped-journal/u).waitFor({ state: "detached" });
+  const readback = await submit();
+  assert.equal(readback.status, 200);
+  assert.equal(readback.result.disposition, "original-retired");
+  assert.equal((await inventory()).locks.some(row => row.owner?.operationId === "stopped-journal"), false);
+
   if (process.platform !== "win32") return;
   const repositoryRoot = path.join(runtimeRoot, "repository");
   await mkdir(repositoryRoot);
@@ -150,12 +172,226 @@ test("the local panel entry can retire an exact lock in a real browser while Hub
     version: 2, taskId: guardOwner, guardId, repositoryRoot, operationId: null, operationTaskId: null,
     jobProtocol: NAMED_WINDOWS_TASK_JOB,
   }));
-  await page.getByRole("button", { name: "Refresh Locks" }).click();
-  const row = page.getByRole("listitem").filter({ hasText: guardId });
-  await row.getByText(guardPath, { exact: false }).waitFor();
-  await row.getByRole("button", { name: "Recover Git guard" }).click();
-  await page.getByText(`Git guard ${guardId} released. Git result unknown.`).waitFor();
-  await row.waitFor({ state: "detached" });
+  const guard = (await inventory()).locks.find(row => row.guardId === guardId);
+  assert.ok(guard?.actions.includes("recover-git-guard"));
+  assert.equal(guard.lockPath, guardPath);
+  const recovery = await page.request.post(origin + "/api/locks", {
+    headers: { origin, "x-panel-token": token },
+    data: { action: "recover-git-guard", original: guard, requestId: randomUUID() },
+  });
+  assert.equal(recovery.status(), 200);
+  const result = await recovery.json();
+  assert.equal(result.guardId, guardId);
+  assert.equal(result.state, "git-guard-released");
+  assert.equal(result.retirement, "windows-owned-job-retired-without-result");
+  assert.equal((await inventory()).locks.some(row => row.guardId === guardId), false);
+});
+
+test("the two control groups fit a narrow panel and keep commands and feedback in their group", { timeout: 35_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-controls-"));
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, colorScheme: "dark" });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const dev = { repository: runtimeRoot, ref: "refs/heads/dev", commit: "b".repeat(40) };
+  const commands = [];
+  let branchReads = 0;
+  let lockReads = 0;
+  let status = { state: "ready", release: `local-branch-${"a".repeat(40)}-9c24f45a7ea9e466`, commit: "a".repeat(40) };
+  await page.route("**/api/locks", route => { lockReads++; return route.abort(); });
+  await page.route("**/api/status", route => route.fulfill({ json: status }));
+  await page.route("**/api/branches", route => {
+    branchReads++;
+    return route.fulfill({ json: { branches: [dev] } });
+  });
+  await page.route("**/api/command", route => {
+    const command = route.request().postDataJSON();
+    commands.push(command);
+    if (command.action === "launch-branch-after-turns") {
+      status = { ...status, active: { ...command, phase: "waiting", activeCount: 2 } };
+    } else {
+      const state = command.action === "stop-now" ? "stopped" : "ready";
+      const operation = { ...(command.action === "reconcile" ? status.operation : command), phase: state };
+      status = { ...status, state, active: null, operation };
+    }
+    return route.fulfill({ status: 202, json: { id: command.id } });
+  });
+  await page.goto(origin);
+  const management = page.getByRole("region", { name: "Управление Agent Hub" });
+  const branch = page.getByRole("region", { name: "Запуск ветки" });
+  assert.equal(await page.title(), "Управление Agent Hub");
+  assert.equal(await page.locator("main > *").count(), 2);
+  await management.getByText("Hub готов", { exact: true }).waitFor();
+  await management.getByText(status.release, { exact: true }).waitFor();
+  await management.getByText(status.commit, { exact: true }).waitFor();
+  const picker = branch.getByRole("combobox", { name: "Ветка" });
+  await picker.selectOption({ label: "dev" });
+  const wide = [await management.boundingBox(), await branch.boundingBox()];
+  assert.ok(wide[0].x + wide[0].width <= wide[1].x && wide[0].y === wide[1].y, JSON.stringify(wide));
+  const evidenceDir = process.env.AGENT_HUB_UI_EVIDENCE_DIR;
+  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-wide.png") });
+
+  await page.setViewportSize({ width: 320, height: 830 });
+  const narrow = [await management.boundingBox(), await branch.boundingBox()];
+  assert.ok(narrow[0].x === narrow[1].x && narrow[0].y + narrow[0].height <= narrow[1].y, JSON.stringify(narrow));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  for (const button of await page.getByRole("button").all()) {
+    const box = await button.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 320, JSON.stringify(box));
+  }
+  assert.equal(await page.getByRole("button").count(), 5);
+  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-narrow.png"), fullPage: true });
+
+  await branch.getByRole("button", { name: "Обновить список веток" }).click();
+  await page.waitForFunction(() => !document.querySelector("#branch").disabled);
+  assert.equal(branchReads, 2);
+  assert.equal(await picker.locator("option:checked").textContent(), "dev");
+  await branch.getByRole("button", { name: "Запустить ветку", exact: true }).click();
+  await branch.getByText("Запуск ветки · Hub готов", { exact: true }).waitFor();
+  await branch.getByRole("button", { name: "Запустить ветку после ходов" }).click();
+  await branch.getByText("Запуск ветки после ходов · Ждём завершения ходов (2)", { exact: true }).waitFor();
+  assert.equal(await management.getByRole("button", { name: "Завершить Hub" }).isDisabled(), true);
+  status = { ...status, operation: { ...status.active, phase: "unknown" }, active: null };
+  await branch.getByRole("button", { name: "Проверить результат" }).click();
+  await branch.getByText("Запуск ветки после ходов · Hub готов", { exact: true }).waitFor();
+  await management.getByRole("button", { name: "Перезапустить сейчас" }).click();
+  await management.getByText("Перезапуск · Hub готов", { exact: true }).waitFor();
+  await management.getByRole("button", { name: "Завершить Hub" }).click();
+  await management.getByText("Остановка Hub · Hub остановлен", { exact: true }).waitFor();
+  assert.deepEqual(commands.map(({ action }) => action),
+    ["launch-branch", "launch-branch-after-turns", "reconcile", "restart-now", "stop-now"]);
+  assert.deepEqual(commands.slice(0, 2).map(({ branch }) => branch), [dev, dev]);
+  assert.equal(commands[2].id, commands[1].id);
+  assert.ok(commands.slice(2).every(command => command.branch === undefined));
+  assert.equal(lockReads, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a rejected runtime command cannot move another command's progress or reconciliation", { timeout: 30_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-two-owners-"));
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const ready = { state: "ready", release: "runtime", commit: "a".repeat(40) };
+  const original = { id: randomUUID(), action: "launch-branch-after-turns", phase: "unknown" };
+  const commands = [];
+  let status = ready;
+  await page.route("**/api/status", route => route.fulfill({ json: status }));
+  await page.route("**/api/branches", route => route.fulfill({ json: { branches: [] } }));
+  await page.route("**/api/command", route => {
+    const command = route.request().postDataJSON();
+    commands.push(command);
+    if (command.action === "restart-now") {
+      status = { ...ready, operation: original };
+      return route.fulfill({ status: 409, json: { error: "Another command is in progress." } });
+    }
+    status = { ...ready, operation: { ...original, phase: "ready" } };
+    return route.fulfill({ status: 202, json: { id: command.id } });
+  });
+  await page.goto(origin);
+  const management = page.getByRole("region", { name: "Управление Agent Hub" });
+  const branch = page.getByRole("region", { name: "Запуск ветки" });
+  await management.getByRole("button", { name: "Перезапустить сейчас" }).click();
+  await management.getByRole("alert").getByText("Another command is in progress.", { exact: true }).waitFor();
+  await branch.getByText("Запуск ветки после ходов · Ждём результата", { exact: true }).waitFor();
+  await branch.getByRole("button", { name: "Проверить результат" }).click();
+  await branch.getByText("Запуск ветки после ходов · Hub готов", { exact: true }).waitFor();
+  assert.equal(commands.length, 2);
+  assert.notEqual(commands[0].id, original.id);
+  assert.deepEqual(commands[1], { action: "reconcile", id: original.id });
+});
+
+test("the panel server binds a branch command refusal after HTTP acceptance to that command", { timeout: 30_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-branch-refusal-"));
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  await mkdir(directory, { recursive: true });
+  const original = { id: randomUUID(), action: "restart-now", phase: "ready" };
+  await writeFile(path.join(directory, "current.json"), JSON.stringify(original));
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const commit = "b".repeat(40);
+  await page.route(origin + "/api/status", route => route.fulfill({
+    json: { state: "ready", release: "runtime", commit, operation: original },
+  }), { times: 1 });
+  await page.route(origin + "/api/branches", route => route.fulfill({
+    json: { branches: [{ repository: runtimeRoot, ref: "refs/heads/dev", commit }] },
+  }));
+  await page.goto(origin);
+  const management = page.getByRole("region", { name: "Управление Agent Hub" });
+  const branch = page.getByRole("region", { name: "Запуск ветки" });
+  await branch.getByRole("combobox").selectOption({ label: "dev" });
+  const replyPromise = page.waitForResponse(origin + "/api/command");
+  await branch.getByRole("button", { name: "Запустить ветку", exact: true }).click();
+  const reply = await replyPromise;
+  assert.equal(reply.status(), 202);
+  const message = "Точный экземпляр Hub не подтверждён";
+  await branch.getByRole("alert").getByText(message, { exact: true }).waitFor();
+  await management.getByText("Перезапуск · Hub готов", { exact: true }).waitFor();
+  assert.equal(await management.getByText(message, { exact: true }).count(), 0);
+  const after = await (await fetch(origin + "/api/status")).json();
+  assert.deepEqual(after.operation, original);
+  const { id } = reply.request().postDataJSON();
+  assert.notEqual(id, original.id);
+  assert.deepEqual(after.commandError, { id, action: "launch-branch", message });
+  await page.reload();
+  await branch.getByRole("alert").getByText(message, { exact: true }).waitFor();
+  await management.getByText("Перезапуск · Hub готов", { exact: true }).waitFor();
+});
+
+test("a stale branch reconciliation refusal follows the addressed receipt across reload", { timeout: 30_000 }, async t => {
+  const { chromium } = await import("playwright");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "ah-panel-stale-reconcile-"));
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  await mkdir(directory, { recursive: true });
+  const branchOperation = { id: randomUUID(), action: "launch-branch-after-turns", phase: "unknown" };
+  const newer = { id: randomUUID(), action: "restart-now", phase: "ready" };
+  const originalFile = path.join(directory, branchOperation.id + ".json");
+  const currentFile = path.join(directory, "current.json");
+  const originalBytes = JSON.stringify(branchOperation);
+  const currentBytes = JSON.stringify(newer);
+  await writeFile(originalFile, originalBytes);
+  await writeFile(currentFile, currentBytes);
+  const origin = await startPanel(t, runtimeRoot);
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge" } : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route(origin + "/api/status", route => route.fulfill({
+    json: { state: "ready", release: "runtime", commit: "a".repeat(40), operation: branchOperation },
+  }), { times: 1 });
+  await page.route(origin + "/api/branches", route => route.fulfill({ json: { branches: [] } }));
+  await page.goto(origin);
+  const management = page.getByRole("region", { name: "Управление Agent Hub" });
+  const branch = page.getByRole("region", { name: "Запуск ветки" });
+  const replyPromise = page.waitForResponse(origin + "/api/command");
+  await branch.getByRole("button", { name: "Проверить результат" }).click();
+  const reply = await replyPromise;
+  assert.equal(reply.status(), 202);
+  assert.deepEqual(reply.request().postDataJSON(), { action: "reconcile", id: branchOperation.id });
+  const message = "The original command changed or already finished.";
+  await branch.getByRole("alert").getByText(message, { exact: true }).waitFor();
+  const status = await (await fetch(origin + "/api/status")).json();
+  assert.deepEqual(status.operation, newer);
+  assert.deepEqual(status.commandError, {
+    id: branchOperation.id, action: "reconcile", originalAction: branchOperation.action, message,
+  });
+  await page.reload();
+  await branch.getByRole("alert").getByText(message, { exact: true }).waitFor();
+  await management.getByText("Перезапуск · Hub готов", { exact: true }).waitFor();
+  assert.equal(await management.getByText(message, { exact: true }).count(), 0);
+  assert.equal(await readFile(originalFile, "utf8"), originalBytes);
+  assert.equal(await readFile(currentFile, "utf8"), currentBytes);
 });
 
 test("the independent browser entry opens the panel while stopped and the Hub plus its embedded panel when Ready", { timeout: 40_000 }, async t => {
@@ -171,8 +407,7 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   const releaseId = "isolated";
   const secret = randomUUID().replaceAll("-", "") + "browser-entry";
   const lock = path.join(data, "bot.lock");
-  const stoppedLock = path.join(data, "journal.sqlite.lock");
-  await writeStoppedLock(stoppedLock, "embedded-journal");
+  await mkdir(data);
   await writeFile(path.join(runtimeRoot, "current.json"), JSON.stringify({ current: releaseId }));
   await writeFile(path.join(runtimeRoot, "local-web.secret"), secret);
   const origin = await startPanel(t, runtimeRoot);
@@ -188,6 +423,8 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   assert.equal(cold.url(), origin + "/");
   assert.equal(await cold.title(), "Управление Agent Hub");
   await cold.getByText("Hub остановлен", { exact: true }).waitFor();
+  await cold.getByRole("region", { name: "Запуск ветки" }).waitFor();
+  assert.equal(await cold.locator("main > *").count(), 2);
   await assert.rejects(readFile(lock), { code: "ENOENT" });
   await cold.close();
 
@@ -235,12 +472,9 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   await section.getByText("Управление Agent Hub", { exact: true }).click();
   const frame = section.frameLocator("iframe");
   await frame.getByRole("heading", { name: "Управление Agent Hub" }).waitFor();
-  await frame.getByText(/embedded-journal/u).waitFor();
-  await frame.getByRole("button", { name: "Освободить блокировку" }).click();
-  await frame.getByRole("button", { name: "Отмена" }).click();
-  await frame.getByRole("button", { name: "Освободить блокировку" }).click();
-  await frame.getByRole("button", { name: "Подтвердить" }).click();
-  await frame.getByText("Исходная блокировка снята.").waitFor();
+  await frame.getByRole("region", { name: "Запуск ветки" }).waitFor();
+  assert.equal(await frame.locator("main > *").count(), 2);
+  await frame.getByRole("button", { name: "Запустить ветку после ходов" }).waitFor();
   await section.locator("summary").click();
   await section.locator("summary").click();
   await frame.getByRole("heading", { name: "Управление Agent Hub" }).waitFor();
