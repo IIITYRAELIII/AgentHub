@@ -4,11 +4,10 @@ import os from "node:os";
 import path from "node:path";
 
 import { captureProcess } from "../../infrastructure/process/process-capture.mjs";
-import { DEFAULT_DASHBOT_TRIAGE_MODEL, TELEGRAM_BUNDLE_TRIAGE_INSTRUCTIONS } from "../../domain/task-board-task.mjs";
+import { DASHBOT_THREAD_META_KEY, DEFAULT_DASHBOT_TRIAGE_MODEL, TELEGRAM_BUNDLE_TRIAGE_INSTRUCTIONS } from "../../domain/task-board-task.mjs";
 import { resolveCodexExecutable } from "./codex-invocation.mjs";
 
 const DASHBOT_STREAM_META_KEY = "task_board.spark_stream_id";
-const DASHBOT_THREAD_META_KEY = "task_board.spark_thread_id";
 const DASHBOT_STREAM_NAME = "DashBot";
 
 const OUTPUT_SCHEMA = Object.freeze({
@@ -161,7 +160,9 @@ export class CodexSparkTaskClassifier {
       const executable = await this.resolveExecutable({ requested: this.requestedExecutable });
       await writeFile(promptFile, taskClassifierPrompt(input), { encoding: "utf8", mode: 0o600 });
       promptInput = await open(promptFile, "r");
-      const threadId = this.#threadId();
+      const expectedStoredThreadId = String(this.workspaceCatalog?.meta(DASHBOT_THREAD_META_KEY) ?? "").trim();
+      const expectedThread = this.#thread(expectedStoredThreadId);
+      const threadId = expectedThread?.threadId;
       resumed = Boolean(threadId);
       const commonArgs = [
         "--ignore-user-config",
@@ -204,7 +205,12 @@ export class CodexSparkTaskClassifier {
       const completedThreadId = parseTaskClassifierThreadId(result.stdout) ?? threadId;
       if (!completedThreadId) throw new Error("Codex DashBot не вернул идентификатор Thread");
       if (threadId && threadId !== completedThreadId) throw new Error("Codex DashBot вернул другой Thread");
-      await this.#bindThread(completedThreadId);
+      if (this.workspaceCatalog && this.streamId) {
+        await this.workspaceCatalog.commitDashBotThread({
+          streamId: this.streamId, threadId: completedThreadId, projectRoot: this.projectRoot,
+          expectedThread, expectedStoredThreadId,
+        });
+      }
       const classification = parseTaskClassifierResult(await readFile(outputFile, "utf8"));
       outcome = "succeeded";
       return classification;
@@ -223,27 +229,13 @@ export class CodexSparkTaskClassifier {
     }
   }
 
-  #threadId() {
+  #thread(stored) {
     if (!this.workspaceCatalog || !this.streamId) return null;
-    const stored = String(this.workspaceCatalog.meta(DASHBOT_THREAD_META_KEY) ?? "").trim();
     const storedBinding = stored
-      ? this.workspaceCatalog.resolveThread({ provider: "codex", threadId: stored })
+      ? this.workspaceCatalog.thread({ provider: "codex", threadId: stored })
       : null;
-    if (storedBinding?.streamId === this.streamId) return stored;
+    if (storedBinding?.streamId === this.streamId && storedBinding.detachedAtMs == null) return storedBinding;
     const active = this.workspaceCatalog.activeThread(this.streamId);
-    return active?.provider === "codex" ? active.threadId : null;
-  }
-
-  async #bindThread(threadId) {
-    if (!this.workspaceCatalog || !this.streamId) return;
-    await this.workspaceCatalog.rebindThread(
-      { provider: "codex", threadId },
-      {
-        streamId: this.streamId,
-        projectRoot: this.projectRoot,
-        source: "created",
-      },
-    );
-    await this.workspaceCatalog.setMeta(DASHBOT_THREAD_META_KEY, threadId);
+    return active?.provider === "codex" ? active : null;
   }
 }

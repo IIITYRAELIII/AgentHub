@@ -440,6 +440,48 @@ test("shared Dashboard bot preserves retry guidance from a capacity response", a
   });
 });
 
+test("DashBot keeps the longest server cooldown across chunks, attachments and commands", async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub644-retry-after-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const secretFile = path.join(directory, "secret");
+  await writeFile(secretFile, "s".repeat(64));
+  const first = "018f6c86-3f34-7a31-8f27-16f5b96cca01";
+  const second = "018f6c86-3f34-7a31-8f27-16f5b96cca02";
+  const third = "018f6c86-3f34-7a31-8f27-16f5b96cca03";
+  const transport = attachmentChunkTransport(Buffer.alloc(32 * 1024, 17), { id: first });
+  const command = (suffix, attachments) => ({
+    id: `018f6c86-3f34-7a31-8f27-16f5b96ccb0${suffix}`, userId: "42", action: "board-task-ingest",
+    params: { text: "Synthetic only", sourceKey: `shared-dashboard:${suffix}`,
+      attachments: attachments.map(id => `remote-attachment:${id}`) },
+  });
+  let commands;
+  const client = new SharedDashboardBotClient({
+    publicUrl: "https://hub.example.test", hubId: "018f6c86-3f34-7a31-8f27-16f5b96ccc01", secretFile,
+    attachmentDirectory: path.join(directory, "attachments"),
+    handler: () => assert.fail("a failed attachment cannot be acknowledged"),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/dashboard-bot/pull")) return Response.json({ commands });
+      assert.ok(url.endsWith("/attachment/pull"), url);
+      const request = JSON.parse(init.body);
+      if (request.id === first && request.mode === "manifest") return transport(request);
+      if (request.id === first && request.index === 0) {
+        throw Object.assign(new Error("synthetic transport timeout"), { name: "TimeoutError" });
+      }
+      const cooldown = request.id === first ? 60 : request.id === second ? 90 : 120;
+      return Response.json({}, { status: 503, headers: { "Retry-After": String(cooldown) } });
+    },
+  });
+  context.after(() => client.close());
+  for (const [selection, expectedMs] of [
+    [[command("1", [first])], 60_000],
+    [[command("1", [first, second])], 90_000],
+    [[command("1", [first, second]), command("2", [third])], 120_000],
+  ]) {
+    commands = selection;
+    await assert.rejects(client.poll(), { status: 503, retryAfterMs: expectedMs });
+  }
+});
+
 test("shared Dashboard bot uses immediate drain and waits on the wake channel", async (context) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-shared-bot-idle-"));
   context.after(() => rm(directory, { recursive: true, force: true }));

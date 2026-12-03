@@ -13,7 +13,7 @@ const WORKSPACE_MUTATIONS = new Set([
   "checkpointClaimCustody",
   "mergeWorkspaces", "createWorkspaceFromStream", "createStream", "renameStream",
   "archiveStream", "updateStreamSettings", "updateStreamDeveloperRules", "moveStream",
-  "moveStreamToStart", "reorderStream", "moveStreamOrdered", "bindThread", "rebindThread",
+  "moveStreamToStart", "reorderStream", "moveStreamOrdered", "bindThread", "rebindThread", "commitDashBotThread",
   "assignUnknownThread", "assignCatalogEntries", "moveThreadToNewStream", "setMeta",
   "deleteMeta", "completeThreadNaming",
 ]);

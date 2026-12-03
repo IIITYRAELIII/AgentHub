@@ -10,7 +10,7 @@ import { McpAdmissionContentionError } from "../../domain/mcp-admission-contenti
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
 import { readClaimCustodyFence, readClaimCustodySuccessor, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodyNamespaces, claimCustodyTaskSnapshot, assertNoPendingClaimCustodyWriters } from "./claim-custody-fence.mjs";
-import { claimAdmissionNoEffectEvidence } from "../../domain/task-board-task.mjs";
+import { claimAdmissionNoEffectEvidence, DASHBOT_THREAD_META_KEY } from "../../domain/task-board-task.mjs";
 import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 
 import { normalizeInterstreamOrigin } from "../../domain/interstream-message.mjs";
@@ -2116,6 +2116,29 @@ export class WorkspaceCatalogStore {
 
   rebindThread(value, { streamId, projectRoot = "", source = "migration", position = null } = {}) {
     return this.#transaction(() => this.#rebindThread(value, { streamId, projectRoot, source, position }));
+  }
+
+  commitDashBotThread({ streamId, threadId, projectRoot, expectedThread, expectedStoredThreadId }) {
+    return this.#transaction(() => {
+      const stream = this.stream(streamId);
+      const identity = { provider: "codex", threadId };
+      const current = this.thread(identity);
+      const stored = String(this.meta(DASHBOT_THREAD_META_KEY) ?? "").trim();
+      const changed = () => new Error("DashBot Thread binding changed during classification");
+      if (!stream || stream.archivedAtMs != null || this.workspace(stream.workspaceId)?.archivedAtMs != null
+          || stored !== expectedStoredThreadId) throw changed();
+      if (expectedThread) {
+        if (!current || current.streamId !== streamId || current.detachedAtMs != null
+            || current.threadId !== expectedThread.threadId || current.position !== expectedThread.position
+            || current.linkedAtMs !== expectedThread.linkedAtMs || current.updatedAtMs !== expectedThread.updatedAtMs) {
+          throw changed();
+        }
+      } else {
+        if (current || this.activeThread(streamId)?.provider === "codex") throw changed();
+        this.#bindThread({ ...identity, streamId, projectRoot, source: "created" });
+      }
+      if (stored !== threadId) this.setMeta(DASHBOT_THREAD_META_KEY, threadId);
+    });
   }
 
   #rebindThread(value, { streamId, projectRoot, source, position }) {

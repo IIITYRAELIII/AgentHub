@@ -75,6 +75,8 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
   assert.deepEqual(catalog.stream(voice.id).settings, voice.settings);
   const calls = [];
   const traces = [];
+  const pending = Promise.withResolvers();
+  const transferred = Promise.withResolvers();
   const classifier = new CodexSparkTaskClassifier({
     model: stream.settings.model,
     projectRoot: "D:/Workspace",
@@ -84,6 +86,10 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
     resolveExecutable: async () => "codex",
     runProcess: async (_command, args) => {
       calls.push(args);
+      if (calls.length === 3) {
+        pending.resolve();
+        await transferred.promise;
+      }
       const outputFile = args[args.indexOf("--output-last-message") + 1];
       await writeFile(outputFile, JSON.stringify({
         title: "Посмотреть «Дюну»",
@@ -122,6 +128,16 @@ test("Luna Task classifier migrates only DashBot and resumes its existing Thread
   const streams = catalog.hierarchy().find((workspace) => workspace.name === "Other").streams;
   assert.deepEqual(streams.map((item) => item.name), ["DashBot", "DashBot-Terra"]);
   assert.deepEqual(streams.map((item) => item.ordinal), [1, 2]);
+
+  const receiver = catalog.createStream({ workspaceId: other.id, name: "Separate" });
+  const running = classifier.classify({ text: "дюна 3", workspaces: [], commandId: "third-bundle-id" });
+  await pending.promise;
+  const identity = { provider: "codex", threadId: "thread-dashbot" };
+  catalog.rebindThread(identity, { streamId: receiver.id });
+  transferred.resolve();
+  await assert.rejects(running, /Thread binding changed/u);
+  assert.equal(catalog.resolveThread(identity).streamId, receiver.id);
+  assert.equal(traces.at(-1).outcome, "failed");
 });
 
 test("Spark Task classifier extracts the persisted Thread from Codex JSONL", () => {

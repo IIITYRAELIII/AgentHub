@@ -1,6 +1,7 @@
 import { mcpArgumentsHash } from "./mcp-arguments-hash.mjs";
 
 export const DEFAULT_DASHBOT_TRIAGE_MODEL = "gpt-6-luna";
+export const DASHBOT_THREAD_META_KEY = "task_board.spark_thread_id";
 export const TASK_BUCKETS = Object.freeze(["backlog", "workspace", "notes"]);
 export const TASK_STATUSES = Object.freeze(["open", "started", "done"]);
 export const TASK_WORKFLOW_STATUSES = Object.freeze([

@@ -74,19 +74,35 @@ function persistentRetryableError(error, description) {
   return wrapped;
 }
 
+function preferredRetryError(first, next) {
+  if (!first) return next;
+  const firstDelay = first.retryAfterMs ?? 0;
+  const nextDelay = next?.retryAfterMs ?? 0;
+  if (nextDelay > firstDelay || (nextDelay === 0 && firstDelay === 0 && next?.status === 429 && first.status !== 429)) return next;
+  return first;
+}
+
+function settledRetryError(settled) {
+  return settled.reduce((error, result) => result.status === "rejected"
+    ? preferredRetryError(error, result.reason)
+    : error, null);
+}
+
 // Одна попытка опроса. Первый отказ фиксируется один раз и останавливает
 // планирование новых команд во всех полосах, не трогая уже начатые: у них
-// остаются собственные дедлайны, а повтор выполняет следующий опрос.
+// остаются собственные дедлайны. Ограничения сервера учитываются после drain.
 function pollAttempt() {
   let failed = false;
   let error;
   return {
     get failed() { return failed; },
     get error() { return error; },
+    retry(cause) {
+      error = preferredRetryError(error, cause);
+    },
     fail(cause) {
-      if (failed) return;
+      error = failed ? preferredRetryError(error, cause) : preferredRetryError(cause, error);
       failed = true;
-      error = cause;
     },
   };
 }
@@ -539,7 +555,7 @@ export class SharedDashboardBotClient {
     const bodies = new Array(descriptors.length);
     let nextIndex = 0;
     let failed = false;
-    let firstError;
+    let retryError;
     const workers = Array.from(
       { length: Math.min(ATTACHMENT_CHUNK_CONCURRENCY, descriptors.length) },
       async () => {
@@ -555,17 +571,16 @@ export class SharedDashboardBotClient {
               manifest,
             });
           } catch (error) {
-            if (!failed) firstError = error;
             failed = true;
-            throw error;
+            retryError = preferredRetryError(retryError, error);
           }
         }
       },
     );
     // A retry must not outlive this attempt's downloads. Started requests keep
     // their existing deadlines; no further chunks are scheduled after failure.
-    await Promise.allSettled(workers);
-    if (failed) throw firstError;
+    await Promise.all(workers);
+    if (failed) throw retryError;
     return bodies;
   }
 
@@ -706,12 +721,12 @@ export class SharedDashboardBotClient {
     const attachments = downloads
       .filter((result) => result.status === "fulfilled")
       .map((result) => result.value);
-    const failed = downloads.find((result) => result.status === "rejected");
-    if (failed) {
+    const error = settledRetryError(downloads);
+    if (error) {
       // Finalized command-owned files are verified again against the same remote
       // manifest on retry. They may already belong to a durable intake whose
       // result reply was lost. Sibling failure cannot own their deletion.
-      throw failed.reason;
+      throw error;
     }
     return { ...command, params: { ...command.params, attachments } };
   }
@@ -760,19 +775,18 @@ export class SharedDashboardBotClient {
 
   async #handleCommandLane(commands, attempt) {
     let handled = 0;
-    let retryError = null;
     for (const command of commands) {
       if (attempt.failed) break;
       try {
         const result = await this.#handleCommand(command);
         handled += result.handled;
-        retryError ??= result.retryError;
+        if (result.retryError) attempt.retry(result.retryError);
       } catch (error) {
         attempt.fail(error);
         throw error;
       }
     }
-    return { handled, retryError };
+    return handled;
   }
 
   async #handleCommandPool(commands, concurrency, attempt) {
@@ -781,7 +795,6 @@ export class SharedDashboardBotClient {
       { length: Math.min(concurrency, commands.length) },
       async () => {
         let handled = 0;
-        let retryError = null;
         while (!attempt.failed) {
           const index = nextIndex;
           nextIndex += 1;
@@ -789,25 +802,20 @@ export class SharedDashboardBotClient {
           try {
             const result = await this.#handleCommand(commands[index]);
             handled += result.handled;
-            retryError ??= result.retryError;
+            if (result.retryError) attempt.retry(result.retryError);
           } catch (error) {
             attempt.fail(error);
             throw error;
           }
         }
-        return { handled, retryError };
+        return handled;
       },
     );
     // Отклонённый пул не должен пережить свою попытку: начатые команды
     // дорабатывают со своими дедлайнами, новые после отказа не планируются.
     const settled = await Promise.allSettled(workers);
-    const rejected = settled.find((entry) => entry.status === "rejected");
     if (attempt.failed) throw attempt.error;
-    if (rejected) throw rejected.reason;
-    return settled.reduce((total, entry) => ({
-      handled: total.handled + entry.value.handled,
-      retryError: total.retryError ?? entry.value.retryError,
-    }), { handled: 0, retryError: null });
+    return settled.reduce((total, entry) => total + entry.value, 0);
   }
 
   async poll() {
@@ -838,17 +846,8 @@ export class SharedDashboardBotClient {
       // Обе полосы дорабатывают внутри этой попытки: ни одна не продолжает
       // слать запросы после того, как опрос уже отклонён.
       const settled = await Promise.allSettled(lanes);
-      const rejected = settled.find((entry) => entry.status === "rejected");
-      if (attempt.failed) throw attempt.error;
-      if (rejected) throw rejected.reason;
-      let handled = 0;
-      let retryError = null;
-      for (const entry of settled) {
-        handled += entry.value.handled;
-        retryError ??= entry.value.retryError;
-      }
-      if (retryError) throw retryError;
-      return handled;
+      if (attempt.error) throw attempt.error;
+      return settled.reduce((total, entry) => total + entry.value, 0);
     } finally {
       if (this.#abortController === abortController) this.#abortController = null;
     }

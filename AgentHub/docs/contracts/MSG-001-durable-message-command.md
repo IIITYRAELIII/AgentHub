@@ -500,7 +500,9 @@ descriptor may trigger one immediate suffix request after positive byte
 progress. Further failure yields to the original relay lease. The client
 honors `Retry-After` and probes briefly for the leased command even when the wake
 socket stays connected. A command-local body stall does not increase idle poll
-backoff. Verified chunks and partial prefixes are bounded process memory scoped
+backoff. After started downloads settle, the longest observed server cooldown
+governs the next poll across all started chunks, attachments and commands.
+Verified chunks and partial prefixes are bounded process memory scoped
 to the original command, attachment and both hashes. Only the complete hash
 can authorize persistence. Old Workers may return a complete chunk to an
 offset request and the Hub verifies it as a fresh response.
@@ -523,6 +525,9 @@ triage on the same Stream without creating the Task again. A repeated delivery
 does not launch a second model call after completed or failed triage. The owner
 applies results only to the text still claimed for triage. The separate voice
 transcription path retains its own model and completion rules.
+The Workspace catalog commits a new binding or confirms the original binding
+and triage pointer in one write transaction. A late provider completion cannot
+move a Thread that has been reassigned.
 
 A rejected Dashboard poll cannot leave its command workers running into the
 next attempt. The first failure stops assignment in both text and attachment
