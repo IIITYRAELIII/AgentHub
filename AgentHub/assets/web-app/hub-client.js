@@ -4208,23 +4208,25 @@ function mergeHistoryLoadRequest(previous, next) {
 async function extendSettledHistoryToReadingAnchor(id, identity, history, { traceId, signal }) {
   const page = historyPageByTask.get(id);
   if (!page?.recoveryDeferred || history.recoveryDeferred || !sameIdentity(page.identity, identity)
-    || !Number.isSafeInteger(history.start) || history.start < 1 || history.transportTruncated) return history;
+    || !Number.isSafeInteger(history.start) || history.start < 1 || !Number.isSafeInteger(history.end)
+    || !Array.isArray(history.items) || history.items.length !== history.end - history.start) return history;
   const anchorId = agentHub.currentChatReadingAnchor(id);
   const anchor = anchorId && historyWindowByTask.get(id)?.find(message => message.id === anchorId);
   if (!anchor?.turnId) return history;
   const isAnchorTurn = item => item.id === anchor.turnId
     && (item.provider ?? identity.provider) === anchor.provider
     && (item.threadId ?? identity.threadId) === anchor.threadId;
-  if (!Array.isArray(history.items) || history.items.some(isAnchorTurn)) return history;
+  if (history.items.some(isAnchorTurn)) return history;
 
   // Recovery moved the window past the reader. Read the adjacent canonical
   // range before swapping pages so the render can keep its existing anchor.
+  // The byte budget can shorten text without invalidating either range.
   const settled = await settleOptionalRead(() => backgroundHttpScheduler.run(() =>
     control("task-history", {
       ...identity, before: history.start, limit: 30, clientTraceId: traceId,
     }, { signal })));
   const older = settled.value;
-  if (!historyMatchesIdentity(older, identity) || older.transportTruncated
+  if (!historyMatchesIdentity(older, identity)
     || historyPageByTask.get(id) !== page || older.total !== history.total
     || older.end !== history.start || !Number.isSafeInteger(older.start) || older.start < 0
     || !Array.isArray(older.items)
@@ -4233,6 +4235,7 @@ async function extendSettledHistoryToReadingAnchor(id, identity, history, { trac
   if (anchorIndex < 0) return history;
   const start = older.start + anchorIndex;
   return { ...history, start, nextBefore: start || null,
+    ...(older.transportTruncated ? { transportTruncated: true } : {}),
     items: [...older.items.slice(anchorIndex), ...history.items] };
 }
 
