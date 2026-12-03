@@ -18,6 +18,51 @@ import { normalizedNativeResolutionReview, nativeResolutionReviewDeclaration } f
 // publication or ref-promotion authority. The application retains those leases.
 export const NATIVE_RELEASE_POLICY = "main-selected-git-merge-v1";
 const ROOT_CHANGELOG = "CHANGELOG.md";
+const compositionObjectBudget = 8 * 1024 * 1024;
+const compositionObjectOid = /^[a-f0-9]{40}$/u;
+const compositionProjectionWrites = new Set([
+  ["hash-object", "-w", "--stdin"],
+  ["hash-object", "-t", "commit", "-w", "--stdin"],
+  ["mktree", "-z"],
+].map(args => JSON.stringify(args)));
+const compositionObjectReaders = new WeakSet();
+
+// Each verifier owns one bounded cache for its Git object database.
+// The exact selection, conflict replay and mutable authority are still
+// checked by their existing owners on every invocation.
+export function withCompositionObjects(git) {
+  if (compositionObjectReaders.has(git)) return git;
+  const answers = new Map();
+  let retainedBytes = 0;
+  const cached = async (args, options) => {
+    const [command, kind, object] = args;
+    const optionCount = Object.keys(options ?? {}).length;
+    const objectRead = args.length === 3 && compositionObjectOid.test(object ?? "")
+      && (command === "cat-file" && kind === "blob" || command === "ls-tree" && kind === "-z");
+    const writeKey = optionCount === 1 && typeof options.input === "string" ? JSON.stringify(args) : null;
+    const projectionWrite = compositionProjectionWrites.has(writeKey);
+    if (!(objectRead && optionCount === 1 && options.rawOutput === true || projectionWrite)) {
+      return git(args, options);
+    }
+    const key = projectionWrite ? writeKey + "\0" + options.input : command + ":" + object;
+    const saved = answers.get(key);
+    if (saved !== undefined) return Buffer.isBuffer(saved) ? Buffer.from(saved) : saved;
+    const result = await git(args, options);
+    const reusable = projectionWrite
+      ? typeof result === "string" && compositionObjectOid.test(result)
+      : Buffer.isBuffer(result);
+    if (reusable) {
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(result);
+      if (retainedBytes + bytes <= compositionObjectBudget) {
+        answers.set(key, Buffer.isBuffer(result) ? Buffer.from(result) : result);
+        retainedBytes += bytes;
+      }
+    }
+    return result;
+  };
+  compositionObjectReaders.add(cached);
+  return cached;
+}
 
 function ownsTaskMerge(identity) {
   return identity?.policy === NATIVE_RELEASE_POLICY || identity?.policy === "native-dev-merge-v1";
@@ -357,6 +402,7 @@ export async function readReviewedIntegrateMain({ git, integrateGit = git, task,
 
 export async function assertNativeTaskHistories({ git, baseCommit, tasks, historyAuthority = null,
   testRepositoryRoot = null, onVerified = null }) {
+  if (tasks.length > 1) git = withCompositionObjects(git);
   const evidence = onVerified ? [] : null;
   const histories = [];
   const ancestry = new Map();
@@ -1529,6 +1575,7 @@ export async function assertNativeMergeGraph({ git, baseCommit, tasks, merges, h
 export async function assertNativeMergedResults({ git, baseCommit, tasks, merges, head, tree,
   identity, manualCompatibilityReview = null, verifyManualReview = null, root = null, retainedContent = null,
   readAcceptedResolution = null, acceptedResolutionGit = git }) {
+  if (identity?.policy === NATIVE_RELEASE_POLICY && tasks.length > 1) git = withCompositionObjects(git);
   const resolutions = await assertNativeMergeGraph({ git, baseCommit, tasks, merges, head, tree, identity,
     readAcceptedResolution, acceptedResolutionGit });
   await assertSelectedContent({ git, baseCommit, tasks, head, tree, resolutions, identity, merges,
@@ -1568,16 +1615,8 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
   // Only this retained proof may reuse immutable Git answers. Promotion and
   // other invocations read their own authority and use the original Git owner.
   const ancestry = new Map();
-  const immutableReads = new Map();
-  const projectionWrites = new Map();
-  const projectionWriteCommands = new Set([
-    ["hash-object", "-w", "--stdin"],
-    ["hash-object", "-t", "commit", "-w", "--stdin"],
-    ["mktree", "-z"],
-  ].map(args => JSON.stringify(args)));
-  let retainedBytes = 0;
   const exactOid = value => /^[a-f0-9]{40}$/u.test(value);
-  const proofGit = async (args, options) => {
+  const proofGit = withCompositionObjects(async (args, options) => {
     const [command, kind, object, descendant] = args;
     if (command === "merge-base" && kind === "--is-ancestor" && args.length === 4
         && exactOid(object) && exactOid(descendant) && options === undefined) {
@@ -1595,36 +1634,8 @@ export async function assertRetainedReleasePathDelta({ git, tasks, head, tree, c
       throw failure("Retained Git object is not an ancestor");
     }
 
-    // Repeat projection writes within this proof emit the same immutable object
-    // in the same Git database. Keep exact input bytes and never reuse failures.
-    if (typeof options?.input === "string" && Object.keys(options).length === 1) {
-      const key = JSON.stringify(args);
-      if (projectionWriteCommands.has(key)) {
-        const inputKey = key + "\0" + options.input;
-        const cached = projectionWrites.get(inputKey);
-        if (cached !== undefined) return cached;
-        const result = await git(args, options);
-        const bytes = Buffer.byteLength(inputKey);
-        if (typeof result === "string" && exactOid(result) && retainedBytes + bytes <= 8 * 1024 * 1024) {
-          projectionWrites.set(inputKey, result);
-          retainedBytes += bytes;
-        }
-        return result;
-      }
-    }
-
-    const objectRead = args.length === 3 && exactOid(object)
-      && (command === "cat-file" && kind === "blob" || command === "ls-tree" && kind === "-z");
-    if (!objectRead || options?.rawOutput !== true || Object.keys(options).length !== 1) return git(args, options);
-    const key = command + ":" + object;
-    if (immutableReads.has(key)) return Buffer.from(immutableReads.get(key));
-    const result = await git(args, options);
-    if (Buffer.isBuffer(result) && retainedBytes + result.length <= 8 * 1024 * 1024) {
-      immutableReads.set(key, Buffer.from(result));
-      retainedBytes += result.length;
-    }
-    return result;
-  };
+    return git(args, options);
+  });
   const identity = { policy: NATIVE_RELEASE_POLICY, baseCommit: head, tasks, retainedContentBase: contentBase };
   const merges = tasks.map(({ taskId, resultCommit }) => ({ taskId, resultCommit, commit: head, contained: true }));
   await assertSelectedContent({ git: proofGit, baseCommit: head, tasks, head, tree, resolutions: [],
@@ -1815,7 +1826,8 @@ export async function mergeSelectedResults({
     await verifyNativeObjects({ repository, identityHash, storage: state.objectStorage,
       inputs: [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])] });
   }
-  const git = (args, options) => gitAt(repository, args, options);
+  const invokeGit = (args, options) => gitAt(repository, args, options);
+  const git = identity.policy === NATIVE_RELEASE_POLICY && tasks.length > 1 ? withCompositionObjects(invokeGit) : invokeGit;
   const keepChangelog = state.keepTaskChangelog === true && ownsTaskMerge(identity);
   const projections = new Map();
   const projectionFor = result => {
@@ -1945,17 +1957,19 @@ export async function mergeSelectedResults({
   let prefix = baseCommit;
   const resolutions = [];
   const adopted = adoptedPrefixProof?.mergesHash === taskGitIdentityHash(state.merges) ? adoptedPrefixProof : null;
-  for (const [index, step] of state.merges.entries()) {
-    if (step.taskId !== tasks[index].taskId || step.resultCommit !== tasks[index].resultCommit) {
-      throw failure("Native merge journal selection changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  await measureTaskOperation("native:merge-journal-proof", async () => {
+    for (const [index, step] of state.merges.entries()) {
+      if (step.taskId !== tasks[index].taskId || step.resultCommit !== tasks[index].resultCommit) {
+        throw failure("Native merge journal selection changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+      }
+      const resolution = adopted ? adopted.resolutions[index] : await verifyStep(prefix, step.resultCommit, step.commit,
+        { storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
+          keepChangelog: keepChangelog || ownsTaskMerge(identity) && step.keptChangelog === true });
+      if (resolution) resolutions.push(resolution);
+      prefix = step.commit;
     }
-    const resolution = adopted ? adopted.resolutions[index] : await verifyStep(prefix, step.resultCommit, step.commit,
-      { taskId: step.taskId, storedBinding: step.resolution?.binding ?? step.reviewedResolution?.binding,
-        keepChangelog: keepChangelog || ownsTaskMerge(identity) && step.keptChangelog === true });
-    if (resolution) resolutions.push(resolution);
-    prefix = step.commit;
-  }
-  if (prefix !== state.head) throw failure("Native merge journal prefix changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+    if (prefix !== state.head) throw failure("Native merge journal prefix changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+  });
   while (state.next < tasks.length) {
     const task = tasks[state.next];
     const mergeInput = await taskSourceMergeInput(git, state.head, task.resultCommit, await projectionFor(task.resultCommit));

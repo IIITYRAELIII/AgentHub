@@ -1774,6 +1774,54 @@ async function activateCommonPreRelease(f, requestId) {
   assert.equal(result.phase, "succeeded");
 }
 
+test("ordinary Accept rechecks a retained migration pin before Task CAS", async t => {
+  const f = await fixture(t, { maintenance: true, isolatePublication: true });
+  const stateFile = publicationStateFile(f.environment);
+  await mkdir(path.dirname(stateFile), { recursive: true });
+  await writeFile(stateFile, JSON.stringify({ ...f.publication, generationId: "retained-migration" }), { flag: "wx" });
+  const accept = (task, operationId) => f.lifecycle.updateWorkflowStatus({
+    taskId: task.id, status: "awaiting_implementation", operationId,
+  });
+  const first = await f.testedTask("First", "shared.txt", "retained\n");
+  await accept(first, "accept-before-migration");
+  await activateCommonPreRelease(f, "retained-migration");
+  const before = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  const manifest = JSON.parse(await readFile(before.manifestFile, "utf8"));
+  assert.equal(manifest.retainedReleasePaths, undefined);
+  const { retainedRef, head: migrationHead } = manifest.worktreeMigration;
+  const checkpoint = await readFile(before.checkpointFile);
+  const result = task => f.taskBoard.task(task.id).gitReferences[0].resultCommit;
+  const next = await f.testedTask("Next", "shared.txt", "retained\nnew edit\n",
+    root => git(root, "merge", "--ff-only", result(first)));
+
+  const prepare = f.releaseGitWorkspaces.prepareCandidate.bind(f.releaseGitWorkspaces);
+  let promoted = false;
+  let commitPrepared;
+  const moveMigrationPin = async (prepared, ...args) => {
+    assert.equal(await git(before.releaseRoot, "rev-parse", "PreRelease"), prepared.preReleaseHead);
+    promoted = true;
+    await git(before.releaseRoot, "update-ref", retainedRef, result(next), migrationHead);
+    try { return await commitPrepared(prepared, ...args); }
+    finally { await git(before.releaseRoot, "update-ref", retainedRef, migrationHead, result(next)); }
+  };
+  f.releaseGitWorkspaces.prepareCandidate = input => {
+    if (input.commitPrepared === moveMigrationPin) return prepare(input);
+    commitPrepared = input.commitPrepared;
+    return prepare({ ...input, commitPrepared: moveMigrationPin });
+  };
+  await assert.rejects(accept(next, "accept-with-moved-migration"), /Migrated PreRelease pin changed/u);
+  assert.equal(promoted, true);
+  assert.equal(f.taskBoard.task(next.id).workflowStatus, "testing");
+  assert.equal(await git(before.releaseRoot, "rev-parse", "PreRelease"), before.preReleaseHead);
+  assert.deepEqual(await readFile(before.checkpointFile), checkpoint);
+
+  f.releaseGitWorkspaces.prepareCandidate = prepare;
+  await accept(next, "accept-after-restoring-migration");
+  const after = await f.releaseGitWorkspaces.frozenCandidate(f.primary);
+  assert.deepEqual(after.manifest.tasks.map(task => task.resultCommit).sort(), [result(first), result(next)].sort());
+  assert.equal(await git(after.releaseRoot, "show", "PreRelease:shared.txt"), "retained\nnew edit");
+});
+
 test("ordinary Accept uses the committed Integrate result with a different Task tip and detached primary", async t => {
   const timings = [];
   const f = await fixture(t, { maintenance: true, isolatePublication: true, recordTiming: event => timings.push(event) });
