@@ -362,11 +362,15 @@ const promptTemplatesReload = document.querySelector("[data-prompt-templates-rel
 const settingsGlobalQuickMessagesCount = document.querySelector("[data-settings-global-quick-messages-count]");
 const bugReportToggle = document.querySelector("[data-bug-report-toggle]");
 const bugReportForm = document.querySelector("[data-bug-report-form]");
+const bugReportTitle = document.querySelector("[data-bug-report-title]");
 const bugReportText = document.querySelector("[data-bug-report-text]");
-const bugReportFiles = document.querySelector("[data-bug-report-files]");
-const bugReportAttach = document.querySelector("[data-bug-report-attach]");
-const bugReportScreenshots = document.querySelector("[data-bug-report-screenshots]");
+const bugReportAccount = document.querySelector("[data-bug-report-account]");
+const bugReportLogin = document.querySelector("[data-bug-report-login]");
 const bugReportSubmit = document.querySelector("[data-bug-report-submit]");
+const bugReportAttachmentsBox = document.querySelector("[data-bug-report-attachments]");
+const bugReportFileInput = document.querySelector("[data-bug-report-file-input]");
+const bugReportAttach = document.querySelector("[data-bug-report-attach]");
+const bugReportAttachmentHint = document.querySelector("[data-bug-report-attachment-hint]");
 const bugReportStatus = document.querySelector("[data-bug-report-status]");
 const bugReportFlow = window.AgentHubBugReportFlow;
 const telegramFullscreenButton = document.querySelector("[data-telegram-fullscreen]");
@@ -4617,27 +4621,6 @@ function renderStreamTabs() {
   const ordered = orderedWorkspaceStreams(streams, workspaceId);
   const pinnedIds = window.AgentHubStreamTabs.pinnedWorkspaceStreamIds(state.selection, workspaceId);
   const open = new Set(state.openStreamsByWorkspace.get(workspaceId) ?? []);
-  const orderIsManual = streamOrderMode === "manual";
-  const orderToggleTitle = orderIsManual
-    ? "Ручной порядок. Переключить на порядок по последней активности."
-    : "История активности. Переключить на ручной порядок.";
-  const orderToggle = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-order-toggle",
-    "data-action": "stream-order-toggle",
-    "data-order-mode": streamOrderMode,
-    title: orderToggleTitle,
-    "aria-label": orderToggleTitle,
-    hidden: window.AgentHubStreamTabs.streamCardSettingsAvailable({
-      isWide: typeof window.matchMedia !== "function"
-        || window.matchMedia("(min-width: 860px)").matches,
-      surface: root.dataset.surface,
-    }),
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(
-    document,
-    orderIsManual ? "arrows-down-up" : "clock-counter-clockwise",
-    `stream-order-icon stream-order-icon-${streamOrderMode}`,
-  )]);
   const createTab = el("button", {
     type: "button",
     class: "stream-tab-utility stream-tab-create",
@@ -4725,7 +4708,7 @@ function renderStreamTabs() {
       button,
     ]);
   });
-  const leftControls = el("span", { class: "stream-tabs-controls" }, [orderToggle, createTab]);
+  const leftControls = el("span", { class: "stream-tabs-controls" }, [createTab]);
   const track = el("span", { class: "stream-tabs-track", "data-stream-tabs-track": "" }, groups);
   const overflowButton = el("button", {
     type: "button",
@@ -10506,7 +10489,7 @@ function observeAttachmentThumbnail(node, item) {
   else window.queueMicrotask(load);
 }
 
-function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
+function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, removable = true }) {
   const strip = el("div", { class: "attachment-strip" });
   const gallery = resourceInteractions.imageGallery(items);
   items.forEach((item, index) => {
@@ -10602,7 +10585,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
       });
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
-    if (!readOnly) {
+    if (!readOnly && removable) {
       thumb.append(el("button", {
         type: "button", class: "attachment-remove", "data-attachment-index": index,
         title: "Удалить вложение", "aria-label": "Удалить вложение", text: "×",
@@ -11605,7 +11588,7 @@ function prepareForRuntimeReload() {
     drafts: drafts.values(),
     modalOpen,
     requestPending: pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
-    bugReportAttachments,
+    bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim() || bugReportAttachments.length),
     bugReportSending,
   })) return false;
   return true;
@@ -11688,95 +11671,127 @@ function openPanel() {
   });
 }
 
-let bugReportAttachments = [];
 let bugReportSending = false;
+let bugReportReceipt = null;
+const unconfirmedBugReports = new Map();
+const bugReportAttachments = [];
+const BUG_REPORT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 
-function setBugReportStatus(message = "", state = "") {
-  if (!bugReportStatus) return;
-  bugReportStatus.textContent = message;
-  if (state) bugReportStatus.dataset.state = state;
-  else delete bugReportStatus.dataset.state;
+function renderBugReportAttachments() {
+  if (!bugReportAttachmentsBox) return;
+  bugReportAttachmentsBox.hidden = bugReportAttachments.length === 0;
+  if (bugReportAttachmentHint) bugReportAttachmentHint.hidden = bugReportAttachmentsBox.hidden;
+  bugReportAttachmentsBox.replaceChildren(...(bugReportAttachments.length
+    ? [renderAttachmentStrip(bugReportAttachments, { readOnly: false, removable: !bugReportSending })]
+    : []));
 }
 
-function setBugReportSending(value) {
-  bugReportSending = Boolean(value);
-  if (bugReportToggle) bugReportToggle.disabled = false;
-  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending;
-  if (bugReportAttach) bugReportAttach.disabled = bugReportSending;
-  if (bugReportText) bugReportText.disabled = bugReportSending;
-  if (bugReportSubmit) bugReportSubmit.textContent = bugReportSending ? "Отправляем…" : "Отправить отчёт";
+function removeBugReportAttachment(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= bugReportAttachments.length) return;
+  const [removed] = bugReportAttachments.splice(index, 1);
+  URL.revokeObjectURL(removed.url);
+  if (removed.prepared) window.AgentHubComposerFiles.settle([removed.prepared]);
+  pruneComposerFiles();
+  renderBugReportAttachments();
+}
+
+function addBugReportAttachments(files) {
+  if (bugReportSending) return;
+  let reason = "";
+  for (const file of files) {
+    if (bugReportAttachments.length === 8) { reason = "Можно приложить не больше 8 файлов."; break; }
+    const metadata = window.AgentHubComposerDraftReconciliation.safeAttachmentMetadata({
+      name: file.name, type: file.type || "application/octet-stream", size: file.size,
+    }, { maxBytes: BUG_REPORT_ATTACHMENT_MAX_BYTES });
+    if (!metadata) {
+      reason = "Проверьте имя и размер файла. Лимит вложения отчёта — 20 МиБ.";
+      continue;
+    }
+    bugReportAttachments.push({ ...metadata, file, url: URL.createObjectURL(file), uploadId: crypto.randomUUID() });
+  }
+  renderBugReportAttachments();
+  if (reason) setBugReportStatus(reason, "error");
+}
+
+bugReportAttach?.addEventListener("click", () => bugReportFileInput?.click());
+bugReportFileInput?.addEventListener("change", () => {
+  addBugReportAttachments(bugReportFileInput.files);
+  bugReportFileInput.value = "";
+});
+bugReportForm?.addEventListener("paste", (event) => {
+  const files = clipboardAttachmentFiles(event.clipboardData);
+  if (!files.length) return;
+  event.preventDefault();
+  addBugReportAttachments(files);
+});
+bugReportAttachmentsBox?.addEventListener("click", (event) => {
+  const remove = event.target.closest("[data-attachment-index]");
+  if (!bugReportSending && remove) removeBugReportAttachment(Number(remove.dataset.attachmentIndex));
+});
+
+function feedbackGitHubAccount() {
+  const github = lastServerPayload?.githubAccount;
+  return github?.status === "connected" && Number.isSafeInteger(github.account?.id) && github.account.id > 0
+    ? github.account : null;
+}
+
+function renderBugReportAccount() {
+  const account = feedbackGitHubAccount();
+  if (bugReportAccount) bugReportAccount.textContent = account
+    ? "Автор в GitHub: " + account.login
+    : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
+  if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
+  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
+}
+
+function setBugReportStatus(message = "", state = "", link = null) {
+  if (!bugReportStatus) return;
+  bugReportStatus.textContent = message;
+  bugReportStatus.hidden = !message && !link;
+  if (state) bugReportStatus.dataset.state = state;
+  else delete bugReportStatus.dataset.state;
+  if (link) {
+    const anchor = el("a", { href: link.url, text: link.label, target: "_blank", rel: "noopener noreferrer" });
+    if (vscodeMode) anchor.addEventListener("click", event => {
+      event.preventDefault();
+      emit("bug-report:open-issue", { href: link.url });
+    });
+    bugReportStatus.append(" ", anchor);
+  }
 }
 
 function applyBugReportFlowState(next) {
-  setBugReportSending(next.sending);
-  setBugReportStatus(next.status, next.statusState);
-  if (bugReportForm) bugReportForm.hidden = next.formHidden;
-  bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
-  if (next.focus) bugReportText?.focus();
-}
-
-function renderBugReportAttachments() {
-  if (!bugReportScreenshots) return;
-  bugReportScreenshots.hidden = bugReportAttachments.length === 0;
-  bugReportScreenshots.replaceChildren(...bugReportAttachments.map((item, index) => {
-    const card = el("div", { class: "bug-report-screenshot attachment-open" }, [
-      el("img", { src: item.dataUrl, alt: item.name || `Скриншот ${index + 1}` }),
-      el("span", { text: item.name || `Скриншот ${index + 1}` }),
-      el("button", {
-        type: "button",
-        class: "attachment-remove",
-        "data-bug-report-remove": index,
-        title: "Удалить скриншот",
-        "aria-label": `Удалить ${item.name || `скриншот ${index + 1}`}`,
-        text: "×",
-      }),
-    ]);
-    card.addEventListener("click", (event) => {
-      if (event.target.closest("[data-bug-report-remove]")) return;
-      openAttachmentViewer({
-        gallery: bugReportAttachments,
-        index,
-        interaction: window.AgentHubCommandTrace.interactionFor(event),
-      });
-    });
-    return card;
-  }));
-}
-
-async function readBugReportFiles(files) {
-  const selected = [...(files ?? [])].filter((file) => file && file.size > 0);
-  const room = Math.max(0, 8 - bugReportAttachments.length);
-  const supported = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]);
-  const accepted = selected.slice(0, room).filter((file) => (
-    supported.has(String(file.type).toLowerCase()) && file.size <= 20 * 1024 * 1024
-  ));
-  const loaded = await Promise.all(accepted.map((file) => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve({
-      name: file.name,
-      type: file.type,
-      size: file.size,
-      dataUrl: String(reader.result),
-    });
-    reader.onerror = () => reject(new Error(`Не удалось прочитать файл «${file.name}»`));
-    reader.readAsDataURL(file);
-  }))).catch((error) => {
-    setBugReportStatus(error.message, "error");
-    return [];
-  });
-  bugReportAttachments = [...bugReportAttachments, ...loaded].slice(0, 8);
+  bugReportSending = next.sending;
+  if (bugReportTitle) bugReportTitle.disabled = next.sending;
+  if (bugReportText) bugReportText.disabled = next.sending;
+  if (bugReportSubmit) bugReportSubmit.textContent = next.sending ? "Публикуем…" : "Опубликовать на GitHub";
+  if (bugReportAttach) bugReportAttach.disabled = next.sending;
   renderBugReportAttachments();
-  if (selected.length > room) setBugReportStatus("Можно приложить не больше восьми скриншотов.", "error");
-  else if (accepted.length !== selected.length) {
-    setBugReportStatus("Поддерживаются изображения до 20 МБ: PNG, JPEG, WebP, GIF или BMP.", "error");
-  } else if (loaded.length) setBugReportStatus();
+  if (bugReportForm) {
+    bugReportForm.hidden = next.formHidden;
+    bugReportForm.setAttribute("aria-busy", String(next.sending));
+  }
+  bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
+  setBugReportStatus(next.status, next.statusState, next.link);
+  renderBugReportAccount();
+  if ((next.focus || next.published) && bugReportStatus?.getClientRects().length) {
+    bugReportStatus.scrollIntoView({ block: "center" });
+    const target = next.published ? bugReportStatus.querySelector("a") : bugReportStatus;
+    target?.focus({ preventScroll: true });
+  }
 }
 
 bugReportToggle?.addEventListener("click", () => {
   const visible = bugReportForm?.hidden !== false;
   if (bugReportForm) bugReportForm.hidden = !visible;
   bugReportToggle.setAttribute("aria-expanded", String(visible));
-  if (visible) bugReportText?.focus();
+  renderBugReportAccount();
+  if (visible) (feedbackGitHubAccount() ? bugReportTitle : bugReportLogin)?.focus();
+});
+bugReportLogin?.addEventListener("click", () => {
+  closePanel();
+  setView("server");
+  githubAccountPanel?.querySelector("button.chip-button")?.focus();
 });
 document.addEventListener("contextmenu", (event) => {
   if (event.defaultPrevented) return;
@@ -11984,40 +11999,34 @@ modalOverlays?.installDismissibleOverlay({
   dialog: workspaceArchiveModal,
   close: closeWorkspaceArchive,
 });
-bugReportAttach?.addEventListener("click", () => bugReportFiles?.click());
-bugReportFiles?.addEventListener("change", () => {
-  void readBugReportFiles(bugReportFiles.files);
-  bugReportFiles.value = "";
-});
-document.addEventListener("paste", (event) => {
-  if (bugReportForm?.hidden !== false || bugReportSending) return;
-  const screenshots = [...(event.clipboardData?.items ?? [])]
-    .filter((item) => item.kind === "file" && String(item.type).toLowerCase().startsWith("image/"))
-    .map((item) => item.getAsFile())
-    .filter(Boolean);
-  if (screenshots.length === 0) return;
-  event.preventDefault();
-  void readBugReportFiles(screenshots);
-});
-bugReportScreenshots?.addEventListener("click", (event) => {
-  const remove = event.target.closest("[data-bug-report-remove]");
-  if (!remove || bugReportSending) return;
-  bugReportAttachments.splice(Number(remove.dataset.bugReportRemove), 1);
-  renderBugReportAttachments();
-});
+function currentBugReportDraft(account) {
+  return {
+    title: String(bugReportTitle?.value ?? "").trim(),
+    text: String(bugReportText?.value ?? "").trim(),
+    accountId: account.id,
+  };
+}
+
 bugReportForm?.addEventListener("submit", (event) => {
   event.preventDefault();
-  const text = String(bugReportText?.value ?? "").trim();
-  if (!text && bugReportAttachments.length === 0) {
-    setBugReportStatus("Введите описание бага или приложите скриншот.", "error");
+  if (bugReportSending) return;
+  const account = feedbackGitHubAccount();
+  if (!account) {
+    renderBugReportAccount();
+    setBugReportStatus("Войдите в GitHub, чтобы опубликовать отчёт.", "error");
     return;
   }
+  const draft = currentBugReportDraft(account);
+  if (!draft.title) {
+    setBugReportStatus("Укажите заголовок.", "error");
+    bugReportTitle?.focus();
+    return;
+  }
+  const key = JSON.stringify([draft.accountId, draft.title, draft.text, bugReportAttachments.map(item => item.uploadId)]);
+  const reportId = unconfirmedBugReports.get(key) ?? bugReportFlow.newReportId();
+  bugReportReceipt = { key, reportId };
   applyBugReportFlowState(bugReportFlow.pending());
-  emit("bug-report:submit", {
-    text,
-    attachments: bugReportAttachments.slice(),
-    reportId: crypto.randomUUID(),
-  });
+  emit("bug-report:submit", { ...draft, reportId, confirmed: true, attachments: [...bugReportAttachments] });
 });
 
 trustedDeviceCreate?.addEventListener("click", () => emit("devices:create"));
@@ -13132,8 +13141,9 @@ async function handleAction(action, trigger, event) {
     case "stream-create":
       emit("stream:new", { workspaceId: trigger.dataset.workspaceId });
       break;
-    case "stream-order-toggle":
-      applyStreamOrderMode(streamOrderMode === "manual" ? "activity" : "manual", { update: true });
+    case "stream-order-mode":
+      if (trigger.dataset.streamOrderMode === streamOrderMode) break;
+      applyStreamOrderMode(trigger.dataset.streamOrderMode, { update: true });
       state.selection.streamOrderMode = streamOrderMode;
       emit("selection:set", { key: "streamOrderMode", value: streamOrderMode });
       break;
@@ -13688,15 +13698,24 @@ const AgentHub = {
   rollbackQueueComposerTransfer(applied) {
     return queueComposerTransfer.rollback(applied);
   },
-  completeBugReport(result = {}) {
-    applyBugReportFlowState(bugReportFlow.complete(result));
-    if (result.error) {
-      return;
+  completeBugReport(result = {}, { beforeReportRequest = false } = {}) {
+    if (bugReportReceipt) {
+      const { key, reportId } = bugReportReceipt;
+      if (beforeReportRequest) {
+        if (unconfirmedBugReports.has(key)) {
+          result = { ...result, unknown: true,
+            error: result.error + " Результат предыдущей публикации не подтверждён." };
+        }
+      } else if (result.unknown === true) unconfirmedBugReports.set(key, reportId);
+      else unconfirmedBugReports.delete(key);
     }
-    bugReportAttachments = [];
+    bugReportReceipt = null;
+    const next = bugReportFlow.complete(result);
+    applyBugReportFlowState(next);
+    if (!next.published) return;
+    while (bugReportAttachments.length) removeBugReportAttachment(bugReportAttachments.length - 1);
+    if (bugReportTitle) bugReportTitle.value = "";
     if (bugReportText) bugReportText.value = "";
-    renderBugReportAttachments();
-    showToast("Отчёт о баге отправлен");
   },
   /** Живой ход: { author, stage, reasoning, text } или null, чтобы скрыть. */
   setLive(taskId, live) {
@@ -13865,7 +13884,7 @@ const AgentHub = {
     if (Object.hasOwn(incoming, "streamOrderMode")) {
       applyStreamOrderMode(incoming.streamOrderMode, { update: true });
     }
-    window.AgentHubStreamTabs.applyStreamCardSettings(incoming);
+    window.AgentHubStreamTabs.applyStreamCardSettings(next);
     renderOptions();
     if (pinnedWorkspaceStreamsChanged) {
       renderStreamTabs();
@@ -13946,10 +13965,12 @@ const AgentHub = {
   /** Безопасная сводка и управление локальным Agent Hub Server. */
   setServerStatus(payload) {
     lastServerPayload = payload ?? {};
+    renderBugReportAccount();
     if (root.dataset.view === "server") renderServerStatus(lastServerPayload);
   },
   setGitHubAccount(payload, error = "") {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
+    renderBugReportAccount();
     window.AgentHubGitHubAccountPanel?.finish(githubAccountPanel, error);
     window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit);
   },

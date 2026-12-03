@@ -126,6 +126,9 @@
       "title": "Canonical message projection",
       "document": "UI-001-message-projection.md",
       "paths": [
+        "docs/decisions/ADR-HUB-616-settings-and-github-feedback.md",
+        "src/application/github-issue-feedback.mjs",
+        "tests/application/github-issue-feedback.test.mjs",
         "docs/decisions/ADR-HUB-520-inline-codex-visualization.md",
         "src/domain/codex-visualization-reference.mjs",
         "src/providers/codex/codex-visualization.mjs",
@@ -532,6 +535,9 @@
       "title": "Task Git integration",
       "document": "REL-001-task-backed-release.md",
       "paths": [
+        "docs/decisions/ADR-HUB-616-settings-and-github-feedback.md",
+        "src/application/github-issue-feedback.mjs",
+        "tests/application/github-issue-feedback.test.mjs",
         "docs/decisions/ADR-HUB-562-release-changelog-ownership.md",
         "docs/decisions/ADR-HUB-571-multiple-native-absorptions.md",
         "docs/decisions/ADR-HUB-254-github-account.md",

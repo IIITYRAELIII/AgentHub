@@ -92,7 +92,7 @@ test("runtime reload preserves stored text but blocks non-restorable state", asy
   }), false);
   assert.equal(runtimeReloadBlocked({ modalOpen: true }), true);
   assert.equal(runtimeReloadBlocked({ requestPending: true }), true);
-  assert.equal(runtimeReloadBlocked({ bugReportAttachments: [{ name: "screen.png" }] }), true);
+  assert.equal(runtimeReloadBlocked({ bugReportDraft: true }), true);
   assert.equal(runtimeReloadBlocked({ bugReportSending: true }), true);
 });
 

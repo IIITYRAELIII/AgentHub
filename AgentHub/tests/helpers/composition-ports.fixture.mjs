@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 
 let sequence = 0;
@@ -44,4 +45,38 @@ export function boundPort() {
       return owner;
     },
   };
+}
+
+export async function captureClientRuntimeOptions({ root = "fixture", config = {}, infrastructure = {} } = {}) {
+  const noop = () => {};
+  const reached = new Error("client runtime captured");
+  let options;
+  await assert.rejects(importCompositionWithPorts(
+    new URL("../../src/composition/agent-hub-composition.mjs", import.meta.url), {
+      "../infrastructure/filesystem/config.mjs": { canonicalizeProjectRoots: noop, AGENT_HUB_ROOT: root,
+        loadConfig: () => ({ provider: "codex", miniApp: { enabled: false }, codexRpcTimeoutSeconds: 1, ...config }) },
+      "../providers/claude/claude-run-io.mjs": { stopProcessTree: noop },
+      "../providers/codex/codex-settings.mjs": { CODEX_COLLABORATION_MODE_LABELS: {}, CODEX_COLLABORATION_MODES: [],
+        CODEX_REASONING_EFFORTS: [], CODEX_REASONING_LABELS: {} },
+      "../../send-message.mjs": { resolveChatId: noop },
+      "../../codex-stop-hook-launcher.mjs": { runtimeCommandRoot: () => root },
+      "../providers/codex/codex-approvals.mjs": { formatPermissionsApproval: noop, parseApprovalCallback: noop },
+      "../infrastructure/filesystem/runtime-layout.mjs": { defaultRuntimeRoot: () => root },
+      "../interfaces/web/local-web-auth.mjs": { ensureLocalWebSecret: noop },
+      "../interfaces/web/server-page.mjs": { agentHubAutostartShortcut: noop },
+      "./hub-static-settings.mjs": { createHubStaticSettings: () => ({}) },
+      "./infrastructure-composition.mjs": { createHubInfrastructure: () => ({
+        commandTraceService: { measureBestEffort: (_input, action) => action() }, ...infrastructure,
+      }) },
+      "./command-trace-composition.mjs": { measureStartupBeforeTrace: async (_stage, action) => ({ value: await action(), record: noop }) },
+      "./state-composition.mjs": { createStateComposition: () => ({ selectionStore: {}, agentPreferences: {} }) },
+      "../application/provider-model-catalog-service.mjs": { ProviderModelCatalogService: class {} },
+      "./agent-hub-deferred-ports.mjs": { createAgentHubDeferredPorts: () => ({ ports: {}, api: {} }) },
+      "./provider-application-composition.mjs": { createProviderApplicationComposition: () => ({}) },
+      "./client-runtime-composition.mjs": { createClientRuntimeComposition: value => { options = value; throw reached; } },
+      "./interaction-shell-phase-composition.mjs": { configureMcpTaskLauncher: noop, createInteractionShellPhase: noop },
+      "./execution-bootstrap-phase-composition.mjs": { createExecutionBootstrapPhase: noop },
+      "../runtime/hub-session-state.mjs": { HubSessionState: class {} },
+    }), error => error === reached);
+  return options;
 }

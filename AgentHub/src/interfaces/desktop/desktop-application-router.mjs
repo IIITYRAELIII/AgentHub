@@ -22,7 +22,7 @@ const MUTATION_ACTIONS = Object.freeze([
 
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
-  "refresh-model-catalog",
+  "refresh-model-catalog", "submit-bug-report",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
 ]);

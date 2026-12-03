@@ -2272,7 +2272,7 @@ async function httpControl(action, params = {}, signal) {
   } else {
     await localSessionReady;
   }
-  const commandId = crypto.randomUUID();
+  const commandId = action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID();
   const tracedControl = Boolean(interactiveTrigger) || ["send-message", "runtime-health", "snapshot", "open-turn"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
   const payload = await retryConnectionFailure(async () => {
@@ -4547,15 +4547,30 @@ agentHub.on("devices:revoke", ({ deviceId }) => void runAction(async () => {
   agentHub.setTrustedDevices(await control("trusted-devices", {}));
 }));
 
-agentHub.on("bug-report:submit", ({ text, attachments, reportId }) => void (async () => {
+agentHub.on("bug-report:open-issue", ({ href }) => void runAction(() => openExternalHttpsPage(href)));
+
+agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed, attachments = [] }) => void (async () => {
+  const paths = [];
   try {
-    const paths = [];
-    for (const attachment of attachments ?? []) paths.push(await uploadAttachment(attachment));
-    const result = await control("submit-bug-report", { text, attachments: paths, reportId });
-    agentHub.completeBugReport(result);
+    for (const item of attachments) {
+      item.prepared ??= await window.AgentHubComposerFiles.prepare(item.file, {
+        name: item.name, type: item.type, size: item.size,
+      }, { uploadId: item.uploadId });
+      paths.push(await uploadAttachment(item.prepared, { messageRequestId: reportId }));
+    }
+  } catch (error) {
+    agentHub.completeBugReport({ error: "Не удалось загрузить вложение. " + hubErrorMessage(error) },
+      { beforeReportRequest: true });
+    return;
+  }
+  try {
+    const result = await control("submit-bug-report", { title, text, accountId, reportId, confirmed, clientTraceId: reportId,
+      ...(paths.length ? { attachments: paths } : {}),
+    });
+    agentHub.completeBugReport(result ?? { unknown: true });
   } catch (error) {
     if (isConnectionFailure(error)) recordTransientConnectionFailure();
-    agentHub.completeBugReport({ error: hubErrorMessage(error) });
+    agentHub.completeBugReport({ error: "Не удалось подтвердить публикацию. " + hubErrorMessage(error), unknown: true });
   }
 })());
 
@@ -6585,8 +6600,8 @@ function applyProviderLoginReply(result) {
 
 /* Страница входа провайдера открывается во внешнем браузере Hub-машины: туда
    же возвращается OAuth callback. */
-async function openProviderLoginPage(authUrl) {
-  const href = String(authUrl ?? "");
+async function openExternalHttpsPage(value) {
+  const href = String(value ?? "");
   if (!/^https:\/\//u.test(href)) return;
   if (vscode) await bridgeCall("open-link", { href });
   else window.open(href, "_blank", "noopener,noreferrer");
@@ -6599,7 +6614,7 @@ agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
   agentHub.setProviderLoginUrl?.(provider, { attemptId: login?.attemptId ?? null, authUrl: login?.authUrl ?? null });
   /* Claude Code сам открывает браузер со своим callback; его печатная ссылка —
      ручной путь с кодом, поэтому она открывается только кнопкой. */
-  if (provider === "codex" && login?.authUrl) await openProviderLoginPage(login.authUrl);
+  if (provider === "codex" && login?.authUrl) await openExternalHttpsPage(login.authUrl);
   agentHub.toast(result?.message ?? "Вход запущен");
 }));
 agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => runAction(async () => {
@@ -6607,7 +6622,7 @@ agentHub.on("server:provider-login-code", ({ provider, attemptId, code }) => run
   applyProviderLoginReply(result);
   agentHub.toast(result?.message ?? "Код передан Claude Code");
 }));
-agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openProviderLoginPage(authUrl)));
+agentHub.on("server:provider-login-open", ({ authUrl }) => runAction(() => openExternalHttpsPage(authUrl)));
 agentHub.on("server:provider-login-cancel", ({ provider }) => runAction(async () => {
   const result = await control("cancel-provider-login", { provider });
   applyProviderLoginReply(result);
@@ -6657,7 +6672,7 @@ agentHub.on("server:github-connect", () => runAction(async () => {
     agentHub.setGitHubLogin(githubLogin);
     pollGitHubLogin(epoch, result.login.waitMs);
     if (tab && !tab.closed) { tab.location.replace(url.href); opened = true; }
-    if (vscode) await openProviderLoginPage(url.href).catch(() => {
+    if (vscode) await openExternalHttpsPage(url.href).catch(() => {
       if (epoch === githubLoginEpoch) agentHub.toast("Открой GitHub по ссылке рядом с кнопкой отмены");
     });
   } catch (error) {

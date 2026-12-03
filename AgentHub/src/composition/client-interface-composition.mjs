@@ -1,7 +1,7 @@
-import { unlink } from "node:fs/promises";
 import path from "node:path";
 
 import { BugReportTaskCapture } from "../application/bug-report-task-capture.mjs";
+import { submitGitHubIssueFeedback } from "../application/github-issue-feedback.mjs";
 import { RateLimitTelemetryService } from "../application/rate-limit-telemetry-service.mjs";
 import { createCodexAssistantAttachmentImporter } from "../providers/codex/codex-assistant-attachments.mjs";
 import { ApprovalController } from "../interfaces/telegram/approval-controller.mjs";
@@ -21,6 +21,7 @@ import { SharedDashboardBotClient } from "../interfaces/web/shared-dashboard-bot
 import { miniAppMenuButtonRequests } from "../interfaces/web/mini-app-server.mjs";
 import { BugReportRepository } from "../infrastructure/filesystem/bug-report-repository.mjs";
 import { BugReportCaptureCursorStore } from "../infrastructure/persistence/bug-report-capture-cursor-store.mjs";
+import { publishFeedbackAttachments } from "../infrastructure/network/feedback-attachment-storage.mjs";
 import { QuickTunnelController } from "../infrastructure/network/quick-tunnel.mjs";
 import { readClaudeAccount } from "../providers/claude/claude-account.mjs";
 import { ProviderLoginService } from "../application/provider-login-service.mjs";
@@ -45,6 +46,7 @@ export async function createClientInterfaceComposition({
   runtimeCommandRoot,
   journalDatabaseFile,
   taskBoard,
+  githubAccount,
   handleDesktopControl,
   reconcileRemoteDesktopControl,
   forgetDesktopControl,
@@ -91,7 +93,6 @@ export async function createClientInterfaceComposition({
   taskProgress,
   mcpAdmissionCoordinator,
 }) {
-  const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   let mediaController;
   const telegramClient = new TelegramClient({
     token,
@@ -203,27 +204,11 @@ export async function createClientInterfaceComposition({
       }
     }, Math.max(0, Number(delayMs) || 0));
   };
-  const desktopSubmitBugReport = async (params, context) => {
-    const files = await desktopAttachments.paths(params?.attachments);
-    try {
-      const descriptors = desktopAttachments.descriptors(files);
-      const result = await bugReports.submit({
-        text: params?.text,
-        reportId: params?.reportId,
-        source: context?.source,
-        screenshots: files.map((file, index) => ({ file, type: descriptors[index]?.type })),
-      });
-      try {
-        await bugReportTasks.capture(result, { text: params?.text });
-        await bugReportTasks.scan();
-      } catch (error) {
-        console.warn(`Cannot add bug report ${result.id} to Dashboard: ${error.message}`);
-      }
-      return result;
-    } finally {
-      await Promise.all(files.map((file) => removeRuntimeFile(file)));
-    }
-  };
+  const desktopSubmitBugReport = (params) => submitGitHubIssueFeedback(githubAccount, params, {
+    publishAttachments: async (files) => publishFeedbackAttachments(await desktopAttachments.paths(files), {
+      attachmentDirectory: path.join(runtimeCommandRoot, "attachments"),
+    }),
+  });
   const telegramMultipart = (method, body, fileField, filePath) => (
     telegramClient.multipart(method, body, fileField, filePath)
   );

@@ -8,7 +8,7 @@
     drafts = [],
     modalOpen = false,
     requestPending = false,
-    bugReportAttachments = [],
+    bugReportDraft = false,
     bugReportSending = false,
   } = {}) {
     // Text and annotations are persisted synchronously before this check and
@@ -21,7 +21,7 @@
         draft?.recoveryNonDurable === true
         || ((draft?.attachments ?? []).length > 0 && draft?.recoveryDurable !== true)
       ))
-      || bugReportAttachments.length > 0
+      || Boolean(bugReportDraft)
       || Boolean(bugReportSending);
   }
 
