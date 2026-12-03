@@ -162,6 +162,24 @@ function panelHarness() {
   };
 }
 
+test("ready reply from the open Hub panel reaches VS Code notifications", async () => {
+  const harness = panelHarness();
+  const notices = [];
+  const { WorkLogViewProvider } = loadExtension({
+    ViewColumn: { Active: 1 },
+    window: { createWebviewPanel: () => harness.panel, showInformationMessage: text => notices.push(text) },
+  });
+  const provider = new WorkLogViewProvider(providerContext());
+  provider.renderPanelShell = async () => {};
+  provider.scheduleRefresh = () => {};
+  await provider.openPanel();
+  harness.handlers.message({ type: "agenthub:answer-ready", stream: "Hub - Vega" });
+  for (const kind of ["question", "interstream"]) {
+    harness.handlers.message({ type: "agenthub:answer-ready", kind, stream: "Hub - Vega" });
+  }
+  assert.deepEqual(notices, ["Ответ готов · Hub - Vega", "Вопрос агента · Hub - Vega", "Межпоточный ответ · Hub - Vega"]);
+});
+
 test("file targets separate line and column from Windows paths", () => {
   const { editorFileTarget } = loadExtension({ FileType: { File: 1 } });
   assert.deepEqual(editorFileTarget("D:/work/extension.js:23"), {

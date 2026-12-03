@@ -3,7 +3,7 @@
 const path = require("node:path");
 
 const LOCAL_ASSET_REFERENCE = /\b(?:src|href)=["'](\/(?!\/)[^"']+)["']/giu;
-const LOCAL_ASSET_PATH = /\.(?:avif|css|gif|ico|jpe?g|js|mjs|png|svg|ttf|webp|woff2?)(?:[?#]|$)/iu;
+const LOCAL_ASSET_PATH = /\.(?:avif|css|gif|ico|jpe?g|js|mjs|png|svg|ttf|wav|webp|woff2?)(?:[?#]|$)/iu;
 
 function localAssetReferences(html) {
   return [...new Set([...String(html).matchAll(LOCAL_ASSET_REFERENCE)]

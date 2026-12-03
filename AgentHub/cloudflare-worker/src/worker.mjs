@@ -4872,6 +4872,7 @@ async function secureStaticResponse(response, request) {
     "object-src 'none'",
     `script-src 'self'${directAssetOrigin ? ` ${directAssetOrigin}` : ""} https://telegram.org`,
     `style-src 'self'${directAssetOrigin ? ` ${directAssetOrigin}` : ""}`,
+    `media-src 'self'${directAssetOrigin ? ` ${directAssetOrigin}` : ""}`,
   ].join("; "));
   if (visualizationFrame) {
     headers.set("Content-Security-Policy", "frame-ancestors 'self'");
