@@ -419,6 +419,23 @@ proof that Telegram displayed a notification. Inspector transition timestamps
 and local spans do not retroactively establish unrecorded historical queue/I/O
 durations or exclusive network latency. Missing original IDs remain unknown.
 
+The original queued message ID also groups visible thumbnail reads. An
+operation ID and attachment index identify a preview across queue redraws.
+Transient failures retry one read at a time with backoff. Thumbnail generation
+deduplicates each source and serves unrelated sources with at most two
+generators. The existing queue timestamp provides its observed age when present
+and plausible. The measurements separate viewport observation, preview access,
+local session, HTTP headers, generator wait and work, body, decode and first
+paint where observed. Failed reads and the recovered paint use the existing
+bounded diagnostic buffer during reporter outages. Measurements omit source
+URLs and attachment content and provide no message ACK.
+
+Once Worker accepts a preview access request, transient readback failures poll
+that same command ID. Image-cache eviction leaves suspended access IDs alone,
+including IDs awaiting a conclusive admission result. A missing view can renew
+access once when its issued grant has expired, using the original attachment ID.
+A local missing file or an unexpired rejected grant cannot start another access request.
+
 Explicitly traced snapshot GETs carry their existing client trace ID to the
 HTTP owner; diagnostic health/static probes may supply the same bounded
 `clientTraceId` query field. The response echoes only that identity. Existing

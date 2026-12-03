@@ -15,6 +15,7 @@ import { pathInsideOrSame } from "../filesystem/config.mjs";
 const execFileAsync = promisify(execFile);
 const THUMBNAIL_FORMAT_VERSION = 1;
 const DEFAULT_MAX_EDGE = 480;
+const THUMBNAIL_GENERATORS = 2;
 
 async function generateWithPillow({ pythonExe, script, source, target, maxEdge }) {
   const candidates = [...new Set([
@@ -54,7 +55,8 @@ export class AttachmentThumbnailService {
   #generateThumbnail;
   #inflight = new Map();
   #maxEdge;
-  #queue = Promise.resolve();
+  #active = 0;
+  #waiting = [];
 
   constructor({
     attachmentRoot,
@@ -103,13 +105,30 @@ export class AttachmentThumbnailService {
     const cached = await this.#cachedResult(target, id, key);
     if (cached) return cached;
     if (this.#inflight.has(target)) return this.#inflight.get(target);
-    const operation = this.#queue.then(() => this.#generate(source, target, id, key));
-    this.#queue = operation.catch(() => {});
+    const operation = this.#generateWhenAvailable(source, target, id, key);
     this.#inflight.set(target, operation);
     try {
       return await operation;
     } finally {
       this.#inflight.delete(target);
+    }
+  }
+
+  async #generateWhenAvailable(source, target, id, key) {
+    const queuedAt = performance.now();
+    if (this.#active === THUMBNAIL_GENERATORS) {
+      await new Promise(resolve => this.#waiting.push(resolve));
+    } else {
+      this.#active += 1;
+    }
+    const startedAt = performance.now();
+    try {
+      const result = await this.#generate(source, target, id, key);
+      return { ...result, generationWaitMs: startedAt - queuedAt, generationMs: performance.now() - startedAt };
+    } finally {
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#active -= 1;
     }
   }
 

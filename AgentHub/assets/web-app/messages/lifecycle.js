@@ -1770,6 +1770,7 @@ function httpControlError(status, payload = {}) {
   const responseStatus = Number(status) || 0;
   const payloadError = String(payload?.error ?? "").trim();
   const error = new Error(payloadError || `Agent Hub: HTTP ${responseStatus}`);
+  Object.defineProperty(error, "statusCode", { value: responseStatus });
   if (payload?.errorCode === commandCapacityCode) error.code = commandCapacityCode;
   if ([502, 503, 504].includes(responseStatus) && !payloadError) {
     error.code = "AGENT_HUB_HTTP_GATEWAY";
