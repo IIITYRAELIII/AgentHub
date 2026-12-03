@@ -123,6 +123,7 @@
       "document": "UI-001-message-projection.md",
       "paths": [
         "docs/decisions/ADR-HUB-520-inline-codex-visualization.md",
+        "docs/decisions/ADR-HUB-641-chat-links-and-document-preview.md",
         "src/domain/codex-visualization-reference.mjs",
         "src/providers/codex/codex-visualization.mjs",
         "src/providers/codex/codex-sandbox.mjs",

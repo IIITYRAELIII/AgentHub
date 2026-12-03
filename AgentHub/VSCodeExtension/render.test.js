@@ -403,14 +403,14 @@ test("shared webview loads the active runtime, never a workspace shadow", async 
     assert.match(result.html, /url\("vscode-webview-resource:.*themes[\\/]pulsar[\\/]pulsar-aurora\.png"\)/u);
     assert.doesNotMatch(result.html, /url\(["']?\.\/pulsar-aurora\.png/u);
     assert.match(result.html, /style-src vscode-webview:\/\/test 'nonce-[^']+'/u);
-    assert.match(result.html, /frame-src http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html;/u);
+    assert.match(result.html, /frame-src http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html blob:;/u);
     assert.match(result.html, /rel="agent-hub-visualization-frame" href="http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html"/u);
     assert.ok(result.roots.some(uri => uri.fsPath === path.join(runtimeAssets, "visualization-frame.html")));
     const offline = await sharedWebviewHtml(webview, {
       runtimeUri: vscodeUri(runtimeRoot),
       extensionUri: vscodeUri(extensionRoot),
     });
-    assert.match(offline.html, /frame-src 'none';/u);
+    assert.match(offline.html, /frame-src blob:;/u);
     assert.doesNotMatch(offline.html, /agent-hub-visualization-frame/u);
     assert.doesNotMatch(result.html, /browser-device-auth\.js/u);
     assert.ok(result.roots.every((uri) => (
@@ -536,7 +536,7 @@ test("VS Code on an IPv6 Hub serves only the packaged frame and keeps control on
     await provider.renderPanelShell();
     frameUrl = /rel="agent-hub-visualization-frame" href="([^"]+)"/u.exec(harness.panel.webview.html)?.[1];
     assert.match(frameUrl, /^http:\/\/127\.0\.0\.1:\d+\/visualization-frame\.html$/u);
-    assert.ok(harness.panel.webview.html.includes(`frame-src ${frameUrl};`));
+    assert.ok(harness.panel.webview.html.includes(`frame-src ${frameUrl} blob:;`));
     assert.doesNotMatch(harness.panel.webview.html, /\[::1\]/u);
     const response = await fetch(frameUrl);
     assert.equal(response.status, 200);

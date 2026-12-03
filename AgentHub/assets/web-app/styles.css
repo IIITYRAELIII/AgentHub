@@ -9649,6 +9649,67 @@ button.attachment-preparing-label {
   width: 100%;
 }
 
+.attachment-viewer.is-document .attachment-viewer-stage {
+  padding-inline: clamp(0.75rem, 3vw, 2.5rem);
+}
+
+.attachment-viewer-document {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card, 0.75rem);
+  box-sizing: border-box;
+  color: var(--text);
+  height: 100%;
+  max-width: 62rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: clamp(1rem, 3vw, 2rem);
+  width: 100%;
+}
+
+.attachment-viewer-document:not(.is-pdf) table {
+  border-collapse: collapse;
+}
+
+.attachment-viewer-document:not(.is-pdf) :is(td, th) {
+  border: 1px solid var(--line);
+  padding: 0.3rem 0.55rem;
+}
+
+.attachment-viewer-document.is-pdf {
+  padding: 0;
+}
+
+.attachment-viewer-document iframe {
+  border: 0;
+  display: block;
+  height: 100%;
+  width: 100%;
+}
+
+.attachment-viewer.is-document .attachment-viewer-loading {
+  background: #10191e;
+  border-radius: 0.5rem;
+  padding: 0.5rem 1rem;
+  position: absolute;
+  z-index: 1;
+}
+
+.attachment-viewer-file-action {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0.2rem 0.4rem;
+  white-space: nowrap;
+}
+
+.attachment-viewer-file-action:hover,
+.attachment-viewer-file-action:focus-visible {
+  text-decoration: underline;
+}
+
 .attachment-viewer-loading {
   color: #f4f8fa;
   max-width: min(80vw, 32rem);

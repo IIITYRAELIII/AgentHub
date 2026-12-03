@@ -432,6 +432,10 @@ const connectionBanner = document.querySelector("[data-restart-banner]");
 const attachmentViewer = document.querySelector("[data-attachment-viewer]");
 const attachmentViewerStage = document.querySelector(".attachment-viewer-stage");
 const attachmentViewerImage = document.querySelector("[data-attachment-viewer-image]");
+const attachmentViewerDocument = document.querySelector("[data-attachment-viewer-document]");
+const attachmentViewerOriginal = document.querySelector("[data-attachment-viewer-original]");
+const attachmentViewerSave = document.querySelector("[data-attachment-viewer-save]");
+const documentPreview = window.AgentHubDocumentPreview;
 const attachmentViewerLoading = document.querySelector("[data-attachment-viewer-loading]");
 const attachmentViewerClose = document.querySelector("[data-attachment-viewer-close]");
 const attachmentViewerPrevious = document.querySelector("[data-attachment-viewer-previous]");
@@ -6536,6 +6540,7 @@ function pinChatToBottom() {
 }
 
 let attachmentViewerOpen = false;
+let attachmentViewerFile = null;
 let attachmentViewerGallery = [];
 let attachmentViewerIndex = 0;
 let attachmentViewerReturnFocus = null;
@@ -6577,6 +6582,8 @@ function syncAttachmentViewerControls() {
   attachmentViewerCaption.hidden = length === 0;
   attachmentViewerName.textContent = String(selected.name ?? "Изображение");
   attachmentViewerCounter.textContent = length > 1 ? `${attachmentViewerIndex + 1} / ${length}` : "";
+  attachmentViewerOriginal.hidden = !attachmentViewerFile?.openOriginal;
+  attachmentViewerSave.hidden = !attachmentViewerFile;
 }
 
 function clearAttachmentViewerLoad() {
@@ -6634,20 +6641,27 @@ function settleAttachmentViewerLoad({ generation, index, loaded, message = "", f
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
-    attachmentViewerImage.hidden = false;
+    if (attachmentViewerFile) attachmentViewerDocument.hidden = false;
+    else attachmentViewerImage.hidden = false;
     attachmentViewerLoading.hidden = true;
     attachmentViewerLoading.classList.remove("is-error");
     if (attempt) {
       window.AgentHubCommandTrace.afterPaint("ui-render", "attachment-viewer-paint",
         attempt.started, attempt.id, {}, null,
-        () => attachmentViewerLoadAuthority({ generation, index }).current && !attachmentViewerImage.hidden);
+        () => attachmentViewerLoadAuthority({ generation, index }).current
+          && !(attachmentViewerFile ? attachmentViewerDocument : attachmentViewerImage).hidden);
     }
     return true;
   }
   attachmentViewerImage.removeAttribute("src");
   attachmentViewerImage.hidden = true;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  const fallback = attachmentViewerFile
+    ? (loaded ? "Файл не загрузился вовремя" : "Не удалось открыть файл")
+    : (loaded ? "Изображение не загрузилось вовремя" : "Не удалось загрузить изображение");
   setAttachmentViewerLoading(
-    message || (loaded ? "Изображение не загрузилось вовремя" : "Не удалось загрузить изображение"),
+    message || fallback,
     true,
   );
   return true;
@@ -6666,7 +6680,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       generation,
       index,
       loaded: false,
-      message: "Изображение не загрузилось вовремя",
+      message: attachmentViewerFile ? "Файл не загрузился вовремя" : "Изображение не загрузилось вовремя",
       failureKind: "timeout",
     });
   }, Math.max(1, authority.remainingMs));
@@ -6688,10 +6702,16 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
   return true;
 }
 
-function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction } = {}) {
+function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction, file = null } = {}) {
   if (!attachmentViewerOpen) attachmentViewerReturnFocus = document.activeElement;
   disposeAttachmentViewerResource();
-  attachmentViewerGallery = resourceInteractions.imageGallery(
+  attachmentViewerFile = file;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  attachmentViewerDocument.classList.remove("is-pdf");
+  attachmentViewer.setAttribute("aria-label", file ? "Предпросмотр файла" : "Просмотр изображения");
+  attachmentViewer.classList.toggle("is-document", Boolean(file));
+  attachmentViewerGallery = file ? [{ name }] : resourceInteractions.imageGallery(
     Array.isArray(gallery) && gallery.length ? gallery : [{ dataUrl, name, type: "image/*" }],
   );
   attachmentViewerIndex = resourceInteractions.galleryIndex(index, attachmentViewerGallery.length);
@@ -6745,6 +6765,27 @@ function showAttachmentViewer({
     generation,
     index: attachmentViewerIndex,
   });
+}
+
+function showAttachmentViewerDocument({ content, generation, index = 0 }) {
+  if (!attachmentViewerFile || !attachmentViewerLoadAuthority({ generation, index }).owned) return false;
+  attachmentViewerDocument.classList.toggle("is-pdf", Boolean(content.pdfUrl));
+  if (content.pdfUrl) {
+    const frame = el("iframe", {
+      src: content.pdfUrl, title: attachmentViewerName.textContent, referrerpolicy: "no-referrer",
+    });
+    frame.addEventListener("load", () => settleAttachmentViewerLoad({ generation, index, loaded: true }), { once: true });
+    attachmentViewerDocument.replaceChildren(frame);
+    // Lay out the browser PDF viewer while the loading label is active.
+    attachmentViewerDocument.hidden = false;
+    return true;
+  }
+  if (typeof content.markdown === "string") {
+    renderMarkdown(attachmentViewerDocument, content.markdown, {});
+  } else {
+    attachmentViewerDocument.replaceChildren(content.node);
+  }
+  return settleAttachmentViewerLoad({ generation, index, loaded: true });
 }
 
 function failAttachmentViewer({
@@ -6802,6 +6843,9 @@ function closeAttachmentViewer() {
   attachmentViewer.hidden = true;
   attachmentViewerImage.removeAttribute("src");
   attachmentViewerImage.hidden = true;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  attachmentViewerFile = null;
   setAttachmentViewerLoading();
   attachmentViewerGallery = [];
   attachmentViewerIndex = 0;
@@ -6835,6 +6879,14 @@ function navigateBack() {
 }
 
 attachmentViewerClose.addEventListener("click", closeAttachmentViewer);
+attachmentViewerOriginal.addEventListener("click", () => {
+  const resource = attachmentViewerFile?.resource;
+  if (resource) emit(resource.kind === "attachment" ? "attachment:open-original" : "resource:open-editor", { resource });
+});
+attachmentViewerSave.addEventListener("click", () => {
+  const resource = attachmentViewerFile?.resource;
+  if (resource) emit("resource:save", { resource });
+});
 attachmentViewerPrevious.addEventListener("click", (event) => moveAttachmentViewer(-1, event));
 attachmentViewerNext.addEventListener("click", (event) => moveAttachmentViewer(1, event));
 modalOverlays?.installDismissibleOverlay({
@@ -7667,6 +7719,8 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
   const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
+  const turn = window.AgentHubNavigationTabs.chatTurnLink(value, window.location.href);
+  if (turn) return { href: window.AgentHubNavigationTabs.chatTurnRoute(turn), turnLink: true };
   const imageLink = projectedImageLink(value, fileContext.attachments);
   if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
@@ -7725,12 +7779,13 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
   }
   const link = el("a", {
     href: targetLink.href,
-    target: targetLink.taskId ? null : "_blank",
-    rel: targetLink.taskId ? null : "noopener noreferrer",
+    target: targetLink.taskId || targetLink.turnLink ? null : "_blank",
+    rel: targetLink.taskId || targetLink.turnLink ? null : "noopener noreferrer",
     text: parts[1],
     title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
   });
   if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
+  if (targetLink.turnLink) link.dataset.agentHubTurnLink = "";
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
@@ -8664,8 +8719,18 @@ document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link) return;
   const localPath = link.dataset.agentHubLocalLink;
-  if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey
-    && !event.metaKey && !event.shiftKey && link.closest("[data-chat-pane] .msg-body")) {
+  const ordinaryClick = !event.defaultPrevented && event.button === 0 && !event.altKey
+    && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  if (ordinaryClick && link.hasAttribute("data-agent-hub-turn-link")) {
+    const turn = window.AgentHubNavigationTabs.parseChatTurnRoute(link.hash);
+    if (turn) {
+      event.preventDefault();
+      if (link.closest("[data-attachment-viewer-document]")) closeAttachmentViewer();
+      emit("turn:open", turn);
+      return;
+    }
+  }
+  if (ordinaryClick && link.closest("[data-chat-pane] .msg-body")) {
     const preview = resourceInteractions.imageLinkPreview({
       href: link.href,
       localPath,
@@ -8685,6 +8750,14 @@ document.addEventListener("click", (event) => {
         }],
       });
       if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
+      return;
+    }
+    const format = localPath && documentPreview.kind({ name: localPath });
+    if (format) {
+      event.preventDefault();
+      const name = resourceInteractions.workspaceFilePath(localPath).replaceAll("\\", "/").split("/").at(-1);
+      const resource = resourceInteractions.linkResource({ href: link.href, localPath, name });
+      emitAttachmentOpen({ localPath, format, resource, name }, event);
       return;
     }
   }
@@ -10051,18 +10124,20 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
     }
     const source = item.dataUrl || item.thumbnailUrl || item.url || "";
     const image = resourceInteractions.isImageAttachment(item);
+    const previewable = image || Boolean(documentPreview.kind(item));
     const missing = readOnly && (item.missing || (!source && !item.id));
     const thumb = el(readOnly ? "button" : "div", {
       class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${readOnly && image && !source && item.id ? " attachment-loading" : ""}`,
       title: readOnly
-        ? (missing ? "Файл недоступен" : (image ? "Открыть изображение" : `Скачать ${item.name || "файл"}`))
+        ? (missing ? "Файл недоступен" : image ? "Открыть изображение"
+          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "файл"}`)
         : item.name || "",
       ...(readOnly ? {
         type: "button",
         disabled: missing,
         "aria-label": missing
           ? `${item.name || "Файл"} недоступен`
-          : `${image ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
+          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
       } : {}),
     }, missing
       ? [el("span", { class: "attachment-missing-label", text: "Файл недоступен" })]
@@ -13438,6 +13513,7 @@ const AgentHub = {
   openAttachmentViewer,
   attachmentViewerLoadAuthority,
   showAttachmentViewer,
+  showAttachmentViewerDocument,
   failAttachmentViewer,
   closeAttachmentViewer,
   openStream(workspaceId, streamId) {

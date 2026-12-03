@@ -9,7 +9,7 @@ async function navigationTabsApi() {
     "utf8",
   );
   const window = {};
-  vm.runInNewContext(source, { window });
+  vm.runInNewContext(source, { window, URL });
   return window.AgentHubNavigationTabs;
 }
 
@@ -57,4 +57,23 @@ test("chat route falls back to provider and Thread only when Stream is unknown",
   assert.equal(route.threadId, "thread-current");
   assert.equal(route.streamId, "");
   assert.equal(route.hash, "#/chat/codex/thread-current");
+});
+
+test("chat links admit exact Hub turns and messages but leave other origins external", async () => {
+  const { chatTurnLink, chatTurnRoute, parseChatTurnRoute } = await navigationTabsApi();
+  const turn = "#/chat/codex/current/turn/historical/turn-1";
+  const base = "https://hub.example/";
+  assert.deepEqual({ ...chatTurnLink("http://127.0.0.1:8787/" + turn, base) }, {
+    provider: "codex", taskThreadId: "current", turnThreadId: "historical", turnId: "turn-1",
+  });
+  const params = parseChatTurnRoute(turn + "/message/agent/item%2F1");
+  assert.equal(params.itemId, "item/1");
+  assert.equal(params.role, "agent");
+  assert.equal(chatTurnRoute(params), turn + "/message/agent/item%2F1");
+  assert.equal(chatTurnLink("https://elsewhere.example/" + turn, base), null);
+  assert.equal(chatTurnLink("https://hub.example/elsewhere" + turn, base), null);
+  assert.equal(chatTurnLink("https://hub.example/" + turn, base).turnId, "turn-1");
+  assert.equal(chatTurnLink(turn + "/message/unknown/item", base), null);
+  assert.equal(chatTurnLink(turn + "/message/user/%E", base), null);
+  assert.equal(chatTurnLink(turn + "/extra", base), null);
 });

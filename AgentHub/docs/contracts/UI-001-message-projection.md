@@ -409,6 +409,19 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   chat history opens in the same viewer using the browser's same-origin
   HttpOnly trusted-device session. The viewer needs neither a JavaScript
   credential nor a transfer ticket. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
+- An ordinary click on a Hub turn or message link in Markdown uses the same
+  addressed navigation owner as the Journal and Workspace search. The URL
+  retains the provider, Task Thread, turn Thread and turn ID, plus the role
+  and item ID for an exact message. Navigation opens in the current tab.
+  External links keep their browser behavior. The exact item, including one
+  in an earlier Thread, must match the addressed response before focus.
+- Supported document attachments and indicated local document links open in
+  the existing attachment viewer. The current viewer generation and deadline
+  own fetch, decode and display. Markdown uses the chat renderer. HTML and
+  DOCX enter the page as inert content, PDF uses the browser's PDF viewer
+  with a transient URL, and plain text is rendered as text. Closing restores
+  the chat and its focus. The original-file and download actions still use
+  their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique

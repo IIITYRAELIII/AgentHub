@@ -5807,27 +5807,30 @@ async function saveBlob(blob, name) {
   downloadBlob(blob, name);
 }
 
-async function attachmentBlob(attachment, clientTraceId) {
+async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit } = {}) {
+  const readBody = response => previewLimit
+    ? window.AgentHubDocumentPreview.boundedBlob(response, previewLimit) : response.blob();
   const id = String(attachment?.id ?? "").trim();
   const directDataUrl = String(attachment?.dataUrl ?? "").trim();
   if (directDataUrl) {
-    const response = await fetch(directDataUrl);
-    return { blob: await response.blob(), name: attachment?.name, type: attachment?.type };
+    const response = await fetch(directDataUrl, { signal });
+    return { blob: await readBody(response), name: attachment?.name, type: attachment?.type };
   }
   const access = id && !String(attachment?.url ?? "").trim()
-    ? await control("open-attachment", { id, clientTraceId })
+    ? await control("open-attachment", { id, clientTraceId }, { signal })
     : attachment;
   const url = String(access?.url ?? attachment?.url ?? "").trim()
     || `/api/attachment/view?id=${encodeURIComponent(String(access?.id ?? ""))}`;
   if (!url || /id=$/u.test(url)) throw new Error("Файл вложения недоступен");
   await localSessionReady;
   const response = await hubFetch(url, {
-    headers: authorizationHeaders(),
+    headers: !previewLimit || sameOriginResource(url) ? authorizationHeaders() : {},
     cache: "no-store",
-  });
+    signal,
+  }, true, clientTraceId);
   if (!response.ok) throw new Error(`Файл вложения недоступен: HTTP ${response.status}`);
   return {
-    blob: await response.blob(),
+    blob: await readBody(response),
     name: access?.name ?? attachment?.name,
     type: access?.type ?? attachment?.type,
   };
@@ -6066,7 +6069,56 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction }) => runAction(async () => {
+async function loadAttachmentDocument({ attachment, localPath, format, resource, name, interaction }) {
+  const preview = window.AgentHubDocumentPreview;
+  const file = { resource, openOriginal: Boolean(localPath || (vscode && attachment?.id)) };
+  const generation = agentHub.openAttachmentViewer({ name, interaction, file });
+  const index = 0;
+  const attempt = beginAttachmentViewerLoad(generation, index);
+  if (!attempt) return;
+  const signal = attempt.controller.signal;
+  const limit = preview.maxBytes(format);
+  const traceId = attempt.clientTraceId;
+  try {
+    let blob;
+    if (localPath) {
+      await localSessionReady;
+      if (vscode && !await window.__agentHubDirectTransport?.available()) {
+        throw new Error("Для предпросмотра файла нужно локальное подключение к Hub");
+      }
+      if (!ownsAttachmentViewerResource(attempt)) return;
+      const response = await hubFetch(`/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=document`, {
+        headers: authorizationHeaders(), cache: "no-store", signal,
+      }, true, traceId);
+      if (!response.ok) throw new Error(`Файл недоступен для предпросмотра: HTTP ${response.status}`);
+      blob = await preview.boundedBlob(response, limit);
+    } else {
+      ({ blob } = await attachmentBlob(attachment, traceId, { signal, previewLimit: limit }));
+    }
+    if (!ownsAttachmentViewerResource(attempt)) return;
+    const rendered = await commandTrace.measure("ui-render", "attachment-viewer-source",
+      () => preview.content(blob, format), traceId);
+    if (!ownsAttachmentViewerResource(attempt)) return;
+    window.clearTimeout(attempt.timer);
+    attempt.timer = null;
+    if (rendered.pdf) {
+      attempt.objectUrl = URL.createObjectURL(rendered.pdf);
+      rendered.pdfUrl = attempt.objectUrl;
+    }
+    if (!agentHub.showAttachmentViewerDocument({ content: rendered, generation, index })) {
+      disposeAttachmentViewerResource({ generation, index, resource: attempt });
+    }
+  } catch (error) {
+    if (!ownsAttachmentViewerResource(attempt)) return;
+    agentHub.failAttachmentViewer({ generation, index, message: hubErrorMessage(error) });
+  }
+}
+
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction, localPath, format, resource, name }) => runAction(async () => {
+  if (localPath && format) {
+    await loadAttachmentDocument({ localPath, format, resource, name, interaction });
+    return;
+  }
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
   if (image) {
     const viewerGallery = window.AgentHubResourceInteractions.viewerGallery(
@@ -6084,6 +6136,14 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interacti
     if (!viewerAttachment?.dataUrl) await loadAttachmentImage(viewerAttachment, index, generation);
     return;
   }
+  const documentFormat = window.AgentHubDocumentPreview.kind(attachment);
+  if (documentFormat) {
+    await loadAttachmentDocument({
+      attachment, format: documentFormat, resource: { kind: "attachment", attachment },
+      name: attachment.name || "Вложение", interaction,
+    });
+    return;
+  }
   const id = String(attachment?.id ?? "").trim();
   if (vscode && id) {
     await bridgeCall("open-attachment", { id });
@@ -6091,6 +6151,11 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interacti
   }
   const result = await attachmentBlob(attachment);
   await saveBlob(result.blob, result.name);
+}));
+
+agentHub.on("attachment:open-original", ({ resource }) => runAction(async () => {
+  const id = String(resource?.attachment?.id ?? "").trim();
+  if (vscode && id) await bridgeCall("open-attachment", { id });
 }));
 
 agentHub.on("attachment:thumbnail", ({ attachment, render, fail }) => void (async () => {
@@ -6565,45 +6630,16 @@ agentHub.on("workspace-search:open", (result) => {
     role: result.role,
     limit: 20,
   };
-  const exactNavigation = {
-    provider: params.provider, threadId: params.taskThreadId, turnId: params.turnId,
-    itemId: params.itemId, role: params.role, workspaceSearch: true,
-  };
   const identity = { streamId: params.streamId, provider: params.provider, threadId: params.taskThreadId };
   const opening = runNavigation(identity, async () => {
     const opened = await control("workspace-message-open", params);
-    const message = opened?.focusedMessage;
-    // The history envelope follows the Stream head. The addressed item can
-    // belong to a different provider or an earlier Thread of that Stream.
-    if (opened?.history?.streamId !== params.streamId || !message
-      || message.provider !== params.provider || message.threadId !== params.taskThreadId
-      || message.turnThreadId !== params.turnThreadId || message.turnId !== params.turnId
-      || message.itemId !== params.itemId || message.role !== params.role) {
-      throw new Error("Agent Hub вернул другое сообщение из поиска.");
-    }
-    const hitKey = identityKey(exactNavigation);
-    const searchHit = focusedHistoryMessages(opened.focusedTurn).find((item) => identityKey(item) === hitKey);
-    if (!searchHit) throw new Error("Не удалось открыть сообщение из поиска.");
-    const candidate = opened.history.focusedItem;
-    const focused = candidate?.id === params.turnId && candidate.provider === params.provider
-      && candidate.threadId === params.taskThreadId ? candidate : null;
-    const searchContext = focused
-      ? historyMessages({ items: [focused] }).map(({ historyOrder, ...item }) => item)
-      : [];
-    const searchOrder = new Map();
-    for (const [index, item] of (focused?.messages ?? []).entries()) {
-      const key = identityKey({ ...exactNavigation, itemId: item.itemId, role: item.role });
-      if (key) searchOrder.set(key, index);
-    }
-    return { opened, searchHit, searchContext, searchOrder, history: opened.history };
-  }, ({ opened, searchHit, searchContext, searchOrder }) => {
+    return { opened, navigation: addressedMessageNavigation(opened, params), history: opened.history };
+  }, ({ opened, navigation }) => {
     workspaceSearchOpening = null;
     agentHub.closeWorkspaceMessageSearch({ restoreFocus: false });
     agentHub.showSelectedTask();
-    replaceRoute("#/chat/"
-      + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-      + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
-    applyOpened(opened, { exactNavigation: { ...exactNavigation, searchHit, searchContext, searchOrder } });
+    replaceRoute(window.AgentHubNavigationTabs.chatTurnRoute(params));
+    applyOpened(opened, { exactNavigation: navigation });
   });
   const request = { id: result.id, generation: navigationIntents.capture() };
   workspaceSearchOpening = request;
@@ -6619,11 +6655,40 @@ agentHub.on("context:compact", () => runAction(async () => {
   agentHub.toast(result?.message ?? "Свёртка контекста запущена");
   applySnapshot(await control("snapshot"));
 }));
+function addressedMessageNavigation(opened, params) {
+  const message = opened?.focusedMessage;
+  if (!opened?.history || (params.streamId && opened.history.streamId !== params.streamId) || !message
+    || message.provider !== params.provider || message.threadId !== params.taskThreadId
+    || (message.turnThreadId || message.threadId) !== params.turnThreadId || message.turnId !== params.turnId
+    || message.itemId !== params.itemId || message.role !== params.role) {
+    throw new Error("Agent Hub вернул другое сообщение.");
+  }
+  const exactNavigation = {
+    provider: params.provider, threadId: params.taskThreadId, turnId: params.turnId,
+    itemId: params.itemId, role: params.role, workspaceSearch: true,
+  };
+  const hitKey = identityKey(exactNavigation);
+  const searchHit = focusedHistoryMessages(opened.focusedTurn).find((item) => identityKey(item) === hitKey);
+  if (!searchHit) throw new Error("Не удалось открыть указанное сообщение.");
+  const candidate = opened.history.focusedItem;
+  const focused = candidate?.id === params.turnId && candidate.provider === params.provider
+    && candidate.threadId === params.taskThreadId ? candidate : null;
+  const searchContext = focused
+    ? historyMessages({ items: [focused] }).map(({ historyOrder, ...item }) => item)
+    : [];
+  const searchOrder = new Map();
+  for (const [index, item] of (focused?.messages ?? []).entries()) {
+    const key = identityKey({ ...exactNavigation, itemId: item.itemId, role: item.role });
+    if (key) searchOrder.set(key, index);
+  }
+  return { ...exactNavigation, searchHit, searchContext, searchOrder };
+}
+
 async function loadAddressedTurn(params) {
   try {
     return await control("open-turn", { ...params, limit: 20 });
   } catch (error) {
-    if (!String(error.message).includes("Ход не найден в журнале")) throw error;
+    if (params.itemId || !String(error.message).includes("Ход не найден в журнале")) throw error;
     const identity = { provider: params.provider, threadId: params.taskThreadId,
       ...(params.streamId ? { streamId: params.streamId } : {}) };
     return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
@@ -6644,15 +6709,24 @@ function presentOpenedTurn(opened, priorityFinal = null) {
     turnTarget, ...(priorityFinal ? { priorityFinal } : {}) } });
 }
 
-function openJournalTurn(params) {
+function openJournalTurn(params, { updateRoute = true } = {}) {
   return runNavigation(
     { provider: params.provider, threadId: params.taskThreadId },
-    () => loadAddressedTurn(params),
-    (opened) => {
-      presentOpenedTurn(opened);
-      replaceRoute("#/chat/"
-        + `${encodeURIComponent(params.provider)}/${encodeURIComponent(params.taskThreadId)}`
-        + `/turn/${encodeURIComponent(params.turnThreadId)}/${encodeURIComponent(params.turnId)}`);
+    async () => {
+      const opened = await loadAddressedTurn(params);
+      return {
+        opened, history: opened.history,
+        navigation: params.itemId ? addressedMessageNavigation(opened, params) : null,
+      };
+    },
+    ({ opened, navigation }) => {
+      if (navigation) {
+        agentHub.showSelectedTask();
+        applyOpened(opened, { exactNavigation: navigation });
+      } else {
+        presentOpenedTurn(opened);
+      }
+      if (updateRoute) replaceRoute(window.AgentHubNavigationTabs.chatTurnRoute(params));
     },
   );
 }
@@ -6778,24 +6852,13 @@ async function openRoute() {
     agentHub.selectTask(streamId);
     return true;
   }
-  if ((parts[3] && parts[3] !== "turn") || (parts[3] === "turn" && (!parts[4] || !parts[5]))) {
-    beginNavigation();
-    return false;
-  }
-  if (parts[3] === "turn") {
-    const params = {
-      provider: parts[1],
-      taskThreadId: parts[2],
-      turnThreadId: parts[4],
-      turnId: parts[5],
-      limit: 20,
-    };
-    const opened = await runNavigation(
-      { provider: params.provider, threadId: params.taskThreadId },
-      () => loadAddressedTurn(params),
-      presentOpenedTurn,
-    );
-    if (!opened) return false;
+  if (parts[3]) {
+    const params = window.AgentHubNavigationTabs.parseChatTurnRoute(location.hash);
+    if (!params) {
+      beginNavigation();
+      return false;
+    }
+    if (!await openJournalTurn(params, { updateRoute: false })) return false;
   } else {
     const identity = {
       provider: parts[1],

@@ -56,6 +56,7 @@
   <script src="/journal-polling-policy.js" defer></script>
   <script src="/statistics-controls.js" defer></script>
   <script src="/attachments/interactions.js" defer></script>
+  <script src="/attachments/document-preview.js" defer></script>
   <script src="/file-transfer-owner.js" defer></script>
   <script src="/attachments/composer-files.js" defer></script>
   <script src="/attachments/upload.js" defer></script>
@@ -2202,6 +2203,7 @@
     <div class="attachment-viewer-stage">
       <div class="attachment-viewer-loading" data-attachment-viewer-loading role="status" aria-live="polite">Загрузка…</div>
       <img data-attachment-viewer-image alt="" referrerpolicy="no-referrer" hidden>
+      <div class="attachment-viewer-document msg-body" data-attachment-viewer-document hidden></div>
     </div>
     <button type="button" class="attachment-viewer-arrow is-next" data-attachment-viewer-next
       aria-label="Следующее изображение" title="Следующее изображение">
@@ -2213,6 +2215,8 @@
     <div class="attachment-viewer-caption" data-attachment-viewer-caption hidden>
       <span data-attachment-viewer-name></span>
       <span data-attachment-viewer-counter></span>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-original hidden>Открыть файл</button>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-save hidden>Скачать</button>
     </div>
   </dialog>
 
