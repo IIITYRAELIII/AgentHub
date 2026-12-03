@@ -157,6 +157,7 @@ let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
 let coldSelectionRead = null;
+let resumeAddressedContext = null;
 let selectionTail = Promise.resolve();
 let initialRouteOpening = true;
 const historyRefreshAtByTask = new Map();
@@ -648,6 +649,7 @@ function invalidateHistoryRequests(id) {
 
 function beginNavigation(identity = null) {
   const generation = navigationIntents.begin();
+  resumeAddressedContext = null;
   if (coldSelectionRead) {
     const { id, controller } = coldSelectionRead;
     coldSelectionRead = null;
@@ -3901,8 +3903,14 @@ function cancelReadPaint(id, entry, render) {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     for (const [id, entry] of acknowledgedFinalByTask) if (entry.phase === "paint") cancelReadPaint(id, entry, "hidden");
+    return;
   }
-  if (document.visibilityState === "visible") considerDisplayedFinal(selectedTaskId);
+  if (resumeAddressedContext) {
+    const resume = resumeAddressedContext;
+    resumeAddressedContext = null;
+    requestAnimationFrame(resume);
+  }
+  considerDisplayedFinal(selectedTaskId);
 });
 
 function dataUrlBody(dataUrl) {
@@ -6734,7 +6742,11 @@ function finishAddressedNavigation(opened, params, started) {
     && selectedTaskId === id;
   let contextStarted = false;
   const settleContext = () => {
-    if (!opened.historyContextDeferred || contextStarted || !isCurrent() || document.hidden) return;
+    if (!opened.historyContextDeferred || contextStarted || !isCurrent()) return;
+    if (document.hidden) {
+      resumeAddressedContext = settleContext;
+      return;
+    }
     contextStarted = true;
     void refresh();
     void enqueueTaskHistoryLoad(id, history, { onlyWhenSelected: true, addressedNavigation: navigation });
@@ -6750,7 +6762,10 @@ function finishAddressedNavigation(opened, params, started) {
       && rect?.height > 0 && viewport && rect.bottom > viewport.top && rect.top < viewport.bottom;
     return { outcome: visible ? "succeeded" : "cancelled", metadata: { render: visible ? "focused" : "unfocused" } };
   }, isCurrent, settleContext);
-  if (!scheduled) requestAnimationFrame(settleContext);
+  if (!scheduled) {
+    if (document.hidden) settleContext();
+    else requestAnimationFrame(settleContext);
+  }
 }
 
 async function loadAddressedTurn(params) {
