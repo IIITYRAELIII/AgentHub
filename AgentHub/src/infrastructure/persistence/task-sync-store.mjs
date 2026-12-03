@@ -11,6 +11,7 @@ import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
+import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import {
@@ -343,10 +344,11 @@ function terminalHistoryTurns(history) {
 }
 
 function preserveTerminalHistory(terminals, history) {
-  return (Array.isArray(history) ? history : []).map((turn) => {
+  const reconciled = (Array.isArray(history) ? history : []).map((turn) => {
     const terminal = terminals.get(String(turn?.id ?? "").trim());
     const status = String(turn?.status ?? "").trim().toLowerCase();
     const incomingIsTerminal = turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+    if (turn?.completedAtRevision > 0 && terminal?.completedAtRevision > turn.completedAtRevision) return terminal;
     if (terminal?.userMessageAuthority === "terminal-ledger" && incomingIsTerminal) {
       return {
         ...turn,
@@ -370,6 +372,15 @@ function preserveTerminalHistory(terminals, history) {
     }
     return terminal && !incomingIsTerminal ? structuredClone(terminal) : turn;
   });
+  const retained = new Set(reconciled.map(turn => String(turn?.id ?? "").trim()));
+  for (const [id, terminal] of terminals) {
+    // An independently committed turn can be absent from an older Thread snapshot.
+    if (retained.has(id) || !(terminal.completedAtRevision > 0) || isCodexAutoCompactionTurnId(id)) continue;
+    const at = Date.parse(terminal.startedAt || terminal.completedAt);
+    const successor = reconciled.findIndex(turn => Date.parse(turn.startedAt || turn.completedAt) > at);
+    reconciled.splice(successor < 0 ? reconciled.length : successor, 0, terminal);
+  }
+  return reconciled;
 }
 
 function canonicalTerminalAgentSource(existingMessages, turnId, incomingMessage) {
@@ -2804,21 +2815,23 @@ export class LocalTaskSyncStore {
     const durableMetadataHistory = preserveDurableResponseAnnotationReferences(existing.history, enrichedHistory);
     const displayHistory = preserveUserDisplay(existing.history, durableMetadataHistory, task);
     const cleanedHistory = cleanHistory(displayHistory, this.#historyLimit, { provider: task.provider });
-    const effectiveSnapshot = terminalSafeSnapshot(existing, snapshot, terminals);
-    const next = persistedTask({
-      ...existing,
-      ...task,
-      title: task.title ?? task.taskTitle ?? existing.title,
-      model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task),
-      running: effectiveSnapshot ? effectiveSnapshot.active === true : existing.running === true,
-      executionOwner: effectiveSnapshot?.executionOwner ?? existing.executionOwner,
-      turnId: effectiveSnapshot?.turnId ?? existing.turnId,
-      lastActivityAtMs: effectiveSnapshot?.activityAtMs ?? existing.lastActivityAtMs,
-      stage: effectiveSnapshot?.stage ?? existing.stage,
-      answer: effectiveSnapshot?.answer ?? existing.answer,
-      syncedAtMs: nowMs,
-      history: cleanedHistory,
-    }, this.#canonicalizeProjectRoot);
+    const effectiveSnapshot = terminalSafeSnapshot(existing, snapshot?.historyOnly ? null : snapshot, terminals);
+    const next = snapshot?.historyOnly === true && existing.threadId
+      ? { ...existing, history: cleanedHistory }
+      : persistedTask({
+        ...existing,
+        ...task,
+        title: task.title ?? task.taskTitle ?? existing.title,
+        model: effectiveSnapshot?.model ?? task.model ?? existing.model ?? this.#latestJournalModel(task),
+        running: effectiveSnapshot ? effectiveSnapshot.active === true : existing.running === true,
+        executionOwner: effectiveSnapshot?.executionOwner ?? existing.executionOwner,
+        turnId: effectiveSnapshot?.turnId ?? existing.turnId,
+        lastActivityAtMs: effectiveSnapshot?.activityAtMs ?? existing.lastActivityAtMs,
+        stage: effectiveSnapshot?.stage ?? existing.stage,
+        answer: effectiveSnapshot?.answer ?? existing.answer,
+        syncedAtMs: nowMs,
+        history: cleanedHistory,
+      }, this.#canonicalizeProjectRoot);
     const metadataChanged = next && taskMetadataChanged(existing, next);
     const historyChanged = JSON.stringify(existing.history ?? []) !== JSON.stringify(cleanedHistory);
     const searchFingerprint = searchHistoryFingerprint(enrichedHistory);
@@ -3062,15 +3075,70 @@ export class LocalTaskSyncStore {
     return rows.length === 1 ? this.#hydrateHistoryRows(rows)[0] ?? null : null;
   }
 
-  async readHistoryPage(references, options = {}) {
+  missingRecentHistoryTurns(references, { maximumPayloadBytes }) {
+    if (!existsSync(this.#terminalDatabaseFile)) return [];
+    if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
+      return [];
+    }
+    const retainedWindow = this.#database.prepare(`
+      SELECT started_at, completed_at FROM task_read_model_turns
+      WHERE provider = ? AND thread_id = ?
+      ORDER BY position DESC LIMIT 1 OFFSET ?
+    `);
+    const missing = this.#database.prepare(`
+      WITH recent AS MATERIALIZED (
+        SELECT turn_id FROM journal_records INDEXED BY journal_records_task_idx
+        WHERE provider = ? AND task_thread_id = ? AND thread_id = ? AND completed_at_ms >= ?
+        ORDER BY completed_at_ms DESC LIMIT ?
+      )
+      SELECT recent.turn_id AS turnId FROM recent
+      WHERE NOT EXISTS (
+        SELECT 1 FROM task_read_model_turns INDEXED BY task_read_model_turns_id
+        WHERE provider = ? AND thread_id = ? AND id = recent.turn_id
+      )
+    `);
+    const terminals = new DatabaseSync(this.#terminalDatabaseFile, { readOnly: true });
+    try {
+      if (!terminals.prepare("SELECT 1 FROM pragma_table_info('provider_turn_terminals') WHERE name = 'payload_bytes'").get()) {
+        return [];
+      }
+      const eligible = terminals.prepare(`
+        SELECT 1 FROM provider_turn_terminals
+        WHERE provider = ? AND thread_id = ? AND turn_id = ?
+          AND payload_bytes BETWEEN 1 AND ?
+      `);
+      const identities = [];
+      for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
+        // Replay inserts before the first later position, then keeps the
+        // tail. With a full window, a turn that ended before the first retained
+        // turn began would be inserted and immediately evicted.
+        const firstRetained = retainedWindow.get(provider, threadId, this.#historyLimit - 1);
+        const firstStart = Date.parse(firstRetained?.started_at || firstRetained?.completed_at);
+        for (const { turnId } of missing.iterate(provider, threadId, threadId,
+          Number.isFinite(firstStart) ? firstStart : Number.MIN_SAFE_INTEGER,
+          this.#historyLimit, provider, threadId)) {
+          if (!eligible.get(provider, threadId, turnId, maximumPayloadBytes)) continue;
+          identities.push({ provider, threadId, turnId });
+          if (identities.length === 4) return identities;
+        }
+      }
+      return identities;
+    } finally {
+      terminals.close();
+    }
+  }
+
+  async readHistoryPage(references, { deferRecovery = false, ...options } = {}) {
     const { timing } = options;
+    const read = () => this.historyPage(references, options);
+    const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
+    if (deferRecovery) return { ...readPage(), recoveryDeferred: true };
     const database = this.#database;
     const readChanges = database?.prepare(
       "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
     );
     const before = readChanges?.get();
-    const read = () => this.historyPage(references, options);
-    const page = timing ? timing.sync("history-sqlite-page", read) : read();
+    const page = readPage();
     const candidates = page.items.filter(({ turn }) => (
       turn.completed === true && turn.active !== true
       && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION

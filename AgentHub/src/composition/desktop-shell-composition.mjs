@@ -1,3 +1,4 @@
+import { createDesktopHistoryProjection } from "../interfaces/desktop/desktop-task-history.mjs";
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
@@ -13,7 +14,7 @@ import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-dir
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
-import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -284,10 +285,16 @@ export function createDesktopShellComposition({
       commandTrace: commandTraceService,
       hasAllowedUsers: () => Boolean(config.allowedUserIds.size),
       androidEnabled: () => Boolean(config.components.androidApp),
+      readCodexAnnotationSource: async (identity, startedAt) => {
+        const file = await findCodexRolloutPath(identity.threadId, startedAt);
+        return file ? readCodexAnnotationSourceInWorker(file, identity) : null;
+      },
       readCachedHistory,
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
-      readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
+      ...createDesktopHistoryProjection({
+        taskSyncStore, turnEndDelivery, warn: (...args) => console.warn(...args),
+      }),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();
         let file;
@@ -313,7 +320,6 @@ export function createDesktopShellComposition({
           }
         }
       },
-      readHistoryPage: (...args) => taskSyncStore.readHistoryPage(...args),
       refreshHistory,
       attachmentImporter: importCodexDesktopAttachments,
       warn: (...args) => console.warn(...args),

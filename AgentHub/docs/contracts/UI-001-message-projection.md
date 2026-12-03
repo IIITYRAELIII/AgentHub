@@ -269,7 +269,12 @@ selection can survive replacement when the same canonical item owns the body
 and the selected UTF-16 range agrees. Reuse of the same DOM node by another
 item cannot supply the source surface. A missing render binding and a missing
 canonical projection produce distinct content-free trace decisions. Content,
-surface and selection hashes remain mandatory for source navigation.
+surface and selection hashes remain mandatory for source navigation. Use the
+original message in the current dialog. An exact alias must come from the
+addressed source proof before focusing the retained item. If the original is
+outside the loaded window, use the addressed history turn and verify its
+rendered range. An unavailable or incompatible surface produces a visible
+refusal. Source navigation does not insert a second message into the dialog.
 
 Large compaction snapshots and user-input records do not become agent trace
 items. Exact source reads validate their complete JSON structure with bounded
@@ -560,6 +565,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   original rendering. The addressed read
   neither refreshes the provider nor repairs retained history. See
   ADR-HUB-598.
+  On an exact item miss, a saved native Codex final may address the one
+  retained `turnId:rollout-agent:final` of that completed turn. The local
+  rollout must prove the session, exact native completion and matching
+  terminal body. The canonical retained body must match that proof. The
+  read returns it under the locator's original identity for the same
+  versioned content, surface and selected-range checks. A direct hit
+  takes precedence. See ADR-HUB-619.
   New agent body locators use version 2. Their canonical hash binds the
   message identity and body, independently of the adjacent reasoning and
   activity groups. The rendered surface and selected range hashes are still
@@ -1325,8 +1337,10 @@ from the canonical chat history. The page cursor includes older turns omitted
 to fit the transport budget. When newer requests would displace the known
 final, the first page can end at that exchange. Its actual bounds are returned,
 and the post-paint refresh loads newer turns. Selection, identity, exact final revision and
-freshness guards still apply. After the first paint, the existing refresh
-path retains the page's scroll and cursor. See ADR-HUB-536.
+freshness guards still apply. The cold page renders already committed history.
+When recovery is deferred, older-page requests use the refreshed cursor;
+recovery can insert a missing turn before the provisional one. The existing
+post-paint refresh retains the reading position. See ADR-HUB-536 and ADR-HUB-619.
 The same rendered-final and durable read-cursor owner clears Ready on both
 tabs and activity cards. See ADR-HUB-427 and ADR-HUB-517.
 ## Task attachment and retired Spark actions (ADR-HUB-434)

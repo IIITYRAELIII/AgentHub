@@ -10,6 +10,7 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
 import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
 import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
@@ -416,6 +417,47 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
+export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
+  const recovering = new Map();
+  const recover = (identity, timing) => {
+    const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
+    if (recovering.has(key)) return recovering.get(key);
+    const operation = Promise.resolve().then(() => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing }))
+      .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
+      .finally(() => recovering.delete(key));
+    recovering.set(key, operation);
+    return operation;
+  };
+  return {
+    async readExactHistoryTurn(identity) {
+      const retained = taskSyncStore.historyTurn(identity);
+      if (retained || !identity.requireUnique) return retained;
+      const recovered = await recover(identity);
+      const current = taskSyncStore.historyTurn(identity);
+      if (current || !recovered) return current;
+      // Exact citations can address a durable turn older than the rolling page.
+      // An ambiguous retained turn must still fail closed.
+      return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
+    },
+    async readHistoryPage(references, { exactFocus = false, ...options } = {}) {
+      const { timing } = options;
+      // The first paint reads committed rows only. Its provisional cursor is
+      // replaced by the ordinary post-paint read before older-page navigation.
+      if (!options.deferRecovery && options.before == null && !exactFocus) {
+        const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+          maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+        });
+        const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+        for (const identity of candidates) {
+          if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing));
+          else await recover(identity);
+        }
+      }
+      return taskSyncStore.readHistoryPage(references, options);
+    },
+  };
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
@@ -674,8 +716,28 @@ export function createDesktopTaskHistoryFactory({
       if (turn?.id !== source.turnId) return result;
       const messages = Array.isArray(turn.messages) ? turn.messages : [];
       const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
-      if (matches.length !== 1) return result;
-      const message = matches[0];
+      if (matches.length > 1) return result;
+      let message = matches[0];
+      // Restoring a missing turn can materialize its native final in place of
+      // the rollout projection used when a quote was selected. In either
+      // direction only the exact completion from this Thread proves the alias.
+      if (!message && provider === "codex" && turn.completed === true && !turn.active && turn.status === "completed") {
+        const rolloutFinal = `${source.turnId}:rollout-agent:final`;
+        const finals = messages.filter(candidate => candidate.role === "agent" && candidate.kind !== "subagent"
+          && ["final", "final_answer", "finalAnswer"].includes(candidate.phase));
+        if (finals.length !== 1) return result;
+        const final = finals[0];
+        const nativeId = source.itemId === rolloutFinal ? final.itemId
+          : final.itemId === rolloutFinal ? source.itemId : null;
+        if (!/^msg_[a-z0-9_-]+$/iu.test(nativeId ?? "")) return result;
+        const nativeText = await measure("history-annotation-native-final", () =>
+          historyReader.readCodexAnnotationSource?.({
+            threadId: selectedThreadId, turnId: source.turnId, itemId: nativeId,
+          }, turn.startedAt));
+        if (!nativeText || nativeText !== final.text) return result;
+        message = final;
+      }
+      if (!message) return result;
       const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
@@ -694,6 +756,7 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        ...(message.itemId !== source.itemId ? { retainedItemId: message.itemId } : {}),
         text: String(message.text ?? ""),
         ...(source.version === BODY_SOURCE_VERSION ? {} : {
           reasoning: String(message.reasoning ?? ""),
@@ -873,6 +936,7 @@ export function createDesktopTaskHistoryFactory({
         timing,
         before: params.before,
         limit,
+        ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
       }))
       : null;
@@ -1085,7 +1149,7 @@ export function createDesktopTaskHistoryFactory({
     let focusOutsidePage = false;
     if (focusSource && focusIndex < 0 && typeof historyReader.readTurn === "function") {
       const turn = await measure("history-local-read", () => historyReader.readTurn({
-        provider, threadId: selectedThreadId, turnId: focusTurnId,
+        provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
       }));
       if (turn?.id === focusTurnId) {
         focusIndex = rawPage.length;
@@ -1134,6 +1198,7 @@ export function createDesktopTaskHistoryFactory({
       messageTotal,
       ...(sourceFresh === false ? { sourceFresh: false } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
+      ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
       start,
       end,
       nextBefore: start > 0 ? start : null,

@@ -98,6 +98,8 @@ export class LegacyTurnEndProjectionAdapter {
   }
 }
 
+export const MAX_HISTORY_REPLAY_PAYLOAD_BYTES = 1024 * 1024;
+
 export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
@@ -112,6 +114,8 @@ export class TurnEndDeliveryService {
     runLifecycleTerminals = null,
     taskRuns,
     persistHistory = async () => {},
+    readHistoryProjection = null,
+    readHistoryTerminal = null,
     projectTurn,
     flushTurnProjections = null,
     ensureTurnUsageFact = null,
@@ -137,6 +141,8 @@ export class TurnEndDeliveryService {
     this.runLifecycleTerminals = runLifecycleTerminals;
     this.taskRuns = taskRuns;
     this.persistHistory = persistHistory;
+    this.readHistoryProjection = readHistoryProjection;
+    this.readHistoryTerminal = readHistoryTerminal;
     this.projectTurn = projectTurn;
     this.flushTurnProjections = flushTurnProjections;
     this.ensureTurnUsageFact = ensureTurnUsageFact;
@@ -325,12 +331,33 @@ export class TurnEndDeliveryService {
     return { rawCompletion, completion, history, body, recoveredCompletedAt };
   }
 
-  async #persistTerminalHistory(history, completion, body) {
+  async #persistTerminalHistory(history, completion, body, { historyOnly = false, onHistoryWriteTiming } = {}) {
     const result = await this.persistHistory(history, {
       answer: body, status: completion.status, active: false,
       turnId: completion.turnId, terminalRevision: completion.terminalRevision, completedAt: completion.completedAt,
+      ...(historyOnly ? { historyOnly: true } : {}),
+      ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
     if (result?.failed) throw new Error(`history projection failed: ${result.error || "unknown error"}`);
+    return result;
+  }
+
+  async restoreMissingHistoryTurn(identity, { timing } = {}) {
+    if (await this.readHistoryProjection?.(identity)) return;
+    const readTerminal = () => this.readHistoryTerminal?.(identity);
+    const terminal = timing ? await timing.measure("history-missing-turn-terminal-read", readTerminal)
+      : await readTerminal();
+    if (!terminal || !projectionIdentityMatches(terminal, identity)
+      || terminal.payload?.completion?.aggregateOnly === true
+      || !projectionIdentityMatches(terminal.payload?.completion, identity)
+      || !projectionIdentityMatches(terminal.payload?.history, identity)) return;
+    const { completion, history, body } = await this.#projectionInputs(terminal);
+    if (await this.readHistoryProjection?.(identity)) return;
+    const projected = await this.#persistTerminalHistory(history, completion, body, {
+      historyOnly: true,
+      onHistoryWriteTiming: timing?.sqliteMutation?.("history-missing-turn-replay-sqlite"),
+    });
+    return projected?.turn;
   }
 
   async prepareStartupCommandAdmission() {
@@ -389,11 +416,12 @@ export class TurnEndDeliveryService {
           let journalCurrent = projectionRecordMatches(projection, completion, notificationBody);
           const repairHistoryDate = recoveredCompletedAt && projectionIdentityMatches(projection?.record, completion)
             && projection.record.completedAt !== recoveredCompletedAt;
-          // For a sparse terminal the journal proof alone does not cover the exact
-          // history revision, even if its display and accounting are already current.
-          if (!journalCurrent || sparseTime || preservesReportedUsage(projection?.record, completion)) {
+          const historyMissing = journalCurrent && completion.aggregateOnly !== true && this.readHistoryProjection
+            && !await measure("terminal-history-readback", claimed, () => this.readHistoryProjection(completion));
+          // The Journal and chat are independent projections, including during retry.
+          if (historyMissing || !journalCurrent || sparseTime || preservesReportedUsage(projection?.record, completion)) {
             await measure("terminal-history-persist", claimed,
-              () => this.#persistTerminalHistory(history, completion, notificationBody));
+              () => this.#persistTerminalHistory(history, completion, notificationBody, { historyOnly: Boolean(historyMissing) }));
             // The exact final is already durable and readable by task-history.
             // Publish its existing last-message projection before accounting or
             // the global journal index can stall. This is not an outbox ACK:

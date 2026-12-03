@@ -218,6 +218,7 @@ async function openFixture(page, {
   folderControlHandler = null,
   annotationSourceReader = null,
   activityPageReader = null,
+  focusedHistoryReader = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
@@ -228,6 +229,7 @@ async function openFixture(page, {
   if (folderControlHandler) await page.exposeFunction("__fixtureFolderControl", folderControlHandler);
   if (annotationSourceReader) await page.exposeFunction("__fixtureAnnotationSourceReader", annotationSourceReader);
   if (activityPageReader) await page.exposeFunction("__fixtureActivityPageReader", activityPageReader);
+  if (focusedHistoryReader) await page.exposeFunction("__fixtureFocusedHistoryReader", focusedHistoryReader);
   await page.addInitScript(({
     initialSnapshot, initialHistory, initialDrafts, authorityAvailable, holdAuthority, attachmentOpenFailure,
     transportSurface, direct, followSelection,
@@ -410,8 +412,10 @@ async function openFixture(page, {
         }
         else if (message.action === "task-history" && (
           (message.params.tracePage && typeof window.__fixtureTracePageReader === "function")
-          || (message.params.annotationSource && typeof window.__fixtureAnnotationSourceReader === "function"))) {
-          const reader = message.params.annotationSource ? window.__fixtureAnnotationSourceReader : window.__fixtureTracePageReader;
+          || (message.params.annotationSource && typeof window.__fixtureAnnotationSourceReader === "function")
+          || (message.params.focusTurnId && typeof window.__fixtureFocusedHistoryReader === "function"))) {
+          const reader = message.params.annotationSource ? window.__fixtureAnnotationSourceReader
+            : message.params.focusTurnId ? window.__fixtureFocusedHistoryReader : window.__fixtureTracePageReader;
           void reader(message.params).then(
             result => respond({ id: message.id, result }),
             failure => respond({ id: message.id, ok: false, error: String(failure?.message ?? failure) }),

@@ -335,6 +335,7 @@ export async function createProviderApplicationComposition({
     defaultNotificationChatId,
     changedFilesForRun: accounting.changedFilesForRun,
     persistManagedRunHistory: api.persistManagedRunHistory,
+    readHistoryProjection: identity => runtimeData.taskSyncStore.historyTurn(identity),
     resolveCodexTerminalAttachments: codexObservability.resolveTerminalAttachments,
     readCodexGeneratedImages: codexObservability.generatedImages.read,
     runtimeStateStore,

@@ -308,13 +308,14 @@ function configure(database) {
   `);
 }
 
-function selectTerminal(database, key) {
+function selectTerminal(database, key, maximumPayloadBytes = null) {
   return terminalRow(database.prepare(`
     SELECT provider, thread_id, turn_id, terminal_revision, status, final_answer,
       usage_identity, last_message_json, payload_json, content_hash, committed_at
     FROM provider_turn_terminals
     WHERE provider = ? AND thread_id = ? AND turn_id = ?
-  `).get(key.provider, key.threadId, key.turnId));
+      AND (? IS NULL OR payload_bytes BETWEEN 1 AND ?)
+  `).get(key.provider, key.threadId, key.turnId, maximumPayloadBytes, maximumPayloadBytes));
 }
 
 function selectOutbox(database, key) {
@@ -817,11 +818,11 @@ export class ProviderTurnTerminalStore {
     return statuses;
   }
 
-  get(value) {
+  get(value, { maximumPayloadBytes = null } = {}) {
     const key = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
-      try { return selectTerminal(database, key); } finally { database.close(); }
+      try { return selectTerminal(database, key, maximumPayloadBytes); } finally { database.close(); }
     });
   }
 

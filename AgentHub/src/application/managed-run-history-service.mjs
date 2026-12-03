@@ -36,6 +36,8 @@ export class ManagedRunHistoryService {
     turnId = run?.turnId,
     terminalRevision = null,
     completedAt = null,
+    historyOnly = false,
+    onHistoryWriteTiming,
   } = {}) {
     if (!run?.threadId || !turnId) return;
     // Служебная свёртка контекста Claude не является ходом разговора.
@@ -89,6 +91,7 @@ export class ManagedRunHistoryService {
       const projection = codexAssistantResponseProjection(answer || run.responseText, run.responseAnnotationReferences);
       advancePreparePhase?.("historyReadMs");
       const history = this.taskSyncStore.history(run);
+      const hadTurn = history.some(item => item?.id === turnId);
       advancePreparePhase?.("historyMergeMs");
       this.mergeActiveHistory(history, {
         active: true,
@@ -142,6 +145,7 @@ export class ManagedRunHistoryService {
           ));
           if (existing) {
             existing.text = current.answer || existing.text || "Изображение";
+            if (!active && status === "completed") existing.phase = "final";
             if (projection.responseAnnotationReferences.length) {
               existing.responseAnnotationReferences = projection.responseAnnotationReferences;
             }
@@ -152,6 +156,7 @@ export class ManagedRunHistoryService {
               itemId,
               role: "agent",
               text: current.answer || "Изображение",
+              ...(!active && status === "completed" ? { phase: "final" } : {}),
               ...(projection.responseAnnotationReferences.length
                 ? { responseAnnotationReferences: projection.responseAnnotationReferences }
                 : {}),
@@ -162,7 +167,15 @@ export class ManagedRunHistoryService {
           current.messages = messages;
         }
       }
-      const snapshot = {
+      if (!active && !hadTurn && current) {
+        const at = Date.parse(current.startedAt || current.completedAt);
+        const successor = history.findIndex(item => Date.parse(item.startedAt || item.completedAt) > at);
+        if (successor >= 0) {
+          history.splice(history.indexOf(current), 1);
+          history.splice(successor, 0, current);
+        }
+      }
+      const snapshot = historyOnly ? { historyOnly: true } : {
         active,
         turnId: active ? turnId : null,
         activityAtMs,
@@ -175,8 +188,13 @@ export class ManagedRunHistoryService {
         const preparedAt = performance.now();
         advancePreparePhase(null, preparedAt);
         prepareMs = preparedAt - traceStartedAt;
+      }
+      if (traceStartedAt !== null || onHistoryWriteTiming) {
         await this.taskSyncStore.recordHistory(run, history, snapshot, undefined, {
-          onTiming: (timing) => { writeTiming = timing; },
+          onTiming: timing => {
+            writeTiming = timing;
+            onHistoryWriteTiming?.(timing);
+          },
         });
       } else {
         await this.taskSyncStore.recordHistory(run, history, snapshot);
@@ -184,7 +202,7 @@ export class ManagedRunHistoryService {
       // Terminal delivery waits for its own committed write. The save fence
       // also waits for later, unrelated mutations to the same store.
       if (active) await this.taskSyncStore.save();
-      if (!active && telemetry && this.telemetryStore?.upsert) {
+      if (!active && !historyOnly && telemetry && this.telemetryStore?.upsert) {
         // The canonical history already retains telemetry. Its optional query
         // index cannot hold terminal delivery or invalidate committed history.
         void Promise.resolve().then(() => this.telemetryStore.upsert(telemetry)).catch((error) => {
@@ -219,6 +237,7 @@ export class ManagedRunHistoryService {
       return {
         absorbed: false,
         terminalRevision: resolvedTerminalRevision,
+        ...(historyOnly && current ? { turn: current } : {}),
       };
     } catch (error) {
       if (advancePreparePhase && preparePhase) {

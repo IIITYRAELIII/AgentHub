@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
@@ -31,13 +32,14 @@ function legacyTurn(id, minute = "00") {
   };
 }
 
-async function fixture(t, histories, terminals) {
+async function fixture(t, histories, terminals, storeOptions = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-history-page-recovery-"));
   const options = {
     filePath: path.join(directory, "task-sync.json"),
     databaseFile: path.join(directory, "journal.sqlite"),
     terminalDatabaseFile: path.join(directory, "runtime.sqlite"),
     messageCommandDatabaseFile: path.join(directory, "message-command-ledger.sqlite"),
+    ...storeOptions,
   };
   let store = new LocalTaskSyncStore(options);
   t.after(async () => {
@@ -117,6 +119,50 @@ async function fixture(t, histories, terminals) {
     },
   };
 }
+
+test("a full chat window does not replay older completed turns it would immediately evict", async (t) => {
+  const prior = legacyTurn("outside", "03");
+  const inWindow = legacyTurn("gap", "05");
+  // A backdated retained turn must not move the writer's positional boundary.
+  const history = [legacyTurn("first", "04"), legacyTurn("backdated", "01")];
+  const { store, options } = await fixture(t, [[task, history]], [
+    { turnId: prior.id, users: [] }, { turnId: inWindow.id, users: [] },
+  ], { historyLimit: 2 });
+  const journal = new JournalDatabase(options.databaseFile);
+  try {
+    await journal.upsertRecords([prior, inWindow].map(turn => ({
+      ...task, turnId: turn.id, taskThreadId: task.threadId, status: "completed",
+      startedAt: turn.startedAt, completedAt: turn.startedAt, prompt: turn.prompt, body: turn.answer,
+    })));
+  } finally {
+    await journal.close();
+  }
+  const find = () => store.missingRecentHistoryTurns([task], { maximumPayloadBytes: 1024 * 1024 });
+  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+  assert.equal(store.historyTurn({ ...task, turnId: prior.id }), null);
+  assert.deepEqual(find().map(candidate => candidate.turnId), [inWindow.id]);
+});
+
+test("cold read returns before exact terminal identity recovery enters the writer", async (t) => {
+  const turn = legacyTurn("unrepaired");
+  const users = [{ itemId: "exact-user", role: "user", text: "Canonical question", clientUserMessageId: "exact-user" }];
+  const { store } = await fixture(t, [[task, [turn]]], [{ turnId: turn.id, users }]);
+  const stages = [];
+  const timing = {
+    sync: (stage, operation) => { stages.push(stage); return operation(); },
+    measure: async (stage, operation) => { stages.push(stage); return operation(); },
+    sqliteMutation: stage => () => stages.push(stage),
+  };
+  const cold = await store.readHistoryPage([task], { ...CHAT_HISTORY_VISIBILITY, timing, deferRecovery: true });
+  assert.equal(cold.recoveryDeferred, true);
+  assert.ok(cold.items[0].turn.messages.every(message => message.clientUserMessageId !== "exact-user"));
+  assert.ok(stages.includes("history-sqlite-page"));
+  assert.ok(!stages.includes("history-terminal-identity-repair-sqlite"));
+  const settled = await store.readHistoryPage([task], { ...CHAT_HISTORY_VISIBILITY, timing });
+  assert.equal(settled.recoveryDeferred, undefined);
+  assert.ok(settled.items[0].turn.messages.some(message => message.clientUserMessageId === "exact-user"));
+  assert.ok(stages.includes("history-terminal-identity-repair-sqlite"));
+});
 
 test("opening an old page recovers exact terminal users without repairing unopened turns or replaying aliases", async (t) => {
   const origin = {

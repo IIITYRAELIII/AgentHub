@@ -899,6 +899,12 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
+The first cold page reads committed rows and defers both missing-turn and
+terminal-identity recovery to the existing post-paint history request. A full
+retained window excludes journal turns proven older than the retained range
+from repeated bulk recovery. Exact lookup can still address those turns.
+The opening trace ID joins the candidate search, terminal read, replay and
+SQLite writer timings to the first paint. See ADR-HUB-619.
 The history trace records one SQLite repair outcome under the original request
 ID for each page mutation. It separates time before
 dequeue, execution, persistence attempts and SQLite contention. The enclosing
@@ -1403,7 +1409,7 @@ runtime observations and source/fixture AFTER are distinct acceptance evidence.
 The existing bounded recorder owns these measurements. See ADR-HUB-427.
 
 The direct HTTP history route uses the original navigation trace ID for the
-local page, terminal repair, attachment hydration, projection, response
+local page, post-paint terminal repair, attachment hydration, projection, response
 budget, versioning, JSON encode, optional compression and response-write
 phases. The browser measures request-to-headers, body transfer and JSON
 parsing separately when its resource timing includes the matching HTTP

@@ -1,6 +1,6 @@
 import { ManagedRunLifecycleService } from "../application/managed-run-lifecycle-service.mjs";
 import { TerminalTurnCommitService } from "../application/terminal-turn-commit-service.mjs";
-import { TurnEndDeliveryService } from "../application/turn-end-delivery-service.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES, TurnEndDeliveryService } from "../application/turn-end-delivery-service.mjs";
 import { CodexRunFinalizer } from "../providers/codex/codex-run-finalizer.mjs";
 import { ProviderTurnTerminalStore } from "../infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { ProviderRunTerminalStore } from "../infrastructure/persistence/provider-run-terminal-store.mjs";
@@ -55,6 +55,7 @@ export function createRunCompletionComposition({
   defaultNotificationChatId,
   changedFilesForRun,
   persistManagedRunHistory,
+  readHistoryProjection,
   resolveCodexTerminalAttachments,
   readCodexGeneratedImages,
   runtimeStateStore,
@@ -121,6 +122,8 @@ export function createRunCompletionComposition({
     runLifecycleTerminals,
     taskRuns,
     persistHistory: persistManagedRunHistory,
+    readHistoryProjection,
+    readHistoryTerminal: identity => terminalStore.get(identity, { maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES }),
     projectTurn: (...args) => runJournal.projectTurn(...args),
     flushTurnProjections: (...args) => runJournal.flushTurnProjections(...args),
     ensureTurnUsageFact: (...args) => runJournal.ensureTurnUsageFact(...args),
