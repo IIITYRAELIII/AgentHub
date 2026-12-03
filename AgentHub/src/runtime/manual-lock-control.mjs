@@ -126,8 +126,10 @@ export class ManualLockControl {
         { kind: "git-integration-block", name: "Git lock inventory", status: "unknown" },
       ]);
       const stopped = await stoppedTaskOwner(this.dataDir).catch(() => false);
-      for (const row of git) rows.push({ ...row, actions: stopped && row.guardVersion === 2
-        && (row.taskId ? row.operationId : row.selection && repositoryGitGuardOwner(row.guardOwner, row.repositoryRoot))
+      for (const row of git) rows.push({ ...row, actions: stopped && (row.taskId
+        ? row.guardVersion === 2 && row.operationId
+        : (row.guardVersion === 2 || (row.guardVersion === 1 && row.operationId == null))
+          && row.selection && repositoryGitGuardOwner(row.guardOwner, row.repositoryRoot))
         ? ["recover-git-guard"] : row.actions ?? [] });
     }
     return { locks: rows };

@@ -2032,8 +2032,16 @@ export class TaskGitWorkspaceService {
         if (error?.code === "ENOENT") return null;
         throw error;
       });
+      const guardIdentity = value => value?.taskId === guardOwner
+        && samePath(value.repositoryRoot, repositoryRoot)
+        && (!shared || (value.operationTaskId ?? null) === task)
+        && typeof guardId === "string" && nativeGuardId.test(guardId)
+        && value.guardId === guardId && (repositoryOnly
+          ? (value.operationId ?? null) === operationId : !operationId || value.operationId === operationId);
+      const nativeGuardIdentity = value => value?.version === 2 && guardIdentity(value);
+      const repositoryGuardIdentity = value => (value?.version === 2 || (value?.version === 1 && operationId === null))
+        && guardIdentity(value);
       const exactPriorRecovery = () => {
-        if (repositoryOnly) return false;
         const guardCreatedAtMs = Date.parse(String(priorRecovery?.proof?.guardCreatedAt ?? ""));
         const storedGuardCreatedAtMs = Date.parse(String(priorRecovery?.guard?.createdAt ?? ""));
         const bootTimeMs = Date.parse(String(priorRecovery?.proof?.systemBootTime ?? ""));
@@ -2045,7 +2053,8 @@ export class TaskGitWorkspaceService {
         );
         return priorRecovery?.version === 1
           && priorRecovery.guardId === String(guardId ?? "").trim()
-          && priorRecovery.taskId === normalizedTaskId(taskId)
+          && priorRecovery.taskId === (repositoryOnly ? guardOwner : task)
+          && (!repositoryOnly || (priorRecovery.selection === selection && repositoryGuardIdentity(priorRecovery.guard)))
           && samePath(priorRecovery.repositoryRoot, repositoryRoot)
           && exactGuard
           && priorRecovery.proof?.kind === "system-restart-after-guard"
@@ -2067,12 +2076,6 @@ export class TaskGitWorkspaceService {
           guard: recovery.guard,
           proof: recovery.proof,
       });
-      const nativeGuardIdentity = (value) => value?.version === 2
-        && value.taskId === guardOwner && samePath(value.repositoryRoot, repositoryRoot)
-        && (!shared || (value.operationTaskId ?? null) === task)
-        && typeof guardId === "string" && nativeGuardId.test(guardId)
-        && value.guardId === guardId && (repositoryOnly
-          ? (value.operationId ?? null) === operationId : !operationId || value.operationId === operationId);
       const exactNativeRecovery = priorRecovery?.version === 2
         && nativeGuardIdentity(priorRecovery.guard)
         && (!repositoryOnly || priorRecovery.selection === selection)
@@ -2089,7 +2092,7 @@ export class TaskGitWorkspaceService {
       }
       if (
         !guard?.guardId
-        || ((repositoryOnly || guard.version === 2) && !nativeGuardIdentity(guard))
+        || (repositoryOnly ? !repositoryGuardIdentity(guard) : guard.version === 2 && !nativeGuardIdentity(guard))
         || guard.guardId !== String(guardId ?? "").trim()
         || guard.taskId !== guardOwner
         || !samePath(guard.repositoryRoot, repositoryRoot)
@@ -2105,58 +2108,72 @@ export class TaskGitWorkspaceService {
         if (exactNativeRecovery) await discardOwnedWindowsTaskProcessProof(this.#nativeProcessJob(guardOwner, guardId));
         return finish(priorRecovery, true);
       }
-      if (nativeGuardIdentity(guard) && proof?.kind !== "system-restart-after-guard") {
+      const pendingRetirement = cause => Object.assign(new Error(
+        "Task Git guard retained: exact Windows Job retirement evidence is missing or incomplete", { cause }), {
+        code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING",
+      });
+      if (nativeGuardIdentity(guard) && (repositoryOnly || proof?.kind !== "system-restart-after-guard")) {
         const job = { ...this.#nativeProcessJob(guardOwner, guardId), protocol: guard.jobProtocol };
         let completion = await readOwnedWindowsTaskProcessProof(job);
         await combined.assertOwned();
         const permit = completion ? null : await fenceOwnedWindowsTaskLaunch(job);
         if (!completion && !permit) completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
         const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job);
-        if (!completion && !permit && !retirement) throw Object.assign(new Error(
-          "Task Git guard retained: exact Windows Job retirement evidence is missing or incomplete"), {
-          code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING",
-        });
-        const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
-          ...(repositoryOnly ? { selection } : {}),
-          proof: { ...(completion ? { kind: "windows-owned-job-retired", completion }
-            : permit ? { kind: "windows-owned-job-fenced-before-execution", permit }
-              : { kind: "windows-owned-job-retired-without-result", retirement }), verifiedAt: new Date().toISOString() } };
-        await combined.assertOwned();
-        await writeSelectedRecord(recoveryFile, recovery);
-        await combined.assertOwned();
-        await this.removeProcessGuard(file);
-        await discardOwnedWindowsTaskProcessProof(job);
-        return finish(recovery, false);
+        if (completion || permit || retirement) {
+          const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
+            ...(repositoryOnly ? { selection } : {}),
+            proof: { ...(completion ? { kind: "windows-owned-job-retired", completion }
+              : permit ? { kind: "windows-owned-job-fenced-before-execution", permit }
+                : { kind: "windows-owned-job-retired-without-result", retirement }), verifiedAt: new Date().toISOString() } };
+          await combined.assertOwned();
+          await writeSelectedRecord(recoveryFile, recovery);
+          await combined.assertOwned();
+          await this.removeProcessGuard(file);
+          await discardOwnedWindowsTaskProcessProof(job);
+          return finish(recovery, false);
+        }
+        if (!repositoryOnly || guard.jobProtocol != null) throw pendingRetirement();
       }
-      if (proof?.kind !== "system-restart-after-guard" || proof?.confirmed !== true) {
+      if (!repositoryOnly && (proof?.kind !== "system-restart-after-guard" || proof?.confirmed !== true)) {
         throw new Error("Task Git guard recovery requires a trusted system restart after guard creation");
       }
-      const summary = String(proof?.summary ?? "").trim();
+      const summary = repositoryOnly ? "Windows boot postdates the selected repository Git guard"
+        : String(proof?.summary ?? "").trim();
       if (!summary || summary.length > 1_000 || summary.includes("\0")) {
         throw new Error("Task Git guard recovery requires bounded operator evidence");
       }
       const guardCreatedAtMs = Date.parse(String(guard.createdAt ?? ""));
-      const bootIdentity = await this.readSystemBootIdentity();
+      if (repositoryOnly && !Number.isFinite(guardCreatedAtMs)) throw pendingRetirement();
+      let bootIdentity;
+      try {
+        bootIdentity = await this.readSystemBootIdentity();
+      } catch (error) {
+        throw repositoryOnly ? pendingRetirement(error) : error;
+      }
       const bootTimeMs = Date.parse(String(bootIdentity?.bootTime ?? ""));
       if (!Number.isFinite(guardCreatedAtMs) || !Number.isFinite(bootTimeMs) || bootTimeMs <= guardCreatedAtMs) {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: system boot does not postdate the guarded process tree");
       }
       if (bootIdentity?.source !== "Win32_OperatingSystem.LastBootUpTime") {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: trusted Windows boot identity is unavailable");
       }
       const executablePath = String(bootIdentity?.executablePath ?? "").trim();
       if (!isTrustedWindowsPowerShellPath(executablePath)) {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: trusted Windows boot executable identity is unavailable");
       }
       await combined.assertOwned();
       const recovery = {
         version: 1,
-        taskId: normalizedTaskId(taskId),
+        taskId: repositoryOnly ? guardOwner : task,
         guardId: guard.guardId,
         repositoryRoot,
         guard,
+        ...(repositoryOnly ? { selection } : {}),
         proof: {
-          kind: proof.kind,
+          kind: "system-restart-after-guard",
           source: bootIdentity.source,
           executablePath,
           summary,
@@ -2166,19 +2183,7 @@ export class TaskGitWorkspaceService {
         },
       };
       await mkdir(path.dirname(recoveryFile), { recursive: true });
-      try {
-        await writeFile(recoveryFile, `${JSON.stringify(recovery, null, 2)}\n`, {
-          encoding: "utf8", flag: "wx", mode: 0o600,
-        });
-      } catch (error) {
-        if (error?.code !== "EEXIST") throw error;
-        if (!exactPriorRecovery()) {
-          throw new Error("Task Git process-tree recovery evidence identity changed");
-        }
-        await combined.assertOwned();
-        await this.removeProcessGuard(file);
-        return finish(priorRecovery, true);
-      }
+      await writeSelectedRecord(recoveryFile, recovery);
       await combined.assertOwned();
       await this.removeProcessGuard(file);
       return finish(recovery, false);

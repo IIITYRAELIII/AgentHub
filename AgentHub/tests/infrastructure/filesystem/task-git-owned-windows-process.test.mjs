@@ -37,6 +37,66 @@ async function optionalFile(file) {
   });
 }
 
+test("offline repository recovery verifies a later Windows boot for historical guards without a Task",
+  { skip: !windows, timeout: 45_000 }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ah-repo-boot-"));
+    t.after(() => rm(root, { force: true, recursive: true }));
+    const dataDir = path.join(root, "data");
+    const repositoryRoot = path.join(root, "repository");
+    await mkdir(repositoryRoot);
+    await run("git", ["init", "-q", "-b", "dev"], { cwd: repositoryRoot, windowsHide: true });
+    const key = taskRepositoryKey(repositoryRoot);
+    const guardOwner = "repository-native-" + key;
+    const guardDir = path.join(dataDir, "task-process-tree-guards", guardOwner);
+    const proofDir = path.join(dataDir, "task-process-tree-recoveries", guardOwner);
+    await Promise.all([mkdir(guardDir, { recursive: true }), mkdir(proofDir, { recursive: true })]);
+    const guardFile = path.join(guardDir, key + ".json");
+    const controls = () => new ManualLockControl({ runtimeRoot: root, desktop: async () => null });
+    const command = async () => ({
+      requestId: randomUUID(), action: "recover-git-guard", original: (await controls().list()).locks[0],
+    });
+    const guard = { taskId: guardOwner, repositoryRoot, cwd: repositoryRoot, scope: "repository", command: ["merge-base"] };
+    const legacy = { ...guard, version: 2, guardId: randomUUID(), operationId: null, operationTaskId: null };
+    const records = path.join(proofDir, createHash("sha256").update("native-" + legacy.guardId).digest("hex") + ".json");
+    await writeFile(records + ".started", JSON.stringify({ version: 1, guardId: legacy.guardId }));
+    await writeFile(records + ".admitted", JSON.stringify({
+      version: 1, guardId: legacy.guardId, parentPid: 4000, parentBirth: "134000000000000000",
+      rootPid: 4004, rootBirth: "134000000100000000",
+    }));
+    const afterBoot = JSON.stringify({ ...legacy, createdAt: new Date().toISOString() });
+    await writeFile(guardFile, afterBoot);
+    await assert.rejects(controls().command(await command()), { code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING" });
+    assert.equal(await optionalFile(guardFile), afterBoot);
+    for (const record of [
+      { ...legacy, createdAt: "2000-01-01T00:00:00Z" },
+      { ...guard, version: 1, guardId: randomUUID(), createdAt: "2000-01-01T00:00:00Z" },
+    ]) {
+      await writeFile(guardFile, JSON.stringify(record));
+      const request = await command();
+      assert.deepEqual(request.original.actions, ["recover-git-guard"]);
+      if (record.version === 2) {
+        const interrupted = new TaskGitWorkspaceService({ dataDir, removeProcessGuard: async () => {
+          throw new Error("interrupted after boot proof was saved");
+        } });
+        await assert.rejects(interrupted.recoverProcessTreeGuard(null, request.original), /interrupted after boot proof/);
+        assert.equal(await optionalFile(guardFile), JSON.stringify(record));
+      }
+      assert.deepEqual(await controls().command(request), {
+        state: "git-guard-released", operationId: null, guardId: record.guardId,
+        retirement: "system-restart-after-guard", reused: record.version === 2,
+      });
+      assert.equal(await optionalFile(guardFile), null);
+      const next = JSON.stringify({ ...legacy, guardId: randomUUID(), createdAt: new Date().toISOString() });
+      await writeFile(guardFile, next);
+      assert.equal((await controls().command(request)).reused, true);
+      assert.equal(await optionalFile(guardFile), next);
+      await assert.rejects(controls().command({
+        ...request, original: { ...request.original, selection: "1".repeat(64) },
+      }), /selection changed/);
+      assert.equal(await optionalFile(guardFile), next);
+    }
+  });
+
 test("offline repository guard fences a Windows Job without a Task or a result and reopens the original receipt",
   { skip: !windows, timeout: 45_000 }, async t => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ah-repo-job-"));

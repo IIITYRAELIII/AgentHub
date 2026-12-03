@@ -88,7 +88,8 @@ export async function cancelStoppedTaskOperation({ dataDir, original, requestId 
 
 export async function recoverStoppedGitGuard({ dataDir, original }) {
   const { taskId, operationId, repositoryRoot, guardId, guardOwner, guardVersion, selection } = original ?? {};
-  if (!guardId || !guardOwner || guardVersion !== 2 || typeof repositoryRoot !== "string" || !path.isAbsolute(repositoryRoot)
+  const knownVersion = guardVersion === 2 || (guardVersion === 1 && !taskId && operationId == null);
+  if (!guardId || !guardOwner || !knownVersion || typeof repositoryRoot !== "string" || !path.isAbsolute(repositoryRoot)
     || (taskId ? !operationId : !/^[a-f0-9]{64}$/u.test(selection ?? ""))) {
     throw new TypeError("An exact native Git guard and its original owner are required");
   }
@@ -103,7 +104,7 @@ export async function recoverStoppedGitGuard({ dataDir, original }) {
       if (!await stoppedTaskOwner(dataDir)) throw new Error("The runtime owner changed during admission");
       const taskGit = new TaskGitWorkspaceService({ dataDir });
       const result = await taskGit.recoverProcessTreeGuard(null, {
-        repositoryRoot, guardId, guardOwner, operationId, selection,
+        repositoryRoot, guardId, guardOwner, operationId: operationId ?? null, selection,
       });
       return { state: "git-guard-released", operationId: operationId ?? null, guardId,
         retirement: result.proof.kind, reused: result.reused };
