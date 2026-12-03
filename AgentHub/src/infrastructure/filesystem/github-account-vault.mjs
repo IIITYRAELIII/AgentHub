@@ -6,7 +6,7 @@ import { protectRuntimeDirectory } from "./runtime-security.mjs";
 import { githubGitConfig, githubProfileSelection } from "./github-git-profile.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { GitHubBrowserAuthorization } from "../network/github-browser-authorization.mjs";
-import { githubOAuthExpiry, githubOAuthOpaque, githubOAuthRandom,
+import { GITHUB_OAUTH_REFRESH_RETRY_MS, githubOAuthExpiry, githubOAuthOpaque, githubOAuthRandom,
   githubOAuthRefreshPair, githubOAuthToken } from "../network/github-oauth-protocol.mjs";
 
 const encrypted = value => typeof value === "string" && /^[A-Za-z0-9+/]+={0,2}$/u.test(value);
@@ -78,6 +78,7 @@ export class GitHubAccountVault {
           || !githubOAuthExpiry(row.expiresAt) || !/^[0-9a-f-]{36}$/u.test(row.generation ?? ""))
         || row.refreshAttempt != null && (!row.refreshSecret || !encrypted(row.refreshAttempt.verifier)
           || row.refreshAttempt.deadline !== row.refreshExpiresAt
+          || row.refreshAttempt.retryAt != null && !githubOAuthExpiry(row.refreshAttempt.retryAt)
           || row.refreshAttempt.uncertain != null && row.refreshAttempt.uncertain !== true)
         || row.id !== selected.id || JSON.stringify(row.account) !== JSON.stringify(selected.account)) throw new Error();
       return row;
@@ -130,42 +131,62 @@ export class GitHubAccountVault {
   #canRefresh(row) { return row.refreshSecret && this.now() < row.refreshExpiresAt; }
   async needsReconnect(row) {
     return await this.rejected(row.id, row.generation) || this.#expired(row)
-      && (!this.#canRefresh(row) || row.refreshAttempt?.uncertain === true);
+      && !this.#canRefresh(row);
+  }
+  async nextRefreshAt(row) {
+    if (!row || !this.#canRefresh(row) || await this.rejected(row.id, row.generation)) return null;
+    return Math.min(row.refreshExpiresAt, Math.max(row.expiresAt, row.refreshAttempt?.retryAt ?? 0));
+  }
+  recover(row, isCurrent) {
+    return this.#withCurrent(row, current => current, isCurrent);
+  }
+  #withCurrent(row, action, isCurrent = () => true) {
+    return this.#withCredential(row.id, async lease => {
+      let current = await this.read();
+      if (current?.id !== row.id || await this.needsReconnect(current)) throw reconnect();
+      if (this.#expired(current)) {
+        if (!isCurrent() || this.now() < (current.refreshAttempt?.retryAt ?? 0)) throw unavailable();
+        current = await this.#refresh(current, lease, isCurrent);
+      }
+      return action(current);
+    });
   }
   async access(row, { refresh = true } = {}) {
     if (!row?.id || !row.secret || await this.rejected(row.id, row.generation)) throw reconnect();
     if (!this.#expired(row)) return { row, token: await this.#unseal(row.secret) };
     if (!refresh || !this.#canRefresh(row)) throw reconnect();
-    return this.#withCredential(row.id, async lease => {
-      let current = await this.read();
-      if (current?.id !== row.id || await this.needsReconnect(current)) throw reconnect();
-      if (this.#expired(current)) current = await this.#refresh(current, lease);
+    return this.#withCurrent(row, async current => {
       const token = await this.#unseal(current.secret);
       if ((await this.selection())?.id !== current.id) throw reconnect();
       return { row: current, token };
     });
   }
   async token(row) { return (await this.access(row)).token; }
-  async #refresh(row, lease) {
+  async #refresh(row, lease, isCurrent) {
     const file = this.credentialFile(row.id);
-    let attempt = row.refreshAttempt;
-    if (!attempt) {
-      attempt = { verifier: await this.#seal(githubOAuthRandom()), deadline: row.refreshExpiresAt };
-      await lease.assertOwned();
-      await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: attempt }));
-    }
+    const attempt = row.refreshAttempt
+      ?? { verifier: await this.#seal(githubOAuthRandom()), deadline: row.refreshExpiresAt };
     const verifier = await this.#unseal(attempt.verifier);
     if (!githubOAuthOpaque(verifier) || this.now() >= attempt.deadline || (await this.selection())?.id !== row.id) throw reconnect();
     await lease.assertOwned();
     const refreshToken = await this.#unseal(row.refreshSecret);
     if (!githubOAuthToken(refreshToken)) throw reconnect();
-    const result = await this.authorization.refresh({ verifier, deadline: attempt.deadline, refreshToken }, { signal: lease.signal });
+    const pending = { ...attempt, retryAt: this.now() + GITHUB_OAUTH_REFRESH_RETRY_MS };
+    await lease.assertOwned();
+    if (!isCurrent()) throw unavailable();
+    await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: pending }));
+    if (!isCurrent() || (await this.selection())?.id !== row.id) throw unavailable();
+    await lease.assertOwned();
+    const result = await this.authorization.refresh({ verifier, deadline: attempt.deadline, refreshToken },
+      { signal: lease.signal, readbackOnly: attempt.uncertain === true });
     if ((await this.selection())?.id !== row.id) throw reconnect();
     await lease.assertOwned();
     if (result.status === "reconnect") { await this.#markRejected(row); throw reconnect(); }
-    if (result.status === "unknown") {
-      await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: { ...attempt, uncertain: true } }));
-      throw reconnect();
+    if (result.status === "unknown" || result.status === "pending") {
+      if (!pending.uncertain) {
+        await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: { ...pending, uncertain: true } }));
+      }
+      throw unavailable();
     }
     // Keep both credentials and the original receipt on an indeterminate
     // exchange. The provider may have consumed the old refresh token.

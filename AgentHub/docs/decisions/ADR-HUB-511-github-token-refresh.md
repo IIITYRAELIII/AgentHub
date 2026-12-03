@@ -23,8 +23,9 @@ The sealed result and admission have separate object identities in the existing
 namespace. This keeps the previous Worker's whole-object alarm cleanup safe
 during a rollback. After the result is purged, the admission and terminal status
 stay until the original refresh grant expires. A temporary transport failure
-keeps the local attempt available for readback. An authoritative unknown outcome
-keeps that attempt and both credentials in storage and requires explicit sign-in.
+keeps the local attempt available for readback. ADR-HUB-640 supersedes the
+original five-minute result lifetime and the explicit sign-in requirement for
+unconfirmed outcomes.
 
 The authorized browser poll requests refresh fields explicitly. Older clients
 receive the existing access-only response. A new client still accepts a legacy

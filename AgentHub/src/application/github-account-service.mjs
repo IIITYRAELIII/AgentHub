@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { GitHubAccountVault } from "../infrastructure/filesystem/github-account-vault.mjs";
 import { GitHubBrowserAuthorization } from "../infrastructure/network/github-browser-authorization.mjs";
+import { GITHUB_OAUTH_REFRESH_RETRY_MS } from "../infrastructure/network/github-oauth-protocol.mjs";
 
 const safeText = (value, name) => {
   const text = String(value ?? "").trim();
@@ -14,16 +15,23 @@ export class GitHubAccountService {
   #paused = false;
   #disposed = false;
   #login = null;
+  #recoveryTimer = null;
+  #recoveryGeneration = 0;
   constructor({ directory, vault = new GitHubAccountVault({ directory }), fetchImpl = fetch,
-    authorization = new GitHubBrowserAuthorization({ fetchImpl }) } = {}) {
+    authorization = new GitHubBrowserAuthorization({ fetchImpl }), now = Date.now,
+    setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     this.vault = vault;
     this.fetch = fetchImpl;
     this.authorization = authorization;
+    this.now = now;
+    this.setTimer = setTimer;
+    this.clearTimer = clearTimer;
   }
   async initialize() {
     await this.vault.initialize();
     const row = await this.vault.read();
     await this.#profile(row);
+    this.#scheduleRecovery();
     return this;
   }
   #serialize(action) {
@@ -38,8 +46,42 @@ export class GitHubAccountService {
     result.then(() => this.#pending.delete(result), () => this.#pending.delete(result));
     return result;
   }
-  pause() { this.#paused = true; if (this.#login) { this.#login = null; ++this.#revision; } }
-  resume() { if (!this.#disposed) this.#paused = false; }
+  #cancelRecovery() {
+    ++this.#recoveryGeneration;
+    if (this.#recoveryTimer !== null) this.clearTimer(this.#recoveryTimer);
+    this.#recoveryTimer = null;
+  }
+  #scheduleRecovery(delay = 0) {
+    this.#cancelRecovery();
+    if (this.#paused || this.#disposed) return;
+    const generation = this.#recoveryGeneration;
+    this.#recoveryTimer = this.setTimer(() => this.#recover(generation), Math.min(delay, 2_147_483_647));
+    this.#recoveryTimer?.unref?.();
+  }
+  async #recover(generation) {
+    const current = () => generation === this.#recoveryGeneration;
+    if (!current()) return;
+    this.#recoveryTimer = null;
+    const next = await this.#admit(async () => {
+      const row = await this.vault.read();
+      const due = await this.vault.nextRefreshAt(row);
+      if (due == null || due > this.now() || !current()) return due;
+      await this.vault.recover(row, current).catch(() => {});
+      const following = await this.vault.nextRefreshAt(await this.vault.read());
+      return following != null && following <= this.now() ? this.now() + GITHUB_OAUTH_REFRESH_RETRY_MS : following;
+    }).catch(() => this.now() + GITHUB_OAUTH_REFRESH_RETRY_MS);
+    if (current() && next != null) this.#scheduleRecovery(Math.max(0, next - this.now()));
+  }
+  pause() {
+    this.#paused = true;
+    this.#cancelRecovery();
+    if (this.#login) { this.#login = null; ++this.#revision; }
+  }
+  resume() {
+    if (this.#disposed || !this.#paused) return;
+    this.#paused = false;
+    this.#scheduleRecovery();
+  }
   async drain() { await Promise.allSettled([...this.#pending]); }
   async dispose() { this.#disposed = true; this.pause(); await this.drain(); }
   async #profile(row) {
@@ -168,6 +210,7 @@ export class GitHubAccountService {
         // Cancellation/replacement replies join this existing serialized
         // section; a rename already in flight cannot silently outlive them.
         await this.#profile({ id, account });
+        this.#scheduleRecovery();
       }
       catch (error) { await this.vault.remove(id).catch(() => {}); throw error; }
       if (previous?.id) {
@@ -184,6 +227,7 @@ export class GitHubAccountService {
     return this.#serialize(async () => {
       const previous = await this.vault.selection();
       await this.#profile(null);
+      this.#cancelRecovery();
       if (previous?.id) {
         try { await this.vault.remove(previous.id); }
         catch { throw new Error("GitHub отключён. Зашифрованные данные сохранены: их удаление не завершено."); }
