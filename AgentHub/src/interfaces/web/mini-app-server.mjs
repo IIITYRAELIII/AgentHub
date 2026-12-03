@@ -1807,11 +1807,15 @@ export class MiniAppServer {
             throw new Error("Миниатюра недоступна");
           }
           const thumbnail = await this.#attachmentThumbnails.create(target);
+          const thumbnailTimings = Number.isFinite(thumbnail.generationWaitMs) && Number.isFinite(thumbnail.generationMs)
+            ? { "Server-Timing": `thumbnail-queue;dur=${thumbnail.generationWaitMs.toFixed(2)}, thumbnail-generation;dur=${thumbnail.generationMs.toFixed(2)}` }
+            : {};
           if (String(request.headers["if-none-match"] ?? "") === thumbnail.etag) {
             response.writeHead(304, {
               ...responseHeaders(thumbnail.type),
               "Cache-Control": "private, max-age=31536000, immutable",
               ETag: thumbnail.etag,
+                ...thumbnailTimings,
             });
             response.end();
             return;
@@ -1821,6 +1825,7 @@ export class MiniAppServer {
               "Cache-Control": "private, max-age=31536000, immutable",
               ETag: thumbnail.etag,
               "X-Content-Type-Options": "nosniff",
+              ...thumbnailTimings,
             },
           });
           return;

@@ -9201,6 +9201,18 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   gap: 0.4rem;
 }
 
+.queue-thumbnail {
+  align-items: center;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.queue-thumbnail .attachment-load-label {
+  padding-inline: 0.15rem;
+  text-align: center;
+}
+
 .attachment {
   background: transparent;
   border: 1px solid var(--line-strong);
