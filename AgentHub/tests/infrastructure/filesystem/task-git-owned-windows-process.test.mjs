@@ -52,9 +52,13 @@ test("offline repository recovery verifies a later Windows boot for historical g
     await Promise.all([mkdir(guardDir, { recursive: true }), mkdir(proofDir, { recursive: true })]);
     const guardFile = path.join(guardDir, key + ".json");
     const controls = () => new ManualLockControl({ runtimeRoot: root, desktop: async () => null });
-    const command = async () => ({
-      requestId: randomUUID(), action: "recover-git-guard", original: (await controls().list()).locks[0],
-    });
+    const command = async record => {
+      const { locks } = await controls().list();
+      const original = locks.find(row => row.kind === "git-process-guard"
+        && row.guardOwner === guardOwner && row.guardId === record.guardId);
+      assert.ok(original, "selected Git process guard is missing");
+      return { requestId: randomUUID(), action: "recover-git-guard", original };
+    };
     const guard = { taskId: guardOwner, repositoryRoot, cwd: repositoryRoot, scope: "repository", command: ["merge-base"] };
     const legacy = { ...guard, version: 2, guardId: randomUUID(), operationId: null, operationTaskId: null };
     const records = path.join(proofDir, createHash("sha256").update("native-" + legacy.guardId).digest("hex") + ".json");
@@ -65,14 +69,14 @@ test("offline repository recovery verifies a later Windows boot for historical g
     }));
     const afterBoot = JSON.stringify({ ...legacy, createdAt: new Date().toISOString() });
     await writeFile(guardFile, afterBoot);
-    await assert.rejects(controls().command(await command()), { code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING" });
+    await assert.rejects(controls().command(await command(legacy)), { code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING" });
     assert.equal(await optionalFile(guardFile), afterBoot);
     for (const record of [
       { ...legacy, createdAt: "2000-01-01T00:00:00Z" },
       { ...guard, version: 1, guardId: randomUUID(), createdAt: "2000-01-01T00:00:00Z" },
     ]) {
       await writeFile(guardFile, JSON.stringify(record));
-      const request = await command();
+      const request = await command(record);
       assert.deepEqual(request.original.actions, ["recover-git-guard"]);
       if (record.version === 2) {
         const interrupted = new TaskGitWorkspaceService({ dataDir, removeProcessGuard: async () => {
