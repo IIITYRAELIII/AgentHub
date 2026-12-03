@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+
 const MARKER_HEAD = ":(?:agent|codex)-annotation";
 const MARKER_FIELDS = String.raw`index="([^"\r\n]*)"(?:[ \t]+batch="[^"\r\n]*")?`;
 const MARKER_ADDRESS = new RegExp(
@@ -16,9 +18,36 @@ const PARTIAL_MARKER = new RegExp(
 );
 const DECIMAL_INDEX = /^\d+$/u;
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
+const UUID_BATCH_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const COMPACT_BATCH_ID = /^~[A-Za-z0-9_-]{21}[AQgw]$/u;
 const FENCE_START = /^[ \t]{0,3}(`{3,}|~{3,})/u;
 
 export const MAX_CODEX_RESPONSE_ANNOTATION_INDEX = 20;
+
+export function codexAnnotationPromptReferences(text, clientUserMessageId, annotationCount) {
+  if (!annotationCount || !UUID_BATCH_ID.test(clientUserMessageId)
+    || !text.startsWith("# Response annotations:\n")) return text;
+  const legacy = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"}`
+    + " with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.";
+  const annotationBlock = text.indexOf("\n<response-annotations>\n");
+  const instructionStart = annotationBlock - legacy.length;
+  if (instructionStart < 1 || text[instructionStart - 1] !== "\n"
+    || text.slice(instructionStart, annotationBlock) !== legacy) return text;
+
+  const batch = "~" + Buffer.from(clientUserMessageId.replaceAll("-", ""), "hex").toString("base64url");
+  const markers = Array.from({ length: annotationCount }, (_, offset) =>
+    `Item ${offset + 1}: :agent-annotation{index="${offset + 1}" batch="${batch}"}`);
+  return text.slice(0, instructionStart)
+    + "Copy the complete reference marker for each item you answer:\n"
+    + markers.join("\n") + text.slice(annotationBlock);
+}
+
+function explicitAnnotationBatchId(batch) {
+  if (BATCH_ID.test(batch)) return batch;
+  if (!COMPACT_BATCH_ID.test(batch)) return "";
+  const hex = Buffer.from(batch.slice(1), "base64url").toString("hex");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
 
 function normalizedResponseAnnotationLocator(value) {
   if (!value || typeof value !== "object") return null;
@@ -205,10 +234,11 @@ export function codexAssistantResponseProjection(value, references = []) {
     if (offset >= 0) firstVisible = start + offset;
   };
   const addReference = (index, start, batch) => {
+    const clientUserMessageId = batch === undefined ? "" : explicitAnnotationBatchId(batch);
     const target = batch === undefined
       ? suppliedAt.get(`${index}:${start - (firstVisible ?? start)}`)
-      : BATCH_ID.test(batch)
-        ? { clientUserMessageId: batch, batchScoped: true, explicitBatch: true }
+      : clientUserMessageId
+        ? { clientUserMessageId, batchScoped: true, explicitBatch: true }
         : { unresolved: true, explicitBatch: true };
     const locator = !target?.unresolved && annotationLocatorKey(target);
     const address = locator && `${index}\u001f${locator}`;
