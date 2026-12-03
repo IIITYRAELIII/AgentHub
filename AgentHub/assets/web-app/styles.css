@@ -12812,7 +12812,8 @@ html[data-view="server"] .background-view {
 }
 
 .journal-grouping-tabs button,
-.journal-collapse-all {
+.journal-collapse-all,
+[data-journal-scope-show-more] {
   background: transparent;
   border: 1px solid transparent;
   border-radius: calc(var(--radius-md) - 2px);
@@ -12824,7 +12825,8 @@ html[data-view="server"] .background-view {
 }
 
 .journal-grouping-tabs button:hover,
-.journal-collapse-all:hover {
+.journal-collapse-all:hover,
+[data-journal-scope-show-more]:hover {
   border-color: var(--line-strong);
   color: var(--text);
 }
@@ -12838,6 +12840,14 @@ html[data-view="server"] .background-view {
 .journal-collapse-all {
   border-color: var(--line);
   flex: 0 0 auto;
+}
+
+[data-journal-scope-show-more] {
+  border-color: var(--line);
+  display: block;
+  margin: 0.75rem auto;
+  min-height: 2rem;
+  width: fit-content;
 }
 
 .journal-ledger {

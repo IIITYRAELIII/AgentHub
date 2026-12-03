@@ -1020,6 +1020,7 @@ function selectUsageUnit(value, { persist = false } = {}) {
     }
   }
   refreshUsageUnits();
+  if (persist && statisticsAccountPanelHost) decorateAccountPanel(statisticsAccountPanelHost);
   renderUsageHistory();
   renderUsageComparison();
   if (journalHtml) void renderJournal();
@@ -3681,7 +3682,10 @@ function persistNavigationTab() {
 }
 
 function activateView(view) {
-  if (view === "journal") ensureJournalLoaded();
+  if (view === "journal") {
+    ensureJournalLoaded();
+    if (currentVersion && !journalRendered) void renderJournal();
+  }
   if (view === "statistics") {
     ensureJournalLoaded();
     requestUsageHistory(usageState.range);
@@ -3863,7 +3867,9 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
   const enteringChat = next === "chat" && root.dataset.view !== "chat";
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
+  const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
+  if (leavingJournal) unmountJournal();
   resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
@@ -4212,7 +4218,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = fal
     "aria-label": folderMember ? name : null,
     title: "ПКМ — редактировать Workspace",
   }, [
-    streamEffectLayer(reusableWorkspaceCards.get(id)),
+    ...streamEffectLayers(reusableWorkspaceCards.get(id)),
     el("span", { class: "task-workspace-name", text: name }),
     el("span", {
       class: "task-workspace-time",
@@ -4304,6 +4310,13 @@ function streamEffectAttributes(tasks) {
 }
 
 let streamFrameId = 0;
+
+function streamEffectLayers(previousCard, options) {
+  const compositor = previousCard?.node.querySelector(":scope > .stream-run-compositor")
+    ?? el("span", { class: "stream-run-compositor", "aria-hidden": "true" },
+      el("span", { class: "stream-run-sprite" }));
+  return [streamEffectLayer(previousCard, options), compositor];
+}
 
 function streamEffectLayer(previousCard, { activityRail = false } = {}) {
   const existing = previousCard?.node.querySelector(STREAM_STATUS_LAYER_SELECTOR);
@@ -4507,7 +4520,7 @@ function renderActivityRail() {
         .filter(Boolean).join(". "),
       title,
     }, [
-      streamEffectLayer(reusableActivityCards.get(task.id), { activityRail: true }),
+      ...streamEffectLayers(reusableActivityCards.get(task.id), { activityRail: true }),
       renderStreamStatusCard(task, activityTitle, presentation),
     ]), cardAnswerIdentity([task]));
   };
@@ -4695,7 +4708,7 @@ function renderStreamTabs() {
       class: "stream-tab",
       draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
     }, [
-      streamEffectLayer(reusableStreamTabs.get(stream.id)),
+      ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
     ]), cardAnswerIdentity(task ? [task] : []));
     overflowItems.push(el("button", {
@@ -17153,9 +17166,12 @@ let currentVersion = "";
 let currentJournalEtag = "";
 let journalSyncDeviceLabelPromptInFlight = false;
 const journalSyncDeviceLabelPrompted = new Set();
-const loadingDays = new Map();
-const loadingTurns = new Map();
+const loadingDays = new WeakMap();
+const loadingTurns = new WeakMap();
 const journalDayHtmlCache = new Map();
+const journalScopePageSizes = { stream: 15, date: 30, week: 15, month: 15 };
+const journalVisibleScopes = new Map();
+const virtualTemporalScopes = new WeakMap();
 let journalRendered = false;
 let journalRequested = false;
 let desiredOpenState = null;
@@ -17183,8 +17199,35 @@ function workLogDayKey(details) {
     ?? String(details?.dataset.lazyDay ?? "").trim();
 }
 
+function captureVirtualTurnState() {
+  const saved = { ...groupingStates[grouping]?.virtualTurns };
+  for (const owner of journal.querySelectorAll("[data-virtual-turn-state-key][data-virtual-page-count]")) {
+    const key = owner.dataset.virtualTurnStateKey;
+    const pages = Number(owner.dataset.virtualPageCount);
+    const previous = saved[key];
+    const table = owner.querySelector("[data-journal-turn-table]");
+    const replayPending = owner.dataset.virtualLoading === "true" && previous?.pages > pages;
+    const mounted = replayPending ? new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
+      .map((entry) => JournalView.turnIdentity(entry.dataset))) : null;
+    // Visible rows supply the latest choice. Keep saved choices only for rows still to be replayed.
+    const openIdentities = (selector, pending) => [
+      ...(mounted && pending ? pending.filter((identity) => !mounted.has(identity)) : []),
+      ...[...table.querySelectorAll(selector)]
+        .map((details) => JournalView.turnIdentity(details.closest("[data-work-log-turn-entry]")?.dataset))
+        .filter(Boolean),
+    ];
+    saved[key] = {
+      pages: replayPending ? previous.pages : pages,
+      turns: openIdentities("details[data-work-log-turn-details][open]", previous?.turns),
+      subagents: openIdentities("details[data-work-log-turn-children-details][open]", previous?.subagents),
+    };
+  }
+  return saved;
+}
+
 function captureOpenState() {
   return {
+    grouping,
     days: [...journal.querySelectorAll("details[data-work-log-day-section][open]")]
       .map(workLogDayKey)
       .filter(Boolean),
@@ -17205,16 +17248,20 @@ function captureOpenState() {
     workspaces: [...journal.querySelectorAll("details[data-work-log-workspace][open]")]
       .map((item) => item.dataset.workLogWorkspaceId)
       .filter(Boolean),
-    streams: [...journal.querySelectorAll("details[data-work-log-stream][open]")]
+    streams: [...journal.querySelectorAll("details[data-work-log-stream][open]:not([data-virtual-turn-state-key])")]
       .map((item) => ({
         workspaceId: item.closest("[data-work-log-workspace]")?.dataset.workLogWorkspaceId,
         streamId: item.dataset.workLogStreamId,
       }))
       .filter((item) => item.workspaceId && item.streamId),
+    virtualStreams: [...journal.querySelectorAll("details[data-work-log-stream][data-virtual-turn-state-key][open]")]
+      .map((item) => item.dataset.virtualTurnStateKey),
     turns: [...journal.querySelectorAll("details[data-work-log-turn-details][open]")]
+      .filter((item) => !item.closest("[data-journal-virtual-turns]"))
       .map((item) => item.closest("[data-work-log-turn-id]")?.dataset.workLogTurnId)
       .filter(Boolean),
     subagents: [...journal.querySelectorAll("details[data-work-log-turn-children-details][open]")]
+      .filter((item) => !item.closest("[data-journal-virtual-turns]"))
       .map((item) => item.closest("[data-work-log-turn-id]")?.dataset.workLogTurnId)
       .filter(Boolean),
     mobileDays: [...journal.querySelectorAll("[data-day-usage-table][data-mobile-expanded]")]
@@ -17235,13 +17282,16 @@ function captureOpenState() {
     virtualScopes: [...journal.querySelectorAll("details[data-journal-virtual-scope][open]")]
       .map((item) => item.dataset.journalVirtualScope)
       .filter(Boolean),
+    virtualTurns: captureVirtualTurnState(),
   };
 }
 
 function storedOpenState() {
   try {
     const stored = JSON.parse(localStorage.getItem(OPEN_STATE_KEY) || "null");
-    return stored && stored.version === 1 ? stored.value : null;
+    if (stored?.version !== 1) return null;
+    const saved = stored.value;
+    return !saved?.grouping || saved.grouping === grouping ? saved : null;
   } catch {
     return null;
   }
@@ -17249,10 +17299,12 @@ function storedOpenState() {
 
 function persistOpenState() {
   if (!journalRendered) return;
+  const openState = captureOpenState();
+  groupingStates[grouping] = openState;
   try {
     localStorage.setItem(OPEN_STATE_KEY, JSON.stringify({
       version: 1,
-      value: captureOpenState(),
+      value: openState,
     }));
   } catch {
     // Приватный режим Telegram может запрещать localStorage; состояние DOM
@@ -17298,7 +17350,16 @@ function prepareMobileControls(scope = journal) {
 
 function restoreOpenState(openState) {
   desiredOpenState = openState;
+  if (Array.isArray(openState.virtualScopes)) {
+    const savedScopes = new Set(openState.virtualScopes);
+    for (const details of journal.querySelectorAll("details[data-journal-virtual-scope]")) {
+      const open = savedScopes.has(details.dataset.journalVirtualScope);
+      if (openState.grouping === grouping || open) details.open = open;
+      if (details.open) materializeVirtualTemporalScope(details);
+    }
+  }
   for (const details of journal.querySelectorAll("details[data-work-log-day-section]")) {
+    if (details.hasAttribute("data-journal-virtual-scope")) continue;
     details.open = false;
   }
   const restoredDays = openState.days.map(plainDateText).filter(Boolean);
@@ -17343,14 +17404,20 @@ function restoreOpenState(openState) {
     }
   }
   if (Array.isArray(openState.streams)) {
-    for (const details of journal.querySelectorAll("details[data-work-log-stream]")) {
+    for (const details of journal.querySelectorAll("details[data-work-log-stream]:not([data-virtual-turn-state-key])")) {
       details.open = false;
     }
     for (const stream of openState.streams) {
       journal.querySelector(
         `[data-work-log-workspace-id="${selectorValue(stream.workspaceId)}"] `
-        + `details[data-work-log-stream-id="${selectorValue(stream.streamId)}"]`,
+        + `details[data-work-log-stream-id="${selectorValue(stream.streamId)}"]:not([data-virtual-turn-state-key])`,
       )?.setAttribute("open", "");
+    }
+  }
+  if (Array.isArray(openState.virtualStreams)) {
+    const openedStreams = new Set(openState.virtualStreams);
+    for (const details of journal.querySelectorAll("details[data-work-log-stream][data-virtual-turn-state-key]")) {
+      details.open = openedStreams.has(details.dataset.virtualTurnStateKey);
     }
   }
   for (const turnId of openState.turns) {
@@ -17388,11 +17455,6 @@ function restoreOpenState(openState) {
       + `[data-work-log-thread-id="${selectorValue(task.threadId)}"]`,
     )?.setAttribute("open", "");
   }
-  for (const key of openState.virtualScopes ?? []) {
-    journal.querySelector(
-      `details[data-journal-virtual-scope="${selectorValue(key)}"]`,
-    )?.setAttribute("open", "");
-  }
 }
 
 function removeJournalRateLimits() {
@@ -17413,25 +17475,40 @@ function isSupersededJournalFragment(error) {
   return error?.code === "JOURNAL_FRAGMENT_SUPERSEDED";
 }
 
-async function fetchJournalFragment(pathname, params) {
-  await localSessionReady;
+function journalFragmentOwner(node) {
+  const sequence = journalRenderSequence;
+  return () => sequence === journalRenderSequence && root.dataset.view === "journal" && node.isConnected;
+}
+
+function supersededJournalFragment() {
+  return Object.assign(new Error("Журнал обновился."), { code: "JOURNAL_FRAGMENT_SUPERSEDED" });
+}
+
+async function fetchJournalFragment(pathname, params, isCurrent) {
   const requestedVersion = currentVersion;
+  const requireCurrent = () => {
+    if (!isCurrent() || requestedVersion !== currentVersion) throw supersededJournalFragment();
+  };
+  await localSessionReady;
+  const headers = await authenticatedRequestHeaders();
+  requireCurrent();
   const query = new URLSearchParams({ ...params, version: requestedVersion });
   const response = await fetch(`${pathname}?${query}`, {
     cache: "no-store",
-    headers: await authenticatedRequestHeaders(),
+    headers,
   });
+  requireCurrent();
   const payload = await response.json();
-  if (requestedVersion !== currentVersion || response.status === 409
-    || payload.version && payload.version !== requestedVersion) {
+  requireCurrent();
+  if (response.status === 409 || payload.version && payload.version !== requestedVersion) {
     // A fragment belongs to its requested snapshot. Refresh through the normal
     // owner once per stale version, never replay an old page into the new DOM.
     // Do not await this refresh: the current render may itself await a fragment.
-    if (requestedVersion === currentVersion && journalFragmentRefreshVersion !== requestedVersion) {
+    if (journalFragmentRefreshVersion !== requestedVersion) {
       journalFragmentRefreshVersion = requestedVersion;
       void loadJournal({ force: true });
     }
-    throw Object.assign(new Error("Журнал обновился."), { code: "JOURNAL_FRAGMENT_SUPERSEDED" });
+    throw supersededJournalFragment();
   }
   if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
   return payload;
@@ -17472,39 +17549,42 @@ function materializeLazyDay(details, html, {
 async function loadLazyDay(details) {
   const date = details?.dataset.lazyDay;
   if (!date || !details.isConnected) return;
-  if (loadingDays.has(date)) return loadingDays.get(date);
+  if (loadingDays.has(details)) return loadingDays.get(details);
+  const isCurrent = journalFragmentOwner(details);
   desiredOpenState = captureOpenState();
   details.setAttribute("aria-busy", "true");
   const promise = (async () => {
     let html = journalDayHtmlCache.get(date);
     if (!html) {
-      const payload = await fetchJournalFragment("/api/journal/day", { date });
+      const payload = await fetchJournalFragment("/api/journal/day", { date }, isCurrent);
+      if (!isCurrent()) return;
       html = payload.html;
       journalDayHtmlCache.set(date, html);
     }
-    if (!details.isConnected) return;
+    if (!isCurrent()) return;
     materializeLazyDay(details, html);
     prepareMobileControls(journal);
     if (desiredOpenState) restoreOpenState(desiredOpenState);
   })().catch((error) => {
-    if (details.isConnected) {
+    if (isCurrent()) {
       details.removeAttribute("aria-busy");
       if (!isSupersededJournalFragment(error)) details.title = error.message;
     }
-  }).finally(() => loadingDays.delete(date));
-  loadingDays.set(date, promise);
+  }).finally(() => loadingDays.delete(details));
+  loadingDays.set(details, promise);
   return promise;
 }
 
 async function loadLazyTurn(details) {
   const turnId = details?.dataset.lazyTurnId;
   if (!turnId || !details.isConnected) return;
-  if (loadingTurns.has(turnId)) return loadingTurns.get(turnId);
-  desiredOpenState = captureOpenState();
+  if (loadingTurns.has(details)) return loadingTurns.get(details);
+  const isCurrent = journalFragmentOwner(details);
+  if (!details.closest("[data-journal-virtual-turns]")) desiredOpenState = captureOpenState();
   details.setAttribute("aria-busy", "true");
   const promise = (async () => {
-    const payload = await fetchJournalFragment("/api/journal/turn", { id: turnId });
-    if (!details.isConnected) return;
+    const payload = await fetchJournalFragment("/api/journal/turn", { id: turnId }, isCurrent);
+    if (!isCurrent()) return;
     const slot = details.querySelector("[data-lazy-turn-content]");
     if (!slot) throw new Error("Место для деталей хода не найдено.");
     const template = document.createElement("template");
@@ -17514,12 +17594,12 @@ async function loadLazyTurn(details) {
     details.removeAttribute("aria-busy");
     disableLocalLinks(details);
   })().catch((error) => {
-    if (details.isConnected) {
+    if (isCurrent()) {
       details.removeAttribute("aria-busy");
       if (!isSupersededJournalFragment(error)) details.title = error.message;
     }
-  }).finally(() => loadingTurns.delete(turnId));
-  loadingTurns.set(turnId, promise);
+  }).finally(() => loadingTurns.delete(details));
+  loadingTurns.set(details, promise);
   return promise;
 }
 
@@ -17841,7 +17921,7 @@ function periodGroupingContent(source, mode) {
       };
     });
   const cohort = ordered.map((period) => period.group);
-  ordered.forEach((period, index) => {
+  mountJournalScopePages(fragment, ordered, mode, (period, index) => {
     const section = journalGroupSection(period.group, cohort, {
       label: period.label,
       profileTitle: mode === "week" ? "Профиль недели" : "Профиль месяца",
@@ -17850,7 +17930,7 @@ function periodGroupingContent(source, mode) {
     });
     section.dataset.workLogPeriodSection = mode;
     section.open = index === 0;
-    fragment.append(section);
+    return section;
   });
   return fragment;
 }
@@ -18557,10 +18637,10 @@ function taskGroupingContent(source, mode) {
   if (!groups.length) return source.cloneNode(true);
   const list = document.createElement("div");
   list.dataset.workLogTaskGroups = "";
-  groups.forEach((group, index) => {
+  mountJournalScopePages(list, groups, mode, (group, index) => {
     const details = journalGroupSection(group, groups, { showStreams: mode !== "stream" });
     details.open = index === 0;
-    list.append(details);
+    return details;
   });
   return list;
 }
@@ -18607,10 +18687,12 @@ function dayGroupingContent(source) {
   const days = source.matches?.("details[data-work-log-day-section]")
     ? [source]
     : [...source.querySelectorAll("details[data-work-log-day-section]")];
-  days.forEach((day, dayIndex) => {
-    const date = day.querySelector("summary[data-work-log-day] strong")?.dataset.workLogDate
-      ?? plainDateText(day.querySelector("summary[data-work-log-day] strong")?.textContent);
-    if (!date) return;
+  const datedDays = days.map((day) => {
+    const heading = day.querySelector("summary[data-work-log-day] strong");
+    const date = heading?.dataset.workLogDate ?? plainDateText(heading?.textContent);
+    return { day, date };
+  }).filter(({ date }) => date);
+  mountJournalScopePages(list, datedDays, "date", ({ day, date }, dayIndex) => {
     if (day.hasAttribute("data-lazy-day")) {
       const sourceSummary = day.querySelector(":scope > summary[data-work-log-day]");
       const creditsValue = sourceSummary?.querySelector(
@@ -18655,8 +18737,7 @@ function dayGroupingContent(source) {
       const summary = journalLedgerSummary(total, { label: dateLabel, showStreams: false });
       summary.dataset.workLogDay = "";
       details.append(summary, el("div", { "data-lazy-day-content": "" }));
-      list.append(details);
-      return;
+      return details;
     }
     const workspaceGroups = workspaceGroupsFrom(day);
     const groups = workspaceGroups.length ? workspaceGroups : taskGroupsFrom(day);
@@ -18738,7 +18819,7 @@ function dayGroupingContent(source) {
     });
     expanded.append(picker, panels);
     details.append(summary, expanded);
-    list.append(details);
+    return details;
   });
   return list;
 }
@@ -18746,7 +18827,7 @@ function dayGroupingContent(source) {
 let journalRenderSequence = 0;
 let journalSyncLatestStatus = null;
 
-async function hydrateAllLazyDays({ isCurrent = () => true } = {}) {
+async function hydrateAllLazyDays(isCurrent) {
   const days = [...journal.querySelectorAll(
     "details[data-work-log-day-section][data-lazy-day]",
   )];
@@ -18754,7 +18835,7 @@ async function hydrateAllLazyDays({ isCurrent = () => true } = {}) {
     dateFor: (details) => details.dataset.lazyDay,
     cachedHtml: (date) => journalDayHtmlCache.get(date),
     fetchHtml: async (date) => (
-      await fetchJournalFragment("/api/journal/day", { date })
+      await fetchJournalFragment("/api/journal/day", { date }, isCurrent)
     ).html,
     rememberHtml: (date, html) => journalDayHtmlCache.set(date, html),
     materialize: (details, html) => materializeLazyDay(details, html, {
@@ -18941,9 +19022,8 @@ function decorateAccountPanel(scope = journal) {
   applyAccountPanelState(panel);
 }
 
-function mountStatisticsAccountPanel() {
+function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]")) {
   if (!statisticsAccountPanelHost) return;
-  const panel = journal.querySelector(":scope > [data-work-log-account-panel]");
   if (panel) statisticsAccountPanelHost.replaceChildren(panel);
   else if (!statisticsAccountPanelHost.querySelector("[data-work-log-account-panel]")) {
     statisticsAccountPanelHost.replaceChildren();
@@ -19051,6 +19131,7 @@ function virtualWorkspaceBreakdown(workspace) {
 function applyVirtualTurnQuery(node, scope, workspace, stream = null) {
   const query = JournalView.virtualTurnQuery(scope, workspace, stream);
   node.dataset.journalVirtualTurns = "";
+  node.dataset.virtualTurnStateKey = JSON.stringify([scope.key, workspace.id, stream?.id ?? null]);
   node.dataset.virtualWorkspaceId = query.workspaceId;
   node.dataset.virtualStreamId = query.streamId;
   node.dataset.virtualProvider = query.provider;
@@ -19254,11 +19335,21 @@ function virtualScopeSection(scope, index) {
     }
   } else {
     details.dataset.journalDayDate = scope.key;
-    expanded.append(virtualTemporalContent(scope));
+    virtualTemporalScopes.set(details, scope);
   }
   details.append(expanded);
   if (scope.mode === "stream" && index === 0) details.open = true;
   return details;
+}
+
+function materializeVirtualTemporalScope(details) {
+  const scope = virtualTemporalScopes.get(details);
+  if (!scope) return;
+  const content = virtualTemporalContent(scope);
+  refreshUsageUnits(content);
+  disableLocalLinks(content);
+  details.querySelector(":scope > [data-journal-ledger-expanded]").append(content);
+  virtualTemporalScopes.delete(details);
 }
 
 function renderVirtualWorkspaceProfile(summary, scopeKey) {
@@ -19283,22 +19374,21 @@ function renderVirtualWorkspaceProfile(summary, scopeKey) {
 
 async function loadVirtualWorkspaceProfile(details) {
   if (!details || details.dataset.virtualWorkspaceProfileLoaded === "true") return;
-  const renderSequence = journalRenderSequence;
+  const isCurrent = journalFragmentOwner(details);
   details.dataset.virtualWorkspaceProfileLoaded = "true";
   try {
     const payload = await fetchJournalFragment("/api/journal/turns", {
       workspaceId: details.dataset.workLogWorkspaceId ?? "",
       profileMode: "stream",
       limit: "1",
-    });
-    if (!details.isConnected || renderSequence !== journalRenderSequence) return;
+    }, isCurrent);
+    if (!isCurrent()) return;
     if (payload.profileSummary) {
       renderVirtualWorkspaceProfile(payload.profileSummary, details.dataset.journalVirtualScope ?? "");
     }
   } catch (error) {
     delete details.dataset.virtualWorkspaceProfileLoaded;
-    if (!details.isConnected || renderSequence !== journalRenderSequence
-      || isSupersededJournalFragment(error)) return;
+    if (!isCurrent() || isSupersededJournalFragment(error)) return;
     showToast(`Не удалось загрузить профиль Workspace: ${error.message}`);
   }
 }
@@ -19353,6 +19443,39 @@ function updateVirtualJournalSummary() {
   }
 }
 
+function mountJournalScopePages(list, scopes, mode, renderScope) {
+  const pageSize = journalScopePageSizes[mode] ?? scopes.length;
+  let visible = Math.min(scopes.length, journalVisibleScopes.get(mode) ?? pageSize);
+  const renderPage = (start, end) => {
+    const fragment = document.createDocumentFragment();
+    for (let index = start; index < end; index += 1) {
+      fragment.append(renderScope(scopes[index], index));
+    }
+    return fragment;
+  };
+  list.append(renderPage(0, visible));
+  if (visible >= scopes.length) return;
+
+  const more = el("button", {
+    type: "button", "data-journal-scope-show-more": "", text: "Показать ещё",
+  });
+  more.addEventListener("click", () => {
+    const next = Math.min(visible + pageSize, scopes.length);
+    const fragment = renderPage(visible, next);
+    const firstNewSummary = fragment.querySelector("summary");
+    refreshUsageUnits(fragment);
+    disableLocalLinks(fragment);
+    syncCollapseTurnButtons(fragment);
+    prepareMobileControls(fragment);
+    more.before(fragment);
+    visible = next;
+    journalVisibleScopes.set(mode, visible);
+    if (document.activeElement === more) firstNewSummary?.focus();
+    if (visible === scopes.length) more.remove();
+  });
+  list.append(more);
+}
+
 function renderVirtualJournal() {
   const scopes = JournalView.virtualJournalScopes(journalSummary, grouping, {
     includeClaudeUsage: state.selection.includeClaudeUsage !== false,
@@ -19360,9 +19483,9 @@ function renderVirtualJournal() {
   });
   const list = document.createElement("div");
   list.dataset.workLogTaskGroups = "";
-  scopes.forEach((scope, index) => list.append(virtualScopeSection(scope, index)));
+  mountJournalScopePages(list, scopes, grouping, virtualScopeSection);
   updateVirtualJournalSummary();
-  replaceJournalGroupedContent(list);
+  journal.replaceChildren(list);
   refreshUsageUnits(journal);
   disableLocalLinks();
   const saved = groupingStates[grouping];
@@ -19382,73 +19505,101 @@ function renderVirtualJournal() {
   journal.setAttribute("aria-busy", "false");
 }
 
+function appendVirtualTurnEntries(table, turns, saved) {
+  const known = new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
+    .map((entry) => JournalView.turnIdentity(entry.dataset)).filter(Boolean));
+  const openTurns = new Set(saved?.turns);
+  const openSubagents = new Set(saved?.subagents);
+  for (const item of Array.isArray(turns) ? turns : []) {
+    const template = document.createElement("template");
+    template.innerHTML = String(item?.html ?? "").trim();
+    const entry = template.content.firstElementChild;
+    if (!entry?.matches("[data-work-log-turn-entry]")) continue;
+    const identity = JournalView.turnIdentity(entry.dataset);
+    if (identity && known.has(identity)) continue;
+    if (identity) known.add(identity);
+    const copy = groupedTurn(entry, String(item?.date ?? ""));
+    if (openTurns.size || openSubagents.size) {
+      for (const row of [copy, ...copy.querySelectorAll("[data-work-log-turn-entry]")]) {
+        const key = JournalView.turnIdentity(row.dataset);
+        if (openTurns.has(key)) {
+          row.querySelector(":scope > details[data-work-log-turn-details]")?.setAttribute("open", "");
+        }
+        if (openSubagents.has(key)) {
+          const children = row.querySelector(":scope > details[data-work-log-turn-children-details]");
+          children?.setAttribute("open", "");
+          row.querySelector(":scope > details > summary > [data-toggle-subagents]")
+            ?.setAttribute("aria-pressed", "true");
+        }
+      }
+    }
+    table.append(copy);
+    for (const details of copy.querySelectorAll("details[data-lazy-turn-id][open]")) void loadLazyTurn(details);
+  }
+}
+
 async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
   if (!container?.isConnected || container.dataset.virtualLoading === "true") return;
-  const renderSequence = journalRenderSequence;
-  if (container.dataset.virtualLoaded === "true" && !nextPage) return;
+  let pageCount = Number(container.dataset.virtualPageCount) || 0;
+  if (pageCount && !nextPage) return;
+  const isCurrent = journalFragmentOwner(container);
   const table = container.querySelector(":scope [data-journal-turn-table]")
     ?? container.querySelector("[data-journal-turn-table]");
   if (!table) return;
-  const offset = nextPage ? Math.max(0, Number(container.dataset.virtualNextOffset) || 0) : 0;
+  const saved = nextPage ? null : groupingStates[grouping]?.virtualTurns?.[container.dataset.virtualTurnStateKey];
+  let offset = nextPage ? Math.max(0, Number(container.dataset.virtualNextOffset) || 0) : 0;
   container.dataset.virtualLoading = "true";
   container.setAttribute("aria-busy", "true");
   try {
-    const payload = await fetchJournalFragment("/api/journal/turns", {
-      workspaceId: container.dataset.virtualWorkspaceId ?? "",
-      streamId: container.dataset.virtualStreamId ?? "",
-      provider: container.dataset.virtualProvider ?? "",
-      fromMs: container.dataset.virtualFromMs ?? "0",
-      toMs: container.dataset.virtualToMs ?? "0",
-      dates: container.dataset.virtualDateKeys ?? "",
-      profileMode: container.dataset.virtualProfileMode ?? "",
-      offset: String(offset),
-      limit: "30",
-    });
-    if (!container.isConnected || renderSequence !== journalRenderSequence) return;
-    if (payload.profileSummary) {
-      renderVirtualStreamProfiles(
-        payload.profileSummary,
-        container.closest("[data-journal-virtual-scope]")?.dataset.journalVirtualScope ?? "",
-      );
-      delete container.dataset.virtualProfileMode;
+    for (let remaining = saved?.pages || 1; remaining > 0; remaining -= 1) {
+      const payload = await fetchJournalFragment("/api/journal/turns", {
+        workspaceId: container.dataset.virtualWorkspaceId ?? "",
+        streamId: container.dataset.virtualStreamId ?? "",
+        provider: container.dataset.virtualProvider ?? "",
+        fromMs: container.dataset.virtualFromMs ?? "0",
+        toMs: container.dataset.virtualToMs ?? "0",
+        dates: container.dataset.virtualDateKeys ?? "",
+        profileMode: container.dataset.virtualProfileMode ?? "",
+        offset: String(offset),
+        limit: "30",
+      }, isCurrent);
+      if (!isCurrent()) return;
+      if (payload.profileSummary) {
+        renderVirtualStreamProfiles(
+          payload.profileSummary,
+          container.closest("[data-journal-virtual-scope]")?.dataset.journalVirtualScope ?? "",
+        );
+        delete container.dataset.virtualProfileMode;
+      }
+      table.querySelector("[data-journal-turn-show-more]")?.remove();
+      appendVirtualTurnEntries(table, payload.turns, saved);
+      if (!table.children.length) {
+        table.append(el("span", { "data-journal-turn-empty": "", text: "Ходов нет." }));
+      }
+      if (payload.nextOffset !== null && payload.nextOffset !== undefined) {
+        container.dataset.virtualNextOffset = String(payload.nextOffset);
+        const more = document.createElement("button");
+        more.type = "button";
+        more.dataset.journalTurnShowMore = "";
+        more.textContent = "Показать ещё";
+        more.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void appendVirtualTurnPage(container, { nextPage: true });
+        });
+        table.append(more);
+      } else {
+        delete container.dataset.virtualNextOffset;
+      }
+      pageCount += 1;
+      container.dataset.virtualPageCount = String(pageCount);
+      refreshUsageUnits(table);
+      disableLocalLinks(table);
+      if (!container.dataset.virtualNextOffset) break;
+      offset = Number(container.dataset.virtualNextOffset);
     }
-    table.querySelector("[data-journal-turn-show-more]")?.remove();
-    const known = new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
-      .map((entry) => JournalView.turnIdentity(entry.dataset)).filter(Boolean));
-    for (const item of Array.isArray(payload.turns) ? payload.turns : []) {
-      const template = document.createElement("template");
-      template.innerHTML = String(item?.html ?? "").trim();
-      const entry = template.content.firstElementChild;
-      if (!entry?.matches("[data-work-log-turn-entry]")) continue;
-      const identity = JournalView.turnIdentity(entry.dataset);
-      if (identity && known.has(identity)) continue;
-      if (identity) known.add(identity);
-      table.append(groupedTurn(entry, String(item?.date ?? "")));
-    }
-    if (!table.children.length) {
-      table.append(el("span", { "data-journal-turn-empty": "", text: "Ходов нет." }));
-    }
-    if (payload.nextOffset !== null && payload.nextOffset !== undefined) {
-      container.dataset.virtualNextOffset = String(payload.nextOffset);
-      const more = document.createElement("button");
-      more.type = "button";
-      more.dataset.journalTurnShowMore = "";
-      more.textContent = "Показать ещё";
-      more.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        void appendVirtualTurnPage(container, { nextPage: true });
-      });
-      table.append(more);
-    } else {
-      delete container.dataset.virtualNextOffset;
-    }
-    container.dataset.virtualLoaded = "true";
-    refreshUsageUnits(table);
-    disableLocalLinks(table);
   } catch (error) {
-    if (!container.isConnected || renderSequence !== journalRenderSequence
-      || isSupersededJournalFragment(error)) return;
+    if (!isCurrent() || isSupersededJournalFragment(error)) return;
     container.title = error.message;
     showToast(`Не удалось загрузить ходы: ${error.message}`);
   } finally {
@@ -19489,29 +19640,39 @@ function applyJournalGrouping() {
 }
 
 async function renderJournal() {
+  if (root.dataset.view !== "journal") return;
   return window.AgentHubCommandTrace.measure("ui-render", "journal", renderJournalContent);
 }
 
+function unmountJournal() {
+  persistOpenState();
+  journalRenderSequence += 1;
+  journalRendered = false;
+  desiredOpenState = null;
+  journal.replaceChildren();
+}
+
 async function renderJournalContent() {
-  const sequence = ++journalRenderSequence;
-  const template = document.createElement("template");
-  template.innerHTML = journalHtml;
+  journalRenderSequence += 1;
+  const isCurrent = journalFragmentOwner(journal);
+  journalRendered = false;
   journal.setAttribute("aria-busy", "true");
-  journal.replaceChildren(template.content.cloneNode(true));
-  removeJournalRateLimits();
   try {
     if (JournalView.virtualSummaryBuckets(journalSummary).length) {
-      if (sequence !== journalRenderSequence) return;
       renderVirtualJournal();
       return;
     }
+    const template = document.createElement("template");
+    template.innerHTML = journalHtml;
+    journal.replaceChildren(template.content);
+    removeJournalRateLimits();
     if (JournalView.requiresCompleteHistory(grouping)) {
-      await hydrateAllLazyDays({ isCurrent: () => sequence === journalRenderSequence });
+      await hydrateAllLazyDays(isCurrent);
     }
-    if (sequence !== journalRenderSequence) return;
+    if (!isCurrent()) return;
     applyJournalGrouping();
   } catch (error) {
-    if (sequence !== journalRenderSequence) return;
+    if (!isCurrent()) return;
     journal.setAttribute("aria-busy", "false");
     if (isSupersededJournalFragment(error)) return;
     showToast(`Не удалось собрать журнал: ${error.message}`);
@@ -19830,12 +19991,16 @@ async function requestJournal({ force = false, announce = false } = {}) {
     updateJournalSyncStatus(payload.usageSync);
     if (force || payload.version !== currentVersion) {
       const versionChanged = payload.version !== currentVersion;
-      const openState = journalRendered ? captureOpenState() : storedOpenState();
+      const openState = journalRendered ? captureOpenState() : groupingStates[grouping] ?? storedOpenState();
       if (openState) groupingStates[grouping] = openState;
       if (versionChanged) journalDayHtmlCache.clear();
       currentVersion = payload.version;
-      journalHtml = payload.html;
+      journalHtml = payload.html ?? "";
       journalSummary = payload.summary ?? null;
+      const template = document.createElement("template");
+      template.innerHTML = journalHtml;
+      mountStatisticsAccountPanel([...template.content.children]
+        .find((child) => child.hasAttribute("data-work-log-account-panel")) ?? null);
       await renderJournal();
       persistOpenState();
     }
@@ -20001,6 +20166,7 @@ journal.addEventListener("toggle", (event) => {
     } else if (opened.matches('[data-journal-virtual-mode="workspace"]')) {
       void loadVirtualWorkspaceProfile(opened);
     } else {
+      materializeVirtualTemporalScope(opened);
       const selectedPanel = opened.querySelector("[data-journal-day-panel]:not([hidden])");
       const flatTurns = selectedPanel?.querySelector("[data-journal-virtual-flat-turns]")
         ?? opened.querySelector(":scope > [data-journal-ledger-expanded] > [data-journal-virtual-flat-turns]");

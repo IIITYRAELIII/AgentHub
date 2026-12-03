@@ -93,9 +93,67 @@
   to { stroke-dashoffset: -100; --stream-travel: 100; }
 }
 
+.stream-run-compositor { display: none; }
+
+@keyframes stream-sprite-clockwise {
+  to { transform: rotate(1turn); }
+}
+
+@supports (mask-composite: exclude) and (background: conic-gradient(transparent, black)) {
+  @media (prefers-reduced-motion: no-preference) {
+    :root[data-theme="nexus"][data-stream-status-effect="dynamic"]
+      [data-running]:not([data-interstream-run]):has(> .stream-run-compositor[data-fitted])
+      > .stream-effect-layer > .stream-run-track {
+      display: none;
+      animation: none;
+    }
+
+    :root[data-theme="nexus"][data-stream-status-effect="dynamic"]
+      [data-running]:not([data-interstream-run]) > .stream-run-compositor[data-fitted] {
+      display: block;
+      position: absolute;
+      left: var(--stream-run-left);
+      top: var(--stream-run-top);
+      width: var(--stream-run-width);
+      height: var(--stream-run-height);
+      box-sizing: border-box;
+      padding: 2px;
+      border-radius: inherit;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 3;
+      mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+      mask-composite: exclude;
+    }
+
+    .stream-run-sprite {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: var(--stream-run-side);
+      height: var(--stream-run-side);
+      transform: translate(-50%, -50%) scale(var(--stream-run-scale-x), var(--stream-run-scale-y));
+    }
+
+    .stream-run-sprite::before {
+      content: "";
+      position: absolute;
+      /* Expand the square past its diagonal so it covers the ring at any angle. */
+      inset: -21%;
+      background: conic-gradient(from 105deg, transparent 235deg, var(--stream-run-color, var(--accent)));
+      will-change: transform;
+      animation: stream-sprite-clockwise 2s steps(60, end) infinite;
+    }
+
+    [data-stream-offscreen] > .stream-run-compositor .stream-run-sprite::before {
+      animation-play-state: paused;
+    }
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   :root[data-stream-status-effect="dynamic"] [data-running] > .stream-effect-layer > .stream-run-track {
-    animation: stream-track-clockwise 2s linear infinite;
+    animation: stream-track-clockwise 2s steps(60, end) infinite;
   }
   :root[data-stream-status-effect="dynamic"] [data-maintenance] > .stream-effect-layer > .stream-maintenance-track {
     animation: stream-track-clockwise 10s linear infinite reverse;
