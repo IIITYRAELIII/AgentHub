@@ -330,7 +330,9 @@ export class RuntimeStateStore {
   async load() {
     const legacyCurrent = readMergedRuntimeState(this.#database);
     this.#messageCommands.migrateLegacy(legacyCurrent);
-    const current = this.#messageCommands.overlay(legacyCurrent);
+    await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacyCurrent),
+      { timeoutMs: 5_000 });
+    const current = this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(legacyCurrent));
     if (current) {
       await archiveLegacyFiles(
         this.#dataDir,
@@ -348,13 +350,15 @@ export class RuntimeStateStore {
     if (!legacy.value) return { value: null, source: null, recovered: this.#recoveredDatabase };
     this.#messageCommands.migrateLegacy(legacy.value);
     await this.save(legacy.value);
+    await this.#snapshotWrites.run(() => this.#messageCommands.recoverComposerCancellations(legacy.value),
+      { timeoutMs: 5_000 });
     await archiveLegacyFiles(
       this.#dataDir,
       [this.#legacyFile, this.#legacyBackupFile],
       "state",
     );
     return {
-      value: this.#messageCommands.overlay(legacy.value),
+      value: this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(legacy.value)),
       source: legacy.source,
       recovered: legacy.recovered,
       migrated: true,
@@ -362,7 +366,7 @@ export class RuntimeStateStore {
   }
 
   read() {
-    return this.#messageCommands.overlay(readMergedRuntimeState(this.#database));
+    return this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(readMergedRuntimeState(this.#database)));
   }
 
   save(value, timing = null) {
@@ -470,13 +474,22 @@ export class RuntimeStateStore {
     return this.#messageCommands.deferredInputForCancellation(identity);
   }
 
-  cancelDeferredInput(item) {
+  writeComposerReservation(item, expectedToken, next) {
+    return this.#messageCommands.writeComposerReservation(item, expectedToken, next);
+  }
+
+  updateComposerGrant(grant, options) {
+    return this.#messageCommands.updateComposerGrant(grant, options);
+  }
+
+  cancelDeferredInput(item, options) {
+    if (options?.checkComposer) return this.#messageCommands.cancelQueuedInput(item, options);
     const span = this.#commandTrace?.startBestEffortSpan?.({
       commandId: item.clientUserMessageId, stage: "durable-command-cancel", transport: "desktop",
       metadata: { itemId: item.id },
     });
     try {
-      const outcome = this.#messageCommands.cancelQueuedInput(item);
+      const outcome = this.#messageCommands.cancelQueuedInput(item, options);
       span?.finish({ outcome: "succeeded", metadata: { owned: outcome.owned, duplicate: outcome.duplicate === true } });
       return Promise.resolve(outcome);
     } catch (error) {
