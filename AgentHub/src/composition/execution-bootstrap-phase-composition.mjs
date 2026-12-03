@@ -12,6 +12,7 @@ import { catalogEntryIsSelected } from "../domain/task-catalog-identity.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
 import { readCodexRolloutActivity } from "../providers/codex/codex-rollout-activity.mjs";
 import { markProgressHeartbeat, PROGRESS_STALLED_AFTER_MS } from "../runtime/progress-heartbeat.mjs";
+import { upgradePanelAfterLocalLaunch } from "../runtime/local-window-panel-upgrade.mjs";
 import { delay } from "./runtime-timers-composition.mjs";
 import { createAgentHubBootstrapComposition } from "./agent-hub-bootstrap-composition.mjs";
 import { createRuntimeOrchestrationComposition } from "./runtime-orchestration-composition.mjs";
@@ -388,6 +389,9 @@ export function createExecutionBootstrapPhase({
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
     startRuntimeTimers: async () => {
+      void upgradePanelAfterLocalLaunch({ runtimeRoot: runtimeCommandRoot }).catch(error => {
+        console.error("Cannot upgrade the local management panel:", error.message);
+      });
       try {
         const health = await api.handleDesktopControl({ action: "runtime-health", params: {} });
         await settlePreApplyInstallerRecovery({

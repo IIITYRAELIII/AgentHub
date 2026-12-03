@@ -3,7 +3,7 @@ import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { runtimePointerSelects, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { installerWorkerRetired } from "../infrastructure/persistence/autonomous-installer-storage.mjs";
 
-function installerScope(dataDir) {
+export function installerScope(dataDir) {
   const root = path.resolve(dataDir, "..");
   return { kind: "restart", streamId: "agent-hub-installer", threadId: runtimeKey(root) };
 }
@@ -138,11 +138,15 @@ export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping 
   return store.runMaintenanceMutation(() => {
     const health = observe();
     const state = health.installerCutover;
+    const operation = installerCutoverOperation(store, dataDir);
+    const binding = operation?.metadata?.autonomousInstaller;
+    const local = binding?.localWindowBranch;
     const sameProcess = expectedProcess && health.process.pid === expectedProcess.pid
       && health.process.instanceId === expectedProcess.instanceId
       && health.process.releaseId === expectedProcess.releaseId
-      && oldProcesses?.[1]?.pid === health.process.pid;
-    const operation = installerCutoverOperation(store, dataDir);
+      && (local ? local.process.pid === health.process.pid
+        && local.process.instanceId === health.process.instanceId
+        && local.process.releaseId === health.process.releaseId : oldProcesses?.[1]?.pid === health.process.pid);
     if (!health.live || !health.ready || isStopping() || !sameProcess
       || !operationId || operation?.operationId !== operationId || operation.status !== "running"
       || state.operationId !== operationId || state.revision !== operation.revision
