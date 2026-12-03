@@ -80,6 +80,7 @@ async function openShell(page, { allThemes = false } = {}) {
 // Настоящий путь обновления: снимок приносит новые данные потоков.
 async function publishSnapshot(page, { tick, running = true, unread = false, finalRevision = 0, streamName = "Первый", selectedIndex = 0 }) {
   await page.evaluate(({ tick, running, unread, finalRevision, streamName, selectedIndex }) => {
+    const now = window.streamStatusFixtureClock ??= Date.now();
     const base = {
       status: running ? "running" : "ready",
       statusLabel: running ? "Идёт" : "Готов",
@@ -106,8 +107,8 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       streamOrdinal: index + 1,
       provider: "codex",
       agentLabel: "Codex",
-      startedAt: new Date(Date.now() - 60_000).toISOString(),
-      lastActivity: new Date(Date.now() - (tick * 1000)).toISOString(),
+      startedAt: new Date(now - 60_000).toISOString(),
+      lastActivity: new Date(now - (tick * 1000)).toISOString(),
       progressStage: `Этап ${tick}`,
     })).concat([{
       ...base,
@@ -121,8 +122,8 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       streamOrdinal: 1,
       provider: "codex",
       agentLabel: "Codex",
-      startedAt: new Date(Date.now() - 60_000).toISOString(),
-      lastActivity: new Date(Date.now() - (tick * 1000)).toISOString(),
+      startedAt: new Date(now - 60_000).toISOString(),
+      lastActivity: new Date(now - (tick * 1000)).toISOString(),
     }]));
   }, { tick, running, unread, finalRevision, streamName, selectedIndex });
 }
@@ -188,6 +189,13 @@ test("активная полоса переживает обновления с
     assert.ok(Number.isInteger(before.cardTime), "у карточки Workspace нет анимации состояния");
     assert.ok(Number.isInteger(before.layerTime), "у слоя статуса вкладки нет анимации состояния");
 
+    await page.evaluate((tab) => {
+      document.querySelector(tab + " .stream-tab-title").sameProjectionProbe = true;
+    }, STREAM_TAB);
+    await publishSnapshot(page, { tick: 0 });
+    assert.equal(await page.locator(STREAM_TAB + " .stream-tab-title").evaluate(
+      (title) => title.sameProjectionProbe === true,
+    ), true, "an unchanged tab should keep its rendered content");
     // Несколько обновлений подряд, как при обычном опросе снимка.
     let last = before;
     for (let tick = 1; tick <= 4; tick += 1) {

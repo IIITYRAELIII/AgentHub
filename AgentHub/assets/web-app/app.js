@@ -1527,7 +1527,17 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
-  node.replaceChildren(...next.childNodes);
+  const previousChildren = [...node.childNodes];
+  const nextChildren = [...next.childNodes];
+  const effect = nextChildren.find(child => child.matches?.(STREAM_STATUS_LAYER_SELECTOR));
+  // The effect layer can already have been moved out by streamEffectLayer.
+  // Compare the remaining presentation in order and retain unchanged nodes.
+  const comparable = effect && !previousChildren.includes(effect)
+    ? nextChildren.filter(child => child !== effect) : nextChildren;
+  if (previousChildren.length === comparable.length
+    && previousChildren.every((child, index) => child.isEqualNode(comparable[index]))) {
+    if (effect && !previousChildren.includes(effect)) node.prepend(effect);
+  } else node.replaceChildren(...nextChildren);
   const times = next.hasAttribute("data-answer-arrived") && !sameAnswer
     ? new Map([...previous.times].filter(([key]) => !previous.answerKeys.has(key)))
     : previous.times;
