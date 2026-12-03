@@ -1,3 +1,5 @@
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
+
 export const CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES = 16 * 1024 * 1024;
 export const CODEX_TERMINAL_ATTACHMENT_RETRY_DELAYS_MS = Object.freeze([0, 100, 300, 600, 1_000, 2_000]);
 
@@ -36,7 +38,7 @@ export function createCodexTerminalAttachmentResolver({
   logger = console,
 }) {
   return async function resolveCodexTerminalAttachments(run, turnId, {
-    foreground = false, onRolloutTiming, imageGenerationCount = 0,
+    foreground = false, onRolloutTiming, onRolloutLookup, imageGenerationCount = 0,
     verifySnapshotCompleteness = false, onSettled,
   } = {}) {
     let bestAttachments = [];
@@ -56,12 +58,14 @@ export function createCodexTerminalAttachmentResolver({
       // A Stop hook captured an exact set at its own position in the rollout.
       // Keep that set as a seed when the caller has evidence of later outputs.
       const observedSources = verifySnapshotCompleteness
-        ? new Map(exactSources.map((source) => [source.value, source])) : null;
+        ? new Map(exactSources.map((source) => [generatedImagePathIdentity(source.value), source])) : null;
       const delays = run?.historicalRecovery === true ? retryDelaysMs.slice(0, 1) : retryDelaysMs;
       for (const retryDelayMs of delays) {
         if (retryDelayMs > 0) await wait(retryDelayMs);
         const rolloutPath = String(run?.rolloutPath ?? "").trim()
-          || await knownRolloutPath?.(run?.threadId, run?.startedAt);
+          || (onRolloutLookup
+            ? await onRolloutLookup(() => knownRolloutPath?.(run?.threadId, run?.startedAt))
+            : await knownRolloutPath?.(run?.threadId, run?.startedAt));
         if (!rolloutPath) continue;
         const options = {
           ...(onSettled ? { exactTerminalTurnId: normalizedTurnId } : {}),
@@ -73,7 +77,7 @@ export function createCodexTerminalAttachmentResolver({
           ? await readTerminalRolloutActivity(rolloutPath, options, onRolloutTiming)
           : await readRolloutActivity(rolloutPath, options);
         const sources = codexTerminalAttachmentSources(activity, normalizedTurnId);
-        for (const source of sources) observedSources?.set(source.value, source);
+        for (const source of sources) observedSources?.set(generatedImagePathIdentity(source.value), source);
         const imageTools = imageGenerationTools(activity, normalizedTurnId);
         const terminalStatus = activity?.terminalStatusesByTurnId?.[normalizedTurnId];
         const aborted = terminalStatus === "aborted";

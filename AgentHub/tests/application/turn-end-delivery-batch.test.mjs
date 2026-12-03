@@ -201,7 +201,8 @@ test("Codex releases after durable final and resumes attachment discovery after 
   const state = await fixture(t, 1);
   const known = { id: "codex-generated-early", name: "early.png" };
   const late = { id: "codex-generated-late", name: "late.png" };
-  const run = { ...state.completions[0], id: "attachment-run", responseAttachments: [known],
+  const run = { ...state.completions[0], id: "attachment-run", clientUserMessageId: "attachment-command",
+    responseAttachments: [known],
     rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
   const { promise: atRelease, resolve: enterRelease } = Promise.withResolvers();
   const { promise: release, resolve: leaveRelease } = Promise.withResolvers();
@@ -219,12 +220,16 @@ test("Codex releases after durable final and resumes attachment discovery after 
   let now = 0;
   let scans = 0;
   let releases = 0;
+  const recoveryTrace = [];
   const newStore = () => new ProviderTurnTerminalStore({ dataDir: state.root });
   const createOwner = (store, resolveCodexTerminalAttachments) => {
     const owner = new TurnEndDeliveryService({
       notifications: { markDelivered() {} },
       terminalCommits: new TerminalTurnCommitService({ store }),
       attachmentRecoveryStore: store, resolveCodexTerminalAttachments,
+      commandTrace: {
+        measureBestEffort(input, operation) { recoveryTrace.push(input); return operation(); },
+      },
       taskRuns: { forEvent: () => null }, now: () => now,
       setTimer(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
       clearTimer(id) { timers.delete(id); },
@@ -268,13 +273,14 @@ test("Codex releases after durable final and resumes attachment discovery after 
   await firstStore.nextAttachmentRecoveries();
 
   const reopened = newStore();
-  const second = createOwner(reopened, async (details, turnId, { onSettled, verifySnapshotCompleteness }) => {
+  const second = createOwner(reopened, async (details, turnId, { onSettled, onRolloutLookup, verifySnapshotCompleteness }) => {
     assert.equal(details.threadId, run.threadId);
     assert.equal(turnId, run.turnId);
     assert.equal(verifySnapshotCompleteness, true);
     assert.equal(details.imageGenerationCount, 2);
     scans++;
     if (scans === 1) {
+      assert.equal(await onRolloutLookup(async () => "rollout"), "rollout");
       enterScan();
       await scan;
       return [known];
@@ -300,6 +306,8 @@ test("Codex releases after durable final and resumes attachment discovery after 
   assert.equal(enriched.terminalRevision, 2);
   assert.deepEqual(enriched.payload.history.responseAttachments, [known, late]);
   assert.equal(releases, 1);
+  assert.deepEqual(recoveryTrace.filter(span => span.stage === "codex-terminal-attachment-lookup")
+    .map(span => span.commandId), [run.clientUserMessageId]);
 });
 
 test("attachment recovery joins an existing exact terminal and stays settled on replay after reopening", async (t) => {

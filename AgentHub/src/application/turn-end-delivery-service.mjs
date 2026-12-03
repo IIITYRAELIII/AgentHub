@@ -578,6 +578,7 @@ export class TurnEndDeliveryService {
             {
               imageGenerationCount: job.details.imageGenerationCount,
               verifySnapshotCompleteness: true,
+              onRolloutLookup: operation => this.#measure("codex-terminal-attachment-lookup", terminal, operation),
               onSettled: () => { complete = true; },
             },
           ),
