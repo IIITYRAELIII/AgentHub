@@ -4,7 +4,7 @@ import path from "node:path";
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
-import { terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
+import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
@@ -181,11 +181,11 @@ function configure(database) {
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS codex_terminal_attachment_recovery (
       provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
-      details_json TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+      details_json TEXT NOT NULL, retry_at_ms INTEGER,
       PRIMARY KEY (provider, thread_id, turn_id)
     );
     CREATE INDEX IF NOT EXISTS codex_terminal_attachment_due_idx
-      ON codex_terminal_attachment_recovery(retry_at_ms, provider, thread_id, turn_id);
+      ON codex_terminal_attachment_recovery(retry_at_ms, provider, thread_id, turn_id) WHERE retry_at_ms IS NOT NULL;
     CREATE TABLE IF NOT EXISTS provider_turn_terminal_outbox (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -625,21 +625,6 @@ export class ProviderTurnTerminalStore {
         // original revision/identity for supported same-ID reconciliation.
         const telegramIntent = terminalStatusCorrection
           ? null : requestedTelegramIntent ?? inheritedTelegramIntent;
-        const hash = contentHash({
-          status,
-          finalAnswer,
-          usageIdentity,
-          lastMessageText: String(lastMessage?.text ?? "").trim(),
-          responseAttachments: basePayload?.completion?.responseAttachments ?? [],
-          telegramIntent,
-          ...([basePayload?.completion, basePayload?.history].some((part) => (
-            text(part?.operationKind) && text(part.operationKind) !== "user-turn"
-          )) ? {
-              classification: [basePayload?.completion, basePayload?.history].map((part) => ({
-                operationKind: text(part?.operationKind) || "user-turn",
-              })),
-            } : {}),
-        });
         if (expectedTerminalRevision != null
           && current?.terminalRevision !== expectedTerminalRevision) {
           database.exec("COMMIT");
@@ -664,6 +649,39 @@ export class ProviderTurnTerminalStore {
             absorbed: true,
           };
         }
+        if (current && value.preserveResponseAttachments) {
+          const known = mergeTerminalResponseAttachments(current.payload?.completion?.responseAttachments,
+            current.payload?.history?.responseAttachments);
+          for (const part of [basePayload?.completion, basePayload?.history]) {
+            if (part && typeof part === "object" && !Array.isArray(part)) {
+              part.responseAttachments = mergeTerminalResponseAttachments(known, part.responseAttachments);
+            }
+          }
+        }
+        // A managed observation can follow an earlier terminal commit or be a
+        // content duplicate. A settled row prevents reopening the same scan.
+        if (key.provider === "codex" && value.attachmentRecovery) {
+          database.prepare(`
+            INSERT INTO codex_terminal_attachment_recovery
+              (provider, thread_id, turn_id, details_json, retry_at_ms) VALUES (?, ?, ?, ?, 0)
+            ON CONFLICT(provider, thread_id, turn_id) DO NOTHING
+          `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
+        }
+        const hash = contentHash({
+          status,
+          finalAnswer,
+          usageIdentity,
+          lastMessageText: String(lastMessage?.text ?? "").trim(),
+          responseAttachments: basePayload?.completion?.responseAttachments ?? [],
+          telegramIntent,
+          ...([basePayload?.completion, basePayload?.history].some((part) => (
+            text(part?.operationKind) && text(part.operationKind) !== "user-turn"
+          )) ? {
+              classification: [basePayload?.completion, basePayload?.history].map((part) => ({
+                operationKind: text(part?.operationKind) || "user-turn",
+              })),
+            } : {}),
+        });
         if (current?.contentHash === hash) {
           database.exec("COMMIT");
           return { terminal: current, outbox: currentOutbox, created: false };
@@ -743,12 +761,6 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
-        if (!current && key.provider === "codex" && value.attachmentRecovery) {
-          database.prepare(`
-            INSERT INTO codex_terminal_attachment_recovery
-              (provider, thread_id, turn_id, details_json, retry_at_ms) VALUES (?, ?, ?, ?, 0)
-          `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
-        }
         indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
@@ -1019,7 +1031,8 @@ export class ProviderTurnTerminalStore {
       try {
         return database.prepare(`
           SELECT provider, thread_id AS threadId, turn_id AS turnId, details_json, retry_at_ms AS retryAtMs
-          FROM codex_terminal_attachment_recovery ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
+          FROM codex_terminal_attachment_recovery WHERE retry_at_ms IS NOT NULL
+          ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
         `).all().map(({ details_json, ...job }) => ({ ...job, details: JSON.parse(details_json) }));
       } finally {
         database.close();
@@ -1032,16 +1045,11 @@ export class ProviderTurnTerminalStore {
     return this.#enqueue(() => {
       const database = this.#database();
       try {
-        if (retryAtMs == null) {
-          database.prepare(`
-            DELETE FROM codex_terminal_attachment_recovery WHERE provider = ? AND thread_id = ? AND turn_id = ?
-          `).run(provider, threadId, turnId);
-        } else {
-          database.prepare(`
-            UPDATE codex_terminal_attachment_recovery SET retry_at_ms = ?
-            WHERE provider = ? AND thread_id = ? AND turn_id = ?
-          `).run(retryAtMs, provider, threadId, turnId);
-        }
+        database.prepare(`
+          UPDATE codex_terminal_attachment_recovery
+          SET retry_at_ms = ?, details_json = CASE WHEN ? IS NULL THEN '{}' ELSE details_json END
+          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND retry_at_ms IS NOT NULL
+        `).run(retryAtMs, retryAtMs, provider, threadId, turnId);
       } finally {
         database.close();
       }

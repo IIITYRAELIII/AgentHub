@@ -207,6 +207,7 @@ export class CodexRunFinalizer {
       committed = await this.commitTerminal(completion, {
         run,
         attachmentRecovery,
+        preserveResponseAttachments: Boolean(this.holdAttachmentRecovery),
         channelIntents: {
           telegram: {
             requested: telegramRequested,
@@ -270,8 +271,12 @@ export class CodexRunFinalizer {
     this.turnStarts.delete(startKey);
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
-    await measureRelease("terminal-admission-release", () => this.completeRun(run));
-    releaseAttachmentRecovery?.();
+    let released = false;
+    try {
+      released = await measureRelease("terminal-admission-release", () => this.completeRun(run)) !== false;
+    } finally {
+      if (released || run.admissionSlotReleased === true) releaseAttachmentRecovery?.();
+    }
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);

@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
-import { normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence } from "../domain/provider-run-terminal.mjs";
+import {
+  mergeTerminalResponseAttachments, normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence,
+  terminalResponseAttachmentKey,
+} from "../domain/provider-run-terminal.mjs";
 import { providerTurnAcceptance } from "../domain/task-runs.mjs";
 import { providerTerminalCompletionTime, terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
@@ -66,27 +69,12 @@ function responseAttachments(value) {
   return Array.isArray(value) ? value.map((item) => structuredClone(item)) : [];
 }
 
-function attachmentKey(value) {
-  return String(value?.id ?? value?.path ?? value?.url ?? "").trim()
-    || JSON.stringify(value ?? null);
-}
-
 function sameAttachments(left, right) {
   if (left.length !== right.length) return false;
   return left.every((item, index) => (
-    attachmentKey(item) === attachmentKey(right[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(right[index])
     && (item?.missing === true) === (right[index]?.missing === true)
   ));
-}
-
-function mergeAttachments(known, recovered) {
-  const attachments = new Map(known.map(item => [attachmentKey(item), item]));
-  for (const item of recovered) {
-    const key = attachmentKey(item);
-    const previous = attachments.get(key);
-    if (!previous || (previous.missing && !item.missing)) attachments.set(key, item);
-  }
-  return [...attachments.values()];
 }
 
 function generatedOutputAttachments(value) {
@@ -98,7 +86,7 @@ function richerAttachments(current, candidate) {
   if (candidate.length > current.length) return candidate;
   if (candidate.length < current.length) return current;
   const sameIdentity = candidate.every((item, index) => (
-    attachmentKey(item) === attachmentKey(current[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(current[index])
   ));
   if (!sameIdentity) return current;
   const currentMissing = current.filter((item) => item?.missing === true).length;
@@ -213,6 +201,7 @@ export class TerminalTurnCommitService {
     run = null,
     channelIntents = {},
     attachmentRecovery = null,
+    preserveResponseAttachments = false,
     expectedTerminalRevision = null,
   } = {}) {
     if (!completion?.provider || !completion?.threadId || !completion?.turnId) {
@@ -289,6 +278,7 @@ export class TerminalTurnCommitService {
         },
         channels: channelIntents,
         attachmentRecovery,
+        preserveResponseAttachments,
         ...Number.isSafeInteger(expectedTerminalRevision)
           ? { expectedTerminalRevision }
           : {},
@@ -384,7 +374,7 @@ export class TerminalTurnCommitService {
     let recovered = richerAttachments(completionAttachments, historyAttachments);
     let authoritativeRecovery = false;
     if (mergeRecovered) {
-      recovered = mergeAttachments(mergeAttachments(completionAttachments, historyAttachments),
+      recovered = mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(completionAttachments, historyAttachments),
         responseAttachments(await resolveAttachments()));
     } else if (recovered.length < targetCount) {
       const resolved = responseAttachments(await resolveAttachments());
@@ -416,7 +406,7 @@ export class TerminalTurnCommitService {
       );
       const currentGenerated = generatedOutputAttachments(currentBest);
       const desired = mergeRecovered
-        ? mergeAttachments(mergeAttachments(currentCompletionAttachments, currentHistoryAttachments), recovered)
+        ? mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(currentCompletionAttachments, currentHistoryAttachments), recovered)
         : authoritativeRecovery && (currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length)
           ? recovered : richerAttachments(currentBest, recovered);
       if (sameAttachments(currentCompletionAttachments, desired)

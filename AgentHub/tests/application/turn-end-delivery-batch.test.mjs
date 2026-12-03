@@ -302,6 +302,30 @@ test("Codex releases after durable final and resumes attachment discovery after 
   assert.equal(releases, 1);
 });
 
+test("attachment recovery joins an existing exact terminal and stays settled on replay after reopening", async (t) => {
+  const state = await fixture(t, 1);
+  const completion = state.completions[0];
+  const options = { attachmentRecovery: { imageGenerationCount: 1 }, preserveResponseAttachments: true };
+  const initial = await state.terminal.commit(completion);
+  const repeated = await state.terminal.commit(completion, options);
+  assert.equal(repeated.terminal.terminalRevision, initial.terminal.terminalRevision);
+  const [pending] = await state.terminal.store.nextAttachmentRecoveries();
+  assert.equal(pending.turnId, completion.turnId);
+  const image = { id: "codex-generated-late", name: "late.png" };
+  const enriched = await state.terminal.enrichResponseAttachments(completion, {
+    mergeRecovered: true, resolveAttachments: () => [image],
+  });
+  assert.equal(enriched.terminal.terminalRevision, 2);
+  await state.terminal.store.updateAttachmentRecovery(pending, null);
+
+  const reopened = new ProviderTurnTerminalStore({ dataDir: state.root });
+  const result = await new TerminalTurnCommitService({ store: reopened }).commit(completion, options);
+  assert.equal(result.terminal.terminalRevision, 2);
+  assert.deepEqual(result.terminal.payload.completion.responseAttachments, [image]);
+  assert.deepEqual(result.terminal.payload.history.responseAttachments, [image]);
+  assert.deepEqual(await reopened.nextAttachmentRecoveries(), []);
+});
+
 test("repeated real Codex finalization retains the exact durable time after delivery and registry restart", async (t) => {
   const state = await completionRecoveryFixture(t);
   const owner = state.openOwner();

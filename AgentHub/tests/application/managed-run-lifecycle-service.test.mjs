@@ -833,6 +833,7 @@ test("managed run lifecycle rolls back post-turn ownership when terminal prepara
 
   assert.equal(reserved, false);
   assert.equal(run.completionPrepared, undefined);
+  assert.equal(run.admissionSlotReleased, undefined);
 });
 
 test("managed run lifecycle consumes post-turn ownership when admission persistence fails", async () => {
@@ -848,6 +849,7 @@ test("managed run lifecycle consumes post-turn ownership when admission persiste
   const run = await state.service.begin("hello");
 
   await assert.rejects(state.service.complete(run), /admission save failed/u);
+  assert.equal(run.admissionSlotReleased, true);
   assert.equal(run.admissionReleased, undefined);
   assert.deepEqual(events, ["after"]);
 

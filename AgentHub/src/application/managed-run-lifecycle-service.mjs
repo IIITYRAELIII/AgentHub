@@ -318,15 +318,16 @@ export class ManagedRunLifecycleService {
   }
 
   async releaseAdmission(run) {
-    if (!run || run.admissionReleased === true) return;
+    if (!run || run.admissionReleased === true) return true;
     if (run.admissionReleasing) return run.admissionReleasing;
     const d = this.#d;
     d.revokeAdmission(run);
     const locallyRetired = run.localAdmissionReleased === true;
     run.admissionReleasing = (async () => {
       await this.markCompleted(run);
-      if (run.completionPrepared !== true) return;
+      if (run.completionPrepared !== true) return false;
       d.taskRuns.remove(run);
+      run.admissionSlotReleased = true;
       if (!d.taskRuns.size) d.stopTyping();
       try {
         await d.saveState();
@@ -337,9 +338,10 @@ export class ManagedRunLifecycleService {
         }
       }
       run.admissionReleased = true;
+      return true;
     })();
     try {
-      await run.admissionReleasing;
+      return await run.admissionReleasing;
     } finally {
       delete run.admissionReleasing;
     }
