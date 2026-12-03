@@ -9,8 +9,11 @@ const SCOPE = Object.freeze({ streamId: "agent-hub-runtime", threadId: "storage-
 const TIMER = "storage-retention";
 const TERMINAL = new Set(["succeeded", "failed"]);
 const OUTCOMES = new Set(["removed", "already-removed", "retained", "unknown", "partial"]);
+const METADATA_BYTES = 64 * 1024;
+// Keep room for the next bounded candidate cursor and the capped outcome summary.
+const PROGRESS_BYTES = 8 * 1024;
 
-function bounded(value, bytes = 64 * 1024) {
+function bounded(value, bytes = METADATA_BYTES) {
   const encoded = JSON.stringify(value);
   if (!encoded || Buffer.byteLength(encoded) > bytes) throw new Error("retention-binding-budget");
   return JSON.parse(encoded);
@@ -257,7 +260,8 @@ export class StorageRetentionService {
     if (selectedAppend && !historicalUpgrade) {
       Object.assign(state, { ownerIndex: parent.metadata.ownerIndex, cursor: parent.metadata.cursor });
     }
-    if (historicalRegistry && !approved && state.retainedHistoricalPending === undefined) {
+    // Both entry points must classify the old IDs before admitting any fresh intent.
+    if (historicalRegistry && state.retainedHistoricalPending === undefined) {
       state.retainedHistoricalPending = state.pending.map(record => record.operationId);
     }
     const retained = new Set(state.retainedHistoricalPending ?? []);
@@ -298,18 +302,28 @@ export class StorageRetentionService {
         const admission = await this.#during("context", () => this.readContext(), { owner: owner.id });
         if (!admission?.ready || admission.isolated || admission.busy || admission.releaseId !== context.releaseId
             || (this.#closed || this.isStopping())) return false;
-        if (state.pending.filter(canContinue).length >= 8 && !state.pending.some(p => p.operationId === step.child?.operationId)) {
-          account({ status: "retained", reason: "pending-owner-budget" }); return true;
+        const operationId = step.child?.operationId ?? randomUUID();
+        const linked = state.pending.some(p => p.operationId === operationId);
+        const pending = { operationId, owner: owner.id, candidate: step.prepared.candidate };
+        if (!linked) {
+          // Unresolved effects still rotate under their original IDs. They use
+          // journal space, while this pass's effect count is bounded separately.
+          const next = { ...state, cursor: null, summary: null, pending: [...state.pending, pending] };
+          if (Buffer.byteLength(JSON.stringify(next)) > METADATA_BYTES - PROGRESS_BYTES) {
+            account({ status: "retained", reason: "pending-owner-budget" });
+            await save();
+            return false; // Retry this candidate after reconciliation frees space.
+          }
         }
-        let child = step.child ?? await this.#create(lease, { kind: KIND, ...SCOPE, threadId: step.prepared.scope,
+        let child = step.child ?? await this.#create(lease, { kind: KIND, ...SCOPE, operationId, threadId: step.prepared.scope,
           metadata: { version: STORAGE_RETENTION_VERSION, owner: owner.id, ...step.prepared, admitted: false,
             previewCompleted: true, previewReleaseId: context.releaseId } });
         if (!child.metadata.previewCompleted || child.metadata.previewReleaseId !== context.releaseId) {
           child = await this.#update(child, { status: running(child), phase: "previewed",
             metadata: { previewCompleted: true, previewReleaseId: context.releaseId } }, lease);
         }
-        if (!state.pending.some(p => p.operationId === child.operationId)) {
-          state.pending.push({ operationId: child.operationId, owner: owner.id, candidate: step.prepared.candidate });
+        if (!linked) {
+          state.pending.push(pending);
           await save(); // The discoverable original intent precedes every effect.
         }
         // Persist completed work even when preview consumed this pass. No new
