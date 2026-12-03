@@ -630,6 +630,14 @@ The shared observation annotation-copy owner retains that native projection.
 Its legacy metadata-only, empty-answer and different-turn behavior remains
 available through the same constructor and publication entry points.
 This ephemeral revision is separate from durable terminal revision authority.
+
+A later snapshot that omits citation fields for the same native final item may
+keep the already received references when the Thread, turn, item, phase and body
+agree. The first terminal history render carries that proof from the exact live
+final or its bounded Codex rollout representation. Later body-only pages retain
+references only within the same canonical item and terminal revision. Explicit
+incoming references remain authoritative. Each card resolves its own batch
+identity and index, including repeated indices separated by unannotated turns.
 Native updates that precede the read also retain ownership of their item. The
 rollout reader carries the record position in its existing append-validated
 cache generation. An unchanged record or unrelated file growth cannot replace
