@@ -285,6 +285,18 @@ test("the committed final returns while a later history write is still waiting",
   assert.equal(store.historyTurn(later)?.answer, "Later answer");
 });
 
+test("concurrent terminal history writes retain both turns from the same Thread", async t => {
+  const { store, service, run, completion } = await sqliteHistoryFixture(t);
+  const later = { ...run, turnId: "turn-later", clientUserMessageId: "original-later" };
+  const writes = await Promise.all([
+    service.persist(run, { ...completion, completedAt: "2026-08-05T11:00:00.000Z" }),
+    service.persist(later, { ...completion, answer: "Another final", completedAt: "2026-08-05T11:01:00.000Z" }),
+  ]);
+  assert.ok(writes.every(result => !result.failed));
+  assert.deepEqual(store.history(run).map(turn => [turn.id, turn.answer]),
+    [[run.turnId, completion.answer], [later.turnId, "Another final"]]);
+});
+
 test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {
   const { store, service, traceStore, run, completion } = await sqliteHistoryFixture(t);
   const revision = Promise.withResolvers();

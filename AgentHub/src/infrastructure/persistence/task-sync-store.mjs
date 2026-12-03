@@ -10,6 +10,7 @@ import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
+import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
 import {
@@ -333,10 +334,11 @@ function terminalHistoryTurns(history) {
 }
 
 function preserveTerminalHistory(terminals, history) {
-  return (Array.isArray(history) ? history : []).map((turn) => {
+  const reconciled = (Array.isArray(history) ? history : []).map((turn) => {
     const terminal = terminals.get(String(turn?.id ?? "").trim());
     const status = String(turn?.status ?? "").trim().toLowerCase();
     const incomingIsTerminal = turn?.completed === true || TERMINAL_TURN_STATUSES.has(status);
+    if (turn?.completedAtRevision > 0 && terminal?.completedAtRevision > turn.completedAtRevision) return terminal;
     if (terminal?.userMessageAuthority === "terminal-ledger" && incomingIsTerminal) {
       return {
         ...turn,
@@ -360,6 +362,15 @@ function preserveTerminalHistory(terminals, history) {
     }
     return terminal && !incomingIsTerminal ? structuredClone(terminal) : turn;
   });
+  const retained = new Set(reconciled.map(turn => String(turn?.id ?? "").trim()));
+  for (const [id, terminal] of terminals) {
+    // An independently committed turn can be absent from an older Thread snapshot.
+    if (retained.has(id) || !(terminal.completedAtRevision > 0) || isCodexAutoCompactionTurnId(id)) continue;
+    const at = Date.parse(terminal.startedAt || terminal.completedAt);
+    const successor = reconciled.findIndex(turn => Date.parse(turn.startedAt || turn.completedAt) > at);
+    reconciled.splice(successor < 0 ? reconciled.length : successor, 0, terminal);
+  }
+  return reconciled;
 }
 
 function canonicalTerminalAgentSource(existingMessages, turnId, incomingMessage) {
@@ -2942,6 +2953,33 @@ export class LocalTaskSyncStore {
       LIMIT ?
     `).all(exactProvider, exactThreadId, exactTurnId, requireUnique ? 2 : 1);
     return rows.length === 1 ? this.#hydrateHistoryRows(rows)[0] ?? null : null;
+  }
+
+  missingRecentHistoryTurns(references) {
+    if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
+      return [];
+    }
+    const missing = this.#database.prepare(`
+      WITH recent AS MATERIALIZED (
+        SELECT turn_id FROM journal_records INDEXED BY journal_records_task_idx
+        WHERE provider = ? AND task_thread_id = ? AND thread_id = ? AND completed_at_ms IS NOT NULL
+        ORDER BY completed_at_ms DESC LIMIT ?
+      )
+      SELECT recent.turn_id AS turnId FROM recent
+      WHERE NOT EXISTS (
+        SELECT 1 FROM task_read_model_turns INDEXED BY task_read_model_turns_id
+        WHERE provider = ? AND thread_id = ? AND id = recent.turn_id
+      )
+      LIMIT ?
+    `);
+    const identities = [];
+    for (const { provider, threadId } of normalizedHistoryReferences(references).toReversed()) {
+      const remaining = 4 - identities.length;
+      if (!remaining) break;
+      identities.push(...missing.all(provider, threadId, threadId, this.#historyLimit, provider, threadId, remaining)
+        .map(({ turnId }) => ({ provider, threadId, turnId })));
+    }
+    return identities;
   }
 
   async readHistoryPage(references, options = {}) {
