@@ -40,13 +40,15 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
       role: "agent", itemId: "recent-final-" + i, phase: "final_answer", text: "Recent turn " + i,
     }]))];
   const calls = { pages: [], focused: [], opened: [] };
+  const olderPage = Promise.withResolvers();
   const taskHistory = createDesktopTaskHistoryFactory({
     selection: { activeProvider: () => provider, threadId: () => threadId, chatId: () => null },
     catalog: { entries: () => initial.tasks, threadsForStream: () => [binding] },
     historyReader: {
       read: () => assert.fail("addressed open must not scan the Thread"),
-      readPage: (_bindings, { before, limit }) => {
+      readPage: async (_bindings, { before, limit }) => {
         calls.pages.push(before ?? null);
+        if (before) await olderPage.promise;
         const end = before ?? turns.length;
         const start = Math.max(0, end - limit);
         const items = turns.slice(start, end).map(turn => ({ provider, threadId, turn: structuredClone(turn) }));
@@ -119,6 +121,7 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
     await page.locator("[data-history-load]").evaluate(button => {
       if (!button.disabled && !button.closest("[hidden]")) button.click();
     });
+    olderPage.resolve();
     await page.waitForFunction(() => document.querySelector("[data-history-loader]")?.hidden === true);
     assert.ok(calls.pages.some(before => before > 0));
     if (pagedPhase === "commentary") {
@@ -128,5 +131,8 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
       assert.equal(await agent.count(), 1);
     } else await check();
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); }
+  } finally {
+    olderPage.resolve();
+    await browser.close();
+  }
 }
