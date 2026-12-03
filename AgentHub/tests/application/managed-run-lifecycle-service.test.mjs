@@ -816,10 +816,10 @@ test("managed run lifecycle durably records terminal identity before release", a
   assert.equal(taskRuns.size, 0);
 });
 
-test("managed run lifecycle rolls back post-turn ownership when terminal preparation fails", async () => {
+test("managed run lifecycle rolls back post-turn ownership after a failed terminal save", async () => {
   let saveCalls = 0;
   let reserved = false;
-  const { service } = harness({
+  const { service, taskRuns } = harness({
     beforeCompletion: async () => { reserved = true; },
     completionAborted: async () => { reserved = false; },
     saveState: async () => {
@@ -833,7 +833,8 @@ test("managed run lifecycle rolls back post-turn ownership when terminal prepara
 
   assert.equal(reserved, false);
   assert.equal(run.completionPrepared, undefined);
-  assert.equal(run.admissionSlotReleased, undefined);
+  assert.equal(taskRuns.forTask(run), null);
+  assert.equal(run.admissionSlotReleased, true);
 });
 
 test("managed run lifecycle consumes post-turn ownership when admission persistence fails", async () => {

@@ -389,7 +389,11 @@ export class ManagedRunLifecycleService {
         await d.saveState();
         run.completionPrepared = true;
       } catch (error) {
-        if (!locallyRetired) await d.completionAborted(run);
+        try {
+          if (!locallyRetired) await d.completionAborted(run);
+        } finally {
+          if (!d.taskRuns.ownsAdmission(run)) run.admissionSlotReleased = true;
+        }
         throw error;
       }
     })();

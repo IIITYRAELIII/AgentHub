@@ -717,6 +717,10 @@ export class TaskRunRegistry {
     return run;
   }
 
+  ownsAdmission(run) {
+    return this.#byId.get(run?.id) === run && taskRunIsActive(run);
+  }
+
   forTask(task) {
     const exact = this.#byTask.get(taskRunKey(task)) ?? null;
     if (taskRunIsActive(exact)) return exact;

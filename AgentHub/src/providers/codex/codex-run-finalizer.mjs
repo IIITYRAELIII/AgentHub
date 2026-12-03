@@ -267,12 +267,12 @@ export class CodexRunFinalizer {
       stage,
       metadata: { ...releaseTrace.metadata, terminalRevision: run.terminalRevision },
     }, operation) ?? operation();
-    await measureRelease("terminal-prepare-admission-release", () => this.markRunCompleted(run));
-    this.turnStarts.delete(startKey);
-    // The durable terminal owns delivery retries. Release admission and start
-    // reserved post-turn maintenance before optional outbox materialization.
     let released = false;
     try {
+      await measureRelease("terminal-prepare-admission-release", () => this.markRunCompleted(run));
+      this.turnStarts.delete(startKey);
+      // The durable terminal owns delivery retries. Release admission and start
+      // reserved post-turn maintenance before optional outbox materialization.
       released = await measureRelease("terminal-admission-release", () => this.completeRun(run)) !== false;
     } finally {
       if (released || run.admissionSlotReleased === true) releaseAttachmentRecovery?.();
