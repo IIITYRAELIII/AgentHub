@@ -14,6 +14,7 @@ import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-boa
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
+import { completeCodexAgentMessage } from "../../../src/providers/codex/codex-agent-message-reducer.mjs";
 
 import { DesktopControlServer, callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
 
@@ -1093,6 +1094,20 @@ test("desktopRunSnapshot publishes both exact native final citations even if the
   }
   run.responseItems = [item, { ...item }];
   assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+
+  const nativeItem = { ...item, type: "agentMessage", status: "completed" };
+  run.responseItems = [{ ...nativeItem, responseAnnotationReferences: undefined }];
+  assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+  run.responseItems = [nativeItem];
+  const cleared = completeCodexAgentMessage(run, { turnId: run.turnId,
+    item: { id: nativeItem.id, type: nativeItem.type, text: answer, phase: nativeItem.phase } });
+  assert.deepEqual(cleared.responseAnnotationReferences, []);
+  run.responseAnnotationReferences = references;
+  for (const compactSnapshot of [false, true]) {
+    const snapshot = desktopRunSnapshot(run, { compactSnapshot });
+    assert.equal(snapshot.response, answer);
+    assert.deepEqual(snapshot.responseAnnotationReferences, []);
+  }
 });
 
 test("desktopRunSnapshot exposes generated response attachments without aliasing the run", () => {

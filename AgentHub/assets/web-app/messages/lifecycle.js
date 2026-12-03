@@ -143,7 +143,7 @@ function completedLiveAgentMessage(previous, selected) {
     ? selected?.lastAnswerAt ?? previous?.time ?? null
     : previous?.time ?? null;
   const saved = taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
-    ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : [];
+    && Array.isArray(selected.lastAnswerReferences) ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
   const live = ["final", "final_answer", "finalAnswer"].includes(previous.responsePhase)
     && String(previous.text ?? "").trim() === answer
     ? normalizedTerminalCitationReferences(previous.responseAnnotationReferences) : [];
@@ -160,7 +160,7 @@ function completedLiveAgentMessage(previous, selected) {
     attachments: Array.isArray(previous.attachments)
       ? previous.attachments.map((attachment) => ({ ...attachment }))
       : [],
-    responseAnnotationReferences: saved.length ? saved : live,
+    responseAnnotationReferences: saved ?? live,
     ...(taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
       ? { terminalRevision: Number(selected.lastAnswerRevision) } : {}),
     time: completionTime,
@@ -178,14 +178,15 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
   const provider = String(selected?.provider ?? "").trim();
   const threadId = String(selected?.threadId ?? "").trim();
   if (!provider || !threadId) return null;
-  const references = normalizedTerminalCitationReferences(selected.lastAnswerReferences);
+  const references = Array.isArray(selected.lastAnswerReferences)
+    ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
   return {
     provider,
     threadId,
     turnId,
     answer,
     revision: Number(selected.lastAnswerRevision) || 0,
-    ...(references.length ? { references } : {}),
+    ...(references ? { references } : {}),
     time: selected?.lastAnswerAt ?? null,
   };
 }
@@ -197,7 +198,7 @@ function snapshotCompletionReplacement(existing, completion) {
   const previousRevision = Number(final?.terminalRevision) || 0;
   if (completion.revision && previousRevision > completion.revision) return null;
   if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision) {
-    if (!completion.references?.length || (previousRevision && !completion.revision)
+    if (!completion.references || (previousRevision && !completion.revision)
       || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
   }
   return completion;
@@ -1895,9 +1896,9 @@ function createHistoryMessageProjection({
         responseAnnotations: message.responseAnnotations,
         responseAnnotationRequest: message.responseAnnotationRequest,
       } : message.role === "agent" ? {
-        responseAnnotationReferences: normalizedResponseAnnotationReferences(
-          message.responseAnnotationReferences,
-        ),
+        ...(Array.isArray(message.responseAnnotationReferences) ? {
+          responseAnnotationReferences: normalizedResponseAnnotationReferences(message.responseAnnotationReferences),
+        } : {}),
         ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
       } : {}),
       activities: messageIndex === traceMessageIndex && Array.isArray(item.activities)
@@ -1964,9 +1965,9 @@ function createHistoryMessageProjection({
         author: conversationMessageAuthor(message, focusedTurn.provider),
         text: message.text,
         ...(message.role === "agent" ? {
-          responseAnnotationReferences: normalizedResponseAnnotationReferences(
-            message.responseAnnotationReferences,
-          ),
+          ...(Array.isArray(message.responseAnnotationReferences) ? {
+            responseAnnotationReferences: normalizedResponseAnnotationReferences(message.responseAnnotationReferences),
+          } : {}),
           ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
         } : {}),
         activities: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activities)
@@ -2025,9 +2026,9 @@ function createHistoryMessageProjection({
         projectionState: canonicalProjectionState({ status: focusedTurn.status,
           terminalRevision: focusedTurn.terminalRevision, running: false, operationKind: "user-turn" }),
       } : {}),
-      responseAnnotationReferences: normalizedResponseAnnotationReferences(
-        focusedTurn.responseAnnotationReferences,
-      ),
+      ...(Array.isArray(focusedTurn.responseAnnotationReferences) ? {
+        responseAnnotationReferences: normalizedResponseAnnotationReferences(focusedTurn.responseAnnotationReferences),
+      } : {}),
       activities: Array.isArray(focusedTurn.activities) ? focusedTurn.activities : [],
       activityGroups: Array.isArray(focusedTurn.activityGroups) ? focusedTurn.activityGroups : [],
       time: focusedTurn.completedAt,

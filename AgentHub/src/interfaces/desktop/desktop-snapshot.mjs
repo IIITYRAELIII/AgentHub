@@ -434,7 +434,8 @@ export function createDesktopSnapshotFactory({
       && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
       ? responseItem.responseAnnotationReferences : null;
     // The exact native item owns the marker positions and batches for its body.
-    const responseReferences = exactItemReferences?.length ? exactItemReferences
+    const authoritativeEmpty = responseItem?.status === "completed" && exactItemReferences?.length === 0;
+    const responseReferences = exactItemReferences?.length || authoritativeEmpty ? exactItemReferences
       : run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences;
     const responseProjection = codexAssistantResponseProjection(run.responseText, responseReferences);
     const compactActivity = (activity) => {
@@ -590,7 +591,7 @@ export function createDesktopSnapshotFactory({
         ? run.responseAttachments.map((attachment) => ({ ...attachment }))
         : [],
       ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning", "partial_answer"].includes(responseItem?.phase)
-        && responseProjection.responseAnnotationReferences.length
+        && (responseProjection.responseAnnotationReferences.length || authoritativeEmpty)
         ? {
           responseAnnotationReferences: responseProjection.responseAnnotationReferences,
         }
@@ -743,7 +744,7 @@ export function createDesktopSnapshotFactory({
       ),
       orderingActivityAtMs: tasks.orderingActivityAtMs(entry, { run: visibleRun, lastMessage }),
       lastAnswer,
-      ...(lastAnswer && lastMessage?.turnId && lastMessage.responseAnnotationReferences?.length
+      ...(lastAnswer && lastMessage?.turnId && Array.isArray(lastMessage.responseAnnotationReferences)
         ? { lastAnswerReferences: lastMessage.responseAnnotationReferences,
           lastAnswerClientUserMessageId: lastMessage.clientUserMessageId ?? null }
         : {}),

@@ -275,6 +275,7 @@ test("an exact synthetic prompt keeps its final citation through a thin live fra
       ["foreign item", { responseItemId: "msg_foreign" }],
       ["changed text", { response: answer + " changed" }],
       ["explicit commentary", { responsePhase: "commentary" }],
+      ["explicit empty clears", { responseAnnotationReferences: [] }],
       ["exact", {}],
     ]) {
       const thin = structuredClone(initial);
@@ -380,6 +381,12 @@ test("two exact batches survive a terminal history handoff and sparse same-revis
       await page.locator('[data-item-id="' + user.itemId + '"] .msg-annotation-content.is-citation-target')
         .getByText(user.responseAnnotations[0].text, { exact: true }).waitFor();
     }
+    await show(historyOf("two-explicit-clear", { ...exactFinal, responseAnnotationReferences: [] }));
+    assert.deepEqual(await getTargets("[data-chat-log]"), [], "an explicit history clear wins");
+    await show(historyOf("two-body-only-after-clear", exactFinal));
+    assert.deepEqual(await getTargets("[data-chat-log]"), [], "an omitted field does not revive cleared references");
+    await show(historyOf("two-verified-before-revision", { ...exactFinal, responseAnnotationReferences: references }));
+    assert.deepEqual(await getTargets("[data-chat-log]"), expected);
     await show(historyOf("two-new-revision", exactFinal, 2));
     assert.deepEqual(await getTargets("[data-chat-log]"), [], "a new terminal revision does not inherit references");
     assert.deepEqual(errors, []);

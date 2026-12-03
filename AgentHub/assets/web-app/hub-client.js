@@ -950,7 +950,7 @@ function reconciledMessages(taskIdValue) {
     const references = final?.responseAnnotationReferences;
     const slot = references?.length
       ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
-    if (slot >= 0 && !durableMessages[slot].responseAnnotationReferences?.length) {
+    if (slot >= 0 && !Array.isArray(durableMessages[slot].responseAnnotationReferences)) {
       // Keep the canonical DOM identity during a same-revision body-only read.
       durableMessages[slot] = { ...durableMessages[slot], responseAnnotationReferences: references };
     } else overlays.delete(turnId);
@@ -1389,7 +1389,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
   if (!completion) return boundaryChanged;
   const slot = completion.references?.length
     ? canonicalTerminalCitationSlot(durableMessages, completion, completion.answer, completion.revision) : -1;
-  const needsReferences = slot >= 0 && !durableMessages[slot].responseAnnotationReferences?.length;
+  const needsReferences = slot >= 0 && !Array.isArray(durableMessages[slot].responseAnnotationReferences);
   if (!needsReferences && completedConversationTurnVisible(durableMessages, {
     provider: completion.provider,
     threadId: completion.threadId,
@@ -1422,7 +1422,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       author: replacement.provider === "claude" ? "Claude" : "Codex",
       phase: "final",
       text: replacement.answer,
-      ...(replacement.references?.length ? { responseAnnotationReferences: replacement.references } : {}),
+      ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
       activityGroups: Array.isArray(existingAgent?.activityGroups) ? existingAgent.activityGroups : [],
@@ -1700,7 +1700,8 @@ function updateLiveMessage(taskIdValue, selected) {
   }
   const previousLive = liveCardsByTask.get(taskIdValue);
   const reportedPhase = run.responsePhase ?? "";
-  const references = window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences);
+  const references = Array.isArray(run.responseAnnotationReferences)
+    ? window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences) : null;
   const finalPhases = ["final", "final_answer", "finalAnswer"];
   // A thin snapshot may omit both phase and citation metadata for the exact
   // final already on screen. An explicit phase or any identity/body change
@@ -1721,8 +1722,7 @@ function updateLiveMessage(taskIdValue, selected) {
     activities: run.activities ?? [],
     activityGroups: run.activityGroups ?? [],
     responsePhase: phase,
-    responseAnnotationReferences: references.length ? references : sameLiveFinal
-      ? previousLive.responseAnnotationReferences : [],
+    responseAnnotationReferences: references ?? (sameLiveFinal ? previousLive.responseAnnotationReferences : []),
     threadId: selected.threadId,
     turnId: run.turnId,
     itemId: run.responseItemId ?? null,
@@ -3514,7 +3514,7 @@ function applyLiveCitationHandoff(messages, live) {
   const final = messages[slot];
   const codexAlias = live.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(live.itemId)
     && final?.itemId === live.turnId + ":rollout-agent:final";
-  if (!final || final.projectionState !== "completed" || final.responseAnnotationReferences?.length
+  if (!final || final.projectionState !== "completed" || Array.isArray(final.responseAnnotationReferences)
     || (final.itemId !== live.itemId && !codexAlias)) return messages;
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
@@ -3529,7 +3529,7 @@ function refreshHistoryRanges(previous, history, messages) {
     }
   }
   messages = messages.map(message => {
-    if (message.role !== "agent" || message.kind === "subagent" || message.responseAnnotationReferences?.length) return message;
+    if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
