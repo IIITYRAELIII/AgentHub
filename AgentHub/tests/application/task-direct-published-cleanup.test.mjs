@@ -8,9 +8,13 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
+import { TaskBoardLaunchService } from "../../src/application/task-board-launch-service.mjs";
+import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
+import { DesktopTaskBoardController } from "../../src/interfaces/desktop/desktop-task-board-controller.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
 import { createTaskBoardMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
+import { createInterstreamMessage } from "../../src/domain/interstream-message.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService, runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 
@@ -354,6 +358,350 @@ test("closed service cleanup reuses its canonical closure for a historical repos
     completed_operation_request_id: "service-close-original", request_id: "closed-source-cleanup",
     confirm_cleanup: true, expected_cleanup_token: cleanup.cleanupToken });
   assert.deepEqual(f.board.task(f.task.id), before); assert.equal(f.removals, 1);
+});
+
+test("ordinary retained archive closes a metadata-only service without its publication receipt, and keeps task Git", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const workspaceId = f.board.task(f.task.id).workspaceId;
+  const service = f.store.create({ text: "Metadata-only release", bucket: "workspace", workspaceId });
+  await f.board.recordTaskGitReference({ taskId: f.task.id, projectRoot: f.primary, branch: f.managed.branch,
+    resultSnapshot: { repoRoot: f.primary, tree: f.base } });
+  await f.board.setWorkflowStatus({ id: f.task.id, status: "done" });
+  await f.board.complete({ id: f.task.id });
+  await f.board.updateChecklist({ id: service.id, operation: "add", text: "Published member",
+    expectedRevision: service.revision, requestId: "service-checklist-add" });
+  const checklistItem = f.board.task(service.id).checklist[0];
+  await f.board.updateChecklist({ id: service.id, operation: "link", itemId: checklistItem.id,
+    linkedTaskId: f.task.id, expectedRevision: f.board.task(service.id).revision, requestId: "service-checklist-link" });
+  await assert.rejects(f.call("hub_task_complete", { task_id: service.id, completion_mode: "published_release_service",
+    request_id: "service-no-proof" }), /Metadata-only release service requires its exact completed original/u);
+  const args = { task_id: service.id, completion_mode: "archive", retain_artifacts: true };
+  const preview = await f.call("hub_task_complete", { ...args, request_id: "ordinary-card-preview" });
+  assert.equal(preview.preview.retainedWithoutCleanup, true);
+  const inventory = f.taskGit.archiveCleanupPreview.bind(f.taskGit);
+  let gitPreviews = 0;
+  f.taskGit.archiveCleanupPreview = (...input) => {
+    gitPreviews++;
+    return inventory(...input);
+  };
+  await f.board.setWorkflowStatus({ id: service.id, status: "blocked" });
+  const stale = { ...args, request_id: "ordinary-card-stale", confirm_cleanup: true, expected_cleanup_token: preview.cleanupToken };
+  await assert.rejects(f.call("hub_task_complete", stale), /confirmation is stale/u);
+  assert.equal(gitPreviews, 0);
+  assert.notEqual(f.board.task(service.id).status, "done");
+  assert.equal(f.catalog.mcpOperation(stale.request_id).status, "failed");
+  const nextPreview = await f.call("hub_task_complete", { ...args, request_id: "ordinary-card-fresh-preview" });
+  const close = { ...args, request_id: "ordinary-card-close", confirm_cleanup: true, expected_cleanup_token: nextPreview.cleanupToken };
+  const [first, duplicate] = await Promise.all([f.call("hub_task_complete", close), f.call("hub_task_complete", close)]);
+  assert.equal(JSON.stringify(duplicate), JSON.stringify(first));
+  assert.equal(first.status, "done");
+  assert.equal(first.workflowStatus, "blocked");
+  assert.equal(gitPreviews, 0);
+  assert.equal(f.board.task(service.id).checklist[0].linkedTaskId, f.task.id);
+  const head = await git(f.primary, "rev-parse", `refs/heads/${f.managed.branch}`);
+  await access(path.join(f.managed.projectRoot, "feature.txt"));
+  assert.equal(head, f.sourceCommit);
+  assert.equal(f.removals, 0);
+});
+
+test("legacy retained-inventory archive still honors its original confirmation", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const args = { task_id: f.task.id, completion_mode: "archive", retain_artifacts: true };
+  const historical = await f.hub.taskLifecycle.complete({ taskId: f.task.id, operationId: "legacy-archive-preview",
+    completionMode: "archive", retainArtifacts: true, inventoryRetainedArtifacts: true });
+  assert.match(historical.cleanupToken, /^[a-f0-9]{64}$/u);
+  const close = { ...args, request_id: "legacy-retained-inventory-close", confirm_cleanup: true,
+    expected_cleanup_token: historical.cleanupToken };
+  const result = await f.call("hub_task_complete", close);
+  assert.equal(result.status, "done");
+  assert.equal(result.archive.retainedWithoutCleanup, undefined);
+  assert.deepEqual(await f.call("hub_task_complete", close), JSON.parse(JSON.stringify(result)));
+  assert.equal(f.removals, 0);
+});
+
+test("MCP reassigns an active or archived Task atomically and fences late results without a second launch", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const workspaceId = f.board.task(f.task.id).workspaceId;
+  const old = f.catalog.hierarchy().find(w => w.id === workspaceId).streams[0];
+  const targets = await Promise.all(["Next", "Third"].map(name => f.catalog.runMutation(() =>
+    f.catalog.createStream({ workspaceId, name }))));
+  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "codex", threadId: "next", streamId: targets[0].id }));
+  const binding = { workspaceId, streamId: old.id, provider: "codex", threadId: "rm", turnId: "old-turn", operationId: "original-claim" };
+  await f.board.claim({ id: f.task.id, ...binding });
+  await f.board.setWorkflowStatus({ id: f.task.id, status: "testing" });
+  await f.board.recordTaskGitReference({ taskId: f.task.id, projectRoot: f.primary, branch: f.managed.branch,
+    resultSnapshot: { repoRoot: f.primary, tree: f.sourceCommit } });
+  const original = f.board.task(f.task.id);
+  const sent = [];
+  const launcher = new TaskBoardLaunchService({
+    taskBoard: f.board, workspaceCatalog: f.catalog,
+    activeRuns: () => [{ streamId: old.id }],
+    deferredInputs: () => [{ provider: "codex", threadId: "rm" }],
+    taskGitWorkspaces: { prepare: () => assert.fail("busy checkout must not be prepared for a second executor") },
+    dispatchCommand: () => assert.fail("busy reassignment must not start a provider"),
+    sendMessage: async (input, context) => {
+      await context.bindInterstreamAuditContent(input.text);
+      sent.push(input);
+      return { accepted: true };
+    },
+  });
+  f.hub.setTaskLauncher((params, context) => launcher.start(params, context));
+  const request = { task_id: f.task.id, stream_id: targets[0].id, confirm_launch: true,
+    expected_task_revision: original.revision, request_id: "move-busy" };
+  const race = await Promise.allSettled([
+    f.call("hub_task_reassign", request),
+    f.call("hub_task_reassign", { ...request, request_id: "competing-revision", stream_id: targets[1].id }),
+  ]);
+  assert.equal(race.filter(x => x.status === "fulfilled").length, 1);
+  const winner = race[0].status === "fulfilled" ? request
+    : { ...request, request_id: "competing-revision", stream_id: targets[1].id };
+  const result = race.find(x => x.status === "fulfilled").value;
+  assert.equal(result.assignment.launchStatus, "separate-start");
+  assert.equal(result.task.workflowStatus, original.workflowStatus);
+  assert.equal(result.task.status, original.status);
+  assert.equal(result.task.streamId, winner.stream_id);
+  assert.deepEqual(await f.call("hub_task_reassign", winner), JSON.parse(JSON.stringify(result)));
+  assert.deepEqual(sent, []);
+  await f.board.recordTaskTurn({ taskId: f.task.id, ...binding, projectRoot: f.primary, summary: "Late old turn",
+    changedFiles: [{ path: "feature.txt", operation: "modified", projectRoot: f.primary, turnId: binding.turnId }],
+    resultSnapshot: { repoRoot: f.primary, tree: "a".repeat(40) } });
+  assert.equal(f.board.task(f.task.id).workLog[0].summary, "Late old turn");
+  assert.deepEqual(f.board.task(f.task.id).gitReferences, original.gitReferences);
+  const desktop = new DesktopTaskBoardController({ taskBoard: f.board, workspaceCatalog: f.catalog,
+    taskLauncher: launcher, taskLifecycle: f.hub.taskLifecycle, snapshot: () => ({ boardTasks: f.board.snapshot() }) });
+  const archive = { id: f.task.id, completionMode: "archive", retainArtifacts: true };
+  await writeFile(path.join(f.managed.projectRoot, "private-wip.txt"), "unfinished work");
+  const preview = await desktop.complete(archive, { commandId: "archive-after-transfer-preview" });
+  const close = await desktop.complete({ ...archive, confirmCleanup: true,
+    expectedCleanupToken: preview.lifecycleResult.cleanupToken }, { commandId: "archive-after-transfer" });
+  const closed = close.lifecycleResult;
+  assert.equal(await readFile(path.join(f.managed.projectRoot, "private-wip.txt"), "utf8"), "unfinished work");
+  const reassigned = await f.call("hub_task_reassign", { ...request, request_id: "move-archived",
+    stream_id: winner.stream_id === targets[0].id ? targets[1].id : targets[0].id,
+    expected_task_revision: closed.revision });
+  assert.equal(reassigned.task.status, "done");
+  assert.equal(reassigned.task.workflowStatus, original.workflowStatus);
+  assert.equal(reassigned.task.completedAt, closed.completedAt);
+  assert.notEqual(reassigned.task.streamId, winner.stream_id);
+  assert.deepEqual(await f.call("hub_task_reassign", winner), JSON.parse(JSON.stringify(result)));
+  assert.equal(f.board.task(f.task.id).streamId, reassigned.task.streamId);
+  assert.deepEqual(sent, []);
+  const newDestination = { id: f.task.id, workspaceId, reassign: true, streamName: "New archived owner",
+    expectedRevision: reassigned.task.revision, clientUserMessageId: "desktop-reassign-archived" };
+  const desktopMove = await desktop.start(newDestination);
+  assert.equal(desktopMove.taskAssignment.launchStatus, "separate-start");
+  const current = f.board.task(f.task.id);
+  assert.equal(current.status, "done");
+  assert.equal(current.completedAt, closed.completedAt);
+  assert.equal(f.catalog.stream(current.streamId).name, newDestination.streamName);
+  await desktop.start(newDestination);
+  assert.equal(f.catalog.hierarchy().find(w => w.id === workspaceId).streams.filter(s => s.name === newDestination.streamName).length, 1);
+});
+
+test("MCP startup recovers the original assignment across a later reassignment without replaying delivery", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const original = f.board.task(f.task.id);
+  const workspaceId = original.workspaceId;
+  const previous = f.catalog.resolveThread({ provider: "codex", threadId: "rm" }).streamId;
+  const next = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId, name: "Next" }));
+  const requestId = "pending-committed-assignment";
+  const args = { task_id: original.id, stream_id: next.id, request_id: requestId, confirm_launch: true };
+  const argumentsHash = mcpArgumentsHash(args);
+  await f.catalog.runMutation(() => f.catalog.beginMcpOperation({
+    requestId, argumentsHash, workspaceId, streamId: previous, provider: "codex", threadId: "rm",
+    toolName: "hub_task_reassign",
+  }));
+  const assigned = await f.board.reassignCard({ id: original.id, workspaceId, streamId: next.id,
+    operationId: requestId, argumentsHash, expectedRevision: original.revision });
+  await f.board.reassignCard({ id: original.id, workspaceId, streamId: previous,
+    operationId: "later-user-assignment", expectedRevision: assigned.task.revision });
+  const reopened = new HubMcpService({ workspaceCatalog: f.catalog, taskBoard: f.board,
+    taskLifecycle: f.hub.taskLifecycle, taskGitWorkspaces: f.taskGit,
+    workLog: { threadTurns: () => [] }, attachmentDirectory: f.root, secret: "fixture" });
+  reopened.setTaskLauncher(() => assert.fail("startup assignment recovery must not dispatch again"));
+  const result = await reopened.call("hub_task_reassign", { ...args, context_token: f.token });
+  assert.equal(result.task.streamId, next.id);
+  assert.equal(result.assignment.launchStatus, "unconfirmed");
+  assert.equal(f.board.task(original.id).streamId, previous);
+});
+
+test("a separate start after reassignment fences the exact owner and delivers once", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const workspaceId = f.board.task(f.task.id).workspaceId;
+  const previous = f.catalog.resolveThread({ provider: "codex", threadId: "rm" }).streamId;
+  const next = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId, name: "Next" }));
+  const final = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId, name: "Final" }));
+  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "codex", threadId: "final",
+    streamId: final.id, projectRoot: f.managed.projectRoot }));
+  await f.board.claim({ id: f.task.id, workspaceId, streamId: previous, provider: "codex", threadId: "rm",
+    turnId: "original-work", operationId: "original-work-claim" });
+  await f.board.setWorkflowStatus({ id: f.task.id, status: "testing" });
+  let busy = true;
+  let preparations = 0;
+  const enteredSend = Promise.withResolvers(), releaseSend = Promise.withResolvers();
+  const deliveries = [];
+  const launcher = new TaskBoardLaunchService({
+    taskBoard: f.board, workspaceCatalog: f.catalog,
+    deferredInputs: () => busy ? [{ provider: "codex", threadId: "rm" }] : [],
+    taskGitWorkspaces: { prepare: () => { preparations++; return f.managed; } },
+    dispatchCommand: async command => assert.equal(command, "task.select"),
+    sendMessage: async (input, context) => {
+      if (context.bindInterstreamAuditContent) {
+        await context.bindInterstreamAuditContent(createInterstreamMessage({ ...context.messageOrigin, text: input.text }));
+      }
+      deliveries.push(input);
+      enteredSend.resolve();
+      await releaseSend.promise;
+      return { accepted: true };
+    },
+  });
+  f.hub.setTaskLauncher((params, context) => launcher.start(params, context));
+  const move = (stream, request_id) => f.call("hub_task_reassign", {
+    task_id: f.task.id, stream_id: stream.id, confirm_launch: true, request_id,
+  });
+  assert.equal((await move(next, "assigned-next")).assignment.launchStatus, "separate-start");
+  const assigned = await move(final, "assigned-final");
+  assert.equal(assigned.assignment.launchStatus, "separate-start");
+  assert.equal(assigned.task.assignedStartPending, true);
+  await assert.rejects(f.board.claim({ id: f.task.id, workspaceId, streamId: previous,
+    provider: "codex", threadId: "rm", turnId: "formerly-queued-turn", operationId: "late-unbound-claim" }),
+  /ownership was transferred/u);
+  assert.equal(f.board.task(f.task.id).revision, assigned.task.revision);
+  const reopenedStore = new TaskBoardStore({ databaseFile: path.join(f.root, "journal.sqlite") });
+  try {
+    assert.equal(reopenedStore.task(f.task.id).startHandoffStreamId, previous);
+  } finally {
+    reopenedStore.close();
+  }
+  const args = { task_id: f.task.id, expected_task_revision: assigned.task.revision, confirm_launch: true,
+    message: "Продолжи работу", request_id: "start-assigned-final" };
+  await assert.rejects(f.call("hub_task_start", { ...args, request_id: "start-before-free" }), /Stream ещё работает/u);
+  busy = false;
+  await assert.rejects(f.call("hub_task_start", { ...args, stream_id: next.id, request_id: "start-wrong-owner" }), /current Task assignment/u);
+  await assert.rejects(f.call("hub_task_start", { ...args, expected_task_revision: args.expected_task_revision - 1,
+    request_id: "start-stale-owner" }), /revision conflict/u);
+  assert.equal(preparations, 0);
+  const started = f.call("hub_task_start", args);
+  const replay = f.call("hub_task_start", args);
+  await Promise.race([enteredSend.promise, started.then(() => assert.fail("start completed without delivery"))]);
+  try {
+    await assert.rejects(f.call("hub_task_start", { ...args, request_id: "start-concurrent" }), /revision conflict/u);
+  } finally {
+    releaseSend.resolve();
+  }
+  const [result, duplicate] = await Promise.all([started, replay]);
+  assert.deepEqual(duplicate, result);
+  assert.equal(result.target.streamId, final.id);
+  assert.equal(result.task.workflowStatus, "testing");
+  assert.equal(result.task.assignedStartPending, undefined);
+  const reopened = new HubMcpService({ workspaceCatalog: f.catalog, taskBoard: f.board,
+    taskLifecycle: f.hub.taskLifecycle, workLog: { threadTurns: () => [] }, attachmentDirectory: f.root, secret: "fixture" });
+  reopened.setTaskLauncher(() => assert.fail("receipt replay must not reach the launcher"));
+  assert.deepEqual(await reopened.call("hub_task_start", { ...args, context_token: f.token }), JSON.parse(JSON.stringify(result)));
+  assert.equal(preparations, 1);
+  assert.equal(deliveries.length, 1);
+  assert.deepEqual(deliveries[0].taskReferences, [{ taskId: f.task.id, intent: "start" }]);
+  assert.equal(deliveries[0].threadId, "final");
+
+  const desktop = new DesktopTaskBoardController({ taskBoard: f.board, workspaceCatalog: f.catalog,
+    taskLauncher: launcher, taskLifecycle: f.hub.taskLifecycle, snapshot: () => ({ boardTasks: f.board.snapshot() }) });
+  const unstarted = f.store.create({ text: "Assigned before first launch", bucket: "workspace", workspaceId });
+  const transfer = await desktop.start({ id: unstarted.id, workspaceId, streamId: final.id, provider: "codex",
+    reassign: true, expectedRevision: unstarted.revision, clientUserMessageId: "desktop-assign-open" });
+  assert.equal(transfer.taskAssignment.launchStatus, "separate-start");
+  const desktopTask = f.board.task(unstarted.id);
+  assert.equal(desktopTask.assignedStartPending, true);
+  assert.equal(desktopTask.startHandoffStreamId, null);
+  const desktopInput = { id: unstarted.id, workspaceId, streamId: final.id, provider: "codex",
+    expectedRevision: desktopTask.revision, clientUserMessageId: "desktop-launch-current-owner" };
+  const launched = await desktop.start(desktopInput);
+  const repeated = await desktop.start(desktopInput);
+  assert.deepEqual(launched.startedBoardTask, { id: unstarted.id, streamId: final.id });
+  assert.deepEqual(repeated.startedBoardTask, launched.startedBoardTask);
+  assert.equal(preparations, 2);
+  assert.deepEqual(deliveries.map(input => input.taskReferences[0].taskId), [f.task.id, unstarted.id]);
+});
+
+test("reassignment during an admitted start waits for the queued and running destination", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const { id, workspaceId } = f.board.task(f.task.id);
+  const a = f.catalog.resolveThread({ provider: "codex", threadId: "rm" }).streamId;
+  const [b, c] = await f.catalog.runMutation(() => ["B", "C"].map(name => {
+    const stream = f.catalog.createStream({ workspaceId, name });
+    f.catalog.bindThread({ provider: "codex", threadId: name, streamId: stream.id, projectRoot: f.managed.projectRoot });
+    return stream;
+  }));
+  await f.board.claim({ id, workspaceId, streamId: a, provider: "codex", threadId: "rm",
+    turnId: "completed-a", operationId: "claim-a" });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const bThread = { provider: "codex", threadId: "B" };
+  const deliveries = [];
+  let bPhase = "sending";
+  let prepares = 0;
+  const launcher = taskBoard => new TaskBoardLaunchService({
+    taskBoard, workspaceCatalog: f.catalog,
+    deferredInputs: () => bPhase === "queued" ? [bThread] : [],
+    activeRuns: () => bPhase === "running" ? [bThread] : [],
+    taskGitWorkspaces: { prepare: () => { prepares++; return f.managed; } },
+    dispatchCommand: async command => assert.equal(command, "task.select"),
+    sendMessage: async (input, context) => {
+      await context.bindInterstreamAuditContent(createInterstreamMessage({ ...context.messageOrigin, text: input.text }));
+      deliveries.push([input.threadId, input.taskReferences[0].intent]);
+      if (input.threadId === bThread.threadId) {
+        entered.resolve();
+        await release.promise;
+        bPhase = "queued";
+      }
+      return { accepted: true, queued: input.threadId === bThread.threadId };
+    },
+  });
+  const originalLauncher = launcher(f.board);
+  f.hub.setTaskLauncher((params, context) => originalLauncher.start(params, context));
+  const move = (stream, request_id) => f.call("hub_task_reassign", { task_id: id, stream_id: stream.id, request_id });
+  const startArgs = (stream, request_id) => ({ task_id: id, stream_id: stream.id, request_id, confirm_launch: true,
+    expected_task_revision: f.board.task(id).revision, message: "Continue" });
+  await move(b, "admitted-race-move-b");
+  const first = f.call("hub_task_start", startArgs(b, "admitted-race-start-b"));
+  const firstOutcome = first.then(result => ({ result }), error => ({ error }));
+  try {
+    await Promise.race([entered.promise, firstOutcome.then(() => assert.fail("B did not reach delivery"))]);
+    const assigned = await move(c, "admitted-race-move-c");
+    assert.equal(assigned.task.streamId, c.id);
+    assert.equal(assigned.assignment.launchStatus, "separate-start");
+    await assert.rejects(f.call("hub_task_start", startArgs(c, "admitted-race-c-while-sending")), /Stream ещё работает/u);
+  } finally {
+    release.resolve();
+  }
+  assert.match((await firstOutcome).error?.message ?? "", /launch request does not match/u);
+  assert.equal(bPhase, "queued");
+
+  const reopenedStore = new TaskBoardStore({ databaseFile: path.join(f.root, "journal.sqlite") });
+  try {
+    const reopenedBoard = new TaskBoardService({ store: reopenedStore, workspaceCatalog: f.catalog });
+    const reopenedLauncher = launcher(reopenedBoard);
+    const reopenedHub = new HubMcpService({ workspaceCatalog: f.catalog, taskBoard: reopenedBoard,
+      taskLifecycle: f.hub.taskLifecycle, workLog: { threadTurns: () => [] }, attachmentDirectory: f.root, secret: "fixture" });
+    reopenedHub.setTaskLauncher((params, context) => reopenedLauncher.start(params, context));
+    const startC = args => reopenedHub.call("hub_task_start", { ...args, context_token: f.token });
+    await assert.rejects(startC(startArgs(c, "admitted-race-c-while-queued")), /Stream ещё работает/u);
+    assert.equal(reopenedBoard.task(id).startHandoffStreamId, b.id);
+    bPhase = "running";
+    await assert.rejects(startC(startArgs(c, "admitted-race-c-while-running")), /Stream ещё работает/u);
+    assert.deepEqual(deliveries, [["B", "start"]]);
+    assert.equal(prepares, 1);
+    assert.equal(reopenedBoard.task(id).streamId, c.id);
+
+    bPhase = "finished";
+    const args = startArgs(c, "admitted-race-c-after-release");
+    const [result, duplicate] = await Promise.all([startC(args), startC(args)]);
+    assert.equal(result.task.streamId, c.id);
+    assert.equal(result.task.assignedStartPending, undefined);
+    assert.deepEqual(duplicate, result);
+    assert.deepEqual(deliveries, [["B", "start"], ["C", "start"]]);
+    assert.equal(prepares, 2);
+  } finally {
+    reopenedStore.close();
+  }
 });
 
 test("direct cleanup refuses identical patch lines applied to a different repeated source context", { timeout: 45_000 }, async t => {

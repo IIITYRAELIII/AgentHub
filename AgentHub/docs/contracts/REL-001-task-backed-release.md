@@ -150,6 +150,11 @@ must recheck the Task under its lease before creating any files. Unidentified
 legacy entries, original receipts, shared Git objects, dev, PreRelease and the
 separate Task artifacts remain available.
 
+Explicit `archive` with `retain_artifacts=true` closes the card in the Task
+store and preserves workflow status, Git artifacts and publication evidence.
+Its confirmation binds the exact Task revision and needs no Git inspection
+or release receipt.
+
 The explicit legacy archive mode does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof
 independently of which runtime is currently installed. Unverified repositories,

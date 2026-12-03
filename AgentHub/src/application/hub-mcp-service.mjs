@@ -407,6 +407,8 @@ function compactTask(task) {
     startedAt: task.startedAt,
     completedAt: task.completedAt,
     revision: task.revision,
+    ...(task.assignedStartPending && task.status !== "done" && task.workflowStatus !== "done"
+      ? { assignedStartPending: true } : {}),
     checklist: task.checklist ?? [],
     checklistParent: task.checklistParent ?? null,
     workLog: task.workLog ?? [],
@@ -432,6 +434,7 @@ function compactCompleteResult(result) {
 
 function completedLifecycleResult(outcome) {
   const { result, evidence } = outcome.result;
+  if (evidence?.retainedWithoutCleanup) return result;
   return evidence?.archive && !result.confirmationRequired
     ? { ...result, archive: { remainingArtifacts: evidence.remainingArtifacts }, cleanupToken: evidence.originalArguments.expected_cleanup_token } : result;
 }
@@ -572,6 +575,20 @@ export class HubMcpService {
       if (receipt.taskExecution?.cancellation) continue;
       if (this.workspaceCatalog.claimCustodyForOriginal?.(receipt.requestId)) continue;
       await this.workspaceCatalog.beginMcpOperationReconciliation?.(receipt.requestId);
+      if (receipt.toolName === "hub_task_reassign") {
+        const assigned = this.taskBoard.assignmentOutcome?.(receipt.requestId);
+        if (assigned && assigned.argumentsHash === receipt.argumentsHash
+            && (!receipt.taskExecution?.taskId || receipt.taskExecution.taskId === assigned.task.id)) {
+          await this.workspaceCatalog.completeMcpOperation(receipt.requestId, {
+            task: compactTask(assigned.task), previousStreamId: assigned.previousStreamId,
+            target: { streamId: assigned.task.streamId, threadId: null },
+            assignment: { requestId: receipt.requestId, launchStatus: "unconfirmed" },
+            delivery: null, gitWorkspace: null,
+          });
+          reconciled += 1;
+          continue;
+        }
+      }
       const claimRefusal = receipt.toolName === "hub_task_claim" ? this.#claimAdmissionRefusal(receipt) : null;
       if (claimRefusal) {
         await this.workspaceCatalog.failMcpOperation(receipt.requestId, claimAdmissionRefusalError(claimRefusal), {
@@ -758,20 +775,22 @@ export class HubMcpService {
       tool("hub_task_start", "Send a Dashboard task into an existing or new Stream through the normal Hub queue, then mark it started.", {
         task_id: { type: "string" },
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
-        stream_id: { type: "string", description: "Globally unique existing Stream ID. Defaults to the caller Stream." },
+        stream_id: { type: "string", description: "Existing Stream ID. Defaults to the current assignment for a pending handoff, otherwise the caller Stream." },
         new_stream_name: { type: "string", description: "Create a new Stream instead of using stream_id." },
+        expected_task_revision: { type: "integer", minimum: 1, description: "Optional revision fence from the current card." },
         provider: { type: "string", enum: ["codex", "claude"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id"]),
-      tool("hub_task_reassign", "Reassign a started Dashboard task to an existing or new Stream. The current executor must have no active turn or queued input.", {
+      tool("hub_task_reassign", "Reassign a Dashboard card to an existing or new Stream, preserving its workflow and archive. Automatic launch is separate when the previous executor is busy.", {
         task_id: { type: "string" },
+        expected_task_revision: { type: "integer", minimum: 1 },
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
         stream_id: { type: "string", description: "Globally unique existing target Stream ID." },
         new_stream_name: { type: "string", description: "Create a new target Stream instead of using stream_id." },
         provider: { type: "string", enum: ["codex", "claude"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
-        confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
+        confirm_launch: { type: "boolean", description: "Allow automatic launch when the previous executor is available. Omit to change only the assignment." },
       }, ["task_id"]),
       tool("hub_task_launch_cancel", "Recover an exact prepared Task start or an existing-Stream Start rejected before provider dispatch.", {
         task_id: { type: "string" },
@@ -909,7 +928,7 @@ export class HubMcpService {
         absorbed_into_task_id: { type: "string", description: "Surviving tested Task that contains the source work. The source must already be returned from Test or Await status." },
         absorption_mode: { type: "string", enum: ["published_duplicate"], description: "An open zero-own-delta source whose survivor is already Done and exactly published." },
         completion_mode: { type: "string", enum: ["close", "published_release_service", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"], description: "Archive retains history and workflow status. Manual delivery verifies actual delivery. Abandoned release service preserves exact failed release history." },
-        retain_artifacts: { type: "boolean", description: "For archive only. On confirmation use the exact retainArtifacts value returned in its preview." },
+        retain_artifacts: { type: "boolean", description: "Use true with explicit archive to keep Task Git artifacts. Confirm using the exact preview token." },
         abandoned_release: { type: "object", properties: {
           operationId: { type: "string" }, expectedRevision: { type: "integer", minimum: 1 }, expectedGeneration: { type: "integer", minimum: 1 },
         }, required: ["operationId", "expectedRevision", "expectedGeneration"], additionalProperties: false },
@@ -1997,6 +2016,14 @@ export class HubMcpService {
     const assertCurrentRun = namespace ? this.#claimRunValidator(context, active) : null;
     if (task.status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
     if (args.forward_custody_request_id) return this.#consumeClaimCustody(context, args, { committedReadbackOnly });
+    const assertAssignedCustody = current => {
+      if (!current.assignedStartPending) return;
+      if (current.streamId !== context.streamId) throw new TaskInputValidationError("Task ownership was transferred to another Stream");
+      if (this.#claimExecutorBusyReason({ streamId: current.startHandoffStreamId }, context.streamId)) {
+        throw new TaskInputValidationError("The previous Task executor still has active or queued work");
+      }
+    };
+    assertAssignedCustody(task);
     if (!namespace) await this.#requireClaimExecutorIdle(context, args, task);
     if (namespace && task.workspaceId !== context.workspaceId) throw new Error("Task is outside the current Workspace");
     const projectRoot = namespace?.namespace.workspace.projectRoot ?? this.#taskProjectRoot(context);
@@ -2006,6 +2033,7 @@ export class HubMcpService {
         await guarded.assertOwned();
         if (this.#task(context, taskId).status === "done") throw new Error("Closed Tasks are an archive; claim an open Task");
         this.taskBoard.assertTaskWorkOpen?.(taskId);
+        assertAssignedCustody(this.#task(context, taskId));
         // An ordinary claim may have become the executor while this one waited.
         if (namespace) await this.#requireClaimExecutorIdle(context, args, this.#task(context, taskId));
         let workspace;
@@ -2025,16 +2053,19 @@ export class HubMcpService {
           throw error;
         }
         await guarded.assertOwned();
-        const validateAdmission = assertCurrentRun ? () => {
-          assertCurrentRun();
-          if (this.#claimExecutorBusyReason(this.#task(context, taskId), context.streamId)) throw new TaskClaimExecutorBusyError();
-        } : null;
+        const validateAdmission = () => {
+          assertCurrentRun?.();
+          const current = this.#task(context, taskId);
+          assertAssignedCustody(current);
+          if (assertCurrentRun && this.#claimExecutorBusyReason(current, context.streamId)) throw new TaskClaimExecutorBusyError();
+        };
         return this.#writeClaim(context, task, active, operationId, workspace, null, validateAdmission);
       });
     }
     const gitWorkspace = this.taskGitWorkspaces && projectRoot
       ? await this.taskGitWorkspaces.prepare({ taskId: task.id, taskNumber: task.taskNumber, projectRoot, dependencyMode, dependencyOverrideReason })
       : null;
+    assertAssignedCustody(this.#task(context, taskId));
     return this.#writeClaim(context, task, active, operationId, gitWorkspace);
   }
 
@@ -2051,6 +2082,7 @@ export class HubMcpService {
       turnId,
       operationId,
       operationKind: "claim",
+      expectedRevision: task.revision,
       gitBaseline, forwardCustodyRequestId,
       validateClaimAdmission: validateClaimAdmission ? () => {
         validateClaimAdmission(true);
@@ -2284,18 +2316,21 @@ export class HubMcpService {
       };
     }
     let binding = {};
+    let assignmentDisplaced = false;
     try {
       const run = this.#currentRun(context);
       const claimed = this.taskBoard.claimedTaskForTurn?.({
-        provider: context.provider, threadId: context.threadId, turnId: run.turnId,
+        provider: context.provider, threadId: context.threadId, turnId: run.turnId, taskId: task.id,
       });
       if (claimed?.id === task.id && claimed.operationId) {
+        assignmentDisplaced = claimed.assignmentDisplaced === true;
         binding = {
           provider: context.provider, threadId: context.threadId, turnId: run.turnId,
           bindingOperationId: claimed.operationId,
         };
       }
     } catch {}
+    if (assignmentDisplaced) throw new TaskInputValidationError("Task ownership was transferred from this turn");
     const options = {
       taskId: task.id,
       manualDelivery,
@@ -2307,7 +2342,7 @@ export class HubMcpService {
         String(task.streamId ?? "").trim() || context.streamId,
         task.workspaceId,
       ),
-      expectedRevision,
+      expectedRevision: expectedRevision ?? (binding.bindingOperationId ? task.revision : null),
       expectedWorkflowStatus,
       admissionReceipt: context.admissionReceipt ?? null,
 
@@ -2375,6 +2410,7 @@ export class HubMcpService {
     const result = await this.taskLifecycle.complete({
       taskId: task.id, operationId, confirmCleanup: taskCleanupIsConfirmed(args), expectedCleanupToken, absorbedIntoTaskId,
       absorptionMode, completionMode: mode, publishedDelivery, manualDelivery, retainedRepositories, completedOperationRequestId, retainArtifacts,
+      ...(context.inventoryRetainedArchive === true ? { inventoryRetainedArtifacts: true } : {}),
       abandonedRelease,
       assertReleaseInactive: id => this.taskGitWorkspaces.assertHistoricalReleaseInactive(id),
       originalArguments: ["close", "published_delivery", "operational", "manual_delivery", "archive", "abandoned_release_service"].includes(mode)
@@ -2465,7 +2501,7 @@ export class HubMcpService {
     if (!operation) {
       try {
         await this.#mutate(context, toolName, args,
-          admissionReceipt => this.#dispatch({ ...context, admissionReceipt }, toolName, args));
+          admissionReceipt => this.#dispatch({ ...context, admissionReceipt, inventoryRetainedArchive: true }, toolName, args));
       } catch (failure) {
         error = failure;
       }
@@ -2585,9 +2621,10 @@ export class HubMcpService {
   async #startTask(context, {
     task_id: taskId, stream_id: streamId = null, new_stream_name: newStreamName = null,
     workspace_id: workspaceId = null, provider = null, message = "",
-    request_id: requestId,
+    confirm_launch: confirmLaunch = false, request_id: requestId, expected_task_revision: expectedRevision,
   } = {}, { reassign = false } = {}) {
     const task = this.#task(context, taskId);
+    const previousStreamId = task.streamId;
     const requestedStreamId = String(streamId ?? "").trim();
     const requestedStreamName = String(newStreamName ?? "").trim();
     if (requestedStreamId && requestedStreamName) {
@@ -2601,24 +2638,11 @@ export class HubMcpService {
       targetStreamId = null;
     } else {
       const target = this.#streamTarget(context, {
-        stream_id: requestedStreamId || context.streamId,
+        stream_id: requestedStreamId || (!reassign && task.assignedStartPending ? task.streamId : context.streamId),
         workspace_id: requestedWorkspaceId || null,
       });
       targetWorkspace = target.workspace;
       targetStreamId = target.stream.id;
-    }
-    const previousStreamId = String(task.streamId ?? "").trim();
-    if (reassign) {
-      if (task.status !== "started" || !previousStreamId) throw new Error("only a started Task can be reassigned");
-      if (targetStreamId && targetStreamId === previousStreamId) throw new Error("Task is already assigned to this Stream");
-      const previousStream = this.#streamTarget(context, { stream_id: previousStreamId });
-      const activeRuns = this.#activeRunSummaries(previousStream.workspace.id)
-        .filter((run) => run.streamId === previousStreamId);
-      const queuedInputs = this.#deferredInputSummaries(previousStream.workspace.id)
-        .filter((input) => input.streamId === previousStreamId);
-      if (activeRuns.length || queuedInputs.length) {
-        throw new Error("Task cannot be reassigned while its current Stream has an active turn or queued input");
-      }
     }
     const targetProvider = String(provider ?? "").trim() || context.provider;
     const sourceRun = this.#activeRuns().find((run) => (
@@ -2646,6 +2670,8 @@ export class HubMcpService {
       provider: targetProvider,
       ...(inheritedSettings ? { settings: inheritedSettings } : {}),
       reassign,
+      ...(expectedRevision != null || reassign ? { expectedRevision: expectedRevision ?? task.revision } : {}),
+      ...(reassign ? { allowAutomaticLaunch: confirmLaunch === true } : {}),
       message: optionalText(message, 100_000) ?? "",
       followUpMode: "queue",
       launchRequestId: normalizedRequestId,
@@ -2654,7 +2680,8 @@ export class HubMcpService {
     const gitWorkspace = result.gitWorkspace ?? null;
     return {
       task: compactTask(result.task),
-      ...(reassign ? { previousStreamId } : {}),
+      ...(reassign ? { previousStreamId: result.previousStreamId ?? previousStreamId,
+        ...(result.assignment ? { assignment: result.assignment } : {}) } : {}),
       target: {
         streamId: result.target.streamId,
         provider: result.target.provider,

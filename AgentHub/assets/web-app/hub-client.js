@@ -5289,7 +5289,12 @@ document.addEventListener("agenthub:board-action", (event) => {
     }
     succeeded = true;
     applySnapshot(result);
-    if (detail.type === "start") agentHub.showSelectedTask();
+    if (detail.type === "start" && result.startedBoardTask) agentHub.showSelectedTask();
+    if (result.taskAssignment?.launchStatus === "separate-start") {
+      agentHub.toast("Исполнитель изменён. Запуск в новом Stream выполняется отдельно.");
+    } else if (result.taskAssignment?.launchStatus === "unconfirmed") {
+      agentHub.toast("Исполнитель изменён. Запуск в новом Stream не подтверждён.");
+    }
     if (detail.type === "update") agentHub.toast("Изменения сохранены");
     if (detail.type === "status") agentHub.toast("Статус задачи изменён");
     if (detail.type === "remove") agentHub.toast("Задача удалена");

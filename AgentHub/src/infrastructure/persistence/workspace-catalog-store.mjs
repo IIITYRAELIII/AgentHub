@@ -559,6 +559,29 @@ function workspaceEventFromRow(row) {
   };
 }
 
+export function insertCatalogStream(database, { id, workspaceId, name, ordinal, settings }, timestamp) {
+  const streamId = safeIdentifier(id, "stream id");
+  const targetWorkspaceId = safeIdentifier(workspaceId, "workspace id");
+  const target = database.prepare("SELECT archived_at_ms FROM hub_workspaces WHERE id = ?").get(targetWorkspaceId);
+  if (!target) throw new Error(`workspace not found: ${targetWorkspaceId}`);
+  if (target.archived_at_ms != null) throw new Error("archived workspace cannot accept Streams");
+  const nextOrdinal = ordinal == null
+    ? Number(database.prepare(`
+        SELECT COALESCE(MAX(ordinal), 0) + 1 AS ordinal FROM hub_streams WHERE workspace_id = ?
+      `).get(targetWorkspaceId).ordinal)
+    : Number(ordinal);
+  if (!Number.isSafeInteger(nextOrdinal) || nextOrdinal <= 0) throw new Error("invalid stream ordinal");
+  database.prepare(`
+    INSERT INTO hub_streams
+      (id, workspace_id, ordinal, name, settings_json, created_at_ms, updated_at_ms, archived_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+  `).run(
+    streamId, targetWorkspaceId, nextOrdinal, normalizedStreamName(name),
+    JSON.stringify(settings ?? {}), timestamp, timestamp,
+  );
+  return streamId;
+}
+
 export class WorkspaceCatalogStore {
   #databaseFile;
   #database = null;
@@ -1118,10 +1141,17 @@ export class WorkspaceCatalogStore {
     const id = safeIdentifier(requestId, "MCP request id");
     if (this.claimCustodyForOriginal(id)) throw new TaskClaimContinuationWithdrawnError();
     const operation = this.mcpOperation(id);
+    const assignment = operation?.toolName === "hub_task_reassign" && result?.assignment?.requestId === id
+      && result.delivery === null && this.#database.prepare(`
+        SELECT 1 FROM hub_task_assignment_outcomes
+        WHERE operation_id = ? AND task_id = ? AND destination_stream_id = ?
+          AND json_extract(result_json, '$.argumentsHash') = ?
+      `).get(id, result.task?.id ?? "", result.target?.streamId ?? "", operation.argumentsHash);
     if (
       operation
       && INTERSTREAM_MESSAGE_TOOLS.has(operation.toolName)
       && !operation.interstreamContentHash
+      && !assignment
     ) throw new Error("MCP interstream operation has no admitted content hash");
     const resultJson = compactMcpOperationResult(result);
     const updated = this.#database.prepare(`
@@ -1720,32 +1750,7 @@ export class WorkspaceCatalogStore {
   createStream({
     id = this.#idFactory(), workspaceId, name = null, ordinal = null, settings = {},
   } = {}) {
-    const streamId = safeIdentifier(id, "stream id");
-    const targetWorkspaceId = safeIdentifier(workspaceId, "workspace id");
-    const targetWorkspace = this.workspace(targetWorkspaceId);
-    if (!targetWorkspace) throw new Error(`workspace not found: ${targetWorkspaceId}`);
-    if (targetWorkspace.archivedAtMs != null) throw new Error("archived workspace cannot accept Streams");
-    const nextOrdinal = ordinal == null
-      ? Number(this.#database.prepare(`
-          SELECT COALESCE(MAX(ordinal), 0) + 1 AS ordinal
-          FROM hub_streams WHERE workspace_id = ?
-        `).get(targetWorkspaceId)?.ordinal ?? 1)
-      : Number(ordinal);
-    if (!Number.isSafeInteger(nextOrdinal) || nextOrdinal <= 0) throw new Error("invalid stream ordinal");
-    const nowMs = this.#nowMs();
-    this.#database.prepare(`
-      INSERT INTO hub_streams
-        (id, workspace_id, ordinal, name, settings_json, created_at_ms, updated_at_ms, archived_at_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
-    `).run(
-      streamId,
-      targetWorkspaceId,
-      nextOrdinal,
-      normalizedStreamName(name),
-      JSON.stringify(settings ?? {}),
-      nowMs,
-      nowMs,
-    );
+    const streamId = insertCatalogStream(this.#database, { id, workspaceId, name, ordinal, settings }, this.#nowMs());
     return this.stream(streamId);
   }
 

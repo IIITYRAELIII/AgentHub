@@ -245,6 +245,73 @@ async function setBoard(page, boardWorkspaces = workspaces) {
   }, { tasks, workspaces: boardWorkspaces });
 }
 
+test("Busy and archived Task cards offer reassignment and address the original revision", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1440, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 860 } });
+      try {
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await openFixture(page);
+        const entries = [task("1", { status: "started", streamId: "old", revision: 7, workflowStatus: "testing" }),
+          task("2", { status: "done", streamId: "next", revision: 11, workflowStatus: "awaiting_implementation" }),
+          task("3", { status: "started", streamId: "next", revision: 12, workflowStatus: "testing",
+            assignedStartPending: true })];
+        await page.evaluate(tasks => {
+          document.documentElement.dataset.view = "dashboard";
+          window.AgentHubTaskBoard.setSnapshot({
+            tasks, workspaces: [{ id: "one", name: "Agent HUB", streams: [{ id: "old", name: "Old" }, { id: "next", name: "Next" }] }],
+            conversations: [{ streamId: "old", running: true }], deferredInputs: [{ streamId: "old" }],
+          });
+        }, entries);
+        for (const entry of entries) {
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
+          await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          const card = page.locator("[data-task-card-modal]");
+          assert.equal(await card.locator("[data-task-archive-trigger]").count(), entry.status === "done" ? 0 : 1);
+          const assignedStart = card.getByRole("button", { name: "Запустить в назначенном Stream" });
+          assert.equal(await assignedStart.count(), entry.assignedStartPending ? 1 : 0);
+          if (entry.assignedStartPending) {
+            if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+              await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-assigned-" + width + ".png") });
+            }
+            await assignedStart.click();
+            assert.deepEqual(await page.evaluate(() => {
+              const { provider, ...action } = window.__boardActions.at(-1);
+              return action;
+            }), { type: "start", id: entry.id, workspaceId: "one", streamId: entry.streamId,
+              expectedRevision: entry.revision, clientUserMessageId: "board-task:3:assigned:12" });
+            await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          }
+          await card.getByRole("button", { name: "Переназначить…" }).click();
+          const picker = page.locator("[data-task-start-modal]");
+          const other = entry.streamId === "old" ? "next" : "old";
+          const next = picker.getByRole("button", { name: other === "next" ? /Next/u : /Old/u });
+          assert.equal(await next.isEnabled(), true);
+          assert.equal(await picker.locator("[data-task-start-submit]").isEnabled(), true);
+          if (process.env.AGENT_HUB_QA_SCREENSHOT && entry.id === "1") {
+            await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-" + width + ".png") });
+          }
+          await next.click();
+          const { clientUserMessageId, provider, ...action } = await page.evaluate(() => window.__boardActions.at(-1));
+          assert.ok(clientUserMessageId.startsWith(`board-task:${entry.id}:`));
+          assert.ok(provider);
+          assert.deepEqual(action, { type: "start", id: entry.id, workspaceId: "one",
+            streamId: other, reassign: true, expectedRevision: entry.revision });
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test("Task card opens exact journal links and fences on-demand Git previews", { timeout: 30_000 }, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
