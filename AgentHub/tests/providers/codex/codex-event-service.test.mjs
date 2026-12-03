@@ -37,11 +37,17 @@ test("native ImageGen output reaches the exact durable final without holding tex
   t.after(async () => { await traceStore.close(); await rm(directory, { recursive: true, force: true }); });
   await traceStore.initialize();
 
-  for (const mode of ["ready", "pending", "partial", "mixed", "alias", "text"]) {
+  const modes = ["ready", "pending", "partial", "mixed", "alias", "text"];
+  const hasDriveLetter = process.platform === "win32" && /^[a-z]:/iu.test(generatedImageRoot);
+  if (hasDriveLetter) modes.push("drive-alias");
+  for (const mode of modes) {
     const run = { id: mode, provider: "codex", threadId: "thread", turnId: `turn-${mode}`, status: "running",
       clientUserMessageId: `command-${mode}`, projectRoot: directory, promptPreview: "Request",
       startedAt: new Date().toISOString(), rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
     const pathToPng = path.join(generatedImageRoot, `${mode}.png`);
+    const driveAlias = hasDriveLetter
+      ? `${pathToPng[0] === pathToPng[0].toUpperCase() ? pathToPng[0].toLowerCase() : pathToPng[0].toUpperCase()}${pathToPng.slice(1)}`
+      : pathToPng;
     await writeFile(pathToPng, Buffer.from("synthetic image"));
     const secondPath = path.join(generatedImageRoot, `${mode}-second.png`);
     const needsRollout = mode === "partial" || mode === "mixed";
@@ -50,7 +56,7 @@ test("native ImageGen output reaches the exact durable final without holding tex
     if (needsRollout) {
       await writeFile(secondPath, Buffer.from("second ImageGen output"));
       run.rolloutPath = path.join(directory, "partial.jsonl");
-      const outputItems = [pathToPng, secondPath].map((savedPath, index) => mode === "mixed" && index > 0 ? ({
+      const outputItems = [driveAlias, secondPath].map((savedPath, index) => mode === "mixed" && index > 0 ? ({
         type: "response_item", payload: { type: "function_call_output",
           internal_chat_message_metadata_passthrough: { turn_id: run.turnId },
           output: [{ type: "input_text",
@@ -102,6 +108,7 @@ test("native ImageGen output reaches the exact durable final without holding tex
     const items = mode === "text" ? [] : [item, { type: "agentMessage", phase: "final_answer", text: "Final text" }];
     if (mode === "alias") items.push({ ...item, id: "alias-call",
       savedPath: `${path.dirname(pathToPng)}/./${path.basename(pathToPng)}` });
+    if (mode === "drive-alias") items.push({ ...item, id: "drive-alias-call", savedPath: driveAlias });
     if (mode === "mixed") items.push(legacyItem);
     if (mode !== "text") {
       for (const [threadId, turnId] of [["other-thread", run.turnId], [run.threadId, "other-turn"],
@@ -130,6 +137,8 @@ test("native ImageGen output reaches the exact durable final without holding tex
       assert.equal(reopened.finalAnswer, first.finalAnswer);
       assert.equal(reopened.payload.history.responseAttachments.length, needsRollout ? 2 : 1);
       assert.deepEqual(reopened.payload.history.responseAttachments, reopened.payload.completion.responseAttachments);
+      if (needsRollout) assert.equal(reopened.payload.history.responseAttachments[0].id,
+        first.payload.history.responseAttachments[0].id);
     }
     const spans = await traceStore.readCommandTimeline(run.clientUserMessageId);
     const source = spans.find((span) => span.stage === "codex-image-file-ready");

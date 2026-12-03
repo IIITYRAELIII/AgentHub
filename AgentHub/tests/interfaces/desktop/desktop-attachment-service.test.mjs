@@ -145,6 +145,30 @@ test("Desktop attachment service imports generated images from the configured Co
   }
 });
 
+test("both drive spellings reopen the retained legacy ImageGen attachment ID", {
+  skip: process.platform !== "win32" || !/^[a-z]:/iu.test(os.tmpdir()),
+}, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-legacy-image-drive-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const codexHome = path.join(root, "codex");
+  const generated = path.join(codexHome, "generated_images", "old.png");
+  const lower = generated[0].toLowerCase() + generated.slice(1);
+  const upper = generated[0].toUpperCase() + generated.slice(1);
+  const attachmentId = `codex-generated-${createHash("sha256").update(lower).digest("hex")}.png`;
+  const retained = path.join(root, "attachments", attachmentId);
+  await Promise.all([mkdir(path.dirname(retained)), mkdir(path.dirname(generated), { recursive: true })]);
+  const expected = Buffer.from("retained-image");
+  await writeFile(retained, expected);
+  const service = new DesktopAttachmentService({ runtimeCommandRoot: root, projectRoot: root,
+    codexHome, assistantAttachmentImporterFactory: createCodexAssistantAttachmentImporter });
+  t.after(() => service.close());
+  const attachments = await service.importCodex(
+    [upper, lower].map((value) => ({ type: "generated-path", value })),
+  );
+  assert.deepEqual(attachments.map(({ id, missing }) => [id, missing]), [[attachmentId, undefined]]);
+  assert.deepEqual(await readFile(await service.pathById(attachmentId)), expected);
+});
+
 test("Mini App attachment opening delegates to its authenticated publisher", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-attachments-"));
   try {

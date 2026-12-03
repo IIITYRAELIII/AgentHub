@@ -1,4 +1,5 @@
 import path from "node:path";
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexTerminalTraceInput } from "./codex-terminal-trace.mjs";
 
 export const CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES = 16 * 1024 * 1024;
@@ -33,7 +34,7 @@ export function codexTerminalAttachmentSources(activity, turnId) {
 function completedGeneratedImagePath(item) {
   const saved = item?.type === "imageGeneration" && item.status === "completed"
     && item.failure == null && typeof item.savedPath === "string" ? item.savedPath.trim() : "";
-  return saved ? path.resolve(saved) : "";
+  return saved ? generatedImagePathIdentity(path.resolve(saved)) : "";
 }
 
 export function createCodexGeneratedImageCapture({ importAttachments, commandTrace, logger = console }) {
