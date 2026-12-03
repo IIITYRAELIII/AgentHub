@@ -3650,7 +3650,14 @@ function applyOpened(result, {
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
-    const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [], history, newest);
+    // Older turns can move every numeric offset in the provisional timeline.
+    // Keep the viewport by message identity, then use the canonical cursor.
+    const replacesProvisional = previousPage?.recoveryDeferred && history.sourceFresh === true
+      && history.recoveryDeferred !== true
+      && previousPage.total !== history.total;
+    const priorRanges = replacesProvisional || (result.focusedTurn && !exactNavigation?.turnTarget)
+      ? [] : previousPage?.ranges ?? [];
+    const ranges = refreshHistoryRanges(priorRanges, history, newest);
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
@@ -3661,6 +3668,7 @@ function applyOpened(result, {
       messageTotal: history.messageTotal,
       nextBefore: ranges.at(-1).nextBefore,
       loading: !settleHistory && history.nextBefore != null,
+      recoveryDeferred: history.recoveryDeferred === true,
       version: history.version ?? "",
     });
   }

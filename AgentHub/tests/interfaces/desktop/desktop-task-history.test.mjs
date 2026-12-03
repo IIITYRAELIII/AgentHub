@@ -768,8 +768,9 @@ test("the first DashBot click shows the bounded history while older turns are st
   const binding = { provider: "codex", threadId: "thread-1", streamId: "dashbot-stream",
     workspaceName: "Other", streamName: "DashBot", projectRoot: directory };
   const rows = [{ type: "session_meta", payload: { id: binding.threadId } }];
-  for (const [index, turnId] of ["first-done", "second-done", "turn-live"].entries()) {
-    const timestamp = `2026-07-30T10:0${index}:00Z`;
+  const completedIds = ["first-done", ...Array.from({ length: 29 }, (_, index) => `old-${index + 2}`), "second-done"];
+  for (const [index, turnId] of [...completedIds, "turn-live"].entries()) {
+    const timestamp = new Date(Date.UTC(2026, 6, 30, 10, index)).toISOString();
     rows.push(
       { type: "event_msg", timestamp, payload: { type: "task_started", turn_id: turnId } },
       { type: "response_item", timestamp, payload: {
@@ -818,7 +819,7 @@ test("the first DashBot click shows the bounded history while older turns are st
     },
     latestMessage: () => ({ turnId: "turn-live", text: "Live answer", updatedAt: "2026-07-30T11:00:00Z" }),
   });
-  const query = { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId, limit: 1 };
+  const query = { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId, limit: 30 };
   const cold = await desktopTaskHistory({ ...query, coldHistory: true });
   assert.equal(cold.total, 0);
   assert.deepEqual(reads, []);
@@ -837,6 +838,7 @@ test("the first DashBot click shows the bounded history while older turns are st
     assert.deepEqual(first.items.map(turn => turn.id), ["second-done"]);
     assert.equal(first.total, 1);
     assert.equal(first.sourceFresh, false);
+    assert.equal(first.recoveryDeferred, true);
     assert.ok(first.sourceRefreshId);
     await startedOlder.promise;
     assert.deepEqual(reads, [false, true]);
@@ -858,12 +860,18 @@ test("the first DashBot click shows the bounded history while older turns are st
   assert.deepEqual(reads, [false, true]);
   assert.equal(page.sourceFresh, true);
   assert.equal(calls.merged, null);
-  assert.equal(page.total, 2);
-  assert.deepEqual(page.items.map(turn => turn.id), ["second-done"]);
+  assert.equal(page.recoveryDeferred, undefined);
+  assert.equal(page.total, completedIds.length);
+  assert.deepEqual(page.items.map(turn => turn.id), completedIds.slice(1));
+  assert.equal(page.nextBefore, 1);
   assert.match(JSON.stringify(page.items), /Result second-done/u);
   assert.ok(store.history(binding).some(turn => turn.id === "turn-live"));
   const older = await desktopTaskHistory({ ...query, before: page.nextBefore });
   assert.deepEqual(older.items.map(turn => turn.id), ["first-done"]);
+  const activity = await readCodexRolloutActivity(rolloutPath, {
+    freshnessMs: Number.POSITIVE_INFINITY, tailBytes: Number.MAX_SAFE_INTEGER, reparseTail: true,
+  });
+  assert.deepEqual(Object.keys(activity.finalMessages), completedIds.slice(-8));
 });
 
 test("desktop task history resolves selection and merges the active run", async () => {

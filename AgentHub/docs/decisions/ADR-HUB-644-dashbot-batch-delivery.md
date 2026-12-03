@@ -35,7 +35,9 @@ running, recent or unread activity, and terminal delivery produces no
 notification. Internal rollout and delivery traces remain available.
 When the local index is cold, the first source refresh returns the bounded
 rollout tail. The existing refresh cursor then makes older completed turns
-available once their import finishes.
+available once their import finishes. The complete scan uses a separate bounded
+cache. When the import shifts SQLite offsets, the client replaces the provisional
+range and restores the viewport by message identity.
 
 The trace joins relay bytes, timing, durable intake, result and model phases
 through the original command UUID. Neither byte progress nor a provider turn

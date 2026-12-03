@@ -1068,6 +1068,7 @@ export function createDesktopTaskHistoryFactory({
       total,
       messageTotal,
       ...(sourceFresh === false ? { sourceFresh: false } : {}),
+      ...(fullHistory && sourceFresh === false && sourceRefreshId ? { recoveryDeferred: true } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
       start,
       end,

@@ -96,6 +96,73 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
   }
 });
 
+test("DashBot replaces the provisional cursor after importing older turns", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const turns = Array.from({ length: 31 }, (_, index) => ({
+    id: `dashbot-${index}`, completed: true, messages: [
+      { role: "agent", phase: "final", itemId: `answer-${index}`, text: `Answer ${index}. ${"Sample paragraph. ".repeat(40)}` },
+    ],
+  }));
+  const token = "dashbot-history-refresh";
+  const provisional = { sourceFresh: false, recoveryDeferred: true, sourceRefreshId: token };
+  const historyPage = (start, end, total, items, version, extra) => ({
+    provider: "codex", threadId: "thread-b", streamId: "stream-b",
+    start, end, total, nextBefore: start || null, messageTotal: total, items, version, ...extra,
+  });
+  const ready = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const cursors = [];
+  try {
+    const initial = snapshot();
+    Object.assign(initial.tasks[1], { backgroundThread: true, running: false, run: null });
+    const errors = await openClientEventFixture(page, { surface: "web", fixtureSnapshot: initial, assetOverrides });
+    await page.route(/\/api\/control(?:\?|$)/u, async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.threadId !== "thread-b") return route.fallback();
+      let result;
+      if (params.before != null) {
+        cursors.push(params.before);
+        result = historyPage(0, 1, 31, turns.slice(0, 1), "older");
+      } else if (params.coldHistory) {
+        result = historyPage(0, 29, 29, turns.slice(1, 30), "cold", { sourceFresh: false });
+      } else if (!params.sourceRefreshId) {
+        result = historyPage(0, 30, 30, turns.slice(1), "tail", provisional);
+      } else {
+        assert.equal(params.sourceRefreshId, token);
+        pending.resolve();
+        await ready.promise;
+        result = historyPage(1, 31, 31, turns.slice(1), "settled", { sourceFresh: true });
+      }
+      await route.fulfill({ json: { ok: true, result } });
+    });
+    const log = page.locator("[data-chat-log]");
+    await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+    await log.locator('[data-turn-id="dashbot-30"]').first().waitFor();
+    await pending.promise;
+    const anchor = log.locator('[data-turn-id="dashbot-15"]').first();
+    const offset = node => node.getBoundingClientRect().top
+      - document.querySelector("[data-chat-scroll]").getBoundingClientRect().top;
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    });
+    const initialOffset = await anchor.evaluate(offset);
+    ready.resolve();
+    await page.waitForFunction(() => window.__clientProjectionFixture.pagination["stream-b"]?.hasOlder);
+    assert.ok(Math.abs(await anchor.evaluate(offset) - initialOffset) <= 2);
+    await page.locator("[data-history-load]").evaluate(button => button.click());
+    await log.locator('[data-turn-id="dashbot-0"]').first().waitFor({ state: "attached" });
+    assert.deepEqual(cursors, [1]);
+    assert.deepEqual(errors, []);
+  } finally {
+    ready.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
 test("cached navigation paints before selection; manual mode waits for the explicit queue click", { timeout: 30000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-read-"));
   const store = new TaskReadStateStore({ dataDir: directory });
