@@ -433,9 +433,10 @@ export function createDesktopSnapshotFactory({
       && responseItem?.turnId === run.turnId && responseItem.text === run.responseText
       && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
       ? responseItem.responseAnnotationReferences : null;
-    const runReferences = run.responseAnnotationReferences;
-    const responseProjection = codexAssistantResponseProjection(run.responseText,
-      runReferences?.length ? runReferences : exactItemReferences ?? runReferences ?? responseItem?.responseAnnotationReferences);
+    // The exact native item owns the marker positions and batches for its body.
+    const responseReferences = exactItemReferences?.length ? exactItemReferences
+      : run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences;
+    const responseProjection = codexAssistantResponseProjection(run.responseText, responseReferences);
     const compactActivity = (activity) => {
       const cloned = structuredClone(activity);
       if (!compactSnapshot || typeof cloned?.detail !== "string") return cloned;

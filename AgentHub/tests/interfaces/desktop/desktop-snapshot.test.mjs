@@ -1076,12 +1076,16 @@ test("desktopRunSnapshot publishes both exact native final citations even if the
   const answer = "A".repeat(34) + "Цитата 1" + "\n\n" + "B".repeat(480) + "Цитата 1";
   const item = { id: run.responseItemId, turnId: run.turnId, phase: "final_answer",
     text: answer, responseAnnotationReferences: references };
-  Object.assign(run, { responseText: answer, responseAnnotationReferences: [], responseItems: [item] });
-  for (const compactSnapshot of [false, true]) {
-    const snapshot = desktopRunSnapshot(run, { compactSnapshot });
-    assert.equal(snapshot.response, answer);
-    assert.deepEqual(snapshot.responseAnnotationReferences, references);
+  Object.assign(run, { responseText: answer, responseItems: [item] });
+  for (const summary of [[], references.slice(0, 1)]) {
+    run.responseAnnotationReferences = summary;
+    for (const compactSnapshot of [false, true]) {
+      const snapshot = desktopRunSnapshot(run, { compactSnapshot });
+      assert.equal(snapshot.response, answer);
+      assert.deepEqual(snapshot.responseAnnotationReferences, references);
+    }
   }
+  run.responseAnnotationReferences = [];
   for (const mismatch of [{ turnId: "foreign-turn" }, { id: "foreign-item" }, { text: answer + " changed" },
     { phase: "commentary" }]) {
     run.responseItems = [{ ...item, ...mismatch }];
