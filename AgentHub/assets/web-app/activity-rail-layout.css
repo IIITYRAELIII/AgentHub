@@ -49,13 +49,12 @@
 }
 
 .activity-recent-streams[data-section-collapsed] > :not(header),
-.workspace-task-section.is-workspace[data-section-collapsed] .workspace-task-list {
+.workspace-task-section[data-section-collapsed] .workspace-task-list {
   display: none;
 }
 
 .activity-recent-streams[data-section-collapsed] .activity-section-collapse svg,
-.workspace-task-section.is-workspace[data-section-collapsed]
-  .workspace-task-section-collapse svg {
+.workspace-task-section[data-section-collapsed] .workspace-task-section-collapse svg {
   transform: rotate(180deg);
 }
 
@@ -67,7 +66,7 @@
 }
 
 .activity-recent-streams > .activity-section-head,
-.workspace-task-section.is-workspace > header {
+.workspace-task-section > header {
   cursor: pointer;
 }
 
@@ -136,6 +135,13 @@ html[data-activity-task-column="separate"]:not([data-surface="mobile"])
   white-space: nowrap;
 }
 
+/* Keep ordinary count changes from reflowing the header above the split. */
+html[data-activity-task-column="separate"]:not([data-surface="mobile"])
+  .activity-task-toggle > [data-activity-task-heading] {
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 17ch;
+}
+
 html[data-activity-task-column="separate"][data-activity-column-count="0"]:not([data-surface="mobile"])
   .activity-rail-content {
   display: none;
@@ -167,27 +173,6 @@ html[data-activity-task-column="separate"]:not([data-surface="mobile"])
   grid-row: 1;
   height: 100%;
   margin-top: 0;
-}
-
-html[data-activity-task-column="separate"]:not([data-surface="mobile"])
-  .workspace-task-section.is-stream {
-  flex-shrink: 1;
-}
-
-html[data-activity-task-column="separate"]:not([data-surface="mobile"])
-  .workspace-task-section.is-workspace {
-  flex-shrink: 1000;
-  min-height: 2.75rem;
-}
-
-html[data-activity-task-column="separate"]:not([data-surface="mobile"])
-  .workspace-task-section.is-workspace[data-section-collapsed] {
-  flex: 0 0 auto;
-}
-
-html[data-activity-task-column="separate"]:not([data-surface="mobile"])
-  .workspace-task-list {
-  flex: 1 1 auto;
 }
 
 html[data-activity-task-column="separate"]:not([data-surface="mobile"])

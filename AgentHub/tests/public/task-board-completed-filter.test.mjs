@@ -223,6 +223,15 @@ test("workspace side panel separates selected Stream Tasks from remaining Worksp
     ["workspace-unassigned", "workspace-other-stream"],
   );
   assert.equal(sections.total, 4);
+
+  const collapsed = workspaceTaskSectionsForPanel(tasks, "workspace-1", "stream-1", { streamCollapsed: true });
+
+  assert.equal(collapsed.streamTasks.length, 0);
+  assert.deepEqual(
+    Array.from(collapsed.workspaceTasks, (task) => task.id),
+    ["stream-one", "workspace-unassigned", "workspace-other-stream", "stream-two"],
+  );
+  assert.equal(collapsed.total, 4);
 });
 
 test("unchanged run snapshots do not rebuild Dashboard columns", async () => {

@@ -632,6 +632,7 @@ function configure(database) {
         UPDATE hub_board_tasks SET row_revision = OLD.row_revision + 1 WHERE id = OLD.id;
       END;
   `);
+  migrateDefaultTaskOrder(database);
   configureTaskChecklist(database);
   if (!database.prepare("PRAGMA table_info(hub_task_turn_bindings)").all().some(column => column.name === "assignment_displaced")) {
     database.exec("ALTER TABLE hub_task_turn_bindings ADD COLUMN assignment_displaced INTEGER NOT NULL DEFAULT 0");
@@ -668,12 +669,55 @@ function configure(database) {
   `);
 }
 
+function migrateDefaultTaskOrder(database) {
+  const marker = "task-order-newest-first-v1";
+  const applied = database.prepare("SELECT 1 FROM hub_board_settings WHERE key = ?");
+  if (applied.get(marker)) return;
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    if (!applied.get(marker)) {
+      // The old schema recorded ranks but no separate manual-order flag.
+      // A strict time inversion identifies a custom order. Equal timestamps
+      // retain their saved order when the chronological default is reversed.
+      database.exec(`
+        WITH positions AS (
+          SELECT id, bucket, workspace_id, created_at_ms,
+            LAG(created_at_ms) OVER (PARTITION BY bucket, workspace_id ORDER BY board_order, created_at_ms, id) AS previous_created_at_ms,
+            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY created_at_ms DESC, board_order, id) - 1 AS newest
+          FROM hub_board_tasks WHERE status != 'done'
+        ), defaults AS (
+          SELECT bucket, workspace_id FROM positions
+          GROUP BY bucket, workspace_id
+          HAVING COUNT(CASE WHEN previous_created_at_ms > created_at_ms THEN 1 END) = 0
+        )
+        UPDATE hub_board_tasks SET board_order = positions.newest
+        FROM positions JOIN defaults USING (bucket)
+        WHERE positions.workspace_id IS defaults.workspace_id
+          AND hub_board_tasks.id = positions.id AND hub_board_tasks.board_order != positions.newest
+      `);
+      database.prepare("INSERT INTO hub_board_settings (key, value, updated_at_ms) VALUES (?, '1', ?)")
+        .run(marker, Date.now());
+    }
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function firstTaskOrder(database, bucket, workspaceId) {
+  return database.prepare(`
+    SELECT COALESCE(MIN(board_order) - 1, 0) AS position FROM hub_board_tasks
+    WHERE status != 'done' AND bucket = ? AND workspace_id IS ?
+  `).get(bucket, workspaceId).position;
+}
+
 function taskLocationRows(database, bucket, workspaceId = null) {
   return database.prepare(`
     SELECT id FROM hub_board_tasks
     WHERE status != 'done' AND bucket = ?
       AND ((? IS NULL AND workspace_id IS NULL) OR workspace_id = ?)
-    ORDER BY board_order, created_at_ms, id
+    ORDER BY board_order, created_at_ms DESC, id
   `).all(bucket, workspaceId, workspaceId);
 }
 
@@ -729,7 +773,7 @@ function createExtractedChecklistTask(database, {
   const id = String(idFactory());
   const presentation = taskPresentation(text);
   const taskNumber = allocateTaskNumber(database, taskPrefix, timestamp);
-  const boardOrder = taskLocationRows(database, "workspace", parentTask.workspace_id).length;
+  const boardOrder = firstTaskOrder(database, "workspace", parentTask.workspace_id);
   database.prepare(`
     INSERT INTO hub_board_tasks (
       id, raw_text, title, description, task_number, presentation_source,
@@ -1541,7 +1585,7 @@ export class TaskBoardStore {
         const normalizedWorkspaceId = normalizedBucket === "workspace" ? String(workspaceId ?? "").trim() : null;
         if (normalizedBucket === "workspace" && !normalizedWorkspaceId) throw new Error("Выберите Workspace");
         const taskNumber = normalizedBucket === "workspace" ? allocateTaskNumber(database, taskPrefix, timestamp) : "";
-        const boardOrder = taskLocationRows(database, normalizedBucket, normalizedWorkspaceId).length;
+        const boardOrder = firstTaskOrder(database, normalizedBucket, normalizedWorkspaceId);
         database.prepare(`
           INSERT INTO hub_board_tasks (
             id, raw_text, title, description, task_number, bucket, workspace_id,
@@ -1759,8 +1803,7 @@ export class TaskBoardStore {
       const query = database.prepare(`
         SELECT ${compact ? COMPACT_TASK_COLUMNS : "*"} FROM hub_board_tasks
         ${includeDone ? "" : "WHERE status != 'done'"}
-        ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'started' THEN 1 ELSE 2 END,
-          bucket, workspace_id, board_order, created_at_ms, id
+        ORDER BY (status = 'done'), bucket, workspace_id, board_order, created_at_ms DESC, id
       `);
       const rows = compact ? query.all(TASK_TITLE_WHITESPACE) : query.all();
       const checklistProjections = taskChecklistProjectionMap(database, rows.map((row) => row.id));
@@ -1981,9 +2024,13 @@ export class TaskBoardStore {
           && current.placement_source === "default"
           && current.bucket === "backlog"
           && current.status === "open";
+        const targetBucket = canAutoPlace ? normalizedBucket : current.bucket;
         const targetWorkspaceId = canAutoPlace && normalizedBucket === "workspace"
           ? String(workspaceId ?? "").trim() || null
           : current.workspace_id;
+        const boardOrder = targetBucket !== current.bucket || targetWorkspaceId !== current.workspace_id
+          ? firstTaskOrder(database, targetBucket, targetWorkspaceId)
+          : current.board_order;
         if (canAutoPlace && targetWorkspaceId !== current.workspace_id) {
           assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, targetWorkspaceId);
         }
@@ -1997,7 +2044,7 @@ export class TaskBoardStore {
             corrected_text = CASE WHEN presentation_source = 'manual' THEN corrected_text ELSE ? END,
             category = ?, triage_status = 'completed',
             triage_confidence = ?, triage_reason = ?, triage_error = NULL,
-            bucket = ?, workspace_id = ?, task_number = ?, placement_source = ?, updated_at_ms = ?
+            bucket = ?, workspace_id = ?, task_number = ?, placement_source = ?, board_order = ?, updated_at_ms = ?
           WHERE id = ?
         `).run(
           presentation.title,
@@ -2006,10 +2053,11 @@ export class TaskBoardStore {
           normalizedCategory,
           numericConfidence,
           String(reason ?? "").trim().slice(0, 1000),
-          canAutoPlace ? normalizedBucket : current.bucket,
+          targetBucket,
           targetWorkspaceId,
           taskNumber,
           canAutoPlace ? "ai" : current.placement_source,
+          boardOrder,
           this.now(),
           taskId,
         );
@@ -2056,28 +2104,32 @@ export class TaskBoardStore {
     if (normalizedBucket === "workspace" && !normalizedWorkspaceId) throw new Error("Выберите Workspace");
     return this.#withDatabase((database) => {
       const taskId = String(id ?? "").trim();
-      const current = this.#taskRow(database, taskId);
-      const oldBucket = current.bucket;
-      const oldWorkspaceId = current.workspace_id ?? null;
       database.exec("BEGIN IMMEDIATE");
       try {
+        const current = this.#taskRow(database, taskId);
+        const oldBucket = current.bucket;
+        const oldWorkspaceId = current.workspace_id ?? null;
+        const sameLocation = oldBucket === normalizedBucket && oldWorkspaceId === normalizedWorkspaceId;
         assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, normalizedWorkspaceId);
         const taskNumber = normalizedBucket === "workspace"
           ? taskNumberForRow(database, current, taskPrefix, this.now())
           : String(current.task_number ?? "");
         database.prepare(`
           UPDATE hub_board_tasks
-          SET bucket = ?, workspace_id = ?, stream_id = NULL, start_handoff_stream_id = NULL,
+          SET bucket = ?, workspace_id = ?, stream_id = ?,
+            start_handoff_stream_id = CASE WHEN bucket = ?1 AND workspace_id IS ?2
+              THEN start_handoff_stream_id ELSE NULL END,
             task_number = ?, placement_source = 'manual', updated_at_ms = ?
           WHERE id = ?
-        `).run(normalizedBucket, normalizedWorkspaceId, taskNumber, this.now(), taskId);
+        `).run(normalizedBucket, normalizedWorkspaceId, sameLocation ? current.stream_id : null,
+          taskNumber, this.now(), taskId);
         const targetIds = taskLocationRows(database, normalizedBucket, normalizedWorkspaceId)
           .map((row) => row.id)
           .filter((candidateId) => candidateId !== taskId);
         const normalizedBeforeId = String(beforeId ?? "").trim();
         const targetIndex = normalizedBeforeId ? targetIds.indexOf(normalizedBeforeId) : -1;
         targetIds.splice(targetIndex < 0 ? targetIds.length : targetIndex, 0, taskId);
-        if (oldBucket !== normalizedBucket || oldWorkspaceId !== normalizedWorkspaceId) {
+        if (!sameLocation) {
           writeTaskOrder(
             database,
             oldBucket,
