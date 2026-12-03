@@ -246,3 +246,80 @@ test("snapshot final paints the exact citation before history and keeps it after
     assert.deepEqual([...errors, ...coldErrors], []);
   } finally { await browser.close(); }
 });
+
+test("an exact synthetic prompt keeps its final citation through a thin live frame and terminal handoff", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const initial = activeSnapshot("s1-synthetic-active");
+    const run = initial.tasks[0].run;
+    const clientUserMessageId = "synthetic-batch";
+    const user = { role: "user", itemId: "user-command:v1:synthetic", clientUserMessageId,
+      turnUserSlot: "root", text: "Synthetic request",
+      responseAnnotations: [{ text: "Selected fragment", annotation: "Exact comment" }] };
+    const answer = "X".repeat(26) + " Цитата 1";
+    const references = [{ index: 1, position: { start: 27, end: 35 }, target: {
+      clientUserMessageId, explicitBatch: true, batchScoped: true,
+    } }];
+    Object.assign(run, { clientUserMessageId, userMessages: [user], response: answer,
+      responsePhase: "final_answer", responseItemId: "msg_synthetic-final", responseAnnotationReferences: references });
+    const pending = { ...finalHistory, version: "s1-synthetic-pending",
+      items: [{ id: run.turnId, active: true, messages: [user] }] };
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+    const live = page.locator("[data-chat-live] button[data-response-citation-target]");
+    await live.waitFor();
+    assert.equal(await live.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
+
+    for (const [label, change] of [
+      ["foreign item", { responseItemId: "msg_foreign" }],
+      ["changed text", { response: answer + " changed" }],
+      ["explicit commentary", { responsePhase: "commentary" }],
+      ["exact", {}],
+    ]) {
+      const thin = structuredClone(initial);
+      thin.version = "s1-synthetic-thin-" + label;
+      delete thin.tasks[0].run.responsePhase;
+      delete thin.tasks[0].run.responseAnnotationReferences;
+      Object.assign(thin.tasks[0].run, change);
+      await applyFixtureSnapshot(page, thin);
+      await afterPaint(page);
+      assert.equal(await live.count(), label === "exact" ? 1 : 0, label);
+      if (label !== "exact") {
+        await applyFixtureSnapshot(page, { ...initial, version: "s1-synthetic-restore-" + label });
+        await live.waitFor();
+      }
+    }
+
+    const complete = structuredClone(initial);
+    complete.version = "s1-synthetic-idle";
+    const selected = complete.tasks[0];
+    delete selected.run;
+    Object.assign(selected, {
+      running: false, lastAnswer: "", lastAnswerTurnId: run.turnId, lastAnswerRevision: 1,
+      latestFinal: { provider: "codex", threadId: "thread-a", turnId: run.turnId, revision: 1 },
+    });
+    await applyFixtureSnapshot(page, complete);
+    const citation = target => target.locator("[data-chat-log] button[data-response-citation-target]");
+    const check = async target => {
+      await citation(target).waitFor();
+      assert.equal(await citation(target).count(), 1);
+      await citation(target).click();
+      await target.locator(".msg-annotation-content.is-citation-target").getByText("Selected fragment").waitFor();
+    };
+    await check(page);
+    const durable = { ...finalHistory, version: "s1-synthetic-durable", items: [{
+      ...finalHistory.items[0], messages: [user, { ...finalHistory.items[0].messages[1], text: answer,
+        responseAnnotationReferences: references }],
+    }] };
+    const cold = await browser.newPage({ viewport: { width: 390, height: 840 } });
+    cold.setDefaultTimeout(4_000);
+    const coldErrors = await openFixture(cold, { fixtureSnapshot: complete, fixtureHistory: durable });
+    for (const reload of [false, true]) {
+      if (reload) await cold.reload();
+      await cold.evaluate(() => window.AgentHub.showSelectedTask());
+      await check(cold);
+    }
+    assert.deepEqual([...errors, ...coldErrors], []);
+  } finally { await browser.close(); }
+});

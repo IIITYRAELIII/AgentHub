@@ -1698,12 +1698,18 @@ function updateLiveMessage(taskIdValue, selected) {
     if (snapshotCompletionRemembered || removed || liveUsersChanged) renderTaskMessages(taskIdValue);
   }
   const previousLive = liveCardsByTask.get(taskIdValue);
-  const phase = run.responsePhase ?? "";
+  const reportedPhase = run.responsePhase ?? "";
   const references = window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences);
-  const sameLiveFinal = ["final", "final_answer", "finalAnswer"].includes(phase) && run.responseItemId
-    && previousLive?.itemId === run.responseItemId && previousLive.turnId === run.turnId
+  const finalPhases = ["final", "final_answer", "finalAnswer"];
+  // A thin snapshot may omit both phase and citation metadata for the exact
+  // final already on screen. An explicit phase or any identity/body change
+  // still decides independently of the previous live projection.
+  const sameLiveFinal = finalPhases.includes(previousLive?.responsePhase)
+    && (!reportedPhase || finalPhases.includes(reportedPhase)) && run.responseItemId
+    && previousLive.itemId === run.responseItemId && previousLive.turnId === run.turnId
     && previousLive.provider === selected.provider && previousLive.threadId === selected.threadId
-    && previousLive.responsePhase === phase && previousLive.text === response;
+    && previousLive.text === response;
+  const phase = reportedPhase || (sameLiveFinal ? previousLive.responsePhase : "");
   const liveCard = mergeLiveMaintenance({
     author: selected.provider === "claude" ? "Claude" : "Codex",
     stage: window.AgentHubMessageProjection.userRunActivity(run).preparing
