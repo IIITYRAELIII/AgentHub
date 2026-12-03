@@ -844,7 +844,7 @@ function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, convers
 
 const firstResponsePaints = new Map();
 const terminalCitationPaints = new Map();
-const finalResponsePhases = new Set(["final", "final_answer", "finalAnswer"]);
+const { isFinalResponsePhase } = window.AgentHubMessageView;
 
 function citationPaintResult(node) {
   const textRendered = Boolean(node?.textContent?.trim() && node.getClientRects().length);
@@ -924,7 +924,7 @@ function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
       && message.turnId === terminal.turnId && Number(message.terminalRevision) > 0
       && (revision === null || Number(message.terminalRevision) === revision)
       && String(message.text ?? "").trim() === answer
-      && (message.semanticSlot === "final" || finalResponsePhases.has(message.phase)
+      && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
         || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)))) {
       matches.push(index);
     }
@@ -1566,7 +1566,7 @@ function answerTarget(messages, final) {
   return messages.findLast(message => message.provider === final.provider
   && message.threadId === final.threadId && message.turnId === final.turnId
   && message.role === "agent" && message.kind !== "subagent" && (!final.revision || Number(message.terminalRevision) === final.revision)
-  && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+  && (message.semanticSlot === "final" || isFinalResponsePhase(message.phase)
     || (!message.phase && (!final.revision || ["completed", "failed", "cancelled"].includes(message.projectionState)))))
   ?? (!final.revision && messages.find(message => message.turnId === final.turnId
     && message.threadId === final.threadId && message.role === "user"));
@@ -1706,8 +1706,8 @@ function updateLiveMessage(taskIdValue, selected) {
   // A thin snapshot may omit both phase and citation metadata for the exact
   // final already on screen. An explicit phase or any identity/body change
   // still decides independently of the previous live projection.
-  const sameLiveFinal = finalResponsePhases.has(previousLive?.responsePhase)
-    && (!reportedPhase || finalResponsePhases.has(reportedPhase)) && run.responseItemId
+  const sameLiveFinal = isFinalResponsePhase(previousLive?.responsePhase)
+    && (!reportedPhase || isFinalResponsePhase(reportedPhase)) && run.responseItemId
     && previousLive.itemId === run.responseItemId && previousLive.turnId === run.turnId
     && previousLive.provider === selected.provider && previousLive.threadId === selected.threadId
     && previousLive.text === response;
@@ -3368,7 +3368,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
-        if (live?.responseAnnotationReferences?.length && finalResponsePhases.has(live.responsePhase)) {
+        if (live?.responseAnnotationReferences?.length && isFinalResponsePhase(live.responsePhase)) {
           observeTerminalCitationPaint(stableTaskId, live, task.run?.clientUserMessageId, liveStarted, "live-final",
             ".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
         }
@@ -3509,7 +3509,7 @@ function mergeNewestHistory(previous, newest) {
 // newest range, so an older retained page cannot hide a gap in front of it.
 function applyLiveCitationHandoff(messages, live) {
   if (!live?.itemId || !live.responseAnnotationReferences?.length
-    || !finalResponsePhases.has(live.responsePhase)) return messages;
+    || !isFinalResponsePhase(live.responsePhase)) return messages;
   const slot = canonicalTerminalCitationSlot(messages, live, String(live.text ?? "").trim(), null);
   const final = messages[slot];
   const codexAlias = live.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(live.itemId)
@@ -3537,7 +3537,7 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
     if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
     const samePhase = message.phase === prior?.phase
-      || (finalResponsePhases.has(message.phase) && finalResponsePhases.has(prior?.phase));
+      || (isFinalResponsePhase(message.phase) && isFinalResponsePhase(prior?.phase));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
     return prior?.responseAnnotationReferences?.length

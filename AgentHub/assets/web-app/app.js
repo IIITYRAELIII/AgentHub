@@ -7040,7 +7040,7 @@ function retainedLiveFinal(messages, anchor) {
   return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
     && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
     && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
-    && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
+    && (!message.phase || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)));
 }
 
 function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
@@ -8476,7 +8476,7 @@ function syncMessagePinActions() {
 
 function syncAnswerEnd(article, message) {
   const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
-    && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+    && (message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
   if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
@@ -8554,7 +8554,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     // Markdown собирается только безопасными DOM-узлами; сырой HTML не исполняется.
     if (renderResponseAnnotations(target, message)) return;
     if (role === "agent" && (message.provider || task?.provider) === "codex"
-      && (!message.phase || message.phase === "final_answer")) {
+      && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
       visualizationResponseOwners.set(target, {
         ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
       });

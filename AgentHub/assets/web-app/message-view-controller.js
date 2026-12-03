@@ -5,6 +5,10 @@
   const DEFERRED_USER_MESSAGE_THRESHOLD = 4_000;
   const DEFERRED_USER_MESSAGE_PREVIEW_CHARS = 1_600;
 
+  function isFinalResponsePhase(phase) {
+    return phase === "final" || phase === "final_answer" || phase === "finalAnswer";
+  }
+
   function annotationLocatorField(target) {
     return ["clientUserMessageId", "sourceOccurrenceId", "itemId"].find(key => target?.[key]);
   }
@@ -852,6 +856,7 @@
     messageOwnsDeferredQueue,
     messageTailPagination,
     messageTimestampLabel,
+    isFinalResponsePhase,
     normalizedResponseAnnotationReferences,
     responseAnnotationCardControl,
     responseCitationControl,
