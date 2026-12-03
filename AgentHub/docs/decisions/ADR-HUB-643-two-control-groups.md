@@ -7,8 +7,9 @@ widths.
 
 Progress and reconciliation follow the operation's original action. Command
 failures reported after HTTP acceptance carry their own request ID and action,
-including the original action for a verified reconciliation. A rejected
-command can report an error while another operation remains visible.
+including the original action for reconciliation. When a newer operation is
+current, the addressed receipt supplies the action for the refusal. Reading
+it does not authorize reconciliation of the older original.
 
 This supersedes the browser lock inventory in ADR-HUB-599. The existing
 authenticated lock API, exact owner checks and receipt readback remain

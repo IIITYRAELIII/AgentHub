@@ -77,6 +77,11 @@ export class LocalWindowControl {
     return { ...(await this.observe()), operation: await readJson(path.join(this.directory, "current.json")) };
   }
 
+  readOriginal(id) {
+    if (!idPattern.test(id ?? "")) throw new TypeError("Некорректный ID локальной команды");
+    return readJson(path.join(this.directory, id + ".json"));
+  }
+
   async hostPid(id) {
     return Number(await readFile(path.join(this.directory, id + ".launched"), "utf8")
       .catch(error => { if (error.code === "ENOENT") return "0"; throw error; }));
@@ -169,7 +174,7 @@ export class LocalWindowControl {
         }
         return outcome;
       };
-      let original = await readJson(receipt);
+      let original = await this.readOriginal(id);
       if (original) {
         if (!reconcile && original.key !== key) throw new Error("Изменились параметры исходной команды");
         const current = await this.observe();

@@ -82,8 +82,12 @@ async function perform(command) {
   try {
     if (command.action === "reconcile") {
       const { operation } = await control.status();
-      if (operation?.id === command.id) originalAction = operation.action;
-      if (!originalAction || terminal.has(operation.phase)) throw new Error("The original command changed or already finished.");
+      const current = operation?.id === command.id;
+      const original = current ? operation : await control.readOriginal(command.id).catch(() => null);
+      if (original?.id === command.id) originalAction = original.action;
+      if (!current || !originalAction || terminal.has(operation.phase)) {
+        throw new Error("The original command changed or already finished.");
+      }
     }
     await control.request(command, ({ operation }) => { active = operationInfo(operation); });
   } catch (error) {
