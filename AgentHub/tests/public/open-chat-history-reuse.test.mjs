@@ -352,7 +352,11 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5000);
     const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(), fixtureHistory: history("a"), assetOverrides });
-    await page.getByText("Loaded answer a/11", { exact: false }).first().waitFor();
+    const activeHistory = page.locator("[data-chat-log]");
+    await activeHistory.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    await page.evaluate(() => {
+      window.__viewA = document.querySelector('[data-chat-log] [data-turn-id="turn-a-11"].msg-agent');
+    });
     await page.evaluate((histories) => {
       const bridge = window.__fixtureBridge;
       const original = bridge.postMessage.bind(bridge);
@@ -387,7 +391,10 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }, { "stream-a": history("a"), "stream-b": history("b") });
     const click = (suffix) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
     await click("b");
-    await page.getByText("Loaded answer b/11", { exact: false }).first().waitFor();
+    await activeHistory.locator('[data-turn-id="turn-b-0"]').first().waitFor();
+    await page.evaluate(() => {
+      window.__viewB = document.querySelector('[data-chat-log] [data-turn-id="turn-b-11"].msg-agent');
+    });
     const coldRequests = await page.evaluate(() => window.__reuse.reads.filter(row => row.params.streamId === "stream-b")
       .map(row => ({ action: row.action, knownVersion: row.params.knownVersion ?? "" })));
     t.diagnostic(JSON.stringify({ coldRequests }));
@@ -407,6 +414,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
       evidence.push(await page.evaluate(({ suffix, start }) => ({
         suffix, elapsedMs: performance.now() - start,
         hasLoadedText: document.querySelector("[data-chat-log]").textContent.includes(`Loaded answer ${suffix}/11`),
+        sameNode: Boolean(window[`__view${suffix.toUpperCase()}`]?.isConnected),
         scrollTop: document.querySelector("[data-chat-scroll]").scrollTop,
         held: window.__reuse.held.map(m => ({ action: m.action, streamId: m.params.streamId })),
       }), { suffix, start }));
@@ -419,12 +427,64 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
+    assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok((await page.locator("[data-chat-log]").textContent()).includes("Loaded answer b/11"));
     assert.ok(Math.abs(await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop) - expectedScrollB) <= 2);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("Stream switching paints a local tail first and cancels older batches on a new selection", { timeout: 30_000 }, async (t) => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(),
+      fixtureHistory: history("a"), assetOverrides });
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    const readout = await page.evaluate(() => {
+      const bridge = window.__fixtureBridge;
+      const original = bridge.postMessage.bind(bridge);
+      bridge.postMessage = message => {
+        if (["open-task", "task-history", "select-task"].includes(message.action)) return;
+        return original(message);
+      };
+      const seed = Array.from({ length: 40 }, (_, index) => ({
+        id: `staged-${index}`, role: "agent", text: `Staged message ${index}`,
+        provider: "codex", threadId: "thread-b", turnId: `staged-turn-${index}`,
+      }));
+      window.AgentHub.setMessages("stream-b", seed);
+      const tab = suffix => document.querySelector(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+      const list = document.querySelector("[data-chat-log]");
+      const count = () => list.querySelectorAll('[data-message-id^="staged-"]').length;
+      const start = performance.now();
+      tab("b").click();
+      return { immediate: count(), hasLatest: Boolean(list.querySelector('[data-message-id="staged-39"]')),
+        renderMs: performance.now() - start };
+    });
+    t.diagnostic(JSON.stringify(readout));
+    assert.ok(readout.immediate > 0 && readout.immediate < 40, "only the visible tail should precede the first frame");
+    assert.equal(readout.hasLatest, true);
+    await log.locator('[data-message-id="staged-0"]').waitFor();
+    assert.equal(await log.locator('[data-message-id^="staged-"]').count(), 40);
+    const switches = await page.evaluate(async () => {
+      const tab = suffix => document.querySelector(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+      const list = document.querySelector("[data-chat-log]");
+      tab("a").click();
+      window.AgentHub.patchMessage("stream-b", "staged-39", { text: "Updated offscreen" });
+      tab("b").click();
+      const latest = list.querySelector('[data-message-id="staged-39"]')?.textContent;
+      tab("a").click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      return { latest, leaked: Boolean(list.querySelector('[data-message-id^="staged-"]')),
+        current: list.dataset.messageOwnerKey };
+    });
+    assert.match(switches.latest ?? "", /Updated offscreen/u);
+    assert.deepEqual({ leaked: switches.leaked, current: switches.current }, { leaked: false, current: "stream-a" });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

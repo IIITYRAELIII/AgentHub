@@ -6109,6 +6109,89 @@ let activeChatId = null;
 let activeChatHistoryBinding = "";
 const INITIAL_MESSAGE_RENDER_LIMIT = 40;
 const MESSAGE_RENDER_PAGE_SIZE = 40;
+const RETAINED_CHAT_DOM_LIMIT = 2;
+const CHAT_SWITCH_RENDER_BATCH = 12;
+const retainedChatHistory = new Map();
+let renderedChatHistory = null;
+let chatHistoryRenderGeneration = 0;
+
+function chatHistoryRenderIdentity(task, limit) {
+  return {
+    taskId: task.id,
+    binding: chatBinding(task),
+    messages: state.messages.get(task.id),
+    diff: state.taskDiffs.get(task.id),
+    fileContext: JSON.stringify(currentFileLinkContext(task)),
+    limit,
+  };
+}
+
+function retainRenderedChatHistory() {
+  const view = renderedChatHistory;
+  if (!view || view.taskId !== chatLog.dataset.messageOwnerKey
+    || !view.messages || !chatLog.children.length || chatLog.children.length > INITIAL_MESSAGE_RENDER_LIMIT
+    || chatLog.querySelector("iframe, video, audio")) return;
+  const children = document.createDocumentFragment();
+  children.append(...chatLog.children);
+  retainedChatHistory.delete(view.taskId);
+  retainedChatHistory.set(view.taskId, { ...view, children });
+  if (retainedChatHistory.size > RETAINED_CHAT_DOM_LIMIT) {
+    retainedChatHistory.delete(retainedChatHistory.keys().next().value);
+  }
+}
+
+function restoreRenderedChatHistory(task, restoredScroll) {
+  const retained = retainedChatHistory.get(task.id);
+  if (!retained) return false;
+  retainedChatHistory.delete(task.id);
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const view = chatHistoryRenderIdentity(task, limit);
+  if (Object.keys(view).some(key => view[key] !== retained[key])) return false;
+  MessageView.claimKeyedChildrenOwner(chatLog, task.id);
+  chatLog.replaceChildren(retained.children);
+  renderedChatHistory = view;
+  renderHistoryLoader();
+  syncMessagePinActions();
+  scheduleUserMessageDisclosureSync();
+  if (!restoredScroll || restoredScroll.pinned) pinChatToBottom();
+  syncReadyEnds();
+  scheduleUnderfilledHistoryLoad();
+  return true;
+}
+
+function renderChatHistoryOnSwitch(task, restoredScroll) {
+  chatHistoryRenderGeneration++;
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId() || trace.newId();
+  if (retainedChatHistory.has(task.id) && trace.measure("ui-render", "messages-retained",
+    () => restoreRenderedChatHistory(task, restoredScroll), commandId,
+    restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return;
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const messages = state.messages.get(task.id);
+  const targetLimit = Math.min(limit, MessageView.conversationSurfaceMessages(messages ?? []).length);
+  if ((restoredScroll && !restoredScroll.pinned) || targetLimit <= CHAT_SWITCH_RENDER_BATCH) {
+    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    return;
+  }
+  let visible = CHAT_SWITCH_RENDER_BATCH;
+  renderMessages({ forceBottom: !restoredScroll, restoredScroll, tailLimit: visible }, commandId);
+  let generation = chatHistoryRenderGeneration;
+  const binding = activeChatHistoryBinding;
+  const expand = () => {
+    if (generation !== chatHistoryRenderGeneration || task.id !== state.selectedId
+      || binding !== activeChatHistoryBinding) return;
+    const added = Math.min(CHAT_SWITCH_RENDER_BATCH, targetLimit - visible);
+    visible += added;
+    // Keep an explicit anchor if the reader scrolled during the staged paint.
+    renderMessages({ preserveTop: true, prependedCount: added, tailLimit: visible >= targetLimit ? 0 : visible },
+      commandId);
+    generation = chatHistoryRenderGeneration;
+    if (visible < targetLimit) {
+      window.requestAnimationFrame(expand);
+    }
+  };
+  window.requestAnimationFrame(() => window.requestAnimationFrame(expand));
+}
 
 function messageCountLabel(count) {
   const value = Math.max(0, Number(count) || 0);
@@ -6362,6 +6445,9 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     if (activeChatId) clearPendingAnnotation(activeChatId);
     activeChatId = null;
     activeChatHistoryBinding = "";
+    renderedChatHistory = null;
+    retainedChatHistory.clear();
+    chatHistoryRenderGeneration++;
     renderedStreamChatDeckKey = "";
     streamChatColumns?.replaceChildren(chatPane);
     streamChatColumns.hidden = true;
@@ -6382,6 +6468,11 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
   if (taskChanged) {
     rememberChatPosition();
+    if (activeChatId === task.id && activeChatHistoryBinding !== historyBinding) {
+      retainedChatHistory.delete(task.id);
+      MessageView.claimKeyedChildrenOwner(chatLog, "");
+    } else retainRenderedChatHistory();
+    renderedChatHistory = null;
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
     const operation = pendingAnnotationOperations.get(activeChatId);
@@ -6416,7 +6507,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     restoredScroll = savedChatPosition(task);
-    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    renderChatHistoryOnSwitch(task, restoredScroll);
   }
   renderLive();
   // Both streams share the viewport. The restored offset can be clamped
@@ -7385,8 +7476,15 @@ function createRenderedMessage(spec) {
   ]);
 }
 
-function renderMessages(options = {}) {
-  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+function renderMessages(options = {}, commandId) {
+  chatHistoryRenderGeneration++;
+  renderedChatHistory = null;
+  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options), commandId);
+  const task = currentTask();
+  if (task && !options.tailLimit) {
+    const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    renderedChatHistory = chatHistoryRenderIdentity(task, limit);
+  }
   syncReadyEnds();
 }
 
@@ -7415,7 +7513,7 @@ function renderMessagesContent({
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
-  const incrementalPrepend = Number(prependedCount) > 0 && !tailLimit;
+  const incrementalPrepend = Number(prependedCount) > 0;
   const anchor = !exactNavigation && preserveTop && !stickToBottom && !incrementalPrepend
     ? captureChatAnchor()
     : null;
@@ -7526,7 +7624,7 @@ function renderMessagesContent({
     preserveDistance: true,
     newItemsCount: newTailMessages,
   }));
-  scheduleUnderfilledHistoryLoad();
+  if (!tailLimit) scheduleUnderfilledHistoryLoad();
 }
 
 function taskDiffSummary(text) {
@@ -13096,6 +13194,7 @@ const AgentHub = {
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
+    retainedChatHistory.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
     return true;
@@ -13199,6 +13298,7 @@ const AgentHub = {
     const list = state.messages.get(taskId) ?? [];
     const message = list.find((item) => item.id === messageId);
     if (!message) return;
+    retainedChatHistory.delete(taskId);
     Object.assign(message, patch);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
