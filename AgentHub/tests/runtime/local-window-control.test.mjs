@@ -4,10 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { listLocalBranches } from "../../src/runtime/local-window-branches.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { LocalWindowControl, observeLocalRuntime } from "../../src/runtime/local-window-control.mjs";
 import { LocalWindowBranchWait } from "../../src/runtime/local-window-branch-wait.mjs";
+import { upgradePanelAfterLocalLaunch } from "../../src/runtime/local-window-panel-upgrade.mjs";
 import { claimInstallerWaitCutover, installerCutoverOperation, installerCutoverSnapshot } from "../../src/application/installer-cutover.mjs";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 
@@ -53,6 +55,59 @@ test("a lost reply reads the original, without retiring or launching again", asy
   assert.equal((await controller.request(request)).operation.phase, "ready");
   assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, "ready");
   assert.deepEqual(effects, ["--local-window-retire", "--local-window-launch", "--local-window-parent"]);
+});
+
+test("late Ready after same-ID reconciliation upgrades the legacy panel", { skip: process.platform !== "win32" }, async t => {
+  const runtimeRoot = await root();
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  const pointer = path.join(runtimeRoot, "current.json");
+  const previous = "legacy";
+  const release = "local-branch-" + commit + "-1234567890abcdef";
+  for (const id of [previous, release]) {
+    const body = path.join(runtimeRoot, "releases", id);
+    await mkdir(body, { recursive: true });
+    const files = [{ path: "src/composition/local-window-web/panel-server.mjs" }];
+    if (id === release) files.push({ path: "src/composition/local-window-web/browser-entry.mjs" });
+    await writeFile(path.join(body, "runtime-manifest.json"),
+      JSON.stringify({ releaseId: id, publicationRevision: commit, files }));
+  }
+  const choose = id => writeFile(pointer, JSON.stringify({ current: id, localWindowRelease: previous }));
+  await choose(previous);
+  let state = { state: "stopped", release: previous };
+  const hostCalls = [];
+  const controller = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+    build: async () => ({ releaseId: release, commit }), install: ({ releaseId }) => choose(releaseId),
+    runHost: async (action, id) => {
+      hostCalls.push(action);
+      if (action === "--local-window-launch") {
+        await writeFile(path.join(directory, id + ".launched"), "666");
+        state = { state: "ready", pid: 50, release, commit, launch: id };
+        throw new Error("Lost launch reply");
+      }
+      assert.equal(action, "--local-window-parent");
+    },
+  });
+  const launch = await controller.request({ action: "launch-branch", id: original,
+    branch: { repository: runtimeRoot, ref: "refs/heads/dev", commit } });
+  assert.equal(launch.operation.phase, "unknown");
+  const effects = [];
+  const upgrade = upgradePanelAfterLocalLaunch({
+    runtimeRoot, releaseId: release, operationId: original,
+    retire: async request => { effects.push(request.operationId); }, openPanel: async () => { effects.push("open"); },
+  });
+  await delay(150);
+  assert.deepEqual(effects, []);
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, previous);
+  const reconcile = await controller.request({ action: "reconcile", id: original });
+  assert.equal(reconcile.operation.phase, "ready");
+  const timeout = new AbortController();
+  try {
+    assert.equal(await Promise.race([upgrade, delay(8_000, false, { signal: timeout.signal })]), true);
+  } finally { timeout.abort(); }
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, release);
+  assert.deepEqual(effects, [original, "open"]);
+  assert.deepEqual(hostCalls, ["--local-window-launch", "--local-window-parent"]);
 });
 
 for (const interrupted of [false, true]) {

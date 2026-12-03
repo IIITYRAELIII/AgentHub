@@ -159,7 +159,8 @@ export class MaintenanceOperationStore {
       updatedAt: input.updatedAt ?? input.createdAt ?? this.now(),
     });
     return this.#withDatabase((database) => {
-      const exclusive = operation.kind === "restart" && operation.streamId === "agent-hub-installer";
+      const exclusive = operation.kind === "restart" && operation.streamId === "agent-hub-installer"
+        && !maintenanceOperationIsTerminal(operation);
       if (exclusive) database.exec("BEGIN IMMEDIATE");
       try {
         const existing = operationFromRow(database.prepare(

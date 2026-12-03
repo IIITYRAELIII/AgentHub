@@ -25,6 +25,9 @@ changes. The native worker rechecks Ready, the original launch receipt and
 the current Hub Job, and joins the exact legacy panel process and wrapper.
 The stable Host then starts the independent panel selected by the new pin.
 This keeps the legacy command receipt available to the incoming panel.
+A lost launch reply can leave that receipt pending until the old panel
+reconciles the same ID. The Ready Hub observes the receipt without holding
+dispatch and takes the lock only after Ready is recorded.
 
 The local Server tab starts or reuses the same panel owner and grants a
 short-lived frame URL scoped to the authenticated page's exact origin. The
