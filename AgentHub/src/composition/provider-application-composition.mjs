@@ -236,6 +236,7 @@ export async function createProviderApplicationComposition({
       threadId,
     })?.streamId ?? null,
     importCodexAssistantAttachments: api.importCodexAssistantAttachments,
+    commandTrace: commandTraceService,
   });
 
   const completion = createRunCompletionComposition({
@@ -336,6 +337,7 @@ export async function createProviderApplicationComposition({
     persistManagedRunHistory: api.persistManagedRunHistory,
     readHistoryProjection: identity => runtimeData.taskSyncStore.historyTurn(identity),
     resolveCodexTerminalAttachments: codexObservability.resolveTerminalAttachments,
+    readCodexGeneratedImages: codexObservability.generatedImages.read,
     runtimeStateStore,
     commandTrace: commandTraceService,
   });
@@ -510,6 +512,8 @@ export async function createProviderApplicationComposition({
     runCoordinator: late.runCoordinator,
     turnTemporaryFiles: runtimeData.turnTemporaryFiles,
     commandTrace: commandTraceService,
+    observeCodexGeneratedImage: codexObservability.generatedImages.observe,
+    confirmCodexGeneratedImages: codexObservability.generatedImages.confirm,
     turnSpeechButtons: runtimeData.turnSpeechButtons,
     turnTokenUsage: codexObservability.turnTokenUsage,
     cancelledManagedClaudeTasks: runtimeData.cancelledManagedClaudeTasks,

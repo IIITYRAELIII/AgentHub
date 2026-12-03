@@ -26,6 +26,7 @@ import {
 import { interstreamMessageDetails } from "../../domain/interstream-message.mjs";
 import { latestTurnExchangeUser } from "../../domain/run-activity.mjs";
 import { codexParentThreadId } from "./codex-subagent-accounting.mjs";
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
@@ -662,17 +663,6 @@ function generatedImagePaths(entry) {
     .map((block) => String(block?.text ?? ""))
     .join("\n");
   return generatedImagePathsFromText(text);
-}
-
-function generatedImagePathIdentity(value) {
-  const candidate = String(value ?? "").trim();
-  if (!candidate) return "";
-  const normalized = /^(?:[A-Za-z]:[\\/]|\\\\)/u.test(candidate)
-    ? path.win32.normalize(candidate)
-    : path.normalize(candidate);
-  return /^[A-Za-z]:/u.test(normalized)
-    ? `${normalized[0].toLowerCase()}${normalized.slice(1)}`
-    : normalized;
 }
 
 function rememberCodexImagePaths(metadata, turnId, paths, type = "generated-path") {

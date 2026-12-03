@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
-import { copyFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { attachmentMetadataFromId } from "../../domain/attachment-files.mjs";
 import { pathInsideOrSame } from "../../infrastructure/filesystem/config.mjs";
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 
 const IMAGE_TYPES = new Map([
   [".png", "image/png"],
@@ -35,6 +36,39 @@ function privateFileName(prefix, source, extension) {
   return `${prefix}-${createHash("sha256").update(source).digest("hex")}${extension}`;
 }
 
+async function copyGeneratedImage(source, target) {
+  // History may start reading while the live item is being imported.
+  const pending = `${target}.${randomUUID()}.tmp`;
+  try {
+    await copyFile(source, pending);
+    await rename(pending, target);
+  } finally {
+    await rm(pending, { force: true }).catch(() => {});
+  }
+}
+
+function usableImage(info, maxBytes) {
+  return info?.isFile() && info.size > 0 && info.size <= maxBytes;
+}
+
+async function retainedGeneratedImage(root, key, extension, maxBytes) {
+  const drive = /^[a-z]:[\\/]/u.test(key);
+  const canonical = drive ? `${key[0].toUpperCase()}${key.slice(1)}` : key;
+  const name = privateFileName("codex-generated", canonical, extension);
+  const target = path.join(root, name);
+  const info = await stat(target).catch(() => null);
+  if (drive && !usableImage(info, maxBytes)) {
+    // Older imports used the incoming drive case in the stored attachment ID.
+    const previousName = privateFileName("codex-generated", key, extension);
+    const previousTarget = path.join(root, previousName);
+    const previousInfo = await stat(previousTarget).catch(() => null);
+    if (usableImage(previousInfo, maxBytes)) {
+      return { name: previousName, target: previousTarget, info: previousInfo };
+    }
+  }
+  return { name, target, info };
+}
+
 export function createCodexAssistantAttachmentImporter({
   attachmentRoot,
   temporaryRoot,
@@ -48,8 +82,9 @@ export function createCodexAssistantAttachmentImporter({
   const generatedRoot = path.resolve(generatedImageRoot);
   const allowedViewRoots = [...new Set(viewImageRoots.map((value) => path.resolve(value)))];
 
-  return async function importCodexAssistantAttachments(values) {
+  return async function importCodexAssistantAttachments(values, { onGeneratedImageReady } = {}) {
     const imported = [];
+    const generatedKeys = new Set();
     await mkdir(targetRoot, { recursive: true });
     for (const item of Array.isArray(values) ? values.slice(0, maxFiles) : []) {
       if (item?.type === "data") {
@@ -95,14 +130,26 @@ export function createCodexAssistantAttachmentImporter({
         continue;
       }
       if (!IMAGE_FILE.test(sourceName)) continue;
-      if (generated && !pathInsideOrSame(source, generatedRoot)) continue;
+      if (generated) {
+        if (!pathInsideOrSame(source, generatedRoot)) continue;
+        const key = generatedImagePathIdentity(source);
+        if (generatedKeys.has(key)) continue;
+        generatedKeys.add(key);
+        const sourceInfo = await stat(source).catch(() => null);
+        if (sourceInfo && !usableImage(sourceInfo, maxBytes)) continue;
+        if (sourceInfo) onGeneratedImageReady?.(sourceInfo.mtimeMs);
+        const { name, target, info } = await retainedGeneratedImage(targetRoot, key, extension, maxBytes);
+        if (sourceInfo && (!info?.isFile() || info.size !== sourceInfo.size)) await copyGeneratedImage(source, target);
+        imported.push(descriptor(name, extension, {
+          privateName: true, missing: !sourceInfo && !usableImage(info, maxBytes),
+        }));
+        continue;
+      }
       if (viewed && !allowedViewRoots.some((root) => pathInsideOrSame(source, root))) continue;
       if (clipboard && (!pathInsideOrSame(source, tempRoot) || !CLIPBOARD_FILE.test(sourceName))) continue;
 
-      const privateName = generated || viewed;
-      const name = generated
-        ? privateFileName("codex-generated", source, extension)
-        : displayed
+      const privateName = viewed;
+      const name = displayed
           ? privateFileName("codex-displayed", source, extension)
           : viewed
           ? privateFileName("codex-viewed", source, extension)
@@ -132,7 +179,9 @@ export function createCodexAssistantAttachmentImporter({
       } catch {
         // The first history read creates the private durable copy.
       }
-      if (!targetInfo?.isFile() || targetInfo.size !== sourceInfo.size) await copyFile(source, target);
+      if (!targetInfo?.isFile() || targetInfo.size !== sourceInfo.size) {
+        await copyFile(source, target);
+      }
       imported.push(descriptor(name, extension, { privateName }));
     }
     return imported;

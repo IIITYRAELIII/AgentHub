@@ -135,7 +135,7 @@ export class DesktopAttachmentService {
     return (Array.isArray(files) ? files : []).map(attachmentDescriptor).filter(Boolean);
   }
 
-  async importCodex(values) {
+  async importCodex(values, options) {
     if (typeof this.#assistantAttachmentImporterFactory !== "function") {
       throw new Error("Импорт вложений Codex не настроен");
     }
@@ -145,7 +145,7 @@ export class DesktopAttachmentService {
       attachmentRoot: this.#attachmentRoot,
       viewImageRoots: [os.homedir(), path.dirname(path.dirname(this.#attachmentRoot)), this.#projectRoot, ...this.#projectRoots],
     });
-    return this.#importer(values);
+    return this.#importer(values, options);
   }
 
   async pathById(value) {

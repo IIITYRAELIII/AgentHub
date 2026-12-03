@@ -46,6 +46,8 @@ export class CodexRunFinalizer {
     markRunCompleted,
     completeRun,
     resolveTerminalAttachments = async () => [],
+    readGeneratedImages = () => null,
+    repairTerminalAttachments,
     formatUsage = formatTurnTokenUsage,
     titleForAnswer = conciseTurnTitle,
     logger = console,
@@ -65,6 +67,8 @@ export class CodexRunFinalizer {
     this.markRunCompleted = markRunCompleted;
     this.completeRun = completeRun;
     this.resolveTerminalAttachments = resolveTerminalAttachments;
+    this.readGeneratedImages = readGeneratedImages;
+    this.repairTerminalAttachments = repairTerminalAttachments;
     this.formatUsage = formatUsage;
     this.titleForAnswer = titleForAnswer;
     this.logger = logger;
@@ -127,12 +131,29 @@ export class CodexRunFinalizer {
         metadata: { ...workerTrace.metadata, queueWaitMs, readMs, returnMs },
       });
     } : undefined;
-    const responseAttachments = await measureCodexTerminalPhase(
+    const lookupTrace = workerTrace && { ...workerTrace, stage: "codex-terminal-attachment-lookup" };
+    const onRolloutLookup = lookupTrace ? async (lookup) => {
+      const start = performance.now();
+      let outcome = "failed";
+      try {
+        const rolloutPath = await lookup();
+        outcome = rolloutPath ? "succeeded" : "unknown";
+        return rolloutPath;
+      } finally {
+        const elapsed = performance.now() - start;
+        if (outcome !== "succeeded" || elapsed >= 50) this.commandTrace.recordBestEffort({
+          ...lookupTrace, outcome, monotonicDurationMs: elapsed,
+        });
+      }
+    } : undefined;
+    const resolveAttachments = (foreground = true) => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
-        foreground: true, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
+        foreground, onRolloutTiming, onRolloutLookup, imageGenerationCount: tracker.imageGenerationCount,
       }),
     );
+    const generated = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
+    const responseAttachments = generated?.attachments ?? await resolveAttachments();
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,
@@ -254,6 +275,24 @@ export class CodexRunFinalizer {
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
     await measureRelease("terminal-admission-release", () => this.completeRun(run));
+    const expectedImages = generated && Math.max(generated.expectedCount, tracker.imageGenerationCount || 0,
+      run.generatedImageSources?.length || 0);
+    const needsRollout = generated && (!generated.complete || generated.expectedCount < expectedImages);
+    if (generated && (needsRollout || responseAttachments.length < expectedImages) && this.repairTerminalAttachments) {
+      // The exact native item owns the early import. An unfinished copy can
+      // enrich the same durable final without delaying text or admission.
+      void measureCodexTerminalPhase(this.commandTrace, run, completedTurnId, "codex-image-terminal-enrichment",
+        async () => {
+          const available = generated.finish ? await generated.finish() : responseAttachments;
+          const fallback = needsRollout || available.length < expectedImages ? await resolveAttachments(false) : [];
+          const attachments = [...new Map([...fallback, ...available]
+            .filter((attachment) => !attachment.missing).map((attachment) => [attachment.id, attachment])).values()];
+          if (attachments.length) await this.repairTerminalAttachments(identity, {
+            expectedCount: Math.max(expectedImages, attachments.length),
+            resolveAttachments: () => attachments,
+          });
+        }).catch(() => this.logger.warn?.("Cannot enrich Codex ImageGen attachments for the exact terminal"));
+    }
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);
