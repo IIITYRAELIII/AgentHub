@@ -1370,10 +1370,13 @@ from the canonical chat history. The page cursor includes older turns omitted
 to fit the transport budget. When newer requests would displace the known
 final, the first page can end at that exchange. Its actual bounds are returned,
 and the post-paint refresh loads newer turns. Selection, identity, exact final revision and
-freshness guards still apply. The cold page renders already committed history.
+freshness guards still apply. First and subsequent latest-page reads render
+already committed history while missing-turn recovery is pending.
 When recovery is deferred, older-page requests use the refreshed cursor;
 recovery can insert a missing turn before the provisional one. The existing
-post-paint refresh retains the reading position. See ADR-HUB-536 and ADR-HUB-619.
+post-paint refresh retains the reading position. After the durable recovery,
+only a fresh read matching the active Thread may replace that provisional page.
+See ADR-HUB-536 and ADR-HUB-619.
 The same rendered-final and durable read-cursor owner clears Ready on both
 tabs and activity cards. See ADR-HUB-427 and ADR-HUB-517.
 ## Task attachment and retired Spark actions (ADR-HUB-434)

@@ -3,8 +3,11 @@
 Status proposed.
 
 Selecting a cold chat reads the committed, indexed history page first. The
-existing post-paint refresh owns missing-terminal discovery and durable
-identity repair. The browser uses its refreshed cursor for older paging
+existing post-paint refresh starts missing-terminal discovery and durable
+identity repair through the existing owner. Later latest-page reads still
+return committed rows while that recovery runs. A separate bounded wait
+observes the completion for the selected Thread, then the ordinary page
+readback uses the settled cursor for older paging
 because a replay may insert a turn before the first page. The reading anchor,
 existing identity fences, and exact citation validation still apply.
 

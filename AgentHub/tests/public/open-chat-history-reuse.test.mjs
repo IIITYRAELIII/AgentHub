@@ -103,6 +103,8 @@ test("cold history replaces provisional order and cursor after terminal recovery
   const commands = [];
   let release;
   let canonicalStart;
+  let writerCommitted = false;
+  const waiterStarted = Promise.withResolvers();
   const writerHeld = new Promise(resolve => { release = resolve; });
   const complete = Array.from({ length: 41 }, (_, i) => ({
     id: `b-${i}`, completed: true, terminalRevision: 1, messages: [
@@ -118,17 +120,24 @@ test("cold history replaces provisional order and cursor after terminal recovery
       const { action, params } = route.request().postDataJSON();
       if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
       commands.push(params);
-      if (!params.coldHistory && params.before == null) await writerHeld;
-      const turns = params.coldHistory ? complete.filter(turn => turn.id !== "b-20") : complete;
+      if (params.waitForHistoryRecovery) {
+        waiterStarted.resolve();
+        await writerHeld;
+        return route.fulfill({ json: { ok: true, result: {
+          provider: "codex", threadId: "thread-b", streamId: "stream-b", recoveryPending: false,
+        } } });
+      }
+      const provisional = !writerCommitted && params.before == null;
+      const turns = provisional ? complete.filter(turn => turn.id !== "b-20") : complete;
       const end = params.before ?? turns.length;
       const start = Math.max(0, end - params.limit);
       const result = fitTaskHistoryPayload({
         provider: "codex", threadId: "thread-b", streamId: "stream-b", start, end,
         total: turns.length, messageTotal: turns.length, nextBefore: start || null,
-        version: params.coldHistory ? "provisional-b" : `canonical-b-${end}`,
-        ...(params.coldHistory ? { recoveryDeferred: true } : {}), items: turns.slice(start, end),
+        version: provisional ? "provisional-b" : `canonical-b-${end}`,
+        ...(provisional ? { recoveryDeferred: true } : {}), items: turns.slice(start, end),
       }, { maxBytes: 3_500_000, preferCompleteTail: params.coldHistory === true, includeTruncationProof: true });
-      if (!params.coldHistory && params.before == null) {
+      if (!provisional && params.before == null) {
         assert.equal(result.transportTruncated, true);
         assert.equal(result.end, 41);
         canonicalStart = result.start;
@@ -146,6 +155,7 @@ test("cold history replaces provisional order and cursor after terminal recovery
     await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
     const log = page.locator("[data-chat-log]");
     await log.locator('[data-turn-id="b-40"]').first().waitFor();
+    await waiterStarted.promise;
     const ids = () => page.evaluate(() => window.__clientProjectionFixture.messages["stream-b"].map(m => m.turnId));
     assert.deepEqual(await ids(), complete.filter(turn => turn.id !== "b-20").slice(-30).map(turn => turn.id));
     const readRetainedAnswer = () => page.evaluate(() => {
@@ -163,6 +173,7 @@ test("cold history replaces provisional order and cursor after terminal recovery
     const control = page.locator("[data-history-load]");
     await control.click();
     assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
+    writerCommitted = true;
     release();
     await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
     assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [canonicalStart, 10],
@@ -172,6 +183,7 @@ test("cold history replaces provisional order and cursor after terminal recovery
       "the existing hash proof preserves a fully loaded answer across shortened history");
     const first = commands.find(params => params.coldHistory);
     assert.ok(commands.some(params => params.refreshSource && params.clientTraceId === first.clientTraceId));
+    assert.ok(commands.some(params => params.recoveryReadback && params.clientTraceId === first.clientTraceId));
     assert.deepEqual(errors, []);
   } finally {
     release();
@@ -243,6 +255,62 @@ test("DashBot replaces the provisional cursor after importing older turns", { ti
   } finally {
     ready.resolve();
     await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
+test("a late history recovery cannot repaint the newly selected Thread", { timeout: 20_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const writer = Promise.withResolvers();
+  const waiterStarted = Promise.withResolvers();
+  const waiterFinished = Promise.withResolvers();
+  const requests = [];
+  let committed = false;
+  const restored = history("b", 2);
+  const provisional = { ...restored, version: "b-before-recovery", recoveryDeferred: true,
+    items: restored.items.filter(turn => turn.id !== "turn-b-4") };
+  Object.assign(provisional, { end: 11, total: 11, messageTotal: 22 });
+  try {
+    const errors = await openClientEventFixture(page, {
+      surface: "web", localWeb: true, fixtureHistory: history("a"), assetOverrides,
+    });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      requests.push(params);
+      if (!params.waitForHistoryRecovery) return route.fulfill({ json: {
+        ok: true, result: committed ? restored : provisional,
+      } });
+      waiterStarted.resolve();
+      await writer.promise;
+      try {
+        await route.fulfill({ json: { ok: true, result: {
+          provider: "codex", threadId: "thread-b", streamId: "stream-b", recoveryPending: false,
+        } } });
+      } finally {
+        waiterFinished.resolve();
+      }
+    });
+    const tab = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+    const log = page.locator("[data-chat-log]");
+    await tab("b").click();
+    await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
+    await waiterStarted.promise;
+    await tab("a").click();
+    await log.locator('[data-turn-id="turn-a-11"]').first().waitFor();
+    committed = true;
+    writer.resolve();
+    await waiterFinished.promise;
+    assert.equal(await log.locator('[data-turn-id="turn-b-4"]').count(), 0);
+    assert.equal(requests.filter(params => params.recoveryReadback).length, 0);
+    await tab("b").click();
+    await log.locator('[data-turn-id="turn-b-4"][data-role="agent"]').waitFor();
+    assert.equal(await log.locator('[data-turn-id="turn-b-4"][data-role="agent"]').count(), 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    writer.resolve();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
     await browser.close();
   }
 });

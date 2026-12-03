@@ -920,8 +920,11 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
-The first cold page reads committed rows and defers both missing-turn and
-terminal-identity recovery to the existing post-paint history request. A full
+The first cold page and subsequent latest-page requests read committed rows
+without awaiting missing-turn or terminal-identity recovery. The existing
+post-paint refresh starts the bounded recovery through its existing SQLite
+owner. A waiter for the current Thread is independent of page reads and
+triggers one readback after that owner finishes. A full
 retained window excludes journal turns proven older than the retained range
 from repeated bulk recovery. Exact lookup can still address those turns.
 The opening trace ID joins the candidate search, terminal read, replay and
@@ -929,8 +932,8 @@ SQLite writer timings to the first paint. See ADR-HUB-619.
 The history trace records one SQLite repair outcome under the original request
 ID for each page mutation. It separates time before
 dequeue, execution, persistence attempts and SQLite contention. The enclosing
-history repair span still measures the user-visible wait; these intervals are
-nested and must not be added to it.
+history repair span is background work for latest-page requests. The read and
+paint timings measure user-visible wait independently of recovery execution.
 
 Runtime durability saves coalesce pending requests before snapshot capture while
 preserving each caller's persistence fence. After the durable command ledger has

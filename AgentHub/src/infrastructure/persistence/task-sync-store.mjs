@@ -3163,21 +3163,25 @@ export class LocalTaskSyncStore {
     };
   }
 
-  async readHistoryPage(references, { deferRecovery = false, ...options } = {}) {
+  async readHistoryPage(references, { deferRecovery = false, reportRecovery = false, ...options } = {}) {
     const { timing } = options;
     const read = () => this.historyPage(references, options);
     const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
-    if (deferRecovery) return { ...readPage(), recoveryDeferred: true };
+    const needsIdentityRecovery = ({ turn }) => turn.completed === true && turn.active !== true
+      && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION;
+    if (deferRecovery) {
+      const page = readPage();
+      return !reportRecovery || page.items.some(needsIdentityRecovery)
+        ? { ...page, recoveryDeferred: true } : page;
+    }
     const database = this.#database;
     const readChanges = database?.prepare(
       "SELECT total_changes() AS local_changes, data_version AS external_version FROM pragma_data_version",
     );
     const before = readChanges?.get();
     const page = readPage();
-    const candidates = page.items.filter(({ turn }) => (
-      turn.completed === true && turn.active !== true
-      && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION
-    )).map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
+    const candidates = page.items.filter(needsIdentityRecovery)
+      .map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
     if (!candidates.length) return page;
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates, timing)

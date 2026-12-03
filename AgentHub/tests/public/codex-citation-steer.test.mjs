@@ -5,6 +5,7 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { readCodexAnnotationSourceInWorker, readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
@@ -466,7 +467,7 @@ test("a cold saved native final opens its proven retained body and verifies each
   }
 });
 
-test("a journal-only turn returns to chat and its saved rollout citation opens the native final", { timeout: 30_000 }, async () => {
+test("a journal-only turn returns to chat and its saved rollout citation opens the native final", { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-citation-missing-turn-"));
   const filePath = path.join(directory, "tasks.json");
   const journal = new JournalDatabase(path.join(directory, "journal.sqlite"));
@@ -532,6 +533,7 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
         selection: { activeProvider: () => owner.provider, threadId: () => owner.threadId, chatId: () => 42 },
         catalog: { entries: () => [owner] },
         historyReader: { readPage: projection.readHistoryPage, readTurn: projection.readExactHistoryTurn,
+          waitForRecovery: projection.waitForHistoryRecovery,
           read: () => ({ history: store.history(owner) }),
           readCodexAnnotationSource: key => readCodexAnnotationSourceInWorker(rollout, key) },
         runs: { forTask: () => null },
@@ -546,12 +548,50 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
       measure: async (stage, operation) => { stages.push(stage); return operation(); },
       sqliteMutation: stage => metrics => { stages.push({ stage, ...metrics }); },
     };
-    const cold = await api({ ...owner, limit: 1, coldHistory: true }, { historyTiming });
-    assert.equal(cold.recoveryDeferred, true);
-    assert.deepEqual(cold.items.map(turn => turn.id), [quoteTurn.id]);
-    assert.equal(store.historyTurn(original), null);
-    assert.ok(!stages.includes("history-missing-turn-candidates"));
-    const pageData = await api({ ...owner, limit: 1 }, { historyTiming });
+    const writerLock = new DatabaseSync(path.join(directory, "journal.sqlite"));
+    writerLock.exec("BEGIN IMMEDIATE");
+    const predecessor = store.recordCatalog([{ ...owner, title: "Catalog update ahead of recovery" }]);
+    const writerReleased = Promise.withResolvers();
+    let lockHeld = true;
+    const releaseWriter = () => {
+      if (!lockHeld) return;
+      writerLock.exec("ROLLBACK");
+      writerLock.close();
+      lockHeld = false;
+      writerReleased.resolve();
+    };
+    const automaticRelease = setTimeout(releaseWriter, 750);
+    const read = async (label, options) => {
+      const start = performance.now();
+      const page = await api({ ...owner, limit: 1, ...options }, { historyTiming });
+      t.diagnostic(`${label}: ${(performance.now() - start).toFixed(1)} ms, writerHeld=${lockHeld}, total=${page.total}`);
+      return { page, lockHeld };
+    };
+    try {
+      const cold = await read("cold", { coldHistory: true });
+      assert.equal(cold.lockHeld, true);
+      assert.equal(cold.page.recoveryDeferred, true);
+      assert.deepEqual(cold.page.items.map(turn => turn.id), [quoteTurn.id]);
+      assert.ok(!stages.includes("history-missing-turn-candidates"));
+      for (const { page: provisional, lockHeld: held } of await Promise.all([
+        read("ordinary"), read("repeat ordinary"),
+      ])) {
+        assert.equal(held, true);
+        assert.equal(provisional.recoveryDeferred, true);
+        assert.equal(provisional.total, 1);
+        assert.equal(provisional.items[0].id, quoteTurn.id);
+        assert.equal(store.historyTurn(original), null);
+      }
+      assert.equal(stages.filter(stage => stage === "history-missing-turn-replay").length, 1);
+      await writerReleased.promise;
+    } finally {
+      clearTimeout(automaticRelease);
+      releaseWriter();
+      await predecessor;
+    }
+    const recovery = await api({ ...owner, waitForHistoryRecovery: true }, { historyTiming });
+    assert.equal(recovery.recoveryPending, false);
+    const pageData = await api({ ...owner, limit: 1, recoveryReadback: true }, { historyTiming });
     assert.equal(pageData.recoveryDeferred, undefined);
     for (const stage of ["history-missing-turn-candidates", "history-missing-turn-replay", "history-missing-turn-terminal-read"]) {
       assert.ok(stages.includes(stage), stage);
@@ -559,6 +599,7 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
     const writer = stages.find(entry => entry.stage === "history-missing-turn-replay-sqlite");
     assert.equal(writer?.outcome, "ok");
     assert.ok(Number.isFinite(writer.queueWaitMs));
+    t.diagnostic(`replay SQLite: queueWait=${writer.queueWaitMs.toFixed(1)} ms, execution=${writer.executionMs.toFixed(1)} ms`);
     assert.equal(pageData.items[0].id, quoteTurn.id);
     assert.equal(pageData.total, 2);
     const previous = await api({ ...owner, limit: 1, before: pageData.nextBefore });
@@ -570,7 +611,7 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
     store = new LocalTaskSyncStore({ filePath });
     await store.load();
     api = createApi();
-    const full = await api({ ...owner, limit: 10 });
+    const full = await api({ ...owner, limit: 10, recoveryReadback: true });
     assert.deepEqual(full.items.map(turn => turn.id), [sourceTurn, quoteTurn.id]);
     assert.equal((await api({ ...owner, annotationSource: source })).annotationSource.itemId, rolloutItem);
 

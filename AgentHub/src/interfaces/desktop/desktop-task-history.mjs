@@ -419,6 +419,8 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
 
 export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
   const recovering = new Map();
+  const recoveringPages = new Map();
+  const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
   const recover = (identity, timing) => {
     const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
     if (recovering.has(key)) return recovering.get(key);
@@ -439,21 +441,49 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
       // An ambiguous retained turn must still fail closed.
       return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
     },
-    async readHistoryPage(references, { exactFocus = false, ...options } = {}) {
+    async waitForHistoryRecovery(references) {
+      const key = pageKey(references);
+      const operation = recoveringPages.get(key);
+      if (!operation) return false;
+      let timeout;
+      try {
+        await Promise.race([operation, new Promise(resolve => { timeout = setTimeout(resolve, 20_000); })]);
+        return recoveringPages.has(key);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    async readHistoryPage(references, { exactFocus = false, recoveryReadback = false, ...options } = {}) {
       const { timing } = options;
-      // The first paint reads committed rows only. Its provisional cursor is
-      // replaced by the ordinary post-paint read before older-page navigation.
-      if (!options.deferRecovery && options.before == null && !exactFocus) {
-        const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
-          maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
-        });
-        const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+      if (options.deferRecovery || options.before != null || exactFocus) {
+        return taskSyncStore.readHistoryPage(references, options);
+      }
+      const key = pageKey(references);
+      const page = await taskSyncStore.readHistoryPage(references, {
+        ...options, deferRecovery: true, reportRecovery: true,
+      });
+      if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
+      if (recoveryReadback) {
+        // The waiter observed completion. Do not retry failed or ineligible
+        // legacy candidates during its canonical, read-only follow-up.
+        const { recoveryDeferred, ...committed } = page;
+        return committed;
+      }
+      const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+        maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+      });
+      const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+      if (!candidates.length && !page.recoveryDeferred) return page;
+      const operation = Promise.resolve().then(async () => {
         for (const identity of candidates) {
           if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing));
           else await recover(identity);
         }
-      }
-      return taskSyncStore.readHistoryPage(references, options);
+        await taskSyncStore.readHistoryPage(references, options);
+      }).catch(error => warn("Cannot recover history page identities", error?.code ?? error?.name))
+        .finally(() => recoveringPages.delete(key));
+      recoveringPages.set(key, operation);
+      return { ...page, recoveryDeferred: true };
     },
   };
 }
@@ -695,7 +725,8 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    if (!params.visualization && !params.annotationSource && !params.activityPage && !context?.addressedFirstPaint) scheduleCatalogRefresh();
+    if (!params.visualization && !params.annotationSource && !params.activityPage
+      && !context?.addressedFirstPaint && !params.waitForHistoryRecovery) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
@@ -732,6 +763,12 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: binding.taskTitle,
       chatId: binding.chatId,
     })) : [binding];
+    if (params.waitForHistoryRecovery === true) {
+      const current = provider === binding.provider && selectedThreadId === binding.threadId;
+      const wait = () => historyReader.waitForRecovery?.(threadBindings);
+      return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId,
+        recoveryPending: current && await measure("history-recovery-wait", wait) === true };
+    }
     if (params.annotationSource) {
       const source = normalizedResponseAnnotationSource(params.annotationSource);
       if (!source || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0
@@ -974,6 +1011,7 @@ export function createDesktopTaskHistoryFactory({
         timing,
         before: params.before,
         limit,
+        ...(params.recoveryReadback === true ? { recoveryReadback: true } : {}),
         ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
         ...(completedOnly ? { completedOnly: true } : {}),
@@ -1575,6 +1613,7 @@ export function createDesktopTaskHistoryFactory({
         threadId: binding.threadId,
         notModified: true,
         version,
+        ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
         ...refreshOutcome,
       };
     }
