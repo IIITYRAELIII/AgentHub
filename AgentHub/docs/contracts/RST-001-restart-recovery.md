@@ -33,12 +33,16 @@ does not validate the candidate for publication. A selected branch is recorded i
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
 
+The standalone and embedded panel render the same two control groups: Hub
+management and branch launch. Feedback and reconciliation for those actions
+remain in the corresponding group. See ADR-HUB-643-two-control-groups.
+
 ## Manual lock recovery (ADR-HUB-599)
 
-The local emergency panel reads lock evidence independently of the server.
+The authenticated local lock API reads evidence independently of the server.
 An unavailable Desktop IPC connection makes live state unknown. Durable task
 rows and on-disk lease observations remain available through their own readers.
-The panel uses its existing loopback Origin and session token, then uses
+The API uses the existing loopback Origin and session token, then uses
 authenticated Desktop IPC for actions that belong to a live Hub.
 
 Manual retirement of an interprocess lock requires the observed native file

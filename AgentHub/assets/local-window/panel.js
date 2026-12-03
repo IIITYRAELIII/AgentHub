@@ -22,7 +22,7 @@ let status = { state: "unknown" };
 let pending = false;
 let reading = false;
 let loadingBranches = false;
-let localError = "";
+let commandError = null;
 let branchWarning = "";
 
 async function call(url, options) {
@@ -48,6 +48,33 @@ function selectedBranch() {
   return branchList.value === "" ? null : branches[Number(branchList.value)];
 }
 
+function showMessage(id, message) {
+  const element = byId(id);
+  if (element.textContent !== message) element.textContent = message;
+  element.hidden = !message;
+}
+
+function isBranchLaunch(action) {
+  return action === "launch-branch" || action === "launch-branch-after-turns";
+}
+
+function renderCommandFeedback(operation, unsettled) {
+  const action = commandError?.action ?? operation?.action;
+  const originalAction = action === "reconcile" ? status.operation?.action : action;
+  const target = byId(isBranchLaunch(originalAction) ? "branch-feedback" : "runtime-feedback");
+  const feedback = byId("command-feedback");
+  if (feedback.parentElement !== target) target.append(feedback);
+  const count = operation?.phase === "waiting" && operation.activeCount > 0 ? ` (${operation.activeCount})` : "";
+  const progress = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}${count}` : "";
+  const error = commandError?.message || status.error || operation?.error || "";
+  const reconcile = byId("reconcile");
+  feedback.hidden = !progress && !error;
+  showMessage("operation", progress);
+  showMessage("error", error);
+  reconcile.hidden = !unsettled || !!status.active;
+  reconcile.disabled = pending;
+}
+
 function render() {
   const operation = status.active ?? status.operation;
   const unsettled = Boolean(operation && !settled.has(operation.phase));
@@ -58,27 +85,20 @@ function render() {
   byId("state").dataset.state = status.state;
   byId("release").textContent = status.release ?? "—";
   byId("commit").textContent = status.commit ?? "—";
-  const count = operation?.phase === "waiting" && operation.activeCount > 0 ? ` (${operation.activeCount})` : "";
-  byId("operation").textContent = operation ? `${actions[operation.action] ?? "Команда"} · ${phases[operation.phase] ?? operation.phase}${count}` : "Операций пока нет.";
-  const message = localError || status.error || operation?.error || branchWarning;
-  byId("error").textContent = message;
-  byId("error").hidden = !message;
+  renderCommandFeedback(operation, unsettled);
   byId("restart").disabled = !canLaunch;
   byId("stop").disabled = !canLaunch || status.state === "stopped";
   byId("launch").disabled = !canLaunch || !chosen;
   byId("launch-after-turns").disabled = !canLaunch || !chosen || status.state === "running";
   byId("selection").textContent = chosen ? chosen.commit : "";
-  const notice = byId("prerelease-notice");
   let preparedMessage = "";
   if (chosen?.kind === "manual-pre-release" && chosen.preparedCommit !== chosen.commit) {
     preparedMessage = chosen.preparedCommit
       ? "Подготовленный канал указывает на " + chosen.preparedCommit.slice(0, 12) + ". Будет запущен выбранный коммит, указанный выше."
       : "Для этого коммита нет подготовленной контрольной точки. Будет запущен коммит, указанный выше.";
   }
-  if (notice.textContent !== preparedMessage) notice.textContent = preparedMessage;
-  notice.hidden = !preparedMessage;
-  byId("reconcile").hidden = !unsettled || !!status.active;
-  byId("reconcile").disabled = pending;
+  showMessage("prerelease-notice", preparedMessage);
+  showMessage("branch-warning", branchWarning);
   byId("branches").disabled = loadingBranches;
   branchList.disabled = loadingBranches || !branches.length;
 }
@@ -95,7 +115,6 @@ async function loadBranches() {
   if (loadingBranches) return;
   const previous = selectedBranch();
   loadingBranches = true;
-  localError = "";
   branchWarning = "";
   render();
   try {
@@ -113,22 +132,22 @@ async function loadBranches() {
   } catch (error) {
     branches = [];
     branchList.replaceChildren(new Option("Список веток недоступен", ""));
-    localError = error.message;
+    branchWarning = error.message;
   } finally { loadingBranches = false; render(); }
 }
 
 async function submit(action) {
   if (pending) return;
   const id = action === "reconcile" ? status.operation?.id : crypto.randomUUID();
-  const branchLaunch = action === "launch-branch" || action === "launch-branch-after-turns";
+  const branchLaunch = isBranchLaunch(action);
   const branch = branchLaunch ? selectedBranch() : undefined;
   if (!id || (branchLaunch && !branch)) return;
-  localError = "";
+  commandError = null;
   pending = true;
   render();
   try {
     await call("/api/command", { method: "POST", headers: { "Content-Type": "application/json", "X-Panel-Token": token }, body: JSON.stringify({ action, id, branch }) });
-  } catch (error) { localError = error.message; }
+  } catch (error) { commandError = { action, message: error.message }; }
   finally { await refresh(); pending = false; render(); }
 }
 

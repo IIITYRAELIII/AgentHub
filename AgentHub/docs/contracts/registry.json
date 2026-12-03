@@ -240,6 +240,8 @@
       "document": "RST-001-restart-recovery.md",
       "paths": [
         "docs/decisions/ADR-HUB-643-local-browser-entry.md",
+        "docs/decisions/ADR-HUB-643-two-control-groups.md",
+        "assets/local-window/panel.*",
         "src/composition/local-window-web/**",
         "src/infrastructure/network/loopback-web-access.mjs",
         "tests/runtime/manual-lock-control.test.mjs",

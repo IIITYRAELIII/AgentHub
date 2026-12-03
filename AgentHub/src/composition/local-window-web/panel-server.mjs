@@ -29,7 +29,6 @@ const terminal = new Set(["ready", "stopped", "failed", "superseded", "interrupt
 const assets = new Map(await Promise.all([
   ["/", "local-window/panel.html", "text/html; charset=utf-8"],
   ["/panel.js", "local-window/panel.js", "text/javascript; charset=utf-8"],
-  ["/manual-locks.js", "local-window/manual-locks.js", "text/javascript; charset=utf-8"],
   ["/panel.css", "local-window/panel.css", "text/css; charset=utf-8"],
   ["/agent-hub-mark.png", "web-app/agent-hub-mark.png", "image/png"],
 ].map(async ([url, filename, type]) => {
