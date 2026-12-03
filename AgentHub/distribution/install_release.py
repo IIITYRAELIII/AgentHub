@@ -1195,39 +1195,43 @@ def descendant_birth_matches(parent, child):
         return False
 
 
-def independent_panel(root, host, rows):
+def retain_independent_panel(root, host, rows):
     # RuntimeHost enters this mode before Hub startup, breaks away from any
     # inherited Job, and waits for one Node child in the installed panel release.
     host_pid = int(host["ProcessId"])
     children = [row for row in rows.values()
                 if int(row["ParentProcessId"]) == host_pid and descendant_birth_matches(host, row)]
     if len(children) != 1:
-        return False
+        return None
     child = children[0]
     entry = node_entrypoint(child)
     if not entry or not entry.is_absolute():
-        return False
+        return None
     try:
         relative = entry.resolve().relative_to(root/"releases")
     except ValueError:
-        return False
+        return None
     if len(relative.parts) != len(PANEL_NODE_ENTRY.parts) + 1 or Path(*relative.parts[1:]) != PANEL_NODE_ENTRY:
-        return False
+        return None
 
     _, _, kernel = native_api()
     handles = []
+    identities = []
     try:
         for row in (host, child):
             handle = kernel.OpenProcess(0x1000 | 0x100000, False, int(row["ProcessId"]))
             if not handle:
-                return False
+                return None
             handles.append(handle)
             identity = process_identity(handle)
             if (int(identity["created"])//10 != int(row["Created"])//10
                     or Path(identity["image"]) != Path(row["ExecutablePath"]).resolve()
                     or not outside_jobs(handle)):
-                return False
-        return process_parent(handles[1]) == host_pid and not any(map(process_exited, handles))
+                return None
+            identities.append(identity)
+        if process_parent(handles[1]) != host_pid or any(map(process_exited, handles)):
+            return None
+        return handles.pop(0), identities[0], (int(child["ProcessId"]), identities[1])
     finally:
         for handle in handles:
             kernel.CloseHandle(handle)
@@ -1328,6 +1332,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
     retained = scope.setdefault("handles",{}) if scope is not None else {}
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
+    panel_proofs = {}
     started = time.monotonic(); deadline = started + 45
     metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0,
                    nativeStopAttempted=False)
@@ -1348,16 +1353,32 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     same_pid = expected_host is not None and pid == expected_host["pid"]
                     if same_pid and int(row["Created"])//10 != int(expected_host["created"])//10:
                         raise RetirementScopeChanged("Selected native Host changed before retirement")
+                    previous_panel = panel_proofs.get(pid)
+                    if previous_panel and process_exited(previous_panel[0]):
+                        # The retained native object, not absence from WMI,
+                        # allows a stale row for a closed panel to be ignored.
+                        k.CloseHandle(previous_panel[0])
+                        del panel_proofs[pid]
+                        if int(row["Created"])//10 == int(previous_panel[1]["created"])//10:
+                            panels.add(pid)
+                            continue
+                        previous_panel = None
                     args = command_arguments(row["CommandLine"]) if row.get("CommandLine") else []
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     raise RetirementScopeChanged("Native Host identity is unavailable") from error
                 if args[1:] in (["--local-window-web"], ["--local-window"]):
                     try:
-                        confirmed_panel = not same_pid and independent_panel(root, row, rows)
+                        proof = None if same_pid else retain_independent_panel(root, row, rows)
                     except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
                         raise RetirementScopeChanged("Independent native panel ownership is unproved") from error
-                    if not confirmed_panel:
+                    if proof is None:
                         raise RetirementScopeChanged("Independent native panel ownership is unproved")
+                    if previous_panel:
+                        k.CloseHandle(proof[0])
+                        if proof[1:] != previous_panel[1:]:
+                            raise RetirementScopeChanged("Independent native panel identity changed")
+                    else:
+                        panel_proofs[pid] = proof
                     panels.add(pid)
                     continue
                 if expected_host is not None and not same_pid:
@@ -1365,6 +1386,14 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                 hosts.add(pid)
             if len(hosts) > 1:
                 raise RetirementScopeChanged("Multiple native Hosts match the selected installation")
+            for pid, (handle, _, _) in panel_proofs.items():
+                if pid not in panels:
+                    try:
+                        exited = process_exited(handle)
+                    except OSError as error:
+                        raise RetirementScopeChanged("Independent native panel exit is unproved") from error
+                    if not exited:
+                        raise RetirementScopeChanged("Independent native panel disappeared from process discovery")
             return rows, panels
         finally:
             metrics["snapshotCalls"] += 1
@@ -1534,6 +1563,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
         emit("failed")
         raise
     finally:
+        for handle, _, _ in panel_proofs.values(): k.CloseHandle(handle)
         if scope is None:
             for handle, _ in retained.values(): k.CloseHandle(handle)
 

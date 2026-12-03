@@ -671,7 +671,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
 
         for scenario in ("panel", "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
                          "missing-child", "lost-evidence", "unreadable-owner", "changed-birth", "wrong-parent",
-                         "in-job", "reused-selected-pid"):
+                         "in-job", "reused-selected-pid", "missing-panel-fresh", "missing-image-fresh",
+                         "new-panel-child-fresh", "closed-panel-fresh", "closed-panel-stale-row"):
             with self.subTest(scenario=scenario):
                 hub = row(101, 0, host_image)
                 hub_node = row(102, 101, node_image, root/"agent-hub-main.mjs")
@@ -693,14 +694,30 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 if scenario == "reused-selected-pid":
                     expected = dict(pid=103, created="50")
                 live = set(rows)
-                killed, traces = [], []
+                killed, traces, effects = [], [], []
                 snapshot_count = 0
 
                 def snapshot():
                     nonlocal snapshot_count
                     snapshot_count += 1
-                    return [rows[pid] for pid in live if not (
-                        scenario == "lost-evidence" and snapshot_count > 1 and pid == 104)]
+                    if snapshot_count == 2:
+                        if scenario in ("closed-panel-fresh", "closed-panel-stale-row"):
+                            live.difference_update({103, 104, 105})
+                            if scenario == "closed-panel-stale-row":
+                                return [rows[pid] for pid in live] + [panel]
+                        if scenario == "new-panel-child-fresh":
+                            rows[107] = row(107, 103, node_image, entry)
+                            live.remove(104)
+                            live.add(107)
+                    observed = {pid: rows[pid] for pid in live}
+                    if snapshot_count > 1:
+                        if scenario == "lost-evidence":
+                            observed.pop(104, None)
+                        elif scenario == "missing-panel-fresh":
+                            observed.pop(103, None)
+                        elif scenario == "missing-image-fresh":
+                            observed[103] = dict(panel, ExecutablePath=None)
+                    return list(observed.values())
 
                 def identity(pid):
                     observed = rows[pid]
@@ -725,15 +742,20 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         patch.object(installer, "process_parent", side_effect=lambda pid: (
                             101 if scenario == "wrong-parent" and pid == 104 else rows[pid]["ParentProcessId"])), \
                         patch.object(installer, "outside_jobs", side_effect=lambda pid: scenario != "in-job" or pid != 103):
-                    if scenario in ("panel", "legacy-panel-switch"):
-                        retired = installer.stop_selected(root, expected_host=expected, trace=traces.append)
+                    before_effect = lambda: effects.append(True)
+                    if scenario in ("panel", "legacy-panel-switch", "closed-panel-fresh", "closed-panel-stale-row"):
+                        retired = installer.stop_selected(root, expected_host=expected, trace=traces.append,
+                                                          before_effect=before_effect)
                         self.assertEqual([item["pid"] for item in retired], [102, 101])
-                        self.assertEqual(live, {103, 104, 105})
+                        self.assertEqual(live, set() if scenario.startswith("closed-panel") else {103, 104, 105})
+                        self.assertEqual(effects, [True])
                         self.assertEqual(installer.stop_selected(root, inspect_only=True), [])
                     else:
                         with self.assertRaises(installer.RetirementScopeChanged):
-                            installer.stop_selected(root, expected_host=expected, trace=traces.append)
+                            installer.stop_selected(root, expected_host=expected, trace=traces.append,
+                                                    before_effect=before_effect)
                         self.assertEqual(killed, [])
+                        self.assertEqual(effects, [])
                         self.assertFalse(traces[-1]["nativeStopAttempted"])
 
     def test_partial_stop_resume_rejects_different_original_before_io(self):
