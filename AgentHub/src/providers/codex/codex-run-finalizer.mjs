@@ -146,10 +146,10 @@ export class CodexRunFinalizer {
         });
       }
     } : undefined;
-    const resolveAttachments = () => measureCodexTerminalPhase(
+    const resolveAttachments = (foreground = true) => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
-        foreground: true, onRolloutTiming, onRolloutLookup, imageGenerationCount: tracker.imageGenerationCount,
+        foreground, onRolloutTiming, onRolloutLookup, imageGenerationCount: tracker.imageGenerationCount,
       }),
     );
     const generated = status === "completed" ? this.readGeneratedImages(run, completedTurnId) : null;
@@ -277,13 +277,14 @@ export class CodexRunFinalizer {
     await measureRelease("terminal-admission-release", () => this.completeRun(run));
     const expectedImages = generated && Math.max(generated.expectedCount, tracker.imageGenerationCount || 0,
       run.generatedImageSources?.length || 0);
-    if (generated && responseAttachments.length < expectedImages && this.repairTerminalAttachments) {
+    const needsRollout = generated && (!generated.complete || generated.expectedCount < expectedImages);
+    if (generated && (needsRollout || responseAttachments.length < expectedImages) && this.repairTerminalAttachments) {
       // The exact native item owns the early import. An unfinished copy can
       // enrich the same durable final without delaying text or admission.
       void measureCodexTerminalPhase(this.commandTrace, run, completedTurnId, "codex-image-terminal-enrichment",
         async () => {
           const available = generated.finish ? await generated.finish() : responseAttachments;
-          const fallback = available.length < expectedImages ? await resolveAttachments() : [];
+          const fallback = needsRollout || available.length < expectedImages ? await resolveAttachments(false) : [];
           const attachments = [...new Map([...fallback, ...available]
             .filter((attachment) => !attachment.missing).map((attachment) => [attachment.id, attachment])).values()];
           if (attachments.length) await this.repairTerminalAttachments(identity, {

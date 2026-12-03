@@ -28,20 +28,23 @@ export function codexTerminalAttachmentSources(activity, turnId) {
     .map((source) => ({ ...source }));
 }
 
+function completedGeneratedImagePath(item) {
+  return item?.type === "imageGeneration" && item.status === "completed"
+    && item.failure == null && typeof item.savedPath === "string" ? item.savedPath.trim() : "";
+}
+
 export function createCodexGeneratedImageCapture({ importAttachments, commandTrace, logger = console }) {
   const runs = new WeakMap();
   function observe(run, threadId, turnId, item, completedAtMs) {
-    if (item?.type !== "imageGeneration" || item.status !== "completed"
-      || item.failure != null || typeof item.savedPath !== "string"
-      || !threadId || !turnId || threadId !== run.threadId || turnId !== run.turnId) return;
-    const value = item.savedPath.trim();
-    if (!value) return;
+    const value = completedGeneratedImagePath(item);
+    if (!value || !threadId || !turnId || threadId !== run.threadId || turnId !== run.turnId) return;
     let images = runs.get(run);
     if (!images || images.turnId !== turnId || images.threadId !== threadId) {
       images = { turnId, threadId, files: new Map() };
       runs.set(run, images);
     }
     if (images.files.size >= 8 || images.files.has(value)) return;
+    images.complete = false;
     const file = { attachment: null };
     images.files.set(value, file);
     const input = commandTrace && codexTerminalTraceInput(run, turnId, "codex-image-import");
@@ -64,6 +67,15 @@ export function createCodexGeneratedImageCapture({ importAttachments, commandTra
       logger.warn?.("Cannot import completed Codex ImageGen output for its exact turn");
     });
   }
+  function confirm(run, threadId, turn) {
+    const images = runs.get(run);
+    if (!images || turn?.itemsView !== "full" || threadId !== run.threadId || turn.id !== run.turnId
+      || images.threadId !== threadId || images.turnId !== turn.id || !Array.isArray(turn.items)) return;
+    const paths = turn.items.filter((item) => item?.type === "imageGeneration").map(completedGeneratedImagePath);
+    const distinct = new Set(paths);
+    images.complete = !distinct.has("") && distinct.size === images.files.size
+      && [...images.files.keys()].every((value) => distinct.has(value));
+  }
   function read(run, turnId) {
     const images = runs.get(run);
     if (!images || images.turnId !== turnId || images.threadId !== run.threadId) return null;
@@ -73,12 +85,13 @@ export function createCodexGeneratedImageCapture({ importAttachments, commandTra
     return {
       attachments,
       expectedCount: files.length,
+      complete: images.complete,
       ...(attachments.length < files.length
         ? { finish: async () => { await Promise.all(files.map((file) => file.done)); return available(); } }
         : {}),
     };
   }
-  return { observe, read };
+  return { observe, confirm, read };
 }
 
 export function createCodexTerminalAttachmentResolver({

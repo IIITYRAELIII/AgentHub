@@ -477,6 +477,7 @@ export async function createProviderApplicationComposition({
     turnTemporaryFiles: runtimeData.turnTemporaryFiles,
     commandTrace: commandTraceService,
     observeCodexGeneratedImage: codexObservability.generatedImages.observe,
+    confirmCodexGeneratedImages: codexObservability.generatedImages.confirm,
     turnSpeechButtons: runtimeData.turnSpeechButtons,
     turnTokenUsage: codexObservability.turnTokenUsage,
     cancelledManagedClaudeTasks: runtimeData.cancelledManagedClaudeTasks,

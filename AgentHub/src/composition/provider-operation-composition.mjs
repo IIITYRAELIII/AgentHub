@@ -66,6 +66,7 @@ export function createProviderOperationComposition({
   waitForTurnEndCompletion,
   commandTrace = null,
   observeCodexGeneratedImage,
+  confirmCodexGeneratedImages,
   rememberCodexSeenTurn,
   rememberLastTaskMessage,
   readCodexThread,
@@ -247,6 +248,7 @@ export function createProviderOperationComposition({
   const codexEventService = new CodexEventService({
     commandTrace,
     observeGeneratedImage: observeCodexGeneratedImage,
+    confirmGeneratedImages: confirmCodexGeneratedImages,
     invalidateThreadRead: invalidateCodexThreadRead,
     forEvent: (reference) => taskRuns.forEvent(reference),
     reindexRun: (run, previous) => taskRuns.reindex(run, previous),

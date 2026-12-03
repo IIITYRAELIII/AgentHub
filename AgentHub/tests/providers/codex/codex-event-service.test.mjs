@@ -5,21 +5,25 @@ import { CodexUsageTracker } from "../../../src/providers/codex/codex-usage-trac
 import { CodexEventService } from "../../../src/providers/codex/codex-event-service.mjs";
 import { ContextCompactionTracker, isContextCompactionItem } from "../../../src/providers/codex/context-compaction-tracker.mjs";
 import { appendRunActivity, upsertRunReasoningBlock, replaceRunActivityGroups } from "../../../src/domain/run-activity.mjs";
-import { codexTraceEntry, parseCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
+import {
+  codexTraceEntry, parseCodexRolloutActivity, readCodexRolloutActivityOnCurrentThread,
+} from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { codexThreadHistory, codexTurnActivityGroups } from "../../../src/application/task-history.mjs";
 import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task-sync-store.mjs";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
-import { createCodexGeneratedImageCapture } from "../../../src/providers/codex/codex-terminal-attachments.mjs";
+import {
+  createCodexGeneratedImageCapture, createCodexTerminalAttachmentResolver,
+} from "../../../src/providers/codex/codex-terminal-attachments.mjs";
 import { createCodexAssistantAttachmentImporter } from "../../../src/providers/codex/codex-assistant-attachments.mjs";
 import { CodexRunFinalizer } from "../../../src/providers/codex/codex-run-finalizer.mjs";
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 
-test("native ImageGen output reaches the exact durable final without holding text on pending I/O", async (t) => {
+test("native ImageGen output reaches the exact durable final without holding text on pending I/O", { timeout: 15_000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-native-image-"));
   const generatedImageRoot = path.join(directory, "generated");
   await mkdir(generatedImageRoot);
@@ -33,27 +37,48 @@ test("native ImageGen output reaches the exact durable final without holding tex
   t.after(async () => { await traceStore.close(); await rm(directory, { recursive: true, force: true }); });
   await traceStore.initialize();
 
-  for (const mode of ["ready", "pending", "text"]) {
+  for (const mode of ["ready", "pending", "partial", "text"]) {
     const run = { id: mode, provider: "codex", threadId: "thread", turnId: `turn-${mode}`, status: "running",
       clientUserMessageId: `command-${mode}`, projectRoot: directory, promptPreview: "Request",
       startedAt: new Date().toISOString(), rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
     const pathToPng = path.join(generatedImageRoot, `${mode}.png`);
     await writeFile(pathToPng, Buffer.from("synthetic image"));
+    const secondPath = path.join(generatedImageRoot, `${mode}-second.png`);
+    const needsRollout = mode === "partial";
+    if (needsRollout) {
+      await writeFile(secondPath, Buffer.from("second ImageGen output"));
+      run.rolloutPath = path.join(directory, "partial.jsonl");
+      const outputItems = [pathToPng, secondPath].map((savedPath, index) => ({
+        type: "event_msg", payload: { type: "item_completed", turn_id: run.turnId,
+          item: { type: "Extension", kind: "image_gen.generation", id: `image-${index}`, status: "completed", savedPath } },
+      }));
+      await writeFile(run.rolloutPath, [
+        { type: "session_meta", payload: { id: run.threadId } },
+        { type: "event_msg", payload: { type: "task_started", turn_id: run.turnId } },
+        ...outputItems,
+        { type: "event_msg", payload: { type: "task_complete", turn_id: run.turnId, last_agent_message: "Final text" } },
+      ].map((row) => JSON.stringify(row) + "\n").join(""));
+    }
     let imported = 0;
     let probed = 0;
     let released = 0;
     const gate = Promise.withResolvers();
+    const readGate = Promise.withResolvers();
     const repair = Promise.withResolvers();
     const capture = createCodexGeneratedImageCapture({
       commandTrace,
       importAttachments: async (...args) => { imported++; await gate.promise; return importer(...args); },
+    });
+    const resolver = createCodexTerminalAttachmentResolver({ importAttachments: importer, retryDelaysMs: [0],
+      readRolloutActivity: async (...args) => { await readGate.promise; return readCodexRolloutActivityOnCurrentThread(...args); },
+      readTerminalRolloutActivity: () => { throw new Error("Missing image scan must use the background reader"); },
     });
     const finalizer = new CodexRunFinalizer({
       commandTrace, turnStarts: new Map(), notifications: { get: () => null, recordCompletion: (input) => input },
       discardContextCompaction: async () => false, runTitle: () => "Images",
       currentChatId: () => null, defaultNotificationChatId: () => null,
       commitTerminal: (...args) => store.commit(...args),
-      resolveTerminalAttachments: async () => { probed++; return []; },
+      resolveTerminalAttachments: async (...args) => { probed++; return resolver(...args); },
       deliverTerminal: async () => null, markRunCompleted: async () => { run.status = "completed"; },
       completeRun: async () => { released++; },
       readGeneratedImages: capture.read,
@@ -62,7 +87,7 @@ test("native ImageGen output reaches the exact durable final without holding tex
         catch (error) { repair.reject(error); throw error; }
       },
     });
-    const events = createService(run, { commandTrace, observeGeneratedImage: capture.observe,
+    const events = createService(run, { commandTrace, observeGeneratedImage: capture.observe, confirmGeneratedImages: capture.confirm,
       completeManaged: () => finalizer.finalize(run, { answer: "Final text", deliver: false }),
     });
     const item = { type: "imageGeneration", id: "image-call", status: "completed", savedPath: pathToPng };
@@ -71,26 +96,28 @@ test("native ImageGen output reaches the exact durable final without holding tex
         [run.threadId, run.turnId], [run.threadId, run.turnId]]) {
         await events.handle({ method: "item/completed", params: { threadId, turnId, item } });
       }
-      if (mode === "ready") {
+      if (mode !== "pending") {
         gate.resolve();
         await capture.read(run, run.turnId)?.finish?.();
       }
     }
     await events.handle({ method: "turn/completed", params: { threadId: run.threadId,
-      turn: { id: run.turnId, status: "completed", items: mode === "text" ? [] : [item] } } });
+      turn: { id: run.turnId, status: "completed", itemsView: needsRollout ? "summary" : "full",
+        items: mode === "text" ? [] : [item] } } });
     const first = await store.get(run);
     assert.equal(first.terminalRevision, 1);
     assert.equal(first.finalAnswer, "Final text");
-    assert.equal(first.payload.completion.responseAttachments.length, mode === "ready" ? 1 : 0);
+    assert.equal(first.payload.completion.responseAttachments.length, ["ready", "partial"].includes(mode) ? 1 : 0);
     assert.equal(imported, mode === "text" ? 0 : 1);
-    assert.equal(probed, mode === "text" ? 1 : 0);
+    assert.equal(probed, needsRollout || mode === "text" ? 1 : 0);
     assert.equal(released, 1);
     gate.resolve();
-    if (mode === "pending") {
+    readGate.resolve();
+    if (mode === "pending" || needsRollout) {
       assert.equal((await repair.promise).terminal.terminalRevision, 2);
       const reopened = await new ProviderTurnTerminalStore({ dataDir: directory }).get(run);
       assert.equal(reopened.finalAnswer, first.finalAnswer);
-      assert.equal(reopened.payload.history.responseAttachments.length, 1);
+      assert.equal(reopened.payload.history.responseAttachments.length, needsRollout ? 2 : 1);
       assert.deepEqual(reopened.payload.history.responseAttachments, reopened.payload.completion.responseAttachments);
     }
     const spans = await traceStore.readCommandTimeline(run.clientUserMessageId);

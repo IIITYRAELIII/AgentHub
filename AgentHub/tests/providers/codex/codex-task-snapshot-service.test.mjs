@@ -8,7 +8,10 @@ import {
   codexTurnSnapshot,
   describeCodexItem,
 } from "../../../src/providers/codex/codex-task-snapshot-service.mjs";
-import { codexRolloutTurnState, readCodexRolloutActivity } from "../../../src/providers/codex/codex-rollout-activity.mjs";
+import {
+  codexRolloutTurnState, readCodexCompletedTurnAnswer, readCodexRolloutActivity,
+  readCodexRolloutActivityOnCurrentThread,
+} from "../../../src/providers/codex/codex-rollout-activity.mjs";
 
 test("active commentary stays in its trace and never becomes an answer or final", () => {
   const snapshot = codexTurnSnapshot({
@@ -393,6 +396,43 @@ test("the completed answer reuses the exact provider Thread path on a cold looku
   assert.equal(await service.completedAnswer(run, run.turnId, { status: "completed" }), "Exact final");
   assert.deepEqual(reads, ["provider", "provider", "thread-1.jsonl"]);
   assert.equal(run.rolloutPath, "thread-1.jsonl");
+});
+
+test("unproved cold provider paths cannot add a general rollout read to a completed answer", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "codex-cold-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const threadId = "thread-1";
+  const turnId = "turn-1";
+  const terminal = { id: turnId, status: "completed",
+    items: [{ type: "agentMessage", phase: "final_answer", text: "Provider final" }] };
+  for (const kind of ["foreign", "writer-late"]) {
+    const file = path.join(root, `${kind}.jsonl`);
+    const rows = [
+      { type: "session_meta", payload: { id: kind === "foreign" ? "other-thread" : threadId } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+    ];
+    if (kind === "foreign") rows.push({ type: "event_msg",
+      payload: { type: "task_complete", turn_id: turnId, last_agent_message: "Foreign final" } });
+    await writeFile(file, rows.map((row) => JSON.stringify(row) + "\n").join(""));
+    let boundedReads = 0;
+    let activityReads = 0;
+    const service = new CodexTaskSnapshotService({
+      knownRolloutPath: async () => "", rolloutTurnState: () => ({}), capturedOwner: () => null,
+      runtimeActive: async () => true, resolveOwner: async () => "agent-hub",
+      readThread: async () => ({ thread: { id: threadId, path: file, turns: [terminal] } }),
+      readCompletedTurnAnswer: (...args) => { boundedReads++; return readCodexCompletedTurnAnswer(...args); },
+      readRolloutActivity: (...args) => { activityReads++; return readCodexRolloutActivityOnCurrentThread(...args); },
+      selectTurn: () => null, turnSnapshot: () => ({}), turnStartedAt: () => null,
+      describeItem: () => "", hubOwner: () => "agent-hub", agentHubPid: () => 1,
+      modelLabel: (value) => value, reasoningLabels: {}, runtimeLabel: (value) => value,
+      delay: async () => {}, reindexRun: () => {},
+    });
+    const run = { threadId, turnId };
+    assert.equal(await service.completedAnswer(run, turnId, terminal), "Provider final", kind);
+    assert.equal(run.rolloutPath, undefined, kind);
+    assert.equal(activityReads, 0, kind);
+    assert.equal(boundedReads, 1, kind);
+  }
 });
 
 test("Codex snapshot service does not freeze a partial turn completed payload", async () => {
