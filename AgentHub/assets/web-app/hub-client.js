@@ -4442,6 +4442,31 @@ agentHub.on("history:annotation-source", ({ source, streamId, commandId, resolve
   }).catch(reject);
 });
 
+agentHub.on("history:open-annotation-turn", ({ source, streamId, commandId, current, resolve, reject }) => {
+  const id = selectedTaskId;
+  const navigation = navigationIntents.capture();
+  const turnTarget = { provider: source.provider, threadId: source.threadId, turnId: source.turnId };
+  void control("task-history", {
+    provider: turnTarget.provider, threadId: turnTarget.threadId, streamId,
+    focusTurnId: turnTarget.turnId, limit: 1, refreshSource: false, includeActive: false,
+    ...(commandId ? { clientTraceId: commandId } : {}),
+  }).then(history => {
+    const turn = history?.focusedItem;
+    if (!current() || !navigationIntents.current(navigation) || id !== selectedTaskId || history?.streamId !== streamId
+      || turn?.id !== turnTarget.turnId || turn?.provider !== turnTarget.provider
+      || turn.threadId !== turnTarget.threadId
+      || turn.messages?.filter(message => message.itemId === source.itemId && message.role === source.role).length !== 1) {
+      resolve(false);
+      return;
+    }
+    const messages = historyMessages({ items: [turn] }).map(({ historyOrder, ...message }) => message);
+    focusedHistoryWindowByTask.set(id, { streamId, turnId: turnTarget.turnId, turnTarget, messages });
+    historyByTask.set(id, displayedHistory(id));
+    renderTaskMessages(id, { preserveScroll: true });
+    resolve(true);
+  }).catch(reject);
+});
+
 agentHub.on("history:visualization", ({ provider, threadId, streamId, turnId, itemId, markerHash, clientTraceId, resolve, reject }) => {
   void control("task-history", { provider, threadId, streamId, clientTraceId, visualization: { turnId, itemId, markerHash } })
     .then((result) => {

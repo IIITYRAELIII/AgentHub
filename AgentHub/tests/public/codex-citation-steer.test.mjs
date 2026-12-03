@@ -259,13 +259,14 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     const retainedTurn = { id: candidate.turnId, prompt: "Original request", answer: body,
       status: "completed", completed: true, messages: [
         { itemId: candidate.itemId, role: "agent", text: body, phase: "final_answer" },
-        { itemId: "native-final", role: "agent", text: body, phase: "final_answer" },
       ] };
     const requests = [];
     const api = createDesktopTaskHistoryFactory({
       selection: { activeProvider: () => "codex", threadId: () => "thread-a", chatId: () => 42 },
       catalog: { entries: () => [binding], refresh: () => assert.fail("addressed read refreshes the catalog") },
-      historyReader: { readTurn: identity => store.historyTurn(identity) },
+      historyReader: { readTurn: identity => store.historyTurn(identity),
+        readPage: (refs, options) => store.readHistoryPage(refs, options) },
+      responseBudget: { fit: fitTaskHistoryPayload },
     });
     const bodyIdentity = { ...candidate, turnId: "heavy-turn", itemId: "heavy-turn:rollout-agent:final" };
     const bodyKey = ["provider", bodyIdentity.provider, bodyIdentity.threadId, bodyIdentity.turnId,
@@ -285,7 +286,7 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     const annotations = [{ text: quote, annotation: "", source },
       { text: quote, annotation: "", source: { ...source, selectionHash: digest("wrong range") } },
       { text: quote, annotation: "", source: bodySource }];
-    const history = { ...binding, start: 1, end: 2, total: 2, messageTotal: 2, nextBefore: 1,
+    const history = { ...binding, start: 1, end: 2, total: 2, messageTotal: 2, nextBefore: null,
       version: "exact-quote", items: [{ id: "quoting-turn", completed: true, messages: [
         { role: "user", itemId: "quoting-item", text: "Check the source", responseAnnotations: annotations },
       ] }] };
@@ -293,14 +294,17 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     page.setDefaultTimeout(5_000);
     const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true,
       annotationSourceReader: params => { requests.push(params); return api({ ...params, maxResponseBytes: 850_000 }); },
+      focusedHistoryReader: params => api(params),
     });
     await page.evaluate(() => window.AgentHub.showSelectedTask());
     const citation = (index) => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`);
     const recovered = page.getByRole("article", { name: "Исходное сообщение цитаты" });
     await citation(1).click();
-    await recovered.locator("[data-response-citation-source-focus]").waitFor();
-    assert.equal(await recovered.locator("[data-response-citation-source-focus]").count(), 1);
-    assert.equal(await recovered.locator(".msg-source-citation-highlight").innerText(), quote);
+    const selected = page.locator(".msg-source-citation-highlight");
+    await selected.waitFor();
+    assert.equal(await selected.innerText(), quote);
+    assert.equal(await recovered.count(), 0);
+    assert.equal(await selected.locator("xpath=ancestor::article[1]").getAttribute("data-item-id"), candidate.itemId);
     assert.equal(requests[0].annotationSource.itemId, candidate.itemId);
     assert.equal(requests[0].streamId, binding.streamId);
     await citation(2).click();
@@ -309,7 +313,7 @@ test("a retained exact body opens beyond the current page and a wrong hash shows
     await page.reload();
     await page.evaluate(() => window.AgentHub.showSelectedTask());
     await citation(3).click();
-    const highlight = recovered.locator(".msg-source-citation-highlight");
+    const highlight = page.locator(".msg-source-citation-highlight");
     const refused = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
     await highlight.or(refused).waitFor();
     assert.equal(await highlight.count(), 1, "long neighboring trace must not hide a verified v2 body");
@@ -352,8 +356,10 @@ test("a cold saved native final opens its proven retained body and verifies each
       catalog: { entries: () => [owner] },
       historyReader: {
         readTurn: key => readTurn(key),
+        readPage: (refs, options) => store.readHistoryPage(refs, options),
         readCodexAnnotationSource: key => { reads.push(key); return readCodexAnnotationSourceInWorker(file, key); },
       },
+      responseBudget: { fit: fitTaskHistoryPayload },
     });
     const hash = value => "sha256:" + createHash("sha256").update(value).digest("hex");
     const source = (quote, itemId = native, turnId = sourceTurn, threadId = owner.threadId) => {
@@ -365,7 +371,9 @@ test("a cold saved native final opens its proven retained body and verifies each
         contentHash: hash(JSON.stringify({ version: 2, ...identity, messageKey, text })) };
     };
     const direct = source("service", retained);
-    assert.equal((await api({ ...owner, annotationSource: direct })).annotationSource.itemId, retained);
+    const exact = (await api({ ...owner, annotationSource: direct })).annotationSource;
+    assert.equal(exact.itemId, retained);
+    assert.equal(exact.retainedItemId, undefined);
     assert.equal(reads.length, 0, "direct retained link does not read the rollout");
     assert.equal((await api({ ...owner, annotationSource: source("portal", native, "other-turn") })).annotationSource, null);
     await assert.rejects(api({ ...owner, annotationSource: source("portal", native, sourceTurn, "other-thread") }),
@@ -378,6 +386,7 @@ test("a cold saved native final opens its proven retained body and verifies each
       { itemId: "msg_different-final", role: "agent", phase: "final_answer", text }] });
     assert.equal((await api({ ...owner, annotationSource: good })).annotationSource, null);
     readTurn = key => store.historyTurn(key);
+    assert.equal((await api({ ...owner, annotationSource: good })).annotationSource.retainedItemId, retained);
     const cases = [
       ["portal", good], ["service", source("service")], ["service", direct],
       ["unknown item", source("portal", "msg_other")],
@@ -394,6 +403,7 @@ test("a cold saved native final opens its proven retained body and verifies each
     page.setDefaultTimeout(5_000);
     const errors = await openFixture(page, { fixtureHistory: history, surface: "browser", localWeb: true,
       annotationSourceReader: params => api(params),
+      focusedHistoryReader: params => api(params),
     });
     const click = index => page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`).click();
     const highlight = page.locator(".msg-source-citation-highlight");
@@ -404,6 +414,8 @@ test("a cold saved native final opens its proven retained body and verifies each
         await click(index);
         await highlight.waitFor();
         assert.equal(await highlight.innerText(), quote);
+        assert.equal(await page.locator('article[aria-label="Исходное сообщение цитаты"]').count(), 0);
+        assert.equal(await highlight.locator("xpath=ancestor::article[1]").getAttribute("data-item-id"), retained);
       }
     }
     const refused = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
@@ -647,17 +659,18 @@ test("saved citations verify receipt-backed response cards after SQLite reopen a
     const errors = await openFixture(page, { fixtureHistory: historyOf(savedQuote, "quoting"),
       surface: "browser", localWeb: true, annotationSourceReader: params => api({
         ...params, ...(params.annotationSource.surfaceHash === earlier.surfaceHash ? { maxResponseBytes: priorBudget } : {}),
-      }) });
+      }), focusedHistoryReader: params => api(params) });
     const recovered = page.getByRole("article", { name: "Исходное сообщение цитаты" });
     for (const [index, reload] of [[1, false], [2, true]]) {
       if (reload) await page.reload();
       await page.evaluate(() => window.AgentHub.showSelectedTask());
       await page.locator(`[data-response-annotation-source][data-response-annotation-index="${index}"]`).click();
-      const highlight = recovered.locator(".msg-source-citation-highlight");
+      const highlight = page.locator(".msg-source-citation-highlight");
       const refusal = page.getByText("Не удалось подтвердить исходный фрагмент цитаты.", { exact: true });
       await highlight.or(refusal).waitFor();
       assert.equal(await highlight.count(), 1, `saved citation ${index} opens the exact source`);
       assert.equal(await highlight.innerText(), tail);
+      assert.equal(await recovered.count(), 0);
     }
     assert.deepEqual(errors, []);
   } finally {

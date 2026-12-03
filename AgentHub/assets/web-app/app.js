@@ -38,6 +38,7 @@ const {
   responseAnnotationSourceHashesMatch,
   responseAnnotationSourceIdentity,
   responseAnnotationSourceMessages,
+  responseAnnotationSourceMessageKey,
   responseAnnotationSourceProjection,
   responseAnnotationSourceSurface,
   responseAnnotationSurfaceLocator,
@@ -8937,7 +8938,7 @@ async function openResponseCitationSource(button, commandId, started) {
   const streamId = currentTask()?.streamId;
   const threadId = currentTask()?.threadId;
   const navigation = ++sourceCitationNavigation;
-  const current = () => navigation === sourceCitationNavigation && button.isConnected
+  const current = () => navigation === sourceCitationNavigation && root.dataset.view === "chat"
     && taskId === state.selectedId && streamId === currentTask()?.streamId
     && threadId === currentTask()?.threadId;
   activeSourceCitationCleanup?.();
@@ -8976,38 +8977,55 @@ async function verifiedCitationSurface(surface, source, contentDigest) {
     && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
 }
 
-async function matchingCitationSurface(message, surface, source, verifiedContentHash) {
-  const contentDigest = verifiedContentHash ?? responseAnnotationSha256(responseAnnotationSourceContent(message, source));
-  if (await verifiedCitationSurface(surface, source, contentDigest)) return surface;
+async function matchingCitationRange(message, surface, source) {
+  const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
 
-  // Previously saved offsets include the old card text. Reconstruct that
-  // presentation only for an exact source read, leaving the current card alone.
+  // A receipt can update an inline card without changing the saved answer.
+  // Verify the old offsets against its reconstructed presentation, then
+  // translate only a selection outside the changed text to the real surface.
   const selector = "[data-response-citation-original-quote]";
   if (await contentDigest !== source.contentHash || !surface.querySelector(selector)) return null;
   const original = surface.cloneNode(true);
+  let shift = 0;
   for (const card of original.querySelectorAll(selector)) {
     const text = card.dataset.responseCitationOriginalQuote;
-    const quote = card.querySelector(".msg-response-citation-quote");
-    if (quote) quote.textContent = text;
-    else card.append(el("span", { class: "msg-response-citation-quote", text }));
-    delete card.dataset.responseCitationOriginalQuote;
+    let quote = card.querySelector(".msg-response-citation-quote");
+    if (!quote) {
+      quote = el("span", { class: "msg-response-citation-quote" });
+      card.append(quote);
+    }
+    const before = document.createRange();
+    before.selectNodeContents(original);
+    before.setEndBefore(quote);
+    const start = before.toString().length;
+    const displayed = quote.textContent;
+    if (displayed !== text) {
+      if (start + text.length <= source.start) shift += displayed.length - text.length;
+      else if (start < source.end) return null;
+      quote.textContent = text;
+    }
   }
-  return await verifiedCitationSurface(original, source, contentDigest) ? original : null;
+  if (!await verifiedCitationSurface(original, source, contentDigest)) return null;
+  const start = source.start + shift;
+  const end = source.end + shift;
+  const range = domRangeFromOffsets(surface, start, end);
+  return range && await responseAnnotationSha256(range.toString().trim()) === source.selectionHash ? { start, end } : null;
 }
 
-async function loadCitationBody(source, streamId, commandId) {
+function renderedCitationArticle(projection) {
+  const key = projection && MessageView.messageKey(projection.message, projection.index);
+  const root = renderedResponseAnnotationSourceRoot(key);
+  return root?.matches("article.msg, details.msg") ? root : root?.querySelector("article.msg, details.msg");
+}
+
+async function resolveRetainedCitationItem(source, streamId, commandId) {
   if (!streamId || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0) return null;
   const message = await new Promise((resolve, reject) =>
     emit("history:annotation-source", { source, streamId, commandId, resolve, reject }));
-  if (responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey) return null;
-  const contentHash = await responseAnnotationSha256(responseAnnotationSourceContent(message, source));
-  if (contentHash !== source.contentHash) return null;
-  const context = [...(message.precedingAnnotations ?? []), message];
-  const surface = el("div", { class: "msg-body" });
-  renderAgentResponseBody(surface, { ...message,
-    responseCitationPresentations: MessageView.responseCitationPresentations(context, context.length - 1),
-  }, message.text);
-  return matchingCitationSurface(message, surface, source, contentHash);
+  if (responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey
+    || await responseAnnotationSha256(responseAnnotationSourceContent(message, source)) !== source.contentHash) return null;
+  return message.retainedItemId ?? source.itemId;
 }
 
 async function focusResponseCitationSource(button, { current, streamId, commandId }) {
@@ -9015,11 +9033,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   const source = normalizedResponseAnnotationSource(target?.source);
   if (!source) return false;
   let projection = sourceMessageProjection(source);
-  const renderedKey = projection ? MessageView.messageKey(projection.message, projection.index) : "";
-  const rootNode = renderedResponseAnnotationSourceRoot(renderedKey);
-  let article = rootNode?.matches?.("article.msg, details.msg")
-    ? rootNode
-    : rootNode?.querySelector?.("article.msg, details.msg");
+  let article = renderedCitationArticle(projection);
   materializeDeferredCitationSource(article, source.surfaceKind);
   if (article && source.surfaceKind === "trace-reasoning") {
     for (const details of article.querySelectorAll("details.turn-trace")) {
@@ -9043,32 +9057,40 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
     projection = { ...projection, message: { ...projection.message, activityGroups: [group] } };
   }
-  const candidate = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
-  let surface = article && candidate ? await matchingCitationSurface(projection.message, candidate, source) : null;
+  let surface = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
+  let range = article && surface ? await matchingCitationRange(projection.message, surface, source) : null;
   if (!current()) return false;
-  if (!article?.isConnected) surface = null;
-  if (!surface || (surface !== candidate && !recoveredTraceSurface)) {
-    surface ??= await loadCitationBody(source, streamId, commandId);
-    if (!surface || !current()) return false;
-    const quotingArticle = button.closest("article.msg, details.msg");
-    if (!quotingArticle) return false;
-    article = el("article", { class: "msg msg-agent", "aria-label": "Исходное сообщение цитаты" }, [
-      el("div", { class: "msg-annotation-label", text: "Исходное сообщение цитаты" }),
-      surface,
-    ]);
-    quotingArticle.before(article);
-    recoveredCitationSource = article;
+  if (!range || !article?.isConnected) {
+    const itemId = await resolveRetainedCitationItem(source, streamId, commandId);
+    if (!itemId || !current()) return false;
+    const retainedSource = { ...source, itemId, messageKey: responseAnnotationSourceMessageKey({ ...source, itemId }) };
+    projection = sourceMessageProjection(retainedSource);
+    article = renderedCitationArticle(projection);
+    if (!article?.isConnected) {
+      const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+        source: retainedSource, streamId, commandId, current, resolve, reject,
+      }));
+      if (!shown || !current()) return false;
+      projection = sourceMessageProjection(retainedSource);
+      article = renderedCitationArticle(projection);
+    }
+    materializeDeferredCitationSource(article, source.surfaceKind);
+    surface = responseAnnotationSourceSurface(article, source);
+    range = surface && await matchingCitationRange({ ...projection.message, itemId: source.itemId }, surface, source);
+    if (!range || !current() || !article?.isConnected) return false;
   } else if (recoveredTraceSurface) {
     article.querySelector("[data-citation-trace]")?.remove();
     article.append(el("section", { "data-citation-trace": "" }, [surface]));
   }
-  const highlight = highlightResponseAnnotationRange(surface, source.start, source.end);
+  const highlight = highlightResponseAnnotationRange(surface, range.start, range.end);
   if (!highlight) return false;
   const previousTabIndex = surface.getAttribute("tabindex");
   const previousLabel = surface.getAttribute("aria-label");
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
   surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
+  const exchange = surface.closest("details[data-turn-history]");
+  if (exchange) exchange.open = true;
   revealResponseCitationSource(article, surface);
   highlight.first.scrollIntoView({ behavior: "smooth", block: "center" });
   surface.focus({ preventScroll: true });

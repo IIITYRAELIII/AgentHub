@@ -719,6 +719,7 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        ...(message.itemId !== source.itemId ? { retainedItemId: message.itemId } : {}),
         text: String(message.text ?? ""),
         ...(source.version === BODY_SOURCE_VERSION ? {} : {
           reasoning: String(message.reasoning ?? ""),

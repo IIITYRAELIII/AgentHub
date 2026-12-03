@@ -228,7 +228,12 @@ selection can survive replacement when the same canonical item owns the body
 and the selected UTF-16 range agrees. Reuse of the same DOM node by another
 item cannot supply the source surface. A missing render binding and a missing
 canonical projection produce distinct content-free trace decisions. Content,
-surface and selection hashes remain mandatory for source navigation.
+surface and selection hashes remain mandatory for source navigation. Use the
+original message in the current dialog. An exact alias must come from the
+addressed source proof before focusing the retained item. If the original is
+outside the loaded window, use the addressed history turn and verify its
+rendered range. An unavailable or incompatible surface produces a visible
+refusal. Source navigation does not insert a second message into the dialog.
 
 Large compaction snapshots and user-input records do not become agent trace
 items. Exact source reads validate their complete JSON structure with bounded
