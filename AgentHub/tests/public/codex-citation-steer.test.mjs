@@ -5,7 +5,6 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { readCodexAnnotationSourceInWorker, readCodexTracePageInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSourceText } from "../../src/providers/codex/codex-agent-message-reducer.mjs";
@@ -548,6 +547,7 @@ test("a journal-only turn returns to chat and its saved rollout citation opens t
       measure: async (stage, operation) => { stages.push(stage); return operation(); },
       sqliteMutation: stage => metrics => { stages.push({ stage, ...metrics }); },
     };
+    const { DatabaseSync } = await import("node:sqlite");
     const writerLock = new DatabaseSync(path.join(directory, "journal.sqlite"));
     writerLock.exec("BEGIN IMMEDIATE");
     const predecessor = store.recordCatalog([{ ...owner, title: "Catalog update ahead of recovery" }]);
