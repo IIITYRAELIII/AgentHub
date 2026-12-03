@@ -250,6 +250,36 @@ test("owned download is deleted separately, compact receipts and borrowed input 
   assert.deepEqual(f.store.getReadonly(update.id), update.original);
 });
 
+test("legacy final download cursor proves absence without deleting the original cache directory", async t => {
+  const f = await fixture(t), update = await f.create("update-1", { downloaded: true, creatorScope: true });
+  const journal = new MaintenanceOperationStore({ dataDir: path.join(f.root, "data") });
+  const transition = journal.transition.bind(journal);
+  let downloadOriginal;
+  journal.transition = (id, patch, options) => {
+    const progress = patch.metadata?.updateBackupPrune;
+    if (progress?.receipt?.root.file !== update.cache) return transition(id, patch, options);
+    const prior = journal.getReadonly(id).metadata.updateBackupPrune;
+    const legacy = { complete: false, next: progress.next, intent: null, logicalBytes: progress.logicalBytes, proof: prior.proof };
+    assert.equal(transition(id, { metadata: { updateBackupPrune: legacy } }, options).applied, true);
+    downloadOriginal = id;
+    throw Error("fixture stopped before compacting the download receipt");
+  };
+  const initial = f.make({ store: journal });
+  await f.drain(initial.service, async () => Boolean(downloadOriginal));
+  assert.equal(await exists(path.join(update.cache, "release.zip")), false);
+  const original = f.store.getReadonly(downloadOriginal);
+  const reopened = f.make({ deleteEntry: () => assert.fail("repeat download delete") });
+  const result = await reopened.owner.reconcile({
+    candidate: original.metadata.candidate, binding: original.metadata.binding, operationId: original.operationId,
+  });
+  assert.equal(result.status, "already-removed");
+  const receipt = f.store.getReadonly(downloadOriginal).metadata.updateBackupPrune.receipt;
+  assert.equal(receipt.logicalBytes, original.metadata.updateBackupPrune.logicalBytes);
+  assert.equal(await exists(path.join(update.cache, "request.json")), true);
+  assert.equal(await exists(f.archive), true);
+  assert.deepEqual(f.store.getReadonly(update.id), update.original);
+});
+
 test("exclusive backup intent precedes a real missing-source failure and bounds the empty partial cleanup", async t => {
   const f = await fixture(t), update = await f.create("update-1", { historical: true });
   // A separate actual backup attempt fails on the source after exclusive creation.

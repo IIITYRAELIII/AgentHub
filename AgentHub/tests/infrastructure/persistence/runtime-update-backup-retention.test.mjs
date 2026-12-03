@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile, lstat } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, rmdir, symlink, writeFile, lstat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -315,6 +315,89 @@ test("the completed receipt stays terminal if refreshing the backup census fails
   assert.equal(child.status, "succeeded");
   assert.equal(child.metadata.result.status, "removed");
   assert.equal(owner.status().limitMet, false);
+});
+
+for (const loseNativeReply of [false, true]) test(
+  `the final cursor and receipt survive a failed checkpoint (${loseNativeReply ? "absence readback" : "native reply"})`, async t => {
+    const f = await fixture(t);
+    const journal = new MaintenanceOperationStore({ dataDir: f.data });
+    const transition = journal.transition.bind(journal);
+    journal.transition = (id, patch, options) => {
+      if (patch.metadata?.updateBackupPrune?.complete) throw Error("fixture lost final checkpoint");
+      return transition(id, patch, options);
+    };
+    const first = await f.make({ store: journal, deleteEntry: async (target, ...args) => {
+      await deleteVerifiedWindowsEntry(target, ...args);
+      if (loseNativeReply && target === f.backups[0]) throw Error("fixture lost root deletion reply");
+    } });
+    await withSealedRuntimeExecutor(() => first.service.runOnce());
+    const original = f.store.latestStorageArtifactReadonly(first.owner.id, "update-0");
+    const progress = original.metadata.updateBackupPrune;
+    assert.equal(await f.count(), 5);
+    assert.equal(progress.next, progress.proof.entries.length - 1);
+    assert.deepEqual(progress.intent, { next: progress.next });
+    assert.equal(progress.proof.entries[progress.next].file, f.backups[0]);
+    const reopened = await f.make({ deleteEntry: () => assert.fail("repeat root delete") });
+    await withSealedRuntimeExecutor(() => reopened.service.runOnce());
+    const settled = f.store.getReadonly(original.operationId);
+    assert.equal(settled.status, "succeeded");
+    assert.equal(settled.metadata.updateBackupPrune.receipt.entries, progress.proof.entries.length);
+    assert.equal(settled.metadata.updateBackupPrune.receipt.logicalBytes, progress.logicalBytes);
+    assert.equal(await f.count(), 5);
+  },
+);
+
+test("reopen compacts a legacy final cursor only under its exact absent root and ancestry", async t => {
+  const f = await fixture(t);
+  const journal = new MaintenanceOperationStore({ dataDir: f.data });
+  const transition = journal.transition.bind(journal);
+  journal.transition = (id, patch, options) => {
+    const completed = patch.metadata?.updateBackupPrune;
+    if (!completed?.complete) return transition(id, patch, options);
+    const prior = journal.getReadonly(id).metadata.updateBackupPrune;
+    const legacy = { ...completed, proof: prior.proof, complete: false };
+    delete legacy.receipt;
+    assert.equal(transition(id, { metadata: { updateBackupPrune: legacy } }, options).applied, true);
+    throw Error("fixture stopped after legacy final cursor");
+  };
+  const first = await f.make({ store: journal });
+  await withSealedRuntimeExecutor(() => first.service.runOnce());
+  const original = f.store.latestStorageArtifactReadonly(first.owner.id, "update-0");
+  const saved = original.metadata.updateBackupPrune;
+  assert.equal(saved.next, saved.proof.entries.length);
+  assert.equal(saved.intent, null);
+  assert.equal(await f.count(), 5);
+
+  const reopened = await f.make({ deleteEntry: () => assert.fail("legacy cursor admitted a delete") });
+  const replay = () => reopened.owner.reconcile({
+    candidate: original.metadata.candidate, binding: original.metadata.binding, operationId: original.operationId,
+  });
+  const drift = { ...saved, proof: { ...saved.proof, parents: saved.proof.parents.slice(1) } };
+  assert.equal(f.store.transition(original.operationId, { metadata: { updateBackupPrune: drift } },
+    { expectedRevision: original.revision }).applied, true);
+  assert.equal((await replay()).status, "unknown");
+  const drifted = f.store.getReadonly(original.operationId);
+  assert.equal(f.store.transition(original.operationId, { metadata: { updateBackupPrune: saved } },
+    { expectedRevision: drifted.revision }).applied, true);
+  const parent = path.dirname(f.backups[0]), aside = parent + "-saved";
+  await rename(parent, aside);
+  await mkdir(parent);
+  assert.equal((await replay()).status, "unknown");
+  await rmdir(parent);
+  await rename(aside, parent);
+  await mkdir(f.backups[0]);
+  const foreign = path.join(f.backups[0], "foreign");
+  await writeFile(foreign, "preserve foreign root");
+  assert.equal((await replay()).status, "unknown");
+  assert.equal(await readFile(foreign, "utf8"), "preserve foreign root");
+  await rm(foreign);
+  await rmdir(f.backups[0]);
+  await reopened.service.runOnce();
+  const settled = f.store.getReadonly(original.operationId);
+  assert.equal(settled.status, "succeeded");
+  assert.equal(settled.metadata.result.status, "already-removed");
+  assert.equal(settled.metadata.updateBackupPrune.receipt.logicalBytes, saved.logicalBytes);
+  assert.equal(await f.count(), 5);
 });
 
 test("failed delete with existing entry stays UNKNOWN and is not blindly retried", async t => {

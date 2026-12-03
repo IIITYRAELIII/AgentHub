@@ -30,6 +30,10 @@ admit a later file during rediscovery in the same scope. Existing or changed
 entries retain the intent with a bounded observation. SQLite contention retries
 only the progress checkpoint under its original revision. A failed subsequent
 census keeps the capacity status unconfirmed and preserves the completed receipt.
+The final advancement writes the compact receipt atomically. Legacy final
+cursors require an exact proof and absence under unchanged ancestry to complete.
+Missing originals remain unverified and leave the retention slots available to
+physical recovery copies.
 
 Policy v4 prioritizes backup convergence before transport cleanup without dropping
 older pending originals. Discovery and health distinguish retained/unverified
