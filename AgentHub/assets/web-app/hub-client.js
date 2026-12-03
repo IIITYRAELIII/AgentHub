@@ -1039,12 +1039,13 @@ function liveUserMessagesSignature(run) {
 }
 
 function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
-  if (!Number.isSafeInteger(revision) || revision <= 0) return -1;
+  if (revision !== null && (!Number.isSafeInteger(revision) || revision <= 0)) return -1;
   const matches = [];
   for (const [index, message] of messages.entries()) {
     if (message.role === "agent" && message.kind !== "subagent"
       && message.provider === terminal.provider && message.threadId === terminal.threadId
-      && message.turnId === terminal.turnId && Number(message.terminalRevision) === revision
+      && message.turnId === terminal.turnId && Number(message.terminalRevision) > 0
+      && (revision === null || Number(message.terminalRevision) === revision)
       && String(message.text ?? "").trim() === answer
       && (message.semanticSlot === "final" || ["final", "final_answer", "finalAnswer"].includes(message.phase)
         || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)))) {
@@ -1073,7 +1074,7 @@ function reconciledMessages(taskIdValue) {
     const references = final?.responseAnnotationReferences;
     const slot = references?.length
       ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
-    if (slot >= 0 && !durableMessages[slot].responseAnnotationReferences?.length) {
+    if (slot >= 0 && !Array.isArray(durableMessages[slot].responseAnnotationReferences)) {
       // Keep the canonical DOM identity during a same-revision body-only read.
       durableMessages[slot] = { ...durableMessages[slot], responseAnnotationReferences: references };
     } else overlays.delete(turnId);
@@ -1518,7 +1519,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
   if (!completion) return boundaryChanged;
   const slot = completion.references?.length
     ? canonicalTerminalCitationSlot(durableMessages, completion, completion.answer, completion.revision) : -1;
-  const needsReferences = slot >= 0 && !durableMessages[slot].responseAnnotationReferences?.length;
+  const needsReferences = slot >= 0 && !Array.isArray(durableMessages[slot].responseAnnotationReferences);
   if (!needsReferences && completedConversationTurnVisible(durableMessages, {
     provider: completion.provider,
     threadId: completion.threadId,
@@ -1551,7 +1552,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       author: replacement.provider === "claude" ? "Claude" : "Codex",
       phase: "final",
       text: replacement.answer,
-      ...(replacement.references?.length ? { responseAnnotationReferences: replacement.references } : {}),
+      ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
       time: replacement.time,
       activities: Array.isArray(existingAgent?.activities) ? existingAgent.activities : [],
       activityCount: existingAgent?.activityCount,
@@ -1831,12 +1832,19 @@ function updateLiveMessage(taskIdValue, selected) {
     if (snapshotCompletionRemembered || removed || liveUsersChanged) renderTaskMessages(taskIdValue);
   }
   const previousLive = liveCardsByTask.get(taskIdValue);
-  const phase = run.responsePhase ?? "";
-  const references = window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences);
-  const sameLiveFinal = ["final", "final_answer", "finalAnswer"].includes(phase) && run.responseItemId
-    && previousLive?.itemId === run.responseItemId && previousLive.turnId === run.turnId
+  const reportedPhase = run.responsePhase ?? "";
+  const references = Array.isArray(run.responseAnnotationReferences)
+    ? window.AgentHubMessageView.normalizedResponseAnnotationReferences(run.responseAnnotationReferences) : null;
+  const finalPhases = ["final", "final_answer", "finalAnswer"];
+  // A thin snapshot may omit both phase and citation metadata for the exact
+  // final already on screen. An explicit phase or any identity/body change
+  // still decides independently of the previous live projection.
+  const sameLiveFinal = finalPhases.includes(previousLive?.responsePhase)
+    && (!reportedPhase || finalPhases.includes(reportedPhase)) && run.responseItemId
+    && previousLive.itemId === run.responseItemId && previousLive.turnId === run.turnId
     && previousLive.provider === selected.provider && previousLive.threadId === selected.threadId
-    && previousLive.responsePhase === phase && previousLive.text === response;
+    && previousLive.text === response;
+  const phase = reportedPhase || (sameLiveFinal ? previousLive.responsePhase : "");
   const liveCard = mergeLiveMaintenance({
     author: selected.provider === "claude" ? "Claude" : "Codex",
     stage: window.AgentHubMessageProjection.userRunActivity(run).preparing
@@ -1849,8 +1857,7 @@ function updateLiveMessage(taskIdValue, selected) {
     activityTimeline: run.activityTimeline,
     activityGroups: run.activityGroups ?? [],
     responsePhase: phase,
-    responseAnnotationReferences: references.length ? references : sameLiveFinal
-      ? previousLive.responseAnnotationReferences : [],
+    responseAnnotationReferences: references ?? (sameLiveFinal ? previousLive.responseAnnotationReferences : []),
     threadId: selected.threadId,
     turnId: run.turnId,
     itemId: run.responseItemId ?? null,
@@ -3643,7 +3650,43 @@ function mergeNewestHistory(previous, newest) {
 
 // Keep the loaded ranges in history order. Pagination walks back from the
 // newest range, so an older retained page cannot hide a gap in front of it.
+function applyLiveCitationHandoff(messages, live) {
+  if (!live?.itemId || !live.responseAnnotationReferences?.length
+    || !["final", "final_answer", "finalAnswer"].includes(live.responsePhase)) return messages;
+  const slot = canonicalTerminalCitationSlot(messages, live, String(live.text ?? "").trim(), null);
+  const final = messages[slot];
+  const codexAlias = live.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(live.itemId)
+    && final?.itemId === live.turnId + ":rollout-agent:final";
+  if (!final || final.projectionState !== "completed" || Array.isArray(final.responseAnnotationReferences)
+    || (final.itemId !== live.itemId && !codexAlias)) return messages;
+  return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
+}
+
 function refreshHistoryRanges(previous, history, messages) {
+  const retained = new Map();
+  for (const range of previous) {
+    for (const message of range.messages) {
+      if (message.role === "agent" && message.kind !== "subagent") {
+        retained.set(message.id, retained.has(message.id) ? null : message);
+      }
+    }
+  }
+  messages = messages.map(message => {
+    if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
+    const prior = retained.get(message.id);
+    // A compact reread can omit citation metadata. The same canonical final
+    // may keep it, while a changed revision, item, answer or binding cannot.
+    return prior?.responseAnnotationReferences?.length
+      && message.projectionState === "completed" && prior.projectionState === "completed"
+      && message.terminalRevision > 0 && message.terminalRevision === prior.terminalRevision
+      && message.provider === prior.provider && message.threadId === prior.threadId
+      && message.turnId === prior.turnId && message.itemId && message.itemId === prior.itemId
+      && message.phase === prior.phase && message.text === prior.text
+      ? { ...message, responseAnnotationReferences: prior.responseAnnotationReferences,
+        ...(prior.responseAnnotationBatches?.length && !message.responseAnnotationBatches?.length
+          ? { responseAnnotationBatches: prior.responseAnnotationBatches } : {}) }
+      : message;
+  });
   const ranges = previous.filter(range => range.start < history.start);
   const older = ranges.at(-1);
   if (older && older.end >= history.start) {
@@ -3869,8 +3912,9 @@ function applyOpened(result, {
   const existingPage = historyPageByTask.get(id);
   const previousPage = existingPage && sameIdentity(existingPage.identity, history) ? existingPage : null;
   const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
-  const newest = preparedHistory?.messages
+  const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
+  const newest = applyLiveCitationHandoff(incoming, liveCardsByTask.get(id));
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));

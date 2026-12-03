@@ -739,7 +739,17 @@ test("an explicit plain rollout final clears earlier citations through SQLite an
     assert.equal(durable[0].messages.at(-1).text, "Plain final.");
     const merged = mergeDurableTaskHistory(earlier, durable);
     assert.equal(merged[0].messages.at(-1).text, "Plain final.");
-    assert.deepEqual(merged[0].messages.at(-1).responseAnnotationReferences ?? [], [], "stale hydration cannot restore cleared references");
+    assert.deepEqual(merged[0].messages.at(-1).responseAnnotationReferences, [], "stale hydration cannot restore cleared references");
+    const { createDesktopTaskHistoryFactory } = await import("../../src/interfaces/desktop/desktop-task-history.mjs");
+    const binding = { ...task, streamId: "stream-citation" };
+    const history = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => 42 },
+      catalog: { entries: () => [binding] },
+      historyReader: { read: key => ({ history: store.history(key) }) },
+      responseBudget: { fit: payload => payload },
+    });
+    const envelope = await history({ ...binding, includeActive: false });
+    assert.deepEqual(envelope.items[0].messages.at(-1).responseAnnotationReferences, []);
   } finally {
     store.close();
     await rm(path.dirname(filePath), { recursive: true, force: true });

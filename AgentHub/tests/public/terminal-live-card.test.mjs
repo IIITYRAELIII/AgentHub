@@ -246,3 +246,149 @@ test("snapshot final paints the exact citation before history and keeps it after
     assert.deepEqual([...errors, ...coldErrors], []);
   } finally { await browser.close(); }
 });
+
+test("an exact synthetic prompt keeps its final citation through a thin live frame and terminal handoff", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const initial = activeSnapshot("s1-synthetic-active");
+    const run = initial.tasks[0].run;
+    const clientUserMessageId = "synthetic-batch";
+    const user = { role: "user", itemId: "user-command:v1:synthetic", clientUserMessageId,
+      turnUserSlot: "root", text: "Synthetic request",
+      responseAnnotations: [{ text: "Selected fragment", annotation: "Exact comment" }] };
+    const answer = "X".repeat(26) + " Цитата 1";
+    const references = [{ index: 1, position: { start: 27, end: 35 }, target: {
+      clientUserMessageId, explicitBatch: true, batchScoped: true,
+    } }];
+    Object.assign(run, { clientUserMessageId, userMessages: [user], response: answer,
+      responsePhase: "final_answer", responseItemId: "msg_synthetic-final", responseAnnotationReferences: references });
+    const pending = { ...finalHistory, version: "s1-synthetic-pending",
+      items: [{ id: run.turnId, active: true, messages: [user] }] };
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+    const live = page.locator("[data-chat-live] button[data-response-citation-target]");
+    await live.waitFor();
+    assert.equal(await live.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
+
+    for (const [label, change] of [
+      ["foreign item", { responseItemId: "msg_foreign" }],
+      ["changed text", { response: answer + " changed" }],
+      ["explicit commentary", { responsePhase: "commentary" }],
+      ["explicit empty clears", { responseAnnotationReferences: [] }],
+      ["exact", {}],
+    ]) {
+      const thin = structuredClone(initial);
+      thin.version = "s1-synthetic-thin-" + label;
+      delete thin.tasks[0].run.responsePhase;
+      delete thin.tasks[0].run.responseAnnotationReferences;
+      Object.assign(thin.tasks[0].run, change);
+      await applyFixtureSnapshot(page, thin);
+      await afterPaint(page);
+      assert.equal(await live.count(), label === "exact" ? 1 : 0, label);
+      if (label !== "exact") {
+        await applyFixtureSnapshot(page, { ...initial, version: "s1-synthetic-restore-" + label });
+        await live.waitFor();
+      }
+    }
+
+    const complete = structuredClone(initial);
+    complete.version = "s1-synthetic-idle";
+    const selected = complete.tasks[0];
+    delete selected.run;
+    Object.assign(selected, {
+      running: false, lastAnswer: "", lastAnswerTurnId: run.turnId, lastAnswerRevision: 1,
+      latestFinal: { provider: "codex", threadId: "thread-a", turnId: run.turnId, revision: 1 },
+    });
+    await applyFixtureSnapshot(page, complete);
+    const citation = target => target.locator("[data-chat-log] button[data-response-citation-target]");
+    const check = async target => {
+      await citation(target).waitFor();
+      assert.equal(await citation(target).count(), 1);
+      await citation(target).click();
+      await target.locator(".msg-annotation-content.is-citation-target").getByText("Selected fragment").waitFor();
+    };
+    await check(page);
+    const durable = { ...finalHistory, version: "s1-synthetic-durable", items: [{
+      ...finalHistory.items[0], messages: [user, { ...finalHistory.items[0].messages[1], text: answer,
+        responseAnnotationReferences: references }],
+    }] };
+    const cold = await browser.newPage({ viewport: { width: 390, height: 840 } });
+    cold.setDefaultTimeout(4_000);
+    const coldErrors = await openFixture(cold, { fixtureSnapshot: complete, fixtureHistory: durable });
+    for (const reload of [false, true]) {
+      if (reload) await cold.reload();
+      await cold.evaluate(() => window.AgentHub.showSelectedTask());
+      await check(cold);
+    }
+    assert.deepEqual([...errors, ...coldErrors], []);
+  } finally { await browser.close(); }
+});
+
+
+test("two exact batches survive a terminal history handoff and sparse same-revision refresh", { timeout: 35_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const initial = activeSnapshot("two-qualified-final");
+    const run = initial.tasks[0].run;
+    const users = [
+      { role: "user", itemId: "user-command:v1:first", clientUserMessageId: "first-batch", turnUserSlot: "root",
+        text: "First request", responseAnnotations: [{ text: "First fragment", annotation: "First comment" }] },
+      { role: "user", itemId: "user-second", clientUserMessageId: "second-batch", turnUserSlot: "steer",
+        text: "Second request", responseAnnotations: [{ text: "Second fragment", annotation: "Second comment" }] },
+      { role: "user", itemId: "user-command:v1:service", clientUserMessageId: "service", turnUserSlot: "steer",
+        text: "Build status" },
+    ];
+    const answer = "A".repeat(34) + "Цитата 1" + "\n\n" + "B".repeat(480) + "Цитата 1";
+    const references = users.slice(0, 2).toReversed().map((user, index) => ({
+      index: 1, position: { start: index ? 524 : 34, end: index ? 532 : 42 },
+      target: { clientUserMessageId: user.clientUserMessageId, explicitBatch: true, batchScoped: true },
+    }));
+    Object.assign(run, { clientUserMessageId: users[0].clientUserMessageId, userMessages: users,
+      response: answer, responseItemId: "msg_native-final", responsePhase: "final_answer",
+      responseAnnotationReferences: references });
+    const pending = { ...finalHistory, version: "two-qualified-pending",
+      items: [{ id: run.turnId, active: true, messages: users }] };
+    const exactFinal = { role: "agent", itemId: run.turnId + ":rollout-agent:final", phase: "final_answer", text: answer };
+    const historyOf = (version, agent, terminalRevision = 1) => ({ ...finalHistory, version, items: [{
+      id: run.turnId, completed: true, status: "completed", terminalRevision, messages: [...users, agent],
+    }] });
+    const errors = await openFixture(page, { fixtureSnapshot: initial, fixtureHistory: pending });
+    const expected = ["client\u001fsecond-batch", "client\u001ffirst-batch"];
+    const targets = (visibleRoot) => page.locator(visibleRoot + " button[data-response-citation-target]");
+    const getTargets = visibleRoot => targets(visibleRoot).evaluateAll(nodes => nodes.map(node => node.dataset.responseCitationTarget));
+    await targets("[data-chat-live]").first().waitFor();
+    assert.deepEqual(await getTargets("[data-chat-live]"), expected);
+
+    const show = async (history) => {
+      await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
+      await page.locator("[data-stream-task-id='stream-b']").first().click();
+      await page.locator("[data-stream-task-id='stream-a']").first().click();
+      await page.waitForFunction(version => document.querySelector("[data-chat-log] [data-item-id='" + version + "']"),
+        history.items[0].messages.at(-1).itemId);
+      await afterPaint(page);
+    };
+    await show(historyOf("two-first-body-only", exactFinal));
+    assert.deepEqual(await getTargets("[data-chat-log]"), expected, "history before idle keeps the live exact references");
+    await show(historyOf("two-verified", { ...exactFinal, responseAnnotationReferences: references }));
+    assert.deepEqual(await getTargets("[data-chat-log]"), expected);
+    await show(historyOf("two-late-body-only", exactFinal));
+    assert.deepEqual(await getTargets("[data-chat-log]"), expected, "a later same-revision read keeps confirmed references");
+    for (const [index, user] of [[0, users[1]], [1, users[0]]]) {
+      await targets("[data-chat-log]").nth(index).click();
+      await page.locator('[data-item-id="' + user.itemId + '"] .msg-annotation-content.is-citation-target')
+        .getByText(user.responseAnnotations[0].text, { exact: true }).waitFor();
+    }
+    await show(historyOf("two-explicit-clear", { ...exactFinal, responseAnnotationReferences: [] }));
+    assert.deepEqual(await getTargets("[data-chat-log]"), [], "an explicit history clear wins");
+    await show(historyOf("two-body-only-after-clear", exactFinal));
+    assert.deepEqual(await getTargets("[data-chat-log]"), [], "an omitted field does not revive cleared references");
+    await show(historyOf("two-verified-before-revision", { ...exactFinal, responseAnnotationReferences: references }));
+    assert.deepEqual(await getTargets("[data-chat-log]"), expected);
+    await show(historyOf("two-new-revision", exactFinal, 2));
+    assert.deepEqual(await getTargets("[data-chat-log]"), [], "a new terminal revision does not inherit references");
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

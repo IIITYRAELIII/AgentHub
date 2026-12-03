@@ -1461,7 +1461,8 @@ export function createDesktopTaskHistoryFactory({
                       ?? embeddedAnnotations?.request),
                   }
                   : {}),
-                ...(references.length ? { responseAnnotationReferences: references } : {}),
+                ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
+                  ? { responseAnnotationReferences: references } : {}),
                 ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),
                 ...(message.phase ? { phase: String(message.phase) } : {}),
                 ...(userSubmittedAt

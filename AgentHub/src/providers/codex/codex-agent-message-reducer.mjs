@@ -196,7 +196,9 @@ export function completeCodexAgentMessage(run, { turnId = null, item = null } = 
     ...(Array.isArray(item.questions) ? { questions: structuredClone(item.questions) } : {}),
   });
   if (typeof item.text === "string") {
+    const replacesReferences = Array.isArray(message.responseAnnotationReferences);
     setProviderText(message, item.text);
+    if (replacesReferences) message.responseAnnotationReferences ??= [];
     delete message.textComplete;
   }
   markNativeMessage(message);
