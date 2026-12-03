@@ -196,7 +196,7 @@ export class GitHubAccountService {
     catch (error) { if (error.status === 401) await this.vault.reject(credential.row); throw error; }
   }
 
-  async request(pathname, options = {}, { expectedAccountId = null } = {}) {
+  async request(pathname, options = {}, { expectedAccountId = null, prepareOptions = null, verifyAccess = null } = {}) {
     if (expectedAccountId === null) {
       const row = await this.vault.read();
       if (!row) throw new Error("Подключите GitHub-аккаунт");
@@ -216,6 +216,27 @@ export class GitHubAccountService {
         }
       } catch (error) {
         throw Object.assign(new Error(error.message), { code: "GITHUB_ACCOUNT_NOT_READY" });
+      }
+      const ensureSelected = async () => {
+        if ((await this.vault.selection())?.id !== credential.row.id) {
+          throw Object.assign(new Error("Подключение GitHub изменилось. Проверьте автора и отправьте отчёт снова."),
+            { code: "GITHUB_ACCOUNT_NOT_READY" });
+        }
+      };
+      const checkAccess = async () => {
+        try {
+          await verifyAccess?.((route, settings) => this.#requestWithCredential(route, settings, credential),
+            /^(?:gho_|ghp_)/u.test(credential.token));
+        } catch (error) {
+          error.code = "GITHUB_ISSUE_PREFLIGHT_FAILED";
+          throw error;
+        }
+        await ensureSelected();
+      };
+      if (prepareOptions) {
+        await checkAccess();
+        options = await prepareOptions(options);
+        await checkAccess();
       }
       return this.#requestWithCredential(pathname, options, credential);
     });

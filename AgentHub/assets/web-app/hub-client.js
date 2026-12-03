@@ -4407,10 +4407,25 @@ agentHub.on("devices:revoke", ({ deviceId }) => void runAction(async () => {
 
 agentHub.on("bug-report:open-issue", ({ href }) => void runAction(() => openExternalHttpsPage(href)));
 
-agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed }) => void (async () => {
+agentHub.on("bug-report:submit", ({ title, text, accountId, reportId, confirmed, attachments = [] }) => void (async () => {
+  const paths = [];
   try {
-    const result = await control("submit-bug-report", { title, text, accountId, reportId, confirmed });
-    agentHub.completeBugReport(result);
+    for (const item of attachments) {
+      item.prepared ??= await window.AgentHubComposerFiles.prepare(item.file, {
+        name: item.name, type: item.type, size: item.size,
+      }, { uploadId: item.uploadId });
+      paths.push(await uploadAttachment(item.prepared, { messageRequestId: reportId }));
+    }
+  } catch (error) {
+    agentHub.completeBugReport({ error: "Не удалось загрузить вложение. " + hubErrorMessage(error) },
+      { beforeReportRequest: true });
+    return;
+  }
+  try {
+    const result = await control("submit-bug-report", { title, text, accountId, reportId, confirmed, clientTraceId: reportId,
+      ...(paths.length ? { attachments: paths } : {}),
+    });
+    agentHub.completeBugReport(result ?? { unknown: true });
   } catch (error) {
     if (isConnectionFailure(error)) recordTransientConnectionFailure();
     agentHub.completeBugReport({ error: "Не удалось подтвердить публикацию. " + hubErrorMessage(error), unknown: true });

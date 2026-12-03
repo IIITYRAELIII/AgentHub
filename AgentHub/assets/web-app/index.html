@@ -2162,7 +2162,7 @@
             </svg>
             <span>Сообщить о баге</span>
           </button>
-          <form class="bug-report-form" data-bug-report-form hidden>
+          <form class="bug-report-form" data-bug-report-form novalidate hidden>
             <p class="bug-report-hint" data-bug-report-account></p>
             <button type="button" class="chip-button ghost" data-bug-report-login hidden>Перейти к входу в GitHub</button>
             <label class="bug-report-field">
@@ -2174,11 +2174,12 @@
               <textarea data-bug-report-text rows="5" maxlength="20000"
                 placeholder="Опишите проблему и как её повторить"></textarea>
             </label>
-            <p class="bug-report-hint">В черновике GitHub можно прикрепить скриншоты и проверить отчёт перед публикацией. Используется аккаунт, открытый в браузере.</p>
+            <div class="attachments" data-bug-report-attachments hidden aria-label="Вложения отчёта"></div>
+            <input type="file" multiple data-bug-report-file-input hidden>
+            <p class="bug-report-hint" data-bug-report-attachment-hint hidden>При отправке файлы загрузятся на storage.to. Любой, у кого есть ссылка, сможет скачать их в течение 7 суток.</p>
             <div class="bug-report-actions">
+              <button type="button" class="chip-button ghost" data-bug-report-attach>Прикрепить файл</button>
               <button type="submit" class="chip-button primary" data-bug-report-submit disabled>Опубликовать на GitHub</button>
-              <button type="button" class="chip-button ghost" data-bug-report-draft disabled>Подготовить со скриншотами</button>
-              <button type="button" class="chip-button ghost" data-bug-report-copy-description hidden>Скопировать описание</button>
             </div>
           </form>
           <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite" tabindex="-1" hidden></p>

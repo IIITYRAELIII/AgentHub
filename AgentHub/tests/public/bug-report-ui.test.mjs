@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
+import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
 
 const source = await readFile(new URL("../../assets/web-app/bug-report-flow.js", import.meta.url), "utf8");
 const context = vm.createContext({ window: {}, URL });
@@ -41,20 +44,6 @@ test("successful publication closes the form with the exact issue link", () => {
   assert.equal(flow.complete({ issueUrl: "https://other.invalid/issues/42", issueNumber: 42 }).formHidden, false);
 });
 
-test("the GitHub draft preserves the title and keeps oversized descriptions available to copy", () => {
-  const title = "Ошибка & детали";
-  const text = "Заголовок\nСтрока #2";
-  const draft = flow.draftDestination(title, text);
-  const url = new URL(draft.href);
-  assert.equal(url.origin + url.pathname, "https://github.com/IIITYRAELIII/AgentHub/issues/new");
-  assert.equal(url.searchParams.get("title"), title);
-  assert.equal(url.searchParams.get("body"), text);
-  assert.equal(draft.copyDescription, false);
-  const large = flow.draftDestination(title, "я".repeat(4_000));
-  assert.equal(large.copyDescription, true);
-  assert.equal(new URL(large.href).searchParams.has("body"), false);
-});
-
 test("settings feedback requires a GitHub account, retains refused drafts and exposes the published issue", { timeout: 40_000 }, async () => {
   const browser = await launchBrowser();
   const issueUrl = "https://github.com/IIITYRAELIII/AgentHub/issues/42";
@@ -70,8 +59,7 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       await page.context().route("https://github.com/IIITYRAELIII/AgentHub/issues/**", async route => {
         assert.equal(route.request().method(), "GET");
         const url = new URL(route.request().url());
-        const expected = new Set(["/IIITYRAELIII/AgentHub/issues/new", "/IIITYRAELIII/AgentHub/issues/42"]);
-        assert.ok(expected.has(url.pathname));
+        assert.equal(url.pathname, "/IIITYRAELIII/AgentHub/issues/42");
         navigations.push(url);
         return route.fulfill({ contentType: "text/html", body: "<title>Mock GitHub</title>" });
       });
@@ -92,12 +80,11 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       await page.getByRole("button", { name: "Сообщить о баге" }).click();
       const form = page.locator("[data-bug-report-form]");
       const submit = form.getByRole("button", { name: "Опубликовать на GitHub" });
-      const prepare = form.getByRole("button", { name: "Подготовить со скриншотами" });
       const title = form.getByRole("textbox", { name: "Заголовок" });
       const text = form.getByRole("textbox", { name: "Что произошло" });
       await form.getByText("Войдите в GitHub", { exact: false }).waitFor();
       assert.equal(await submit.isDisabled(), true);
-      assert.equal(await prepare.isDisabled(), true);
+      assert.equal(await form.getByRole("button", { name: "Подготовить со скриншотами" }).count(), 0);
       await title.fill("Исчез ползунок");
       await text.fill("Шаги воспроизведения.");
       await form.dispatchEvent("submit");
@@ -108,25 +95,20 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
         window.AgentHub.setGitHubAccount(githubAccount);
       });
       await form.getByText("Автор в GitHub: test-author").waitFor();
-      const [draftPage] = await Promise.all([page.waitForEvent("popup"), prepare.click()]);
-      const draftUrl = new URL(draftPage.url());
-      assert.equal(draftUrl.pathname, "/IIITYRAELIII/AgentHub/issues/new");
-      assert.equal(draftUrl.searchParams.get("title"), "Исчез ползунок");
-      assert.equal(draftUrl.searchParams.get("body"), "Шаги воспроизведения.");
-      assert.equal(requests.length, 0);
-      assert.equal(await text.inputValue(), "Шаги воспроизведения.");
-      await draftPage.close();
       await submit.click();
       const status = page.locator("[data-bug-report-status]");
       await status.getByText("GitHub отклонил публикацию (403).", { exact: true }).waitFor();
-      assert.ok(await status.evaluate(node => {
+      const refusal = await status.evaluate(node => {
         const box = node.getBoundingClientRect();
-        return document.activeElement === node && box.top >= 0 && box.bottom <= innerHeight;
-      }));
+        return { focused: document.activeElement === node, top: box.top, bottom: box.bottom, height: innerHeight,
+          active: document.activeElement?.outerHTML.slice(0, 130) };
+      });
+      assert.ok(refusal.focused && refusal.top >= 0 && refusal.bottom <= refusal.height, JSON.stringify({ width, refusal }));
       assert.equal(await title.inputValue(), "Исчез ползунок");
       assert.equal(await text.inputValue(), "Шаги воспроизведения.");
       assert.equal(requests.length, 1);
       const { clientTiming, clientTraceId, reportId, ...sent } = requests[0].params;
+      assert.equal(clientTraceId, reportId);
       assert.deepEqual(sent, { title: "Исчез ползунок", text: "Шаги воспроизведения.", accountId: 7, confirmed: true });
       assert.equal(requests[0].commandId, reportId);
       assert.match(reportId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
@@ -136,21 +118,6 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       assert.match(await status.textContent(), /GitHub не подтвердил создание issue\./u);
       assert.notEqual(requests[1].commandId, reportId);
       assert.equal(await recoveryLink.getAttribute("href"), "https://github.com/IIITYRAELIII/AgentHub/issues");
-      await title.fill("Другой отчёт");
-      await text.fill("я".repeat(4_000));
-      const [otherDraft] = await Promise.all([page.waitForEvent("popup"), prepare.click()]);
-      assert.equal(new URL(otherDraft.url()).searchParams.get("title"), "Другой отчёт");
-      await otherDraft.close();
-      const copyDescription = form.getByRole("button", { name: "Скопировать описание" });
-      assert.equal(await copyDescription.isVisible(), true);
-      await title.fill("Исчез ползунок");
-      await text.fill("Шаги воспроизведения.");
-      await prepare.click();
-      assert.equal(await recoveryLink.getAttribute("href"), "https://github.com/IIITYRAELIII/AgentHub/issues");
-      assert.match(await status.textContent(), /GitHub не подтвердил создание issue\./u);
-      assert.equal(await copyDescription.isVisible(), false);
-      assert.equal(navigations.length, 2);
-      assert.equal(requests.length, 2);
       await submit.click();
       const link = status.getByRole("link", { name: "Открыть issue #42" });
       await link.waitFor();
@@ -165,6 +132,9 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       const [issuePage] = await Promise.all([page.waitForEvent("popup"), link.click()]);
       assert.equal(issuePage.url(), issueUrl);
       await issuePage.close();
+      assert.equal(navigations.length, 1);
+      assert.equal(new URL(page.url()).origin, "http://127.0.0.1");
+      assert.match(await page.title(), /Agent Hub/u);
       assert.deepEqual(errors, []);
       const evidence = process.env.HUB616_QA_SCREENSHOT_DIR;
       if (evidence) {
@@ -173,5 +143,130 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       }
       await page.close();
     }
+  } finally { await browser.close(); }
+});
+
+
+test("feedback stages pasted and selected files together before publication", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    const initial = snapshot();
+    initial.server = { githubAccount: { status: "connected", account: { id: 7, login: "test-author" } } };
+    const errors = await openClientEventFixture(page, { fixtureSnapshot: initial, surface: "web", localWeb: true, chunkedUpload: true });
+    const publications = [];
+    await page.route("**/api/control", async route => {
+      const request = route.request().postDataJSON();
+      if (request?.action !== "submit-bug-report") return route.fallback();
+      publications.push(request);
+      const result = publications.length === 1 ? { error: "Хранилище недоступно" }
+        : { issueUrl: "https://github.com/IIITYRAELIII/AgentHub/issues/42", issueNumber: 42 };
+      return route.fulfill({ json: { ok: true, result } });
+    });
+    await page.locator('[data-panel-open="settings"]').click();
+    await page.getByRole("button", { name: "Сообщить о баге" }).click();
+    const form = page.locator("[data-bug-report-form]");
+    const body = form.getByRole("textbox", { name: "Что произошло" });
+    const payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD/0AAAAASUVORK5CYII=";
+    await body.evaluate((input, png) => {
+      const bytes = Uint8Array.from(atob(png), char => char.charCodeAt(0));
+      const data = new DataTransfer();
+      data.items.add(new File([bytes], "clipboard.png", { type: "image/png" }));
+      input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+    }, payload);
+    await form.getByRole("img", { name: "clipboard.png" }).waitFor();
+    await form.locator("[data-bug-report-file-input]").setInputFiles({
+      name: "picker.png", mimeType: "image/png", buffer: Buffer.from(payload, "base64"),
+    });
+    await form.getByRole("img", { name: "picker.png" }).waitFor();
+    assert.equal(await form.locator("[data-bug-report-attachments] [data-attachment-index]").count(), 2);
+    await form.locator("[data-bug-report-attachments] [data-attachment-index]").last().click();
+    assert.equal(await form.getByRole("img", { name: "clipboard.png" }).count(), 1);
+    assert.equal(await form.getByRole("img", { name: "picker.png" }).count(), 0);
+    assert.equal(publications.length, 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem("fixture:upload-log")), null);
+    await form.getByRole("textbox", { name: "Заголовок" }).fill("Синтетический отчёт");
+    await body.fill("Синтетический текст");
+    await form.getByText(/storage\.to.*7 суток/u).waitFor();
+    const submit = form.getByRole("button", { name: "Опубликовать на GitHub" });
+    await submit.click();
+    await page.getByText("Хранилище недоступно", { exact: true }).waitFor();
+    assert.equal(await form.getByRole("img", { name: "clipboard.png" }).count(), 1);
+    assert.equal(await body.inputValue(), "Синтетический текст");
+    assert.equal(publications.length, 1);
+    assert.deepEqual(publications[0].params.attachments.map(file => file.split("-").at(-1)), ["clipboard.png"]);
+    await submit.click();
+    await page.getByRole("link", { name: "Открыть issue #42" }).waitFor();
+    assert.equal(publications.length, 2);
+    assert.equal(await form.locator("[data-bug-report-attachments] img").count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  } finally { await browser.close(); }
+});
+
+test("staging failure during an uncertain repeat keeps the original durable report ID", { timeout: 30_000 }, async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "hub-feedback-browser-replay-"));
+  const issue = { issueUrl: "https://github.com/IIITYRAELIII/AgentHub/issues/42", issueNumber: 42 };
+  let issuePosts = 0;
+  const control = createDesktopControlRouter({
+    handlers: { "submit-bug-report": async () => { ++issuePosts; return issue; } },
+    mutationActions: ["submit-bug-report"],
+    receiptFile: path.join(dir, "receipts.sqlite"),
+  });
+  t.after(async () => { await control.close(); await rm(dir, { recursive: true, force: true }); });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(7_000);
+    const initial = snapshot();
+    initial.server = { githubAccount: { status: "connected", account: { id: 7, login: "test-author" } } };
+    const errors = await openClientEventFixture(page, {
+      fixtureSnapshot: initial, surface: "web", localWeb: true, chunkedUpload: true,
+    });
+    const commands = [];
+    let stagingUnavailable = false;
+    await page.route(/\/api\/attachment-upload(?:\?|$)/u, route => stagingUnavailable
+      ? route.fulfill({ status: 422, json: { error: "Временный отказ загрузки" } })
+      : route.fallback());
+    await page.route("**/api/control", async route => {
+      const request = route.request().postDataJSON();
+      if (request?.action !== "submit-bug-report") return route.fallback();
+      commands.push(request);
+      const result = await control.handleDesktopControl({
+        action: request.action, params: request.params,
+        context: { source: "local-mini-app", commandId: request.commandId },
+      });
+      return route.fulfill({ json: { ok: true, result: commands.length === 1 ? { unknown: true } : result } });
+    });
+    await page.locator('[data-mobile-dialogs-tab="more"]').click();
+    await page.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+    await page.getByRole("button", { name: "Сообщить о баге" }).click();
+    const form = page.locator("[data-bug-report-form]");
+    await form.getByRole("textbox", { name: "Заголовок" }).fill("Синтетический отчёт");
+    await form.getByRole("textbox", { name: "Что произошло" }).fill("Синтетический текст");
+    await form.locator("[data-bug-report-file-input]").setInputFiles({
+      name: "fixture.txt", mimeType: "text/plain", buffer: Buffer.from("synthetic"),
+    });
+    const submit = form.getByRole("button", { name: "Опубликовать на GitHub" });
+    await submit.click();
+    const recoveryLink = page.getByRole("link", { name: "Открыть GitHub Issues" });
+    await recoveryLink.waitFor();
+    assert.equal(issuePosts, 1);
+    stagingUnavailable = true;
+    await submit.click();
+    await page.getByText(/Результат предыдущей публикации не подтверждён/u).waitFor();
+    assert.equal(await recoveryLink.isVisible(), true);
+    assert.equal(await form.getByRole("textbox", { name: "Что произошло" }).inputValue(), "Синтетический текст");
+    assert.equal(await form.locator("[data-bug-report-attachments] [data-attachment-index]").count(), 1);
+    assert.equal(commands.length, 1);
+    stagingUnavailable = false;
+    await submit.click();
+    await page.getByRole("link", { name: "Открыть issue #42" }).waitFor();
+    assert.equal(commands.length, 2);
+    assert.equal(commands[1].commandId, commands[0].commandId);
+    assert.equal(commands[1].params.reportId, commands[0].params.reportId);
+    assert.equal(issuePosts, 1);
+    assert.deepEqual(errors.filter(error => !/^Failed to load resource: .* status of 422 \(/u.test(error)), []);
   } finally { await browser.close(); }
 });

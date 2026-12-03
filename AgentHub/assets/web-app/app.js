@@ -361,8 +361,10 @@ const bugReportText = document.querySelector("[data-bug-report-text]");
 const bugReportAccount = document.querySelector("[data-bug-report-account]");
 const bugReportLogin = document.querySelector("[data-bug-report-login]");
 const bugReportSubmit = document.querySelector("[data-bug-report-submit]");
-const bugReportDraft = document.querySelector("[data-bug-report-draft]");
-const bugReportCopyDescription = document.querySelector("[data-bug-report-copy-description]");
+const bugReportAttachmentsBox = document.querySelector("[data-bug-report-attachments]");
+const bugReportFileInput = document.querySelector("[data-bug-report-file-input]");
+const bugReportAttach = document.querySelector("[data-bug-report-attach]");
+const bugReportAttachmentHint = document.querySelector("[data-bug-report-attachment-hint]");
 const bugReportStatus = document.querySelector("[data-bug-report-status]");
 const bugReportFlow = window.AgentHubBugReportFlow;
 const telegramFullscreenButton = document.querySelector("[data-telegram-fullscreen]");
@@ -9986,7 +9988,7 @@ function observeAttachmentThumbnail(node, item) {
   else window.queueMicrotask(load);
 }
 
-function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
+function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, removable = true }) {
   const strip = el("div", { class: "attachment-strip" });
   const gallery = resourceInteractions.imageGallery(items);
   items.forEach((item, index) => {
@@ -10082,7 +10084,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
       });
     }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
-    if (!readOnly) {
+    if (!readOnly && removable) {
       thumb.append(el("button", {
         type: "button", class: "attachment-remove", "data-attachment-index": index,
         title: "Удалить вложение", "aria-label": "Удалить вложение", text: "×",
@@ -11084,7 +11086,7 @@ function prepareForRuntimeReload() {
     drafts: drafts.values(),
     modalOpen,
     requestPending: pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
-    bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim()),
+    bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim() || bugReportAttachments.length),
     bugReportSending,
   })) return false;
   return true;
@@ -11169,6 +11171,61 @@ function openPanel() {
 
 let bugReportSending = false;
 let bugReportReceipt = null;
+const unconfirmedBugReports = new Map();
+const bugReportAttachments = [];
+const BUG_REPORT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+
+function renderBugReportAttachments() {
+  if (!bugReportAttachmentsBox) return;
+  bugReportAttachmentsBox.hidden = bugReportAttachments.length === 0;
+  if (bugReportAttachmentHint) bugReportAttachmentHint.hidden = bugReportAttachmentsBox.hidden;
+  bugReportAttachmentsBox.replaceChildren(...(bugReportAttachments.length
+    ? [renderAttachmentStrip(bugReportAttachments, { readOnly: false, removable: !bugReportSending })]
+    : []));
+}
+
+function removeBugReportAttachment(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= bugReportAttachments.length) return;
+  const [removed] = bugReportAttachments.splice(index, 1);
+  URL.revokeObjectURL(removed.url);
+  if (removed.prepared) window.AgentHubComposerFiles.settle([removed.prepared]);
+  pruneComposerFiles();
+  renderBugReportAttachments();
+}
+
+function addBugReportAttachments(files) {
+  if (bugReportSending) return;
+  let reason = "";
+  for (const file of files) {
+    if (bugReportAttachments.length === 8) { reason = "Можно приложить не больше 8 файлов."; break; }
+    const metadata = window.AgentHubComposerDraftReconciliation.safeAttachmentMetadata({
+      name: file.name, type: file.type || "application/octet-stream", size: file.size,
+    }, { maxBytes: BUG_REPORT_ATTACHMENT_MAX_BYTES });
+    if (!metadata) {
+      reason = "Проверьте имя и размер файла. Лимит вложения отчёта — 20 МиБ.";
+      continue;
+    }
+    bugReportAttachments.push({ ...metadata, file, url: URL.createObjectURL(file), uploadId: crypto.randomUUID() });
+  }
+  renderBugReportAttachments();
+  if (reason) setBugReportStatus(reason, "error");
+}
+
+bugReportAttach?.addEventListener("click", () => bugReportFileInput?.click());
+bugReportFileInput?.addEventListener("change", () => {
+  addBugReportAttachments(bugReportFileInput.files);
+  bugReportFileInput.value = "";
+});
+bugReportForm?.addEventListener("paste", (event) => {
+  const files = clipboardAttachmentFiles(event.clipboardData);
+  if (!files.length) return;
+  event.preventDefault();
+  addBugReportAttachments(files);
+});
+bugReportAttachmentsBox?.addEventListener("click", (event) => {
+  const remove = event.target.closest("[data-attachment-index]");
+  if (!bugReportSending && remove) removeBugReportAttachment(Number(remove.dataset.attachmentIndex));
+});
 
 function feedbackGitHubAccount() {
   const github = lastServerPayload?.githubAccount;
@@ -11183,7 +11240,6 @@ function renderBugReportAccount() {
     : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
   if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
   if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
-  if (bugReportDraft) bugReportDraft.disabled = bugReportSending || !account;
 }
 
 function setBugReportStatus(message = "", state = "", link = null) {
@@ -11207,12 +11263,17 @@ function applyBugReportFlowState(next) {
   if (bugReportTitle) bugReportTitle.disabled = next.sending;
   if (bugReportText) bugReportText.disabled = next.sending;
   if (bugReportSubmit) bugReportSubmit.textContent = next.sending ? "Публикуем…" : "Опубликовать на GitHub";
-  if (bugReportForm) bugReportForm.hidden = next.formHidden;
+  if (bugReportAttach) bugReportAttach.disabled = next.sending;
+  renderBugReportAttachments();
+  if (bugReportForm) {
+    bugReportForm.hidden = next.formHidden;
+    bugReportForm.setAttribute("aria-busy", String(next.sending));
+  }
   bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
   setBugReportStatus(next.status, next.statusState, next.link);
   renderBugReportAccount();
   if ((next.focus || next.published) && bugReportStatus?.getClientRects().length) {
-    bugReportStatus.scrollIntoView({ block: "nearest" });
+    bugReportStatus.scrollIntoView({ block: "center" });
     const target = next.published ? bugReportStatus.querySelector("a") : bugReportStatus;
     target?.focus({ preventScroll: true });
   }
@@ -11444,41 +11505,6 @@ function currentBugReportDraft(account) {
   };
 }
 
-function unconfirmedBugReportState(draft) {
-  const receipt = bugReportReceipt;
-  return receipt?.title === draft.title && receipt.text === draft.text && receipt.accountId === draft.accountId
-    ? receipt.unconfirmedState : null;
-}
-
-bugReportDraft?.addEventListener("click", () => {
-  const account = feedbackGitHubAccount();
-  if (!account || bugReportSending || !bugReportForm.reportValidity()) return;
-  const draft = currentBugReportDraft(account);
-  if (!draft.title) {
-    setBugReportStatus("Укажите заголовок.", "error");
-    bugReportTitle?.focus();
-    return;
-  }
-  const unconfirmed = unconfirmedBugReportState(draft);
-  if (unconfirmed) {
-    if (bugReportCopyDescription) bugReportCopyDescription.hidden = true;
-    applyBugReportFlowState(unconfirmed);
-    return;
-  }
-  const { href, copyDescription } = bugReportFlow.draftDestination(draft.title, draft.text);
-  if (bugReportCopyDescription) bugReportCopyDescription.hidden = !copyDescription;
-  const message = copyDescription
-    ? "Описание слишком длинное для ссылки. Скопируйте его и вставьте в черновик GitHub."
-    : "Прикрепите скриншоты и проверьте отчёт в редакторе GitHub.";
-  setBugReportStatus(message, "", { url: href, label: "Открыть черновик GitHub" });
-  bugReportStatus?.scrollIntoView({ block: "nearest" });
-  emit("bug-report:open-issue", { href });
-});
-
-bugReportCopyDescription?.addEventListener("click", () => {
-  emit("clipboard:write", { text: bugReportText.value.trim(), successMessage: "Описание скопировано" });
-});
-
 bugReportForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   if (bugReportSending) return;
@@ -11494,11 +11520,11 @@ bugReportForm?.addEventListener("submit", (event) => {
     bugReportTitle?.focus();
     return;
   }
-  const reportId = unconfirmedBugReportState(draft) ? bugReportReceipt.reportId : bugReportFlow.newReportId();
-  bugReportReceipt = { ...draft, reportId };
-  if (bugReportCopyDescription) bugReportCopyDescription.hidden = true;
+  const key = JSON.stringify([draft.accountId, draft.title, draft.text, bugReportAttachments.map(item => item.uploadId)]);
+  const reportId = unconfirmedBugReports.get(key) ?? bugReportFlow.newReportId();
+  bugReportReceipt = { key, reportId };
   applyBugReportFlowState(bugReportFlow.pending());
-  emit("bug-report:submit", { ...bugReportReceipt, confirmed: true });
+  emit("bug-report:submit", { ...draft, reportId, confirmed: true, attachments: [...bugReportAttachments] });
 });
 
 trustedDeviceCreate?.addEventListener("click", () => emit("devices:create"));
@@ -13148,14 +13174,22 @@ const AgentHub = {
   rollbackQueueComposerTransfer(applied) {
     return queueComposerTransfer.rollback(applied);
   },
-  completeBugReport(result = {}) {
-    const next = bugReportFlow.complete(result);
-    applyBugReportFlowState(next);
-    if (!next.published) {
-      if (bugReportReceipt) bugReportReceipt.unconfirmedState = result.unknown === true ? next : null;
-      return;
+  completeBugReport(result = {}, { beforeReportRequest = false } = {}) {
+    if (bugReportReceipt) {
+      const { key, reportId } = bugReportReceipt;
+      if (beforeReportRequest) {
+        if (unconfirmedBugReports.has(key)) {
+          result = { ...result, unknown: true,
+            error: result.error + " Результат предыдущей публикации не подтверждён." };
+        }
+      } else if (result.unknown === true) unconfirmedBugReports.set(key, reportId);
+      else unconfirmedBugReports.delete(key);
     }
     bugReportReceipt = null;
+    const next = bugReportFlow.complete(result);
+    applyBugReportFlowState(next);
+    if (!next.published) return;
+    while (bugReportAttachments.length) removeBugReportAttachment(bugReportAttachments.length - 1);
     if (bugReportTitle) bugReportTitle.value = "";
     if (bugReportText) bugReportText.value = "";
   },
