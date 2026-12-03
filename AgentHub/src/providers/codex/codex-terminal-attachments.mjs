@@ -1,7 +1,9 @@
+import path from "node:path";
 import { codexTerminalTraceInput } from "./codex-terminal-trace.mjs";
 
 export const CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES = 16 * 1024 * 1024;
 export const CODEX_TERMINAL_ATTACHMENT_RETRY_DELAYS_MS = Object.freeze([0, 100, 300, 600, 1_000, 2_000]);
+const NON_GENERATING_TERMINAL_ITEMS = new Set(["userMessage", "agentMessage", "plan", "reasoning", "contextCompaction"]);
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -29,8 +31,9 @@ export function codexTerminalAttachmentSources(activity, turnId) {
 }
 
 function completedGeneratedImagePath(item) {
-  return item?.type === "imageGeneration" && item.status === "completed"
+  const saved = item?.type === "imageGeneration" && item.status === "completed"
     && item.failure == null && typeof item.savedPath === "string" ? item.savedPath.trim() : "";
+  return saved ? path.resolve(saved) : "";
 }
 
 export function createCodexGeneratedImageCapture({ importAttachments, commandTrace, logger = console }) {
@@ -71,16 +74,23 @@ export function createCodexGeneratedImageCapture({ importAttachments, commandTra
     const images = runs.get(run);
     if (!images || turn?.itemsView !== "full" || threadId !== run.threadId || turn.id !== run.turnId
       || images.threadId !== threadId || images.turnId !== turn.id || !Array.isArray(turn.items)) return;
-    const paths = turn.items.filter((item) => item?.type === "imageGeneration").map(completedGeneratedImagePath);
-    const distinct = new Set(paths);
-    images.complete = !distinct.has("") && distinct.size === images.files.size
-      && [...images.files.keys()].every((value) => distinct.has(value));
+    images.complete = false;
+    const paths = new Set();
+    for (const item of turn.items) {
+      if (NON_GENERATING_TERMINAL_ITEMS.has(item?.type)) continue;
+      // Other tools can publish legacy generated outputs in the rollout.
+      const saved = completedGeneratedImagePath(item);
+      if (!saved) return;
+      paths.add(saved);
+    }
+    images.complete = paths.size === images.files.size && [...images.files.keys()].every((value) => paths.has(value));
   }
   function read(run, turnId) {
     const images = runs.get(run);
     if (!images || images.turnId !== turnId || images.threadId !== run.threadId) return null;
     const files = [...images.files.values()];
-    const available = () => files.flatMap((file) => file.attachment ? [file.attachment] : []);
+    const available = () => [...new Map(files.flatMap((file) =>
+      file.attachment ? [[file.attachment.id, file.attachment]] : [])).values()];
     const attachments = available();
     return {
       attachments,

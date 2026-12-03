@@ -37,18 +37,26 @@ test("native ImageGen output reaches the exact durable final without holding tex
   t.after(async () => { await traceStore.close(); await rm(directory, { recursive: true, force: true }); });
   await traceStore.initialize();
 
-  for (const mode of ["ready", "pending", "partial", "text"]) {
+  for (const mode of ["ready", "pending", "partial", "mixed", "alias", "text"]) {
     const run = { id: mode, provider: "codex", threadId: "thread", turnId: `turn-${mode}`, status: "running",
       clientUserMessageId: `command-${mode}`, projectRoot: directory, promptPreview: "Request",
       startedAt: new Date().toISOString(), rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
     const pathToPng = path.join(generatedImageRoot, `${mode}.png`);
     await writeFile(pathToPng, Buffer.from("synthetic image"));
     const secondPath = path.join(generatedImageRoot, `${mode}-second.png`);
-    const needsRollout = mode === "partial";
+    const needsRollout = mode === "partial" || mode === "mixed";
+    const legacyItem = { type: "mcpToolCall", server: "fixture", tool: "ideate", status: "completed",
+      result: { content: [{ type: "text", text: `Generated images are saved as ${secondPath} by default.` }] } };
     if (needsRollout) {
       await writeFile(secondPath, Buffer.from("second ImageGen output"));
       run.rolloutPath = path.join(directory, "partial.jsonl");
-      const outputItems = [pathToPng, secondPath].map((savedPath, index) => ({
+      const outputItems = [pathToPng, secondPath].map((savedPath, index) => mode === "mixed" && index > 0 ? ({
+        type: "response_item", payload: { type: "function_call_output",
+          internal_chat_message_metadata_passthrough: { turn_id: run.turnId },
+          output: [{ type: "input_text",
+            text: `Generated images are saved to the generated directory as ${savedPath.replaceAll("\\", "/")} by default.` }],
+        },
+      }) : ({
         type: "event_msg", payload: { type: "item_completed", turn_id: run.turnId,
           item: { type: "Extension", kind: "image_gen.generation", id: `image-${index}`, status: "completed", savedPath } },
       }));
@@ -91,6 +99,10 @@ test("native ImageGen output reaches the exact durable final without holding tex
       completeManaged: () => finalizer.finalize(run, { answer: "Final text", deliver: false }),
     });
     const item = { type: "imageGeneration", id: "image-call", status: "completed", savedPath: pathToPng };
+    const items = mode === "text" ? [] : [item, { type: "agentMessage", phase: "final_answer", text: "Final text" }];
+    if (mode === "alias") items.push({ ...item, id: "alias-call",
+      savedPath: `${path.dirname(pathToPng)}/./${path.basename(pathToPng)}` });
+    if (mode === "mixed") items.push(legacyItem);
     if (mode !== "text") {
       for (const [threadId, turnId] of [["other-thread", run.turnId], [run.threadId, "other-turn"],
         [run.threadId, run.turnId], [run.threadId, run.turnId]]) {
@@ -102,12 +114,11 @@ test("native ImageGen output reaches the exact durable final without holding tex
       }
     }
     await events.handle({ method: "turn/completed", params: { threadId: run.threadId,
-      turn: { id: run.turnId, status: "completed", itemsView: needsRollout ? "summary" : "full",
-        items: mode === "text" ? [] : [item] } } });
+      turn: { id: run.turnId, status: "completed", itemsView: mode === "partial" ? "summary" : "full", items } } });
     const first = await store.get(run);
     assert.equal(first.terminalRevision, 1);
     assert.equal(first.finalAnswer, "Final text");
-    assert.equal(first.payload.completion.responseAttachments.length, ["ready", "partial"].includes(mode) ? 1 : 0);
+    assert.equal(first.payload.completion.responseAttachments.length, mode === "pending" || mode === "text" ? 0 : 1);
     assert.equal(imported, mode === "text" ? 0 : 1);
     assert.equal(probed, needsRollout || mode === "text" ? 1 : 0);
     assert.equal(released, 1);
