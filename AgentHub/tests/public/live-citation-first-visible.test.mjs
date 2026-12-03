@@ -83,25 +83,31 @@ for (const mode of ["missing source annotations", "omitted final phase and refs"
         const sparse = users.map(({ responseAnnotations, ...user }) => user);
         await reloadHistory(pageOf("first-final", [...sparse, finalMessage], true));
         const first = await page.evaluate(() => window.__firstFinalPaint);
+        await reloadHistory(pageOf("second-thin-sources", [...sparse, finalMessage], true));
+        const secondThin = await buttons.allTextContents();
         await reloadHistory(pageOf("late-complete", [...users, finalMessage], true));
         const later = await buttons.allTextContents();
-        console.log(JSON.stringify({ mode, first, later }));
+        console.log(JSON.stringify({ mode, first, secondThin, later }));
         assert.deepEqual(later, expected, "control supplies the complete targets");
         assert.deepEqual(first, { version: "first-final", citations: expected });
+        assert.deepEqual(secondThin, expected, "a second sparse source page keeps the exact shown cards");
         await reloadHistory(pageOf("source-explicitly-empty", [
           { ...users[0], responseAnnotations: [] }, users[1], finalMessage,
         ], true));
+        assert.deepEqual(await buttons.allTextContents(), ["Comment B1"]);
+        await reloadHistory(pageOf("thin-after-source-clear", [...sparse, finalMessage], true));
         assert.deepEqual(await buttons.allTextContents(), ["Comment B1"]);
       } else {
         await reloadHistory(pageOf("complete-first", [...users, finalMessage], true));
         const first = await page.evaluate(() => window.__firstFinalPaint);
         const { phase, responseAnnotationReferences, ...sparse } = finalMessage;
-        await reloadHistory(pageOf("sparse-reread", [...users, sparse], true));
+        const thinUsers = users.map(({ responseAnnotations, ...user }) => user);
+        await reloadHistory(pageOf("sparse-reread", [...thinUsers, sparse], true));
         const later = await buttons.allTextContents();
         console.log(JSON.stringify({ mode, first, later }));
         assert.deepEqual(first, { version: "complete-first", citations: expected });
         assert.deepEqual(later, expected, "body-only reread keeps existing exact links");
-        await reloadHistory(pageOf("second-sparse-reread", [...users, sparse], true));
+        await reloadHistory(pageOf("second-sparse-reread", [...thinUsers, sparse], true));
         assert.deepEqual(await buttons.allTextContents(), expected);
         await reloadHistory(pageOf("references-explicitly-empty", [
           ...users, { ...finalMessage, responseAnnotationReferences: [] },

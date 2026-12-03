@@ -3519,39 +3519,12 @@ function applyLiveCitationHandoff(messages, live) {
   return messages.with(slot, { ...final, responseAnnotationReferences: live.responseAnnotationReferences });
 }
 
-function retainLiveCitationSources(messages, liveUsers) {
-  if (!liveUsers?.userMessages?.some(message => message.responseAnnotations?.length)) return messages;
-  const targets = new Set();
-  for (const message of messages) {
-    if (message.role !== "agent" || message.provider !== liveUsers.provider || message.threadId !== liveUsers.threadId
-      || message.turnId !== liveUsers.turnId) continue;
-    for (const reference of message.responseAnnotationReferences ?? []) {
-      if (reference.target?.clientUserMessageId) targets.add(reference.target.clientUserMessageId);
-    }
-  }
-  if (!targets.size) return messages;
-  const liveByClient = new Map();
-  for (const user of liveUsers.userMessages) {
-    const id = user.clientUserMessageId;
-    if (user.role !== "user" || !targets.has(id)) continue;
-    liveByClient.set(id, liveByClient.has(id) ? null : user);
-  }
-  return messages.map(message => {
-    if (message.role !== "user" || message.provider !== liveUsers.provider || message.threadId !== liveUsers.threadId
-      || message.turnId !== liveUsers.turnId || Array.isArray(message.responseAnnotations)) return message;
-    const source = liveByClient.get(message.clientUserMessageId);
-    return source?.responseAnnotations?.length ? {
-      ...message, responseAnnotations: source.responseAnnotations,
-      responseAnnotationRequest: message.responseAnnotationRequest ?? source.responseAnnotationRequest,
-    } : message;
-  });
-}
-
-function refreshHistoryRanges(previous, history, messages, { addressedMessages = [] } = {}) {
+function refreshHistoryRanges(previous, history, messages, { addressedMessages = [], liveUsers = null } = {}) {
   const retained = new Map();
   for (const range of previous) {
     for (const message of range.messages) {
-      if (message.role === "agent" && message.kind !== "subagent") {
+      if ((message.role === "agent" && message.kind !== "subagent")
+        || (message.role === "user" && message.clientUserMessageId && Array.isArray(message.responseAnnotations))) {
         retained.set(message.id, retained.has(message.id) ? null : message);
       }
     }
@@ -3561,14 +3534,38 @@ function refreshHistoryRanges(previous, history, messages, { addressedMessages =
       retained.set(message.id, message);
     }
   }
+  let liveByClient;
+  if (liveUsers?.userMessages?.some(message => Array.isArray(message.responseAnnotations))) {
+    liveByClient = new Map();
+    for (const user of liveUsers.userMessages) {
+      const id = user.clientUserMessageId;
+      if (user.role === "user" && id) liveByClient.set(id, liveByClient.has(id) ? null : user);
+    }
+  }
   messages = messages.map(message => {
+    if (message.role === "user" && message.clientUserMessageId && !Array.isArray(message.responseAnnotations)) {
+      const prior = retained.get(message.id);
+      if (prior === null) return message;
+      const exactPrior = prior?.role === "user" && prior.provider === message.provider && prior.threadId === message.threadId
+        && prior.turnId === message.turnId && prior.itemId === message.itemId
+        && prior.clientUserMessageId === message.clientUserMessageId;
+      const sameLiveTurn = liveByClient && message.provider === liveUsers.provider && message.threadId === liveUsers.threadId
+        && message.turnId === liveUsers.turnId;
+      // An authoritative list (including []) in the previous canonical row
+      // takes precedence over a live packet. An omitted list conveys no change.
+      const source = exactPrior ? prior : sameLiveTurn ? liveByClient.get(message.clientUserMessageId) : null;
+      return Array.isArray(source?.responseAnnotations) ? {
+        ...message, responseAnnotations: source.responseAnnotations,
+        responseAnnotationRequest: message.responseAnnotationRequest ?? source.responseAnnotationRequest,
+      } : message;
+    }
     if (message.role !== "agent" || message.kind === "subagent" || Array.isArray(message.responseAnnotationReferences)) return message;
     const prior = retained.get(message.id);
     const samePhase = message.phase === prior?.phase
       || (isFinalResponsePhase(prior?.phase) && (!message.phase || isFinalResponsePhase(message.phase)));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
-    return prior?.responseAnnotationReferences?.length
+    return prior?.role === "agent" && prior.responseAnnotationReferences?.length
       && message.projectionState === "completed" && prior.projectionState === "completed"
       && message.terminalRevision > 0 && message.terminalRevision === prior.terminalRevision
       && message.provider === prior.provider && message.threadId === prior.threadId
@@ -3822,15 +3819,15 @@ function applyOpened(result, {
   const snapshotFinalIdentity = readMarker.finalIdentity(snapshotTask(lastSnapshot, id)?.latestFinal);
   const incoming = preparedHistory?.messages
     ?? historyMessages(history, retainsPinnedFocus || exactNavigation?.searchHit ? null : result.focusedTurn);
-  const live = liveCardsByTask.get(id);
-  const newest = retainLiveCitationSources(applyLiveCitationHandoff(incoming, live), liveUserMessagesByTask.get(id));
+  const newest = applyLiveCitationHandoff(incoming, liveCardsByTask.get(id));
   if (retainsPinnedFocus) setFocusedHistoryWindow(id, result, exactNavigation);
   if (retainsPinnedFocus && previousPage && !exactNavigation?.turnTarget) {
     historyByTask.set(id, displayedHistory(id));
   } else {
     const focused = focusedHistoryWindowByTask.get(id);
     const ranges = refreshHistoryRanges(result.focusedTurn && !exactNavigation?.turnTarget ? [] : previousPage?.ranges ?? [],
-      history, newest, { addressedMessages: focused?.addressedCanonical ? focused.messages : [] });
+      history, newest, { addressedMessages: focused?.addressedCanonical ? focused.messages : [],
+        liveUsers: liveUserMessagesByTask.get(id) });
     displayHistoryRanges(id, ranges);
     historyPageByTask.set(id, {
       identity: stableIdentity(history),
