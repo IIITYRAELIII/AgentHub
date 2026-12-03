@@ -130,10 +130,11 @@ export class CodexRunFinalizer {
     } : undefined;
     const skipAttachmentProbe = emptyFinal?.mayHaveAttachments === false && !tracker.imageGenerationCount
       && !run.generatedImageSources?.length;
-    const resolveAttachments = () => measureCodexTerminalPhase(
+    const resolveAttachments = (foreground = true) => measureCodexTerminalPhase(
       this.commandTrace, run, completedTurnId, "codex-terminal-attachments",
       () => this.resolveTerminalAttachments(run, completedTurnId, {
-        foreground: true, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
+        foreground, onRolloutTiming, imageGenerationCount: tracker.imageGenerationCount,
+        verifySnapshotCompleteness: !foreground && emptyFinal?.mayHaveAttachments === true,
       }),
     );
     const responseAttachments = skipAttachmentProbe ? [] : await resolveAttachments();
