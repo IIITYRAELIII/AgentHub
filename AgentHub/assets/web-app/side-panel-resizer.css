@@ -17,6 +17,10 @@ body:has([data-settings-panel]:not([hidden])) [data-side-panel-resizer] {
   display: none;
 }
 
+body:has(.settings-panel.open) [data-side-panel-resizer] {
+  pointer-events: none;
+}
+
 html[data-side-panel-resizing],
 html[data-side-panel-resizing] * {
   cursor: col-resize !important;

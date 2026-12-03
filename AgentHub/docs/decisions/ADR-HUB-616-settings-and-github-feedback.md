@@ -7,9 +7,10 @@ Settings surfaces share the same controls.
 
 Direct publication from Hub creates a GitHub Issue in IIITYRAELIII/AgentHub by
 a single authenticated REST request through the existing GitHub account
-service. The form shows the account, requires an explicit publish action and sends only the title and
-description to GitHub. The handler validates the selected account again at
-submission. It never uses ambient Git or gh credentials. The existing durable
+service. The form shows the account, requires an explicit publish action and
+sends the title, description and temporary links for the selected files. The
+handler validates the selected account again at submission and after file
+staging before sending the GitHub request. It never uses ambient Git or gh credentials. The existing durable
 control receipt binds repeat delivery to a timestamped report ID, authenticated
 Hub owner, GitHub account and confirmed content. The local browser and local
 VS Code webview share the local owner. Remote authentication domains and
@@ -27,19 +28,20 @@ this endpoint. An interrupted or unconfirmed publication directs the user to
 Issues before submitting again. Existing private reports and their Dashboard
 capture remain readable and keep their existing owner.
 
-The create-issue REST API accepts Markdown text. For reports with screenshots,
-the form can open the GitHub new-issue draft with the entered text. The signed-in
-browser account attaches screenshots and confirms publication in the GitHub
-editor. Opening the draft preserves the Hub form and sends no publish command.
-An unresolved REST publication keeps its original receipt. Attempting to open
-the same draft restores its warning and Issues link even after preparing a
-different native draft. The feedback result is reachable in the open settings
-dialog after a refusal or a confirmed publication. The Hub's
-existing gh version has no attachment flag. GitHub's newer CLI attachment
-path also needs push access, while public issue reporting only needs repository
-read access. Old attachment submissions receive an explicit message instead of
-publishing only part of the confirmed content.
+The existing attachment uploader stages files chosen or pasted into the Hub
+form. The Hub stages files in its existing attachment owner, then checks
+`viewerCanCreateIssues` in GitHub with the selected credential before sending
+the files to the anonymous storage.to API. It verifies seven-day expiry on
+confirmation and sends only the share links to GitHub. storage.to owns
+download access and deletion on its storage schedule after expiry. This
+needs no Agent Hub Worker deployment or storage subscription. Owner tokens
+stay in the in-flight attempt for best-effort deletion after a known failure.
+The Hub rechecks GitHub issue access and the selected connection before
+creating the issue. An unconfirmed result keeps the links and original receipt
+and directs the reporter to Issues. A later staging failure keeps that receipt
+and warning. The status stays visible in Settings after refusal or success.
 
 [Create an issue](https://docs.github.com/en/rest/issues/issues#create-an-issue)
-and [GitHub attachments](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
-document the two surfaces.
+documents the GitHub REST surface.
+[storage.to REST API](https://storage.to/docs/api) describes anonymous uploads
+and expiry.

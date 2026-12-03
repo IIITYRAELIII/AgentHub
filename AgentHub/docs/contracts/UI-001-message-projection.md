@@ -62,20 +62,16 @@ and right panel controls. Stream prompt templates and composer shortcuts share
 the same section. Moving the controls preserves their existing local and
 selection-state owners and the conditions for the width and right panel options.
 
-Publishing directly from Hub sends the explicitly confirmed title and body to
-the fixed Agent Hub repository using the selected GitHub account. The Hub
-checks that account again before contacting GitHub. Refused or unconfirmed
-requests keep the draft. Attempting to open the exact unconfirmed draft in
-GitHub restores its warning and Issues link. A retry of that draft uses its
-original report ID.
-A verified issue link remains visible after success.
-
-The separate draft action opens the GitHub new-issue editor with the title
-and description and keeps the Hub form. An oversized description remains
-available to copy from Hub. The signed-in browser account controls screenshot
-attachments and publication in that editor. The Hub sends no publication
-command on handoff and passes no locally selected files, telemetry or other
-context to GitHub. See ADR-HUB-616.
+The feedback form shows the selected GitHub account and accepts files from the
+picker and clipboard into one removable list. It names storage.to and explains
+who can open the seven-day links before the explicit publish action.
+Publication sends the confirmed title, body and temporary links to the fixed
+Agent Hub repository. Before uploading files and again before the GitHub POST,
+the Hub checks issue access with the selected GitHub credential. Refused or
+unconfirmed requests keep the draft and attachments.
+An exact retry after an unknown outcome uses the original report ID and keeps
+the Issues link available. A verified issue link remains visible after success.
+See ADR-HUB-616.
 
 ## Inline Codex visualizations
 

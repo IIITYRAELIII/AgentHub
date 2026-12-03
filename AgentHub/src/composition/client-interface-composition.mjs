@@ -21,6 +21,7 @@ import { SharedDashboardBotClient } from "../interfaces/web/shared-dashboard-bot
 import { miniAppMenuButtonRequests } from "../interfaces/web/mini-app-server.mjs";
 import { BugReportRepository } from "../infrastructure/filesystem/bug-report-repository.mjs";
 import { BugReportCaptureCursorStore } from "../infrastructure/persistence/bug-report-capture-cursor-store.mjs";
+import { publishFeedbackAttachments } from "../infrastructure/network/feedback-attachment-storage.mjs";
 import { QuickTunnelController } from "../infrastructure/network/quick-tunnel.mjs";
 import { readClaudeAccount } from "../providers/claude/claude-account.mjs";
 import { ProviderLoginService } from "../application/provider-login-service.mjs";
@@ -203,7 +204,11 @@ export async function createClientInterfaceComposition({
       }
     }, Math.max(0, Number(delayMs) || 0));
   };
-  const desktopSubmitBugReport = (params) => submitGitHubIssueFeedback(githubAccount, params);
+  const desktopSubmitBugReport = (params) => submitGitHubIssueFeedback(githubAccount, params, {
+    publishAttachments: async (files) => publishFeedbackAttachments(await desktopAttachments.paths(files), {
+      attachmentDirectory: path.join(runtimeCommandRoot, "attachments"),
+    }),
+  });
   const telegramMultipart = (method, body, fileField, filePath) => (
     telegramClient.multipart(method, body, fileField, filePath)
   );

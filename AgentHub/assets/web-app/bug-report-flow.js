@@ -2,7 +2,6 @@
 
 (() => {
   const issueList = "https://github.com/IIITYRAELIII/AgentHub/issues";
-  const maxDraftUrlLength = 8_000;
 
   function newReportId() {
     const time = Date.now().toString(16).padStart(12, "0");
@@ -19,15 +18,6 @@
       statusState: "pending",
       focus: false,
     };
-  }
-
-  function draftDestination(title, text) {
-    const url = new URL(issueList + "/new");
-    url.searchParams.set("title", title);
-    if (text) url.searchParams.set("body", text);
-    const copyDescription = url.href.length > maxDraftUrlLength;
-    if (copyDescription) url.searchParams.delete("body");
-    return { href: url.href, copyDescription };
   }
 
   function complete(result = {}) {
@@ -57,5 +47,5 @@
     };
   }
 
-  window.AgentHubBugReportFlow = { newReportId, pending, complete, draftDestination };
+  window.AgentHubBugReportFlow = { newReportId, pending, complete };
 })();

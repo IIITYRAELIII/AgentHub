@@ -22,9 +22,10 @@ const input = {
   privateLog: "omit", repository: "not-the-destination",
 };
 
-function fixture({ status = 201, initial = true, expired = false } = {}) {
+function fixture({ status = 201, initial = true, expired = false, accessChecks = [] } = {}) {
   const calls = [];
   const rejected = [];
+  let preflight = 0;
   const row = { id: "connection", account: { id: 7 } };
   const vault = {
     read: async () => initial ? row : null,
@@ -38,6 +39,15 @@ function fixture({ status = 201, initial = true, expired = false } = {}) {
   const account = new GitHubAccountService({
     vault, fetchImpl: async (url, options) => {
       calls.push({ url, options });
+      if (new URL(url).pathname === "/graphql") {
+        const { status: probeStatus = 200, canCreate = true, accountId = 7, scopes } = accessChecks[preflight++] ?? {};
+        const { query, variables } = JSON.parse(options.body);
+        assert.match(query, /^query\(/u);
+        assert.deepEqual(variables, { owner: "IIITYRAELIII", name: "AgentHub" });
+        return Response.json({ data: {
+          viewer: { databaseId: accountId }, repository: { viewerCanCreateIssues: canCreate, hasIssuesEnabled: true },
+        } }, { status: probeStatus, headers: scopes == null ? {} : { "X-OAuth-Scopes": scopes } });
+      }
       if (status === "offline") throw new Error("response connection lost");
       return Response.json({ html_url: issueUrl, number: 42 }, { status });
     },
@@ -62,7 +72,7 @@ test("feedback checks current authorization, confirmation and account selection 
     [{ expired: true }, {}, /Переподключите/u],
     [{}, { accountId: 8 }, /сменился/u],
     [{}, { confirmed: false }, /Подтвердите/u],
-    [{}, { attachments: ["local-image"] }, /скриншоты в GitHub/u],
+    [{}, { attachments: ["local-image"] }, /Хранилище вложений/u],
   ]) {
     const { account, calls } = fixture(options);
     assert.match((await submitGitHubIssueFeedback(account, { ...input, ...fields })).error, message);
@@ -75,13 +85,18 @@ test("feedback checks current authorization, confirmation and account selection 
 });
 
 test("feedback distinguishes permission refusal, rejected credentials and an unconfirmed outcome", async () => {
+  const badRequest = fixture({ status: 400 });
+  assert.deepEqual(await submitGitHubIssueFeedback(badRequest.account, input), {
+    error: "GitHub отклонил запрос на публикацию (400).",
+  });
+  assert.equal(badRequest.calls.length, 1);
   const denied = fixture({ status: 403 });
   assert.match((await submitGitHubIssueFeedback(denied.account, input)).error, /403.*доступ/u);
   assert.equal(denied.calls.length, 1);
   const rejected = fixture({ status: 401 });
   assert.match((await submitGitHubIssueFeedback(rejected.account, input)).error, /Войдите/u);
   assert.deepEqual(rejected.rejected, ["connection"]);
-  for (const status of [503, "offline"]) {
+  for (const status of [408, 503, "offline"]) {
     const uncertain = fixture({ status });
     const result = await submitGitHubIssueFeedback(uncertain.account, input);
     assert.equal(result.unknown, true);
@@ -90,7 +105,7 @@ test("feedback distinguishes permission refusal, rejected credentials and an unc
   }
 });
 
-async function feedbackControl(t, extension = "sqlite", receiptOptions) {
+async function feedbackControl(t, extension = "sqlite", receiptOptions, publishAttachments) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-issue-receipt-"));
   const file = path.join(directory, "desktop-control-receipts." + extension);
   const routers = [];
@@ -102,7 +117,7 @@ async function feedbackControl(t, extension = "sqlite", receiptOptions) {
   const open = () => {
     const router = createDesktopControlRouter({
       handlers: {
-        "submit-bug-report": params => submitGitHubIssueFeedback(account, params),
+        "submit-bug-report": params => submitGitHubIssueFeedback(account, params, { publishAttachments }),
         "send-message": () => ({ accepted: true }),
       },
       mutationActions: ["submit-bug-report", "send-message"],
@@ -211,9 +226,14 @@ test("SQLite prunes expired terminal feedback and refuses its old identity after
 });
 
 test("a lost SQLite publication receipt reopens as unknown and does not send GitHub another POST", async (t) => {
-  const { open, control, file, calls } = await feedbackControl(t);
+  let uploads = 0;
+  const { open, control, file, calls } = await feedbackControl(t, "sqlite", undefined, async () => {
+    uploads += 1;
+    return { links: [{ name: "capture.png", url: "https://storage.to/FQxyz1234" }], discard: assert.fail };
+  });
+  const fields = { attachments: ["synthetic-capture"] };
   const sender = open();
-  await sender.handleDesktopControl(control());
+  await sender.handleDesktopControl(control({}, fields));
   await sender.close();
   const database = new DatabaseSync(file);
   try {
@@ -224,10 +244,11 @@ test("a lost SQLite publication receipt reopens as unknown and does not send Git
     `).run("github-issue:" + input.reportId);
   } finally { database.close(); }
   const reopened = open();
-  const result = await reopened.handleDesktopControl(control({ source: "local-vscode-webview" }));
+  const result = await reopened.handleDesktopControl(control({ source: "local-vscode-webview" }, fields));
   assert.equal(result.unknown, true);
-  assert.deepEqual(await reopened.handleDesktopControl(control()), result);
-  assert.equal(calls.length, 1);
+  assert.deepEqual(await reopened.handleDesktopControl(control({}, fields)), result);
+  assert.equal(calls.filter(call => new URL(call.url).pathname.endsWith("/issues")).length, 1);
+  assert.equal(uploads, 1);
 });
 
 for (const extension of ["sqlite", "json"]) {
@@ -293,3 +314,80 @@ for (const extension of ["sqlite", "json"]) {
     assert.equal(calls.length, 1);
   });
 }
+
+test("feedback puts only permitted file links in the issue and replays its exact receipt", async t => {
+  const storageCalls = [];
+  const link = "https://storage.to/FQxyz1234";
+  const publishAttachments = async (files) => {
+    storageCalls.push(files);
+    return { links: [{ name: "capture [1].png", url: link }], discard: assert.fail };
+  };
+  const { open, control, calls } = await feedbackControl(t, "sqlite", undefined, publishAttachments);
+  const sender = open();
+  const params = { attachments: ["synthetic-capture"] };
+  assert.deepEqual(await sender.handleDesktopControl(control({}, params)), { issueUrl, issueNumber: 42 });
+  await sender.close();
+  assert.deepEqual(await open().handleDesktopControl(control({}, params)), { issueUrl, issueNumber: 42 });
+  assert.deepEqual(storageCalls, [params.attachments]);
+  assert.deepEqual(calls.map(call => new URL(call.url).pathname), ["/graphql", "/graphql", "/repos/IIITYRAELIII/AgentHub/issues"]);
+  assert.deepEqual(JSON.parse(calls[2].options.body), {
+    title: input.title, body: input.text + "\n\nВложения (доступны 7 суток)\n\n- [capture \\[1\\].png](" + link + ")",
+  });
+});
+
+test("feedback checks GitHub authorization before placing a file and stops after storage refusal", async () => {
+  let attempts = 0;
+  const publishAttachments = async () => { ++attempts; throw new Error("Склад недоступен"); };
+  const params = { ...input, attachments: ["synthetic-capture"] };
+  const unauthorized = fixture({ initial: false });
+  assert.match((await submitGitHubIssueFeedback(unauthorized.account, params, { publishAttachments })).error, /Войдите/u);
+  assert.equal(attempts, 0);
+  assert.equal(unauthorized.calls.length, 0);
+  const authorized = fixture();
+  const result = await submitGitHubIssueFeedback(authorized.account, params, { publishAttachments });
+  assert.match(result.error, /Склад недоступен/u);
+  assert.equal(result.unknown, undefined);
+  assert.equal(attempts, 1);
+  assert.deepEqual(authorized.calls.map(call => new URL(call.url).pathname), ["/graphql"]);
+});
+
+test("revoked credentials and known issue permission denials prevent all storage and issue creation", async () => {
+  const params = { ...input, attachments: ["synthetic-capture"] };
+  for (const [access, error] of [
+    [{ status: 401 }, /Войдите/u], [{ canCreate: false }, /403/u],
+    [{ accountId: 99 }, /403/u], [{ scopes: "read:org" }, /403/u],
+  ]) {
+    const { account, calls, rejected } = fixture({ accessChecks: [access] });
+    const result = await submitGitHubIssueFeedback(account, params, {
+      publishAttachments: async () => assert.fail("Should not transfer attachments"),
+    });
+    assert.match(result.error, error);
+    assert.deepEqual(calls.map(call => new URL(call.url).pathname), ["/graphql"]);
+    assert.deepEqual(rejected, access.status === 401 ? ["connection"] : []);
+  }
+});
+
+test("feedback removes placed files on a definitive denial, keeps them on an unknown issue outcome", async () => {
+  const params = { ...input, attachments: ["synthetic-capture"] };
+  for (const [settings, expectedCalls, cleanup] of [
+    [{ accessChecks: [{}, { canCreate: false }] }, 2, 1],
+    [{ status: 400 }, 3, 1],
+    [{ status: 403 }, 3, 1],
+    [{ status: 408 }, 3, 0],
+    [{ status: 503 }, 3, 0],
+    [{ status: "offline" }, 3, 0],
+  ]) {
+    const { account, calls } = fixture(settings);
+    let discarded = 0;
+    const result = await submitGitHubIssueFeedback(account, params, {
+      publishAttachments: async () => {
+        assert.deepEqual(calls.map(call => new URL(call.url).pathname), ["/graphql"]);
+        return { links: [{ name: "capture.png", url: "https://storage.to/FQxyz1234" }], discard: async () => ++discarded };
+      },
+    });
+    assert.equal(result.unknown === true, !cleanup);
+    if (settings.status === 400) assert.match(result.error, /GitHub отклонил запрос.*400/u);
+    assert.equal(discarded, cleanup);
+    assert.equal(calls.length, expectedCalls);
+  }
+});
