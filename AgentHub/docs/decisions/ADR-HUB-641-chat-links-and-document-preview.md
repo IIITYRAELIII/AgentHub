@@ -15,10 +15,10 @@ resource authority or the explicitly requested Workspace document route.
 The Workspace endpoint uses the same authenticated session modes as image
 preview and serves only supported file extensions as sandboxed attachments.
 Original download and editor opening remain separate explicit actions.
-The VS Code panel resolves stored attachments by ID over the existing extension
-bridge and reads the returned webview resource. Its connection policy grants
-that resource path only within the existing attachment directory, including
-when the Web App is disabled.
+The VS Code panel reads stored documents by attachment ID over the existing
+chunked extension bridge, including when the Web App is disabled. The host
+reads only regular files in its attachment directory under the viewer's byte
+limit, and the Webview keeps its existing connection policy.
 
 Markdown uses the existing chat renderer. Plain text stays text. HTML preview
 reconstructs semantic headings, paragraphs, lists, and tables as local

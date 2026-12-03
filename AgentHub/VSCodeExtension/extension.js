@@ -266,7 +266,6 @@ class WorkLogViewProvider {
       const activeRuntimeRoot = runtimeRoot ?? await bridge.runtimeReleaseRoot();
       if (signal.aborted) return;
       const runtimeUri = vscode.Uri.file(activeRuntimeRoot);
-      const attachmentUri = vscode.Uri.file(bridge.attachmentDirectory());
       const runtimeAddress = await bridge.localWebAddress().catch(() => null);
       if (signal.aborted) return;
       const ipv6 = runtimeAddress && new URL(runtimeAddress).hostname === "[::1]";
@@ -276,7 +275,6 @@ class WorkLogViewProvider {
       if (signal.aborted) return;
       const shell = await sharedWebviewHtml(panel.webview, {
         runtimeUri,
-        attachmentUri,
         extensionUri: this.context.extensionUri,
         localWebAddress: ipv6 ? frame?.address : runtimeAddress,
       });
@@ -285,7 +283,7 @@ class WorkLogViewProvider {
          самого расширения. Workspace сюда намеренно не попадает. */
       panel.webview.options = {
         enableScripts: true,
-        localResourceRoots: [this.context.extensionUri, runtimeUri, attachmentUri],
+        localResourceRoots: [this.context.extensionUri, runtimeUri, vscode.Uri.file(bridge.attachmentDirectory())],
       };
       this.themes = new Set(shell.themeIds);
       if (!this.themes.has(this.theme)) this.theme = "orbit";

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { webcrypto } from "node:crypto";
 import { createServer, request } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { deviceSessionMessage, TrustedDeviceStore } from "../../src/infrastructure/persistence/trusted-device-store.mjs";
+import { AgentHubBridge, webviewHttpMessages } from "../../VSCodeExtension/agent-hub-bridge.js";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const journal = () => ({ subscribe: () => () => {}, version: "local-files", html: () => "" });
@@ -379,12 +380,21 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
 });
 
 test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {
-  const browser = await launchBrowser();
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-preview-"));
+  const nativeBridge = new AgentHubBridge({ runtimeRoot: root });
+  let browser;
   try {
+    browser = await launchBrowser();
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     const id = "exact-report.docx";
-    const url = "https://file+.vscode-resource.vscode-cdn.net/fixture/attachments/exact-report.docx";
+    await mkdir(nativeBridge.attachmentDirectory());
+    await writeFile(path.join(nativeBridge.attachmentDirectory(), id), docxFixture());
+    const reads = [];
+    await page.exposeFunction("__readVscodePreview", async (message) => {
+      reads.push(new URL(message.path, "https://fixture.test").searchParams.get("id"));
+      return webviewHttpMessages(message.id, await nativeBridge.http(message), 128);
+    });
     const diagnostics = await openFixture(page, {
       fixtureHistory: {
         provider: "codex", threadId: "thread-a", streamId: "stream-a",
@@ -394,42 +404,62 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
         start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "document",
       },
     });
-    await page.evaluate(({ id, url }) => {
+    await page.evaluate(() => {
       const bridge = window.__agentHubVscode;
       const prior = bridge.postMessage.bind(bridge);
+      const receive = (data) => window.dispatchEvent(new MessageEvent("message", { data }));
       window.documentBridgeCalls = [];
       bridge.postMessage = (message) => {
-        if (!["resolve-attachment", "open-attachment"].includes(message.action)) return prior(message);
-        window.documentBridgeCalls.push([message.action, message.params.id]);
-        const result = message.action === "resolve-attachment" ? { id, url } : { completed: true };
-        window.dispatchEvent(new MessageEvent("message", {
-          data: { type: "agenthub:control-result", id: message.id, ok: true, result },
-        }));
+        if (message.type === "agenthub:session") {
+          const result = window.documentDirectSession;
+          receive({ type: "agenthub:session-result", id: message.id, ok: Boolean(result), result });
+        } else if (message.type === "agenthub:http" && message.path.startsWith("/api/attachment-preview?")) {
+          void window.__readVscodePreview(message).then(parts => parts.forEach(receive));
+        } else if (message.action === "resolve-attachment" || message.action === "open-attachment") {
+          window.documentBridgeCalls.push([message.action, message.params.id]);
+          receive({ type: "agenthub:control-result", id: message.id, ok: true,
+            result: message.action === "resolve-attachment"
+              ? { id: message.params.id, url: "https://file+.vscode-resource.vscode-cdn.net/fixture/attachments/exact-report.docx" }
+              : { completed: true } });
+        } else prior(message);
       };
-    }, { id, url });
-    let reads = 0;
-    await page.route(url, route => {
-      reads++;
-      assert.equal(route.request().headers().authorization, undefined);
-      return route.fulfill({ contentType: "application/octet-stream", body: docxFixture(),
-        headers: { "Access-Control-Allow-Origin": "*" } });
+      window.acquireVsCodeApi = () => bridge;
+      const csp = document.createElement("meta");
+      csp.httpEquiv = "Content-Security-Policy";
+      csp.content = "connect-src 'self' http://127.0.0.1:* http://localhost:*";
+      document.head.append(csp);
     });
+    await page.addScriptTag({ path: fileURLToPath(new URL("../../VSCodeExtension/vscode-bootstrap.js", import.meta.url)) });
+    assert.equal(await page.evaluate(() => window.__agentHubDirectTransport.available()), false);
     const attachment = page.getByRole("button", { name: "Открыть report.docx" });
     await attachment.waitFor();
-    assert.equal(reads, 0);
+    assert.deepEqual(reads, []);
     await attachment.click();
     const viewer = page.locator("[data-attachment-viewer]");
     await viewer.getByRole("heading", { name: "Документ Word" }).waitFor().catch(async error => {
       throw new Error(await viewer.textContent(), { cause: error });
     });
     assert.equal(await viewer.locator("strong").textContent(), "Жирный текст");
-    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["resolve-attachment", id]]);
-    assert.equal(reads, 1);
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), []);
+    assert.deepEqual(reads, [id]);
     await viewer.getByRole("button", { name: "Открыть файл", exact: true }).click();
-    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["resolve-attachment", id], ["open-attachment", id]]);
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
+    await viewer.locator("[data-attachment-viewer-close]").click();
+    assert.equal(await page.evaluate(() => {
+      window.documentDirectSession = {
+        baseUrl: "http://127.0.0.1:8787", token: "fixture", expiresAt: Date.now() + 60_000,
+      };
+      return window.__agentHubDirectTransport.available();
+    }), true);
+    await attachment.click();
+    await viewer.getByRole("heading", { name: "Документ Word" }).waitFor();
+    assert.deepEqual(reads, [id, id]);
+    assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
     assert.deepEqual(diagnostics, []);
   } finally {
-    await browser.close();
+    await browser?.close();
+    nativeBridge.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 

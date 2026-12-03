@@ -121,7 +121,7 @@ async function rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAs
 }
 
 async function sharedWebviewHtml(webview, locations) {
-  const { runtimeUri, attachmentUri } = locations;
+  const { runtimeUri } = locations;
   const { clientAssets, index, bootstrap, themeRegistry, renderThemeHtml } = await resolveSharedAssets(locations);
   const nonce = randomBytes(16).toString("base64");
   let html = Buffer.from(await vscode.workspace.fs.readFile(index)).toString("utf8");
@@ -152,13 +152,12 @@ async function sharedWebviewHtml(webview, locations) {
   );
   const rewritten = await rewriteRuntimeAssetReferences(html, webview, runtimeUri, clientAssets, visualizationFrame);
   html = rewritten.html;
-  const attachmentSource = attachmentUri ? ` ${resource(webview, attachmentUri).replace(/\/?$/u, "/")}` : "";
   const csp = [
     "default-src 'none'",
     `img-src ${webview.cspSource} data: blob: https:`,
     `style-src ${webview.cspSource} 'nonce-${nonce}'`,
     `script-src ${webview.cspSource} 'nonce-${nonce}'`,
-    `connect-src http://127.0.0.1:* http://localhost:*${attachmentSource}`,
+    "connect-src http://127.0.0.1:* http://localhost:*",
     "frame-src " + (visualizationFrame ? visualizationFrame + " blob:" : "blob:"),
     "font-src 'none'",
   ].join("; ");
