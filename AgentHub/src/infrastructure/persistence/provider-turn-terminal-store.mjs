@@ -179,6 +179,13 @@ function configure(database) {
       committed_at TEXT NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS codex_terminal_attachment_recovery (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      details_json TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (provider, thread_id, turn_id)
+    );
+    CREATE INDEX IF NOT EXISTS codex_terminal_attachment_due_idx
+      ON codex_terminal_attachment_recovery(retry_at_ms, provider, thread_id, turn_id);
     CREATE TABLE IF NOT EXISTS provider_turn_terminal_outbox (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -736,6 +743,12 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
+        if (!current && key.provider === "codex" && value.attachmentRecovery) {
+          database.prepare(`
+            INSERT INTO codex_terminal_attachment_recovery
+              (provider, thread_id, turn_id, details_json, retry_at_ms) VALUES (?, ?, ?, ?, 0)
+          `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
+        }
         indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
@@ -994,6 +1007,41 @@ export class ProviderTurnTerminalStore {
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
         `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  nextAttachmentRecoveries() {
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        return database.prepare(`
+          SELECT provider, thread_id AS threadId, turn_id AS turnId, details_json, retry_at_ms AS retryAtMs
+          FROM codex_terminal_attachment_recovery ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
+        `).all().map(({ details_json, ...job }) => ({ ...job, details: JSON.parse(details_json) }));
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  updateAttachmentRecovery(value, retryAtMs) {
+    const { provider, threadId, turnId } = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        if (retryAtMs == null) {
+          database.prepare(`
+            DELETE FROM codex_terminal_attachment_recovery WHERE provider = ? AND thread_id = ? AND turn_id = ?
+          `).run(provider, threadId, turnId);
+        } else {
+          database.prepare(`
+            UPDATE codex_terminal_attachment_recovery SET retry_at_ms = ?
+            WHERE provider = ? AND thread_id = ? AND turn_id = ?
+          `).run(retryAtMs, provider, threadId, turnId);
+        }
       } finally {
         database.close();
       }

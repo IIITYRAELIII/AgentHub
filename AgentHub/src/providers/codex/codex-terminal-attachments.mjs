@@ -37,7 +37,7 @@ export function createCodexTerminalAttachmentResolver({
 }) {
   return async function resolveCodexTerminalAttachments(run, turnId, {
     foreground = false, onRolloutTiming, imageGenerationCount = 0,
-    verifySnapshotCompleteness = false,
+    verifySnapshotCompleteness = false, onSettled,
   } = {}) {
     let bestAttachments = [];
     try {
@@ -64,6 +64,7 @@ export function createCodexTerminalAttachmentResolver({
           || await knownRolloutPath?.(run?.threadId, run?.startedAt);
         if (!rolloutPath) continue;
         const options = {
+          ...(onSettled ? { exactTerminalTurnId: normalizedTurnId } : {}),
           freshnessMs: Number.POSITIVE_INFINITY,
           tailBytes: CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES,
           reparseTail: true,
@@ -74,16 +75,23 @@ export function createCodexTerminalAttachmentResolver({
         const sources = codexTerminalAttachmentSources(activity, normalizedTurnId);
         for (const source of sources) observedSources?.set(source.value, source);
         const imageTools = imageGenerationTools(activity, normalizedTurnId);
-        const aborted = activity?.terminalStatusesByTurnId?.[normalizedTurnId] === "aborted";
+        const terminalStatus = activity?.terminalStatusesByTurnId?.[normalizedTurnId];
+        const aborted = terminalStatus === "aborted";
+        const finalObserved = exactTurnFinalized(activity, normalizedTurnId);
         const pendingImage = (aborted || verifySnapshotCompleteness) && (activity?.ambiguousGeneratedImageOwner
           || activity?.pendingGeneratedImageTurnIds?.includes(normalizedTurnId));
-        const expectedImages = Math.max(aborted ? imageGenerationCount || 0 : 0,
+        const expectedImages = Math.max(aborted || onSettled ? imageGenerationCount || 0 : 0,
           imageTools.filter((item) => item.status === "completed").length);
         if (!sources.length) {
           const settled = aborted
             ? !activity.sourceUnavailable && !pendingImage && !imageTools.length
-            : exactTurnFinalized(activity, normalizedTurnId);
-          if (settled && !pendingImage && expectedImages === 0) return verifySnapshotCompleteness ? bestAttachments : [];
+            : finalObserved || Boolean(onSettled && terminalStatus);
+          const availableCount = onSettled ? bestAttachments.filter(item => !item.missing).length : 0;
+          if (settled && !activity.sourceUnavailable && !pendingImage
+            && availableCount >= Math.max(expectedImages, onSettled ? observedSources?.size ?? 0 : 0)) {
+            onSettled?.();
+            return verifySnapshotCompleteness ? bestAttachments : [];
+          }
           continue;
         }
         if (typeof importAttachments !== "function") return [];
@@ -97,6 +105,7 @@ export function createCodexTerminalAttachmentResolver({
             bestAttachments = [...byId.values()];
             const availableCount = bestAttachments.filter((attachment) => !attachment.missing).length;
             if (!pendingImage && availableCount >= Math.max(expectedImages, observedSources.size)) {
+              if (!activity.sourceUnavailable && (finalObserved || terminalStatus)) onSettled?.();
               return bestAttachments;
             }
           } else {

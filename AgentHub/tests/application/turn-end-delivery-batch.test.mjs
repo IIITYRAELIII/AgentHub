@@ -197,6 +197,111 @@ test("terminal usage read and worker timings retain the original command ID", as
   } finally { await trace.store.close(); }
 });
 
+test("Codex releases after durable final and resumes attachment discovery after reopening", async (t) => {
+  const state = await fixture(t, 1);
+  const known = { id: "codex-generated-early", name: "early.png" };
+  const late = { id: "codex-generated-late", name: "late.png" };
+  const run = { ...state.completions[0], id: "attachment-run", responseAttachments: [known],
+    rolloutChangeTrackingKnown: true, telegramDeliveryRequested: false };
+  const { promise: atRelease, resolve: enterRelease } = Promise.withResolvers();
+  const { promise: release, resolve: leaveRelease } = Promise.withResolvers();
+  const { promise: scanned, resolve: enterScan } = Promise.withResolvers();
+  const { promise: scan, resolve: leaveScan } = Promise.withResolvers();
+  const timers = new Map();
+  let nextTimer = 0;
+  const waitFor = async (condition) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await condition()) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail("attachment recovery did not settle");
+  };
+  let now = 0;
+  let scans = 0;
+  let releases = 0;
+  const newStore = () => new ProviderTurnTerminalStore({ dataDir: state.root });
+  const createOwner = (store, resolveCodexTerminalAttachments) => {
+    const owner = new TurnEndDeliveryService({
+      notifications: { markDelivered() {} },
+      terminalCommits: new TerminalTurnCommitService({ store }),
+      attachmentRecoveryStore: store, resolveCodexTerminalAttachments,
+      taskRuns: { forEvent: () => null }, now: () => now,
+      setTimer(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
+      clearTimer(id) { timers.delete(id); },
+    });
+    owner.deliverOutbox = async () => null;
+    owner.retryPendingProjections = async () => {};
+    return owner;
+  };
+  const flushTimers = () => {
+    for (const [id, timer] of [...timers]) {
+      if (timer.delay > 0) continue;
+      timers.delete(id);
+      timer.fn();
+    }
+  };
+  const firstStore = newStore();
+  const first = createOwner(firstStore, () => { scans++; });
+  const finalizer = new CodexRunFinalizer({
+    notifications: { get: () => null, recordCompletion: value => value },
+    turnStarts: new Map(), runTitle: () => "Task", currentChatId: () => null,
+    defaultNotificationChatId: () => null, discardContextCompaction: async () => false,
+    commitTerminal: (...args) => first.commit(...args),
+    deliverTerminal: async () => null, markRunCompleted: async () => {},
+    completeRun: async () => { releases++; enterRelease(); await release; },
+    holdAttachmentRecovery: id => first.holdAttachmentRecovery(id),
+    resolveTerminalAttachments: async () => assert.fail("foreground attachment scan"),
+  });
+  const finalizing = finalizer.finalize(run, { answer: "Preserved final", tracker: { imageGenerationCount: 2 } });
+  await atRelease;
+  const committed = await firstStore.get(run);
+  assert.equal(committed.finalAnswer, "Preserved final");
+  assert.deepEqual(committed.payload.completion.responseAttachments, [known]);
+  assert.equal((await firstStore.nextAttachmentRecoveries()).length, 1);
+  first.startProjectionRecovery();
+  flushTimers();
+  await firstStore.nextAttachmentRecoveries();
+  assert.equal(scans, 0);
+  leaveRelease();
+  await finalizing;
+  first.stopProjectionRecovery();
+  await firstStore.nextAttachmentRecoveries();
+
+  const reopened = newStore();
+  const second = createOwner(reopened, async (details, turnId, { onSettled, verifySnapshotCompleteness }) => {
+    assert.equal(details.threadId, run.threadId);
+    assert.equal(turnId, run.turnId);
+    assert.equal(verifySnapshotCompleteness, true);
+    assert.equal(details.imageGenerationCount, 2);
+    scans++;
+    if (scans === 1) {
+      enterScan();
+      await scan;
+      return [known];
+    }
+    onSettled();
+    return [known, late];
+  });
+  second.startProjectionRecovery();
+  t.after(() => second.stopProjectionRecovery());
+  flushTimers();
+  await scanned;
+  assert.equal(releases, 1);
+  assert.equal((await reopened.get(run)).terminalRevision, 1);
+  leaveScan();
+  await waitFor(async () => (await reopened.nextAttachmentRecoveries())[0]?.retryAtMs > 0);
+  now = (await reopened.nextAttachmentRecoveries())[0].retryAtMs;
+  second.stopProjectionRecovery();
+  second.startProjectionRecovery();
+  flushTimers();
+  await waitFor(async () => (await reopened.nextAttachmentRecoveries()).length === 0);
+  const enriched = await reopened.get(run);
+  assert.equal(enriched.finalAnswer, "Preserved final");
+  assert.equal(enriched.terminalRevision, 2);
+  assert.deepEqual(enriched.payload.history.responseAttachments, [known, late]);
+  assert.equal(releases, 1);
+});
+
 test("repeated real Codex finalization retains the exact durable time after delivery and registry restart", async (t) => {
   const state = await completionRecoveryFixture(t);
   const owner = state.openOwner();

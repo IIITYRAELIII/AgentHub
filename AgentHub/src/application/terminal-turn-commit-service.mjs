@@ -79,6 +79,16 @@ function sameAttachments(left, right) {
   ));
 }
 
+function mergeAttachments(known, recovered) {
+  const attachments = new Map(known.map(item => [attachmentKey(item), item]));
+  for (const item of recovered) {
+    const key = attachmentKey(item);
+    const previous = attachments.get(key);
+    if (!previous || (previous.missing && !item.missing)) attachments.set(key, item);
+  }
+  return [...attachments.values()];
+}
+
 function generatedOutputAttachments(value) {
   return value.filter((item) => /^codex-generated-/u.test(String(item?.id ?? "")));
 }
@@ -202,6 +212,7 @@ export class TerminalTurnCommitService {
   async commit(completion, {
     run = null,
     channelIntents = {},
+    attachmentRecovery = null,
     expectedTerminalRevision = null,
   } = {}) {
     if (!completion?.provider || !completion?.threadId || !completion?.turnId) {
@@ -277,6 +288,7 @@ export class TerminalTurnCommitService {
           ...(completionIdentity.conflicted ? { commandIdentityConflicted: true } : {}),
         },
         channels: channelIntents,
+        attachmentRecovery,
         ...Number.isSafeInteger(expectedTerminalRevision)
           ? { expectedTerminalRevision }
           : {},
@@ -354,6 +366,7 @@ export class TerminalTurnCommitService {
     expectedCount = 1,
     resolveAttachments,
     maximumAttempts = 4,
+    mergeRecovered = false,
   } = {}) {
     if (typeof resolveAttachments !== "function") {
       throw new TypeError("terminal attachment resolver is required");
@@ -370,7 +383,10 @@ export class TerminalTurnCommitService {
     );
     let recovered = richerAttachments(completionAttachments, historyAttachments);
     let authoritativeRecovery = false;
-    if (recovered.length < targetCount) {
+    if (mergeRecovered) {
+      recovered = mergeAttachments(mergeAttachments(completionAttachments, historyAttachments),
+        responseAttachments(await resolveAttachments()));
+    } else if (recovered.length < targetCount) {
       const resolved = responseAttachments(await resolveAttachments());
       authoritativeRecovery = generatedOutputAttachments(resolved).length >= targetCount;
       recovered = authoritativeRecovery ? resolved : richerAttachments(recovered, resolved);
@@ -399,9 +415,10 @@ export class TerminalTurnCommitService {
         currentHistoryAttachments,
       );
       const currentGenerated = generatedOutputAttachments(currentBest);
-      const desired = authoritativeRecovery && (
-        currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length
-      ) ? recovered : richerAttachments(currentBest, recovered);
+      const desired = mergeRecovered
+        ? mergeAttachments(mergeAttachments(currentCompletionAttachments, currentHistoryAttachments), recovered)
+        : authoritativeRecovery && (currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length)
+          ? recovered : richerAttachments(currentBest, recovered);
       if (sameAttachments(currentCompletionAttachments, desired)
         && sameAttachments(currentHistoryAttachments, desired)) {
         return { enriched: false, terminal, outbox: null };

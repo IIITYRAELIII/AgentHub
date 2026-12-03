@@ -119,6 +119,8 @@ export function createRunCompletionComposition({
     terminalCommits,
     runLifecycleTerminals,
     taskRuns,
+    attachmentRecoveryStore: terminalStore,
+    resolveCodexTerminalAttachments,
     persistHistory: persistManagedRunHistory,
     projectTurn: (...args) => runJournal.projectTurn(...args),
     flushTurnProjections: (...args) => runJournal.flushTurnProjections(...args),
@@ -151,6 +153,7 @@ export function createRunCompletionComposition({
     markRunCompleted: (run) => managedRunLifecycle.markCompleted(run),
     completeRun: (run) => managedRunLifecycle.complete(run),
     resolveTerminalAttachments: resolveCodexTerminalAttachments,
+    holdAttachmentRecovery: (identity) => turnEndDelivery.holdAttachmentRecovery(identity),
   });
 
   return {

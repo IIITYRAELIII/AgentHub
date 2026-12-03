@@ -8,6 +8,7 @@ import { taskRunIsActive } from "../domain/task-runs.mjs";
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
+const ATTACHMENT_RECOVERY_RETRY_MS = 30_000;
 
 function terminalTraceCommandId(item) {
   const completion = item?.payload?.completion ?? item ?? {};
@@ -105,10 +106,16 @@ export class TurnEndDeliveryService {
   #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
+  #attachmentRecoveryTimer = null;
+  #attachmentRecoveryDrain = null;
+  #attachmentRecoveryWake = false;
+  #heldAttachmentRecoveries = new Set();
 
   constructor({
     notifications,
     terminalCommits = null,
+    attachmentRecoveryStore = null,
+    resolveCodexTerminalAttachments = null,
     runLifecycleTerminals = null,
     taskRuns,
     persistHistory = async () => {},
@@ -134,6 +141,8 @@ export class TurnEndDeliveryService {
     this.notifications = notifications;
     this.legacy = new LegacyTurnEndProjectionAdapter(notifications);
     this.terminalCommits = terminalCommits;
+    this.attachmentRecoveryStore = attachmentRecoveryStore;
+    this.resolveCodexTerminalAttachments = resolveCodexTerminalAttachments;
     this.runLifecycleTerminals = runLifecycleTerminals;
     this.taskRuns = taskRuns;
     this.persistHistory = persistHistory;
@@ -514,14 +523,85 @@ export class TurnEndDeliveryService {
     }
   }
 
+  holdAttachmentRecovery(identity) {
+    const key = turnEndKey(identity);
+    this.#heldAttachmentRecoveries.add(key);
+    return () => {
+      this.#heldAttachmentRecoveries.delete(key);
+      this.#scheduleAttachmentRecovery(0);
+    };
+  }
+
+  #scheduleAttachmentRecovery(delay) {
+    if (!this.#projectionRecoveryEnabled || !this.attachmentRecoveryStore
+      || !this.resolveCodexTerminalAttachments) return;
+    if (this.#attachmentRecoveryDrain) {
+      this.#attachmentRecoveryWake = true;
+      return;
+    }
+    if (this.#attachmentRecoveryTimer !== null) this.clearTimer(this.#attachmentRecoveryTimer);
+    this.#attachmentRecoveryTimer = this.setTimer(() => {
+      this.#attachmentRecoveryTimer = null;
+      this.#attachmentRecoveryDrain = this.#recoverAttachments().catch(error => {
+        this.logger.error("Cannot retry terminal attachment recovery:", error?.code ?? error?.name);
+        return ATTACHMENT_RECOVERY_RETRY_MS;
+      }).then(nextDelay => {
+        this.#attachmentRecoveryDrain = null;
+        const delay = this.#attachmentRecoveryWake ? 0 : nextDelay;
+        this.#attachmentRecoveryWake = false;
+        if (delay !== null) this.#scheduleAttachmentRecovery(delay);
+      });
+    }, delay);
+    this.#attachmentRecoveryTimer?.unref?.();
+  }
+
+  async #recoverAttachments() {
+    // At most one scan per timer turn, outside the terminal transaction.
+    const store = this.attachmentRecoveryStore;
+    const jobs = await store.nextAttachmentRecoveries();
+    const job = jobs.find(candidate => !this.#heldAttachmentRecoveries.has(turnEndKey(candidate)));
+    if (!job) return jobs.length ? ATTACHMENT_RECOVERY_RETRY_MS : null;
+    if (job.retryAtMs > this.now()) return job.retryAtMs - this.now();
+    const terminal = await store.get(job);
+    if (!terminal) {
+      await store.updateAttachmentRecovery(job, null);
+      return 0;
+    }
+    let complete = false;
+    try {
+      await this.#measure("codex-terminal-attachment-recovery", terminal, () => (
+        this.reconcileResponseAttachments(job, {
+          mergeRecovered: true,
+          resolveAttachments: () => this.resolveCodexTerminalAttachments(
+            { ...job.details, threadId: job.threadId, historicalRecovery: true },
+            job.turnId,
+            {
+              imageGenerationCount: job.details.imageGenerationCount,
+              verifySnapshotCompleteness: true,
+              onSettled: () => { complete = true; },
+            },
+          ),
+        })
+      ));
+    } catch (error) {
+      this.logger.error("Cannot reconcile terminal attachments:", error?.code ?? error?.name);
+      complete = false;
+    }
+    await store.updateAttachmentRecovery(job, complete ? null : this.now() + ATTACHMENT_RECOVERY_RETRY_MS);
+    return 0;
+  }
+
   startProjectionRecovery() {
     if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
     this.#projectionRecoveryEnabled = true;
     this.#scheduleProjectionRetry(0, 0);
+    this.#scheduleAttachmentRecovery(0);
   }
 
   stopProjectionRecovery() {
     this.#projectionRecoveryEnabled = false;
+    if (this.#attachmentRecoveryTimer !== null) this.clearTimer(this.#attachmentRecoveryTimer);
+    this.#attachmentRecoveryTimer = null;
     if (this.#projectionRetryTimer !== null) this.clearTimer(this.#projectionRetryTimer);
     this.#projectionRetryTimer = null;
   }

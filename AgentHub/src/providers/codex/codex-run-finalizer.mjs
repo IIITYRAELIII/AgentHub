@@ -46,6 +46,7 @@ export class CodexRunFinalizer {
     markRunCompleted,
     completeRun,
     resolveTerminalAttachments = async () => [],
+    holdAttachmentRecovery = null,
     formatUsage = formatTurnTokenUsage,
     titleForAnswer = conciseTurnTitle,
     logger = console,
@@ -65,6 +66,7 @@ export class CodexRunFinalizer {
     this.markRunCompleted = markRunCompleted;
     this.completeRun = completeRun;
     this.resolveTerminalAttachments = resolveTerminalAttachments;
+    this.holdAttachmentRecovery = holdAttachmentRecovery;
     this.formatUsage = formatUsage;
     this.titleForAnswer = titleForAnswer;
     this.logger = logger;
@@ -137,7 +139,14 @@ export class CodexRunFinalizer {
         verifySnapshotCompleteness: !foreground && emptyFinal?.mayHaveAttachments === true,
       }),
     );
-    const responseAttachments = skipAttachmentProbe ? [] : await resolveAttachments();
+    const attachmentRecovery = this.holdAttachmentRecovery && !skipAttachmentProbe ? {
+      startedAt: run.startedAt ?? null,
+      rolloutPath: run.rolloutPath ?? null,
+      generatedImageSources: run.generatedImageSources ?? [],
+      imageGenerationCount: tracker.imageGenerationCount ?? 0,
+    } : null;
+    const responseAttachments = skipAttachmentProbe || attachmentRecovery
+      ? run.responseAttachments ?? [] : await resolveAttachments();
     run.responseAttachments = responseAttachments;
     const responseAnnotationReferences = preferredResponseAnnotationReferences(
       tracker.responseAnnotationReferences,
@@ -192,10 +201,12 @@ export class CodexRunFinalizer {
     const shouldDeliver = deliver ?? (run.telegramDeliveryRequested !== false);
     const message = [visibleAnswer, this.formatUsage(resolvedTracker)].filter(Boolean).join("\n\n");
     const telegramRequested = shouldDeliver && Number.isSafeInteger(completion.chatId) && completion.chatId !== 0;
+    const releaseAttachmentRecovery = attachmentRecovery && this.holdAttachmentRecovery(identity);
     let committed;
     try {
       committed = await this.commitTerminal(completion, {
         run,
+        attachmentRecovery,
         channelIntents: {
           telegram: {
             requested: telegramRequested,
@@ -222,6 +233,7 @@ export class CodexRunFinalizer {
         },
       });
     } catch (error) {
+      releaseAttachmentRecovery?.();
       // The exact provider terminal is replayable by the existing observation
       // and audit owners. Keep the run eligible for that replay if durability
       // is temporarily unavailable; a one-shot event must not strand the lane
@@ -259,6 +271,7 @@ export class CodexRunFinalizer {
     // The durable terminal owns delivery retries. Release admission and start
     // reserved post-turn maintenance before optional outbox materialization.
     await measureRelease("terminal-admission-release", () => this.completeRun(run));
+    releaseAttachmentRecovery?.();
     let deliveryResult = null;
     try {
       deliveryResult = await this.deliverTerminal(committed.outbox);
