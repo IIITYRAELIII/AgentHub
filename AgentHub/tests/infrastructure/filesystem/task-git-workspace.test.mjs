@@ -2368,6 +2368,36 @@ for (const conflicts of [false, true]) {
     assert.equal(await git(root, "show", "-s", "--format=%P", outcome.headCommit), `${expectedDevCommit} ${expectedMainCommit}`);
     assert.equal(await readFile(path.join(dev.projectRoot, "later-dev.txt"), "utf8"), "independent dev\n");
     assert.equal(await readFile(path.join(dev.projectRoot, "main-only.txt"), "utf8"), "agreed main\n");
+    if (!conflicts) {
+      const copyRoot = path.join(dataDir, "checkpoint");
+      await git(root, "clone", "--local", "--no-hardlinks", root, copyRoot);
+      await git(copyRoot, "branch", "dev", outcome.headCommit);
+      const copiedDev = await owner().prepareDev(copyRoot);
+      const receiptFile = path.join(path.dirname(outcome.nativeRoot), "merge.json");
+      const bytes = await readFile(receiptFile);
+      const completedCheckpoint = { originalRepositoryRoot: root, journalSha256: createHash("sha256").update(bytes).digest("hex") };
+      const checkCopy = checkpoint => owner().synchronizeMainIntoDev({
+        projectRoot: copyRoot, agreedMainSync, completedCheckpoint: checkpoint,
+      });
+      const guardDir = path.join(dataDir, "task-process-tree-guards", "repository-native-" + taskRepositoryKey(root));
+      const guardFile = path.join(guardDir, taskRepositoryKey(root) + ".json");
+      const guard = JSON.stringify({ version: 2, scope: "repository", repositoryRoot: root });
+      await mkdir(guardDir, { recursive: true });
+      await writeFile(guardFile, guard);
+      await assert.rejects(synchronize(owner()), { code: "TASK_GIT_REPOSITORY_GUARD_ADMISSION_NO_EFFECT" });
+      await assert.rejects(checkCopy({ ...completedCheckpoint, journalSha256: "1".repeat(64) }), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      const checkpointResult = await checkCopy(completedCheckpoint);
+      assert.equal(checkpointResult.status, "already_synchronized");
+      assert.equal(checkpointResult.headCommit, outcome.headCommit);
+      const dirty = path.join(copiedDev.projectRoot, "local.txt");
+      await writeFile(dirty, "preserve");
+      await assert.rejects(checkCopy(completedCheckpoint), { code: "PUBLISHED_DEV_SYNC_UNKNOWN" });
+      assert.equal(await readFile(dirty, "utf8"), "preserve");
+      assert.deepEqual(await readFile(receiptFile), bytes);
+      assert.equal(await readFile(guardFile, "utf8"), guard);
+      assert.equal((await nativeRoots()).length, 1);
+      await unlink(guardFile);
+    }
     const later = await commitMainSyncFiles(dev.projectRoot, { "after-sync.txt": "keep later Test\n" });
     const beforeReplay = await git(root, "reflog", "show", "dev");
     assert.equal((await synchronize(owner())).headCommit, outcome.headCommit);

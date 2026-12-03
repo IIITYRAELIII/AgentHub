@@ -23,7 +23,7 @@ import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture } from "./native-release-merge.mjs";
-import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
+import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { sharedReleaseLayout } from "./release-worktree.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
@@ -3197,17 +3197,17 @@ export class TaskGitWorkspaceService {
 
   async synchronizeMainIntoDev({ projectRoot, publishedRevision = null,
     publishedSync = null, validatePublishedSync = null, manualSync = null, agreedMainSync = null,
-    nativeResolutionReview = null } = {}) {
+    nativeResolutionReview = null, completedCheckpoint = null } = {}) {
     const expectedMainCommit = agreedMainSync
       ? exactCommitId(agreedMainSync.expectedMainCommit, "agreed local main revision")
       : exactCommitId(publishedRevision, "published revision");
     if (agreedMainSync && (publishedRevision || publishedSync || validatePublishedSync || manualSync || nativeResolutionReview)) {
       throw new Error("Agreed local main synchronization cannot use delivery authority");
     }
+    if (completedCheckpoint && !agreedMainSync) throw new Error("Completed checkpoint requires its original agreed main synchronization");
     const repoRoot = await repositoryRoot(projectRoot);
     if (nativeResolutionReview && !manualSync) throw Error("Native compatibility review requires its original manual sync");
     const synchronize = releaseLease => this.#withClearDevLock(repoRoot, null, async (lease) => {
-      const currentLocalMain = await localMainCommit(repoRoot);
       if (agreedMainSync) {
         const { operationId, workspaceId } = agreedMainSync;
         const previousMainCommit = exactCommitId(agreedMainSync.previousMainCommit, "previous local main revision");
@@ -3218,10 +3218,14 @@ export class TaskGitWorkspaceService {
         if (previousMainCommit === expectedMainCommit) {
           throw new Error("Agreed local main synchronization requires the exact new main");
         }
+        if (completedCheckpoint) {
+          return this.#readCompletedAgreedMainCheckpoint({ repoRoot, agreedMainSync, completedCheckpoint, lease, releaseLease });
+        }
         await this.#runOwned(["merge-base", "--is-ancestor", previousMainCommit, expectedMainCommit], { cwd: repoRoot, lease });
         return this.#synchronizePublishedMainOwned({ repoRoot, expectedMainCommit, currentLocalMain: expectedMainCommit,
           publishedSync: agreedMainSync, previousMainCommit, lease });
       }
+      const currentLocalMain = await localMainCommit(repoRoot);
       if (manualSync) {
         if (publishedSync || validatePublishedSync) throw Error("Manual sync authority differs");
         await releaseLease.assertOwned();
@@ -3276,6 +3280,74 @@ export class TaskGitWorkspaceService {
     }, { publishedSyncRecovery: !!(publishedSync || manualSync || agreedMainSync) });
     return manualSync || agreedMainSync ? withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(repoRoot)}`)],
       synchronize, { signal: taskOperationExecution()?.signal }) : synchronize(null);
+  }
+
+  async #readCompletedAgreedMainCheckpoint({ repoRoot, agreedMainSync, completedCheckpoint, lease, releaseLease }) {
+    const { operationId, workspaceId, previousMainCommit, expectedMainCommit, expectedDevCommit } = agreedMainSync;
+    const { originalRepositoryRoot, journalSha256 } = completedCheckpoint;
+    const refuse = () => Object.assign(new Error("Completed checkpoint does not match the original main synchronization"), {
+      code: "PUBLISHED_DEV_SYNC_UNKNOWN",
+    });
+    if (!path.isAbsolute(originalRepositoryRoot ?? "") || samePath(originalRepositoryRoot, repoRoot)
+        || !/^[a-f0-9]{64}$/u.test(journalSha256 ?? "")) throw refuse();
+    const policy = "agreed-main-dev-sync-v1";
+    const key = createHash("sha256").update(JSON.stringify([policy, taskRepositoryKey(originalRepositoryRoot), operationId]))
+      .digest("hex").slice(0, 24);
+    const root = path.join(this.dataDir, "task-native-merges", key);
+    const file = path.join(root, "merge.json");
+    const readJournal = async () => {
+      await assertPlainIsolationPath(root);
+      const info = await lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
+      if (!info?.isFile() || info.isSymbolicLink()) throw refuse();
+      const bytes = await readFile(file);
+      if (createHash("sha256").update(bytes).digest("hex") !== journalSha256) throw refuse();
+      return JSON.parse(bytes);
+    };
+    const journal = await readJournal();
+    const { identity } = journal;
+    if (identity?.policy !== policy || identity.operationId !== operationId || identity.workspaceId !== workspaceId
+        || !samePath(identity.repositoryRoot, originalRepositoryRoot) || identity.devBranch !== this.devBranch
+        || identity.previousMainCommit !== previousMainCommit || identity.localMainCommit !== expectedMainCommit
+        || identity.publishedRevision !== expectedMainCommit || identity.devCommit !== expectedDevCommit) throw refuse();
+    const target = completedAgreedMainSyncTarget(journal, identity, this.devBranch);
+    const devRoot = await worktreeForBranch(repoRoot, this.devBranch);
+    if (!devRoot || !pathInside(this.devWorktreesRoot, devRoot)) throw refuse();
+    const git = (args, options) => this.#runOwned([
+      "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args,
+    ], { ...options, cwd: devRoot, lease, guardRepositoryRoot: repoRoot,
+      env: Object.fromEntries(Object.keys(process.env).filter(key => /^GIT_/iu.test(key)).map(key => [key, undefined])) });
+    const unsafePaths = ["objects/info/alternates", "objects/info/http-alternates", "index.lock",
+      "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"];
+    const inspect = async () => {
+      await assertPlainIsolationPath(devRoot);
+      const directories = await git(["rev-parse", "--path-format=absolute", "--git-common-dir",
+        ...unsafePaths.flatMap(name => ["--git-path", name])]);
+      const [common, ...statePaths] = directories.split(/\r?\n/u);
+      if (statePaths.length !== unsafePaths.length || !samePath(common, path.join(repoRoot, ".git"))) throw refuse();
+      await assertPlainIsolationPath(path.join(common, "objects", "info"));
+      const entry = await lstat(common, { bigint: true });
+      if (!entry.ino || !/^.+:\d+:\d+$/u.test(identity.commonDirectory ?? "")
+          || identity.commonDirectory.endsWith(`:${entry.dev}:${entry.ino}`)) throw refuse();
+      const states = await Promise.all(statePaths.map(gitPath => lstat(gitPath)
+        .catch(error => { if (error.code !== "ENOENT") throw error; })));
+      if (states.some(Boolean)) throw refuse();
+      const entries = await git(["ls-files", "-v", "-z"]);
+      if (entries.split("\0").some(entry => /^[a-zS] /u.test(entry))) throw refuse();
+      if (await git(["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] }) !== `refs/heads/${this.devBranch}`
+          || await git(["rev-parse", "HEAD^{commit}"]) !== target.commit
+          || await git(["rev-parse", "refs/heads/main^{commit}"]) !== identity.publishedRevision
+          || await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree
+          || await git(["status", "--porcelain=v1", "--ignore-submodules=none", "--untracked-files=all"])) throw refuse();
+      return `${entry.dev}:${entry.ino}`;
+    };
+    const physical = await inspect();
+    await readJournal();
+    if (await inspect() !== physical) throw refuse();
+    await releaseLease.assertOwned();
+    await lease.assertOwned();
+    return { status: "already_synchronized", integrated: true, repositoryRoot: repoRoot, projectRoot: devRoot,
+      branch: this.devBranch, devHeadBefore: identity.devCommit, mainCommit: identity.publishedRevision,
+      headCommit: target.commit, tree: target.tree, nativeRoot: path.join(root, "repository") };
   }
 
   async #synchronizePublishedMainOwned({ repoRoot, mathRoot = repoRoot, expectedMainCommit, currentLocalMain,
