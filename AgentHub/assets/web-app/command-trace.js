@@ -5,6 +5,8 @@
   const BATCH_SIZE = 32;
   const UPLOAD_TRACE_KEY = "agent-hub-upload-trace-v1";
   const UPLOAD_TRACE_TTL_MS = 24 * 60 * 60 * 1_000;
+  const RENDER_SAMPLE_INTERVAL_MS = 10_000;
+  const RENDER_SAMPLE_TTL_MS = 5 * 60 * 1_000;
   const pending = [];
   const retainedUploadEvents = new Map();
   const objectIds = new WeakMap();
@@ -32,6 +34,12 @@
   const pendingPaints = new Set();
   const watchedResources = new Map();
   let resourceObserver = null;
+  let documentContext;
+  let renderSampleTimer = null;
+  let renderSampleStarted;
+  let previousRenderState;
+  const renderWork = { snapshotApplyCount: 0, messageProjectionCount: 0,
+    streamTabRenderCount: 0, activityCardRenderCount: 0 };
   const now = () => global.performance.now();
   const newId = () => typeof global.crypto.randomUUID === "function" ? global.crypto.randomUUID()
     : `ui-${Array.from(global.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -74,7 +82,8 @@
     for (let index = pending.length - 1; index >= 0; index -= 1) {
       const event = pending[index];
       if (event.stage === "client-ack") continue;
-      if (Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
+      const eventCutoff = event.stage === "ui-render-sample" ? current - RENDER_SAMPLE_TTL_MS : cutoff;
+      if (Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= eventCutoff
         && event.observedAtMs <= current + 60_000) continue;
       pending.splice(index, 1);
       if (retainedUploadEvents.delete(event.traceEventId)) cacheChanged = true;
@@ -116,9 +125,9 @@
     } catch {
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
-      const uploadEvents = events.filter(retainDiagnostic);
-      droppedCount += events.length - uploadEvents.length;
-      pending.unshift(...uploadEvents);
+      const retryable = events.filter(event => retainDiagnostic(event) || event.stage === "ui-render-sample");
+      droppedCount += events.length - retryable.length;
+      pending.unshift(...retryable);
       pruneExpiredPending();
       if (pending.length > MAX_PENDING) {
         const evicted = pending.splice(MAX_PENDING);
@@ -151,16 +160,73 @@
   function record(stage, action, durationMs, commandId = activeId || newId(), metadata = {}, observedAtMs = Date.now(), outcome = "succeeded") {
     enqueue({
       commandId, stage, outcome, observedAtMs,
+      ...(stage === "ui-render-sample" ? { spanId: `ui-render-sample:${newId()}` } : {}),
       monotonicDurationMs: Math.max(0, Number(durationMs) || 0),
-      metadata: { action, surface: surface(), view: view(), ...metadata,
+      metadata: { action, surface: surface(), view: view(), ...documentContext, ...metadata,
         droppedCount, queueDepth: pending.length },
     });
+  }
+
+  function recordRenderSample() {
+    const finished = now();
+    const durationMs = finished - renderSampleStarted;
+    renderSampleStarted = finished;
+    const work = { ...renderWork };
+    for (const counter of Object.keys(renderWork)) renderWork[counter] = 0;
+    if (durationMs > RENDER_SAMPLE_TTL_MS) {
+      // Discard the interval if the renderer slept through the sample's lifetime.
+      previousRenderState = undefined;
+      return;
+    }
+
+    const { document } = global;
+    const { theme, background, backgroundMotion, streamStatusEffect } = document.documentElement.dataset;
+    const mountedLiveMessageCount = document.querySelectorAll(
+      "[data-chat-live]:not([hidden]), .stream-chat-preview-live-card:not([hidden])",
+    ).length;
+    let mountedMessageCount = mountedLiveMessageCount;
+    for (const log of document.querySelectorAll("[data-chat-log], .stream-chat-preview-messages")) {
+      mountedMessageCount += log.querySelectorAll("[data-message-id]").length;
+    }
+    const journal = document.querySelector("[data-journal]");
+    const state = {
+      view: view(), theme, background, backgroundMotion, streamStatusEffect,
+      reducedMotion: Boolean(global.matchMedia?.("(prefers-reduced-motion: reduce)").matches),
+      documentHidden: document.hidden,
+      mountedMessageCount, mountedLiveMessageCount,
+      mountedJournalRowCount: journal?.querySelectorAll("[data-work-log-row], [data-work-log-turn-entry]").length ?? 0,
+    };
+    if (Object.values(work).some(Boolean)
+      || !previousRenderState || Object.keys(state).some(key => state[key] !== previousRenderState[key])) {
+      record("ui-render-sample", "renderer-sample", durationMs,
+        documentContext.documentInstanceId, { ...state, ...work });
+    }
+    previousRenderState = state;
+  }
+
+  function scheduleRenderSample() {
+    if (renderSampleTimer !== null || !documentContext
+      || surface() !== "browser" || global.document.hidden) return;
+    renderSampleStarted ??= now();
+    renderSampleTimer = global.setTimeout(() => {
+      renderSampleTimer = null;
+      recordRenderSample();
+      scheduleRenderSample();
+    }, RENDER_SAMPLE_INTERVAL_MS);
+  }
+
+  function suspendRenderSamples() {
+    if (renderSampleTimer === null) return;
+    global.clearTimeout(renderSampleTimer);
+    renderSampleTimer = null;
+    recordRenderSample();
+    renderSampleStarted = undefined;
   }
 
   function begin(stage, action, commandId, started = now(), metadata = {}) {
     const operationSpanId = newId();
     const startedAtMs = Date.now() - Math.max(0, Math.round(now() - started));
-    const common = { action, surface: surface(), view: view(), ...metadata, operationSpanId, startedAtMs };
+    const common = { action, surface: surface(), view: view(), ...documentContext, ...metadata, operationSpanId, startedAtMs };
     enqueue({ commandId, stage, outcome: "started", observedAtMs: startedAtMs,
       monotonicDurationMs: 0, metadata: { ...common, queueDepth: pending.length } });
     let finished = false;
@@ -176,6 +242,10 @@
   }
 
   function measure(stage, action, operation, commandId = activeId || newId(), describeResult) {
+    if (renderSampleStarted !== undefined) {
+      if (action === "apply-snapshot") renderWork.snapshotApplyCount += 1;
+      if (action === "message-projection") renderWork.messageProjectionCount += 1;
+    }
     const previous = activeId;
     activeId = commandId;
     const finish = begin(stage, action, commandId);
@@ -343,18 +413,34 @@
   }
   global.document?.addEventListener("visibilitychange", () => {
     if (global.document.hidden) {
+      suspendRenderSamples();
       for (const entry of pendingPaints.values()) {
         global.cancelAnimationFrame?.(entry.frame);
         entry.finish("cancelled", { failureKind: "hidden" });
       }
       pendingPaints.clear();
       void flush();
+    } else {
+      scheduleRenderSample();
     }
   });
-  global.addEventListener?.("pagehide", () => { void flush(); });
+  global.addEventListener?.("pageshow", scheduleRenderSample);
+  global.addEventListener?.("pagehide", () => {
+    suspendRenderSamples();
+    void flush();
+  });
 
   global.AgentHubCommandTrace = Object.freeze({
     record, measure, upload, afterPaint, watchResource, now, newId, surface,
+    bindDocument(documentInstanceId, clientAssetRevision) {
+      documentContext = { documentInstanceId, clientAssetRevision };
+      scheduleRenderSample();
+    },
+    countStreamCardRenders({ tabs = 0, activity = 0 }) {
+      if (renderSampleStarted === undefined) return;
+      renderWork.streamTabRenderCount += tabs;
+      renderWork.activityCardRenderCount += activity;
+    },
     http(action, operation, commandId) {
       return measure("ui-control", action, operation, commandId, (response) => ({
         outcome: response.status >= 400 ? "failed" : "succeeded",

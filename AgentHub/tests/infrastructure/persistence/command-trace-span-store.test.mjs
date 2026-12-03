@@ -20,6 +20,26 @@ function span({ spanId, commandId = "command-1", stage, duration, observedAtMs }
   };
 }
 
+test("the trace store keeps renderer samples for five minutes and ordinary spans for their normal retention", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-render-sample-"));
+  let now = 400_000;
+  const store = new CommandTraceSpanStore({ databaseFile: path.join(directory, "trace.sqlite"), clock: () => now });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.appendMany([
+    span({ spanId: "old-render-sample", stage: "ui-render-sample", duration: 10, observedAtMs: 99_999 }),
+    span({ spanId: "ordinary-render", stage: "ui-render", duration: 50, observedAtMs: 99_999 }),
+    span({ spanId: "fresh-render-sample", stage: "ui-render-sample", duration: 10, observedAtMs: 100_000 }),
+  ]);
+  const remaining = async () => (await store.readCommandTimeline("command-1")).map(item => item.spanId);
+  assert.deepEqual(await remaining(), ["ordinary-render", "fresh-render-sample"]);
+  now += 1;
+  await store.prune();
+  assert.deepEqual(await remaining(), ["ordinary-render"]);
+});
+
 test("command trace store is append-only, idempotent and returns ordered timelines", async (context) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-command-trace-"));
   const databaseFile = path.join(directory, "command-traces.sqlite");
