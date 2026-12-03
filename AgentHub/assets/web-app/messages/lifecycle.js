@@ -1001,7 +1001,7 @@ function mergeLiveUserMessages(messages, {
   const hasLiveItems = Array.isArray(userMessages) && userMessages.length > 0;
   const live = hasLiveItems
     ? userMessages
-    : String(prompt ?? "").trim()
+    : String(prompt ?? "").trim() || (clientUserMessageId && attachments.length)
       ? [{
           itemId: `${String(turnId ?? "active-turn")}:live:user`,
           clientUserMessageId,
@@ -1011,7 +1011,7 @@ function mergeLiveUserMessages(messages, {
       : [];
   for (const [index, message] of live.entries()) {
     const text = String(message?.text ?? "").trim();
-    if (!provider || !threadId || !turnId || !text) continue;
+    if (!provider || !threadId || !turnId) continue;
     const role = message?.role === "agent" && message?.kind === "subagent" ? "agent" : "user";
     const originRequestId = String(message?.origin?.requestId ?? "").trim();
     const directClientUserMessageId = String(message?.clientUserMessageId ?? "").trim();
@@ -1023,6 +1023,10 @@ function mergeLiveUserMessages(messages, {
           clientUserMessageId,
         })
       : "";
+    const visibleAttachments = Array.isArray(message.attachments) && message.attachments.length
+      ? message.attachments
+      : turnUserSlot === "root" ? attachments : [];
+    if (!text && (role !== "user" || !visibleAttachments.length)) continue;
     const author = String(message?.author ?? "").trim()
       || (role === "agent" ? "Субагент (модель неизвестна)" : turnUserSlot === "root" ? String(promptAuthor ?? "").trim() : "")
       || "Вы";
@@ -1054,11 +1058,7 @@ function mergeLiveUserMessages(messages, {
       time: role === "user" && turnUserSlot === "root"
         ? message.submittedAt ?? submittedAt ?? message.time ?? time ?? null
         : role === "user" ? message.submittedAt ?? message.time ?? null : message.time ?? time ?? null,
-      attachments: Array.isArray(message.attachments) && message.attachments.length
-        ? message.attachments.map((attachment) => ({ ...attachment }))
-        : role === "user" && turnUserSlot === "root"
-          ? attachments.map((attachment) => ({ ...attachment }))
-          : [],
+      attachments: visibleAttachments.map((attachment) => ({ ...attachment })),
     };
     const clientKey = clientIdentityKey(candidate);
     const itemKey = identityKey(candidate);
@@ -1074,7 +1074,7 @@ function mergeLiveUserMessages(messages, {
     ));
     let fallbackDuplicateIndex = duplicateIndex;
     if (duplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
-      if (!candidate.origin && sameTurnUsers.length > 0) {
+      if (text && !candidate.origin && sameTurnUsers.length > 0) {
         fallbackDuplicateIndex = values.indexOf(sameTurnUsers[0]);
       } else if (!hasLiveItems && originRequestId && resolvedClientUserMessageId === "mcp:" + originRequestId) {
         // Only a canonical root with an explicit slot can identify an unaliased provider item.
