@@ -873,7 +873,7 @@ uses bounded read-only pages of canonical restart originals, never a disk scan.
 Only exact packageHandoff binding and packageBackup inventory authorize a copy;
 update originals themselves remain immutable. Failed, active, UNKNOWN, missing,
 changed, linked or otherwise unproven copies retain their recovery evidence.
-Protected copies consume the five slots; if they prevent convergence, cached
+Protected copies still present consume the five slots; if they prevent convergence, cached
 health reports the actual known count, protected/unverified count and limitMet=false.
 Unregistered legacy/offline directories are outside this inventory and never adopted.
 
@@ -893,6 +893,13 @@ Unknown deletion is never repeated: same-child absence readback under unchanged
 parents may advance; an existing/replaced entry remains UNKNOWN. Partial batches
 continue only their not-yet-admitted entries. Errors never imply a successful cap,
 and neither ancestry checks nor hashing claim an atomic filesystem snapshot.
+When the native deletion joins with a lost reply, the owner may confirm absence
+and save progress immediately. A faulted producer cannot admit the next entry
+within that scope. SQLite contention retries the original progress checkpoint
+without retrying deletion. A failed follow-up census cannot undo an already
+committed deletion receipt. The last cursor and compact receipt share one
+checkpoint. A historical final cursor may be compacted under its existing child
+only with exact proof, unchanged ancestors and confirmed absence.
 
 
 `restart-package` is an authenticated local action on the existing restart

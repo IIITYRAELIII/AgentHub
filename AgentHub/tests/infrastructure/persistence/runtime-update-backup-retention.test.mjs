@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile, lstat } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, rmdir, symlink, writeFile, lstat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { runtimeDatabasePath } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { createStorageRetentionComposition, withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { backupStoppedRuntime } from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
-import { acknowledgeScopedBackupDeletionFault, withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
+import { trustedWindowsPowerShellPath } from "../../../src/infrastructure/process/system-boot-identity.mjs";
+import { acknowledgeScopedBackupDeletionFault, executeScopedBackupDeletion, withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const quiet = { log() {}, warn() {}, error() {} };
@@ -182,15 +186,218 @@ test("lost native deletion reply reconciles absence under SAME child and never r
     await deleteVerifiedWindowsEntry(...args);
     if (once) { once = false; throw new Error("lost native reply after effect"); }
   } });
-  await service.runOnce();
+  const firstPass = await service.runOnce();
   const child = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
   assert.equal(child.status, "reconciling"); assert.equal(calls, 1);
+  assert.equal(firstPass.partialBatches, 1);
+  assert.equal(child.metadata.updateBackupPrune.next, 1);
+  assert.equal(child.metadata.updateBackupPrune.intent, null);
   await assert.rejects(lstat(first), { code: "ENOENT" });
-  await service.runOnce();
+  const reopened = await f.make({ store: new MaintenanceOperationStore({ dataDir: f.data }) });
+  await reopened.service.runOnce();
   const settled = f.store.getReadonly(child.operationId);
   assert.equal(settled.status, "succeeded");
   assert.equal(await f.count(), 5);
   assert.equal(settled.operationId, child.operationId);
+});
+
+test("a joined native reply fault cannot turn the next undispatched file into UNKNOWN", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  let nativeRequests = 0;
+  const { owner, service } = await f.make({ deleteEntry: async (target, identity, { operationId }) => {
+    nativeRequests++;
+    const source = fileURLToPath(new URL("../../../src/infrastructure/persistence/windows-delete-verified-entry.cs", import.meta.url));
+    const { SystemRoot, TEMP, TMP, PATH } = process.env;
+    await executeScopedBackupDeletion(source, trustedWindowsPowerShellPath(process.env), { SystemRoot, TEMP, TMP, PATH },
+      operationId, { ...identity, path: target }, () => { throw Error("fixture lost successful delete reply"); });
+  } });
+  const [candidate] = (await owner.list({ after: null, limit: 1 })).items;
+  const { binding } = await owner.preview({ candidate });
+  await withSealedRuntimeExecutor(async () => {
+    await service.runApproved([{ ownerId: owner.id, candidate, binding }]);
+    const original = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+    // Discovery can see the same pending original while its faulted producer is
+    // still fenced in the enclosing pass. No intent may be written for a new file.
+    await owner.reconcile({ candidate, binding, operationId: original.operationId });
+    const progress = f.store.getReadonly(original.operationId).metadata.updateBackupPrune;
+    assert.equal(nativeRequests, 1);
+    assert.equal(progress.next, 1);
+    assert.equal(progress.intent, null);
+    assert.ok((await lstat(progress.proof.entries[1].file)).isFile());
+  });
+  const original = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  const reopened = await f.make({ store: new MaintenanceOperationStore({ dataDir: f.data }) });
+  await withSealedRuntimeExecutor(() => reopened.service.runOnce());
+  assert.equal(f.store.getReadonly(original.operationId).status, "succeeded");
+  assert.equal(await f.count(), 5);
+});
+
+test("SQLite contention at the deletion checkpoint never repeats the native effect", async t => {
+  const f = await fixture(t);
+  const writer = new DatabaseSync(runtimeDatabasePath(f.data));
+  const deletions = new Set();
+  let held = false, release, checked = false;
+  try {
+    const { owner, service } = await f.make({ deleteEntry: async (target, ...args) => {
+      assert.equal(deletions.has(target), false);
+      deletions.add(target);
+      await deleteVerifiedWindowsEntry(target, ...args);
+      if (checked) return;
+      checked = true;
+      writer.exec("BEGIN IMMEDIATE");
+      held = true;
+      release = setTimeout(() => { writer.exec("ROLLBACK"); held = false; }, 90);
+    } });
+    await withSealedRuntimeExecutor(() => service.runOnce());
+    const receipt = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+    assert.equal(receipt.status, "succeeded");
+    assert.equal(receipt.metadata.updateBackupPrune.receipt.entries, deletions.size);
+    assert.equal(await f.count(), 5);
+  } finally {
+    clearTimeout(release);
+    if (held) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
+test("reopen confirms a persisted delete intent after an interrupted checkpoint", async t => {
+  const f = await fixture(t);
+  const journal = new MaintenanceOperationStore({ dataDir: f.data });
+  const transition = journal.transition.bind(journal);
+  let first, interrupted = false;
+  journal.transition = (id, patch, options) => {
+    if (!interrupted && patch.metadata?.updateBackupPrune?.next === 1) {
+      interrupted = true;
+      throw Error("fixture stopped after native deletion and before saving evidence");
+    }
+    return transition(id, patch, options);
+  };
+  const started = await f.make({ store: journal, deleteEntry: async (target, ...args) => {
+    first ??= target;
+    await deleteVerifiedWindowsEntry(target, ...args);
+  } });
+  await withSealedRuntimeExecutor(() => started.service.runOnce());
+  const original = f.store.latestStorageArtifactReadonly(started.owner.id, "update-0");
+  assert.ok(interrupted);
+  assert.deepEqual(original.metadata.updateBackupPrune.intent, { next: 0 });
+  assert.equal(original.status, "reconciling");
+  await assert.rejects(lstat(first), { code: "ENOENT" });
+
+  const reopened = await f.make({ store: new MaintenanceOperationStore({ dataDir: f.data }),
+    deleteEntry: async (target, ...args) => {
+      assert.notEqual(target, first);
+      await deleteVerifiedWindowsEntry(target, ...args);
+    } });
+  await withSealedRuntimeExecutor(() => reopened.service.runOnce());
+  assert.equal(f.store.getReadonly(original.operationId).status, "succeeded");
+  assert.equal(await f.count(), 5);
+});
+
+test("the completed receipt stays terminal if refreshing the backup census fails after deletion", async t => {
+  const f = await fixture(t);
+  const journal = new MaintenanceOperationStore({ dataDir: f.data });
+  const inventory = journal.listPackageBackupOriginsReadonly.bind(journal);
+  let rootRemoved = false;
+  journal.listPackageBackupOriginsReadonly = options => {
+    if (rootRemoved) throw Error("fixture census unavailable");
+    return inventory(options);
+  };
+  const { owner, service } = await f.make({ store: journal, deleteEntry: async (target, ...args) => {
+    await deleteVerifiedWindowsEntry(target, ...args);
+    if (target === f.backups[0]) rootRemoved = true;
+  } });
+  const [candidate] = (await owner.list({ after: null, limit: 1 })).items;
+  const { binding } = await owner.preview({ candidate });
+  await withSealedRuntimeExecutor(() => service.runApproved([{ ownerId: owner.id, candidate, binding }]));
+  assert.ok(rootRemoved);
+  assert.equal(await f.count(), 5);
+  const child = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(child.status, "succeeded");
+  assert.equal(child.metadata.result.status, "removed");
+  assert.equal(owner.status().limitMet, false);
+});
+
+for (const loseNativeReply of [false, true]) test(
+  `the final cursor and receipt survive a failed checkpoint (${loseNativeReply ? "absence readback" : "native reply"})`, async t => {
+    const f = await fixture(t);
+    const journal = new MaintenanceOperationStore({ dataDir: f.data });
+    const transition = journal.transition.bind(journal);
+    journal.transition = (id, patch, options) => {
+      if (patch.metadata?.updateBackupPrune?.complete) throw Error("fixture lost final checkpoint");
+      return transition(id, patch, options);
+    };
+    const first = await f.make({ store: journal, deleteEntry: async (target, ...args) => {
+      await deleteVerifiedWindowsEntry(target, ...args);
+      if (loseNativeReply && target === f.backups[0]) throw Error("fixture lost root deletion reply");
+    } });
+    await withSealedRuntimeExecutor(() => first.service.runOnce());
+    const original = f.store.latestStorageArtifactReadonly(first.owner.id, "update-0");
+    const progress = original.metadata.updateBackupPrune;
+    assert.equal(await f.count(), 5);
+    assert.equal(progress.next, progress.proof.entries.length - 1);
+    assert.deepEqual(progress.intent, { next: progress.next });
+    assert.equal(progress.proof.entries[progress.next].file, f.backups[0]);
+    const reopened = await f.make({ deleteEntry: () => assert.fail("repeat root delete") });
+    await withSealedRuntimeExecutor(() => reopened.service.runOnce());
+    const settled = f.store.getReadonly(original.operationId);
+    assert.equal(settled.status, "succeeded");
+    assert.equal(settled.metadata.updateBackupPrune.receipt.entries, progress.proof.entries.length);
+    assert.equal(settled.metadata.updateBackupPrune.receipt.logicalBytes, progress.logicalBytes);
+    assert.equal(await f.count(), 5);
+  },
+);
+
+test("reopen compacts a legacy final cursor only under its exact absent root and ancestry", async t => {
+  const f = await fixture(t);
+  const journal = new MaintenanceOperationStore({ dataDir: f.data });
+  const transition = journal.transition.bind(journal);
+  journal.transition = (id, patch, options) => {
+    const completed = patch.metadata?.updateBackupPrune;
+    if (!completed?.complete) return transition(id, patch, options);
+    const prior = journal.getReadonly(id).metadata.updateBackupPrune;
+    const legacy = { ...completed, proof: prior.proof, complete: false };
+    delete legacy.receipt;
+    assert.equal(transition(id, { metadata: { updateBackupPrune: legacy } }, options).applied, true);
+    throw Error("fixture stopped after legacy final cursor");
+  };
+  const first = await f.make({ store: journal });
+  await withSealedRuntimeExecutor(() => first.service.runOnce());
+  const original = f.store.latestStorageArtifactReadonly(first.owner.id, "update-0");
+  const saved = original.metadata.updateBackupPrune;
+  assert.equal(saved.next, saved.proof.entries.length);
+  assert.equal(saved.intent, null);
+  assert.equal(await f.count(), 5);
+
+  const reopened = await f.make({ deleteEntry: () => assert.fail("legacy cursor admitted a delete") });
+  const replay = () => reopened.owner.reconcile({
+    candidate: original.metadata.candidate, binding: original.metadata.binding, operationId: original.operationId,
+  });
+  const drift = { ...saved, proof: { ...saved.proof, parents: saved.proof.parents.slice(1) } };
+  assert.equal(f.store.transition(original.operationId, { metadata: { updateBackupPrune: drift } },
+    { expectedRevision: original.revision }).applied, true);
+  assert.equal((await replay()).status, "unknown");
+  const drifted = f.store.getReadonly(original.operationId);
+  assert.equal(f.store.transition(original.operationId, { metadata: { updateBackupPrune: saved } },
+    { expectedRevision: drifted.revision }).applied, true);
+  const parent = path.dirname(f.backups[0]), aside = parent + "-saved";
+  await rename(parent, aside);
+  await mkdir(parent);
+  assert.equal((await replay()).status, "unknown");
+  await rmdir(parent);
+  await rename(aside, parent);
+  await mkdir(f.backups[0]);
+  const foreign = path.join(f.backups[0], "foreign");
+  await writeFile(foreign, "preserve foreign root");
+  assert.equal((await replay()).status, "unknown");
+  assert.equal(await readFile(foreign, "utf8"), "preserve foreign root");
+  await rm(foreign);
+  await rmdir(f.backups[0]);
+  await reopened.service.runOnce();
+  const settled = f.store.getReadonly(original.operationId);
+  assert.equal(settled.status, "succeeded");
+  assert.equal(settled.metadata.result.status, "already-removed");
+  assert.equal(settled.metadata.updateBackupPrune.receipt.logicalBytes, saved.logicalBytes);
+  assert.equal(await f.count(), 5);
 });
 
 test("failed delete with existing entry stays UNKNOWN and is not blindly retried", async t => {
@@ -199,7 +406,16 @@ test("failed delete with existing entry stays UNKNOWN and is not blindly retried
   await service.runOnce(); await service.runOnce();
   assert.equal(calls, 1); assert.equal(await f.count(), 6);
   assert.equal(owner.status().limitMet, false);
-  assert.equal(f.store.latestStorageArtifactReadonly(owner.id, "update-0").status, "reconciling");
+  const original = f.store.latestStorageArtifactReadonly(owner.id, "update-0");
+  assert.equal(original.status, "reconciling");
+  assert.equal(original.metadata.lastObservation.observation, "entry-present");
+  const entry = original.metadata.updateBackupPrune.proof.entries[0];
+  await rename(entry.file, entry.file + "-kept");
+  await writeFile(entry.file, "replacement");
+  await service.runOnce();
+  assert.equal(calls, 1);
+  assert.equal(f.store.getReadonly(original.operationId).metadata.lastObservation.observation, "entry-changed");
+  assert.equal(await readFile(entry.file, "utf8"), "replacement");
 });
 
 test("one scoped native producer retires exact entries of the same backup child", { skip: process.platform !== "win32" }, async t => {
