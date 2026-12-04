@@ -1,0 +1,135 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { launchBrowser, openFixture, snapshot, submit } from "./composer-production.fixture.mjs";
+
+async function setup(page, { queued = false, start = true, holdFirst = null } = {}) {
+  const idle = snapshot();
+  for (const task of idle.tasks) task.lastAnswerAt = null;
+  const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
+    ? { "hub-client.js": await readFile(process.env.AGENT_HUB_TEST_CLIENT_ASSET, "utf8") } : {};
+  const diagnostics = await openFixture(page, { surface: "web", fixtureSnapshot: idle, assetOverrides });
+  const reads = [];
+  const firstRead = Promise.withResolvers();
+  let commandId;
+  let sends = 0;
+  await page.route(url => url.pathname === "/api/control", async route => {
+    const request = route.request().postDataJSON();
+    if (request.action === "send-message") {
+      sends += 1;
+      commandId = request.params.clientUserMessageId;
+      return route.fulfill({ json: { ok: true, result: {
+        accepted: true, pending: true, deferred: true, queued: true,
+        id: "intake", provider: "codex", threadId: "thread-a", streamId: "stream-a",
+        clientUserMessageId: commandId, clientProjectionIntent: queued ? "queue" : "conversation",
+        reason: queued ? "thread-busy" : "message-intake",
+      } } });
+    }
+    if (request.action !== "snapshot" || !request.params?.messageReceiptIds?.includes(commandId)) {
+      return route.fallback();
+    }
+    reads.push({ at: performance.now(), traceId: request.params.clientTraceId });
+    const first = reads.length === 1;
+    const awaiting = first || !start;
+    const result = awaiting ? idle : {
+      ...idle, version: "fixture-started",
+      tasks: idle.tasks.map(task => task.streamId === "stream-a" ? {
+        ...task, running: true, canStop: true, run: {
+          id: "run", turnId: "turn", clientUserMessageId: commandId, operationKind: "user-turn",
+          projectionState: "active", providerAccepted: true, startedAt: new Date().toISOString(),
+        },
+      } : task),
+      messageReceipts: [{ accepted: true, providerAccepted: true, id: "intake",
+        clientUserMessageId: commandId, provider: "codex", streamId: "stream-a", threadId: "thread-a", turnId: "turn" }],
+    };
+    if (first) {
+      firstRead.resolve();
+      await holdFirst;
+    }
+    await route.fulfill({ json: { ok: true, result } });
+  });
+  await page.evaluate(() => {
+    window.__fixtureStartEvents = [];
+    window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__fixtureStartEvents.push(...events));
+  });
+  return { reads, firstRead: firstRead.promise, diagnostics, command: () => commandId, sends: () => sends };
+}
+
+test("the first idle snapshot after send keeps observing the exact turn until it starts", { timeout: 25_000 }, async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const state = await setup(page);
+  const stop = page.locator("[data-chat-stop]:visible");
+  await submit(page, { text: "Start observation fixture" });
+  await state.firstRead;
+  assert.equal(await stop.isVisible(), false, "intake cannot show an active run");
+  await stop.waitFor({ timeout: 8_000 });
+  const gap = Math.round(state.reads[1].at - state.reads[0].at);
+  const toActive = Math.round(performance.now() - state.reads[0].at);
+  t.diagnostic(JSON.stringify({ afterIdleSnapshotRequestMs: gap, toActiveMs: toActive }));
+  assert.ok(gap < 1_800, "the next status request must leave the idle cadence");
+  assert.equal(state.sends(), 1);
+  const pair = { commandId: state.command(), requestTraceId: state.reads[1].traceId };
+  await page.waitForFunction(pair => window.__fixtureStartEvents.some(event => (
+    event.metadata?.action === "message-start-refresh" && event.commandId === pair.commandId
+    && event.metadata.requestTraceId === pair.requestTraceId
+  )), pair);
+  assert.deepEqual(state.diagnostics, []);
+});
+
+test("an explicitly waiting queue receipt leaves the idle cadence alone", { timeout: 15_000 }, async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const state = await setup(page, { queued: true, start: false });
+  await submit(page, { text: "Waiting queue fixture" });
+  await state.firstRead;
+  // The next ordinary five-second poll may still reconcile the queued command.
+  await new Promise(resolve => setTimeout(resolve, 1_250));
+  assert.equal(state.reads.length, 1);
+  assert.equal(await page.locator("[data-chat-stop]:visible").isVisible(), false);
+  assert.equal(state.sends(), 1);
+  assert.deepEqual(state.diagnostics, []);
+});
+
+test("the fast observation expires without marking an unresolved command active", { timeout: 15_000 }, async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const state = await setup(page, { start: false });
+  await submit(page, { text: "Still waiting fixture" });
+  await state.firstRead;
+  await new Promise(resolve => setTimeout(resolve, 3_000));
+  const readCount = state.reads.length;
+  assert.ok(readCount > 1 && readCount <= 8);
+  await new Promise(resolve => setTimeout(resolve, 900));
+  assert.equal(state.reads.length, readCount, "unresolved intake must return to the ordinary interval");
+  assert.equal(await page.locator("[data-chat-stop]:visible").isVisible(), false);
+  assert.equal(state.sends(), 1);
+  assert.deepEqual(state.diagnostics, []);
+});
+
+test("switching Streams during the idle read keeps the previous command off fast polling", { timeout: 15_000 }, async (t) => {
+  const browser = await launchBrowser();
+  const releaseRead = Promise.withResolvers();
+  t.after(() => {
+    releaseRead.resolve();
+    return browser.close();
+  });
+  const page = await browser.newPage();
+  const state = await setup(page, { start: false, holdFirst: releaseRead.promise });
+  await submit(page, { text: "Previous Stream fixture" });
+  await state.firstRead;
+  await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+  await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "stream-b");
+  releaseRead.resolve();
+  // Selection may itself request a snapshot. The old command must not request accelerated reads.
+  await new Promise(resolve => setTimeout(resolve, 1_250));
+  const trace = await page.evaluate(id => window.__fixtureStartEvents.filter(event =>
+    event.metadata?.action === "message-start-refresh" && event.commandId === id), state.command());
+  assert.deepEqual(trace, []);
+  assert.equal(await page.locator("[data-chat-stop]:visible").isVisible(), false);
+  assert.equal(state.sends(), 1);
+  assert.deepEqual(state.diagnostics, []);
+});

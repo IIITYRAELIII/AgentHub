@@ -187,6 +187,8 @@ const HISTORY_CATCH_UP_TIMEOUT_MS = 120_000;
 const CONNECTION_OFFLINE_FAILURES = 3;
 const CONNECTION_OFFLINE_GRACE_MS = 6_000;
 const CONNECTION_LATENCY_PROBE_INTERVAL_MS = 5_000;
+const MESSAGE_START_OBSERVATION_MS = 2_500;
+const MESSAGE_START_REFRESH_MS = 350;
 const historyByTask = new Map();
 const historyWindowByTask = new Map();
 const historyPageByTask = new Map();
@@ -5355,6 +5357,10 @@ function sendUserMessage(request, frozenParams = null) {
         projectionAuthority: "canonical",
         projectionState: projection.projectionState,
         providerAccepted: projection.providerAccepted,
+        ...(result?.accepted === true && !result.remoteQueued
+          && result.clientUserMessageId === request.requestId && projection.ownsOptimisticConversation
+          && projection.deliveryState === "accepted"
+          ? { startObservationDeadline: commandTrace.now() + MESSAGE_START_OBSERVATION_MS } : {}),
         ...(projection.submittedAt ? {
           submittedAt: projection.submittedAt,
           time: projection.submittedAt,
@@ -7910,7 +7916,35 @@ function refreshConnectionLatency() {
   return connectionLatencyProbe;
 }
 
-async function refresh({ reportError = false, afterSend = false, afterCurrent = false } = {}) {
+function selectedMessageAwaitingStart() {
+  if (document.hidden || document.documentElement.dataset.view !== "chat") return null;
+  const messages = outgoingByTask.get(selectedTaskId);
+  if (!messages?.size) return null;
+  const now = commandTrace.now();
+  for (const message of messages.values()) {
+    if (message.startObservationDeadline > now && message.deliveryState === "accepted"
+      && message.projectionState === "optimistic" && message.providerAccepted !== true
+      && sameIdentity(message, taskIdentity(selectedTaskId))) return message;
+  }
+  return null;
+}
+
+function scheduleSnapshotRefresh(observeStart) {
+  if (observeStart && selectedMessageAwaitingStart()) {
+    refreshTimer = window.setTimeout(() => {
+      const message = selectedMessageAwaitingStart();
+      if (message) void refresh({ startObservationId: message.clientUserMessageId });
+      else scheduleSnapshotRefresh(false);
+    }, MESSAGE_START_REFRESH_MS);
+    return;
+  }
+  const active = Boolean(lastSnapshot?.tasks?.some(
+    (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
+  )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
+  refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+}
+
+async function refresh({ reportError = false, afterSend = false, afterCurrent = false, startObservationId = "" } = {}) {
   while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
     // A confirmed send may replace a background Web read once. Other callers
@@ -7927,15 +7961,22 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
   const flight = { afterSend, finished, controller: vscode ? null : new AbortController() };
   refreshFlight = flight;
   const signal = flight.controller?.signal;
+  let observeStart = false;
   try {
     await composerRecoveryBarrier;
     const previousSnapshot = lastSnapshot;
     await prepareSnapshotTransport();
     signal?.throwIfAborted();
     const readStartedAt = performance.now();
+    const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
+    if (startObservationId) {
+      const requestTraceId = commandTrace.newId();
+      snapshotParams.clientTraceId = requestTraceId;
+      commandTrace.record("ui-control", "message-start-refresh", 0, startObservationId, { requestTraceId });
+    }
     let snapshotResult = await control(
       "snapshot",
-      window.AgentHubSnapshotTransport.requestParams(lastSnapshot),
+      snapshotParams,
       { signal },
     );
     if (refreshFlight !== flight) return;
@@ -7984,6 +8025,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
       applySnapshot(snapshot, { materialized: true });
     }
     if (!snapshot) return;
+    observeStart = true;
     void refreshVisibleTaskHistories(previousSnapshot, snapshot, commandTrace.objectId(snapshotResult)).catch((error) => {
       console.error("Agent Hub visible history refresh failed", error);
     });
@@ -8000,10 +8042,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
         refreshRequested = false;
         refreshTimer = window.setTimeout(refresh, 0);
       } else {
-        const active = Boolean(lastSnapshot?.tasks?.some(
-          (task) => task.running || task.activityUnknown || task.context?.compacting || task.maintenance,
-        )) || [...visibleStreamTaskIds].some(historyNeedsCatchUp) || historyNeedsCatchUp(selectedTaskId);
-        refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
+        scheduleSnapshotRefresh(observeStart);
       }
     }
   }
