@@ -865,6 +865,42 @@ function observeFirstResponsePaint(taskIdValue, live, started) {
   if (!scheduled) clear();
 }
 
+let selectedFinalPaint = null;
+
+function observeCompletedLiveFinal(id, live, started, requestTraceId) {
+  const commandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
+  if (!live?.finalItemCompleted || !commandId || !live.itemId) return;
+  const { provider, threadId, turnId, itemId } = live;
+  const key = JSON.stringify([id, provider, threadId, turnId, itemId, commandId]);
+  if (selectedFinalPaint?.key === key) return;
+  const current = () => {
+    const active = liveCardsByTask.get(id);
+    return selectedTaskId === id && document.documentElement.dataset.view === "chat"
+      && active?.finalItemCompleted && active.provider === provider && active.threadId === threadId
+      && active.turnId === turnId && active.itemId === itemId
+      && liveUserMessagesByTask.get(id)?.clientUserMessageId === commandId;
+  };
+  if (!current()) return;
+  const paint = { key, scheduled: false, done: false };
+  const metadata = { provider, threadId, turnId, streamId: id, requestTraceId, clientAssetRevision, documentInstanceId };
+  paint.resume = () => {
+    if (paint.done || paint.scheduled || document.hidden || !current()) return;
+    paint.scheduled = commandTrace.afterPaint("ui-render", "terminal-live-final-paint", started, commandId,
+      metadata, () => {
+        const body = document.querySelector("[data-chat-live] [data-live-body]");
+        const painted = Boolean(body?.textContent?.trim() && body.getClientRects().length);
+        return { outcome: painted ? "succeeded" : "cancelled",
+          metadata: { count: body?.querySelectorAll("button[data-response-citation-target]").length ?? 0 } };
+      }, current, (outcome) => {
+        paint.scheduled = false;
+        paint.done = outcome === "succeeded";
+      });
+  };
+  selectedFinalPaint = paint;
+  commandTrace.record("ui-control", "terminal-live-final-received", 0, commandId, metadata);
+  paint.resume();
+}
+
 function liveUserMessagesSignature(run) {
   const messages = Array.isArray(run?.userMessages) ? run.userMessages : [];
   return JSON.stringify([
@@ -1639,6 +1675,7 @@ function updateLiveMessage(taskIdValue, selected) {
     activities: run.activities ?? [],
     activityGroups: run.activityGroups ?? [],
     responsePhase: run.responsePhase ?? "",
+    finalItemCompleted: run.responseFinalItemCompleted === true,
     responseAnnotationReferences: Array.isArray(run.responseAnnotationReferences)
       ? run.responseAnnotationReferences.map((reference) => ({ ...reference }))
       : [],
@@ -3285,7 +3322,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       const liveStarted = commandTrace.now();
       const live = updateLiveMessage(stableTaskId, task);
       agentHub.setLive(stableTaskId, live);
-      if (stableTaskId === effectiveSelectedId) observeFirstResponsePaint(stableTaskId, live, liveStarted);
+      if (stableTaskId === effectiveSelectedId) {
+        observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot));
+        observeFirstResponsePaint(stableTaskId, live, liveStarted);
+      }
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(
         projectedActiveUserRun(stableTaskId, task)).running);
     }
@@ -3896,7 +3936,15 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
     for (const [id, entry] of acknowledgedFinalByTask) if (entry.phase === "paint") cancelReadPaint(id, entry, "hidden");
   }
-  if (document.visibilityState === "visible") considerDisplayedFinal(selectedTaskId);
+  if (document.visibilityState === "visible") {
+    considerDisplayedFinal(selectedTaskId);
+    selectedFinalPaint?.resume();
+    const task = snapshotTask(lastSnapshot, selectedTaskId);
+    if (document.documentElement.dataset.view === "chat" && task
+      && projectedActiveUserRun(selectedTaskId, task) && !liveCardsByTask.get(selectedTaskId)?.finalItemCompleted) {
+      void refresh();
+    }
+  }
 });
 
 function dataUrlBody(dataUrl) {

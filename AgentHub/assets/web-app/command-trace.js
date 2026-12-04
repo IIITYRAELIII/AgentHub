@@ -41,6 +41,8 @@
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || (event?.stage === "ui-control" && event.metadata?.action === "terminal-live-final-received")
+    || (event?.stage === "ui-render" && event.metadata?.action === "terminal-live-final-paint")
     || (event?.stage === "ui-render" && event.metadata?.action === "attachment-viewer-load"
       && event.outcome === "failed")
     || (event?.stage === "ui-control" && event.metadata?.action === "http-history-resource"

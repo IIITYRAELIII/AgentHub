@@ -999,6 +999,23 @@ test("desktopContextSnapshot shows exact current estimate and never reuses pre-c
   assert.equal(desktopContextSnapshot("thread-1").estimated, true);
 });
 
+test("live snapshot distinguishes a completed exact final item from deltas", () => {
+  const { desktopRunSnapshot, run } = fixture();
+  const item = { id: run.responseItemId, turnId: run.turnId, phase: "final_answer", status: "inProgress" };
+  run.responseItems = [item];
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  item.status = "completed";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, true);
+  item.textComplete = false;
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  delete item.textComplete;
+  item.turnId = "foreign-turn";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  item.turnId = run.turnId;
+  item.phase = "commentary";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+});
+
 test("desktopRunSnapshot preserves run fields and nested context", () => {
   const { desktopRunSnapshot, run } = fixture();
   assert.deepEqual(desktopRunSnapshot(run), {
