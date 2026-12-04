@@ -284,6 +284,12 @@ main or an independently advanced dev preserves the original conflict and
 refuses stale delivery. A completed retry reads back the original result
 without moving later dev. Integrate with stale dev stops before preparing a
 detached Task merge and leaves synchronization to the main owner.
+An explicitly selected independent checkpoint may read an original completed
+result by its journal hash and operation identity. The replacement's managed dev
+must have the exact completed commit, tree and clean index and worktree, and
+its main must equal the agreed revision. Its refs, object storage and linked
+worktree metadata must be physically independent. The checkpoint readback creates no new
+delivery, never applies an unfinished result, and does not retire the old guard.
 
 ## Scope after removal of the release mechanism (ADR-HUB-463)
 

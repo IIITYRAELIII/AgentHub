@@ -25,6 +25,19 @@ function readbackMatches(delivery, branch) {
     && readback.tree === delivery.tree && readback.ref === `refs/heads/${branch}`;
 }
 
+export function completedAgreedMainSyncTarget(record, identity, branch) {
+  const { delivery, merges } = record ?? {};
+  const merge = merges?.[0];
+  if (record?.version !== 1 || record.next !== 1 || record.merging || record.conflict
+      || record.head !== delivery?.commit || !commitPattern.test(delivery?.commit ?? "")
+      || !commitPattern.test(delivery?.tree ?? "") || !readbackMatches(delivery, branch)
+      || merges?.length !== 1 || merge?.commit !== delivery.commit
+      || merge.taskId !== `published:${identity.operationId}` || merge.resultCommit !== identity.publishedRevision) {
+    throw unknown("Agreed main synchronization has no exact completed result");
+  }
+  return delivery;
+}
+
 export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, runtimeRoot, workspaceId, input,
   devBranch, blockFile, git }) {
   if (!workspaceId || !commitPattern.test(input?.revision ?? "")

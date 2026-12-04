@@ -454,6 +454,24 @@ the guard. A missing or damaged receipt cannot be replaced with PID absence.
 A generation without Job evidence keeps the existing after-guard boot-proof
 route. See ADR-HUB-524.
 
+A guard carrying the named Windows Job protocol can also be recovered when
+admission or completion records are unavailable. The exact Git owner fences
+the original launch permit and verifies through the kernel that the named Job
+is absent or drained before removing its guard. This proves that the original
+invocation can no longer write. Git effects and the original operation's
+outcome still come from the original owner and its durable journal. The
+stopped-runtime local panel can address a repository guard without a Task
+using its repository, scope, guard ID, original operation ID when present,
+and selected record. Rechecking the same recovery preserves a later guard.
+For an older anonymous Job with matching launch and admission records, recovery
+can ask the original helper to stop that Job under the same exact owner lease.
+It releases the guard only after matching completion arrives. The stop request
+itself does not prove retirement or the original Git result.
+For a selected historical repository guard without a Task, the stopped panel
+can also verify that Windows already booted after the guard was created. It
+binds that proof to the selected record and leaves the guard in place if Windows
+cannot attest to a later boot.
+
 ## Identity and owner
 
 The optional GitHub account owner pauses credential mutation intake at actual

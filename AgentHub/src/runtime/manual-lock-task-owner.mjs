@@ -87,11 +87,29 @@ export async function cancelStoppedTaskOperation({ dataDir, original, requestId 
 }
 
 export async function recoverStoppedGitGuard({ dataDir, original }) {
-  const { taskId, operationId, repositoryRoot, guardId, guardOwner, guardVersion } = original;
-  if (!taskId || !operationId || !guardId || !guardOwner || guardVersion !== 2 || !path.isAbsolute(repositoryRoot ?? "")) {
-    throw new TypeError("An exact native Git guard and original Task operation are required");
+  const { taskId, operationId, repositoryRoot, guardId, guardOwner, guardVersion, selection } = original ?? {};
+  const knownVersion = guardVersion === 2 || (guardVersion === 1 && !taskId && operationId == null);
+  if (!guardId || !guardOwner || !knownVersion || typeof repositoryRoot !== "string" || !path.isAbsolute(repositoryRoot)
+    || (taskId ? !operationId : !/^[a-f0-9]{64}$/u.test(selection ?? ""))) {
+    throw new TypeError("An exact native Git guard and its original owner are required");
   }
   if (!await stoppedTaskOwner(dataDir)) throw new Error("The runtime owner is live or unknown; stop it first");
+  if (!taskId) {
+    const control = path.join(dataDir, "local-window");
+    const controlInfo = await optionalInfo(control);
+    if (controlInfo && (!controlInfo.isDirectory() || controlInfo.isSymbolicLink()
+      || path.relative(control, await realpath(control)) !== "")) throw new Error("Local Window ownership directory changed");
+    return withInterprocessLocks([path.join(control, "dispatch")], async lease => {
+      await lease.assertOwned();
+      if (!await stoppedTaskOwner(dataDir)) throw new Error("The runtime owner changed during admission");
+      const taskGit = new TaskGitWorkspaceService({ dataDir });
+      const result = await taskGit.recoverProcessTreeGuard(null, {
+        repositoryRoot, guardId, guardOwner, operationId: operationId ?? null, selection,
+      });
+      return { state: "git-guard-released", operationId: operationId ?? null, guardId,
+        retirement: result.proof.kind, reused: result.reused };
+    }, { timeoutMs: 0, localWaitTimeoutMs: 0 });
+  }
   const catalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "journal.sqlite"), readOnly: true });
   try {
     await catalog.load();
@@ -106,6 +124,6 @@ export async function recoverStoppedGitGuard({ dataDir, original }) {
       if (!await stoppedTaskOwner(dataDir)) throw new Error("The runtime owner changed during admission");
       return taskGit.recoverProcessTreeGuard(taskId, { repositoryRoot, guardId, operationId, guardOwner, lease });
     }, { timeoutMs: 0 });
-    return { state: "git-guard-released", operationId, guardId, reused: result.reused };
+    return { state: "git-guard-released", operationId, guardId, retirement: result.proof.kind, reused: result.reused };
   } finally { catalog.close(); }
 }
