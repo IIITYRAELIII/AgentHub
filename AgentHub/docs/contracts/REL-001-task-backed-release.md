@@ -510,6 +510,11 @@ The clean-side replay must insert one adjacent, byte-identical block already
 retained at its mapped position from the confirmed prefix. Both sides of every
 raw historical conflict must match their mapped block in the prefix replay.
 The incoming merge and prefix still require their own proofs.
+The retained insertion proof reads both incoming replay sides once. It uses
+an entry only if both complete Git records show that the path, its ancestors
+and descendants are free of unresolved conflicts. This includes conflicts
+reported in structured messages without unmerged index stages. A conflict at
+an unrelated path does not change this entry's proof.
 The ordinary confirmed path requires neither the primary working state nor the
 installed product. Exact upstream adoption and release publication keep their
 origin/publication checks. Legacy and multi-repository preparations still use
