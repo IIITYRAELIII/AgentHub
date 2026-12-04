@@ -199,6 +199,7 @@ const historyCatchUpTurnIds = new Map();
 const historyAttachmentSettleDeadlines = new Map();
 const visibleHistoryLoads = new Set();
 const historyLoadStates = new Map();
+const historyRecoveryWaits = new Map();
 const historyRequestGenerationByTask = new Map();
 const outgoingByTask = new Map();
 window.AgentHubRetainedUploadAttachments = () => [...outgoingByTask.values()]
@@ -766,6 +767,9 @@ function beginNavigation(identity = null) {
     if (state.pending?.onlyWhenSelected && !sameIdentity(state.pending.identity, identity)) {
       state.pending = null;
     }
+  }
+  for (const wait of historyRecoveryWaits.values()) {
+    if (!sameIdentity(wait.identity, identity)) wait.controller.abort();
   }
   return {
     generation,
@@ -4658,10 +4662,46 @@ function mergeHistoryLoadRequest(previous, next) {
     snapshotTraceId: previous.snapshotTraceId || next.snapshotTraceId,
     terminalSnapshotTraceId: next.terminalSnapshotTraceId || previous.terminalSnapshotTraceId,
     refreshSource: previous.refreshSource || next.refreshSource,
+    recoveryReadback: previous.recoveryReadback || next.recoveryReadback,
     preserveScroll: previous.preserveScroll || next.preserveScroll,
     onlyWhenSelected: previous.onlyWhenSelected && next.onlyWhenSelected,
     addressedNavigation: next.addressedNavigation ?? previous.addressedNavigation,
   };
+}
+
+function watchHistoryRecovery(id, { identity, traceId }) {
+  const existing = historyRecoveryWaits.get(id);
+  if (existing && !existing.controller.signal.aborted && sameIdentity(existing.identity, identity)) {
+    return existing.operation;
+  }
+  existing?.controller.abort();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const wait = { identity, controller };
+  const current = () => !signal.aborted && selectedTaskId === id && !directChatRoute()
+    && sameIdentity(taskIdentity(id), identity) && historyPageByTask.get(id)?.recoveryDeferred === true;
+  wait.operation = (async () => {
+    try {
+      // The waiter never occupies the history read scheduler or owns a page.
+      // Only a fresh, normally fenced readback can replace the visible range.
+      while (current()) {
+        const settled = await settleOptionalRead(() => control("task-history", {
+          ...identity, clientTraceId: traceId, waitForHistoryRecovery: true,
+        }, { signal }));
+        if (settled.status === "rejected" || !current() || !sameIdentity(settled.value, identity)) return;
+        if (settled.value.recoveryPending === true) continue;
+        if (settled.value.recoveryPending !== false) return;
+        if (historyRecoveryWaits.get(id) === wait) historyRecoveryWaits.delete(id);
+        return await enqueueTaskHistoryLoad(id, identity, {
+          traceId, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
+        });
+      }
+    } finally {
+      if (historyRecoveryWaits.get(id) === wait) historyRecoveryWaits.delete(id);
+    }
+  })();
+  historyRecoveryWaits.set(id, wait);
+  return wait.operation;
 }
 
 async function extendSettledHistoryToReadingAnchor(id, identity, history, { traceId, signal }) {
@@ -4700,6 +4740,7 @@ async function extendSettledHistoryToReadingAnchor(id, identity, history, { trac
 
 function enqueueTaskHistoryLoad(id, identity, {
   refreshSource = false,
+  recoveryReadback = false,
   preserveScroll = true,
   onlyWhenSelected = false,
   traceId = commandTrace.newId(),
@@ -4720,6 +4761,7 @@ function enqueueTaskHistoryLoad(id, identity, {
     snapshotTraceId,
     terminalSnapshotTraceId,
     refreshSource,
+    recoveryReadback,
     preserveScroll,
     onlyWhenSelected,
     addressedNavigation,
@@ -4767,6 +4809,7 @@ function enqueueTaskHistoryLoad(id, identity, {
               limit: 30,
               includeActive: true,
               refreshSource,
+              ...(pending.recoveryReadback ? { recoveryReadback: true } : {}),
               ...(refreshSource ? { preferLocalHistory: true, sourceRefreshId } : {}),
               knownVersion: page?.version ?? "",
             }, { signal: controller?.signal });
@@ -4791,6 +4834,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         if (history?.notModified === true) {
           const page = historyPageByTask.get(id);
           if (page) page.version = history.version;
+          if (selectedTaskId === id && page?.recoveryDeferred) void watchHistoryRecovery(id, pending);
           agentHub.settleChatReadingPosition(id, history);
           continue;
         }
@@ -4835,6 +4879,7 @@ function enqueueTaskHistoryLoad(id, identity, {
         const paintedPage = historyPageByTask.get(id);
         if (paintedPage && sameIdentity(paintedPage.identity, history)) {
           paintedPage.sourceRefreshId = history.sourceRefreshId;
+          if (selectedTaskId === id && paintedPage.recoveryDeferred) void watchHistoryRecovery(id, pending);
         }
         commandTrace.afterPaint("ui-render", "history-page-paint", pending.queuedAt, pending.traceId,
           { ...pending.identity, clientAssetRevision: "hub333.history.1", count: history.items?.length ?? 0 },
@@ -5038,6 +5083,7 @@ agentHub.on("history:load-older", ({ taskId: id }) => runAction(async () => {
     // Successful recovery may insert turns before this provisional cursor.
     // Page only from the refreshed canonical range for the selected Thread.
     await (historyLoadStates.get(id)?.running ?? settleOpenedTaskHistory(id, identity, { preserveScroll: true }));
+    await historyRecoveryWaits.get(id)?.operation;
     page = historyPageByTask.get(id);
     if (selectedTaskId !== id || !sameIdentity(page?.identity, identity)
       || page.recoveryDeferred || page.nextBefore == null || page.loading) return;

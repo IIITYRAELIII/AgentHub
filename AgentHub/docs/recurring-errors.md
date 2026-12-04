@@ -169,6 +169,8 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+Hold the history writer through both the first and repeated latest-page reads.
+The committed page must stay available until recovery can supply a settled cursor.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
