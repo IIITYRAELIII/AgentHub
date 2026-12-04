@@ -1036,8 +1036,10 @@ admissions and commits the same original's stopping phase in one synchronous
 idle decision. An earlier admission keeps the original waiting. Admission
 after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
-queue on protocol 2. The verified published 2.1.31 build 29931213 also supports
-wait via its protocol 1 journal fence. Its waiting original closes admission
+queue on protocol 2. Legacy protocol 1 can wait when the exact selected
+Ready runtime has the verified installed journal/admission fence shared by
+manual 2.1.24 and published 2.1.31. Compatibility follows the fence and its
+wiring. Its waiting original closes admission
 to new turns and leaves input in the durable queue. The installer observes the
 same Ready process and original with admission closed and no active, unknown
 or pending work, then commits stopping at the observed revision before native
@@ -1047,7 +1049,12 @@ protocol, or the exact live authenticated runtime explicitly lacking the
 capability in its health response, uses the existing selected-runtime force
 path. It records why it cannot wait before native stop. Ambiguous identity,
 malformed capability and unknown activity during an admitted wait refuse before
-native retirement. Once wait is negotiated there is no escalation.
+native retirement. Once wait is negotiated there is no escalation. A proven
+refusal before the first maintenance admission attempt is terminal in the
+dispatch cache's declared `resultFile`. `--update-status` returns the same
+refusal for the exact retained request when the canonical journal has no
+original. An attempted admission with a lost response still reconciles
+through the canonical original.
 Calendar eligibility requires a valid date. In force mode a joined refusal
 before the first native stop keeps the original process selection and settles
 only that operation by CAS. This also covers a lost reply after the retiring
