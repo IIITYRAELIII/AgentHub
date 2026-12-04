@@ -303,6 +303,12 @@ callbacks and early restore paths.
 For installer checkpoints, call the started Desktop IPC with the live instance
 ID and a foreign ID. After package cutover, read the original durable Ready
 row and verify that the foreign ID could not change it.
+Hold the replacement event loop beyond the small instance-socket probe after
+verified Ready. The same signed owner must commit the original CAS. An offline
+fence must not acquire the authority of that verified Ready owner. Check lost
+checkpoint replies against the original row. If transport failed before
+commit, repeat only the same CAS against the same live Ready owner and
+revision, and verify that the applying row stops blocking turn admission.
 
 ### R37. A new module dependency creates an import cycle
 Wire runtime services at composition and keep shared validation with its lower
