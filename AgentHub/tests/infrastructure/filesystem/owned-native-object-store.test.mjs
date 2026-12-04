@@ -254,7 +254,8 @@ test("lost completed consumer reply recovers same SQLite original without anothe
   assert.equal(row.status, "succeeded"); assert.equal(row.revision, process.platform === "win32" ? 3 : 2);
 });
 
-for (const scenario of ["fresh checkout", "torn plan staging", "unproved legacy checkout", "replaced checkout", "repacked pool",
+for (const scenario of ["fresh checkout", "torn plan staging", "lost reply after plan publication",
+  "unproved legacy checkout", "replaced checkout", "repacked pool",
   "foreign index", "late pack replacement", "lost cancellation write"]) {
   test("linked native consumer SQLite cancellation: " + scenario, { skip: process.platform !== "win32" }, async t => {
     let repository, blocker, lockAttempts = 0;
@@ -309,8 +310,37 @@ for (const scenario of ["fresh checkout", "torn plan staging", "unproved legacy 
       return;
     }
     if (scenario === "torn plan staging") {
-      await writeFile(path.join(path.dirname(repository), "consumer-plan-orphan.stage"), "");
-      await writeFile(path.join(path.dirname(repository), "consumer-cancel-" + operationId.split(":")[1] + ".json"), "");
+      const inventory = await inventoryNativeCapture(repository, { allowSharedObjects: true });
+      const sha256 = createHash("sha256").update(JSON.stringify(inventory)).digest("hex");
+      const directory = path.join(path.dirname(repository), "consumer-cancel-" + sha256 + ".plan");
+      const staging = directory + ".stage-00000000-0000-4000-8000-000000000001";
+      await mkdir(staging);
+      await writeFile(path.join(staging, "plan.json"), "");
+    }
+    if (scenario === "lost reply after plan publication") {
+      const transition = f.store.transition.bind(f.store);
+      f.store.transition = (id, patch, options) => {
+        if (patch.phase === "consumer-cancelling-before-checkpoint") {
+          f.store.transition = transition;
+          throw Error("fixture interrupted after publishing the cancellation plan");
+        }
+        return transition(id, patch, options);
+      };
+      await assert.rejects(compose(f, "one"), /fixture interrupted after publishing/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), before);
+      const names = (await readdir(path.dirname(repository))).filter(name => name.startsWith("consumer-cancel-"));
+      assert.equal(names.length, 1);
+      assert.match(names[0], /^consumer-cancel-[a-f0-9]{64}\.plan$/u);
+      const plan = path.join(path.dirname(repository), names[0], "plan.json");
+      assert.equal((await lstat(plan, { bigint: true })).nlink, 1n);
+      const sha256 = createHash("sha256").update(await readFile(plan)).digest("hex");
+      assert.equal(names[0], "consumer-cancel-" + sha256 + ".plan");
+      const alias = path.join(f.root, "unexpected-plan-alias");
+      await link(plan, alias);
+      await assert.rejects(compose(f, "one"), /cancellation plan must have one link/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      await rm(alias);
     }
     if (scenario === "replaced checkout") {
       const saved = path.join(f.root, "retained-original");
@@ -404,6 +434,52 @@ for (const scenario of ["fresh checkout", "torn plan staging", "unproved legacy 
     assert.equal(await gitAt(f.source, ["show-ref"]), refs);
   });
 }
+
+test("native consumer uses the recorded checkout for the first object link", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "one", "repository");
+  const displaced = path.join(f.root, "retained-original");
+  let bound;
+  f.objects.afterCheckpoint = async (phase, row) => {
+    if (phase !== "consumer-checkout-owned") return;
+    bound = row;
+    await rename(repository, displaced);
+    for (const dir of [".git/refs/heads", ".git/refs/tags", ".git/objects/info", ".git/objects/pack"]) {
+      await mkdir(path.join(repository, dir), { recursive: true });
+    }
+    for (const file of ["HEAD", "config"]) {
+      await writeFile(path.join(repository, ".git", file), await readFile(path.join(displaced, ".git", file)));
+    }
+  };
+  await assert.rejects(compose(f, "one"), /changed before completion|checkout directory was replaced/u);
+  assert.ok(bound);
+  assert.deepEqual(f.store.getReadonly(bound.operationId), bound);
+  assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), []);
+  assert.deepEqual(await objectFiles(path.join(displaced, ".git", "objects")), []);
+  assert.notEqual((await lstat(repository, { bigint: true })).ino, (await lstat(displaced, { bigint: true })).ino);
+});
+
+test("native consumer linked checkpoint rechecks recorded Git directories", { skip: process.platform !== "win32" }, async t => {
+  let repository, displaced, bound;
+  const f = await fixture(t, { async gitAt(cwd, args, options) {
+    const output = await gitAt(cwd, args, options);
+    if (cwd === repository && args.includes("--connectivity-only")) {
+      const tags = path.join(repository, ".git", "refs", "tags");
+      await rename(tags, displaced);
+      await mkdir(tags);
+    }
+    return output;
+  }, async afterCheckpoint(phase, row) {
+    if (phase === "consumer-checkout-owned") bound = row;
+  } });
+  repository = path.join(f.root, "one", "repository");
+  displaced = path.join(f.root, "retained-tags");
+  await assert.rejects(compose(f, "one"), /changed before completion/u);
+  assert.ok(bound);
+  assert.deepEqual(f.store.getReadonly(bound.operationId), bound);
+  assert.equal(String((await lstat(displaced, { bigint: true })).ino), bound.metadata.checkoutCustody[".git/refs/tags"].ino);
+  assert.ok((await objectFiles(path.join(repository, ".git", "objects"))).length > 0);
+});
 
 test("an interrupted original checkout can be cancelled before any object links", {
   skip: process.platform !== "win32",

@@ -52,14 +52,16 @@ Mutable dependency trees are not implicitly made hardlinks by this policy.
 On Windows an ordinary retry can cancel an unfinished consumer before dev
 promotion (HUB-665). The creating invocation reserves the root and .git
 exclusively and persists their physical identities and original Git
-subdirectories before linking objects. The unchanged initial merge journal
+subdirectories before linking objects. Object links and the linked checkpoint
+use those same directory identities. The unchanged initial merge journal
 and exact succeeded import bind this receipt. Present objects must belong to
 that import; historical links after a pool repack also require the complete
 closure and an independent pool copy. A legacy rev1 without recorded physical
 custody stays protected even if its layout and contents match. A cancellation
-plan is published only after writing and syncing a private staging file, using
-a no-replace link to its content-addressed name. The owner persists the
-cancellation intent before the first native deletion.
+plan is published by moving its private staging directory to a content-addressed
+name on Windows after the plan file is written and synced. The move leaves a
+single name for the plan file. The owner persists the cancellation intent before
+the first native deletion.
 The same sealed native boundary checks the plan and owns partial or lost-effect
 readback. Unknown input, extra Git state, held entries or foreign files retain
 the checkout. The cancelled row stays terminal with its original identity.
