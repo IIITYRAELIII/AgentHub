@@ -1142,12 +1142,13 @@ operation ID and arguments hash for the same page reads.
 
 ### Batch Task archive (ADR-HUB-466)
 
-`hub_task_complete_batch` archives the unique Task IDs in supplied order.
+`hub_task_complete_batch` closes the unique Task IDs in supplied order.
 Each item reports its own outcome and exact child receipt when one exists.
-Batch archive retains artifacts and history and keeps its inventory preview,
-token, Task lease and CAS. Optional
-`manual_delivery` invokes the existing Done transition with its real proof
-before archive, leaving each failed or unresolved item visible in the result.
+New items use the ordinary direct Close owner. A historical item with an
+admitted archive or retain-artifacts preview continues with its original
+archive mode, preview, token, Task lease and CAS. Optional `manual_delivery`
+invokes the existing verified Done transition before closure, leaving each
+failed or unresolved item visible in the result.
 A bounded batch preserves the full index of item outcomes in the outer receipt.
 
 Startup retains an interrupted aggregate as UNKNOWN when its summary was
@@ -1158,8 +1159,8 @@ The repeat reads terminal children and admits missing stages. An UNKNOWN Done
 can settle from its exact committed workflow outcome or a durable failure
 through the existing workflow reconciler. An UNKNOWN retain-only
 preview can read its exact saved result or obtain a current token through the
-single-card preview owner. An unresolved archive can settle through the
-single-card reconciler when its exact admitted evidence exists.
+single-card preview owner. An unresolved Close or historical archive can settle
+through its single-card reconciler when its exact admitted evidence exists.
 A missing or unresolved effect is never labeled an archived Task. Terminal
 child receipts are not replayed. Terminal aggregate readback is immutable.
 

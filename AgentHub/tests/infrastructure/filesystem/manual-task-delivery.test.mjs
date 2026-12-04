@@ -108,7 +108,7 @@ test("ordinary Close removes dirty unpublished artifacts with no publication or 
   const unpublished = await f.commit(f.managed.projectRoot);
   assert.notEqual(unpublished, f.base);
   await writeFile(path.join(f.managed.projectRoot, "unpublished.txt"), "dirty result");
-  await mkdir(path.join(f.managed.projectRoot, "WIP"));
+  await mkdir(path.join(f.managed.projectRoot, "WIP"), { recursive: true });
   await writeFile(path.join(f.managed.projectRoot, "WIP", "local.txt"), "ignored data");
   await f.git(["branch", "unrelated", f.base]);
   f.taskGit.cleanupPreview = () => assert.fail("Close should not prepare a cleanup preview");
@@ -1509,14 +1509,15 @@ test("batch Complete resumes its exact original after SQLite reopen without repl
   assert.equal(board.task(later.id).status, "done");
 });
 
-test("batch Complete retains the original across process exits at Done, preview, archive and failed Done", { timeout: 120_000 }, async t => {
+test("batch Complete retains the original across process exits at Done, historical archive and current Close", { timeout: 120_000 }, async t => {
   const f = await publicFixture(t);
   const workspaceId = f.task.workspaceId;
   const refused = f.raw.create({ text: "Delivery changed after workflow admission", bucket: "workspace", workspaceId });
   const refusedBefore = f.board.task(refused.id);
   const later = f.raw.create({ text: "Continue after an independent refusal", bucket: "workspace", workspaceId });
   await f.taskGit.prepare({ taskId: refused.id, projectRoot: f.repo, dependencyMode: "skip" });
-  await f.taskGit.prepare({ taskId: later.id, projectRoot: f.repo, dependencyMode: "skip" });
+  const laterWork = await f.taskGit.prepare({ taskId: later.id, projectRoot: f.repo, dependencyMode: "skip" });
+  await f.confirmDelivery();
   const batch = { request_id: "batch-process-restart", task_ids: [f.task.id, refused.id, later.id], manual_delivery: f.input };
   const childId = (stage, taskId = f.task.id) => `batch-${stage}-${sha(JSON.stringify([batch.request_id, taskId]))}`;
   const refusal = "fixture: delivery changed after Done admission";
@@ -1578,7 +1579,10 @@ test("batch Complete retains the original across process exits at Done, preview,
     try {
       const args = { ...batch, context_token: hub.contextToken({ provider: "codex", threadId }) };
       if (stage === "preview") {
-        await hub.call("hub_task_get", { context_token: args.context_token, task_id: batch.task_ids[0] });
+        // Admit the preview an older Hub would have issued for this batch.
+        // Current batches without a historical preview use direct Close.
+        await hub.call("hub_task_complete", { context_token: args.context_token, task_id: batch.task_ids[0],
+          request_id: cutId, completion_mode: "archive", retain_artifacts: true });
       }
       await hub.submitTaskOperation("hub_task_complete_batch", args);
       const result = await hub.joinSubmittedTaskOperation(args);
@@ -1591,26 +1595,26 @@ test("batch Complete retains the original across process exits at Done, preview,
   const start = (stage, threadId, input = batch) => promisify(execFile)(process.execPath, [
     "--input-type=module", "--eval", worker,
     JSON.stringify({ root: f.root, runtimeRoot: f.runtimeRoot, batch: input, stage,
-      cutId: stage === "failed" ? childId("done", refused.id) : childId(stage), threadId,
+      cutId: stage === "failed" ? childId("done", refused.id)
+        : stage === "close" ? childId("archive", later.id) : childId(stage), threadId,
       refusedTaskId: refused.id, refusal }),
   ], { timeout: 30_000, windowsHide: true });
-  const interrupt = (stage, threadId = "rm") => assert.rejects(start(stage, threadId), error => {
+  const interrupt = async (stage, threadId = "rm") => {
+    const error = await start(stage, threadId).then(({ stdout }) => {
+      assert.fail(`Expected interruption at ${stage}, got ${stdout}`);
+    }, failure => failure);
     assert.equal(error.code, 73, error.stderr || error.stdout);
     assert.equal(error.stdout, `interrupted:${stage}`);
-    return true;
-  });
+  };
   await interrupt("done");
   const original = f.catalog.mcpOperation(batch.request_id);
   const doneOutcome = f.board.lifecycleOutcome(childId("done"));
   assert.equal(original.status, "pending");
   assert.equal(f.catalog.mcpOperation(childId("done")).status, "unknown");
-  assert.equal(f.board.task(f.task.id).workflowStatus, "done");
+  assert.equal(f.board.task(f.task.id).workflowStatus, "done", f.catalog.mcpOperation(childId("done")).error);
   assert.equal(f.catalog.mcpOperation(childId("preview")), null);
 
   await interrupt("preview");
-  const done = f.catalog.mcpOperation(childId("done"));
-  assert.equal(done.status, "succeeded");
-  assert.deepEqual(f.board.lifecycleOutcome(childId("done")), doneOutcome);
   assert.equal(f.catalog.mcpOperation(childId("preview")).status, "pending");
   assert.equal(f.catalog.mcpOperation(childId("archive")), null);
   const other = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId, name: "Other caller" }));
@@ -1625,6 +1629,9 @@ test("batch Complete retains the original across process exits at Done, preview,
     return true;
   });
   await interrupt("archive", "rotated");
+  const done = f.catalog.mcpOperation(childId("done"));
+  assert.equal(done.status, "succeeded");
+  assert.deepEqual(f.board.lifecycleOutcome(childId("done")), doneOutcome);
   const preview = f.catalog.mcpOperation(childId("preview"));
   const archived = f.board.task(f.task.id);
   const archiveOutcome = f.board.lifecycleOutcome(childId("archive"));
@@ -1641,6 +1648,16 @@ test("batch Complete retains the original across process exits at Done, preview,
   assert.equal(failedTransition.error, refusal);
   assert.equal(f.catalog.mcpOperation(refusedDoneId).status, "pending");
   assert.equal(f.catalog.mcpOperation(childId("done", later.id)), null);
+
+  await interrupt("close", "rotated");
+  const closeId = childId("archive", later.id);
+  const closed = f.board.task(later.id);
+  const closeOutcome = f.board.lifecycleOutcome(closeId);
+  assert.equal(closed.status, "done");
+  assert.ok(closeOutcome);
+  assert.equal(f.catalog.mcpOperation(closeId).status, "pending");
+  assert.equal(f.catalog.mcpOperation(childId("preview", later.id)), null);
+  await assert.rejects(stat(laterWork.projectRoot), { code: "ENOENT" });
 
   const resumed = JSON.parse((await start(null, "rotated")).stdout);
   assert.equal(resumed.taskOperation.status, "succeeded");
@@ -1665,6 +1682,8 @@ test("batch Complete retains the original across process exits at Done, preview,
   assert.deepEqual(f.catalog.mcpOperation(childId("done")), done);
   assert.deepEqual(f.catalog.mcpOperation(childId("preview")), preview);
   assert.deepEqual(f.board.lifecycleOutcome(childId("archive")), archiveOutcome);
+  assert.deepEqual(f.board.task(later.id), closed);
+  assert.deepEqual(f.board.lifecycleOutcome(closeId), closeOutcome);
   const repeated = JSON.parse((await start(null, "rotated")).stdout);
   assert.deepEqual(repeated.result, resumed.result);
   assert.equal(await f.git(["rev-parse", f.managed.branch]), f.base);

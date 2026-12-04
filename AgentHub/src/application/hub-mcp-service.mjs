@@ -2591,7 +2591,8 @@ export class HubMcpService {
       const saved = outcome?.result?.evidence;
       if (outcome && (outcome.kind !== "complete" || saved?.archive !== true || !saved.originalArguments
           || argumentsHash(saved.originalArguments) !== operation.argumentsHash)) return;
-      result = outcome ? compactCompleteResult(completedLifecycleResult(outcome)) : await this.#completeTask(context, args);
+      result = outcome ? compactCompleteResult(completedLifecycleResult(outcome))
+        : await this.#completeTask({ ...context, inventoryRetainedArchive: true }, args);
       if (result?.confirmationRequired !== true || result.task?.id !== args.task_id || !result.cleanupToken) return;
       proof = "read_only_archive_preview";
     }
