@@ -117,23 +117,33 @@
       };
     }
 
-    function desktopChatVisible() {
+    function desktopChatWithTaskRail() {
       return root.dataset.view === "chat"
         && root.dataset.surface !== "mobile"
         && currentWindow.innerWidth >= 860
-        && currentWindow.getComputedStyle(rails.task).display !== "none"
-        && currentWindow.getComputedStyle(rails.activity).display !== "none";
+        && currentWindow.getComputedStyle(rails.task).display !== "none";
+    }
+
+    function desktopChatVisible() {
+      return desktopChatWithTaskRail() && currentWindow.getComputedStyle(rails.activity).display !== "none";
     }
 
     function restoreWidths() {
       if (activeDrag) return;
       clearWidth(workspace, "task");
       clearWidth(workspace, "activity");
-      if (!desktopChatVisible()) return;
+      if (!desktopChatWithTaskRail()) return;
       const saved = storedWidths(storage);
       if (saved.task === undefined && saved.activity === undefined) return;
       const defaults = layout();
-      const gapWidth = Math.max(0, defaults.chat.left - defaults.task.right)
+      const taskGap = Math.max(0, defaults.chat.left - defaults.task.right);
+      if (root.dataset.activityRailVisibility === "hidden") {
+        if (saved.task !== undefined) applyWidth(workspace, "task", clampWidth(saved.task,
+          PANEL_CONFIG.task.minimumWidth, defaults.workspace.width - taskGap - CENTER_MINIMUM_WIDTH));
+        return;
+      }
+      if (currentWindow.getComputedStyle(rails.activity).display === "none") return;
+      const gapWidth = taskGap
         + Math.max(0, defaults.activity.left - defaults.chat.right);
       const fitted = fitPanelWidths({
         taskWidth: saved.task ?? defaults.task.width,
@@ -239,7 +249,9 @@
     currentWindow.addEventListener("resize", refreshLayout);
     currentWindow.addEventListener("scroll", schedulePositions, true);
     const mutationObserver = new currentWindow.MutationObserver(refreshLayout);
-    mutationObserver.observe(root, { attributes: true, attributeFilter: ["data-surface", "data-theme", "data-view"] });
+    mutationObserver.observe(root, {
+      attributes: true, attributeFilter: ["data-surface", "data-theme", "data-view", "data-activity-rail-visibility"],
+    });
     const resizeObserver = typeof currentWindow.ResizeObserver === "function" ? new currentWindow.ResizeObserver(schedulePositions) : null;
     [workspace, rails.task, rails.activity, chat].forEach((element) => resizeObserver?.observe(element));
     return Object.freeze({ refreshLayout, restoreWidths, schedulePositions });

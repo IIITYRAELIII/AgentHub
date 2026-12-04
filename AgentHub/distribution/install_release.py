@@ -2773,7 +2773,8 @@ def windows_logon_account():
 
 def clean_installer_environment():
     allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC", "OS", "TEMP", "TMP",
-               "USERPROFILE", "LOCALAPPDATA", "APPDATA", "USERNAME", "USERDOMAIN", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}
+               "USERPROFILE", "LOCALAPPDATA", "APPDATA", "USERNAME", "USERDOMAIN", "PROGRAMFILES", "PROGRAMFILES(X86)",
+               "PROGRAMW6432", "CODEX_HOME"}
     result = {k: v for k, v in os.environ.items() if k.upper() in allowed}
     if os.name == "nt":
         result["USERDOMAIN"], result["USERNAME"] = windows_logon_account()
