@@ -423,8 +423,9 @@ export class TurnEndDeliveryService {
     if (this.delivering.has(deliveryKey)) return false;
     this.delivering.add(deliveryKey);
     let claimed = null;
-    const measure = (stage, input, operation) => this.#measure(stage, input, operation,
-      startupTraceId ? { startupTraceId } : {});
+    let failedReadback;
+    const measure = (stage, input, operation, metadata) => this.#measure(stage, input, operation,
+      { ...(startupTraceId ? { startupTraceId } : {}), ...metadata });
     try {
       if ((item.channels?.projection?.state ?? item.state) === "pending") {
         claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
@@ -514,6 +515,12 @@ export class TurnEndDeliveryService {
               ? await measure("terminal-projection-readback", claimed, () => this.readTurnProjection(projectedCompletion))
               : null;
             if (this.readTurnProjection && !projectionRecordMatches(projection, projectedCompletion, notificationBody)) {
+              failedReadback = {
+                recordPresent: Boolean(projection?.record),
+                projectionCurrent: projection?.current,
+                indexFresh: projection?.indexFresh,
+                usageFactMatches: projection?.usageFactMatches,
+              };
               if (flushFailure) throw flushFailure;
               const readbackError = new Error(`terminal projection readback is incomplete for ${completion.turnId}`);
               readbackError.code = projection?.record ? "JOURNAL_REVISION_CONFLICT" : "TERMINAL_PROJECTION_INCOMPLETE";
@@ -563,7 +570,7 @@ export class TurnEndDeliveryService {
       return { projection: Boolean(claimed), telegram };
     } catch (error) {
       if (claimed) {
-        await measure("terminal-outbox-retry", claimed, () => this.terminalCommits.retry(claimed, error)).then(() => {
+        await measure("terminal-outbox-retry", claimed, () => this.terminalCommits.retry(claimed, error), failedReadback).then(() => {
           if (transientTurnProjectionFailure(error)) this.#scheduleProjectionRetry(claimed.attempts);
         }).catch((retryError) => {
           this.logger.error(

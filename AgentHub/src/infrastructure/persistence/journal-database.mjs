@@ -915,6 +915,8 @@ export class JournalDatabase {
           longContextReasoningOutputTokens:
             Number(usageRow.long_context_reasoning_output_tokens) || 0,
           totalTokens: Number(usageRow.total_tokens) || 0,
+          ...(typeof usageRow.measured_token_fields === "string"
+            ? { measuredTokenFields: usageRow.measured_token_fields } : {}),
         },
         usageReported: Number(usageRow.usage_reported) !== 0,
         model: usageRow.model,

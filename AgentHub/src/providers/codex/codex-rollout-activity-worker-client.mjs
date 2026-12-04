@@ -2,6 +2,14 @@ import { observeRuntimeWorkerMemory } from "../../application/runtime-worker-mem
 import { Worker } from "node:worker_threads";
 
 const workerUrl = new URL("./codex-rollout-activity-worker.mjs", import.meta.url);
+const plainStreamReads = new Map(["activity", "history", "admission"].map(kind => [
+  kind, { replies: 0, failures: 0, streamBytes: 0 },
+]));
+
+export function codexRolloutReadDiagnostics() {
+  return Object.fromEntries([...plainStreamReads].map(([kind, totals]) => [kind, { ...totals }]));
+}
+
 function createRolloutWorkerClient(admission = false) {
   const pending = new Map();
   let nextRequestId = 0;
@@ -33,6 +41,12 @@ function createRolloutWorkerClient(admission = false) {
     activeWorker.on("message", (message) => {
       const requestId = Number(message?.requestId);
       const timing = message?.timing;
+      const reads = plainStreamReads.get(message?.readMetrics?.kind);
+      if (reads) {
+        reads.replies++;
+        if (!message.ok) reads.failures++;
+        reads.streamBytes += message.readMetrics.streamBytes;
+      }
       if (Number.isFinite(timing?.finishedAt)) {
         timing.returnMs = Math.max(0, performance.timeOrigin + performance.now() - timing.finishedAt);
       }

@@ -11,7 +11,7 @@ import {
   readCodexRolloutActivityOnCurrentThread,
 } from "./codex-rollout-activity.mjs";
 
-async function execute(message, scan, traceMetrics) {
+async function execute(message, scan, traceMetrics, readMetrics) {
   if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options, traceMetrics);
   if (message.operation === "visualization") return readCodexVisualization(message.rolloutPath, message.options, scan);
   if (message.operation === "recover-subagents") {
@@ -19,10 +19,10 @@ async function execute(message, scan, traceMetrics) {
   }
   if (message.operation === "annotation-source") return readCodexAnnotationSource(message.rolloutPath, message.options);
   if (message.operation === "read") {
-    if (!workerData?.admission) return readCodexRolloutActivityOnCurrentThread(message.rolloutPath, message.options);
+    if (!workerData?.admission) return readCodexRolloutActivityOnCurrentThread(message.rolloutPath, message.options, readMetrics);
     const rolloutPath = plainCodexAdmissionPath(message.rolloutPath);
     const readPlain = async () => {
-      const activity = await readCodexRolloutActivityOnCurrentThread(rolloutPath, { activityOnly: true });
+      const activity = await readCodexRolloutActivityOnCurrentThread(rolloutPath, { activityOnly: true }, readMetrics);
       const { running, activeTurnIds, activeVscodeTurnIds, lastActivityAtMs, sourceUnavailable, scanBytes } = activity;
       return { sourceKind: "plain", rolloutPath, running, activeTurnIds, activeVscodeTurnIds, lastActivityAtMs, sourceUnavailable, scanBytes };
     };
@@ -47,6 +47,10 @@ async function respond(message) {
   const startedAt = performance.timeOrigin + performance.now();
   const scan = message.operation === "visualization" ? { scanBytes: 0, seekBytes: 0, decodedRecords: 0 } : undefined;
   const traceMetrics = message.operation === "trace-page" ? {} : null;
+  const readMetrics = message.operation === "read" ? {
+    kind: workerData?.admission ? "admission" : message.options?.fullHistory ? "history" : "activity",
+    streamBytes: 0,
+  } : null;
   const timing = () => {
     if (!Number.isFinite(message.sentAt)) return null;
     const finishedAt = performance.timeOrigin + performance.now();
@@ -60,10 +64,11 @@ async function respond(message) {
     };
   };
   try {
-    const result = await execute(message, scan, traceMetrics);
+    const result = await execute(message, scan, traceMetrics, readMetrics);
     parentPort.postMessage({
       requestId: message.requestId,
       ok: true,
+      readMetrics,
       result,
       timing: timing(),
     });
@@ -71,6 +76,7 @@ async function respond(message) {
     parentPort.postMessage({
       requestId: message.requestId,
       ok: false,
+      readMetrics,
       timing: timing(),
       error: { message: String(error?.message ?? error), code: error?.code },
     });

@@ -1590,6 +1590,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     exactTerminalTurnId = "",
     activityOnly = false,
   } = {},
+  readMetrics = null,
 ) {
   const normalized = String(rolloutPath ?? "").trim();
   const requestedTerminalTurnId = String(exactTerminalTurnId ?? "").trim();
@@ -1977,6 +1978,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
       }
     }
   } finally {
+    if (readMetrics) readMetrics.streamBytes += input.bytesRead;
     input.destroy();
   }
   if (discardUntilNewline && oversizedLine?.tail.toString("utf8").trimEnd().endsWith("}")) {
