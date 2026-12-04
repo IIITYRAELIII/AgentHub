@@ -956,6 +956,17 @@ artifact. Under the existing publication command ID, separate attempt timing
 records preparation, HTTP delivery and retry scheduling. A bounded delivery
 result reports attempted chunks, HTTP acknowledgements and the last observed
 HTTP status without logging response bodies or changing publication authority.
+
+With journal sync off, neither automatic publisher reads or prepares sync data
+or makes sync, status or retry requests. With it on, a negotiated Worker uses
+exact version-fenced journal changes including deletions, content-addressed
+gzip parts and authenticated status to skip verified parts and recover a lost
+final ACK. Requests from both Mini App publication paths share a byte budget
+and bounded retry delays. A receiver without the status route uses the bounded
+legacy formats. Unchanged data that exceeds the applicable budget is deferred
+without repeating full preparation or replacing the previously published
+copy. Direct reads and Mini App control are outside the upload lane.
+See [ADR-HUB-663](../decisions/ADR-HUB-663-journal-sync-opt-in.md).
 For HTTP control requests with a recognized command ID, send, runtime health
 and snapshot keep origin dispatch, authorization, body read and JSON parsing,
 and actual response write timing under that identity. Snapshot build reports

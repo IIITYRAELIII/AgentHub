@@ -53,6 +53,7 @@ function fixture({
     },
   };
   const service = new UsageSyncAutoService({
+    backgroundSyncEnabled: true,
     timers: {
       schedule: (name, callback, delayMs, options) => {
         events.push(["schedule", name, delayMs, options]);

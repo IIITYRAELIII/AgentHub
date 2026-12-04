@@ -213,6 +213,14 @@ counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
 
+A saved sync URL used to schedule work even when no one wanted synchronization.
+On upgrade, observe zero background reads, compression, status requests and
+uploads before opt-in. Hold both publishers in flight, turn sync off and verify
+that cancellation and queued timers cannot start another stage. With sync on,
+compare unchanged, small deletion, incomplete ACK and unsupported receiver
+against the exact retained remote copy. Record request bytes separately from
+the source size and the time held by the byte budget.
+
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
 before backup. Check new input at the boundary, caller exit, descendants and PID

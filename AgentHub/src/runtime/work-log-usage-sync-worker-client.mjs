@@ -212,8 +212,8 @@ export class WorkLogUsageSyncWorkerStore {
     }
   }
 
-  usageSyncSnapshot(payload) {
-    return this.#request("usage-sync-snapshot", payload).then((result) => {
+  usageSyncSnapshot(payload, { traceCommandId = "" } = {}) {
+    return this.#request("usage-sync-snapshot", payload, { traceCommandId }).then((result) => {
       this.#lastSnapshot = {
         durationMs: result.durationMs,
         eventCount: result.events?.length ?? 0,

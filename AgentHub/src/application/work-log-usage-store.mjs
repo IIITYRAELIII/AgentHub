@@ -810,26 +810,25 @@ export class WorkLogUsageStore {
     deviceLabel = "",
     afterObservedAt = "",
     afterJournalRevision = 0,
-  } = {}) {
+  } = {}, { signal, traceCommandId } = {}) {
+    signal?.throwIfAborted();
     if (typeof this.#usageSyncStore?.usageSyncSnapshot !== "function") {
-      return this.#enqueueRead(async () => usageSyncSnapshotFromLedger(
-        this.#ledger.turns,
-        {
-          deviceId,
-          deviceLabel,
-          afterObservedAt,
-          defaultRuntimeHomeIds: this.#usageSyncRuntimeHomeIds,
-        },
-      ));
+      return this.#enqueueRead(async () => {
+        signal?.throwIfAborted();
+        return usageSyncSnapshotFromLedger(this.#ledger.turns, {
+          deviceId, deviceLabel, afterObservedAt, defaultRuntimeHomeIds: this.#usageSyncRuntimeHomeIds,
+        });
+      });
     }
     await this.#publishCurrentAuthObservations();
+    signal?.throwIfAborted();
     return this.#usageSyncStore.usageSyncSnapshot({
       deviceId,
       deviceLabel,
       afterObservedAt,
       afterJournalRevision,
       defaultRuntimeHomeIds: this.#usageSyncRuntimeHomeIds,
-    });
+    }, { traceCommandId });
   }
 
   async #syncedUsageFacts() {

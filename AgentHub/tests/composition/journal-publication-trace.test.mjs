@@ -42,16 +42,21 @@ test("actual root routes journal preparation originals through the existing trac
   const expected = await journal.snapshot(), uploads = [], emitted = [];
   const secret = path.join(root, "secret"); await writeFile(secret, "synthetic-test-secret".repeat(4));
   const originals = new Set();
-  publisher = new MiniAppPublisher({ journalDatabase: journal, journalDatabaseFile: databaseFile,
+  const journalStages = (span) => span.stage.startsWith("journal-publication-");
+  publisher = new MiniAppPublisher({ backgroundSyncEnabled: true, journalDatabase: journal, journalDatabaseFile: databaseFile,
     dataDirectory: root, publicUrl: "https://fixture.invalid", syncSecretFile: secret,
-    recordCommandTrace: span => { emitted.push(span); originals.add(span.commandId); return recorder(span); },
-    fetchImpl: async (_url, request) => { uploads.push(Buffer.from(request.body)); return new Response(null, { status: 200 }); },
+    recordCommandTrace: span => { if (journalStages(span)) { emitted.push(span); originals.add(span.commandId); } return recorder(span); },
+    fetchImpl: async (url, request) => { if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 }); uploads.push(Buffer.from(request.body)); return Response.json({ ok: true, complete: true }); },
   });
   assert.equal(await publisher.sync(), true);
   assert.equal(originals.size, 1);
   const [original] = originals;
   assert.match(original, /^journal-publication:[a-f0-9]{64}$/u);
-  const rows = await trace.readCommandTimeline(original);
+  const allRows = await trace.readCommandTimeline(original);
+  const transfers = allRows.filter(row => row.stage === "background-upload");
+  assert.deepEqual(transfers.map(row => row.outcome), ["started", "failed", "started", "succeeded"]);
+  assert.ok(transfers.every(row => row.metadata.bodyBytes > 0));
+  const rows = allRows.filter(journalStages);
   assert.equal(rows.length, 4);
   assert.deepEqual(rows.map(row => [row.stage, row.outcome]), [
     ["journal-publication-prepare", "started"], ["journal-publication-prepare", "succeeded"],
@@ -73,7 +78,7 @@ test("actual root routes journal preparation originals through the existing trac
   assert.equal(emitted.length, 4, "unchanged publication does not invent another preparation");
   await traceStore.close();
   const reopened = new CommandTraceWorkerStore({ databaseFile: traceFile });
-  try { assert.deepEqual(await reopened.readCommandTimeline(original), rows); }
+  try { assert.deepEqual(await reopened.readCommandTimeline(original), allRows); }
   finally { await reopened.close(); }
 });
 
@@ -87,16 +92,16 @@ test("journal trace sink loss and preparation failure preserve owning outcomes w
   for (const sink of [() => { throw new Error("synthetic sink failure"); }, () => Promise.reject(new Error("synthetic async sink failure")), () => false]) {
     let uploads = 0;
     const recorder = await runtimeRecorder({ recordBestEffort: sink });
-    const publisher = new MiniAppPublisher({ journalDatabase: journal, journalDatabaseFile: journal.file ?? path.join(root, "journal.sqlite"),
-      dataDirectory: root, publicUrl: "https://fixture.invalid", syncSecretFile: secret, recordCommandTrace: recorder,
-      fetchImpl: async () => { uploads += 1; return new Response(null, { status: 200 }); } });
+    const publisher = new MiniAppPublisher({ backgroundSyncEnabled: true, journalDatabase: journal, journalDatabaseFile: journal.file ?? path.join(root, "journal.sqlite"),
+      dataDirectory: root, publicUrl: `https://fixture-${publishers.length}.invalid`, syncSecretFile: secret, recordCommandTrace: recorder,
+      fetchImpl: async (url) => { if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 }); uploads += 1; return Response.json({ ok: true, complete: true }); } });
     publishers.push(publisher); assert.equal(await publisher.sync(), true); assert.equal(uploads, 1);
     await publisher.close();
   }
-  const rows = [], original = await runtimeRecorder({ recordBestEffort: span => { rows.push(span); return true; } });
-  const publisher = new MiniAppPublisher({ journalDatabase: journal, journalDatabaseFile: path.join(root, "missing.sqlite"),
-    dataDirectory: root, publicUrl: "https://fixture.invalid", syncSecretFile: secret, recordCommandTrace: original,
-    fetchImpl: async () => assert.fail("a failed preparation cannot upload") });
+  const rows = [], original = await runtimeRecorder({ recordBestEffort: span => { if (span.stage.startsWith("journal-publication-")) rows.push(span); return true; } });
+  const publisher = new MiniAppPublisher({ backgroundSyncEnabled: true, journalDatabase: journal, journalDatabaseFile: path.join(root, "missing.sqlite"),
+    dataDirectory: root, publicUrl: "https://missing.invalid", syncSecretFile: secret, recordCommandTrace: original,
+    fetchImpl: async (url) => url.endsWith("/api/sync/status") ? new Response(null, { status: 404 }) : assert.fail("a failed preparation cannot upload") });
   publishers.push(publisher);
   await assert.rejects(publisher.sync(), /preparation failed/u);
   assert.deepEqual(rows.map(row => row.outcome), ["started", "failed", "queued"]);
@@ -114,10 +119,15 @@ test("journal publication traces a delivery refusal and the next ACK under the s
   await writeFile(secret, "synthetic-test-secret".repeat(4));
   const rows = [];
   let requests = 0;
-  const publisher = new MiniAppPublisher({ journalDatabase: journal, journalDatabaseFile: databaseFile,
+  const publisher = new MiniAppPublisher({ backgroundSyncEnabled: true, journalDatabase: journal, journalDatabaseFile: databaseFile,
     dataDirectory: root, publicUrl: "https://fixture.invalid", syncSecretFile: secret,
-    recordCommandTrace: span => rows.push(span),
-    fetchImpl: async () => new Response(null, { status: ++requests === 1 ? 503 : 200 }),
+    retrySeconds: 0,
+    recordCommandTrace: span => { if (span.stage.startsWith("journal-publication-")) rows.push(span); },
+    fetchImpl: async (url) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
+      const first = ++requests === 1;
+      return Response.json({ ok: !first, complete: !first }, { status: first ? 503 : 200 });
+    },
   });
   t.after(async () => { await publisher.close(); await journal.close(); await rm(root, { recursive: true, force: true }); });
   await journal.replaceProjection({ html: "private fixture journal", days: {}, turns: {} });

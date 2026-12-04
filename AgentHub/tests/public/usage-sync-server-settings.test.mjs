@@ -31,10 +31,17 @@ test("sync server field edits, cancels and saves through the existing configurat
       assert.ok((await page.title()).length > 0);
       const field = page.getByRole("textbox", { name: "Сервер синхронизации", exact: true });
       await field.waitFor({ state: "visible" });
+      const enabled = page.getByRole("checkbox", { name: "Синхронизация журнала", exact: true });
+      const track = page.locator("label").filter({ has: enabled }).locator(".switch-track");
+      await track.waitFor({ state: "visible", timeout: 5000 });
+      assert.equal(await enabled.isChecked(), false);
+      await track.click({ timeout: 5000 });
       assert.equal(await field.inputValue(), "https://old.example.invalid/sync");
       await field.fill("https://new.example.invalid/sync");
       await page.locator("[data-server-config-discard]").click();
       assert.equal(await field.inputValue(), "https://old.example.invalid/sync");
+      assert.equal(await enabled.isChecked(), false);
+      await track.click({ timeout: 5000 });
       await field.fill("https://new.example.invalid/sync");
       const bounds = await field.boundingBox();
       assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
@@ -46,7 +53,7 @@ test("sync server field edits, cancels and saves through the existing configurat
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `sync-setting-${width}.png`) });
       }
       await page.locator("[data-server-config-save]").click();
-      assert.deepEqual(await page.evaluate(() => window.__syncSettings), [{ usageSyncServerUrl: "https://new.example.invalid/sync" }]);
+      assert.deepEqual(await page.evaluate(() => window.__syncSettings), [{ usageSyncServerUrl: "https://new.example.invalid/sync", journalSyncEnabled: true }]);
       await page.close();
     }
   } finally { await browser.close(); }
