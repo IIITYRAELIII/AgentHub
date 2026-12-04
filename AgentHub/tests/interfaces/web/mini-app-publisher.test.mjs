@@ -500,6 +500,7 @@ test("Mini App publisher polls signed controls and posts their result", async ()
       limit: 10,
       waitMs: 0,
       transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+      liveSnapshotReads: true,
     });
     for (const request of requests) {
       const pathname = new URL(request.url).pathname;
@@ -559,6 +560,7 @@ test("Mini App publisher uses immediate drain without an empty-loop retry", asyn
       limit: 10,
       waitMs: 0,
       transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+      liveSnapshotReads: true,
     });
   } finally {
     await publisher.close();

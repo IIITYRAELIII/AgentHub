@@ -219,7 +219,11 @@ uploads before opt-in. Hold both publishers in flight, turn sync off and verify
 that cancellation and queued timers cannot start another stage. With sync on,
 compare unchanged, small deletion, incomplete ACK and unsupported receiver
 against the exact retained remote copy. Record request bytes separately from
-the source size and the time held by the byte budget.
+the source size and the time held by the byte budget. Check a cold and
+subsequent Worker-only Web read through the authenticated control path while
+upload timers remain off. Leave the final part of a full upload in flight,
+publish a newer version and confirm that the old part cannot advance the
+manifest. Repeat the accepted newer part and check that its ACK still succeeds.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

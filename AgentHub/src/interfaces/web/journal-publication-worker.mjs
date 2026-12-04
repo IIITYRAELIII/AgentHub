@@ -13,7 +13,7 @@ parentPort.on("message", async ({ id, requestedAt, background }) => {
     // The wire protocol binds its ID to these compressed bytes. A lower gzip
     // level produces a new valid sync ID, never different bytes under an old ID.
     const prepared = background
-      ? await prepareJournalUpload(payload, background.baseline, background.pendingIdentity, background.expectedIdentity, background.legacy)
+      ? await prepareJournalUpload(payload, background.baseline, background.pendingIdentity, background.expectedIdentity, background.legacy, background.baseSyncId)
       : await compressedJournalChunks(payload, { level: 1 });
     const { chunks, measurements, ...upload } = prepared;
     const compressed = Uint8Array.from(Buffer.concat(chunks));

@@ -9,6 +9,17 @@ data. The Server page applies the saved switch to both existing background
 owners. Usage Sync retains its explicit manual actions; local Web, Worker
 control, device registry and local accounting retain their owners.
 
+The existing signed control pull advertises live snapshot reads. Once the
+Worker has that capability, an authenticated GET requests the current
+compact client snapshot through the existing control lane. HEAD only
+authenticates and checks the route. One in-flight read is shared for the
+same user, source and known version. Larger foreground replies reuse the
+existing chunked snapshot transfer with a version-checked readback. This
+is independent of the journal switch and performs no periodic upload.
+A Worker that has not seen the capability keeps the existing cached
+route for older Hub processes. Deploy the compatible Worker before a
+Worker-only Hub upgrade that turns off background publication.
+
 Use the existing SQLite publication worker and Mini App journal routes. A signed
 status request negotiates the receiver protocol. A full capture produces a
 manifest of source identities. When the receiver confirms that exact base, send
@@ -16,6 +27,11 @@ upserts and deletions. The receiver checks the base and publishes a complete
 new generation only after all content checks and writes succeed. The sender
 records an ACK only under the exact content and version. Captured state is
 persisted before transfer and exact staged parts are skipped on retry.
+For delta and full journal uploads the sender authenticates the current
+receiver base in each part, binds it to the content identity, and
+persists it with the original pending attempt. The receiver carries
+that bound base through staging and checks it at manifest commit.
+An exact replay of the current published identity returns its ACK.
 
 A receiver that does not implement status keeps its existing signed full
 journal and client snapshot formats. An ordinary failure or auth error does

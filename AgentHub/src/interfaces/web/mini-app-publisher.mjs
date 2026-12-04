@@ -112,6 +112,7 @@ export function signMiniAppSyncChunk({
   version,
   updatedAt,
   kind = "",
+  baseSyncId = null,
   timestamp = Math.trunc(Date.now() / 1_000),
 }) {
   const bodyHash = createHash("sha256").update(body).digest("hex");
@@ -126,6 +127,7 @@ export function signMiniAppSyncChunk({
       updatedAt,
       bodyHash,
       ...(kind ? [kind] : []),
+      ...(baseSyncId !== null ? [baseSyncId] : []),
     ].join("\n"))
     .digest("hex");
   return { timestamp, signature };
@@ -707,6 +709,9 @@ export class MiniAppPublisher {
         action: command.action,
         effect: async () => {
           const value = await this.#controlHandler({ action: command.action, params: command.params, context });
+          if (command.action === "snapshot" && command.params.workerSnapshotTransfer === true) {
+            return this.#deliverLiveSnapshot(value, command.userId, secret, this.#controlAbortController?.signal);
+          }
           await this.#afterControlEffect?.(value, command);
           this.#scheduleSnapshotChange();
           return value;
@@ -760,6 +765,7 @@ export class MiniAppPublisher {
         limit: this.#controlBatchSize,
         waitMs: 0,
         transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+        liveSnapshotReads: true,
       }, secret, {
         signal: abortController.signal,
         timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -919,7 +925,7 @@ export class MiniAppPublisher {
   }
 
   async #sendBackground(upload, secret, signal, resumeStatus, metrics = null, commandId) {
-    const { syncId, kind, version, updatedAt, chunks } = upload;
+    const { syncId, kind, version, updatedAt, chunks, baseSyncId = null } = upload;
     if (resumeStatus?.complete === true && resumeStatus.syncId === syncId && resumeStatus.version === version) return;
     const received = new Map((resumeStatus?.received ?? []).map((part) => [part.index, part]));
     const allReceived = chunks.every((bytes, index) => {
@@ -934,7 +940,7 @@ export class MiniAppPublisher {
       if (previous?.bytes === body.length && previous.sha256 === createHash("sha256").update(body).digest("hex")
         && !(allReceived && index === chunks.length - 1)) continue;
       const { timestamp, signature } = signMiniAppSyncChunk({ body, secret, syncId, index,
-        count: chunks.length, encoding: "gzip", version, updatedAt, kind });
+        count: chunks.length, encoding: "gzip", version, updatedAt, kind, baseSyncId });
       if (metrics) metrics.chunksAttempted++;
       const response = await this.#backgroundFetch(route, { method: "POST", body, signal, headers: {
         "Content-Type": "application/octet-stream", "X-Agent-Hub-Timestamp": String(timestamp),
@@ -942,6 +948,7 @@ export class MiniAppPublisher {
         "X-Agent-Hub-Chunk-Index": String(index), "X-Agent-Hub-Chunk-Count": String(chunks.length),
         "X-Agent-Hub-Encoding": "gzip", "X-Agent-Hub-Journal-Version": version,
         "X-Agent-Hub-Journal-Updated-At": updatedAt, "X-Agent-Hub-Sync-Kind": kind,
+        ...(baseSyncId !== null ? { "X-Agent-Hub-Sync-Base": baseSyncId } : {}),
       } }, { syncId, kind, commandId, versionHash: createHash("sha256").update(version).digest("hex"),
         chunk: index, count: chunks.length, attempt: (this.#backgroundRetry.get(kind)?.attempts ?? 0) + 1 });
       if (metrics) metrics.httpStatus = response.status;
@@ -961,7 +968,7 @@ export class MiniAppPublisher {
     }
   }
 
-  async #prepareJournalTransfer(state, index, signal, legacy = false) {
+  async #prepareJournalTransfer(state, index, signal, baseSyncId) {
     let payload;
     if (!journalPublicationIdentity(index) && !this.#journalPublication) {
       payload = await journalSyncPayload(this.#journalDatabase);
@@ -970,7 +977,7 @@ export class MiniAppPublisher {
     const expectedIdentity = journalPublicationIdentity(index);
     if (!expectedIdentity) throw new Error("Journal projection identity is unavailable");
     const version = String(index.version);
-    const baseSyncId = !legacy ? state.baseline?.syncId ?? "" : "";
+    const legacy = baseSyncId === null;
     const publicationCommandId = `journal-publication:${createHash("sha256").update(expectedIdentity).digest("hex")}`;
     const pending = this.#pendingJournalUpload;
     if (pending?.baseSyncId === baseSyncId && pending.publicationCommandId === publicationCommandId
@@ -979,8 +986,10 @@ export class MiniAppPublisher {
       return { upload: pending.upload, publicationCommandId, reuse: true };
     }
     this.#pendingJournalUpload = null;
-    const background = { baseline: legacy ? null : state.baseline, legacy,
-      pendingIdentity: (legacy ? state.pendingLegacyJournal : state.pendingJournal)?.identity, expectedIdentity };
+    const background = { baseline: legacy ? null : state.baseline, legacy, baseSyncId,
+      pendingIdentity: legacy ? state.pendingLegacyJournal?.identity
+        : state.pendingJournal?.baseSyncId === baseSyncId ? state.pendingJournal.identity : null,
+      expectedIdentity };
     let upload;
     const attempt = { commandId: publicationCommandId, id: randomUUID() };
     const prepare = this.#journalTrace("prepare", attempt);
@@ -1051,6 +1060,7 @@ export class MiniAppPublisher {
     const commandId = identity ? `journal-publication:${createHash("sha256").update(identity).digest("hex")}` : undefined;
     const remote = await this.#backgroundStatus("journal", state.pendingJournal?.syncId ?? state.baseline?.syncId ?? "", secret, signal, "", commandId);
     const legacy = remote === null;
+    const baseSyncId = legacy ? null : String(remote.currentSyncId ?? "");
     if (legacy && index && state.legacyJournal?.version === String(index.version)) return true;
     if (remote) {
       if (state.pendingJournal && remote.complete && remote.syncId === state.pendingJournal.syncId
@@ -1067,7 +1077,7 @@ export class MiniAppPublisher {
       signal.throwIfAborted();
       if (!legacy && index && state.baseline?.version === String(index.version)) return true;
       try {
-        prepared = await this.#prepareJournalTransfer(state, index, signal, legacy);
+        prepared = await this.#prepareJournalTransfer(state, index, signal, baseSyncId);
         break;
       } catch (error) {
         if (error.code !== "background_source_changed" || pass !== 0) throw error;
@@ -1078,7 +1088,7 @@ export class MiniAppPublisher {
     const attempt = prepared.attempt ?? { commandId: publicationCommandId, id: randomUUID() };
     const pendingKey = legacy ? "pendingLegacyJournal" : "pendingJournal";
     const resumeStatus = state[pendingKey]?.syncId === upload.syncId ? remote : null;
-    state[pendingKey] = { syncId: upload.syncId, baseline: upload.baseline,
+    state[pendingKey] = { syncId: upload.syncId, baseSyncId, baseline: upload.baseline,
       identity: { version: upload.version, updatedAt: upload.updatedAt,
         ...(upload.capturedRevision !== undefined ? { revision: upload.capturedRevision } : {}) } };
     await this.#saveBackgroundState();
@@ -1148,6 +1158,20 @@ export class MiniAppPublisher {
         this.#scheduleChange();
       }
     }
+  }
+
+  async #deliverLiveSnapshot(snapshot, userId, secret, signal) {
+    const bytes = Buffer.byteLength(JSON.stringify(snapshot ?? null));
+    if (bytes < MAX_CONTROL_RESULT_BYTES - 1024) return snapshot;
+    const version = String(snapshot?.version ?? "");
+    if (!version) throw new Error("Agent Hub returned an invalid client snapshot");
+    const remote = await this.#backgroundStatus("snapshot", "", secret, signal, userId);
+    if (!remote) throw new Error("Receiver cannot transfer the live snapshot");
+    const payload = { userId, snapshot, version, baseSyncId: String(remote.currentSyncId ?? ""),
+      updatedAt: String(snapshot.generatedAt ?? version) };
+    const upload = await captureBackgroundUpload({ kind: "snapshot", payload }, signal);
+    await this.#sendBackground(upload, secret, signal, null);
+    return { workerSnapshotVersion: version };
   }
 
   async #syncLegacySnapshot(userId, state, secret, signal) {

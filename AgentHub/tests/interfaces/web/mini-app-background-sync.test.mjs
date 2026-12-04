@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { MiniAppPublisher, compressedJournalChunks, signMiniAppSyncChunk } from "../../../src/interfaces/web/mini-app-publisher.mjs";
+import { MiniAppPublisher, compressedJournalChunks, signMiniAppControlRequest, signMiniAppSyncChunk } from "../../../src/interfaces/web/mini-app-publisher.mjs";
 import { JournalPublicationWorker } from "../../../src/interfaces/web/journal-publication.mjs";
 import { BackgroundUploadBudget } from "../../../src/interfaces/web/background-upload-budget.mjs";
-import { MINI_APP_SYNC_PROTOCOL } from "../../../src/domain/mini-app-sync-payload.mjs";
+import { MINI_APP_SYNC_PROTOCOL, prepareJournalUpload } from "../../../src/domain/mini-app-sync-payload.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
 import { captureBackgroundUpload } from "../../../src/infrastructure/process/mini-app-sync-worker-client.mjs";
 import { normalizeCommandTraceSpan } from "../../../src/domain/command-trace-span.mjs";
@@ -26,8 +27,9 @@ class MemoryStorage {
     for (const [k, v] of typeof key === "object" ? Object.entries(key) : [[key, value]]) this.values.set(k, structuredClone(v));
   }
   async delete(key) { for (const k of Array.isArray(key) ? key : [key]) this.values.delete(k); }
-  async list({ prefix = "", limit = Infinity } = {}) {
-    return new Map([...this.values].filter(([key]) => key.startsWith(prefix)).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit));
+  async list({ prefix = "", start = "", startAfter = "", end, limit = Infinity } = {}) {
+    return new Map([...this.values].filter(([key]) => key.startsWith(prefix) && key >= start
+      && key > startAfter && (end === undefined || key < end)).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit));
   }
   async transaction(fn) { const saved = structuredClone(this.values); try { return await fn(this); } catch (error) { this.values = saved; throw error; } }
   async getAlarm() { return this.alarmAt; }
@@ -41,7 +43,7 @@ async function receiver(storage, legacyPath = null) {
   const linked = source.replace('from "../../src/application/client-performance-trace.mjs";',
     `from "${new URL("../../../src/application/client-performance-trace.mjs", import.meta.url).href}";`);
   const module = await import(`data:text/javascript;base64,${Buffer.from(linked).toString("base64")}#${Math.random()}`);
-  const env = { SYNC_SECRET: "synthetic-test-only".repeat(2), ALLOWED_USER_IDS: "42", ASSETS: { fetch: async () => new Response(null, { status: 404 }) } };
+  const env = { SYNC_SECRET: "synthetic-test-only".repeat(2), TELEGRAM_BOT_TOKEN: "synthetic-Telegram-test-bot", ALLOWED_USER_IDS: "42", ASSETS: { fetch: async () => new Response(null, { status: 404 }) } };
   const store = new module.JournalStore({ storage }, env);
   env.JOURNAL = { getByName: () => store };
   return { store, fetch: (request) => module.default.fetch(request, env) };
@@ -455,4 +457,143 @@ test("a background byte wait cannot hold an interactive service request", async 
   assert.deepEqual(await publisher.createDevicePairing("42"), { ok: true });
   assert.equal(foreground, 1);
   await publisher.close(); await background;
+});
+
+test("Worker-only snapshot is live on demand with journal sync off", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "worker-live-snapshot-"));
+  const secret = path.join(root, "secret");
+  const storage = new MemoryStorage();
+  const remote = await receiver(storage);
+  await writeFile(secret, "synthetic-test-only".repeat(2));
+  let version = "live-v1";
+  let captures = 0;
+  let journalReads = 0;
+  const routes = [], contexts = [];
+  const publisher = new MiniAppPublisher({
+    dataDirectory: root, publicUrl: "https://hub.test", syncSecretFile: secret,
+    backgroundSyncEnabled: false, snapshotUserIds: ["42"],
+    journalDatabase: { metadata: () => { journalReads++; }, subscribe: () => () => {} },
+    controlHandler: async ({ action, params, context }) => {
+      contexts.push(context);
+      if (action === "select-task") {
+        version = "live-v2";
+        return { changed: true };
+      }
+      assert.equal(action, "snapshot");
+      captures++;
+      if (params.knownVersion === version) return { version, notModified: true };
+      return { version, tasks: version === "live-v3" ? ["x".repeat(1_050_000)] : [{ id: version }] };
+    },
+    fetchImpl: (url, options) => {
+      routes.push(new URL(url).pathname);
+      return remote.fetch(new Request(url, options));
+    },
+    webSocketFactory: () => { throw new Error("test socket unavailable"); },
+    backgroundBudget: { reserve: async () => 0 },
+    logger: { warn() {} },
+  });
+  t.after(async () => { await publisher.close(); await rm(root, { force: true, recursive: true }); });
+  const authData = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: '{"id":42}' });
+  const key = createHmac("sha256", "WebAppData").update("synthetic-Telegram-test-bot").digest();
+  const check = [...authData.entries()].sort(([a],[b]) => a.localeCompare(b))
+    .map(([name,value]) => `${name}=${value}`).join("\n");
+  authData.set("hash", createHmac("sha256", key).update(check).digest("hex"));
+  const authorization = `tma ${authData}`;
+  const snapshot = (query = "", options = {}) => remote.fetch(new Request(`https://hub.test/api/snapshot${query}`,
+    { headers: { authorization }, ...options }));
+  async function completeSnapshot(read) {
+    let settled = false;
+    const pending = read.finally(() => { settled = true; });
+    for (let attempt = 0; !settled && attempt < 30; attempt++) {
+      await publisher.pollControl();
+      if (!settled) await delay(5);
+    }
+    assert.ok(settled, "the admitted live read settled through the existing control lane");
+    const result = await pending;
+    assert.equal(result.status, 200, await result.clone().text());
+    return result.json();
+  }
+
+  await publisher.start();
+  await publisher.pollControl();
+  assert.equal(captures, 0);
+  assert.equal((await snapshot("", { method: "HEAD" })).status, 200);
+  assert.equal((await snapshot("", { headers: {} })).status, 401);
+  assert.equal(captures, 0);
+  const first = await completeSnapshot(snapshot());
+  assert.equal(first.version, "live-v1");
+  const id = "b9ac717d-cde7-4780-8052-64ce00ab7841";
+  const mutation = await remote.fetch(new Request("https://hub.test/api/control", {
+    method: "POST", headers: { authorization }, body: JSON.stringify({ id, action: "select-task", params: { streamId: "fixture-stream" } }),
+  }));
+  assert.equal(mutation.status, 202);
+  await publisher.pollControl();
+  const updated = await completeSnapshot(snapshot("?knownVersion=live-v1"));
+  assert.equal(updated.version, "live-v2");
+  assert.deepEqual(await completeSnapshot(snapshot("?knownVersion=live-v2")), { version: "live-v2", notModified: true });
+  assert.equal(journalReads, 0);
+  assert.equal(await publisher.syncSnapshots(), false);
+  assert.ok(!routes.some(route => route.startsWith("/api/sync/") || route.startsWith("/api/snapshot/")));
+  assert.ok(contexts.every(context => context.userId === "42" && context.source === "telegram-mini-app"));
+
+  version = "live-v3";
+  const large = await completeSnapshot(snapshot("?knownVersion=live-v2"));
+  assert.equal(large.version, "live-v3");
+  assert.equal(large.tasks[0].length, 1_050_000);
+  assert.equal(journalReads, 0);
+
+  await publisher.close();
+  const pathname = "/api/control/pull";
+  const body = JSON.stringify({ limit: 1, transport: "agent-hub-control-wake-v1" });
+  const { signature, timestamp } = signMiniAppControlRequest({ body, pathname, secret: "synthetic-test-only".repeat(2) });
+  const olderPull = await remote.fetch(new Request(`https://hub.test${pathname}`, {
+    method: "POST", body, headers: { "X-Agent-Hub-Timestamp": String(timestamp), "X-Agent-Hub-Signature": signature },
+  }));
+  assert.equal(olderPull.status, 200);
+  assert.equal((await (await snapshot()).json()).version, "live-v3");
+  console.log(JSON.stringify({ scenario: "worker-only-live-read", cold: first.version, afterAction: updated.version,
+    large: large.version, backgroundJournalReads: journalReads, liveCaptures: captures }));
+});
+
+async function sendBoundJournalPart(remote, upload, index) {
+  const { syncId, chunks, version, updatedAt, baseSyncId } = upload;
+  const body = chunks[index], count = chunks.length, kind = "journal", encoding = "gzip";
+  const { signature, timestamp } = signMiniAppSyncChunk({
+    body, secret: "synthetic-test-only".repeat(2), syncId, index, count, encoding, kind, version, updatedAt, baseSyncId,
+  });
+  const response = await remote.fetch(new Request("https://hub.test/api/sync/chunk", {
+    method: "POST", body, headers: {
+      "X-Agent-Hub-Timestamp": String(timestamp), "X-Agent-Hub-Signature": signature,
+      "X-Agent-Hub-Sync-Id": syncId, "X-Agent-Hub-Chunk-Index": String(index), "X-Agent-Hub-Chunk-Count": String(count),
+      "X-Agent-Hub-Encoding": encoding, "X-Agent-Hub-Journal-Version": version, "X-Agent-Hub-Journal-Updated-At": updatedAt,
+      "X-Agent-Hub-Sync-Kind": kind, ...(baseSyncId !== undefined ? { "X-Agent-Hub-Sync-Base": baseSyncId } : {}),
+    },
+  }));
+  return { status: response.status, ...(await response.json()) };
+}
+
+test("a delayed full transfer is bound before its first part and cannot replace a newer manifest", async () => {
+  const storage = new MemoryStorage();
+  const remote = await receiver(storage);
+  const prepare = (payload, base) => prepareJournalUpload(payload, null, null, null, false, base);
+  const old = { ...history(120), version: "delayed-v1" };
+  const newer = { ...history(121), version: "published-v2" };
+  const delayed = await prepare(old, "");
+  const fresh = await prepare(newer, "");
+  assert.ok(delayed.chunks.length > 1);
+  for (let index = 0; index < delayed.chunks.length - 1; index++) {
+    assert.equal((await sendBoundJournalPart(remote, delayed, index)).status, 202);
+  }
+  for (let index = 0; index < fresh.chunks.length; index++) {
+    assert.equal((await sendBoundJournalPart(remote, fresh, index)).status, index + 1 === fresh.chunks.length ? 200 : 202);
+  }
+  const late = await sendBoundJournalPart(remote, delayed, delayed.chunks.length - 1);
+  assert.deepEqual(late, { status: 409, error: "background base conflict" });
+  const notYetStaged = await prepare({ ...old, version: "not-yet-staged" }, "");
+  assert.equal((await sendBoundJournalPart(remote, notYetStaged, 0)).status, 409);
+  const repeat = await sendBoundJournalPart(remote, fresh, fresh.chunks.length - 1);
+  assert.deepEqual(repeat, { status: 200, ok: true, complete: true, syncId: fresh.syncId, version: newer.version });
+  assert.deepEqual(await publishedSource(storage), newer);
+  assert.notEqual((await prepare(old, fresh.syncId)).syncId, delayed.syncId);
+  console.log(JSON.stringify({ scenario: "late-full-conflict", late: late.status, replay: repeat.status, published: newer.version }));
 });

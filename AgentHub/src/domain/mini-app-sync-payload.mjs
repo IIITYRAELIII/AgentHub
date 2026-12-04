@@ -46,9 +46,12 @@ export async function compressJournalJson(payload, level, maxInputBytes = Infini
   return { compressed: Buffer.concat(output), measurements };
 }
 
-export async function encodeBackgroundUpload(payload, kind, { legacy = false } = {}) {
+export async function encodeBackgroundUpload(payload, kind, { legacy = false, baseSyncId = null } = {}) {
   const { compressed, measurements } = await compressJournalJson(payload, legacy ? 1 : 3, BACKGROUND_JOURNAL_INPUT_BYTES);
-  const syncId = `${legacy ? "sync" : "sync-b1"}-${hash(compressed)}`;
+  const contentHash = createHash("sha256");
+  if (baseSyncId !== null) contentHash.update(`${JSON.stringify(baseSyncId)}
+`);
+  const syncId = `${legacy ? "sync" : "sync-b1"}-${contentHash.update(compressed).digest("hex")}`;
   const chunkBytes = BACKGROUND_CHUNK_BYTES;
   const chunks = [];
   for (let offset = 0; offset < compressed.length; offset += chunkBytes) {
@@ -59,6 +62,7 @@ export async function encodeBackgroundUpload(payload, kind, { legacy = false } =
   });
   return { syncId, chunks, kind, version: String(payload.version), updatedAt: String(payload.updatedAt),
     ...(kind === "snapshot" ? { userId: String(payload.userId) } : {}),
+    ...(baseSyncId !== null ? { baseSyncId } : {}),
     rawBytes: measurements.encodedInputBytes, bodyBytes: compressed.length, measurements };
 }
 
@@ -69,7 +73,7 @@ export function journalPublicationIdentity(payload) {
   return "";
 }
 
-export async function prepareJournalUpload(payload, baseline = null, pendingIdentity = null, expectedIdentity = null, legacy = false) {
+export async function prepareJournalUpload(payload, baseline = null, pendingIdentity = null, expectedIdentity = null, legacy = false, baseSyncId = null) {
   if (expectedIdentity !== null && journalPublicationIdentity(payload) !== expectedIdentity) {
     throw Object.assign(new Error("Journal projection changed before capture"), { code: "background_source_changed" });
   }
@@ -98,7 +102,7 @@ export async function prepareJournalUpload(payload, baseline = null, pendingIden
   const wire = baseline?.syncId
     ? { ...header, journalDelta: { protocol: MINI_APP_SYNC_PROTOCOL, baseSyncId: baseline.syncId, changes } }
     : payload;
-  const upload = await encodeBackgroundUpload(wire, "journal", { legacy });
+  const upload = await encodeBackgroundUpload(wire, "journal", { legacy, baseSyncId });
   return { ...upload, capturedRevision: payload.revision,
     baseline: { syncId: upload.syncId, version: String(payload.version), fingerprints } };
 }
