@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { constants, zstdCompressSync } from "node:zlib";
+import {
+  codexRolloutReadDiagnostics,
+  readCodexRolloutActivityInWorker,
+} from "../../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 
 import {
   readCodexAdmissionActivity,
@@ -13,6 +17,30 @@ import {
 
 const turnId = "long-turn";
 const analysisText = "x".repeat(1_000);
+
+test("rollout diagnostics count plain stream bytes for cold, cached and incremental reads", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-read-metrics-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const first = lines(0, 2);
+  const delta = lines(2, 3);
+  await writeFile(file, first);
+  const before = codexRolloutReadDiagnostics();
+  await readCodexRolloutActivityInWorker(file);
+  await readCodexRolloutActivityInWorker(file);
+  await appendFile(file, delta);
+  await readCodexRolloutActivityInWorker(file);
+  await readCodexRolloutActivityInWorker(file, { fullHistory: true });
+  await readCodexAdmissionActivity(file, "fixture");
+  await assert.rejects(readCodexRolloutActivityInWorker(root, { fullHistory: true }));
+  const after = codexRolloutReadDiagnostics();
+  const size = Buffer.byteLength(first + delta);
+  assert.equal(after.activity.replies - before.activity.replies, 3);
+  assert.equal(after.activity.streamBytes - before.activity.streamBytes, size);
+  assert.equal(after.history.streamBytes - before.history.streamBytes, size);
+  assert.equal(after.history.failures - before.history.failures, 1);
+  assert.equal(after.admission.streamBytes - before.admission.streamBytes, size);
+});
 
 function line(index) {
   return JSON.stringify({
