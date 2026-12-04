@@ -491,7 +491,8 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                             self.assertEqual(process.returncode,0,err); self.assertEqual(current['status'],'succeeded')
                             self.assertEqual(current['operationId'],ident); self.assertEqual(current['revision'],original['revision']+1)
                         records=[json.loads(line) for line in (base/'stop-timing.jsonl').read_text().splitlines()]
-                        self.assertTrue(any(row['operationId']==ident and row['retries']>0 for row in records))
+                        self.assertTrue(any(row['operationId']==ident and row['stage']=='owner-ready-persistence'
+                                            and row['retries']>0 for row in records))
                     finally:
                         if process.poll() is None:process.kill(); process.wait(timeout=5)
                         process.stdout.close(); process.stderr.close()
@@ -1068,7 +1069,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 path=runtime/name; path.parent.mkdir(parents=True,exist_ok=True); path.write_text(body,encoding='utf-8')
             module('src/infrastructure/persistence/maintenance-operation-store.mjs',
                 "import fs from 'node:fs';import path from 'node:path';export class MaintenanceOperationStore {"
-                "constructor({dataDir}){this.file=path.join(dataDir,'operation.json')}get(){return JSON.parse(fs.readFileSync(this.file))}"
+                "constructor({dataDir}){this.file=path.join(dataDir,'operation.json')}get(){return JSON.parse(fs.readFileSync(this.file))}getReadonly(){return this.get()}"
                 "async runMaintenanceMutation(fn){return fn()}"
                 "transition(id,delta,{expectedRevision}){let op=this.get();if(op.revision!==expectedRevision)return {applied:false};"
                 "const metadata={...op.metadata,...delta.metadata};op={...op,...delta,metadata,revision:op.revision+1};"
@@ -1137,6 +1138,41 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         self.assertEqual(asserted[:4],['--assert-launch',str(root),'456','789'])
                         self.assertEqual(len(asserted),4 if state=='disabled' else 5)
                         if state=='ready': self.assertEqual(json.loads(asserted[4]),dict(pid=123,host='127.0.0.1',port=8787))
+
+            module('src/infrastructure/persistence/runtime-maintenance-checkpoint.mjs', """
+                import assert from 'node:assert/strict';
+                import fs from 'node:fs';
+                import path from 'node:path';
+                export async function externalRuntimeMaintenanceCheckpoint(store,root,request,{readyOwner}) {
+                  assert.deepEqual(readyOwner,{pid:123,releaseId:'new',ready:true,instanceToken:'fixture-owner',runtimeWriterProtocol:1});
+                  const mode=fs.readFileSync(path.join(root,'reply-mode'),'utf8');
+                  fs.appendFileSync(path.join(root,'checkpoint-calls'),'1');
+                  if(mode==='committed') {
+                    store.transition(request.operationId,request.changes,{expectedRevision:request.revision});
+                  }
+                  throw Object.assign(Error('lost reply'),{code:'HUB_READY_CHECKPOINT_UNCONFIRMED'});
+                }
+            """)
+            lock=dict(pid=123,releaseId='new',ready=True,instanceToken='fixture-owner',runtimeWriterProtocol=1)
+            (root/'data/bot.lock').write_text(json.dumps(lock),encoding='utf-8')
+            for mode in ['committed','pending']:
+                with self.subTest(replyLost=mode):
+                    original=dict(operationId='same-original',revision=6,status='running',phase='installer-backed-up')
+                    (root/'data/operation.json').write_text(json.dumps(original),encoding='utf-8')
+                    (root/'reply-mode').write_text(mode,encoding='utf-8')
+                    (root/'checkpoint-calls').write_text('',encoding='utf-8')
+                    result=subprocess.run([shutil.which('node'),str(owner),str(pkg),str(root),'same-original','ready',str(input_path)],
+                        capture_output=True,encoding='utf-8',timeout=15,creationflags=0x08000000)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    self.assertEqual((root/'checkpoint-calls').read_text(encoding='utf-8'),'1')
+                    op=installer._read_record(root/'data/operation.json')
+                    if mode=='committed':
+                        self.assertEqual(json.loads(result.stdout),op)
+                        self.assertEqual((op['status'],op['phase'],op['revision']),('succeeded','ready',7))
+                    else:
+                        self.assertEqual(op,original)
+                        self.assertEqual(json.loads(result.stdout),dict(operationId='same-original',state='unknown',
+                            readyCheckpointUnconfirmed=True,effectsReplayed=False))
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
     def test_real_foreign_peer_survives_and_nested_installation_refuses_before_stop(self):

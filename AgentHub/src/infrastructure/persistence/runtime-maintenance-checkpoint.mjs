@@ -9,6 +9,14 @@ import { readInstanceLockOwner, SingleInstanceGuard } from "../process/instance-
 
 const dataKey = directory => process.platform === "win32" ? directory.toLowerCase() : directory;
 
+async function readRuntimeLock(dataDir) {
+  try { return JSON.parse(await readFile(path.join(dataDir, "bot.lock"), "utf8")); }
+  catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+
 function externalScope(record) {
   const { kind, streamId, threadId } = record ?? {};
   if (kind === "restart") return ["agent-hub-installer", "agent-hub-runtime"].includes(streamId);
@@ -46,6 +54,7 @@ export async function runRuntimeMaintenanceCheckpoint(store, owner, request) {
 export async function externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, request, {
   control = callDesktopControl,
   requireLive = false,
+  readyOwner = null,
   timeoutMs = 15_000,
   write = () => store.runMaintenanceMutation(() => request.action === "create"
     ? store.create(request.record)
@@ -53,13 +62,44 @@ export async function externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, r
   { requestId: request.operationId, timeoutMs: 5000 }),
 } = {}) {
   const dataDir = await realpath(store.dataDir);
+  const dispatch = instanceId => {
+    const commandId = "runtime-checkpoint:" + createHash("sha256")
+      .update(JSON.stringify([request.operationId, request.action, request.revision, request.requestId])).digest("hex");
+    return control("runtime-maintenance-checkpoint", { ...request, dataDir, instanceId },
+      { runtimeRoot, commandId, timeoutMs });
+  };
+  if (readyOwner) {
+    // The installer observed Ready over signed Desktop control and checked the
+    // native launch. The record addresses that owner; the signed receiver
+    // proves the token. A second token round trip would wait on the same loop.
+    const lock = await readRuntimeLock(dataDir);
+    const { pid, releaseId, instanceToken } = readyOwner;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || typeof releaseId !== "string" || !releaseId
+      || typeof instanceToken !== "string" || !instanceToken
+      || lock?.ready !== true || lock.pid !== pid || lock.releaseId !== releaseId
+      || lock.instanceToken !== instanceToken || lock.runtimeWriterProtocol !== readyOwner.runtimeWriterProtocol) {
+      throw new Error("Runtime maintenance checkpoint owner changed");
+    }
+    if (lock.runtimeWriterProtocol === 1) {
+      try { return await dispatch(instanceToken); }
+      catch (error) {
+        if (error.desktopControlRejected === true) throw error;
+        // Loss of the signed reply can happen on either side of the CAS.
+        throw Object.assign(new Error("Ready checkpoint reply is unconfirmed", { cause: error }),
+          { code: "HUB_READY_CHECKPOINT_UNCONFIRMED" });
+      }
+    }
+    // Published older owners still require the original live socket proof.
+    if (await readInstanceLockOwner(dataDir) !== instanceToken) {
+      throw new Error("Runtime maintenance checkpoint owner changed");
+    }
+    return write();
+  }
   const deadline = performance.now() + 5_000;
   for (;;) {
     const instanceId = await readInstanceLockOwner(dataDir);
     if (instanceId) {
-      let lock;
-      try { lock = JSON.parse(await readFile(path.join(dataDir, "bot.lock"), "utf8")); }
-      catch (error) { if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error; }
+      const lock = await readRuntimeLock(dataDir);
       if (lock?.instanceToken === instanceId) {
         if (lock.runtimeWriterProtocol !== 1) {
           // A previously released running Hub cannot dispatch the new request.
@@ -67,10 +107,7 @@ export async function externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, r
         }
         // An ambiguous response is resolved by the original read/CAS, never
         // by issuing a direct write against the still-running owner.
-        const commandId = "runtime-checkpoint:" + createHash("sha256")
-          .update(JSON.stringify([request.operationId, request.action, request.revision, request.requestId])).digest("hex");
-        return control("runtime-maintenance-checkpoint", { ...request, dataDir, instanceId },
-          { runtimeRoot, commandId, timeoutMs });
+        return dispatch(instanceId);
       }
     } else {
       if (requireLive) throw new Error("Installer storage cleanup requires a running Hub");
