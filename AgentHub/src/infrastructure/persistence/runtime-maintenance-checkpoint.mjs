@@ -17,7 +17,7 @@ function externalScope(record) {
 }
 
 export async function runRuntimeMaintenanceCheckpoint(store, owner, request) {
-  const { action, operationId, record, changes, revision, requestId, dataDir, instanceId } = request ?? {};
+  const { action, operationId, record, changes, revision, requestId, approved, dataDir, instanceId } = request ?? {};
   if (!owner.instanceId || owner.instanceId !== instanceId
     || typeof dataDir !== "string" || dataKey(await realpath(dataDir)) !== dataKey(await realpath(owner.dataDir))
     || typeof operationId !== "string" || !operationId || operationId.length > 200) {
@@ -26,6 +26,9 @@ export async function runRuntimeMaintenanceCheckpoint(store, owner, request) {
   if (action === "cancel-installer-wait") {
     const { cancelInstallerWaitingAdmission } = await import("../../application/installer-cutover.mjs");
     return cancelInstallerWaitingAdmission({ store, dataDir: owner.dataDir }, { operationId, revision, requestId });
+  }
+  if (action === "installer-storage-cleanup" && owner.cleanupInstallerStorage) {
+    return owner.cleanupInstallerStorage(approved);
   }
   return store.runMaintenanceMutation(() => {
     if (action === "create" && externalScope(record) && record.operationId === operationId) {
@@ -42,6 +45,8 @@ export async function runRuntimeMaintenanceCheckpoint(store, owner, request) {
 
 export async function externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, request, {
   control = callDesktopControl,
+  requireLive = false,
+  timeoutMs = 15_000,
   write = () => store.runMaintenanceMutation(() => request.action === "create"
     ? store.create(request.record)
     : store.transition(request.operationId, request.changes, { expectedRevision: request.revision }),
@@ -65,9 +70,10 @@ export async function externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, r
         const commandId = "runtime-checkpoint:" + createHash("sha256")
           .update(JSON.stringify([request.operationId, request.action, request.revision, request.requestId])).digest("hex");
         return control("runtime-maintenance-checkpoint", { ...request, dataDir, instanceId },
-          { runtimeRoot, commandId, timeoutMs: 15_000 });
+          { runtimeRoot, commandId, timeoutMs });
       }
     } else {
+      if (requireLive) throw new Error("Installer storage cleanup requires a running Hub");
       const offline = new SingleInstanceGuard({ dataDir });
       let reserved = false;
       try {

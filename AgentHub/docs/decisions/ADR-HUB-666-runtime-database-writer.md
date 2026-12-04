@@ -29,6 +29,9 @@ The live Hub advertises the runtime checkpoint protocol with its original
 instance lock. An installer or panel helper submits only typed maintenance
 creation or revision-checked transition over authenticated Desktop control.
 The receiver rechecks the instance, data directory and allowed original scope.
+The maintenance CLI dispatches approved installer cleanup to the live owner,
+including its existing retention lease and durable effect checks. Its file
+work runs outside SQLite admission.
 An ambiguous response does not trigger a direct local mutation. The existing
 operation row and revision remain authoritative.
 

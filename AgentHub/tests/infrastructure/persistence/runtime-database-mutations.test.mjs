@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 import { installerScope } from "../../../src/application/installer-cutover.mjs";
+import { runApprovedInstallerStorageCleanup } from "../../../src/composition/storage-retention-composition.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { ProviderRunTerminalStore } from "../../../src/infrastructure/persistence/provider-run-terminal-store.mjs";
 import { runtimeDatabaseMutations } from "../../../src/infrastructure/persistence/runtime-database-mutations.mjs";
@@ -18,6 +19,7 @@ import { DesktopControlServer } from "../../../src/infrastructure/process/deskto
 import { SingleInstanceGuard } from "../../../src/infrastructure/process/instance-lock.mjs";
 import { externalRuntimeMaintenanceCheckpoint, runRuntimeMaintenanceCheckpoint } from "../../../src/infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { ManualLockControl } from "../../../src/runtime/manual-lock-control.mjs";
+import { runtimeMaintenance } from "../../../runtime-maintenance.mjs";
 
 const terminal = { provider: "codex", threadId: "thread", turnId: "turn", status: "completed" };
 const input = { kind: "restart", streamId: "fixture-stream", threadId: "fixture-thread", operationId: "writer-checkpoint" };
@@ -122,7 +124,13 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
       assert.equal(action, "runtime-maintenance-checkpoint");
       assert.equal(context.source, "desktop-control");
       observed.resolve();
-      const result = await runRuntimeMaintenanceCheckpoint(maintenance, { dataDir, instanceId: guard.instanceToken }, params);
+      const result = await runRuntimeMaintenanceCheckpoint(maintenance, { dataDir, instanceId: guard.instanceToken,
+        cleanupInstallerStorage: approved => runApprovedInstallerStorageCleanup({
+          runtimeRoot: root, store: maintenance, approved,
+          readHealth: () => ({ live: true, ready: true, process: { releaseId: "current" },
+            diagnostics: { storageRetention: { busy: true } } }),
+        }),
+      }, params);
       if (hideReply) throw new Error("synthetic lost checkpoint reply");
       return result;
     },
@@ -174,6 +182,12 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
   assert.deepEqual(cancelled, { state: "wait-cancelled", operationId: waiting.operationId, revision: 2 });
   assert.deepEqual(await panel.command(cancellation), cancelled);
   assert.equal(maintenance.get(waiting.operationId).revision, 2);
+
+  await writeFile(path.join(root, "current.json"), JSON.stringify({ current: "current" }));
+  const cleanup = await runtimeMaintenance("installer-storage-cleanup", {
+    runtimeRoot: root, approved: [{ ownerId: "runtime-update-backup", candidate: { id: "original", cursor: "1" }, binding: {} }],
+  });
+  assert.deepEqual(cleanup.result, { state: "deferred", reason: "active-turns", retry: true });
 });
 
 test("a helper can update an original while a Hub from before the IPC protocol is live", async t => {
