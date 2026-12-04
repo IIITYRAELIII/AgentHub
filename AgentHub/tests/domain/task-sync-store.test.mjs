@@ -2108,6 +2108,28 @@ test("cached history reads only the requested newest turns and their messages", 
   store.close();
 });
 
+test("exact history reads preserve duplicate turn positions and message order", async t => {
+  const filePath = await storeFile();
+  const store = new LocalTaskSyncStore({ filePath });
+  t.after(async () => { store.close(); await rm(path.dirname(filePath), { recursive: true, force: true }); });
+  await store.load();
+  const turns = ["first", "second"].map(id => ({
+    id, answer: id, completed: true,
+    messages: ["b", "a"].map(suffix => ({ itemId: id + suffix, role: "agent", text: id + suffix })),
+  }));
+  await store.recordHistory(task, turns);
+  const database = new DatabaseSync(path.join(path.dirname(filePath), "journal.sqlite"));
+  try {
+    database.prepare("UPDATE task_read_model_turns SET id=? WHERE provider=? AND thread_id=? AND id=?")
+      .run("first", task.provider, task.threadId, "second");
+  } finally { database.close(); }
+  const identity = { ...task, turnId: "first" };
+  assert.equal(store.historyTurn({ ...identity, requireUnique: true }), null);
+  assert.deepEqual(store.historyTurn(identity).messages.map(message => message.itemId), ["firstb", "firsta"]);
+  assert.deepEqual(store.history(task, { limit: 1 })[0].messages.map(message => message.itemId), ["secondb", "seconda"]);
+  assert.equal(store.durableMessageCandidate({ ...identity, itemId: "seconda", role: "agent" })?.itemId, "seconda");
+});
+
 test("a stale live snapshot cannot reactivate a recovered terminal task", async () => {
   const filePath = await storeFile();
   const databaseFile = path.join(path.dirname(filePath), "journal.sqlite");
