@@ -162,6 +162,10 @@ final and a browser frame with working cards are separate observations.
   of references and rendered cards. A saved final alone does not establish
   what the missing intermediate browser frame contained. Retain the proven
   failure and its negative control separately from a suspected live cause.
+  When a turn contains a steer, the first descendant message body can belong
+  to the nested user message. Measure the final article's own body. Test the
+  same final with and without its exact steer packet: the incoming reference
+  count stays constant while the source and interactive card counts change.
 
 Extend this entry when a citation fix exposes another verified mechanism.
 Record the boundary, the failing sequence and a regression check that

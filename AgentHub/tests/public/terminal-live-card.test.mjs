@@ -370,7 +370,9 @@ test("snapshot final paints the exact citation before history and keeps it after
       [user.clientUserMessageId, "succeeded", "terminal-citation-received"],
       [user.clientUserMessageId, "succeeded", "terminal-citation-paint"],
     ]);
+    assert.equal(spans[0].metadata.citationReferenceCount, 1);
     assert.equal(spans[1].metadata.citationCount, 1);
+    assert.equal(spans[1].metadata.citationFallbackCount, 0);
     console.log("snapshot citation trace", JSON.stringify(spans));
     const thinSnapshot = structuredClone(complete);
     thinSnapshot.version = "body-only-snapshot";

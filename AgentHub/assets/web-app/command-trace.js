@@ -48,6 +48,9 @@
     : global.AgentHubAndroid ? "android" : "browser";
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
+  const citedHistoryDiagnostic = (event) => event?.metadata?.historyCitationReferenceCount > 0
+    && ((event.stage === "ui-control" && event.metadata.action === "history-retrieved")
+      || (event.stage === "ui-render" && event.metadata.action === "history-terminal-paint"));
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
@@ -100,7 +103,7 @@
     const cutoff = Date.now() - UPLOAD_TRACE_TTL_MS;
     const saved = JSON.parse(global.localStorage?.getItem(UPLOAD_TRACE_KEY) || "[]");
     if (Array.isArray(saved)) for (const event of saved.slice(-MAX_PENDING)) {
-      if (retainDiagnostic(event) && typeof event.traceEventId === "string"
+      if ((retainDiagnostic(event) || citedHistoryDiagnostic(event)) && typeof event.traceEventId === "string"
         && Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
         && event.observedAtMs <= Date.now() + 60_000) {
         retainedUploadEvents.set(event.traceEventId, event);
@@ -129,7 +132,17 @@
     } catch {
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
-      const retryable = events.filter(event => retainDiagnostic(event) || event.stage === "ui-render-sample");
+      const retryable = events.filter(event => retainDiagnostic(event)
+        || citedHistoryDiagnostic(event) || event.stage === "ui-render-sample");
+      let cacheChanged = false;
+      // Persist additional history evidence only after a failed transmission.
+      // The successful rendering and reporting path uses the original batch.
+      for (const event of retryable) {
+        if (event.traceEventId || !citedHistoryDiagnostic(event)) continue;
+        event.traceEventId = newId();
+        retainedUploadEvents.set(event.traceEventId, event);
+        cacheChanged = true;
+      }
       droppedCount += events.length - retryable.length;
       pending.unshift(...retryable);
       pruneExpiredPending();
@@ -137,8 +150,9 @@
         const evicted = pending.splice(MAX_PENDING);
         for (const event of evicted) retainedUploadEvents.delete(event.traceEventId);
         droppedCount += evicted.length;
-        persistUploadEvents();
+        cacheChanged = true;
       }
+      if (cacheChanged) persistUploadEvents();
     }
     finally { flushing = false; schedule(); }
   }

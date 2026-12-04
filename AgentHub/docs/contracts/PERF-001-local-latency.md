@@ -539,8 +539,13 @@ claim that a Hub command was cancelled or that hidden content became visible.
 For a materialized terminal history page carrying an exact root-user
 `clientUserMessageId`, `history-retrieved` and `history-terminal-paint` join the
 existing server `terminal-history` span under that original command identity.
-Only bounded Stream/provider/Thread/turn identity and terminal revision pass the
-client telemetry allowlist. Retrieval is not paint; paint is recorded only for
+The client telemetry allowlist accepts bounded identities, terminal revision,
+and citation counts. For explicit same-turn citations, receipt diagnostics
+distinguish references from the annotated positions present in the incoming
+data. Paint counts interactive and unresolved cards in the final article's own
+body, independently of any nested user message. The existing reporter batches
+these fields; cited history uses the bounded persistent retry queue only after
+a failed report. Retrieval is not paint; paint is recorded only for
 the selected visible chat after the exact terminal message has been rendered,
 using the existing two-frame paint opportunity (not a compositor guarantee).
 At completion it revalidates the existing navigation generation, selected chat,

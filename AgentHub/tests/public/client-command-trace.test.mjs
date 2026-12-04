@@ -437,6 +437,32 @@ test("expired upload traces cannot poison fresh traces after a same-page outage"
   assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
 });
 
+test("cited history measurements survive reporting outage and reload without a normal-path cache write", async () => {
+  const { trace, storage, frames } = fixture();
+  const metadata = { historyCitationReferenceCount: 1, requestTraceId: "exact-history-read" };
+  trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  trace.record("ui-control", "history-retrieved", 0, "root-command",
+    { ...metadata, citationReferenceCount: 1, citationSameTurnSourceCount: 0 });
+  trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command", metadata,
+    () => ({ outcome: "succeeded", metadata: { citationCount: 0, citationFallbackCount: 1 } }));
+  frames.shift()(); frames.shift()();
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  await trace.flush();
+  const restored = fixture(storage);
+  const delivered = [];
+  restored.trace.bindReporter(async ({ events }) => delivered.push(...clientPerformanceTraceSpans({ events })));
+  await restored.trace.flush();
+  assert.deepEqual(delivered.map(span => [span.metadata.action, span.outcome]), [
+    ["history-retrieved", "succeeded"],
+    ["history-terminal-paint", "started"],
+    ["history-terminal-paint", "succeeded"],
+  ]);
+  assert.ok(delivered.every(span => span.commandId === "root-command" && span.metadata.requestTraceId === "exact-history-read"));
+  assert.equal(delivered[0].metadata.citationSameTurnSourceCount, 0);
+  assert.equal(delivered[2].metadata.citationFallbackCount, 1);
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+});
+
 test("after-paint observer cancels an obsolete display and read metadata remains content-free", async () => {
   const { trace, frames } = fixture();
   const events = [];
