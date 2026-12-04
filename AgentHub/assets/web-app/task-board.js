@@ -1817,6 +1817,7 @@
   function checklistLinkSelect(task, item) {
     const select = node("select", {
       class: "task-checklist-link-select",
+      "data-deferred-select-options": "",
       "aria-label": item.linkedTaskId ? "Заменить связанную Task" : "Связать с Task",
       onchange: (event) => {
         const linkedTaskId = String(event.currentTarget.value ?? "");
@@ -1828,14 +1829,19 @@
       value: "",
       text: item.linkedTaskId ? "Заменить Task…" : "Связать Task…",
     }));
-    for (const candidate of state.tasks.filter((value) => (
-      value.id !== task.id && (value.workspaceId ?? null) === (task.workspaceId ?? null)
-    ))) {
-      select.append(node("option", {
-        value: candidate.id,
-        text: `${candidate.taskNumber || "TASK"} · ${candidate.title || candidate.text}`,
-      }));
-    }
+    select.addEventListener("agenthub:themed-select-open", () => {
+      // A release checklist may have dozens of rows against the same large
+      // workspace. Build options only for the chooser the operator opens.
+      const options = document.createDocumentFragment();
+      for (const candidate of state.tasks) {
+        if (candidate.id === task.id || (candidate.workspaceId ?? null) !== (task.workspaceId ?? null)) continue;
+        options.append(node("option", {
+          value: candidate.id,
+          text: `${candidate.taskNumber || "TASK"} · ${candidate.title || candidate.text}`,
+        }));
+      }
+      select.append(options);
+    }, { once: true });
     select.disabled = state.pendingChecklistActions.has(task.id);
     return select;
   }

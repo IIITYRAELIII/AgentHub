@@ -191,6 +191,15 @@ ready bytes before recursive cleanup and keep staging quota reserved until
 deletion succeeds. Test a retry and restart with the deletion refused.
 After a committed queue edit or withdrawal, update the exact card and draft
 without waiting for a full snapshot. Check a concurrent dispatch and reload.
+For opening a Task, trace the first preview, detail lookup, encoding and full
+frame separately. A slow async compression span includes scheduling and shared
+worker delays. Deliver loopback card details without waiting for gzip when the
+client accepts identity. Test forwarded fallback and gzip-only negotiation,
+with operation and archive reads retaining their existing encoding path.
+On a large Task checklist, give unopened link choosers only their placeholder.
+Build candidates for the selected chooser on open. Exercise a 50-row checklist
+in a dense Workspace, check both first paint and the native and visible option
+counts, then choose a same-Workspace Task using the keyboard.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
