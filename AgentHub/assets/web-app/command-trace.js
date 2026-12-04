@@ -9,6 +9,7 @@
   const RENDER_SAMPLE_TTL_MS = 5 * 60 * 1_000;
   const pending = [];
   const retainedUploadEvents = new Map();
+  const citedHistoryFinals = new Set();
   const objectIds = new WeakMap();
   const interactionEvents = new WeakMap();
   const recentInteractions = [];
@@ -48,9 +49,22 @@
     : global.AgentHubAndroid ? "android" : "browser";
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
-  const citedHistoryDiagnostic = (event) => event?.metadata?.historyCitationReferenceCount > 0
-    && ((event.stage === "ui-control" && event.metadata.action === "history-retrieved")
-      || (event.stage === "ui-render" && event.metadata.action === "history-terminal-paint"));
+  const historyCitationDiagnostic = (event) =>
+    (event?.stage === "ui-control" && event.metadata?.action === "history-retrieved")
+    || (event?.stage === "ui-render" && event.metadata?.action === "history-terminal-paint");
+  function historyCitationKey(event) {
+    const { provider, threadId, turnId, citationItemId, terminalRevision } = event.metadata;
+    if (!threadId || !turnId || !citationItemId || !Number.isSafeInteger(terminalRevision) || terminalRevision < 1) return null;
+    return JSON.stringify([event.commandId, provider, threadId, turnId, citationItemId, terminalRevision]);
+  }
+  function rememberCitedHistoryFinal(event) {
+    const key = historyCitationKey(event);
+    if (!key) return;
+    citedHistoryFinals.add(key);
+    if (citedHistoryFinals.size > MAX_PENDING) citedHistoryFinals.delete(citedHistoryFinals.values().next().value);
+  }
+  const citedHistoryDiagnostic = (event) => historyCitationDiagnostic(event)
+    && (event.metadata.historyCitationReferenceCount > 0 || citedHistoryFinals.has(historyCitationKey(event)));
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
@@ -103,9 +117,10 @@
     const cutoff = Date.now() - UPLOAD_TRACE_TTL_MS;
     const saved = JSON.parse(global.localStorage?.getItem(UPLOAD_TRACE_KEY) || "[]");
     if (Array.isArray(saved)) for (const event of saved.slice(-MAX_PENDING)) {
-      if ((retainDiagnostic(event) || citedHistoryDiagnostic(event)) && typeof event.traceEventId === "string"
+      if ((retainDiagnostic(event) || historyCitationDiagnostic(event)) && typeof event.traceEventId === "string"
         && Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
         && event.observedAtMs <= Date.now() + 60_000) {
+        if (historyCitationDiagnostic(event)) rememberCitedHistoryFinal(event);
         retainedUploadEvents.set(event.traceEventId, event);
         pending.push(event);
       }
@@ -171,6 +186,7 @@
       if (retainedUploadEvents.size > MAX_PENDING) retainedUploadEvents.delete(retainedUploadEvents.keys().next().value);
       persistUploadEvents();
     }
+    if (historyCitationDiagnostic(event) && event.metadata.historyCitationReferenceCount > 0) rememberCitedHistoryFinal(event);
     pending.push(event);
     schedule();
   }

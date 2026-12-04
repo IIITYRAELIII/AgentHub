@@ -463,6 +463,42 @@ test("cited history measurements survive reporting outage and reload without a n
   assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
 });
 
+test("known citation history retains explicit clears and omissions without retaining ordinary history", async () => {
+  const { trace, storage } = fixture();
+  const identity = { provider: "codex", citationItemId: "exact-final", threadId: "exact-thread",
+    turnId: "exact-turn", terminalRevision: 3 };
+  const observe = (requestTraceId, referenceCount, scope = identity) => {
+    const metadata = { ...scope, requestTraceId,
+      ...(referenceCount === undefined ? {} : { historyCitationReferenceCount: referenceCount, citationReferenceCount: referenceCount }) };
+    trace.record("ui-control", "history-retrieved", 0, "root-command", metadata);
+    trace.record("ui-render", "history-terminal-paint", 0, "root-command", { ...metadata, citationCount: 0 });
+  };
+  const earlierFinal = { ...identity, citationItemId: "previous-final" };
+  const delivered = [];
+  trace.bindReporter(async ({ events }) => delivered.push(...clientPerformanceTraceSpans({ events })));
+  observe("earlier-success", 1, earlierFinal);
+  await trace.flush();
+  assert.equal(delivered.length, 2);
+  trace.bindReporter(async () => { throw new Error("offline"); });
+  observe("same-batch-positive", 1);
+  observe("explicit-clear", 0);
+  observe("thin-dto", undefined);
+  observe("previously-reported-clear", 0, earlierFinal);
+  observe("ordinary-uncited", 0, { ...identity, citationItemId: "other-final" });
+  observe("new-revision-uncited", undefined, { ...identity, terminalRevision: 4 });
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  await trace.flush();
+  const restored = fixture(storage);
+  const replay = [];
+  restored.trace.bindReporter(async ({ events }) => replay.push(...clientPerformanceTraceSpans({ events })));
+  await restored.trace.flush();
+  for (const action of ["history-retrieved", "history-terminal-paint"]) {
+    assert.deepEqual(replay.filter(span => span.metadata.action === action)
+      .map(span => [span.metadata.requestTraceId, span.metadata.historyCitationReferenceCount]),
+    [["same-batch-positive", 1], ["explicit-clear", 0], ["thin-dto", undefined], ["previously-reported-clear", 0]]);
+  }
+});
+
 test("after-paint observer cancels an obsolete display and read metadata remains content-free", async () => {
   const { trace, frames } = fixture();
   const events = [];

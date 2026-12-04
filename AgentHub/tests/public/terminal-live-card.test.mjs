@@ -379,6 +379,32 @@ test("snapshot final paints the exact citation before history and keeps it after
     delete thinSnapshot.tasks[0].lastAnswerReferences;
     await applyFixtureSnapshot(page, thinSnapshot);
     await check();
+    const clearSnapshot = structuredClone(complete);
+    clearSnapshot.version = "explicitly-cleared-snapshot";
+    clearSnapshot.tasks[0].lastAnswerReferences = [];
+    await applyFixtureSnapshot(page, clearSnapshot);
+    await page.locator("[data-chat-log] button[data-response-citation-target]").waitFor({ state: "detached" });
+    const clearedReceipt = await page.waitForFunction(async () => {
+      await window.AgentHubCommandTrace.flush();
+      return window.__citationSpans.find(event => event.metadata?.action === "terminal-citation-received"
+        && event.metadata.source === "snapshot-final" && event.metadata.citationReferenceCount === 0);
+    });
+    assert.equal((await clearedReceipt.jsonValue()).commandId, user.clientUserMessageId);
+    const omittedAfterClear = structuredClone(thinSnapshot);
+    omittedAfterClear.version = "omitted-after-snapshot-clear";
+    delete omittedAfterClear.tasks[0].lastAnswerClientUserMessageId;
+    await applyFixtureSnapshot(page, omittedAfterClear);
+    await page.waitForFunction(async () => {
+      await window.AgentHubCommandTrace.flush();
+      const receipts = window.__citationSpans.filter(event => event.metadata?.action === "terminal-citation-received"
+        && event.metadata.source === "snapshot-final");
+      const clear = receipts.findIndex(event => event.metadata.citationReferenceCount === 0);
+      return clear >= 0 && receipts.slice(clear + 1).some(event =>
+        event.commandId === receipts[clear].commandId && !Object.hasOwn(event.metadata, "citationReferenceCount"));
+    });
+    const restoredSnapshot = { ...complete, version: "restored-snapshot-citation" };
+    await applyFixtureSnapshot(page, restoredSnapshot);
+    await check();
     const thinHistory = structuredClone(durable);
     thinHistory.version = "body-only-history";
     delete thinHistory.items[0].messages[1].responseAnnotationReferences;

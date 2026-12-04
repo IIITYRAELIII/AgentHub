@@ -545,7 +545,9 @@ distinguish references from the annotated positions present in the incoming
 data. Paint counts interactive and unresolved cards in the final article's own
 body, independently of any nested user message. The existing reporter batches
 these fields; cited history uses the bounded persistent retry queue only after
-a failed report. Retrieval is not paint; paint is recorded only for
+a failed report. Once a final is known to have citations, explicit zero and
+omitted reference counts remain distinct observations for its exact identity.
+Retrieval is not paint; paint is recorded only for
 the selected visible chat after the exact terminal message has been rendered,
 using the existing two-frame paint opportunity (not a compositor guarantee).
 At completion it revalidates the existing navigation generation, selected chat,
