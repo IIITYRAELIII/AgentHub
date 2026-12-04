@@ -1,6 +1,10 @@
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
+import { journalPublicationIdentity, MINI_APP_SYNC_PROTOCOL } from "../../domain/mini-app-sync-payload.mjs";
+import { captureBackgroundUpload } from "../../infrastructure/process/mini-app-sync-worker-client.mjs";
+import { BackgroundUploadBudget } from "./background-upload-budget.mjs";
 import { attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 import { downloadChunkedAttachment, readAttachmentResponse } from "./chunked-attachment-download.mjs";
 import { publishChunkedAttachmentView } from "./chunked-attachment-view.mjs";
@@ -35,6 +39,8 @@ import {
 } from "./remote-control-wake-channel.mjs";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const LEGACY_STATUS_RECHECK_MS = 60_000;
+const LEGACY_SNAPSHOT_BODY_BYTES = 1024 * 1024;
 const ATTACHMENT_TIMEOUT_MS = 60_000;
 const DEFAULT_CONTROL_POLL_MS = 1_000;
 const MAX_CONTROL_RETRY_MS = 60_000;
@@ -105,6 +111,8 @@ export function signMiniAppSyncChunk({
   encoding,
   version,
   updatedAt,
+  kind = "",
+  baseSyncId = null,
   timestamp = Math.trunc(Date.now() / 1_000),
 }) {
   const bodyHash = createHash("sha256").update(body).digest("hex");
@@ -118,6 +126,8 @@ export function signMiniAppSyncChunk({
       version,
       updatedAt,
       bodyHash,
+      ...(kind ? [kind] : []),
+      ...(baseSyncId !== null ? [baseSyncId] : []),
     ].join("\n"))
     .digest("hex");
   return { timestamp, signature };
@@ -141,17 +151,6 @@ export async function journalSyncPayload(journalDatabase) {
   const payload = await journalDatabase?.snapshot?.();
   if (!payload) throw new Error("Agent Hub journal snapshot is unavailable");
   return payload;
-}
-
-function journalPayloadIdentity(payload) {
-  if (!payload || typeof payload !== "object") return "";
-  const version = String(payload.version ?? "").trim();
-  if (version) return `version:${version}`;
-  if (Object.hasOwn(payload, "revision")) {
-    const revision = Number(payload.revision);
-    if (Number.isFinite(revision)) return `revision:${revision}`;
-  }
-  return "";
 }
 
 export class MiniAppPublisher {
@@ -190,6 +189,8 @@ export class MiniAppPublisher {
   #syncing = null;
   #snapshotSyncing = null;
   #controlPolling = null;
+  #liveSnapshotCommands = new Map();
+  #liveSnapshotAbortController = new AbortController();
   #controlReceipts;
   #controlResultOutbox;
   #lastControlDeliveryError = null;
@@ -199,8 +200,18 @@ export class MiniAppPublisher {
   #pending = false;
   #snapshotPending = false;
   #published = false;
-  #publishedJournalIdentity = "";
   #closed = false;
+  #backgroundBudget;
+  #backgroundEnabled;
+  #started = false;
+  #legacyReceiverUntil = 0;
+  #backgroundStateFile;
+  #backgroundState = null;
+  #backgroundStateRead = null;
+  #backgroundStateWrites = Promise.resolve();
+  #backgroundRetry = new Map();
+  #snapshotRemote = new Map();
+  #pendingJournalUpload = null;
 
   constructor({
     journalDatabase = null,
@@ -209,6 +220,9 @@ export class MiniAppPublisher {
     publicUrl,
     syncSecretFile,
     retrySeconds = 15,
+    backgroundUploadBytesPerSecond = 64 * 1024,
+    backgroundBudget = null,
+    backgroundSyncEnabled = false,
     refreshSeconds = 60,
     fetchImpl = globalThis.fetch,
     logger = console,
@@ -234,6 +248,8 @@ export class MiniAppPublisher {
     this.#ownsJournalDatabase = Boolean(!journalDatabase && journalDatabaseFile);
     this.#journalPublication = journalDatabaseFile ? new JournalPublicationWorker(journalDatabaseFile) : null;
     this.#recordCommandTrace = typeof recordCommandTrace === "function" ? recordCommandTrace : null;
+    this.#backgroundBudget = backgroundBudget ?? new BackgroundUploadBudget({ bytesPerSecond: backgroundUploadBytesPerSecond });
+    this.#backgroundEnabled = backgroundSyncEnabled === true;
     this.#publicUrl = String(publicUrl).replace(/\/+$/u, "");
     this.#syncSecretFile = path.resolve(syncSecretFile);
     this.#retryMs = Number(retrySeconds) * 1_000;
@@ -262,6 +278,8 @@ export class MiniAppPublisher {
       : journalDatabaseFile
         ? path.dirname(path.resolve(journalDatabaseFile))
         : path.dirname(this.#syncSecretFile);
+    this.#backgroundStateFile = path.join(storageDirectory,
+      `mini-app-sync-${createHash("sha256").update(this.#publicUrl).digest("hex").slice(0, 16)}.json`);
     const resolvedControlReceiptFile = controlReceiptFile
       ?? path.join(storageDirectory, ".mini-app-control-receipts.json");
     this.#controlReceipts = new DurableCommandReceipts({ file: resolvedControlReceiptFile });
@@ -315,11 +333,13 @@ export class MiniAppPublisher {
   }
 
   #scheduleRetry() {
-    if (this.#closed || this.#retryTimer) return false;
+    if (!this.#canSync() || !this.#backgroundRetry.size) return false;
+    clearTimeout(this.#retryTimer);
+    const next = Math.min(...[...this.#backgroundRetry.values()].map(({ next }) => next));
     this.#retryTimer = setTimeout(() => {
       this.#retryTimer = null;
       void Promise.allSettled([this.sync(), this.syncSnapshots()]);
-    }, this.#retryMs);
+    }, Math.max(1, next - Date.now()));
     this.#retryTimer.unref?.();
     return true;
   }
@@ -340,14 +360,14 @@ export class MiniAppPublisher {
   }
 
   #scheduleChange() {
-    if (this.#closed) return;
+    if (!this.#canSync()) return;
     clearTimeout(this.#debounceTimer);
     this.#debounceTimer = setTimeout(() => void this.sync().catch(() => {}), 250);
     this.#debounceTimer.unref?.();
   }
 
   #scheduleSnapshotChange() {
-    if (this.#closed || !this.#snapshotUserIds.length) return;
+    if (!this.#canSync() || !this.#snapshotUserIds.length) return;
     clearTimeout(this.#snapshotDebounceTimer);
     this.#snapshotDebounceTimer = setTimeout(() => void this.syncSnapshots().catch(() => {}), 250);
     this.#snapshotDebounceTimer.unref?.();
@@ -670,7 +690,7 @@ export class MiniAppPublisher {
     };
   }
 
-  async #handleControlCommand(rawCommand, secret) {
+  async #handleControlCommand(rawCommand, secret, { liveSnapshotSignal, liveSnapshotBusy = false } = {}) {
     let command;
     try {
       command = this.#validateRemoteCommand(rawCommand);
@@ -690,7 +710,12 @@ export class MiniAppPublisher {
         }),
         action: command.action,
         effect: async () => {
+          if (liveSnapshotBusy) throw new Error("Agent Hub live snapshot delivery is busy");
+          liveSnapshotSignal?.throwIfAborted();
           const value = await this.#controlHandler({ action: command.action, params: command.params, context });
+          if (liveSnapshotSignal) {
+            return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
+          }
           await this.#afterControlEffect?.(value, command);
           this.#scheduleSnapshotChange();
           return value;
@@ -732,6 +757,29 @@ export class MiniAppPublisher {
     return { handled: true, deliveryError };
   }
 
+  #dispatchControlCommand(command, secret) {
+    if (command?.action !== "snapshot" || command.params?.workerSnapshotTransfer !== true) {
+      return this.#handleControlCommand(command, secret);
+    }
+    const id = String(command.id ?? "").trim();
+    if (!id) return this.#handleControlCommand(command, secret);
+    if (this.#liveSnapshotCommands.has(id)) return { handled: true };
+    if (this.#liveSnapshotCommands.size >= this.#controlBatchSize) {
+      return this.#handleControlCommand(command, secret, { liveSnapshotBusy: true });
+    }
+    // The existing receipt and outbox still own the result. A foreground read
+    // waiting for bandwidth must release the pull lane for the next command.
+    const operation = this.#handleControlCommand(command, secret, {
+      liveSnapshotSignal: this.#liveSnapshotAbortController.signal,
+    }).then(({ deliveryError }) => {
+      if (deliveryError) throw deliveryError;
+    }).catch((error) => {
+      if (!this.#closed) this.#logger.warn?.("Mini App live snapshot delivery failed", error);
+    }).finally(() => this.#liveSnapshotCommands.delete(id));
+    this.#liveSnapshotCommands.set(id, operation);
+    return { handled: true };
+  }
+
   async pollControl() {
     if (this.#closed || !this.#controlHandler) return 0;
     if (this.#controlPolling) return this.#controlPolling;
@@ -744,6 +792,7 @@ export class MiniAppPublisher {
         limit: this.#controlBatchSize,
         waitMs: 0,
         transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+        liveSnapshotReads: true,
       }, secret, {
         signal: abortController.signal,
         timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -752,7 +801,7 @@ export class MiniAppPublisher {
       let handled = 0;
       let deliveryError = null;
       const outcomes = await Promise.allSettled(
-        response.commands.map((command) => this.#handleControlCommand(command, secret)),
+        response.commands.map((command) => this.#dispatchControlCommand(command, secret)),
       );
       for (const outcome of outcomes) {
         if (outcome.status === "rejected") throw outcome.reason;
@@ -805,119 +854,328 @@ export class MiniAppPublisher {
     }
   }
 
+  async #loadBackgroundState() {
+    this.#backgroundStateRead ??= readFile(this.#backgroundStateFile, "utf8")
+      .then(JSON.parse).catch((error) => {
+        if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+        throw error;
+      }).then((value) => {
+        this.#backgroundState = value?.protocol === MINI_APP_SYNC_PROTOCOL
+          ? value : { protocol: MINI_APP_SYNC_PROTOCOL, baseline: null, snapshots: {} };
+        return this.#backgroundState;
+      });
+    return this.#backgroundStateRead;
+  }
+
+  async #saveBackgroundState() {
+    const body = JSON.stringify(this.#backgroundState);
+    const operation = this.#backgroundStateWrites.catch(() => {}).then(async () => {
+      await mkdir(path.dirname(this.#backgroundStateFile), { recursive: true });
+      const temporary = `${this.#backgroundStateFile}.${randomUUID()}.tmp`;
+      try {
+        const handle = await open(temporary, "wx");
+        try { await handle.writeFile(body, "utf8"); await handle.sync(); } finally { await handle.close(); }
+        await rename(temporary, this.#backgroundStateFile);
+      }
+      finally { await unlink(temporary).catch(() => {}); }
+    });
+    this.#backgroundStateWrites = operation;
+    return operation;
+  }
+
+  async #backgroundFetch(route, options, metadata) {
+    const operationSpanId = randomUUID();
+    const startedAtMs = Date.now();
+    const started = performance.now();
+    const bodyBytes = Buffer.byteLength(options.body ?? "");
+    const record = (outcome, extra = {}) => { try { const pending = this.#recordCommandTrace?.({
+      commandId: metadata.commandId ?? (metadata.syncId || `mini-app-background-status:${metadata.kind}`), stage: "background-upload",
+      transport: "mini-app-worker", outcome, observedAtMs: Date.now(),
+      monotonicDurationMs: performance.now() - started,
+      metadata: { operationSpanId, startedAtMs, route, bodyBytes, pid: process.pid,
+        releaseId: String(process.env.AGENT_HUB_RELEASE_ID ?? ""), ...metadata, ...extra },
+    }); pending?.catch?.(() => {}); } catch {} };
+    record("started");
+    let waitMs = 0;
+    try {
+      options.signal?.throwIfAborted();
+      waitMs = await this.#backgroundBudget.reserve(bodyBytes, options.signal);
+      options.signal?.throwIfAborted();
+      const response = await this.#fetch(`${this.#publicUrl}${route}`, {
+        ...options, signal: AbortSignal.any([options.signal, AbortSignal.timeout(DEFAULT_TIMEOUT_MS)].filter(Boolean)),
+      });
+      record(response.ok ? "succeeded" : "failed", { status: response.status, budgetWaitMs: waitMs });
+      return response;
+    } catch (error) {
+      record("failed", { status: 0, budgetWaitMs: waitMs,
+        errorCode: error.name === "TimeoutError" ? "timeout" : error.name === "AbortError" ? "aborted" : "transport_error" });
+      throw error;
+    }
+  }
+
+  async #backgroundStatus(kind, syncId, secret, signal, userId = "", commandId) {
+    if (Date.now() < this.#legacyReceiverUntil) return null;
+    const route = "/api/sync/status";
+    const body = JSON.stringify({ kind, syncId, ...(userId ? { userId } : {}) });
+    const { timestamp, signature } = signMiniAppControlRequest({ body, secret, pathname: route });
+    const response = await this.#backgroundFetch(route, { method: "POST", body, signal,
+      headers: { "Content-Type": "application/json", "X-Agent-Hub-Timestamp": String(timestamp),
+        "X-Agent-Hub-Signature": signature } }, { syncId, kind, attempt: 0, commandId });
+    if ([404, 405].includes(response.status)) {
+      this.#legacyReceiverUntil = Date.now() + LEGACY_STATUS_RECHECK_MS;
+      return null;
+    }
+    if (!response.ok) throw Object.assign(new Error(`Background status HTTP ${response.status}`), {
+      code: "background_status_failed",
+      retryAfterMs: retryAfterMilliseconds(response.headers.get("Retry-After")),
+    });
+    const status = await response.json();
+    if (status.protocol !== MINI_APP_SYNC_PROTOCOL) throw Object.assign(new Error("Receiver upgrade required"), {
+      code: "receiver_upgrade_required",
+    });
+    return status;
+  }
+
+  #backgroundMayAttempt(key) { return Date.now() >= (this.#backgroundRetry.get(key)?.next ?? 0); }
+  #backgroundFailed(key, error) {
+    if (error.code === "background_upload_too_large") {
+      this.#backgroundRetry.delete(key);
+      this.#logger.warn?.(`Mini App background ${key}: unchanged data exceeds the receiver budget`);
+      return { retryScheduled: false };
+    }
+    const attempts = (this.#backgroundRetry.get(key)?.attempts ?? 0) + 1;
+    const delayMs = error.code === "receiver_upgrade_required" ? 3_600_000
+      : Math.max(error.retryAfterMs ?? 0, Math.min(900_000, this.#retryMs * 2 ** Math.min(attempts - 1, 6)));
+    this.#backgroundRetry.set(key, { attempts, next: Date.now() + delayMs });
+    this.#logger.warn?.(`Mini App background ${key.startsWith("snapshot") ? "snapshot" : "journal"}: ${error.code ?? "transport_failed"}; retry after ${delayMs} ms`);
+    return { retryScheduled: this.#scheduleRetry(), retryDelayMs: delayMs };
+  }
+
+  async #sendBackground(upload, secret, signal, resumeStatus, metrics = null, commandId) {
+    const { syncId, kind, version, updatedAt, chunks, baseSyncId = null } = upload;
+    if (resumeStatus?.complete === true && resumeStatus.syncId === syncId && resumeStatus.version === version) return;
+    const received = new Map((resumeStatus?.received ?? []).map((part) => [part.index, part]));
+    const allReceived = chunks.every((bytes, index) => {
+      const part = received.get(index);
+      return part?.bytes === bytes.length && part.sha256 === createHash("sha256").update(bytes).digest("hex");
+    });
+    const route = kind === "journal" ? "/api/sync/chunk" : "/api/snapshot/chunk";
+    let finalAck = null;
+    for (const [index, bytes] of chunks.entries()) {
+      const body = Buffer.from(bytes);
+      const previous = received.get(index);
+      if (previous?.bytes === body.length && previous.sha256 === createHash("sha256").update(body).digest("hex")
+        && !(allReceived && index === chunks.length - 1)) continue;
+      const { timestamp, signature } = signMiniAppSyncChunk({ body, secret, syncId, index,
+        count: chunks.length, encoding: "gzip", version, updatedAt, kind, baseSyncId });
+      if (metrics) metrics.chunksAttempted++;
+      const response = await this.#backgroundFetch(route, { method: "POST", body, signal, headers: {
+        "Content-Type": "application/octet-stream", "X-Agent-Hub-Timestamp": String(timestamp),
+        "X-Agent-Hub-Signature": signature, "X-Agent-Hub-Sync-Id": syncId,
+        "X-Agent-Hub-Chunk-Index": String(index), "X-Agent-Hub-Chunk-Count": String(chunks.length),
+        "X-Agent-Hub-Encoding": "gzip", "X-Agent-Hub-Journal-Version": version,
+        "X-Agent-Hub-Journal-Updated-At": updatedAt, "X-Agent-Hub-Sync-Kind": kind,
+        ...(baseSyncId !== null ? { "X-Agent-Hub-Sync-Base": baseSyncId } : {}),
+      } }, { syncId, kind, commandId, versionHash: createHash("sha256").update(version).digest("hex"),
+        chunk: index, count: chunks.length, attempt: (this.#backgroundRetry.get(kind)?.attempts ?? 0) + 1 });
+      if (metrics) metrics.httpStatus = response.status;
+      if (!response.ok) throw Object.assign(new Error(`Background upload HTTP ${response.status}`), {
+        code: response.status === 409 ? "background_base_conflict"
+          : response.status === 413 ? "background_upload_too_large" : "background_upload_failed",
+        retryAfterMs: retryAfterMilliseconds(response.headers.get("Retry-After")),
+      });
+      finalAck = await response.json();
+      if (metrics) metrics.chunksAcknowledged++;
+    }
+    if (!(finalAck?.complete === true && finalAck.syncId === syncId && finalAck.version === version)) {
+      finalAck = await this.#backgroundStatus(kind, syncId, secret, signal, upload.userId, commandId);
+      if (!(finalAck?.complete === true && finalAck.syncId === syncId && finalAck.version === version)) {
+        throw Object.assign(new Error("Background publication is not acknowledged"), { code: "background_ack_missing" });
+      }
+    }
+  }
+
+  async #prepareJournalTransfer(state, index, signal, baseSyncId) {
+    let payload;
+    if (!journalPublicationIdentity(index) && !this.#journalPublication) {
+      payload = await journalSyncPayload(this.#journalDatabase);
+      index = payload;
+    }
+    const expectedIdentity = journalPublicationIdentity(index);
+    if (!expectedIdentity) throw new Error("Journal projection identity is unavailable");
+    const version = String(index.version);
+    const legacy = baseSyncId === null;
+    const publicationCommandId = `journal-publication:${createHash("sha256").update(expectedIdentity).digest("hex")}`;
+    const pending = this.#pendingJournalUpload;
+    if (pending?.baseSyncId === baseSyncId && pending.publicationCommandId === publicationCommandId
+      && pending.legacy === legacy && pending.upload.version === version
+      && pending.upload.syncId === (legacy ? state.pendingLegacyJournal?.syncId : state.pendingJournal?.syncId)) {
+      return { upload: pending.upload, publicationCommandId, reuse: true };
+    }
+    this.#pendingJournalUpload = null;
+    const background = { baseline: legacy ? null : state.baseline, legacy, baseSyncId,
+      pendingIdentity: legacy ? state.pendingLegacyJournal?.identity
+        : state.pendingJournal?.baseSyncId === baseSyncId ? state.pendingJournal.identity : null,
+      expectedIdentity };
+    let upload;
+    const attempt = { commandId: publicationCommandId, id: randomUUID() };
+    const prepare = this.#journalTrace("prepare", attempt);
+    prepare("started");
+    try {
+      upload = this.#journalPublication
+        ? await this.#journalPublication.prepare({ background, signal })
+        : await captureBackgroundUpload({ kind: "journal", ...background,
+          payload: payload ?? await journalSyncPayload(this.#journalDatabase) }, signal);
+      prepare("succeeded", { ...upload.measurements, syncId: upload.syncId, compressedBytes: upload.bodyBytes });
+    } catch (error) {
+      prepare("failed", { errorCode: error.code ?? error.name,
+        ...(Number.isSafeInteger(error.encodedInputBytes) ? { encodedInputBytes: error.encodedInputBytes } : {}) });
+      if (error.code === "background_upload_too_large") error.version = version;
+      error.publicationAttempt = attempt;
+      throw error;
+    }
+    this.#pendingJournalUpload = { baseSyncId, publicationCommandId, upload, legacy };
+    return { upload, publicationCommandId, reuse: false, attempt };
+  }
+
+  #canSync() {
+    return !this.#closed && this.#backgroundEnabled;
+  }
+
+  async #announceWorker() {
+    if (this.#published) return;
+    await this.#onPublished?.(this.#publicUrl);
+    this.#published = true;
+  }
+
+  async #sendLegacyJournal({ syncId, chunks, version, updatedAt }, secret, signal, metrics, commandId) {
+    for (const [index, body] of chunks.entries()) {
+      const count = chunks.length;
+      const encoding = "gzip";
+      const { timestamp, signature } = signMiniAppSyncChunk({ body, secret, syncId, index, count, encoding, version, updatedAt });
+      metrics.chunksAttempted++;
+      const response = await this.#backgroundFetch("/api/sync/chunk", { method: "POST", body, signal, headers: {
+        "Content-Type": "application/octet-stream", "X-Agent-Hub-Timestamp": String(timestamp),
+        "X-Agent-Hub-Signature": signature, "X-Agent-Hub-Sync-Id": syncId, "X-Agent-Hub-Chunk-Index": String(index),
+        "X-Agent-Hub-Chunk-Count": String(count), "X-Agent-Hub-Encoding": encoding,
+        "X-Agent-Hub-Journal-Version": version, "X-Agent-Hub-Journal-Updated-At": updatedAt,
+      } }, { syncId, kind: "legacy-journal", commandId, chunk: index, count });
+      metrics.httpStatus = response.status;
+      if (!response.ok) throw Object.assign(new Error(`Mini App Worker sync failed at chunk ${index + 1}/${count} with HTTP ${response.status}`), {
+        code: response.status === 413 ? "background_upload_too_large" : "background_upload_failed",
+        retryAfterMs: retryAfterMilliseconds(response.headers.get("Retry-After")),
+      });
+      const ack = await response.json();
+      if (ack.complete === true && ack.ok === true) {
+        metrics.chunksAcknowledged++;
+        return;
+      }
+      if (ack.ok !== true || index === count - 1) throw Object.assign(new Error("Legacy journal publication is not acknowledged"),
+        { code: "background_ack_missing" });
+      metrics.chunksAcknowledged++;
+    }
+  }
+
+  async #syncJournal(signal) {
+    const state = await this.#loadBackgroundState();
+    signal.throwIfAborted();
+    let index = await (this.#journalDatabase?.metadata?.() ?? this.#journalDatabase?.payload?.());
+    if (index && state.blockedJournalVersion === String(index.version)) return false;
+    signal.throwIfAborted();
+    const secret = await this.#secret();
+    const identity = journalPublicationIdentity(index);
+    const commandId = identity ? `journal-publication:${createHash("sha256").update(identity).digest("hex")}` : undefined;
+    const remote = await this.#backgroundStatus("journal", state.pendingJournal?.syncId ?? state.baseline?.syncId ?? "", secret, signal, "", commandId);
+    const legacy = remote === null;
+    const baseSyncId = legacy ? null : String(remote.currentSyncId ?? "");
+    if (legacy && index && state.legacyJournal?.version === String(index.version)) return true;
+    if (remote) {
+      if (state.pendingJournal && remote.complete && remote.syncId === state.pendingJournal.syncId
+        && remote.version === state.pendingJournal.baseline.version) {
+        state.baseline = state.pendingJournal.baseline;
+        delete state.pendingJournal;
+        this.#pendingJournalUpload = null;
+        await this.#saveBackgroundState();
+      }
+      if (!remote.deltaReady || remote.currentSyncId !== state.baseline?.syncId) state.baseline = null;
+    }
+    let prepared;
+    for (let pass = 0; pass < 2; pass++) {
+      signal.throwIfAborted();
+      if (!legacy && index && state.baseline?.version === String(index.version)) return true;
+      try {
+        prepared = await this.#prepareJournalTransfer(state, index, signal, baseSyncId);
+        break;
+      } catch (error) {
+        if (error.code !== "background_source_changed" || pass !== 0) throw error;
+        index = await (this.#journalDatabase?.metadata?.() ?? this.#journalDatabase?.payload?.());
+      }
+    }
+    const { upload, publicationCommandId, reuse } = prepared;
+    const attempt = prepared.attempt ?? { commandId: publicationCommandId, id: randomUUID() };
+    const pendingKey = legacy ? "pendingLegacyJournal" : "pendingJournal";
+    const resumeStatus = state[pendingKey]?.syncId === upload.syncId ? remote : null;
+    state[pendingKey] = { syncId: upload.syncId, baseSyncId, baseline: upload.baseline,
+      identity: { version: upload.version, updatedAt: upload.updatedAt,
+        ...(upload.capturedRevision !== undefined ? { revision: upload.capturedRevision } : {}) } };
+    await this.#saveBackgroundState();
+    signal.throwIfAborted();
+    const delivery = this.#journalTrace("delivery", attempt);
+    const metrics = { chunkCount: upload.chunks.length, chunksAttempted: 0, chunksAcknowledged: 0,
+      syncId: upload.syncId, compressedBytes: upload.bodyBytes, reusePrepared: reuse };
+    delivery("started");
+    try {
+      if (legacy) await this.#sendLegacyJournal(upload, secret, signal, metrics, publicationCommandId);
+      else await this.#sendBackground(upload, secret, signal, resumeStatus, metrics, publicationCommandId);
+      delivery("succeeded", metrics);
+    } catch (error) {
+      delivery("failed", { ...metrics, failureKind: error.name === "TimeoutError" ? "timeout"
+        : error.name === "AbortError" ? "aborted" : error.code ?? "transport_failed" });
+      error.publicationAttempt = attempt;
+      throw error;
+    }
+    if (legacy) {
+      state.legacyJournal = { version: upload.version, syncId: upload.syncId };
+      state.baseline = null;
+      delete state.pendingJournal;
+    } else {
+      state.baseline = upload.baseline;
+      delete state.legacyJournal;
+      delete state.pendingLegacyJournal;
+    }
+    delete state[pendingKey];
+    this.#pendingJournalUpload = null;
+    delete state.blockedJournalVersion;
+    await this.#saveBackgroundState();
+    this.#backgroundRetry.delete("journal");
+    return true;
+  }
+
   async sync() {
-    if (this.#closed) return false;
+    if (!this.#canSync() || !this.#backgroundMayAttempt("journal")) return false;
     if (this.#syncing) {
       this.#pending = true;
       return this.#syncing;
     }
     const abortController = new AbortController();
+    const { signal } = abortController;
     this.#syncAbortController = abortController;
-    let attempt;
-    let delivery;
-    let chunksAttempted = 0;
-    let chunksAcknowledged = 0;
-    let chunkCount = 0;
-    let httpStatus;
-    const deliveryMetrics = () => ({
-      chunkCount, chunksAttempted, chunksAcknowledged, ...(httpStatus === undefined ? {} : { httpStatus }),
-    });
-    this.#syncing = (async () => {
-      const index = typeof this.#journalDatabase?.payload === "function"
-        ? await this.#journalDatabase.payload()
-        : null;
-      const indexIdentity = journalPayloadIdentity(index);
-      if (indexIdentity && indexIdentity === this.#publishedJournalIdentity) return true;
-      // File-backed production publication never hydrates or encodes full
-      // journal fragments on the Hub loop. Injected in-memory sources retain
-      // their existing adapter contract; worker failure never falls back here.
-      let prepared = null;
-      if (this.#journalPublication) {
-        const commandId = `journal-publication:${createHash("sha256").update(indexIdentity).digest("hex")}`;
-        attempt = { commandId, id: randomUUID() };
-        const record = this.#journalTrace("prepare", attempt);
-        record("started");
-        try {
-          prepared = await this.#journalPublication.prepare();
-          record("succeeded", prepared.measurements);
-        } catch (error) {
-          record("failed");
-          throw error;
-        }
-      }
-      const payload = prepared ?? await journalSyncPayload(this.#journalDatabase);
-      const payloadIdentity = journalPayloadIdentity(payload);
-      if (payloadIdentity && payloadIdentity === this.#publishedJournalIdentity) return true;
-      if (this.#closed) return false;
-      if (attempt) {
-        delivery = this.#journalTrace("delivery", attempt);
-        delivery("started");
-      }
-      const secret = await this.#secret();
-      const { syncId, chunks } = prepared ?? await compressedJournalChunks(payload);
-      chunkCount = chunks.length;
-      for (const [index, body] of chunks.entries()) {
-        const count = chunks.length;
-        const encoding = "gzip";
-        const { timestamp, signature } = signMiniAppSyncChunk({
-          body,
-          secret,
-          syncId,
-          index,
-          count,
-          encoding,
-          version: payload.version,
-          updatedAt: payload.updatedAt,
-        });
-        chunksAttempted++;
-        httpStatus = undefined;
-        const response = await this.#fetch(`${this.#publicUrl}/api/sync/chunk`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Agent-Hub-Timestamp": String(timestamp),
-            "X-Agent-Hub-Signature": signature,
-            "X-Agent-Hub-Sync-Id": syncId,
-            "X-Agent-Hub-Chunk-Index": String(index),
-            "X-Agent-Hub-Chunk-Count": String(count),
-            "X-Agent-Hub-Encoding": encoding,
-            "X-Agent-Hub-Journal-Version": payload.version,
-            "X-Agent-Hub-Journal-Updated-At": payload.updatedAt,
-          },
-          body,
-          signal: AbortSignal.any([
-            abortController.signal,
-            AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-          ]),
-        });
-        if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) httpStatus = response.status;
-        if (!response.ok) {
-          throw new Error(`Mini App Worker sync failed at chunk ${index + 1}/${count} with HTTP ${response.status}`);
-        }
-        chunksAcknowledged++;
-      }
-      if (!this.#published) {
-        await this.#onPublished?.(this.#publicUrl);
-        this.#published = true;
-      }
-      this.#publishedJournalIdentity = payloadIdentity;
-      delivery?.("succeeded", deliveryMetrics());
-      return true;
-    })();
+    this.#syncing = this.#syncJournal(signal);
     try {
-      return await this.#syncing;
+      const synced = await this.#syncing;
+      if (synced && !signal.aborted) await this.#announceWorker();
+      return synced;
     } catch (error) {
-      delivery?.("failed", {
-        ...deliveryMetrics(),
-        ...(error?.name === "TimeoutError" ? { failureKind: "timeout" }
-          : error?.name === "AbortError" ? { failureKind: "aborted" } : {}),
-      });
-      const retryScheduled = this.#scheduleRetry();
-      if (attempt) {
-        this.#journalTrace("retry", attempt)(retryScheduled ? "queued" : "skipped", {
-          retryScheduled, ...(retryScheduled ? { retryDelayMs: this.#retryMs } : {}),
-        });
+      if (signal.aborted) return false;
+      if (error.code === "background_upload_too_large") {
+        const state = await this.#loadBackgroundState();
+        state.blockedJournalVersion = error.version ?? this.#pendingJournalUpload?.upload.version;
+        if (state.blockedJournalVersion) await this.#saveBackgroundState();
+        this.#pendingJournalUpload = null;
       }
+      const retry = this.#backgroundFailed("journal", error);
+      if (error.publicationAttempt) this.#journalTrace("retry", error.publicationAttempt)(
+        retry.retryScheduled ? "queued" : "skipped", retry);
       throw error;
     } finally {
       if (this.#syncAbortController === abortController) this.#syncAbortController = null;
@@ -929,8 +1187,58 @@ export class MiniAppPublisher {
     }
   }
 
+  async #deliverLiveSnapshot(snapshot, { id, userId }, secret, signal) {
+    signal.throwIfAborted();
+    const bytes = Buffer.byteLength(JSON.stringify(snapshot ?? null));
+    if (bytes < MAX_CONTROL_RESULT_BYTES - 1024) return snapshot;
+    const version = String(snapshot?.version ?? "");
+    if (!version) throw new Error("Agent Hub returned an invalid client snapshot");
+    const remote = await this.#backgroundStatus("snapshot", "", secret, signal, userId, id);
+    if (!remote) throw new Error("Receiver cannot transfer the live snapshot");
+    const payload = { userId, snapshot, version, baseSyncId: String(remote.currentSyncId ?? ""),
+      updatedAt: String(snapshot.generatedAt ?? version) };
+    const upload = await captureBackgroundUpload({ kind: "snapshot", payload }, signal);
+    await this.#sendBackground(upload, secret, signal, null, null, id);
+    return { workerSnapshotVersion: version };
+  }
+
+  async #syncLegacySnapshot(userId, state, secret, signal) {
+    state.legacySnapshots ??= {};
+    const previous = state.legacySnapshots[userId];
+    const snapshot = await this.#controlHandler({
+      action: "snapshot", params: { knownVersion: previous?.blocked ?? previous?.version ?? "" },
+      context: { source: "telegram-mini-app", transport: "worker", userId },
+    });
+    signal.throwIfAborted();
+    if (snapshot?.notModified === true) return false;
+    const version = String(snapshot?.version ?? "");
+    if (!version) throw new Error("Agent Hub returned an invalid client snapshot");
+    if (previous?.blocked === version) return false;
+    const route = "/api/snapshot/push";
+    const body = JSON.stringify({ userId, snapshot });
+    if (Buffer.byteLength(body) > LEGACY_SNAPSHOT_BODY_BYTES) {
+      state.legacySnapshots[userId] = { ...previous, blocked: version };
+      await this.#saveBackgroundState();
+      return false;
+    }
+    const { timestamp, signature } = signMiniAppControlRequest({ body, secret, pathname: route });
+    const response = await this.#backgroundFetch(route, { method: "POST", signal, body, headers: {
+      "Content-Type": "application/json", "X-Agent-Hub-Timestamp": String(timestamp), "X-Agent-Hub-Signature": signature,
+    } }, { kind: "legacy-snapshot" });
+    if (!response.ok) throw Object.assign(new Error(`Legacy snapshot HTTP ${response.status}`), {
+      retryAfterMs: retryAfterMilliseconds(response.headers.get("Retry-After")),
+    });
+    const ack = await response.json();
+    if (ack.ok !== true || ack.version !== version) throw new Error("Legacy snapshot publication is not acknowledged");
+    state.legacySnapshots[userId] = { version };
+    delete state.snapshots[userId];
+    await this.#saveBackgroundState();
+    return true;
+  }
+
   async syncSnapshots() {
-    if (this.#closed || !this.#controlHandler || !this.#snapshotUserIds.length) return false;
+    if (!this.#canSync() || !this.#controlHandler || !this.#snapshotUserIds.length) return false;
+    if (!this.#backgroundMayAttempt("snapshot")) return false;
     if (this.#snapshotSyncing) {
       this.#snapshotPending = true;
       return this.#snapshotSyncing;
@@ -938,9 +1246,29 @@ export class MiniAppPublisher {
     const abortController = new AbortController();
     this.#snapshotAbortController = abortController;
     this.#snapshotSyncing = (async () => {
+      const state = await this.#loadBackgroundState();
       const secret = await this.#secret();
       let changed = false;
       for (const userId of this.#snapshotUserIds) {
+        abortController.signal.throwIfAborted();
+        const pending = state.pendingSnapshots?.[userId];
+        let known = state.snapshots[userId];
+        const cached = this.#snapshotRemote.get(userId);
+        const remote = pending || !cached || Date.now() - cached.at >= 60_000
+          ? await this.#backgroundStatus("snapshot", pending?.syncId ?? known?.syncId ?? "", secret, abortController.signal, userId)
+          : cached.status;
+        if (!remote) {
+          changed = await this.#syncLegacySnapshot(userId, state, secret, abortController.signal) || changed;
+          continue;
+        }
+        if (pending || !cached || Date.now() - cached.at >= 60_000) this.#snapshotRemote.set(userId, { at: Date.now(), status: remote });
+        if (pending && remote.complete && remote.syncId === pending.syncId && remote.version === pending.version) {
+          known = state.snapshots[userId] = { syncId: pending.syncId, version: pending.version };
+          delete state.pendingSnapshots[userId];
+          await this.#saveBackgroundState();
+        }
+        if (known && remote.currentSyncId === known.syncId) this.#snapshotVersions.set(userId, known.version);
+        else this.#snapshotVersions.delete(userId);
         const snapshot = await this.#controlHandler({
           action: "snapshot",
           params: { knownVersion: this.#snapshotVersions.get(userId) ?? "" },
@@ -950,19 +1278,55 @@ export class MiniAppPublisher {
         if (!snapshot || typeof snapshot !== "object" || !String(snapshot.version ?? "")) {
           throw new Error("Agent Hub returned an invalid client snapshot");
         }
-        if (this.#closed) return changed;
-        await this.#signedControlRequest("/api/snapshot/push", { userId, snapshot }, secret, {
-          signal: abortController.signal,
-        });
+        abortController.signal.throwIfAborted();
+        if (state.blockedSnapshots?.[userId] === String(snapshot.version)) continue;
+        const samePending = pending?.version === String(snapshot.version) && pending.baseSyncId === remote.currentSyncId;
+        const payload = { userId, snapshot: { ...snapshot,
+          ...(samePending && pending.generatedAt !== undefined ? { generatedAt: pending.generatedAt } : {}) },
+          version: String(snapshot.version), baseSyncId: String(remote.currentSyncId ?? ""),
+          updatedAt: String(samePending ? pending.updatedAt : snapshot.generatedAt ?? snapshot.version) };
+        let upload;
+        try { upload = await captureBackgroundUpload({ kind: "snapshot", payload }, abortController.signal); }
+        catch (error) {
+          if (error.code === "background_upload_too_large") {
+            state.blockedSnapshots ??= {};
+            state.blockedSnapshots[userId] = String(snapshot.version);
+            await this.#saveBackgroundState();
+          }
+          throw error;
+        }
+        state.pendingSnapshots ??= {};
+        state.pendingSnapshots[userId] = { syncId: upload.syncId, version: payload.version,
+          baseSyncId: payload.baseSyncId, updatedAt: payload.updatedAt,
+          ...(payload.snapshot.generatedAt !== undefined ? { generatedAt: payload.snapshot.generatedAt } : {}) };
+        await this.#saveBackgroundState();
+        try { await this.#sendBackground(upload, secret, abortController.signal, pending?.syncId === upload.syncId ? remote : null); }
+        catch (error) {
+          if (error.code !== "background_upload_too_large") throw error;
+          state.blockedSnapshots ??= {};
+          state.blockedSnapshots[userId] = payload.version;
+          delete state.pendingSnapshots[userId];
+          await this.#saveBackgroundState();
+          continue;
+        }
         this.#snapshotVersions.set(userId, String(snapshot.version));
+        state.snapshots[userId] = { syncId: upload.syncId, version: String(snapshot.version) };
+        this.#snapshotRemote.set(userId, { at: Date.now(), status: {
+          currentSyncId: upload.syncId, syncId: upload.syncId, version: String(snapshot.version), complete: true,
+        } });
+        if (state.blockedSnapshots) delete state.blockedSnapshots[userId];
+        delete state.pendingSnapshots[userId];
+        await this.#saveBackgroundState();
         changed = true;
       }
+      this.#backgroundRetry.delete("snapshot");
       return changed;
     })();
     try {
       return await this.#snapshotSyncing;
     } catch (error) {
-      this.#scheduleRetry();
+      if (abortController.signal.aborted) return false;
+      this.#backgroundFailed("snapshot", error);
       throw error;
     } finally {
       if (this.#snapshotAbortController === abortController) this.#snapshotAbortController = null;
@@ -978,6 +1342,28 @@ export class MiniAppPublisher {
     if (!this.#journalDatabase) {
       throw new Error("Mini App journalDatabase or journalDatabaseFile is required");
     }
+    if (this.#started) return this.#published;
+    this.#started = true;
+    if (this.#controlHandler) this.#controlLoop = this.#runControlLoop();
+    if (!this.#canSync()) {
+      await this.#announceWorker();
+      return false;
+    }
+    return this.#startBackground();
+  }
+
+  setBackgroundSyncEnabled(enabled) {
+    if (this.#backgroundEnabled === enabled) return;
+    this.#backgroundEnabled = enabled;
+    if (!enabled) this.#stopBackground();
+    else if (this.#started && !this.#closed) {
+      this.#backgroundRetry.clear();
+      void this.#startBackground().catch(() => {});
+    }
+  }
+
+  async #startBackground() {
+    if (this.#refreshTimer) return false;
     this.#unsubscribeJournal = this.#journalDatabase.subscribe(() => {
       this.#scheduleChange();
       this.#scheduleSnapshotChange();
@@ -989,16 +1375,11 @@ export class MiniAppPublisher {
       this.#snapshotRefreshMs,
     );
     this.#snapshotRefreshTimer.unref?.();
-    if (this.#controlHandler) {
-      this.#controlLoop = this.#runControlLoop();
-    }
     const [published] = await Promise.all([this.sync(), this.syncSnapshots()]);
     return published;
   }
 
-  async close() {
-    this.#closed = true;
-    this.#controlWakeChannel.close();
+  #stopBackground() {
     this.#unsubscribeJournal?.();
     this.#unsubscribeJournal = null;
     clearTimeout(this.#debounceTimer);
@@ -1006,17 +1387,30 @@ export class MiniAppPublisher {
     clearTimeout(this.#retryTimer);
     clearInterval(this.#refreshTimer);
     clearInterval(this.#snapshotRefreshTimer);
+    this.#refreshTimer = this.#snapshotRefreshTimer = this.#retryTimer = null;
+    this.#pending = this.#snapshotPending = false;
+    this.#pendingJournalUpload = null;
+    this.#syncAbortController?.abort();
+    this.#snapshotAbortController?.abort();
+  }
+
+  async close() {
+    this.#closed = true;
+    this.#stopBackground();
+    this.#controlWakeChannel.close();
     clearTimeout(this.#controlTimer);
     this.#controlDelayResolve?.();
     this.#controlDelayResolve = null;
     this.#controlAbortController?.abort();
-    this.#syncAbortController?.abort();
-    this.#snapshotAbortController?.abort();
+    this.#liveSnapshotAbortController.abort();
     await this.#syncing?.catch(() => {});
     await this.#snapshotSyncing?.catch(() => {});
     await this.#controlLoop?.catch(() => {});
     await this.#controlPolling?.catch(() => {});
+    await Promise.allSettled(this.#liveSnapshotCommands.values());
     await this.#journalPublication?.close();
+    this.#pendingJournalUpload = null;
+    await this.#backgroundStateWrites.catch(() => {});
     if (this.#ownsJournalDatabase) this.#journalDatabase.close();
   }
 }

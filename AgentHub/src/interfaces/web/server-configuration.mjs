@@ -16,6 +16,7 @@ const URL_FIELD = "url";
  */
 export const SERVER_CONFIGURATION_FIELDS = Object.freeze([
   { key: "usageSyncServerUrl", name: "Сервер синхронизации", hint: "HTTP(S)-адрес сервера журнала без логина, пароля и параметров. Пустое поле отключает подключение. Применяется после перезапуска.", type: URL_FIELD },
+  { key: "journalSyncEnabled", name: "Синхронизация журнала", type: BOOLEAN },
   { key: "autoApproveOnStart", name: "Автоподтверждение при запуске", hint: "Команды и правки файлов выполняются без запроса. Выключено — Hub спрашивает разрешение на каждое действие агента.", type: BOOLEAN },
   { key: "guardConcurrentRepositoryWrites", name: "Защита параллельной записи", hint: "Не даёт двум потокам писать в один репозиторий одновременно: второй ждёт, пока первый закончит ход.", type: BOOLEAN },
   { key: "codexExecutableAutoUpdate", name: "Автообновление Codex", hint: "На безопасном перезапуске проверяет новейший уже установленный официальный Codex. Не скачивает бинарники и не переключается во время активного хода.", type: BOOLEAN, environment: "CODEX_EXECUTABLE_AUTO_UPDATE", presentation: "advanced" },

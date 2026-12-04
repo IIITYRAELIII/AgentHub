@@ -73,9 +73,11 @@ function shouldRunAntiEntropy(remoteConfig, now, intervalMs) {
 
 export class UsageSyncAutoService {
   #missingHistoryPushUrl = "";
+  #backgroundAbort = null;
 
   constructor({
     timers,
+    backgroundSyncEnabled = false,
     remoteConfigStore,
     identityStore,
     workLogUsageStore,
@@ -108,6 +110,7 @@ export class UsageSyncAutoService {
       throw new TypeError("UsageSyncAutoService requires a clientFactory");
     }
     this.timers = timers;
+    this.backgroundSyncEnabled = backgroundSyncEnabled;
     this.remoteConfigStore = remoteConfigStore;
     this.identityStore = identityStore;
     this.workLogUsageStore = workLogUsageStore;
@@ -127,10 +130,11 @@ export class UsageSyncAutoService {
   }
 
   schedule(delayMs = this.intervalMs) {
-    if (this.isStopping()) return;
+    if (!this.backgroundSyncEnabled || this.isStopping()) return;
     this.timers.schedule(TIMER_NAME, () => {
-      void this.sync().catch((error) => {
-        this.logger.warn?.(`Usage sync failed: ${error.message}`);
+      if (!this.backgroundSyncEnabled || this.isStopping()) return;
+      void this.sync({ background: true }).catch((error) => {
+        if (error?.name !== "AbortError") this.logger.warn?.(`Usage sync failed: ${error.message}`);
       });
     }, Math.max(0, Number(delayMs) || 0), { unref: true });
   }
@@ -139,16 +143,31 @@ export class UsageSyncAutoService {
     this.schedule(this.initialDelayMs);
   }
 
-  stop() {
-    this.timers.clear?.(TIMER_NAME);
+  setBackgroundSyncEnabled(enabled) {
+    if (this.backgroundSyncEnabled === enabled) return;
+    this.backgroundSyncEnabled = enabled;
+    if (enabled) this.schedule(0);
+    else this.stop();
   }
 
-  sync() {
+  stop() {
+    this.timers.clear?.(TIMER_NAME);
+    this.#backgroundAbort?.abort();
+  }
+
+  sync({ background = false } = {}) {
+    if (background && (!this.backgroundSyncEnabled || this.isStopping())) return Promise.resolve({ skipped: true, reason: "disabled" });
+    if (this.#backgroundAbort?.signal.aborted && !background) {
+      return this.syncInFlight.catch(() => {}).then(() => this.sync());
+    }
     if (this.syncInFlight) return this.syncInFlight;
     const operationId = `usage-sync:${randomUUID()}`;
-    this.syncInFlight = this.#measure(operationId, "total", () => this.#syncOnce(operationId)).finally(() => {
+    const controller = background ? new AbortController() : null;
+    this.#backgroundAbort = controller;
+    this.syncInFlight = this.#measure(operationId, "total", () => this.#syncOnce(operationId, controller?.signal)).finally(() => {
+      this.#backgroundAbort = null;
       this.syncInFlight = null;
-      this.schedule();
+      this.schedule(controller?.signal.aborted ? 0 : this.intervalMs);
     });
     return this.syncInFlight;
   }
@@ -215,13 +234,16 @@ export class UsageSyncAutoService {
     };
   }
 
-  async #syncOnce(operationId) {
-    const measure = (stage, action) => this.#measure(operationId, stage, action);
+  async #syncOnce(operationId, signal) {
+    const measure = (stage, action) => this.#measure(operationId, stage, () => {
+      signal?.throwIfAborted();
+      return action();
+    });
     const remoteConfig = await measure("config", () => this.remoteConfigStore.load());
     const serverUrl = String(remoteConfig?.serverUrl ?? "").trim();
     if (!serverUrl) return { skipped: true, reason: "not-configured" };
     if (!remoteConfig?.enrolledAt) return { skipped: true, reason: "not-enrolled", serverUrl };
-    const client = this.clientFactory({ serverUrl, identityStore: this.identityStore });
+    const client = this.clientFactory({ serverUrl, identityStore: this.identityStore, signal });
     const historyResendDoneVersion = Math.max(
       0,
       Math.trunc(Number(remoteConfig.lastUsageHistoryResendVersion) || 0),
@@ -255,7 +277,7 @@ export class UsageSyncAutoService {
       afterObservedAt: forceHistoryResend ? "" : remoteConfig.lastUsagePushWatermark,
       afterJournalRevision: forceHistoryResend ? 0 : remoteConfig.lastUsagePushJournalRevision,
       ownFactsOnly: true,
-    }));
+    }, { signal, traceCommandId: operationId }));
     let push;
     try {
       push = await measure("push", () => client.push(snapshot));

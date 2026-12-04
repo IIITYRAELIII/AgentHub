@@ -85,11 +85,13 @@ export class UsageSyncRemoteClient {
   #fetch;
   #now;
   #maxPushBodyBytes;
+  #signal;
 
   constructor({
     serverUrl,
     identityStore,
     fetchImpl = globalThis.fetch,
+    signal,
     now = () => new Date(),
     maxPushBodyBytes = DEFAULT_USAGE_SYNC_PUSH_BODY_BYTES,
   } = {}) {
@@ -103,6 +105,7 @@ export class UsageSyncRemoteClient {
     }
     this.#identityStore = identityStore;
     this.#fetch = fetchImpl;
+    this.#signal = signal;
     this.#now = now;
     this.#maxPushBodyBytes = maxPushBodyBytes;
   }
@@ -148,7 +151,12 @@ export class UsageSyncRemoteClient {
     return parseJsonResponse(response);
   }
 
+  #backgroundRequestSignal() {
+    return this.#signal ? AbortSignal.any([this.#signal, AbortSignal.timeout(30_000)]) : undefined;
+  }
+
   async push(snapshot) {
+    this.#signal?.throwIfAborted();
     const chunks = usageSyncPushChunks(snapshot, { maxBodyBytes: this.#maxPushBodyBytes });
     let lastResult = null;
     const aggregate = {
@@ -161,8 +169,10 @@ export class UsageSyncRemoteClient {
       requests: chunks.length,
     };
     for (const chunk of chunks) {
+      this.#signal?.throwIfAborted();
       const body = jsonBody(chunk);
       const response = await this.#fetch(`${this.#serverUrl}/api/usage`, {
+        signal: this.#backgroundRequestSignal(),
         method: "POST",
         headers: {
           "Content-Type": "application/json; charset=utf-8",
@@ -201,6 +211,7 @@ export class UsageSyncRemoteClient {
     });
     const endpoint = sinceRevision == null ? "/api/snapshot" : "/api/changes";
     const response = await this.#fetch(`${this.#serverUrl}${endpoint}`, {
+      signal: this.#backgroundRequestSignal(),
       method: "POST",
       headers: {
         "Content-Type": "application/json; charset=utf-8",
@@ -220,6 +231,7 @@ export class UsageSyncRemoteClient {
       ...(summaryOnly ? { summaryOnly: true } : {}),
     });
     const fallback = await this.#fetch(`${this.#serverUrl}/api/snapshot`, {
+      signal: this.#backgroundRequestSignal(),
       method: "POST",
       headers: {
         "Content-Type": "application/json; charset=utf-8",

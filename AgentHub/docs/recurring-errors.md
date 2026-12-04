@@ -195,6 +195,11 @@ For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
 deletion succeeds. Test a retry and restart with the deletion refused.
+A requested Mini App snapshot can wait for upload bandwidth while the Worker
+has already accepted a later interactive action. Keep the read's result
+under its original receipt and let another control pull claim the action.
+Hold a snapshot chunk at the bandwidth budget and verify that the action
+finishes before release, then check the original snapshot and its version.
 After a committed queue edit or withdrawal, update the exact card and draft
 without waiting for a full snapshot. Check a concurrent dispatch and reload.
 For opening a Task, trace the first preview, detail lookup, encoding and full
@@ -227,6 +232,18 @@ Journal statistics already count local turns from the canonical ledger. Skip
 those copies in sync fact reads and reuse prepared remote facts only across an
 exact revision. Exercise local writes, remote writes through another connection,
 ownership changes, and unchanged totals for historical windows.
+
+A saved sync URL used to schedule work even when no one wanted synchronization.
+On upgrade, observe zero background reads, compression, status requests and
+uploads before opt-in. Hold both publishers in flight, turn sync off and verify
+that cancellation and queued timers cannot start another stage. With sync on,
+compare unchanged, small deletion, incomplete ACK and unsupported receiver
+against the exact retained remote copy. Record request bytes separately from
+the source size and the time held by the byte budget. Check a cold and
+subsequent Worker-only Web read through the authenticated control path while
+upload timers remain off. Leave the final part of a full upload in flight,
+publish a newer version and confirm that the old part cannot advance the
+manifest. Repeat the accepted newer part and check that its ACK still succeeds.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

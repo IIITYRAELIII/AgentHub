@@ -13415,7 +13415,7 @@ function renderServerConfigLayout(autostart, entries) {
   advanced.addEventListener("toggle", () => {
     serverAdvancedOpen = advanced.open;
   });
-  return [primary, renderKey("usageSyncServerUrl"), advanced].filter(Boolean);
+  return [primary, renderKey("usageSyncServerUrl"), renderKey("journalSyncEnabled"), advanced].filter(Boolean);
 }
 
 function renderServerConfigCopy(entry, { showHint = true } = {}) {

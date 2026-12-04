@@ -115,6 +115,12 @@ export function createInteractionShellPhase({
     preTurnInstructions: infrastructure.preTurnInstructions,
     providerLogin: clients.providerLogin,
     githubAccount: infrastructure.githubAccount,
+    controllerOptions: {
+      setJournalSyncEnabled: (enabled) => {
+        provider.usageSyncAuto?.setBackgroundSyncEnabled?.(enabled);
+        clients.miniAppLifecycle?.publisher?.setBackgroundSyncEnabled?.(enabled);
+      },
+    },
   });
 
   const desktopShell = createDesktopShellComposition({

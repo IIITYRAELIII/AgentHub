@@ -24,6 +24,7 @@ function memoryJournal(payload = {
 }) {
   const listeners = new Set();
   return {
+    metadata: async () => ({ version: payload.version }),
     snapshot: async () => structuredClone(payload),
     subscribe(listener) {
       listeners.add(listener);
@@ -41,6 +42,7 @@ test("Mini App publisher signs and sends the current journal", async () => {
   const requests = [];
   const published = [];
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: memoryJournal({
       html: "<details open><summary>28.07.2026</summary></details>",
       days: {},
@@ -52,8 +54,9 @@ test("Mini App publisher signs and sends the current journal", async () => {
     publicUrl: "https://hub.example.test/",
     syncSecretFile: secretFile,
     fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
       requests.push({ url, options });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, complete: true }), { status: 200 });
     },
     onPublished: async (url) => published.push(url),
   });
@@ -94,13 +97,16 @@ test("Mini App publisher aborts active journal and snapshot uploads during close
   const started = [];
   const aborted = [];
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: memoryJournal(),
     dataDirectory: root,
     publicUrl: "https://hub.example.test",
     syncSecretFile: secretFile,
     snapshotUserIds: ["95281881"],
     controlHandler: async () => ({ version: "snapshot-1" }),
-    fetchImpl: (url, options) => new Promise((resolve, reject) => {
+    fetchImpl: (url, options) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
+      return new Promise((resolve, reject) => {
       started.push(url);
       const signal = options.signal;
       const stop = () => {
@@ -109,7 +115,8 @@ test("Mini App publisher aborts active journal and snapshot uploads during close
       };
       if (signal.aborted) stop();
       else signal.addEventListener("abort", stop, { once: true });
-    }),
+      });
+    },
   });
   try {
     const journalSync = publisher.sync().catch((error) => error);
@@ -141,6 +148,7 @@ test("Mini App publisher skips an unchanged journal before rebuilding its snapsh
   let snapshotCalls = 0;
   const requests = [];
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: {
       payload: async () => ({
         updatedAt: current.updatedAt,
@@ -158,8 +166,9 @@ test("Mini App publisher skips an unchanged journal before rebuilding its snapsh
     publicUrl: "https://hub.example.test",
     syncSecretFile: secretFile,
     fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
       requests.push({ url, options });
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, complete: true });
     },
   });
   try {
@@ -201,6 +210,7 @@ test("Mini App publisher retries the same journal after an interrupted upload", 
   let requests = 0;
   let fail = true;
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: {
       payload: async () => structuredClone(payload),
       snapshot: async () => structuredClone(payload),
@@ -210,11 +220,12 @@ test("Mini App publisher retries the same journal after an interrupted upload", 
     dataDirectory: root,
     publicUrl: "https://hub.example.test",
     syncSecretFile: secretFile,
-    retrySeconds: 60,
-    fetchImpl: async () => {
+    retrySeconds: 0,
+    fetchImpl: async (url) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
       requests += 1;
       if (fail) return Response.json({ error: "offline" }, { status: 503 });
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, complete: true });
     },
   });
   try {
@@ -272,6 +283,7 @@ test("Mini App publisher pushes a client snapshot only when its version changes"
   const requests = [];
   const versions = [];
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     dataDirectory: root,
     publicUrl: "https://hub.example.test",
     syncSecretFile: secretFile,
@@ -285,8 +297,9 @@ test("Mini App publisher pushes a client snapshot only when its version changes"
         : { apiVersion: 3, tasks: [], version: "snapshot-v1" };
     },
     fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
       requests.push({ url, options });
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, version: JSON.parse(options.body).snapshot.version });
     },
   });
   try {
@@ -487,6 +500,7 @@ test("Mini App publisher polls signed controls and posts their result", async ()
       limit: 10,
       waitMs: 0,
       transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+      liveSnapshotReads: true,
     });
     for (const request of requests) {
       const pathname = new URL(request.url).pathname;
@@ -522,6 +536,7 @@ test("Mini App publisher uses immediate drain without an empty-loop retry", asyn
   let markStarted;
   const started = new Promise((resolve) => { markStarted = resolve; });
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: false,
     journalDatabase: memoryJournal(),
     dataDirectory: root,
     publicUrl: "https://hub.example.test",
@@ -545,6 +560,7 @@ test("Mini App publisher uses immediate drain without an empty-loop retry", asyn
       limit: 10,
       waitMs: 0,
       transport: REMOTE_CONTROL_WAKE_PROTOCOL,
+      liveSnapshotReads: true,
     });
   } finally {
     await publisher.close();
