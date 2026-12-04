@@ -901,7 +901,7 @@ function attributedUsageSyncRecord(event, authCandidates) {
   };
 }
 
-function syncedUsageRecords(values) {
+export function syncedUsageRecords(values) {
   const facts = usageFactSets(values);
   const authCandidates = usageAuthCandidatesByRuntimeHome(facts.authObservations);
   return facts.turns
@@ -913,6 +913,7 @@ export function buildWorkLogAccountUsageSummary(turns = {}, {
   normalized = false,
   accountCatalog = [],
   syncedUsageEvents = [],
+  preparedSyncedUsageRecords,
   localDeviceId = "",
   localDeviceLabel = "",
   now = Date.now(),
@@ -922,7 +923,7 @@ export function buildWorkLogAccountUsageSummary(turns = {}, {
   const normalizedTurns = normalized ? turns : normalizedLedger({ version: 9, turns }).ledger.turns;
   const normalizedLocalDeviceId = String(localDeviceId ?? "").trim();
   const normalizedLocalDeviceLabel = String(localDeviceLabel ?? "").trim();
-  const normalizedSyncedTurns = syncedUsageRecords(syncedUsageEvents)
+  const normalizedSyncedTurns = (preparedSyncedUsageRecords ?? syncedUsageRecords(syncedUsageEvents))
     .filter((record) => record && record.syncDeviceId !== normalizedLocalDeviceId);
   const syncDeviceLabels = preferredSyncDeviceLabels(normalizedSyncedTurns);
   const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
@@ -1048,7 +1049,7 @@ export function buildWorkLogAccountUsageSummary(turns = {}, {
 // window from the SAME normalized local/sync records as the summary owner.
 // This is a disposable reuse guard, never another attribution/pricing owner.
 export function workLogAccountUsageWindow(turns, {
-  syncedUsageEvents = [], localDeviceId = "", now = Date.now(),
+  syncedUsageEvents = [], preparedSyncedUsageRecords, localDeviceId = "", now = Date.now(),
 } = {}) {
   const from = Number(now);
   if (!Number.isSafeInteger(from)) return null;
@@ -1065,7 +1066,7 @@ export function workLogAccountUsageWindow(turns, {
     if (expiry >= from) until = Math.min(until, expiry);
   };
   for (const record of Object.values(turns)) observe(record);
-  for (const record of syncedUsageRecords(syncedUsageEvents)) {
+  for (const record of preparedSyncedUsageRecords ?? syncedUsageRecords(syncedUsageEvents)) {
     if (record && record.syncDeviceId !== String(localDeviceId ?? "").trim()) observe(record);
   }
   return { from, until };
@@ -2961,6 +2962,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
   isBackgroundThread = () => false,
   accountCatalog = [],
   syncedUsageEvents = [],
+  preparedSyncedUsageRecords,
   localDeviceId = "",
   localDeviceLabel = "",
   now = Date.now(),
@@ -2970,6 +2972,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
   const accountPanel = includeAccountPanel ? formatAccountUsagePanel(buildWorkLogAccountUsageSummary(normalizedTurns, {
     accountCatalog,
     syncedUsageEvents,
+    preparedSyncedUsageRecords,
     localDeviceId,
     localDeviceLabel,
     now,
@@ -3021,6 +3024,7 @@ export function projectWorkLogAccountUsage(workLogText, turns = {}, {
   normalized = false,
   accountCatalog = [],
   syncedUsageEvents = [],
+  preparedSyncedUsageRecords,
   localDeviceId = "",
   localDeviceLabel = "",
   now = Date.now(),
@@ -3032,6 +3036,7 @@ export function projectWorkLogAccountUsage(workLogText, turns = {}, {
       normalized,
       accountCatalog,
       syncedUsageEvents,
+      preparedSyncedUsageRecords,
       localDeviceId,
       localDeviceLabel,
       now,

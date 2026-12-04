@@ -216,6 +216,17 @@ When off-thread snapshots and server receipts share runtime.sqlite, prove they
 wait for one file writer, while a warm committed read and unrelated preparation
 remain available. Exercise a separate live helper, its lost reply, old live
 protocol and stopped-runtime custody using the same operation revision.
+Skip rewriting a byte-identical runtime snapshot only while its last commit is
+current. Check intervening writes through a separate SQLite connection. Keep
+completion records inline for older installers and verify the older package with
+its own installer and reader, including a save followed by reopening.
+Keep the stable completion bytes before frequently edited fields in a large
+runtime snapshot. Measure WAL growth with different UTF-8 sizes and check
+that a snapshot crossing a size boundary still reopens in the old reader.
+Journal statistics already count local turns from the canonical ledger. Skip
+those copies in sync fact reads and reuse prepared remote facts only across an
+exact revision. Exercise local writes, remote writes through another connection,
+ownership changes, and unchanged totals for historical windows.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
