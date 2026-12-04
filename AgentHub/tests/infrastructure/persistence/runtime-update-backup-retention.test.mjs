@@ -164,18 +164,17 @@ test("stop during automatic backup retirement joins native work and later resume
   const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   let effectCount = 0;
-  owner.beforeDelete = async () => {
-    entered.resolve();
-    await release.promise;
-  };
-  owner.deleteEntry = (...args) => {
+  owner.deleteEntry = async (...args) => {
     effectCount++;
-    return deleteVerifiedWindowsEntry(...args);
+    await deleteVerifiedWindowsEntry(...args);
+    entered.resolve(args[0]);
+    await release.promise;
   };
   const flight = service.runOnce();
   let closed;
   try {
-    await Promise.race([entered.promise, flight.then(result => assert.fail(JSON.stringify(result)))]);
+    const deleted = await Promise.race([entered.promise, flight.then(result => assert.fail(JSON.stringify(result)))]);
+    await assert.rejects(lstat(deleted), { code: "ENOENT" });
     const original = service.restartActivity();
     assert.equal(original.phase, "prune");
     assert.equal((await readInterprocessLockStatus(path.join(f.data, "storage-retention"))).status, "held");
@@ -185,13 +184,13 @@ test("stop during automatic backup retirement joins native work and later resume
     closed = service.close().then(() => { joined = true; });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(joined, false);
-    assert.equal(effectCount, 0);
+    assert.equal(effectCount, 1);
   } finally {
     release.resolve();
     await (closed ?? flight);
   }
   assert.equal((await readInterprocessLockStatus(path.join(f.data, "storage-retention"))).status, "available");
-  assert.equal(effectCount, 1, "the admitted entry may finish, then stop prevents the next delete");
+  assert.equal(effectCount, 1, "stop joins the admitted delete and prevents the next entry");
   const child = f.store.latestStorageArtifactReadonly("runtime-update-backup", "update-0");
   assert.equal(child.status, "reconciling");
   assert.equal(child.metadata.updateBackupPrune.next, 1);
