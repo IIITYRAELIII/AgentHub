@@ -13,9 +13,6 @@ import {
   RuntimeStateStore,
 } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import {
-  restoreInlineRuntimeNotifications, runtimeNotificationSectionKey,
-} from "../../../src/infrastructure/persistence/runtime-notification-state-section.mjs";
-import {
   holdRuntimeWriteLock,
   messageCommandFixture,
 } from "../../fixtures/message-command-ledger.mjs";
@@ -35,8 +32,7 @@ test("runtime state migrates from JSON to SQLite and archives both legacy copies
   context.after(() => rm(dataDir, { recursive: true, force: true }));
   const stateFile = path.join(dataDir, "state.json");
   const backupFile = `${stateFile}.bak`;
-  const expected = { activeRuns: [], updateOffset: 42, threadIds: { codex: "thread-1" },
-    turnEndNotifications: { pending: [], completions: [{ turnId: "retained" }], delivered: [] } };
+  const expected = { activeRuns: [], updateOffset: 42, threadIds: { codex: "thread-1" } };
   await writeFile(stateFile, JSON.stringify(expected), "utf8");
   await writeFile(backupFile, JSON.stringify({ stale: true }), "utf8");
 
@@ -64,86 +60,45 @@ test("runtime state updates one durable SQLite row", async (context) => {
   await store.close();
 });
 
-test("runtime state upgrades inline notifications, skips their unchanged row and restores the legacy layout", async (context) => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-notification-section-"));
-  const file = runtimeDatabasePath(dataDir);
-  const db = new DatabaseSync(file);
-  const legacy = { sequence: 1, turnEndNotifications: {
-    pending: [{ turnId: "pending" }],
-    completions: [{ turnId: "done", finalAnswer: "Привет 🦊" }],
-    delivered: ["already-delivered"],
-  } };
-  configureRuntimeDatabase(db);
-  db.prepare("INSERT INTO runtime_state VALUES ('main', ?, 'legacy')").run(JSON.stringify(legacy));
-  let store = new RuntimeStateStore({ dataDir });
-  context.after(async () => { await store?.close(); db.close(); await rm(dataDir, { recursive: true, force: true }); });
-  assert.deepEqual((await store.load()).value, legacy);
-
-  await store.save(legacy);
-  const storedReference = readRawRuntimeState(dataDir).turnEndNotifications.completions;
-  assert.ok(storedReference.startsWith(`${runtimeNotificationSectionKey}/`));
-  assert.deepEqual(readRawRuntimeState(dataDir).turnEndNotifications, {
-    ...legacy.turnEndNotifications, completions: storedReference,
-  });
-  db.exec(`
-    CREATE TRIGGER reject_notification_section_insert BEFORE INSERT ON runtime_state WHEN new.key <> 'main'
-    BEGIN SELECT RAISE(ABORT, 'notification section was rewritten'); END;
-    CREATE TRIGGER reject_notification_section_delete BEFORE DELETE ON runtime_state WHEN old.key <> 'main'
-    BEGIN SELECT RAISE(ABORT, 'notification section was replaced'); END;
-  `);
-  const updated = { ...legacy, sequence: 2, turnEndNotifications: {
-    ...legacy.turnEndNotifications, delivered: ["newly-delivered"],
-  } };
-  await store.save(updated);
-  assert.deepEqual(await readRuntimeState(dataDir), updated);
-  await store.close();
-  store = null;
-  store = new RuntimeStateStore({ dataDir });
-  assert.deepEqual((await store.load()).value, updated);
-  await store.save(updated);
-  await store.close();
-  store = null;
-  assert.deepEqual(readRawRuntimeState(dataDir).turnEndNotifications.pending, legacy.turnEndNotifications.pending);
-
-  db.exec("DROP TRIGGER reject_notification_section_insert; DROP TRIGGER reject_notification_section_delete;");
-  restoreInlineRuntimeNotifications(db);
-  assert.deepEqual(readRawRuntimeState(dataDir), updated);
-  assert.equal(db.prepare("SELECT count(*) AS total FROM runtime_state").get().total, 1);
-  store = new RuntimeStateStore({ dataDir });
-  assert.deepEqual((await store.load()).value, updated);
-  await store.save(updated);
-  assert.deepEqual(store.read(), updated);
-  await store.save({ ...updated, turnEndNotifications: { ...updated.turnEndNotifications, completions: [] } });
-  assert.deepEqual(store.read().turnEndNotifications.completions, []);
-  assert.equal(db.prepare("SELECT count(*) AS total FROM runtime_state").get().total, 1);
-});
-
-test("notification section and snapshot roll back together and can be saved again", async (context) => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-notification-atomic-"));
+test("runtime state skips an identical commit and honors another writer", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-repeat-"));
   const store = new RuntimeStateStore({ dataDir });
-  const db = new DatabaseSync(runtimeDatabasePath(dataDir));
-  context.after(async () => { await store.close(); db.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const old = { sequence: 1, turnEndNotifications: { completions: [{ turnId: "old" }] } };
-  const next = { sequence: 2, turnEndNotifications: { completions: [{ turnId: "new" }] } };
-  await store.save(old);
-  db.exec(`
-    CREATE TRIGGER reject_main_write BEFORE UPDATE ON runtime_state WHEN new.key = 'main'
-    BEGIN SELECT RAISE(ABORT, 'main write failed'); END
+  const other = new RuntimeStateStore({ dataDir });
+  const database = new DatabaseSync(runtimeDatabasePath(dataDir));
+  context.after(async () => {
+    await Promise.all([store.close(), other.close()]);
+    database.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const snapshot = {
+    sequence: 1,
+    turnEndNotifications: { completions: [{ turnId: "one", finalAnswer: "Привет 🦊" }] },
+  };
+  const otherSnapshot = { ...snapshot, sequence: 2 };
+  await store.save(snapshot);
+  await other.save(otherSnapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), otherSnapshot);
+  await store.save(snapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), snapshot);
+
+  database.exec(`
+    CREATE TRIGGER reject_snapshot_update BEFORE UPDATE ON runtime_state
+    BEGIN SELECT RAISE(FAIL, 'test snapshot update'); END;
   `);
-  await assert.rejects(store.save(next), /main write failed/u);
-  assert.deepEqual(store.read(), old);
-  db.exec("DROP TRIGGER reject_main_write");
-  await store.save(next);
-  assert.deepEqual(await readRuntimeState(dataDir), next);
-  const secondWriter = new RuntimeStateStore({ dataDir });
-  try { await secondWriter.save(old); }
-  finally { await secondWriter.close(); }
-  await store.save(next);
-  assert.deepEqual(await readRuntimeState(dataDir), next);
-  db.prepare("UPDATE runtime_state SET key = ? WHERE key <> 'main'").run(`${runtimeNotificationSectionKey}/wrong`);
-  assert.throws(() => store.read(), /belongs to another snapshot/u);
-  await store.save(next);
-  assert.deepEqual(store.read(), next);
+  await assert.rejects(store.save(otherSnapshot), /test snapshot update/u);
+  assert.deepEqual(readRawRuntimeState(dataDir), snapshot);
+  database.exec("DROP TRIGGER reject_snapshot_update");
+  await store.save(otherSnapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), otherSnapshot);
+  await store.save(snapshot);
+  let writtenCodeUnits;
+  const timing = {
+    sync: (_name, operation) => operation(),
+    writerPosted: () => value => { writtenCodeUnits = value.writtenCodeUnits; },
+  };
+  await store.save(structuredClone(snapshot), timing);
+  assert.equal(writtenCodeUnits, 0);
+  assert.deepEqual(await readRuntimeState(dataDir), snapshot);
 });
 
 test("corrupt runtime SQLite is preserved and replaced with a writable store", async (context) => {

@@ -2,12 +2,21 @@ import { parentPort, workerData } from "node:worker_threads";
 
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
-import { runtimeNotificationSectionPattern } from "./runtime-notification-state-section.mjs";
 
 const RETRY_TIMEOUT_MS = 5_000;
 const mutations = new AsyncSqliteMutationQueue();
 const database = openRuntimeDatabase(workerData.dataDir);
 database.exec("PRAGMA busy_timeout = 0;");
+
+const readDataVersion = database.prepare("PRAGMA data_version");
+const writeSnapshot = database.prepare(`
+  INSERT INTO runtime_state (key, value_json, updated_at)
+  VALUES ('main', ?, ?)
+  ON CONFLICT(key) DO UPDATE SET
+    value_json = excluded.value_json,
+    updated_at = excluded.updated_at
+`);
+let committedSnapshot;
 
 function inTransaction(operation) {
   let active = false;
@@ -28,41 +37,29 @@ function inTransaction(operation) {
   }
 }
 
-function writeNotificationSection(key, section, now) {
-  // The key identifies the exact encoded bytes, even after reopening or a
-  // different writer's commit. Existence need not read the overflow pages.
-  if (key && database.prepare("SELECT 1 FROM runtime_state WHERE key = ?").get(key)) return false;
-  const removed = database.prepare("DELETE FROM runtime_state WHERE key GLOB ?").run(runtimeNotificationSectionPattern);
-  if (key) database.prepare("INSERT INTO runtime_state VALUES (?, ?, ?)").run(key, section, now);
-  return Boolean(key || removed.changes);
-}
-
-async function saveState({ content, notificationSection, notificationKey }, timing) {
-  const now = new Date().toISOString();
-  let notificationSectionWritten = false;
-  await mutations.run(() => inTransaction(() => {
-    notificationSectionWritten = writeNotificationSection(notificationKey, notificationSection, now);
-    database.prepare(`
-      INSERT INTO runtime_state (key, value_json, updated_at)
-      VALUES ('main', ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        value_json = excluded.value_json,
-        updated_at = excluded.updated_at
-    `).run(content, now);
+async function saveState(content, timing) {
+  const result = await mutations.run(() => inTransaction(() => {
+    // Read under the writer lock so a save from another SQLite connection,
+    // including an older runtime, invalidates the last successful commit.
+    const dataVersion = readDataVersion.get().data_version;
+    if (committedSnapshot?.dataVersion === dataVersion && committedSnapshot.content === content) {
+      return { dataVersion, written: false };
+    }
+    writeSnapshot.run(content, new Date().toISOString());
+    return { dataVersion, written: true };
   }), {
     timeoutMs: RETRY_TIMEOUT_MS,
     ...(timing ? { onTiming: ({ queueWaitMs, persistenceMs, contentionWaitMs, attempts }) => {
       Object.assign(timing, { sqliteQueueMs: queueWaitMs, sqliteWorkMs: persistenceMs,
-        sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts,
-        submittedCodeUnits: content.length + (notificationSection?.length ?? 0),
-        writtenCodeUnits: content.length + (notificationSectionWritten ? notificationSection?.length ?? 0 : 0),
-        notificationSectionWritten });
+        sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts });
     } } : {}),
   });
+  committedSnapshot = { content, dataVersion: result.dataVersion };
+  if (timing) timing.writtenCodeUnits = result.written ? content.length : 0;
 }
 
 async function handle(message, timing) {
-  if (message.type === "save-state") return saveState(message.payload, timing);
+  if (message.type === "save-state") return saveState(message.payload.content, timing);
   if (message.type === "close") {
     database.close();
     return null;

@@ -15,7 +15,6 @@ import {
 import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import { DatabaseSync } from "node:sqlite";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { localWindowPanelLevel } from "../domain/local-window-panel-package.mjs";
@@ -27,18 +26,12 @@ import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
-import {
-  hasRuntimeNotificationSection, restoreInlineRuntimeNotifications,
-} from "../infrastructure/persistence/runtime-notification-state-section.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
-const supportsNotificationSection = manifest => manifest?.files?.some(file => (
-  file.path === "src/infrastructure/persistence/runtime-notification-state-section.mjs"
-)) === true;
 
 async function exists(target) {
   return access(target).then(() => true, () => false);
@@ -304,9 +297,6 @@ async function installPreparedRuntimeOwned({
       if (previousPointer.current !== releaseId && !supportsReferences) {
         await assertRuntimeRollbackDataCompatible(runtimeRoot);
       }
-      if (previousPointer.current !== releaseId && !supportsNotificationSection(targetManifest)) {
-        await prepareLegacyRuntimeNotifications(runtimeRoot, previousPointer.current, lease);
-      }
       await lease.assertOwned();
       await writePointer(layout.currentFile, pointer);
       await protectPointer(layout.currentFile);
@@ -493,10 +483,8 @@ async function rollbackRuntimeOwned(runtimeRoot, lease) {
   if (!previous) throw new Error("No previous runtime release is available");
   const releaseRoot = runtimeReleaseDirectory(runtimeRoot, previous);
   await access(releaseRoot);
-  const manifest = await optionalRuntimeManifest(releaseRoot);
-  const supportsReferences = manifestSupportsTerminalPayloadReferences(manifest);
+  const supportsReferences = await releaseSupportsTerminalPayloadReferences(releaseRoot);
   if (!supportsReferences) await assertRuntimeRollbackDataCompatible(runtimeRoot);
-  if (!supportsNotificationSection(manifest)) await prepareLegacyRuntimeNotifications(runtimeRoot, pointer.current, lease);
   const next = await guardTerminalPayloadRollbackPair(runtimeRoot, runtimeRollbackPointer({ pointer }), supportsReferences);
   await lease.assertOwned();
   await atomicJson(layout.currentFile, next);
@@ -516,14 +504,11 @@ export async function guardTerminalPayloadRollbackPair(runtimeRoot, pointer, cur
 }
 
 async function releaseSupportsTerminalPayloadReferences(releaseRoot) {
-  return manifestSupportsTerminalPayloadReferences(await optionalRuntimeManifest(releaseRoot));
-}
-
-function optionalRuntimeManifest(releaseRoot) {
-  return readRuntimeManifest(releaseRoot).then(result => result.manifest, error => {
+  const manifest = await readRuntimeManifest(releaseRoot).then(result => result.manifest, error => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
+  return manifestSupportsTerminalPayloadReferences(manifest);
 }
 
 function manifestSupportsTerminalPayloadReferences(manifest) {
@@ -545,31 +530,6 @@ async function assertRuntimeRollbackDataCompatible(runtimeRoot) {
     throw new Error("Stop the runtime before checking rollback storage compatibility");
   }
   await assertLegacyTerminalOutboxPayloads(databaseFile);
-}
-
-async function prepareLegacyRuntimeNotifications(runtimeRoot, currentRelease, lease) {
-  const dataDir = await configuredRuntimeDataDir(runtimeLayout(runtimeRoot));
-  const databaseFile = path.join(dataDir, "runtime.sqlite");
-  const currentSupportsSection = currentRelease &&
-    supportsNotificationSection(await optionalRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, currentRelease)));
-  const info = await lstat(databaseFile).catch(error => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (info && (!info.isFile() || info.isSymbolicLink())) throw new Error("Unsafe runtime state database");
-  if (!currentSupportsSection) {
-    if (!info) return;
-    const reader = new DatabaseSync(databaseFile, { readOnly: true });
-    try { if (!hasRuntimeNotificationSection(reader)) return; }
-    finally { reader.close(); }
-  }
-  const running = await runtimeStatus({ runtimeRoot, requireProcessEvidence: true, dataDir });
-  if (running.running) throw new Error("Stop the runtime before restoring legacy notification storage");
-  if (!info) return;
-  await lease.assertOwned();
-  const writer = new DatabaseSync(databaseFile);
-  try { restoreInlineRuntimeNotifications(writer); }
-  finally { writer.close(); }
 }
 
 export async function runtimeStatus({

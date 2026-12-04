@@ -212,10 +212,10 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
-When a runtime snapshot contains an unchanged completion section, keep that
-section out of repeated SQLite writes. Verify that a failed main-row write
-rolls back both parts, a reopened reader restores both, and the stopped
-installation owner restores the inline layout before selecting an older reader.
+Skip rewriting a byte-identical runtime snapshot only while its last commit is
+current. Check intervening writes through a separate SQLite connection. Keep
+completion records inline for older installers and verify the older package with
+its own installer and reader, including a save followed by reopening.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

@@ -9,9 +9,6 @@ import { Worker } from "node:worker_threads";
 import { readJsonWithBackup } from "./state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import {
-  encodeRuntimeSnapshot, readRuntimeSnapshotRow, restoreRuntimeNotificationSection,
-} from "./runtime-notification-state-section.mjs";
-import {
   MessageCommandLedgerStore,
   overlayMessageCommandLedgerSync,
 } from "./message-command-ledger-store.mjs";
@@ -142,9 +139,8 @@ function mergeDeferredIntake(value, rows) {
 }
 
 function readMergedRuntimeState(database) {
-  const row = readRuntimeSnapshotRow(database);
   return mergeDeferredIntake(
-    restoreRuntimeNotificationSection(parseStateRow(row), row),
+    parseStateRow(database.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'").get()),
     readDeferredIntakeRows(database),
   );
 }
@@ -294,7 +290,6 @@ async function archiveLegacyFiles(dataDir, files, label) {
 }
 
 export class RuntimeStateStore {
-  #notificationEncoding;
   #database;
   #messageCommands;
   #snapshotWrites = new AsyncSqliteMutationQueue();
@@ -376,20 +371,15 @@ export class RuntimeStateStore {
 
   save(value, timing = null) {
     const sync = (phase, operation) => timing ? timing.sync(phase, operation) : operation();
-    let encoded;
+    let content;
     return this.#snapshotWrites.run(() => {
-      if (encoded === undefined) {
+      if (content === undefined) {
         sync("ledger", () => this.#messageCommands.projectSnapshot(value, timing?.ledger));
         const compacted = sync("compaction", () => this.#messageCommands.withoutOwnedProjections(value));
-        encoded = sync("serialization", () => encodeRuntimeSnapshot(compacted, this.#notificationEncoding));
-        const { notificationSection, notificationKey } = encoded;
-        this.#notificationEncoding = { notificationSection, notificationKey };
+        content = sync("serialization", () => JSON.stringify(compacted));
+        if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
       }
-      const { content, notificationSection } = encoded;
-      if (timing && typeof content === "string") {
-        timing.serializedCodeUnits = content.length + (notificationSection?.length ?? 0);
-      }
-      return this.#writer.request("save-state", encoded, timing);
+      return this.#writer.request("save-state", { content }, timing);
     }, { timeoutMs: 5_000 });
   }
 
