@@ -247,13 +247,30 @@ const confirmedReadCursorByThread = new Map();
 const readMarker = window.AgentHubReadMarker;
 const answerNoticesEnabled = !telegramInitData && !window.AgentHubAndroid;
 const permissionRow = document.querySelector("[data-answer-notification-setting]");
-const permissionButton = permissionRow?.querySelector("button");
+const permissionButton = permissionRow?.querySelector("[data-answer-notification-permission]");
+const permissionBlocked = permissionRow?.querySelector("[data-answer-notification-blocked]");
 const notifications = window.Notification;
-function syncAnswerPermission() {
-  if (!permissionRow) return;
-  permissionRow.hidden = !answerNoticesEnabled || Boolean(vscode) || !notifications || notifications.permission === "granted";
-  permissionButton.disabled = notifications?.permission === "denied";
-  permissionButton.textContent = permissionButton.disabled ? "Заблокировано браузером" : "Разрешить";
+if (permissionButton && permissionBlocked && answerNoticesEnabled && !vscode
+  && typeof notifications?.requestPermission === "function") {
+  const syncAnswerPermission = () => {
+    const denied = notifications.permission === "denied";
+    permissionRow.hidden = notifications.permission === "granted";
+    permissionButton.hidden = denied;
+    permissionBlocked.hidden = !denied;
+  };
+  syncAnswerPermission();
+  window.addEventListener("focus", syncAnswerPermission);
+  document.addEventListener("visibilitychange", syncAnswerPermission);
+  permissionButton.addEventListener("click", async () => {
+    if (notifications.permission !== "default") return syncAnswerPermission();
+    permissionButton.disabled = true;
+    try { await notifications.requestPermission(); }
+    catch { agentHub.toast("Браузер не разрешил уведомления"); }
+    finally {
+      permissionButton.disabled = false;
+      syncAnswerPermission();
+    }
+  });
 }
 const noticePreferences = window.AgentHubAnswerNotifications.preferences();
 const noticeSection = document.querySelector("[data-notice-section]");
@@ -276,7 +293,6 @@ function renderNoticeSettings() {
   renderNoticeVolume(settings.volume);
 }
 renderNoticeSettings();
-syncAnswerPermission();
 noticeSection.addEventListener("change", ({ target }) => {
   if (!target.dataset.noticeSwitch) return;
   noticePreferences.update(target.dataset.noticeSwitch, target.checked);
@@ -291,11 +307,6 @@ window.addEventListener("storage", event => {
     noticePreferences.reload();
     renderNoticeSettings();
   }
-});
-permissionButton?.addEventListener("click", async () => {
-  try { await notifications.requestPermission(); }
-  catch { agentHub.toast("Браузер не разрешил уведомления"); }
-  syncAnswerPermission();
 });
 const chimeAttempts = new WeakMap();
 async function playAnswerSound(kind, settings) {

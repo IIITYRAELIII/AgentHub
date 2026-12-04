@@ -1234,6 +1234,46 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
             self.assertEqual(json.loads(output.read_text())["hub"], [])
             self.assertTrue(proof["outsideAllJobs"])
 
+    @unittest.skipUnless(shutil.which("node"), "Node process fixture")
+    def test_detached_worker_preserves_codex_home_for_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            home = root / "custom codex home"
+            home.mkdir()
+            (home / "saved-thread.jsonl").write_text("existing thread", encoding="utf-8")
+            output = root / "replacement.txt"
+            node_script = (
+                "const fs = require('node:fs'); const path = require('node:path');"
+                "if (process.env.AGENT_HUB_RUNTIME_ROOT || process.env.OPENAI_API_KEY) process.exit(1);"
+                "const home = process.env.CODEX_HOME;"
+                "fs.writeFileSync(process.argv[1], fs.readFileSync(path.join(home, 'saved-thread.jsonl')));"
+            )
+            worker = root / "worker.py"
+            worker.write_text(
+                "import runpy, subprocess\n"
+                f"installer = runpy.run_path({str(SOURCE)!r})\n"
+                f"subprocess.run({[shutil.which('node'), '-e', node_script, str(output)]!r}, "
+                "env=installer['clean_installer_environment'](), check=True)\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"CODEX_HOME": str(home), "AGENT_HUB_RUNTIME_ROOT": "excluded",
+                                         "OPENAI_API_KEY": "excluded"}):
+                environment = installer.clean_installer_environment()
+            proof = installer.independent_worker([sys.executable, str(worker)], root, environment)
+            c, w, kernel = installer.native_api()
+            kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+            kernel.GetExitCodeProcess.restype = w.BOOL
+            handle = kernel.OpenProcess(0x1000 | 0x100000, False, proof["pid"])
+            if handle:
+                try:
+                    self.assertEqual(kernel.WaitForSingleObject(handle, 10000), 0)
+                    exit_code = w.DWORD()
+                    self.assertTrue(kernel.GetExitCodeProcess(handle, c.byref(exit_code)))
+                    self.assertEqual(exit_code.value, 0)
+                finally:
+                    kernel.CloseHandle(handle)
+            self.assertEqual(output.read_text(encoding="utf-8"), "existing thread")
+
     def test_worker_without_logon_environment_protects_backup_with_its_native_account(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
