@@ -93,3 +93,64 @@ test("large Workspace opens DashBot and counts only visible Stream effects witho
       assert.deepEqual(errors, []);
     } finally { await browser.close(); }
   });
+
+test("Workspace history fallback keeps one trace when the unread turn is missing",
+  { timeout: 30_000 }, async (t) => {
+    const browser = await launchBrowser();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(7_500);
+    const initial = snapshot();
+    const task = { ...initial.tasks[0], streamId: "dashbot", threadId: "dashbot-thread",
+      workspaceId: "other", workspaceName: "Other", streamName: "DashBot",
+      streamDisplayName: "DashBot", selected: false, unread: true };
+    const finalFor = turnId => ({ provider: "codex", threadId: task.threadId, turnId, revision: 1,
+      completedAt: new Date().toISOString() });
+    task.latestFinal = finalFor("latest");
+    task.readyAnswers = [finalFor("missing"), task.latestFinal];
+    initial.tasks.push(task);
+    initial.workspaces.push({ id: "other", name: "Other", kind: "project", streams: [
+      { id: task.streamId, name: "DashBot", ordinal: 1, threads: [{ id: task.threadId }] },
+    ] });
+    const fixtureHistory = { streamId: task.streamId, provider: task.provider, threadId: task.threadId,
+      start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "dashbot-current",
+      items: [{ id: "latest", completed: true, terminalRevision: 1, messages: [
+        { role: "agent", itemId: "latest-answer", phase: "final", text: "DashBot fallback answer" },
+      ] }] };
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, fixtureHistory });
+    const exactOpens = [];
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const request = route.request().postDataJSON();
+      if (request.action !== "open-turn" || request.params.streamId !== task.streamId) return route.fallback();
+      exactOpens.push(request.params);
+      return route.fulfill({ status: 400, json: { ok: false, error: "Ход не найден в журнале" } });
+    });
+    await page.evaluate(() => {
+      window.__workspaceEvents = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__workspaceEvents.push(...events));
+    });
+    const fallbackRequest = page.waitForRequest(request => {
+      if (new URL(request.url()).pathname !== "/api/control") return false;
+      const control = request.postDataJSON();
+      return control?.action === "open-task" && control.params?.streamId === task.streamId;
+    });
+    await page.locator('[data-workspace-select="other"]').click();
+    const fallback = (await fallbackRequest).postDataJSON().params;
+    await page.getByText("DashBot fallback answer").waitFor();
+    await page.waitForFunction(() => window.__workspaceEvents.some(span =>
+      span.metadata?.action === "workspace-open" && span.outcome === "succeeded"));
+    const id = await page.evaluate(() => window.__workspaceEvents.find(span =>
+      span.metadata?.action === "workspace-open" && span.outcome === "succeeded").commandId);
+    assert.deepEqual(exactOpens.map(open => [open.turnId, open.clientTraceId]), [["missing", id]]);
+    assert.equal(fallback.clientTraceId, id);
+    await page.waitForFunction(id => {
+      const actions = window.__workspaceEvents.filter(span => span.commandId === id && span.outcome === "succeeded")
+        .map(span => span.metadata?.action);
+      return ["workspace-route", "stream-shell-paint", "history-page-paint"].every(action => actions.includes(action));
+    }, id, { timeout: 7_500 });
+    assert.equal(new URL(page.url()).hash, "#/chat/stream/dashbot");
+    assert.deepEqual(errors.filter(error =>
+      error !== "Failed to load resource: the server responded with a status of 400 (Bad Request)"), []);
+    t.diagnostic(JSON.stringify({ traceId: id, exactOpenId: exactOpens[0].clientTraceId,
+      fallbackId: fallback.clientTraceId, workspaceRoute: true, shellPaint: true, historyPaint: true }));
+  });

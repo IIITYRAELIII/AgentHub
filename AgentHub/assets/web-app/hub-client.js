@@ -3698,7 +3698,7 @@ function applyOpened(result, {
         ...(history.streamId ? { streamId: history.streamId } : {}),
         provider: history.provider,
         threadId: history.threadId,
-      });
+      }, { traceId: commandTrace.objectId(result) });
     }
     if (!skipSnapshot) void refresh();
     return;
@@ -4086,11 +4086,17 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
     && (!focusedHistoryWindowByTask.has(id) || saved);
   const traceId = selectionTraceId || commandTrace.newId();
   const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
+  const tracedIdentity = { ...identity, clientTraceId: traceId };
+  const openHistory = () => control("open-task", taskOpenParams(tracedIdentity, { limit: 30 }));
+  let routeTraced = false;
+  const traceSelectionRoute = () => {
+    if (!selectionTraceId || routeTraced) return;
+    routeTraced = true;
+    commandTrace.record("ui-navigation", "workspace-route", performance.now() - started, traceId, identity);
+  };
   const replaceSelectionRoute = () => {
     replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
-    if (selectionTraceId) {
-      commandTrace.record("ui-navigation", "workspace-route", performance.now() - started, traceId, identity);
-    }
+    traceSelectionRoute();
   };
   selectionTail = runNavigation(
     identity,
@@ -4098,27 +4104,27 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
       if (priority && (retained || readMarker.finalIdentity(priority) !== readMarker.finalIdentity(task?.latestFinal))
         && !(retained && displayedFinalAcknowledgement({
         messages: displayedHistory(id), final: priority, selectedTaskId: id, taskId: id,
-      }))) return loadPriorityTurn(identity, priority);
+      }))) return loadPriorityTurn(tracedIdentity, priority);
       if (saved?.anchor.id && !saved.pinned && !displayedHistory(id).some(message => message.id === saved.anchor.id)) {
         const fallback = unreadAnswerQueue(task)?.[0];
         if (!Number.isSafeInteger(saved.historyOrder)) {
           if (saved.turnId) {
-            const opened = await loadAddressedTurn({ ...identity, taskThreadId: identity.threadId,
+            const opened = await loadAddressedTurn({ ...tracedIdentity, taskThreadId: identity.threadId,
               turnThreadId: identity.threadId, turnId: saved.turnId });
             if (opened.focusedTurn && focusedHistoryMessages(opened.focusedTurn).some(m => m.id === saved.anchor.id)) {
               return Object.assign(opened, { restoreTurnPosition: true });
             }
           }
-          if (fallback) return { ...await loadPriorityTurn(identity, fallback), fallbackAnswer: fallback };
-          return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
+          if (fallback) return Object.assign(await loadPriorityTurn(tracedIdentity, fallback), { fallbackAnswer: fallback });
+          return Object.assign(await openHistory(), { missingTurn: true });
         }
         const [opened, around] = await Promise.all([
-          control("open-task", taskOpenParams(identity, { limit: 30 })),
-          control("task-history", { ...identity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20 }),
+          openHistory(),
+          control("task-history", { ...tracedIdentity, before: Math.floor(saved.historyOrder / 1000) + 1, limit: 20 }),
         ]);
         const aroundMessages = historyMessages(verifiedTaskHistory(around, identity));
         if (!aroundMessages.some(m => m.id === saved.anchor.id) && fallback) {
-          return { ...await loadPriorityTurn(identity, fallback), fallbackAnswer: fallback };
+          return Object.assign(await loadPriorityTurn(tracedIdentity, fallback), { fallbackAnswer: fallback });
         }
         return Object.assign(opened, { aroundMessages });
       }
@@ -4224,7 +4230,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
         // after the ordered selection, since open-turn also selects a Stream.
         if (stillOpeningPriority()) {
           if (!answerTarget(displayedHistory(id), openingPriority)) {
-            const opened = await loadPriorityTurn({ ...identity, clientTraceId: traceId }, openingPriority);
+            const opened = await loadPriorityTurn(tracedIdentity, openingPriority);
             if (stillOpeningPriority() && (opened.missingTurn || opened.focusedTurn?.turnId === openingPriority.turnId)) {
               return Object.assign(opened, { openingPriority });
             }
@@ -4234,6 +4240,8 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
       return { retainedHistory: true, openedEarly: true, history: history.value, snapshot: selection.value, selectionStateHandled };
     },
     (result) => {
+      const traceAsyncOpen = selectionTraceId && !routeTraced && result.history;
+      const previousPage = traceAsyncOpen ? historyPageByTask.get(id) : null;
       if (result.retainedHistory) {
         if (!result.selectionStateHandled) {
           if (result.snapshot?.snapshotDeferred === true) void refresh();
@@ -4260,7 +4268,24 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
       else applyOpened(result);
       pendingSelectionId = "";
       const route = window.AgentHubNavigationTabs.resolvedChatRoute(result, identity);
-      if (route.hash) replaceRoute(route.hash);
+      if (route.hash) {
+        replaceRoute(route.hash);
+        traceSelectionRoute();
+      }
+      if (traceAsyncOpen) {
+        const generation = navigationIntents.capture();
+        const canPaint = () => navigationIntents.current(generation) && selectedTaskId === id
+          && sameIdentity(taskIdentity(id), identity) && !document.hidden
+          && document.documentElement.dataset.view === "chat";
+        commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null, canPaint);
+        const page = historyPageByTask.get(id);
+        if (page && page !== previousPage) {
+          commandTrace.afterPaint("ui-render", "history-page-paint", started, traceId,
+            { ...identity, trigger: result.missingTurn ? "missing-turn-fallback" : "addressed-page",
+              count: historyWindowByTask.get(id)?.length ?? 0 }, null,
+            () => canPaint() && historyPageByTask.get(id) === page);
+        }
+      }
     },
   ).finally(() => {
     if (pendingSelectionId === id) pendingSelectionId = "";
@@ -4270,11 +4295,12 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
 
 agentHub.on("task:select", selectChatTask);
 
-async function settleOpenedTaskHistory(id, identity, { preserveScroll = false } = {}) {
+async function settleOpenedTaskHistory(id, identity, { preserveScroll = false, traceId } = {}) {
   await enqueueTaskHistoryLoad(id, identity, {
     refreshSource: true,
     onlyWhenSelected: true,
     preserveScroll,
+    traceId,
   });
 }
 
@@ -6718,13 +6744,14 @@ agentHub.on("context:compact", () => runAction(async () => {
   applySnapshot(await control("snapshot"));
 }));
 async function loadAddressedTurn(params) {
+  const clientTraceId = params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
   try {
-    return await control("open-turn", { ...params, limit: 20 });
+    return await control("open-turn", { ...params, limit: 20, clientTraceId });
   } catch (error) {
     if (!String(error.message).includes("Ход не найден в журнале")) throw error;
     const identity = { provider: params.provider, threadId: params.taskThreadId,
       ...(params.streamId ? { streamId: params.streamId } : {}) };
-    return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30 })), { missingTurn: true });
+    return Object.assign(await control("open-task", taskOpenParams(identity, { limit: 30, clientTraceId })), { missingTurn: true });
   }
 }
 
