@@ -2278,22 +2278,29 @@ export class WorkspaceCatalogStore {
   assignCatalogEntries(entries, { source = "discovered" } = {}) {
     return this.#transaction(() => {
       const background = this.backgroundVisibility();
+      const readBinding = this.#database.prepare(`
+        SELECT ${THREAD_RESOLUTION_COLUMNS}, s.archived_at_ms AS stream_archived_at_ms,
+          w.archived_at_ms AS workspace_archived_at_ms
+        FROM hub_threads t
+        JOIN hub_streams s ON s.id = t.stream_id
+        JOIN hub_workspaces w ON w.id = s.workspace_id
+        WHERE t.provider = ? AND t.provider_thread_id = ?
+      `);
       return (Array.isArray(entries) ? entries : []).map((entry) => {
         const identity = normalizedThreadIdentity(entry);
-        const boundThread = this.thread(identity);
-        const boundStream = boundThread ? this.stream(boundThread.streamId) : null;
-        if (boundStream?.archivedAtMs != null
-          || (boundStream && this.workspace(boundStream.workspaceId)?.archivedAtMs != null)) return null;
-        let resolved = this.resolveThread(identity);
+        const row = readBinding.get(identity.provider, identity.threadId);
+        if (row?.stream_archived_at_ms != null || row?.workspace_archived_at_ms != null) return null;
+        let resolved = resolvedThreadFromRow(row);
         if (background.thread(entry) || (resolved && background.thread(resolved))) {
           // A provider marker alone cannot create a public Stream. Only the
           // classifier's durable binding can put a quiet entry in Other.
           return resolved && background.stream(resolved.streamId)
-            ? { ...resolved, projectName: entry.projectName, title: "", model: null, updatedAtMs: 0, running: false }
+            ? { ...resolved, ...identity, projectRoot: resolved.thread.projectRoot,
+              projectName: entry.projectName, title: "", model: null, updatedAtMs: 0, running: false }
             : null;
         }
-        const experiments = this.ensureExperiments();
         if (!resolved) {
+          const experiments = this.ensureExperiments();
           // Only an explicit Hub action may create or select a user Workspace.
           // Provider-discovered Threads have no trustworthy placement metadata.
           const stream = this.createStream({ workspaceId: experiments.id });
