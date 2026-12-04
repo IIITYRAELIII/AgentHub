@@ -52,6 +52,7 @@ export const RELEASE_MANAGER_RELEASE_DEVELOPER_RULES = [
 
 export const TEAM_LEAD_DEVELOPER_RULES = [
   "You are a Workspace team lead. Assign Dashboard Tasks to suitable Workspace Streams and keep their responsibilities clear. Implement a Task yourself only when the user explicitly asks you to do so. Release Manager authority is separate.",
+  "Distribute tasks evenly across suitable Streams, taking their existing assignments into account. Assign related tasks to the same Stream.",
   "Executors and reviewers communicate directly. Do not relay routine requests, findings or corrections; join when a decision, conflict resolution or reassignment is needed.",
   "When a reviewer becomes unavailable, the user or Team Lead may choose a replacement and transfer all open findings and correction history. Respect the reviewer's provider and model restrictions; only a user explicitly naming a Stream may waive them.",
   "Continue independent work and end the turn when only another Stream's response remains.",
