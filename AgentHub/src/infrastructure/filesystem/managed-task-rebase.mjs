@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 
+import { TaskRebaseRejectedError } from "../../domain/task-git-reference.mjs";
 import { assertPlainIsolationPath } from "./preparation-git-isolation.mjs";
 import { projectTaskSource } from "./task-source-projection.mjs";
 
@@ -10,6 +11,7 @@ const mainRef = "refs/heads/main";
 const identity = "Agent Hub <agent-hub@local.invalid> 946684800 +0000";
 const cleanStatus = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"];
 const recordPrefix = "refs/agent-hub/task-rebases/";
+const operationMarkers = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-merge", "rebase-apply"];
 
 export function taskRebaseRefPrefix(taskId, repositoryKey) {
   return recordPrefix + taskId + "/" + repositoryKey + "/";
@@ -195,8 +197,18 @@ async function issueResolution(conflict, git, gitConflict, conflictRoot) {
   const existing = await git(["worktree", "list", "--porcelain", "-z"], { rawOutput: true });
   const listed = String(existing).split("\0").some(field => field.startsWith("worktree ")
     && path.relative(field.slice("worktree ".length), conflictRoot) === "");
-  if (!listed) await git(["worktree", "add", "--detach", "--", conflictRoot, conflict.leftInput]);
+  // Avoid the Windows Git child checkout that inherits an absolute GIT_DIR.
+  if (!listed) await git(["worktree", "add", "--detach", "--no-checkout", "--", conflictRoot, conflict.leftInput]);
   if (await resolve(gitConflict, "HEAD") !== conflict.leftInput) throw new Error("Managed rebase checkout HEAD changed");
+  const index = await gitConflict(["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+  const exists = await lstat(index).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!exists) {
+    if ((await readdir(conflictRoot)).some(name => name !== ".git")) throw new Error("Uninitialized rebase checkout contains files");
+    await gitConflict(["read-tree", "-m", "-u", conflict.leftInput]);
+  }
   const merge = await gitConflict(["rev-parse", "-q", "--verify", "MERGE_HEAD"], { acceptableExitCodes: [1] });
   if (merge && merge !== conflict.rightInput) throw new Error("Managed rebase checkout has a different merge");
   if (!merge) {
@@ -230,11 +242,51 @@ function outcome(state, conflictRoot) {
     previousHead: state.source, previousBase: state.previousBase,
     baseCommit: state.base, projectedBase: state.projected,
     ...(state.result ? { headCommit: state.result } : {}),
+    ...(state.blockingPath && !state.status ? { blockingPath: state.blockingPath } : {}),
     ...(state.conflict && !state.status ? { conflictRoot: conflictRoot(state.conflict), conflicts: state.conflict.files } : {}),
   };
 }
 
+async function ignoredCollision(gitTask, before, after) {
+  const paths = args => gitTask(args, { rawOutput: true }).then(raw => {
+    const text = String(raw);
+    if (!Buffer.from(text).equals(raw)) throw new Error("Task worktree paths are not UTF-8");
+    return text.split("\0").filter(Boolean);
+  });
+  const targets = await paths(["diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", before, after, "--"]);
+  if (!targets.length) return null;
+  const ignored = await paths(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]);
+  if (!ignored.length) return null;
+  const ignoreCase = await gitTask(["config", "--bool", "core.ignorecase"], { acceptableExitCodes: [1] }) === "true";
+  const pathKey = name => ignoreCase ? name.toLowerCase() : name;
+  const ancestors = name => {
+    const parents = [];
+    for (let slash = name.lastIndexOf("/"); slash > 0; slash = name.lastIndexOf("/", slash - 1)) {
+      parents.push(name.slice(0, slash));
+    }
+    return parents;
+  };
+  const destinations = new Set(targets.map(pathKey));
+  const directories = new Set([...destinations].flatMap(ancestors));
+  return ignored.find(file => {
+    const name = pathKey(file);
+    return destinations.has(name) || directories.has(name) || ancestors(name).some(parent => destinations.has(parent));
+  }) ?? null;
+}
+
+async function assertNoGitOperation(gitTask) {
+  const gitDir = await gitTask(["rev-parse", "--absolute-git-dir"]);
+  for (const marker of operationMarkers) {
+    const active = await lstat(path.join(gitDir, marker)).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (active) throw new TaskRebaseRejectedError("В рабочей копии задачи уже выполняется операция Git: " + marker);
+  }
+}
+
 async function restoreMaterialization(state, { git, gitTask, branch }) {
+  await assertNoGitOperation(gitTask);
   if (await gitTask(["symbolic-ref", "--quiet", "HEAD"]) !== branch || await resolve(gitTask, "HEAD") !== state.source) {
     throw new Error("Task HEAD changed during rebase materialization; staged files were preserved");
   }
@@ -243,6 +295,9 @@ async function restoreMaterialization(state, { git, gitTask, branch }) {
   if (current !== await git(["rev-parse", state.result + "^{tree}"])
       || await gitTask(["diff-files", "--name-only", "-z"])) {
     throw new Error("Task worktree has new edits; staged files were preserved");
+  }
+  if (await ignoredCollision(gitTask, state.result, state.source)) {
+    throw new Error("Task worktree has new ignored files; staged files were preserved");
   }
   await gitTask(["read-tree", "-m", "-u", state.result, state.source]);
 }
@@ -265,6 +320,7 @@ export async function runManagedTaskRebase({
   if (!state) {
     if (action !== "start") throw new Error("Original managed rebase record is unavailable");
     await assertCurrent();
+    await assertNoGitOperation(gitTask);
     const source = await resolve(gitTask, "HEAD");
     const claimBase = await resolve(git, baseRef);
     const publication = await readPublishedMain();
@@ -280,12 +336,19 @@ export async function runManagedTaskRebase({
     await mkdir(root, { recursive: true });
     await save(root, state, lease);
   }
-  if (state.status === "succeeded" || state.status === "cancelled") return outcome(state, conflictRoot);
-  if (state.result && await optionalRef(git, completedRef) === state.result) {
-    state.status = "succeeded";
-    await save(root, state, lease);
+  if (state.status === "cancelled") return outcome(state, conflictRoot);
+  const committed = await optionalRef(git, completedRef);
+  if (committed) {
+    if (state.result !== committed || await resolve(git, completedRef) !== state.result
+        || await resolve(git, prefix + "results/" + state.result) !== state.base
+        || await resolve(git, backupRef) !== state.source) throw new Error("Committed managed rebase evidence changed");
+    if (state.status !== "succeeded") {
+      state.status = "succeeded";
+      await save(root, state, lease);
+    }
     return outcome(state, conflictRoot);
   }
+  if (state.status === "succeeded") throw new Error("Committed managed rebase receipt ref is missing");
   if (action === "read") return outcome(state, conflictRoot);
   if (action === "cancel") {
     if (state.materializing) await restoreMaterialization(state, { git, gitTask, branch });
@@ -296,10 +359,11 @@ export async function runManagedTaskRebase({
 
   const assertInputs = async () => {
     await assertCurrent();
+    await assertNoGitOperation(gitTask);
     if (JSON.stringify(await readPublishedMain()) !== JSON.stringify(state.publication)
         || await resolve(git, baseRef) !== state.claimBase
         || await gitTask(["symbolic-ref", "--quiet", "HEAD"]) !== branch
-        || await resolve(gitTask, "HEAD") !== state.source) throw new Error("Task HEAD or published main changed during rebase");
+        || await resolve(gitTask, "HEAD") !== state.source) throw new TaskRebaseRejectedError("Task HEAD or published main changed during rebase");
   };
   await assertInputs();
   const backup = await optionalRef(git, backupRef);
@@ -320,16 +384,26 @@ export async function runManagedTaskRebase({
     const status = await gitTask(cleanStatus);
     if (!state.materializing && status) {
       state.worktreeDirty = true;
+      state.blockingPath = null;
       await save(root, state, lease);
       return outcome(state, conflictRoot);
     }
     const newTree = await git(["rev-parse", state.result + "^{tree}"]);
-    if (!state.materializing) {
-      state.materializing = true;
-      await save(root, state, lease);
-    }
     if (await gitTask(["write-tree"]) !== newTree) {
       if (status) throw new Error("Task worktree has changed since rebase materialization");
+      const collision = await ignoredCollision(gitTask, state.source, state.result);
+      if (collision) {
+        state.worktreeDirty = true;
+        state.blockingPath = collision;
+        state.materializing = false;
+        await save(root, state, lease);
+        return outcome(state, conflictRoot);
+      }
+      if (!state.materializing) {
+        state.materializing = true;
+        await save(root, state, lease);
+      }
+      await assertNoGitOperation(gitTask);
       await gitTask(["read-tree", "-m", "-u", state.source, state.result]);
     }
     if (await gitTask(["write-tree"]) !== newTree || await gitTask(["diff-files", "--name-only", "-z"])) {

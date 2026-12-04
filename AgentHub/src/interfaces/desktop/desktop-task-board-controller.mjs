@@ -48,6 +48,11 @@ export class DesktopTaskBoardController {
     ) };
     const operation = operationRequestId
       ? this.hubMcpService.readDesktopTaskOperation({ id }, operationRequestId, argumentsHash) : null;
+    return operation?.then ? operation.then(receipt => this.#readCardWithReceipt(id, receipt, context))
+      : this.#readCardWithReceipt(id, operation, context);
+  }
+
+  #readCardWithReceipt(id, operation, context) {
     const timing = context?.boardTiming;
     const readCard = () => timing
       ? timing.sync("task-card-read", () => this.taskBoard.card(id)) : this.taskBoard.card(id);

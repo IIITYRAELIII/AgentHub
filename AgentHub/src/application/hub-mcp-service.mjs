@@ -11,7 +11,7 @@ import { boundedMcpText, canonicalMcpValue, mcpArgumentsHash } from "../domain/m
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
 import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
-import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
+import { normalizedInitialNativeTest, TaskRebaseRejectedError } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
 import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
@@ -60,6 +60,7 @@ function completionReceiptOwner(receipt, ownerId) {
 
 function definiteMcpMutationFailure(error) {
   return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
+    || error instanceof TaskRebaseRejectedError
     || error instanceof TaskIntegrationConflictError || error instanceof TaskAwaitIntegrationError
     || error instanceof TaskDependencyPendingError || error instanceof TaskWithdrawalDependencyError
     || error instanceof TaskLifecycleBeginRejectedError || error instanceof TaskWithdrawalBusyError
@@ -1105,9 +1106,49 @@ export class HubMcpService {
   }
 
   readDesktopTaskOperation(task, operationId, expectedHash) {
-    return this.#taskOperationReadback({ actorKind: "authenticated-user" }, {
+    const actor = { actorKind: "authenticated-user" };
+    const args = {
       operation_request_id: operationId, expected_arguments_hash: expectedHash, task_id: task.id,
-    });
+    };
+    const receipt = this.#taskOperationReadback(actor, args);
+    if (receipt.taskOperation?.toolName !== "hub_task_rebase" || receipt.taskOperation.status !== "unknown") return receipt;
+    return this.#recoverRebaseReceipt(operationId).then(() => this.#taskOperationReadback(actor, args));
+  }
+
+  async #recoverRebaseReceipt(requestId) {
+    const receipt = this.workspaceCatalog.mcpOperation(requestId);
+    const args = receipt?.taskExecution?.arguments;
+    if (receipt?.status !== "unknown" || receipt.toolName !== "hub_task_rebase"
+        || !args || argumentsHash(args) !== receipt.argumentsHash || this.#pendingMutations.has(requestId)) return null;
+    const rootId = args.action === "start" ? requestId : args.operation_request_id;
+    if (!rootId || !["start", "continue", "cancel"].includes(args.action)) return null;
+    const original = this.workspaceCatalog.mcpOperation(rootId);
+    const initial = original?.taskExecution?.arguments;
+    if (original?.toolName !== "hub_task_rebase" || initial?.action !== "start" || initial.request_id !== rootId
+        || initial.task_id !== args.task_id || initial.expected_task_revision !== args.expected_task_revision
+        || original.taskExecution.taskWorkspaceId !== receipt.taskExecution.taskWorkspaceId
+        || argumentsHash(initial) !== original.argumentsHash
+        || (rootId !== requestId && args.expected_arguments_hash !== original.argumentsHash)) return null;
+    let result;
+    try {
+      result = await this.taskLifecycle.rebaseOnMain({ taskId: args.task_id, taskRevision: args.expected_task_revision,
+        operationRequestId: rootId, action: "read" });
+    } catch { return null; }
+    if (!["succeeded", "cancelled"].includes(result.status)) return null;
+    const recovered = { id: args.task_id, taskRebase: { ...result, argumentsHash: original.argumentsHash,
+      taskRevision: args.expected_task_revision } };
+    try {
+      return (await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
+        workspaceId: receipt.workspaceId, toolName: receipt.toolName, result: recovered,
+        reconciliation: { kind: "managed-task-rebase-readback-v1", originalRequestId: rootId,
+          argumentsHash: receipt.argumentsHash, status: result.status,
+          headCommit: result.headCommit ?? null, baseCommit: result.baseCommit },
+      })).result;
+    } catch (error) {
+      const current = this.workspaceCatalog.mcpOperation(requestId);
+      if (current?.status === "succeeded" && current.argumentsHash === receipt.argumentsHash) return current.result;
+      throw error;
+    }
   }
 
   rebaseDesktopTask(params, context) {
@@ -1213,6 +1254,7 @@ export class HubMcpService {
         || toolName === TASK_COMPLETE_BATCH
         || this.#reconciliationContinuation(toolName, args, existing) || custodyContinuation;
       if (!cleanupRecovery && (!continuation || existing.status !== "unknown" || this.#pendingMutations.has(requestId))) {
+        if (existing.status === "unknown" && toolName === "hub_task_rebase") await this.#recoverRebaseReceipt(requestId);
         return this.#taskOperationReadback(context, { operation_request_id: requestId, expected_arguments_hash: argumentsHash(args) });
       }
     }
@@ -1348,7 +1390,11 @@ export class HubMcpService {
     if (name === "hub_task_operation_get") {
       const actor = this.#authorize(args.context_token);
       if (args.archive_preview_page) return { archivePreviewPage: this.#archivePreviewPage(actor, args, args.archive_preview_page) };
-      const receipt = this.#taskOperationReadback(actor, args);
+      let receipt = this.#taskOperationReadback(actor, args);
+      if (receipt.taskOperation?.toolName === "hub_task_rebase" && receipt.taskOperation.status === "unknown") {
+        await this.#recoverRebaseReceipt(receipt.taskOperation.requestId);
+        receipt = this.#taskOperationReadback(actor, args);
+      }
       return { ...receipt, result: withArchiveCleanupInstruction(receipt.result) };
     }
     await this.#startupReconciliation;
@@ -3250,6 +3296,10 @@ export class HubMcpService {
     if (started.status === "unknown" && !this.#pendingMutations.has(requestId)) {
       const manualStatus = this.#manualTaskStatusOutcome(started, args);
       if (manualStatus) return (await this.#settleManualTaskStatus(started, manualStatus)).result;
+      if (toolName === "hub_task_rebase") {
+        const recovered = await this.#recoverRebaseReceipt(requestId);
+        if (recovered) return recovered;
+      }
     }
     if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !workflowReconciliationContinuation && !batchContinuation) {
       throw new Error(`MCP operation outcome is unknown; reconcile authoritatively before retrying request_id ${requestId}`);

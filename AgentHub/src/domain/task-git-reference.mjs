@@ -83,6 +83,13 @@ export function normalizedTaskGitReferences(values = []) {
   return [...references.values()].sort((left, right) => canonicalRoot(left.projectRoot).localeCompare(canonicalRoot(right.projectRoot)));
 }
 // Only explicit ancestry validation refusals, before the dev merge starts.
+export class TaskRebaseRejectedError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = "TASK_REBASE_REJECTED";
+  }
+}
+
 export class TaskGitHistoryRejectedError extends Error {
   constructor(message) {
     super(message);

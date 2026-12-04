@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -270,7 +271,7 @@ test("the Task card recovers the first lost reply and continues the issued Git r
         const { id, action, params } = message;
         if (action === "board-task-read") {
           if (params.operationRequestId) receiptReads.push(params.operationRequestId);
-          return { id, ok: true, result: controller.read(params) };
+          return { id, ok: true, result: await controller.read(params) };
         }
         rebaseCalls.push(params);
         const result = await controller.rebase(params, { commandId: message.id });
@@ -323,3 +324,81 @@ test("the Task card recovers the first lost reply and continues the issued Git r
     await browser.close();
   }
 });
+
+test("a main addition cannot overwrite an ignored Task file", { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const work = f.task.projectRoot;
+  const file = "WIP/same-file";
+  const previous = await git(work, "rev-parse", "HEAD");
+  await mkdir(path.join(f.root, "WIP"), { recursive: true });
+  await writeFile(path.join(f.root, file), "published\n");
+  await git(f.root, "add", "-f", "--", file);
+  const main = await f.publish();
+  await mkdir(path.join(work, "WIP"), { recursive: true });
+  await writeFile(path.join(work, file), "uncommitted preserved bytes\n");
+  assert.equal(await git(work, "status", "--porcelain"), "");
+  const prepared = await f.rebase("ignored-collision");
+  assert.equal(prepared.status, "worktree_dirty");
+  assert.equal(prepared.blockingPath, file);
+  assert.equal(await readFile(path.join(work, file), "utf8"), "uncommitted preserved bytes\n");
+  assert.equal(await git(work, "rev-parse", "HEAD"), previous);
+  await unlink(path.join(work, file));
+  const result = await f.rebase("ignored-collision", "continue");
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.baseCommit, main);
+  assert.equal(await readFile(path.join(work, file), "utf8"), "published\n");
+});
+
+test("a clean porcelain cannot hide an unfinished Task merge from rebase", { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const work = f.task.projectRoot;
+  const source = await commit(work, "own edit", { "task-only.txt": "task\n" });
+  const main = await f.publish({ "main-only.txt": "published\n" });
+  await git(work, "merge", "--no-ff", "--no-commit", "-s", "ours", main);
+  assert.equal(await git(work, "status", "--porcelain"), "");
+  const index = await git(work, "write-tree");
+  await assert.rejects(f.rebase("merge-already-in-progress"), { code: "TASK_REBASE_REJECTED" });
+  assert.equal(await git(work, "rev-parse", "HEAD"), source);
+  assert.equal(await git(work, "rev-parse", "MERGE_HEAD"), main);
+  assert.equal(await git(work, "write-tree"), index);
+});
+
+for (const recoverBy of ["read", "retry"]) {
+  test(`rebase settles the original SQLite receipt after a failed completion through ${recoverBy}`, { timeout: 90000 }, async t => {
+    const f = await fixture(t, { sqlite: true });
+    const { taskId, task, sql } = f;
+    const source = await commit(task.projectRoot, "own patch", { "task-only.txt": "task\n" });
+    const main = await f.publish({ "main-only.txt": "main\n" });
+    const before = sql.board.task(taskId);
+    const id = "lose-sqlite-completion";
+    const args = { context_token: sql.token, task_id: taskId, request_id: id,
+      expected_task_revision: before.revision, action: "start" };
+    const db = new DatabaseSync(path.join(path.dirname(f.root), "hub.sqlite"));
+    db.exec("CREATE TRIGGER test_fail_rebase_completion BEFORE UPDATE ON hub_mcp_operations " +
+      "WHEN NEW.request_id='lose-sqlite-completion' AND NEW.receipt_state='succeeded' " +
+      "BEGIN SELECT RAISE(ABORT, 'isolated SQLite write interruption'); END;");
+    try {
+      await assert.rejects(sql.hub.call("hub_task_rebase", args), /effect completed but receipt reconciliation is required/u);
+    } finally {
+      db.exec("DROP TRIGGER test_fail_rebase_completion;");
+      db.close();
+    }
+    const original = sql.catalog.mcpOperation(id);
+    assert.equal(original.status, "unknown");
+    const installed = await git(task.projectRoot, "rev-parse", "HEAD");
+    assert.notEqual(installed, source);
+    const readArgs = { context_token: sql.token, task_id: taskId,
+      operation_request_id: id, expected_arguments_hash: original.argumentsHash };
+    const outcome = recoverBy === "read" ? (await sql.hub.call("hub_task_operation_get", readArgs)).result
+      : await sql.hub.call("hub_task_rebase", args);
+    assert.equal(outcome.taskRebase.headCommit, installed);
+    assert.equal(outcome.taskRebase.baseCommit, main);
+    assert.equal(outcome.taskRebase.operationRequestId, id);
+    const settled = await sql.hub.call("hub_task_operation_get", readArgs);
+    assert.equal(settled.taskOperation.argumentsHash, original.argumentsHash);
+    assert.equal(settled.taskOperation.status, "succeeded");
+    assert.deepEqual(settled.result, outcome);
+    assert.equal(await git(task.projectRoot, "rev-parse", "HEAD"), installed);
+    assert.deepEqual(sql.board.task(taskId), before);
+  });
+}

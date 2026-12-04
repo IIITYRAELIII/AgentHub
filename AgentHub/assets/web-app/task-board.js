@@ -2148,6 +2148,7 @@
           : rebase.status === "worktree_dirty" ? "Результат готов. В рабочей папке задачи есть локальные изменения."
             : "Перебазирование ждёт продолжения.";
         actions.push(node("p", { role: "status", text: status }));
+        if (rebase.blockingPath) actions.push(node("code", { text: rebase.blockingPath }));
         if (rebase.conflictRoot) actions.push(node("code", { text: rebase.conflictRoot }),
           node("ul", {}, rebase.conflicts.map(file => node("li", { text: file }))));
         if (rebase.taskRevision === task.revision) actions.push(button("Продолжить ребейз", "continue"));
