@@ -105,7 +105,33 @@ test("uncertain Spark suggestion leaves a Task in the backlog", async (t) => {
   await service.waitForTriage();
   const task = service.task(created.id);
   assert.equal(task.bucket, "backlog");
+  assert.equal(task.taskNumber, "");
   assert.equal(task.triageStatus, "completed");
+});
+
+test("Workspace move numbers an existing card and preserves its content and workflow", async (t) => {
+  const service = await fixture(t);
+  const workspace = service.workspaceCatalog.workspace("agent-hub");
+  const legacy = await service.create({ text: "Existing Task\n\nOriginal description", workspaceId: workspace.id });
+  assert.equal(legacy.taskNumber, "");
+  workspace.settings = { taskPrefix: "HUB" };
+  const existing = await service.create({ text: "Numbered Task", workspaceId: workspace.id });
+  const moved = await service.move({
+    id: legacy.id, bucket: "workspace", workspaceId: workspace.id, beforeId: existing.id,
+  });
+  assert.equal(moved.taskNumber, "HUB-2");
+  for (const field of ["rawText", "title", "description", "workflowStatus", "status", "workspaceId", "streamId"]) {
+    assert.equal(moved[field], legacy[field], field);
+  }
+  assert.ok(moved.boardOrder < service.task(existing.id).boardOrder);
+
+  const backlog = await service.create({ text: "Backlog Task" });
+  assert.equal(backlog.taskNumber, "");
+  const placement = { id: backlog.id, bucket: "workspace", workspaceId: workspace.id };
+  assert.equal((await service.move(placement)).taskNumber, "HUB-3");
+  assert.equal((await service.move(placement)).taskNumber, "HUB-3");
+  assert.equal(service.task(existing.id).taskNumber, "HUB-1");
+  assert.equal((await service.create({ text: "Next Task", workspaceId: workspace.id })).taskNumber, "HUB-4");
 });
 
 test("Telegram bundle rules are passed to Spark outside the Task text", async (t) => {
