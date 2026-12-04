@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runTaskGitCommand } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { assertNativeMergedResults, NATIVE_RELEASE_POLICY }
+import { assertNativeMergedResults, assertRetainedReleasePathDelta, NATIVE_RELEASE_POLICY }
   from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 
 const gitAt = (cwd, args, options = {}) => runTaskGitCommand(args, { ...options, cwd });
@@ -110,4 +110,53 @@ for (const kind of ["removal", "replacement"]) test(`literal duplication does no
   const selected = block + block + tail + (kind === "replacement" ? "new selected line\n" : "");
   const f = await fixture(t, { published, selected, candidate: published });
   await assert.rejects(assertNativeMergedResults(f.input), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+});
+
+test("a confirmed conflict replay keeps an unchanged adjacent copy at its retained position", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "native-retained-prefix-insertion-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (args, options) => gitAt(root, args, options);
+  const file = "selection.txt";
+  await git(["init", "--initial-branch=main"]);
+  const commit = async (value, ...parents) => {
+    const blob = await git(["hash-object", "-w", "--stdin"], { input: value });
+    const tree = await git(["mktree"], { input: `100644 blob ${blob}\t${file}\n` });
+    return git(["-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid",
+      "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", "retained fixture"]);
+  };
+  const anchor = "function anchor() {\n  alpha();\n  beta();\n}\n\n";
+  const original = "function before() {\n  old();\n  preserved();\n}\n\nfunction after() {}\n";
+  const retained = original.replace("old()", "saved()").replace("function after", anchor + "function after");
+  const accepted = retained.replace("preserved()", "incoming()");
+  const baseCommit = await commit(original);
+  const resultCommit = await commit(retained, baseCommit);
+  const prefixHead = await commit(retained, resultCommit);
+  const incoming = await commit(accepted, resultCommit);
+  const head = await commit(accepted, prefixHead, incoming);
+  const prefix = { head: prefixHead, tree: await git(["rev-parse", prefixHead + "^{tree}"]) };
+  const tasks = [{ taskId: "retained", baseCommit, resultCommit }];
+  const verify = async (candidate, confirmed = prefix) => assertRetainedReleasePathDelta({
+    git, tasks, head: candidate, tree: await git(["rev-parse", candidate + "^{tree}"]),
+    contentBase: baseCommit, paths: [file], prefix: confirmed,
+  });
+  const replay = async (revision, ...strategy) => String(await git([
+    "merge-tree", "--write-tree", "--name-only", "-z", ...strategy, `--merge-base=${baseCommit}`, revision, resultCommit,
+  ], { acceptableExitCodes: [1], rawOutput: true })).split("\0");
+  assert.equal((await replay(prefixHead, "-Xours"))[0], prefix.tree);
+  assert.equal((await replay(head))[1], file);
+  assert.deepEqual(await git(["show", (await replay(head, "-Xours"))[0] + ":" + file], { rawOutput: true }),
+    Buffer.from(accepted.replace(anchor, anchor + anchor)));
+  await verify(head);
+
+  for (const value of [
+    accepted.replace(anchor, ""),
+    accepted.replace("beta()", "gamma()"),
+    accepted + "unrelated insertion\n",
+  ]) {
+    await assert.rejects(verify(await commit(value, prefixHead, incoming)), { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  }
+  await assert.rejects(verify(head, { head: baseCommit, tree: await git(["rev-parse", baseCommit + "^{tree}"]) }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING" });
+  await assert.rejects(verify(head, { ...prefix, tree: await git(["rev-parse", head + "^{tree}"]) }),
+    /Confirmed retained prefix tree changed/u);
 });

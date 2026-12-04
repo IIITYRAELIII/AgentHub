@@ -464,6 +464,11 @@ manifest. The owner checks the current canonical selection and reads current
 Git and Task authority before promotion and CAS. The confirmed tree proves the
 retained paths across disjoint appends. An overlap, historical metadata or an
 unconfirmed prefix invokes the applicable native content or history proof.
+When the historical replay leaves the confirmed file unchanged, an overlapping
+append can prove a repeated insertion only for the exact clean incoming file.
+The clean-side replay must insert one adjacent, byte-identical block already
+retained at its mapped position from the confirmed prefix. The incoming merge
+and prefix still require their own proofs.
 The ordinary confirmed path requires neither the primary working state nor the
 installed product. Exact upstream adoption and release publication keep their
 origin/publication checks. Legacy and multi-repository preparations still use

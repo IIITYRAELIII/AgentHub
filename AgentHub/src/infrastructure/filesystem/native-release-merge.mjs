@@ -748,18 +748,30 @@ async function repeatsRetainedContent(git, head, replayTree, file) {
   // literal insertion against the complete bytes, rather than its hunk layout.
   const current = Buffer.from(rawBody);
   const replay = Buffer.from(await git(["show", `${replayTree}:${file}`], { rawOutput: true }));
-  if (replay.length <= current.length || current.includes(0) || replay.includes(0)
-      || !Buffer.from(body).equals(current) || !Buffer.from(String(replay)).equals(replay)) return false;
+  if (!exactRepeatedInsertion(current, replay)) return false;
   const currentEntry = await metadataEntry(git, head, file);
   const replayEntry = await metadataEntry(git, replayTree, file);
-  if (!/^100(?:644|755) [a-f0-9]{40}$/u.test(currentEntry ?? "")
-      || currentEntry.split(" ")[0] !== replayEntry?.split(" ")[0]) return false;
+  return /^100(?:644|755) [a-f0-9]{40}$/u.test(currentEntry ?? "")
+    && currentEntry.split(" ")[0] === replayEntry?.split(" ")[0];
+}
+
+function exactRepeatedInsertion(current, replay, wholeLines = false) {
+  if (replay.length <= current.length || current.includes(0) || replay.includes(0)
+      || !Buffer.from(String(current)).equals(current) || !Buffer.from(String(replay)).equals(replay)) return null;
   let suffix = 0;
   while (suffix < current.length && current[current.length - 1 - suffix] === replay[replay.length - 1 - suffix]) suffix++;
-  const offset = current.length - suffix;
+  let offset = current.length - suffix;
+  if (wholeLines && offset > 0 && current[offset - 1] !== 10) {
+    // The maximal suffix can rotate shared line-ending bytes into the block.
+    // Realign only when the full byte comparison below proves the same edit.
+    const newline = current.indexOf(10, offset);
+    if (newline < 0) return null;
+    offset = newline + 1;
+  }
   const insertion = replay.subarray(offset, offset + replay.length - current.length);
-  return current.includes(insertion)
-    && Buffer.concat([current.subarray(0, offset), insertion, current.subarray(offset)]).equals(replay);
+  if ((wholeLines && insertion.at(-1) !== 10) || !current.includes(insertion)
+      || !Buffer.concat([current.subarray(0, offset), insertion, current.subarray(offset)]).equals(replay)) return null;
+  return { offset, insertion };
 }
 
 // A later selected automatic edit can change a file whose earlier owned
@@ -918,6 +930,28 @@ async function retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, inc
   return true;
 }
 
+async function repeatsConfirmedPrefixInsertion(git, { prefixBlob, candidateBlob, newWanted, incomingBlobs }) {
+  // Both incoming merge choices must produce the candidate file. Its adjacent
+  // copy must survive from the confirmed prefix, even if it moved by line offset.
+  if (!incomingBlobs.every(blob => blob === candidateBlob)) return false;
+  const [candidate, wanted] = await Promise.all([candidateBlob, newWanted]
+    .map(oid => git(["cat-file", "blob", oid], { rawOutput: true })));
+  const repeated = exactRepeatedInsertion(candidate, wanted, true);
+  if (!repeated) return false;
+  const { offset, insertion } = repeated;
+  if (!candidate.subarray(offset, offset + insertion.length).equals(insertion)) return false;
+  const firstLine = String(candidate.subarray(0, offset)).split("\n").length - 1;
+  const lineCount = String(insertion).split("\n").length - 1;
+  const ranges = await retainedLineRanges(git, candidateBlob, prefixBlob);
+  if (!ranges) return false;
+  const confirmedStart = unchangedLineAt(firstLine, ranges);
+  if (confirmedStart === null) return false;
+  for (let i = 1; i < lineCount; i++) {
+    if (unchangedLineAt(firstLine + i, ranges) !== confirmedStart + i) return false;
+  }
+  return true;
+}
+
 // The confirmed prefix can already carry a resolution that retired an old
 // insertion. Replaying a historical Task can try to add it back. Transport
 // only that insertion debt from the exact prefix and check that the new
@@ -957,6 +991,10 @@ async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) 
     if (entries.some(value => !/^100(?:644|755) [a-f0-9]{40}$/u.test(value ?? ""))
         || !entries.every(value => value.slice(0, 6) === entries[0].slice(0, 6))) continue;
     const [prefixBlob, candidateBlob, oldWanted, newWanted, ...incomingBlobs] = entries.slice(2).map(value => value.slice(7));
+    if (oldWanted === prefixBlob) {
+      if (await repeatsConfirmedPrefixInsertion(git, { prefixBlob, candidateBlob, newWanted, incomingBlobs })) proven.add(file);
+      continue;
+    }
     if (!await additionsOnly(prefixBlob, oldWanted) || !await additionsOnly(candidateBlob, newWanted)) continue;
     const allowed = await merge(candidateBlob, prefixBlob, oldWanted);
     if (!/^[a-f0-9]{40}$/u.test(allowed ?? "") || !await additionsOnly(candidateBlob, allowed)) continue;
