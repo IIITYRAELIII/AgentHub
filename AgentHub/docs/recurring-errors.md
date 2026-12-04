@@ -136,6 +136,10 @@ final and a browser frame with working cards are separate observations.
   explicit empty list from the authoritative source as a clear for that
   field. Check clearing of both references and source annotations, including
   an omitted field after the clear. A stale live snapshot must not revive it.
+  A promoted live final can precede the first canonical revision. When
+  revision 1 confirms the same provider, Thread, turn and final body, preserve
+  the live final's exact references if the snapshot omits them. Check that the
+  card survives promotion, revision binding and history without another read.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact
@@ -166,6 +170,11 @@ final and a browser frame with working cards are separate observations.
   to the nested user message. Measure the final article's own body. Test the
   same final with and without its exact steer packet: the incoming reference
   count stays constant while the source and interactive card counts change.
+  First-paint deduplication can hide a later clear, omission or restoration.
+  Recheck the already cited live item when its citation inputs change, and
+  observe its promoted final even when the compact snapshot omits the last
+  answer and the original command ID. Verify both using the original command,
+  wait for each paint opportunity, and suppress repeated identical snapshots.
 - **Evidence after reporter failure.** A positive citation count, an explicit
   zero and a later omitted count are distinct observations. After a failed
   report, preserve all observations for a known cited final in the existing

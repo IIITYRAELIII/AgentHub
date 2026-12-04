@@ -193,7 +193,7 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
   };
 }
 
-function snapshotCompletionReplacement(existing, completion) {
+function snapshotCompletionReplacement(existing, completion, { bindInitialRevision = false } = {}) {
   const answer = String(completion?.answer ?? "").trim();
   if (!answer) return null;
   const final = existing?.messages?.findLast(message => message.role === "agent");
@@ -202,6 +202,16 @@ function snapshotCompletionReplacement(existing, completion) {
   if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision) {
     if (!completion.references || (previousRevision && !completion.revision)
       || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
+  }
+  // The first canonical revision binds a final already promoted from this exact
+  // live turn. A body-only confirmation carries no authority to clear its refs.
+  if (bindInitialRevision && completion.revision === 1 && !previousRevision
+    && !completion.references && existing.liveFinalItemId && existing.liveFinalItemId === final?.itemId
+    && final.kind !== "subagent" && final.phase === "final"
+    && final.provider === completion.provider && final.threadId === completion.threadId
+    && final.turnId === completion.turnId && final.text === answer
+    && final.responseAnnotationReferences?.length) {
+    return { ...completion, references: final.responseAnnotationReferences };
   }
   return completion;
 }
