@@ -1307,6 +1307,9 @@ export function createDesktopTaskHistoryFactory({
         });
         const promptAuthor = interstreamOriginAuthor(promptOrigin)
           || String(item.promptAuthor ?? "").trim();
+        // SQLite exposes the revision on the same completed turn as completedAtRevision.
+        const terminalRevision = Number(item.terminalRevision
+          ?? (item.completed === true && item.active !== true ? item.completedAtRevision : undefined));
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1323,7 +1326,7 @@ export function createDesktopTaskHistoryFactory({
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
-          terminalRevision: Number(item.terminalRevision) || null,
+          terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,
           operationKind: String(item.operationKind ?? "user-turn"),
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),
           startedAt: item.startedAt ?? null,
