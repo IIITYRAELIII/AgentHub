@@ -1,7 +1,7 @@
 import path from "node:path";
 import { measureTaskOperation, measureTaskOperationAwait, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
-import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, link, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, link, rename, rmdir, unlink } from "node:fs/promises";
 import { MaintenanceOperationStore } from "../persistence/maintenance-operation-store.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { unlinkOwnedNativeObjectAlias, retireSealedNativeCapture } from "./sealed-native-capture.mjs";
@@ -17,6 +17,11 @@ const fail = message => Object.assign(new Error(message), { code: "NATIVE_OBJECT
 const absent = async file => lstat(file).then(() => false, e => { if (e.code === "ENOENT") return true; throw e; });
 const physical = s => ({ dev: String(s.dev), ino: String(s.ino), birthtimeNs: String(s.birthtimeNs) });
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const consumerId = (identityHash, previous = null) =>
+  "native-object-consumer:" + (previous ? digest(JSON.stringify({ identityHash, previous })) : identityHash);
+const consumerCancelled = "consumer-cancelled-before-checkpoint";
+const consumerCancelling = "consumer-cancelling-before-checkpoint";
+const consumerCheckoutOwned = "consumer-checkout-owned";
 
 export function ownedPackIndexContains(bytes, packChecksum, required) {
   const names = ownedPackIndexNames(bytes, packChecksum);
@@ -79,6 +84,50 @@ async function hashFile(file, observe = null) {
     return { ...physical(after), bytes: String(after.size), sha256: hash.digest("hex") };
   } finally { await h.close(); }
 }
+
+async function publishCancellationPlan(directory, bytes) {
+  if (!await absent(directory)) return;
+  const parent = path.dirname(directory);
+  const parentIdentity = physical(await plain(parent, true));
+  const staging = directory + ".stage-" + randomUUID();
+  await mkdir(staging);
+  const stagingIdentity = physical(await plain(staging, true));
+  const file = path.join(staging, "plan.json");
+  let fileIdentity;
+  try {
+    const handle = await open(file, "wx", 0o600);
+    try {
+      fileIdentity = physical(await handle.stat({ bigint: true }));
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally { await handle.close(); }
+    const staged = await plain(file);
+    if (staged.nlink !== 1n || !equal(fileIdentity, physical(staged))
+        || !equal(stagingIdentity, physical(await plain(staging, true)))
+        || !equal(parentIdentity, physical(await plain(parent, true)))) {
+      throw fail("Consumer plan staging changed");
+    }
+    // Windows refuses replacement of an existing directory. Moving the whole
+    // directory publishes the complete plan with a single name for its file.
+    await rename(staging, directory);
+  } finally {
+    const current = await lstat(staging, { bigint: true }).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (current?.isDirectory() && equal(stagingIdentity, physical(current))) {
+      const staged = await lstat(file, { bigint: true }).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!staged) await rmdir(staging);
+      else if (staged.isFile() && equal(fileIdentity, physical(staged))) {
+        await unlink(file);
+        await rmdir(staging);
+      }
+    }
+  }
+}
 // Only reads may run concurrently. Join the complete group before reporting an
 // error or entering another Git command or filesystem effect.
 async function readGroup(items, read) {
@@ -129,10 +178,13 @@ function sameObjectFile(before, after) {
     && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-async function linkVerifiedObject(source, destination, identity) {
+async function linkVerifiedObject(source, destination, identity, destinationParent) {
   const directories = [path.dirname(source), path.dirname(destination)];
-  const before = await readGroup(directories, directory => plain(directory, true).then(physical));
   if (!sameObjectFile(identity, await plain(source))) throw fail("Owned object changed before linking");
+  const before = await readGroup(directories, directory => plain(directory, true).then(physical));
+  if (destinationParent && !equal(before[1], physical(destinationParent))) {
+    throw fail("Original checkout directory was replaced before object linking");
+  }
   await link(source, destination);
   const [from, to, ...after] = await readGroup([
     () => plain(source), () => plain(destination),
@@ -162,11 +214,22 @@ export class OwnedNativeObjectStore {
   descriptor() { return { kind: NATIVE_OBJECT_STORAGE, storeId: this.id }; }
   async assertConsumer({ repository, identityHash, storage, inputs }) {
     if (storage?.kind !== NATIVE_OBJECT_STORAGE || storage.storeId !== this.id
-        || storage.operationId !== "native-object-consumer:" + identityHash) throw fail("Native object consumer custody malformed");
+        || !/^native-object-consumer:[a-f0-9]{64}$/u.test(storage.operationId)) throw fail("Native object consumer custody malformed");
     const row = this.store.getReadonly(storage.operationId);
     if (row?.status !== "succeeded" || row.metadata.objectStorage.repository !== path.resolve(repository)
         || row.metadata.objectStorage.identityHash !== identityHash || !equal(row.metadata.objectStorage.inputs, inputs)
-        || row.metadata.objectStorage.importOperationId !== storage.importOperationId) throw fail("Native object consumer custody changed");
+        || row.metadata.objectStorage.importOperationId !== storage.importOperationId
+        || consumerId(identityHash, row.metadata.previousCancelledConsumer) !== row.operationId) {
+      throw fail("Native object consumer custody changed");
+    }
+    if (row.metadata.previousCancelledConsumer) {
+      const previous = this.store.getReadonly(row.metadata.previousCancelledConsumer);
+      if (previous?.status !== "failed" || previous.phase !== consumerCancelled
+          || previous.outcome !== "cancelled-before-linked"
+          || !equal(previous.metadata.objectStorage, row.metadata.objectStorage)) {
+        throw fail("Native object consumer cancellation lineage changed");
+      }
+    }
     const repositoryIdentity = physical(await plain(repository, true));
     const gitIdentity = physical(await plain(path.join(repository, ".git"), true));
     if (equal(row.metadata.physicalRepository, repositoryIdentity) && equal(row.metadata.physicalGit, gitIdentity)) return;
@@ -188,22 +251,25 @@ export class OwnedNativeObjectStore {
     return row.status === "succeeded" ? this.readArchive(row.metadata.archive) : null;
   }
 
-  async #mutation(fn) { return this.store.runRestartMutation(fn); }
-  async #create(id, binding) {
+  async #mutation(fn, options) { return this.store.runRestartMutation(fn, options); }
+  async #create(id, binding, metadata = {}) {
     return this.#mutation(() => {
       const row = this.store.create({ operationId: id, kind: "storage-retention", streamId: "agent-hub-runtime",
-        threadId: id, metadata: { objectStorage: binding } });
+        threadId: id, metadata: { objectStorage: binding, ...metadata } });
       if (!equal(row.metadata.objectStorage, binding)) throw fail("Original object-storage intent changed");
+      for (const [key, value] of Object.entries(metadata)) {
+        if (row.metadata[key] !== value) throw fail("Original object-storage attempt changed");
+      }
       return row;
     });
   }
-  async #patch(row, phase, metadata, succeeded = false) {
+  async #patch(row, phase, metadata, succeeded = false, options) {
     const result = await this.#mutation(async () => {
       const nextMetadata = typeof metadata === "function" ? await metadata() : metadata;
       return this.store.transition(row.operationId,
         { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
           phase, metadata: nextMetadata }, { expectedRevision: row.revision });
-    });
+    }, options);
     if (!result.applied) throw fail("Original object-storage revision changed");
     await this.afterCheckpoint(phase, result.operation);
     return result.operation;
@@ -391,7 +457,7 @@ export class OwnedNativeObjectStore {
     }
   }
 
-  async #linkObjects(repository, required, identities = null) {
+  async #linkObjects(repository, required, identities = null, recordedCheckout = false) {
     const exact = identities !== null;
     const sourceObjects = path.join(this.repository, "objects");
     const destObjects = path.join(repository, ".git", "objects");
@@ -473,15 +539,25 @@ export class OwnedNativeObjectStore {
       }));
       if (exact) {
         const directories = new Set();
+        const checkoutParents = recordedCheckout && new Map([repository, path.dirname(destObjects), destObjects]
+          .map(directory => [directory, identities.get(directory)]));
         for (let offset = 0; offset < files.length; offset += inventoryBatchSize) {
           await assertCurrent();
+          if (checkoutParents) await this.#assertConsumerLinks(checkoutParents);
           const group = files.slice(offset, offset + inventoryBatchSize);
           const newDirectories = [...new Set(group.map(({ destination }) => path.dirname(destination)))]
             .filter(directory => !directories.has(directory));
-          await readGroup(newDirectories, directory => mkdir(directory, { recursive: true }));
+          await readGroup(newDirectories, async directory => {
+            if (!recordedCheckout) return mkdir(directory, { recursive: true });
+            if (!identities.has(directory)) {
+              await mkdir(directory);
+              identities.set(directory, await plain(directory, true));
+            }
+          });
+          if (checkoutParents && newDirectories.length) await this.#assertConsumerLinks(checkoutParents);
           for (const directory of newDirectories) directories.add(directory);
           const verified = await readGroup(group, ({ source, destination, identity }) =>
-            linkVerifiedObject(source, destination, identity));
+            linkVerifiedObject(source, destination, identity, recordedCheckout && identities.get(path.dirname(destination))));
           for (const paths of verified) {
             for (const [file, info] of paths) {
               if (!identities.has(file)) identities.set(file, info);
@@ -514,7 +590,243 @@ export class OwnedNativeObjectStore {
     return names;
   }
 
-  async provision({ sourceRoot, repository, inputs, identityHash }) {
+  async #readAbandonedConsumer(repository, row, objects, assertOriginalProvisioning) {
+    const unproven = reason => fail("Unfinished native consumer requires its original recovery: " + reason);
+    if (process.platform !== "win32" || typeof assertOriginalProvisioning !== "function"
+        || row.status !== "running" || row.phase !== consumerCheckoutOwned || !row.metadata.checkoutCustody) {
+      throw unproven("missing original checkout custody");
+    }
+    await assertOriginalProvisioning();
+    const identities = new Map(), listings = new Map();
+    const git = path.join(repository, ".git");
+    const objectRoot = path.join(git, "objects");
+    const poolObjects = path.join(this.repository, "objects");
+    const directory = async (dir, expected = null) => {
+      const info = await plain(dir, true);
+      identities.set(dir, info);
+      const entries = (await readdir(dir)).sort();
+      if (expected && !equal(entries, expected)) throw unproven("checkout layout changed");
+      listings.set(dir, entries);
+      return entries;
+    };
+    for (let dir = path.dirname(repository);;) {
+      identities.set(dir, await plain(dir, true));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    await directory(repository, [".git"]);
+    await directory(git, ["HEAD", "config", "objects", "refs"]);
+    const refs = path.join(git, "refs");
+    await directory(refs, ["heads", "tags"]);
+    await directory(path.join(refs, "heads"), []);
+    await directory(path.join(refs, "tags"), []);
+    const objectDirs = await directory(objectRoot);
+    if (!objectDirs.includes("info") || !objectDirs.includes("pack")
+        || objectDirs.some(name => !/^(?:info|pack|[a-f0-9]{2})$/u.test(name))) {
+      throw unproven("unexpected object directory");
+    }
+    await directory(path.join(objectRoot, "info"), []);
+    const packDir = path.join(objectRoot, "pack");
+    const packs = await directory(packDir);
+    const readMarker = async name => {
+      const file = path.join(git, name);
+      const info = await plain(file);
+      if (info.nlink !== 1n || info.size > 4096n) throw unproven("unexpected Git metadata");
+      identities.set(file, info);
+      return (await readFile(file, "utf8")).replaceAll("\r\n", "\n");
+    };
+    const head = await readMarker("HEAD"), config = await readMarker("config");
+    // This is the Windows init produced with the owned empty template. Treat
+    // local hooks, config includes, refs, locks and borrowed storage as foreign.
+    const cleanConfig = /^(?:\[core\]\n\trepositoryformatversion = 0\n\tfilemode = (?:true|false)\n\tbare = false\n\tlogallrefupdates = true\n(?:\tsymlinks = (?:true|false)\n)?(?:\tignorecase = (?:true|false)\n)?\tlongpaths = true\n\[gc\]\n\tauto = 0\n)$/u;
+    if (!/^ref: refs\/heads\/[^\r\n]+\n$/u.test(head) || !cleanConfig.test(config)) {
+      throw unproven("Git metadata changed");
+    }
+    this.#assertCheckoutCustody(row, repository, identities, unproven);
+
+    identities.set(poolObjects, await plain(poolObjects, true));
+    const required = new Set(objects), found = new Set();
+    let historicalAliases = false;
+    const alias = async (group, name) => {
+      const poolDir = path.join(poolObjects, group);
+      const source = path.join(poolDir, name), target = path.join(objectRoot, group, name);
+      if (!identities.has(poolDir) && !await absent(poolDir)) identities.set(poolDir, await plain(poolDir, true));
+      const to = await plain(target);
+      if (to.nlink < 2n) throw unproven("object file is not a shared alias");
+      const from = await plain(source).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (from && sameObjectFile(from, to)) identities.set(source, from);
+      else historicalAliases = true;
+      identities.set(target, to);
+      return { target, info: to };
+    };
+    if (packs.some(name => !/^pack-[a-f0-9]{40}\.(?:idx|pack)$/u.test(name))) {
+      throw unproven("unexpected pack inventory");
+    }
+    const packNames = new Set(packs);
+    for (const stem of new Set(packs.map(name => name.slice(0, name.lastIndexOf("."))))) {
+      const packName = stem + ".pack", indexName = stem + ".idx";
+      const pack = packNames.has(packName) ? await alias("pack", packName) : null;
+      const index = packNames.has(indexName) ? await alias("pack", indexName) : null;
+      const complete = pack && index;
+      if (!complete && historicalAliases) throw unproven("partial pack no longer belongs to the pool");
+      const poolIndex = path.join(poolObjects, "pack", indexName);
+      const inventoryIndex = index ?? { target: poolIndex, info: await plain(poolIndex) };
+      identities.set(inventoryIndex.target, inventoryIndex.info);
+      const bytes = await readFile(inventoryIndex.target);
+      const names = ownedPackIndexNames(bytes, stem.slice(5))
+        ?? await this.#legacyPackIndexNames(inventoryIndex.target, inventoryIndex.info, bytes);
+      for (const id of names) found.add(id);
+    }
+    for (const group of objectDirs.filter(name => /^[a-f0-9]{2}$/u.test(name))) {
+      const names = await directory(path.join(objectRoot, group));
+      if (names.some(name => !/^[a-f0-9]{38}$/u.test(name))) throw unproven("unexpected loose objects");
+      for (const name of names) {
+        await alias(group, name);
+        found.add(group + name);
+      }
+    }
+    if ([...found].some(id => !required.has(id)) || (historicalAliases && found.size !== required.size)) {
+      throw unproven("object aliases do not match the original input closure");
+    }
+    const assertReadback = async () => {
+      await assertOriginalProvisioning();
+      await readInventory([...listings], async ([dir, expected]) => {
+        await plain(dir, true);
+        if (!equal((await readdir(dir)).sort(), expected)) throw unproven("checkout inventory changed");
+      });
+    };
+    return { identities, listings, assertReadback, historicalAliases };
+  }
+
+  async #assertConsumerLinks(identities, listings = null) {
+    await measureTaskOperation("native:object-link-readback", () => readInventory([...identities], async ([file, before]) => {
+      const directory = before.isDirectory();
+      const after = await plain(file, directory);
+      const matches = directory && !listings?.has(file)
+        ? equal(physical(before), physical(after))
+        : sameObjectFile(before, after);
+      if (!matches) throw fail("Owned object links changed before completion");
+    }));
+  }
+
+  #initialConsumerDirectories() {
+    return [".", ".git", ".git/objects", ".git/objects/info", ".git/objects/pack",
+      ".git/refs", ".git/refs/heads", ".git/refs/tags"];
+  }
+
+  #assertCheckoutCustody(row, repository, identities, refusal = fail) {
+    for (const relative of this.#initialConsumerDirectories()) {
+      const original = identities.get(path.join(repository, relative));
+      if (!original || !equal(row.metadata.checkoutCustody?.[relative], physical(original))) {
+        throw refusal("original checkout directory was replaced");
+      }
+    }
+  }
+
+  async #recordConsumerCheckout(row, repository, created) {
+    const checkout = await readGroup(this.#initialConsumerDirectories(), async relative =>
+      [relative, await plain(path.join(repository, relative), true)]);
+    const identities = new Map(checkout.map(([relative, info]) => [path.join(repository, relative), info]));
+    for (const [directory, info] of created) {
+      if (!equal(physical(identities.get(directory)), physical(info))) throw fail("Created native checkout was replaced");
+    }
+    const checked = await this.#patch(row, consumerCheckoutOwned, async () => {
+      await this.#guard();
+      await this.#assertConsumerLinks(identities);
+      return { checkoutCustody: Object.fromEntries(checkout.map(([relative, info]) => [relative, physical(info)])) };
+    });
+    this.#assertCheckoutCustody(checked, repository, identities);
+    return { row: checked, identities };
+  }
+
+  async #completeConsumer(row, repository, identities) {
+    const git = path.join(repository, ".git");
+    return this.#patch(row, "linked", async () => {
+      await this.#guard();
+      if (row.phase === consumerCheckoutOwned) this.#assertCheckoutCustody(row, repository, identities);
+      await this.#assertConsumerLinks(identities);
+      if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
+      await this.#guard();
+      return { physicalRepository: physical(identities.get(repository)), physicalGit: physical(identities.get(git)) };
+    }, true, { contentionStartsAtFirstFailure: true });
+  }
+
+  async #cancelLinkedConsumer(row, repository, objects, assertOriginalProvisioning) {
+    if (typeof assertOriginalProvisioning !== "function") {
+      throw fail("Unfinished native consumer requires its original recovery");
+    }
+    const planDirectory = sha256 => path.join(path.dirname(repository), "consumer-cancel-" + sha256 + ".plan");
+    const readPlan = async sha256 => {
+      if (!/^[a-f0-9]{64}$/u.test(sha256 ?? "")) throw fail("Consumer cancellation plan identity changed");
+      const directory = planDirectory(sha256);
+      const parent = physical(await plain(directory, true));
+      const file = path.join(directory, "plan.json");
+      const hash = await hashFile(file, info => {
+        if (info.nlink !== 1n) throw fail("Consumer cancellation plan must have one link");
+      });
+      if (hash.sha256 !== sha256 || !equal(parent, physical(await plain(directory, true)))) {
+        throw fail("Consumer cancellation plan changed");
+      }
+      return file;
+    };
+    const fresh = row.phase !== consumerCancelling;
+    if (!fresh && row.status !== "running") throw fail("Consumer cancellation original is not active");
+    if (fresh) {
+      const recovery = await this.#readAbandonedConsumer(repository, row, objects, assertOriginalProvisioning);
+      const assertRecovery = async () => {
+        await this.#guard();
+        await recovery.assertReadback();
+        await this.#assertConsumerLinks(recovery.identities, recovery.listings);
+      };
+      await assertRecovery();
+      if (recovery.historicalAliases) {
+        // A pool repack does not revoke earlier hardlinks. Before discarding
+        // them, prove the exact closure still has an independent pool owner.
+        if ((await this.#missingImportObjects(objects)).length) throw fail("Consumer cancellation input is missing from the pool");
+        await this.#git(repository, ["fsck", "--full", "--no-dangling", ...row.metadata.objectStorage.inputs]);
+        await assertRecovery();
+      }
+      const inventory = await inventoryNativeCapture(repository, { allowSharedObjects: true });
+      const bytes = Buffer.from(JSON.stringify(inventory));
+      const sha256 = digest(bytes);
+      await this.#guard();
+      await assertOriginalProvisioning();
+      await publishCancellationPlan(planDirectory(sha256), bytes);
+      row = await this.#patch(row, consumerCancelling, async () => {
+        await assertRecovery();
+        await readPlan(sha256);
+        return { cancellationPlan: { sha256 } };
+      }, false, { contentionStartsAtFirstFailure: true });
+    }
+    const { sha256 } = row.metadata.cancellationPlan ?? {};
+    const plan = await readPlan(sha256);
+    if (fresh && await absent(repository)) throw fail("Prepared native consumer disappeared before cancellation");
+    let allowPartial = !fresh;
+    while (!await absent(repository)) {
+      await assertOriginalProvisioning();
+      await this.#guard();
+      const retired = await retireSealedNativeCapture(repository, plan, sha256, { allowPartial });
+      if (retired.status === "partial" && !retired.files) throw fail("Consumer cancellation made no progress");
+      allowPartial = true;
+    }
+    const result = await this.#mutation(async () => {
+      await assertOriginalProvisioning();
+      await this.#guard();
+      if (!await absent(repository)) throw fail("Consumer cancellation path became occupied");
+      return this.store.transition(row.operationId, {
+        status: "failed", phase: consumerCancelled, outcome: "cancelled-before-linked",
+      }, { expectedRevision: row.revision });
+    });
+    if (!result.applied) throw fail("Consumer cancellation revision changed");
+    await this.afterCheckpoint(consumerCancelled, result.operation);
+    return result.operation;
+  }
+
+  async provision({ sourceRoot, repository, inputs, identityHash, assertOriginalProvisioning = null, recordCheckoutCustody = false }) {
     if (!/^[a-f0-9]{64}$/u.test(identityHash)) throw fail("Exact native consumer identity required");
     return this.withLease(async () => {
       await measureTaskOperation("native:object-pool", () => this.#pool());
@@ -522,9 +834,19 @@ export class OwnedNativeObjectStore {
         () => this.#import(sourceRoot, inputs));
       const binding = { ...this.descriptor(), repository: path.resolve(repository), inputs, identityHash,
         importOperationId: imported.operationId };
-      let row = await this.#create("native-object-consumer:" + identityHash, binding);
+      let row = await this.#create(consumerId(identityHash), binding);
+      for (;;) {
+        if (row.status === "failed" && row.phase === consumerCancelled && row.outcome === "cancelled-before-linked") {
+          row = await this.#create(consumerId(identityHash, row.operationId), binding, { previousCancelledConsumer: row.operationId });
+        } else if (row.status !== "succeeded" && (row.phase === consumerCancelling || !await absent(repository))) {
+          row = await measureTaskOperation("native:object-cancel-unfinished",
+            () => this.#cancelLinkedConsumer(row, repository, objects, assertOriginalProvisioning));
+        } else {
+          break;
+        }
+      }
       if (row.status !== "succeeded") {
-        if (!await absent(repository)) throw fail("Unfinished native consumer requires its original recovery");
+        if (row.status !== "requested" || row.phase !== "requested") throw fail("Native object consumer original cannot be prepared");
         if (shallow) {
           // A shallow source can omit parents that exist in the full pool.
           const closure = await measureTaskOperation("native:object-closure", () => this.#git(this.repository,
@@ -533,16 +855,35 @@ export class OwnedNativeObjectStore {
             throw fail("Consumer input closure differs from its owned import");
           }
         }
+        const git = path.join(repository, ".git");
+        const created = new Map();
+        if (recordCheckoutCustody && process.platform === "win32") {
+          // Bind identities in the creating invocation, before the Git child
+          // can put any objects, refs or working files in the new paths.
+          for (const directory of [repository, git]) {
+            await this.#guard();
+            await this.#assertConsumerLinks(created);
+            await mkdir(directory);
+            created.set(directory, await plain(directory, true));
+          }
+        }
         await this.#git(path.dirname(repository), ["init", "--object-format=sha1", "--template=" + path.join(this.root, "empty-hooks"), repository]);
+        if (created.size) await this.#assertConsumerLinks(created);
         // upload-pack drops the client's -c settings: persist the same Windows
         // path policy before this independent consumer can serve its objects.
         if (process.platform === "win32") await this.#git(repository, ["config", "core.longpaths", "true"]);
         await this.#git(repository, ["config", "gc.auto", "0"]);
-        const git = path.join(repository, ".git");
-        const identities = new Map(await readGroup(
-          [repository, git, path.join(git, "objects"), path.join(this.repository, "objects")],
-          async directory => [directory, await plain(directory, true)]));
-        await this.#linkObjects(repository, new Set(objects), identities);
+        const poolObjects = path.join(this.repository, "objects");
+        let identities;
+        if (created.size) {
+          ({ row, identities } = await this.#recordConsumerCheckout(row, repository, created));
+          await this.#assertConsumerLinks(identities);
+          identities.set(poolObjects, await plain(poolObjects, true));
+        } else {
+          identities = new Map(await readGroup([repository, git, path.join(git, "objects"), poolObjects],
+            async directory => [directory, await plain(directory, true)]));
+        }
+        await this.#linkObjects(repository, new Set(objects), identities, created.size > 0);
         await measureTaskOperation("native:object-connectivity", async () => {
           if (!await hasExactGitCommitObjects((args, options) => this.#git(repository, args, options), inputs)) {
             throw fail("Object consumer is missing an exact input commit");
@@ -551,18 +892,7 @@ export class OwnedNativeObjectStore {
         });
         // Check after the SQLite queue wait, also when a busy writer retries.
         // The proof is local to provisioning: consumers can outlive a pool repack.
-        row = await this.#patch(row, "linked", async () => {
-          await this.#guard();
-          await measureTaskOperation("native:object-link-readback", () => readInventory([...identities], async ([file, before]) => {
-            const directory = before.isDirectory();
-            const after = await plain(file, directory);
-            if (!(directory ? equal(physical(before), physical(after)) : sameObjectFile(before, after))) {
-              throw fail("Owned object links changed before completion");
-            }
-          }));
-          if (!await absent(path.join(git, "objects", "info", "alternates"))) throw fail("Native consumer cannot borrow objects");
-          return { physicalRepository: physical(identities.get(repository)), physicalGit: physical(identities.get(git)) };
-        }, true);
+        row = await this.#completeConsumer(row, repository, identities);
       } else {
         if (!equal(row.metadata.physicalRepository, physical(await plain(repository, true)))
             || !equal(row.metadata.physicalGit, physical(await plain(path.join(repository, ".git"), true)))) throw fail("Native object consumer replaced");

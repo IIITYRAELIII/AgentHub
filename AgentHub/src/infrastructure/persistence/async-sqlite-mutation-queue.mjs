@@ -20,7 +20,8 @@ export class AsyncSqliteMutationQueue {
   };
 
   async run(operation, { timeoutMs = 2_000, requestId = null, retryContention = true,
-    yieldBeforeExecute = false, onTiming = null, recordMutationTiming = null } = {}) {
+    contentionStartsAtFirstFailure = false, yieldBeforeExecute = false, onTiming = null,
+    recordMutationTiming = null } = {}) {
     if (typeof operation !== "function") throw new TypeError("SQLite mutation operation is required");
     const entry = { enqueuedAt: performance.now(), queueWaitMs: 0, executionMs: 0, retries: 0, exhausted: false };
     // Count the pending writes ahead of this one at admission.
@@ -38,7 +39,10 @@ export class AsyncSqliteMutationQueue {
       this.#diagnostics.maxQueueWaitMs = Math.max(this.#diagnostics.maxQueueWaitMs, this.#diagnostics.lastQueueWaitMs);
       // timeoutMs bounds contention after dequeue. It never cancels a queued
       // accepted write or allows a subsequent operation to overtake it.
-      const deadline = startedAt + Math.max(1, Number(timeoutMs) || 2_000);
+      // Some callbacks validate external evidence before their first SQL write.
+      // Those owners can reserve the same budget from the first observed busy error.
+      const contentionBudget = Math.max(1, Number(timeoutMs) || 2_000);
+      let deadline = contentionStartsAtFirstFailure ? null : startedAt + contentionBudget;
       let delayMs = 10;
       try {
         for (;;) {
@@ -49,6 +53,7 @@ export class AsyncSqliteMutationQueue {
             finally { persistenceMs += performance.now() - attemptAt; }
           } catch (error) {
             if (!retryContention || !sqliteContention(error)) throw error;
+            deadline ??= performance.now() + contentionBudget;
             if (performance.now() >= deadline) {
               entry.exhausted = true;
               this.#diagnostics.exhausted += 1;
