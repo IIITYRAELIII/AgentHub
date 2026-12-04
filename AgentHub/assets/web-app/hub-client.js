@@ -7971,6 +7971,10 @@ function scheduleSnapshotRefresh(observeStart) {
   refreshTimer = window.setTimeout(refresh, active ? 1_200 : 5_000);
 }
 
+function retainSnapshotReadbackTraces(flight) {
+  for (const traceId of flight.queueReadbackTraces) pendingQueueReadbackTraces.add(traceId);
+}
+
 async function refresh({ reportError = false, afterSend = false, afterCurrent = false, startObservationId = "" } = {}) {
   while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
@@ -7980,12 +7984,13 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
       refreshRequested = true;
       return;
     }
+    retainSnapshotReadbackTraces(refreshFlight);
     refreshFlight.controller.abort();
   }
   window.clearTimeout(refreshTimer);
   refreshTimer = null;
   const { promise: finished, resolve: finish } = Promise.withResolvers();
-  const flight = { afterSend, finished, controller: vscode ? null : new AbortController() };
+  const flight = { afterSend, finished, controller: vscode ? null : new AbortController(), queueReadbackTraces: [] };
   refreshFlight = flight;
   const signal = flight.controller?.signal;
   const observedMessage = startObservationId || afterSend ? selectedMessageAwaitingStart() : null;
@@ -7997,9 +8002,9 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
     signal?.throwIfAborted();
     const readStartedAt = performance.now();
     const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
-    const readbackTraces = [...pendingQueueReadbackTraces];
+    flight.queueReadbackTraces = [...pendingQueueReadbackTraces];
     pendingQueueReadbackTraces.clear();
-    const [firstReadbackTrace, ...linkedReadbackTraces] = readbackTraces;
+    const [firstReadbackTrace, ...linkedReadbackTraces] = flight.queueReadbackTraces;
     const requestTraceId = firstReadbackTrace || (startObservationId ? commandTrace.newId() : "");
     if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
     for (const traceId of linkedReadbackTraces) {
@@ -8015,6 +8020,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
     );
     if (refreshFlight !== flight) return;
     if (snapshotResponseIsStale(snapshotResult)) {
+      retainSnapshotReadbackTraces(flight);
       refreshRequested = true;
       return;
     }
@@ -8031,6 +8037,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
         );
         if (refreshFlight !== flight) return;
         if (snapshotResponseIsStale(snapshotResult)) {
+          retainSnapshotReadbackTraces(flight);
           refreshRequested = true;
           return;
         }
