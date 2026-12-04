@@ -212,6 +212,9 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
+When bounding retained turn activity, reuse the encoded sizes of unchanged
+entries. Check the exact UTF-8 cutoff and retained suffix with escaped text,
+updates in an older group, native group replacement and JSON reopen.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
