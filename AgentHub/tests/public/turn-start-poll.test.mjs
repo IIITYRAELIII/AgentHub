@@ -101,7 +101,9 @@ test("a transient gateway error preserves the same bounded start observation", {
     event.metadata?.action === "message-start-refresh" && event.commandId === pair.commandId
     && event.metadata.requestTraceId === pair.requestTraceId
   )), pair);
-  assert.deepEqual(state.diagnostics, []);
+  assert.deepEqual(state.diagnostics, [
+    "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+  ]);
 });
 
 test("an explicitly waiting queue receipt leaves the idle cadence alone", { timeout: 15_000 }, async (t) => {
