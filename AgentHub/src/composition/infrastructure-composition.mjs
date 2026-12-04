@@ -220,7 +220,7 @@ export async function createHubInfrastructure({
     ...config.diagnostics.sentry,
     release: config.diagnostics.sentry.release || `agent-hub@${AGENT_HUB_VERSION}`,
   });
-  const instanceGuard = new SingleInstanceGuard({ dataDir: config.dataDir, lockFile: instanceLockFile });
+  const instanceGuard = new SingleInstanceGuard({ dataDir: config.dataDir, lockFile: instanceLockFile, runtimeWriterProtocol: 1 });
   await startupStep("instance-lock", () => instanceGuard.acquire());
   let githubAccount;
   const sqliteRecoveryCoordinator = new SharedSqliteRecoveryCoordinator({

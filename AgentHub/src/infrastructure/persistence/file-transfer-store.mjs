@@ -2,7 +2,8 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
+import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { processIsAlive } from "../process/process-liveness.mjs";
 import {
   equalTransferDigest,
@@ -130,7 +131,6 @@ function shareView(row) {
     preparedBytes: row.prepared_bytes ?? row.size };
 }
 
-const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function exactText(left, right) {
   const a = Buffer.from(String(left));
@@ -159,11 +159,12 @@ function sourceIdentityJson(value, { optional = false } = {}) {
 
 /** Only synchronous SQLite work enters these short transactions. */
 export class FileTransferStore {
-  #dataDir; #database; #initializing; #queue = new AsyncSqliteMutationQueue();
+  #dataDir; #database; #initializing; #queue = new AsyncSqliteMutationQueue(); #writer;
   #now; #policy; #alive; #instanceId;
   constructor({ dataDir, policy, now = Date.now, isAlive = processIsAlive, instanceId = randomUUID() }) {
     this.#dataDir = path.resolve(dataDir); this.#policy = policy; this.#now = now; this.#alive = isAlive;
     this.#instanceId = String(instanceId);
+    this.#writer = runtimeDatabaseMutations(this.#dataDir);
   }
   async initialize() {
     if (this.#database) return;
@@ -172,7 +173,7 @@ export class FileTransferStore {
       const db = new DatabaseSync(path.join(this.#dataDir, "runtime.sqlite"));
       db.exec("PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;");
       try {
-        await this.#queue.run(() => {
+        await this.#writer.run(() => {
           db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
           db.exec("BEGIN IMMEDIATE");
           try {
@@ -200,7 +201,7 @@ export class FileTransferStore {
   }
   async #tx(operation) {
     await this.initialize();
-    const result = await this.#queue.run(() => {
+    const result = await this.#queue.run(() => this.#writer.run(() => {
       const db = this.#database;
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -213,7 +214,7 @@ export class FileTransferStore {
         db.exec("COMMIT");
         return value;
       } catch (error) { db.exec("ROLLBACK"); throw error; }
-    });
+    }), { retryContention: false });
     if (result?.failure) throw transferError(result.failure, result.status ?? 410);
     return result;
   }
@@ -753,16 +754,8 @@ export class FileTransferStore {
       return { enqueuedBytes: chunk.length };
     }, { retryContention: false });
   }
-  async #retryOutputPhase(operation) {
-    const deadline = Date.now() + 2_000;
-    let delayMs = 10;
-    for (;;) {
-      try { return operation(); } catch (error) {
-        if (!sqliteContention(error) || Date.now() >= deadline) throw error;
-        await wait(delayMs);
-        delayMs = Math.min(200, delayMs * 2);
-      }
-    }
+  #retryOutputPhase(operation) {
+    return this.#writer.run(operation);
   }
   #markAmbiguousAfterOutputFailure(row, requestId) {
     return this.#retryOutputPhase(() => {

@@ -57,7 +57,7 @@ export async function assertPackageBackupRecovery(current) {
 export async function packageBackupRecoveryRequest(runtimeRoot, operationId, expectedRevision,
   expectedBindingSha256, helperRoot) {
   const root = await realpath(runtimeRoot);
-  const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data") });
+  const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data"), externalRuntimeRoot: root });
   const original = store.getReadonly(operationId);
   const binding = await assertPackageBackupRecovery(original);
   if (binding.runtimeRoot !== root || original.revision !== Number(expectedRevision)
@@ -91,7 +91,7 @@ export async function readPackageBackupRecoveryRequest(requestFile) {
     || !SHA.test(request.expectedBindingSha256 ?? "") || !SHA.test(request.expectedOriginalSha256 ?? "")) {
     throw new Error("Invalid addressed package backup recovery request");
   }
-  const store = new MaintenanceOperationStore({ dataDir: path.join(await realpath(request.runtimeRoot), "data") });
+  const store = new MaintenanceOperationStore({ dataDir: path.join(await realpath(request.runtimeRoot), "data"), externalRuntimeRoot: request.runtimeRoot });
   return { request, file, store, requestSha256: packageBindingDigest(request) };
 }
 
@@ -158,8 +158,7 @@ export async function settlePackageBackupRecoveryStage(store, operationId, nativ
     await assertPackageBackupRecoveryFiles(request, binding);
     await assertRetired();
     await lease.assertOwned();
-    await store.runRestartMutation(() => {
-      const saved = store.transition(operationId, { status: "failed", outcome: "failed", phase: "retained-stopped-current", metadata: {
+    const saved = await store.checkpointTransition(operationId, { status: "failed", outcome: "failed", phase: "retained-stopped-current", metadata: {
         packageBackupRecovery: { ...recovery, phase: "settled", native,
           disposition: request.disposition, retainedReleaseId: binding.old.releaseId,
           priorOutcome: "unknown", installInvoked: false, launchInvoked: false,
@@ -168,8 +167,7 @@ export async function settlePackageBackupRecoveryStage(store, operationId, nativ
             originalNative: request.native, closedFenceSha256: request.closedFence.sha256,
             acceptanceSha256: request.acceptance.sha256 } },
       } }, { expectedRevision: current.revision });
-      if (!saved.applied) throw new Error("Package backup recovery native CAS changed");
-    }, { requestId: operationId });
+    if (!saved.applied) throw new Error("Package backup recovery native CAS changed");
   });
   return store.getReadonly(operationId);
 }
@@ -190,15 +188,13 @@ export async function recoverPackageBackup(requestFile, { executeHost = execute 
   await assertPackageBackupRecoveryFiles(request, binding);
   // Preserve the entire unknown row before any native admission. This exact
   // intent cannot authorize a second Host after a lost reply or launch failure.
-  const admitted = await store.runRestartMutation(() => {
-    const fresh = store.getReadonly(request.operationId);
-    if (fresh.metadata.packageBackupRecovery?.requestSha256 === requestSha256) return false;
-    const saved = store.transition(request.operationId, { metadata: { packageBackupRecovery: {
-      schema: 1, requestSha256, requestFile: file, original, disposition: request.disposition, phase: "native-intent",
-    } } }, { expectedRevision: original.revision });
-    if (!saved.applied) throw new Error("Package backup recovery CAS changed");
-    return true;
-  }, { requestId: request.operationId });
+  const saved = await store.checkpointTransition(request.operationId, { metadata: { packageBackupRecovery: {
+    schema: 1, requestSha256, requestFile: file, original, disposition: request.disposition, phase: "native-intent",
+  } } }, { expectedRevision: original.revision });
+  if (!saved.applied && saved.operation?.metadata?.packageBackupRecovery?.requestSha256 !== requestSha256) {
+    throw new Error("Package backup recovery CAS changed");
+  }
+  const admitted = saved.applied;
   if (admitted) {
     await executeHost(path.join(request.helper.directory, "AgentHub.RuntimeHost.exe"),
       ["--package-backup-recovery", binding.runtimeRoot, request.helper.directory, file.file],

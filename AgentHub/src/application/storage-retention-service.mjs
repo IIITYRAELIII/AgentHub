@@ -183,10 +183,8 @@ export class StorageRetentionService {
   // Retry only canonical SQL bookkeeping, never owner preview/effect/reconcile.
   // A contended create keeps its original identity throughout the bounded wait.
   #write(lease, operation, requestId) {
-    return this.#during("checkpoint", () => this.store.runMaintenanceMutation(async () => {
-      await lease.assertOwned();
-      return operation();
-    }, { requestId, onTiming: this.#passTiming && (({ queueWaitMs, contentionWaitMs }) => {
+    return this.#during("checkpoint", () => this.store.runMaintenanceMutation(operation, {
+      requestId, prepare: () => lease.assertOwned(), onTiming: this.#passTiming && (({ queueWaitMs, contentionWaitMs }) => {
       this.#passTiming.sqliteQueueMs += queueWaitMs;
       this.#passTiming.sqliteBusyMs += contentionWaitMs;
     }) }), { retentionOperationId: requestId });

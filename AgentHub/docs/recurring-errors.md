@@ -267,6 +267,10 @@ subsequent Worker-only Web read through the authenticated control path while
 upload timers remain off. Leave the final part of a full upload in flight,
 publish a newer version and confirm that the old part cannot advance the
 manifest. Repeat the accepted newer part and check that its ACK still succeeds.
+When off-thread snapshots and server receipts share runtime.sqlite, prove they
+wait for one file writer, while a warm committed read and unrelated preparation
+remain available. Exercise a separate live helper, its lost reply, old live
+protocol and stopped-runtime custody using the same operation revision.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

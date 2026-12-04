@@ -1,4 +1,5 @@
 import { readHistoricalRetentionGeneration } from "../infrastructure/persistence/task-publication-history.mjs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { StorageRetentionService } from "../application/storage-retention-service.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
@@ -17,6 +18,18 @@ export function withStorageRetentionLease(dataDir, operation) {
 
 export function storageRetentionEnabled({ environment = process.env } = {}) {
   return Boolean(environment.AGENT_HUB_RELEASE_ID) && environment.AGENT_HUB_ISOLATED_ACCEPTANCE !== "1";
+}
+
+export async function runApprovedInstallerStorageCleanup({ runtimeRoot, store, approved, readHealth, isStopping }) {
+  const owner = new RuntimeUpdateBackupRetention({ runtimeRoot, store, isStopping });
+  const service = new StorageRetentionService({ store, owners: [owner], isStopping,
+    readContext: async () => {
+      const health = await readHealth();
+      const pointer = JSON.parse(await readFile(path.join(runtimeRoot, "current.json"), "utf8"));
+      return { ready: health.live === true && health.ready === true && health.process?.releaseId === pointer.current,
+        busy: health.diagnostics?.storageRetention?.busy !== false, releaseId: pointer.current, isolated: false };
+    }, withLease: fn => withStorageRetentionLease(store.dataDir, fn) });
+  return { result: await service.runApproved(approved), status: service.status() };
 }
 
 export function createStorageRetentionComposition({ config, store, taskBoard, taskGitWorkspaces, releaseGitWorkspaces,

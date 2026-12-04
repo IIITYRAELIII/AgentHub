@@ -102,8 +102,7 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
   if (!knownPreApplyFailure && !abandonedWorker) return false;
 
   const root = runtimeRoot ?? path.resolve(dataDir, "..");
-  return withRuntimeInstallationLease(root, lease => store.runMaintenanceMutation(async () => {
-    await lease.assertOwned();
+  return withRuntimeInstallationLease(root, lease => store.runMaintenanceMutation(() => {
     const current = observe();
     if (!current?.live || !current.ready || current.degraded || current.process?.pid !== process.pid
       || current.process.instanceId !== process.instanceId || current.process.releaseId !== process.releaseId
@@ -113,7 +112,7 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
       ? { status: "failed", outcome: "recovered-before-apply", phase: "installer-recovered-before-apply", metadata }
       : { status: "reconciling", outcome: "unknown", phase: "installer-recovery-required", metadata };
     return store.transition(original.operationId, patch, { expectedRevision: original.revision }).applied;
-  }, { requestId: original.operationId }));
+  }, { requestId: original.operationId, prepare: () => lease.assertOwned() }));
 }
 
 export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0, runtimeReady = false }) {

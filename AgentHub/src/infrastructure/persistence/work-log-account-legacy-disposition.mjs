@@ -180,24 +180,24 @@ export class WorkLogAccountLegacyDisposition {
         }
         await installation.assertOwned(); await lease.assertOwned();
         if (!same(plan.context, await this.#context())) throw Error("legacy-context-changed");
-        child ??= this.store.create({ operationId, kind: KIND, streamId: "agent-hub-runtime", threadId,
+        child ??= await this.store.checkpointCreate({ operationId, kind: KIND, streamId: "agent-hub-runtime", threadId,
           metadata: { owner: OWNER, planSha256: sha256, decisionId: plan.decisionId, decisionReceipt,
             intentionalOlderRollbackLoss: true, originalMigrationReceipts: "absent-not-adopted", target, anchors: plan.anchors } });
-        const save = patch => {
-          const result = this.store.transition(operationId, patch, { expectedRevision: child.revision });
+        const save = async patch => {
+          const result = await this.store.checkpointTransition(operationId, patch, { expectedRevision: child.revision });
           if (!result.applied) throw Error("legacy-original-cas"); child = result.operation;
         };
         await this.beforeDelete?.({ target, operationId });
         const guardStarted = performance.now();
         await installation.assertOwned(); await lease.assertOwned(); await this.#guard(plan, target);
         const guardMs = performance.now() - guardStarted;
-        save({ status: "running", phase: "pruning", metadata: { intent: { path: target.path, sha256: target.sha256 } } });
+        await save({ status: "running", phase: "pruning", metadata: { intent: { path: target.path, sha256: target.sha256 } } });
         const nativeStarted = performance.now();
         try {
           await this.deleteEntry(target.path, target, plan.anchors);
           if (await lstat(target.path).then(() => true, e => { if (missing(e)) return false; throw e; })) throw Error("legacy-target-still-present");
           await installation.assertOwned(); await lease.assertOwned();
-          save({ status: "succeeded", phase: "complete", outcome: "removed", metadata: { intent: null,
+          await save({ status: "succeeded", phase: "complete", outcome: "removed", metadata: { intent: null,
             timings: { guardMs, nativeAndJoinMs: performance.now() - nativeStarted }, result: { status: "removed", logicalBytes: Number(target.size) } } });
           outcomes.push({ operationId, status: "removed", logicalBytes: Number(target.size) });
         } catch (error) {
@@ -205,7 +205,7 @@ export class WorkLogAccountLegacyDisposition {
           // the admitted intent on the same canonical maintenance original.
           try {
             await installation.assertOwned(); await lease.assertOwned();
-            save({ status: "reconciling", phase: "reconciling", outcome: "unknown", metadata: {
+            await save({ status: "reconciling", phase: "reconciling", outcome: "unknown", metadata: {
               timings: { guardMs, nativeAndJoinMs: performance.now() - nativeStarted }, result: { status: "unknown" } } });
           } catch (settlementError) { throw new AggregateError([error, settlementError], "Legacy deletion and durable settlement failed", { cause: error }); }
           return { status: "unknown", operationId, outcomes };
