@@ -4,6 +4,7 @@ import path from "node:path";
 import { launchBrowser, openFixture, bridgeCalls, persistedRecovery, snapshot } from "./composer-production.fixture.mjs";
 
 const draftKey = "agent-hub:composer-drafts:v1:vscode";
+const steerRaceRefusal = "Сообщение уже отправляется; изменить текущий ход нельзя";
 async function attach(page, size = 2 * 1024 * 1024 + 7) {
   await page.locator("[data-composer-input]").fill("Resume exact attachment");
   await page.locator("[data-file-input]").setInputFiles({ name: "archive.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(size, 7) });
@@ -11,13 +12,14 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
 }
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
 
-async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = false } = {}) {
+async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = false,
+  steerError = steerRaceRefusal } = {}) {
   const current = snapshot();
   Object.assign(current.tasks[0], { running: true, run: {
     turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
   } });
   await openFixture(page, { fixtureSnapshot: current });
-  await page.evaluate(({ steerAccepted, holdSteerSnapshot }) => {
+  await page.evaluate(({ steerAccepted, holdSteerSnapshot, steerError }) => {
     const bridge = window.__agentHubVscode;
     const post = bridge.postMessage;
     const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
@@ -44,7 +46,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
             if (steerAccepted) {
               respond(message, { accepted: true, steered: true, turnId: "running-turn", threadId, clientUserMessageId });
             } else {
-              respond(message, null, "Fixture steer refused");
+              respond(message, null, steerError);
             }
           };
         } else {
@@ -63,7 +65,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
         provider, threadId, streamId, clientUserMessageId, id,
         queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
     };
-  }, { steerAccepted, holdSteerSnapshot });
+  }, { steerAccepted, holdSteerSnapshot, steerError });
   await page.locator("[data-composer-input]").fill("Queue this before any refresh");
   await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
   await page.waitForFunction(() => window.__queueControlCalls.length === 1);
@@ -100,7 +102,7 @@ for (const steerAccepted of [true, false]) {
       await page.waitForFunction(() => window.__queueControlCalls.length === 2);
       assert.equal(await page.locator(".queue-item").count(), 0);
       await page.evaluate(() => window.__replyToSteer());
-      const expected = steerAccepted ? "Сообщение добавлено в текущий ход" : "Fixture steer refused";
+      const expected = steerAccepted ? "Сообщение добавлено в текущий ход" : steerRaceRefusal;
       await page.waitForFunction(expected => window.__toastHistory.some(message => message.includes(expected)),
         expected, { timeout: 2_500 });
       assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);
@@ -111,6 +113,21 @@ for (const steerAccepted of [true, false]) {
     }
   });
 }
+
+test("an ambiguous steer failure keeps the queue action fenced until readback", { timeout: 20_000 }, async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const row = await openLiveQueueFixture(page, {
+    holdSteerSnapshot: true, steerError: "Fixture runtime save failed after steer",
+  });
+  await row.locator("[data-action='queue-steer']").click();
+  await page.waitForFunction(() => window.__queueControlCalls.length === 2);
+  await page.evaluate(() => window.__replyToSteer());
+  await assert.rejects(() => row.locator("[data-action='queue-steer']").waitFor({ timeout: 1_000 }),
+    { name: "TimeoutError" });
+  assert.equal(await page.evaluate(() => window.__queueControlCalls.length), 2);
+});
 
 test("upload hides header actions only while active and keeps the separate queue", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();

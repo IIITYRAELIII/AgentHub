@@ -6283,17 +6283,26 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue, clientTraceId = commandT
     queueActionsInFlight.delete(key);
   }
 }));
-async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settleBeforeReadback = false } = {}) {
+const settledQueueSteerRefusals = new Set([
+  "Сообщение уже отправляется; изменить текущий ход нельзя",
+  "Текущий ход уже нельзя изменить; сообщение осталось в очереди",
+  "Текущий ход уже завершён; сообщение осталось в очереди",
+]);
+
+async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settleSteerBeforeReadback = false } = {}) {
   const key = String(id ?? "").trim();
   if (!key || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return null;
   queueActionsInFlight.add(key);
   let settled = false;
   try {
     const result = await operation();
-    settled = settleBeforeReadback;
+    settled = settleSteerBeforeReadback;
     return result;
   } catch (error) {
-    settled = settleBeforeReadback && messageSendDefinitelyRejected(error);
+    // A generic request failure can follow a provider effect. Only these
+    // definite refusals confirm that this attempt did not move the message.
+    settled = settleSteerBeforeReadback && messageSendDefinitelyRejected(error)
+      && settledQueueSteerRefusals.has(error.message);
     throw error;
   } finally {
     try {
@@ -6363,7 +6372,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
   }
   renderTaskQueue(taskIdValue);
   agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
-}, { settleBeforeReadback: true })));
+}, { settleSteerBeforeReadback: true })));
 async function composerAttachmentFromQueue(attachment, clientTraceId) {
   const { blob, name, type } = await attachmentBlob(attachment, clientTraceId);
   return {
