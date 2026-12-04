@@ -16,7 +16,7 @@
     "selection", "server", "status", "stream", "task", "usage", "workspace-search", "workspace"]);
   const targets = [
     ["[data-composer]", "composer"], ["[data-view-button]", "navigation"],
-    ["[data-mobile-button]", "navigation"], ["[data-stream-task-id]", "stream"],
+    ["[data-mobile-button]", "navigation"], ["[data-workspace-select]", "workspace"], ["[data-stream-task-id]", "stream"],
     ["[data-task-card-modal]", "task-card"], ["[data-task-board]", "task-board"],
     ["[data-queue]", "queue"], ["[data-journal-view]", "journal"], ["[data-server-view]", "server"],
     ["[data-statistics-view]", "statistics"],
@@ -41,6 +41,8 @@
   const view = () => views.has(global.document?.documentElement?.dataset?.view)
     ? global.document.documentElement.dataset.view : "chat";
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
+    || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
     || (event?.stage === "ui-control" && event.metadata?.action === "terminal-live-final-received")
     || (event?.stage === "ui-render" && event.metadata?.action === "terminal-live-final-paint")
     || (event?.stage === "ui-render" && event.metadata?.action === "attachment-viewer-load"

@@ -4525,8 +4525,13 @@ let streamTabsOverflowFrame = 0;
 let activeStreamTabDrag = null;
 
 function scheduleStreamTabsOverflow() {
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId();
   window.cancelAnimationFrame(streamTabsOverflowFrame);
-  streamTabsOverflowFrame = window.requestAnimationFrame(syncStreamTabsOverflow);
+  streamTabsOverflowFrame = window.requestAnimationFrame(() => {
+    if (commandId) trace.measure("ui-render", "stream-tabs-layout", syncStreamTabsOverflow, commandId);
+    else syncStreamTabsOverflow();
+  });
 }
 
 function syncStreamTabsOverflow() {
@@ -5073,6 +5078,16 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
   return item;
 }
 
+function selectWorkspaceFromUi(workspaceId, event, preservePane) {
+  const trace = window.AgentHubCommandTrace;
+  const captured = trace.interactionFor(event);
+  const selectionTrace = captured ?? { commandId: trace.newId(), started: trace.now() };
+  trace.measure("ui-interaction", "workspace-open", () => {
+    const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+    if (target) selectTaskFromUi(target.id, { preserveTaskList: true, preservePane, selectionTrace });
+  }, selectionTrace.commandId);
+}
+
 let workspaceDblclickCandidate = null;
 taskList.addEventListener("click", (event) => {
   const workspace = event.target.closest("[data-workspace-select]");
@@ -5080,11 +5095,7 @@ taskList.addEventListener("click", (event) => {
   const workspaceId = String(workspace.dataset.workspaceSelect ?? "");
   if (event.detail === 1) workspaceDblclickCandidate = { workspaceId };
   else if (workspaceDblclickCandidate?.workspaceId !== workspaceId) workspaceDblclickCandidate = null;
-  const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  if (target) selectTaskFromUi(target.id, {
-    preserveTaskList: true,
-    preservePane: surface === "mobile",
-  });
+  selectWorkspaceFromUi(workspaceId, event, surface === "mobile");
 });
 taskList.addEventListener("dblclick", (event) => {
   const candidate = workspaceDblclickCandidate;
@@ -5124,8 +5135,7 @@ taskList.addEventListener("keydown", (event) => {
   if (!workspace) return;
   event.preventDefault();
   const workspaceId = String(workspace.dataset.workspaceSelect ?? "");
-  const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  if (target) selectTaskFromUi(target.id, { preserveTaskList: true });
+  selectWorkspaceFromUi(workspaceId, event, false);
 });
 taskList.addEventListener("toggle", (event) => {
   const details = event.target.closest?.("[data-workspace-folder-details]");
@@ -6022,16 +6032,18 @@ function selectTaskFromUi(id, {
   preserveTaskList = false,
   preserveStreamTabs = false,
   preservePane = false,
+  selectionTrace = null,
 } = {}) {
   if (!id) return;
-  const selectionStarted = performance.now();
+  const selectionStarted = selectionTrace?.started ?? performance.now();
+  const detail = { id, selectionStarted, selectionTraceId: selectionTrace?.commandId };
   const target = state.tasks.find(task => task.id === id);
   const saved = savedChatPosition(target);
   const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
     || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
-    emit("task:select", { id, selectionStarted });
+    emit("task:select", detail);
     return;
   }
   saveDraft();
@@ -6049,7 +6061,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", { id, selectionStarted });
+  emit("task:select", detail);
 }
 
 /* ================================================================== чат */

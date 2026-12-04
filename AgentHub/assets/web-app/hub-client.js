@@ -4063,7 +4063,7 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-function selectChatTask({ id, selectionStarted }) {
+function selectChatTask({ id, selectionStarted, selectionTraceId }) {
   const identity = taskIdentity(id);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
@@ -4084,8 +4084,14 @@ function selectChatTask({ id, selectionStarted }) {
   if (!saved && focusedHistoryWindowByTask.get(id)?.turnTarget) clearFocusedHistoryWindow(id);
   const retained = page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
     && (!focusedHistoryWindowByTask.has(id) || saved);
-  const traceId = commandTrace.newId();
+  const traceId = selectionTraceId || commandTrace.newId();
   const started = Number.isFinite(selectionStarted) ? selectionStarted : performance.now();
+  const replaceSelectionRoute = () => {
+    replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+    if (selectionTraceId) {
+      commandTrace.record("ui-navigation", "workspace-route", performance.now() - started, traceId, identity);
+    }
+  };
   selectionTail = runNavigation(
     identity,
     async () => {
@@ -4117,7 +4123,7 @@ function selectChatTask({ id, selectionStarted }) {
         return Object.assign(opened, { aroundMessages });
       }
       if (retained) {
-        replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+        replaceSelectionRoute();
         agentHub.selectTask(id);
         syncHistoryPagination(id);
         renderTaskMessages(id, { preserveScroll: true, ...(priority ? { exactNavigation: {
@@ -4153,7 +4159,7 @@ function selectChatTask({ id, selectionStarted }) {
       const historyRead = { id, identity, controller: new AbortController() };
       coldSelectionRead = historyRead;
       syncHistoryPagination(id);
-      replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+      replaceSelectionRoute();
       agentHub.selectTask(id);
       commandTrace.afterPaint("ui-render", "stream-shell-paint", started, traceId, identity, null,
         () => stillOpening() && selectedTaskId === id && !document.hidden
