@@ -58,7 +58,8 @@ function observeRuntimeSave(trace, waiters) {
             queueDepth: waiter.queueDepth, monotonicDurationMs: elapsedMs,
             metadata: { operationSpanId, startedAtMs, queueWaitMs: started - waiter.enqueuedAt, batchQueueWaitMs,
               waiters: waiters.length, phases, ledger, writerReplyWaitMs, writer,
-              serializedCodeUnits: this.serializedCodeUnits } });
+              serializedCodeUnits: this.serializedCodeUnits,
+              writerAdmissionWaitMs: this.writerAdmissionWaitMs, writerAdmissionDepth: this.writerAdmissionDepth } });
         }
       } catch { /* Diagnostics cannot change the persistence result. */ }
     },

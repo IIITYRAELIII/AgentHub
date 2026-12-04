@@ -1,6 +1,6 @@
 import { observeRuntimeWorkerMemory } from "../../domain/runtime-worker-memory.mjs";
 import { serializableTaskRun } from "../../domain/task-runs.mjs";
-import { renameSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,6 +8,7 @@ import { Worker } from "node:worker_threads";
 
 import { readJsonWithBackup } from "./state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import {
   MessageCommandLedgerStore,
   overlayMessageCommandLedgerSync,
@@ -33,6 +34,21 @@ function preserveCorruptRuntimeDatabase(dataDir) {
     }
   }
   return preserved;
+}
+
+export function readRuntimeTable(dataDir, table, read) {
+  let database;
+  try {
+    database = openRuntimeDatabase(dataDir, { readOnly: true });
+    const schema = database.prepare("SELECT type FROM sqlite_schema WHERE name = ?").get(table);
+    if (!schema) return null;
+    if (schema.type !== "table") throw new Error("Invalid runtime table schema type");
+    return read(database);
+  } catch (error) {
+    // SQLite reports CANTOPEN for a missing read-only file.
+    if (!database && (Number(error.errcode) & 0xff) === 14 && !existsSync(runtimeDatabasePath(dataDir))) return null;
+    throw error;
+  } finally { database?.close(); }
 }
 
 export function runtimeDatabasePath(dataDir) {
@@ -296,6 +312,7 @@ export class RuntimeStateStore {
   #scopedDeferredRuns = new WeakSet();
   #messageCommandExpiry = null;
   #writer;
+  #writerMutations;
   #dataDir;
   #legacyFile;
   #legacyBackupFile;
@@ -324,7 +341,7 @@ export class RuntimeStateStore {
       ...messageCommandOptions,
     });
     this.#commandTrace = commandTrace;
-    this.#writer = new RuntimeStateWriter(this.#dataDir);
+    this.#writerMutations = runtimeDatabaseMutations(this.#dataDir);
   }
 
   async load() {
@@ -379,7 +396,17 @@ export class RuntimeStateStore {
         content = sync("serialization", () => JSON.stringify(compacted));
         if (timing && typeof content === "string") timing.serializedCodeUnits = content.length;
       }
-      return this.#writer.request("save-state", { content }, timing);
+      return this.#writerMutations.run(() => {
+        this.#writer ??= new RuntimeStateWriter(this.#dataDir);
+        return this.#writer.request("save-state", { content }, timing);
+      }, {
+        // The worker still owns its transaction retry and exact acknowledgment.
+        retryContention: false,
+        onTiming: timing && (({ queueWaitMs, queueDepth }) => {
+          timing.writerAdmissionWaitMs = queueWaitMs;
+          timing.writerAdmissionDepth = queueDepth;
+        }),
+      });
     }, { timeoutMs: 5_000 });
   }
 

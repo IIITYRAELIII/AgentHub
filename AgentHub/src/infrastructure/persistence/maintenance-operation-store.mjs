@@ -11,8 +11,10 @@ import {
   transitionMaintenanceOperation,
   unknownMaintenanceOutcome,
 } from "../../domain/maintenance-operation.mjs";
-import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
+import { openRuntimeDatabase, readRuntimeTable, runtimeDatabasePath } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
+import { externalRuntimeMaintenanceCheckpoint } from "./runtime-maintenance-checkpoint.mjs";
 import { packageBindingDigest } from "../../domain/runtime-package-identity.mjs";
 
 const BACKUP_ORIGIN_INDEX = "maintenance_operations_backup_origin_idx";
@@ -115,21 +117,55 @@ function readStorageDiscoveryPage(database, { index, scope, after, limit, cooper
 
 export class MaintenanceOperationStore {
   #initialized = false;
-  #restartMutations = new AsyncSqliteMutationQueue();
+  #restartMutations;
+  #ordered = new AsyncSqliteMutationQueue();
+  #externalRuntimeRoot;
 
-  constructor({ dataDir, idFactory = randomUUID, now = () => new Date().toISOString() } = {}) {
+  constructor({ dataDir, idFactory = randomUUID, now = () => new Date().toISOString(), externalRuntimeRoot = null } = {}) {
     if (!String(dataDir ?? "").trim()) throw new TypeError("dataDir is required");
     this.dataDir = path.resolve(dataDir);
+    this.#restartMutations = runtimeDatabaseMutations(this.dataDir);
+    this.#externalRuntimeRoot = externalRuntimeRoot;
     this.idFactory = idFactory;
     this.now = now;
   }
 
-  runMaintenanceMutation(operation, options = {}) {
-    return this.#restartMutations.run(operation, options);
+  runMaintenanceMutation(operation, { prepare, ...options } = {}) {
+    if (!prepare) {
+      return this.#ordered.run(() => this.#restartMutations.run(operation, options), { retryContention: false });
+    }
+    // A retry rechecks the outside proof, but the per-file writer only runs SQL.
+    return this.#ordered.run(async () => {
+      for (;;) {
+        await this.#restartMutations.idle();
+        const prepared = await prepare();
+        // Another writer may have arrived during preparation. Do not place
+        // an already prepared proof behind it; redo the proof after it drains.
+        if (this.#restartMutations.diagnostics().queued) continue;
+        return this.#restartMutations.run(() => operation(prepared), { ...options, retryContention: false, onTiming: null });
+      }
+    }, options);
   }
 
   runRestartMutation(operation, options = {}) {
     return this.runMaintenanceMutation(operation, options);
+  }
+
+  checkpointCreate(record, options = {}) {
+    const operationId = record.operationId;
+    const write = () => this.runMaintenanceMutation(() => this.create(record), { ...options, requestId: operationId });
+    return this.#externalRuntimeRoot
+      ? externalRuntimeMaintenanceCheckpoint(this, this.#externalRuntimeRoot, { action: "create", operationId, record }, { write })
+      : write();
+  }
+
+  checkpointTransition(operationId, changes, { expectedRevision, ...options } = {}) {
+    const write = () => this.runMaintenanceMutation(() => this.transition(operationId, changes, { expectedRevision }),
+      { ...options, requestId: operationId });
+    return this.#externalRuntimeRoot
+      ? externalRuntimeMaintenanceCheckpoint(this, this.#externalRuntimeRoot,
+        { action: "transition", operationId, changes, revision: expectedRevision }, { write })
+      : write();
   }
 
   #withDatabase(callback) {
@@ -159,14 +195,17 @@ export class MaintenanceOperationStore {
       updatedAt: input.updatedAt ?? input.createdAt ?? this.now(),
     });
     return this.#withDatabase((database) => {
-      const exclusive = operation.kind === "restart" && operation.streamId === "agent-hub-installer"
-        && !maintenanceOperationIsTerminal(operation);
+      const bootstrap = operation.kind === "restart" && operation.streamId === "agent-hub-runtime"
+        && operation.phase === "package-bootstrap-intent";
+      const exclusive = bootstrap || (operation.kind === "restart" && operation.streamId === "agent-hub-installer"
+        && !maintenanceOperationIsTerminal(operation));
       if (exclusive) database.exec("BEGIN IMMEDIATE");
       try {
         const existing = operationFromRow(database.prepare(
           "SELECT operation_json FROM maintenance_operations WHERE operation_id = ?",
         ).get(operation.operationId));
         if (existing) {
+          if (bootstrap) throw new Error("Another original maintenance operation owns the runtime");
           for (const name of ["kind", "streamId", "threadId"]) {
             if (existing[name] !== operation[name]) throw new Error(`operation identity conflict: ${name}`);
           }
@@ -188,20 +227,14 @@ export class MaintenanceOperationStore {
   get(operationId) {
     const id = String(operationId ?? "").trim();
     if (!id) return null;
-    return this.#withDatabase((database) => operationFromRow(database.prepare(
+    return readRuntimeTable(this.dataDir, "maintenance_operations", (database) => operationFromRow(database.prepare(
       "SELECT operation_json FROM maintenance_operations WHERE operation_id = ?",
     ).get(id)));
   }
 
-  // Evidence consumers must not initialize/migrate a runtime or acquire its WAL
-  // writer merely to observe an existing original. The ordinary writer is unchanged.
+  // Reads never initialize the optional maintenance schema.
   getReadonly(operationId) {
-    const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
-    try {
-      return operationFromRow(database.prepare(
-        "SELECT operation_json FROM maintenance_operations WHERE operation_id = ?",
-      ).get(operationId));
-    } finally { database.close(); }
+    return this.get(operationId);
   }
 
   // Bounded original discovery, never a filesystem/scratch-directory sweep.
@@ -243,19 +276,14 @@ export class MaintenanceOperationStore {
   }
 
   activeFor(scope = {}) {
-    return this.#withDatabase((database) => readActiveOperation(database, scope));
+    return readRuntimeTable(this.dataDir, "maintenance_operations", database => readActiveOperation(database, scope));
   }
 
   activeForReadonly({ kind, streamId, threadId, allowMissingTable = false } = {}) {
+    if (allowMissingTable) return this.activeFor({ kind, streamId, threadId });
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
-    try {
-      if (allowMissingTable) {
-        const schema = database.prepare("SELECT type FROM sqlite_schema WHERE name = 'maintenance_operations'").get();
-        if (!schema) return null;
-        if (schema.type !== "table") throw new Error("Invalid maintenance operation schema type");
-      }
-      return readActiveOperation(database, { kind, streamId, threadId });
-    } finally { database.close(); }
+    try { return readActiveOperation(database, { kind, streamId, threadId }); }
+    finally { database.close(); }
   }
 
   forProviderTurn({ kind, threadId, providerTurnId } = {}) {
@@ -263,7 +291,7 @@ export class MaintenanceOperationStore {
     const exactThreadId = String(threadId ?? "").trim();
     const exactTurnId = String(providerTurnId ?? "").trim();
     if (!exactKind || !exactThreadId || !exactTurnId) return null;
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
+    return readRuntimeTable(this.dataDir, "maintenance_operations", (database) => operationFromRow(database.prepare(`
       SELECT operation_json FROM maintenance_operations
       WHERE kind = ? AND thread_id = ? AND provider_turn_id = ?
       ORDER BY updated_at DESC LIMIT 1
@@ -490,12 +518,15 @@ export class MaintenanceOperationStore {
   latestSettledRestart({ since = "" } = {}) {
     // SQLite otherwise can choose the global status index and sort unrelated operations.
     // Preserve its failure-first and primary-key order when time and revision tie.
-    return this.#withDatabase((database) => operationFromRow(database.prepare(`
-      SELECT operation_json FROM maintenance_operations
-      INDEXED BY maintenance_operations_settled_restart_idx
-      WHERE kind = 'restart' AND status IN ('succeeded', 'failed') AND updated_at >= ?
-      ORDER BY updated_at DESC, revision DESC, status ASC, operation_id ASC LIMIT 1
-    `).get(String(since ?? ""))));
+    return readRuntimeTable(this.dataDir, "maintenance_operations", database => {
+      const index = database.prepare("SELECT 1 FROM sqlite_schema WHERE name = ?").get("maintenance_operations_settled_restart_idx");
+      const source = index ? "maintenance_operations INDEXED BY maintenance_operations_settled_restart_idx" : "maintenance_operations";
+      return operationFromRow(database.prepare(`
+        SELECT operation_json FROM ${source}
+        WHERE kind = 'restart' AND status IN ('succeeded', 'failed') AND updated_at >= ?
+        ORDER BY updated_at DESC, revision DESC, status ASC, operation_id ASC LIMIT 1
+      `).get(String(since ?? "")));
+    });
   }
 
   settle(operationId, { succeeded, phase, metadata = {} } = {}) {

@@ -11,6 +11,7 @@ import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { retryAgentHubStartup } from "../application/agent-hub-startup-coordinator.mjs";
 import { StreamMessagePinService } from "../application/stream-message-pin-service.mjs";
 import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-directory-picker-service.mjs";
+import { runRuntimeMaintenanceCheckpoint } from "../infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
@@ -693,6 +694,9 @@ export function createDesktopShellComposition({
         snapshot: await desktopReadSystem.desktopSnapshot(),
       }),
       runtimeHealth,
+      runtimeMaintenanceCheckpoint: params => runRuntimeMaintenanceCheckpoint(maintenanceOperations, {
+        dataDir: config.dataDir, instanceId: agentHubRuntimeHealth.snapshot().process.instanceId,
+      }, params),
       claimInstallerWaitCutover: params => claimInstallerWaitCutover({
         store: maintenanceOperations, dataDir: config.dataDir, observe: runtimeHealth,
         isStopping: () => hostState.stopping || !desktopRunCoordinator,

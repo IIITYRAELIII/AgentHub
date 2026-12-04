@@ -7,7 +7,7 @@ import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
@@ -354,7 +354,7 @@ function selectCompletionTime(database, terminal, startedAt = terminal?.payload?
 
 export class ProviderTurnTerminalStore {
   #dataDir;
-  #mutations = new AsyncSqliteMutationQueue();
+  #mutations;
   #mutationTimeoutMs;
   #configured = false;
 
@@ -362,6 +362,7 @@ export class ProviderTurnTerminalStore {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("ProviderTurnTerminalStore dataDir is required");
     this.#dataDir = dataDir;
+    this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
   }
 
@@ -384,6 +385,13 @@ export class ProviderTurnTerminalStore {
       database.close();
       throw error;
     }
+  }
+
+  async #read(operation) {
+    // At cold start this instance may still own a legacy schema migration.
+    if (!this.#configured) await this.#enqueue(() => this.#database().close());
+    const database = openRuntimeDatabase(this.#dataDir, { readOnly: true });
+    try { return operation(database); } finally { database.close(); }
   }
 
   async backfillReadyAnswerTitles({ signal } = {}) {
@@ -845,32 +853,28 @@ export class ProviderTurnTerminalStore {
 
   get(value, { maximumPayloadBytes = null } = {}) {
     const key = identity(value);
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try { return selectTerminal(database, key, maximumPayloadBytes); } finally { database.close(); }
+    return this.#read(database => {
+      return selectTerminal(database, key, maximumPayloadBytes);
     });
   }
-
   readRevision(value, { includeCommandId = false } = {}) {
     const key = identity(value);
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        const row = database.prepare(`
-          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error,
-                 outbox.command_client_user_message_id AS command_id
-          FROM provider_turn_terminals AS terminal
-          LEFT JOIN provider_turn_terminal_outbox AS outbox
-            ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
-            AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
-          WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
-        `).get(key.provider, key.threadId, key.turnId);
-        return row ? {
-          terminalRevision: Number(row.revision),
-          commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
-          ...(includeCommandId ? { commandId: row.command_id ?? "" } : {}),
-        } : null;
-      } finally { database.close(); }
+    return this.#read(database => {
+      const row = database.prepare(`
+        SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error,
+               outbox.command_client_user_message_id AS command_id
+        FROM provider_turn_terminals AS terminal
+        LEFT JOIN provider_turn_terminal_outbox AS outbox
+          ON outbox.provider = terminal.provider AND outbox.thread_id = terminal.thread_id
+          AND outbox.turn_id = terminal.turn_id AND outbox.terminal_revision = terminal.terminal_revision
+        WHERE terminal.provider = ? AND terminal.thread_id = ? AND terminal.turn_id = ?
+      `).get(key.provider, key.threadId, key.turnId);
+      return row ? {
+        terminalRevision: Number(row.revision),
+        commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
+        ...(includeCommandId ? { commandId: row.command_id ?? "" } : {}),
+      } : null;
+
     });
   }
 
@@ -907,45 +911,43 @@ export class ProviderTurnTerminalStore {
 
   commandRecoveryEvidence(value, terminalRevision) {
     const key = identity(value);
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        const row = database.prepare(`
-          SELECT
-            json_extract(payload_json, '$.commandIdentityConflicted') AS conflict,
-            json_extract(payload_json, '$.identity.provider') AS provider,
-            json_extract(payload_json, '$.identity.threadId') AS thread_id,
-            json_extract(payload_json, '$.identity.turnId') AS turn_id,
-            json_extract(payload_json, '$.terminalRevision') AS revision,
-            json_extract(payload_json, '$.completion.clientUserMessageId') AS completion_id,
-            json_extract(payload_json, '$.completion.runId') AS run_id,
-            json_extract(payload_json, '$.history.commandIdentityConflicted') AS history_conflict,
-            json_extract(payload_json, '$.history.clientUserMessageId') AS history_id,
-            json_extract(payload_json, '$.history.id') AS history_run_id,
-            json_extract(payload_json, '$.history.provider') AS history_provider,
-            json_extract(payload_json, '$.history.threadId') AS history_thread_id,
-            json_extract(payload_json, '$.history.turnId') AS history_turn_id,
-            json_extract(payload_json, '$.history.providerStart') AS provider_start
-          FROM provider_turn_terminal_outbox
-          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-            AND json_valid(payload_json)
-        `).get(key.provider, key.threadId, key.turnId, terminalRevision);
-        if (!row) return null;
-        if (row.provider !== key.provider || row.thread_id !== key.threadId || row.turn_id !== key.turnId
-          || row.revision !== terminalRevision || (row.run_id && row.history_run_id && row.run_id !== row.history_run_id)) {
-          return { conflicted: true };
-        }
-        const { id, conflicted } = terminalMessageCommandEvidence({
-          commandIdentityConflicted: row.conflict === 1,
-          completion: { clientUserMessageId: row.completion_id },
-          history: {
-            commandIdentityConflicted: row.history_conflict === 1,
-            clientUserMessageId: row.history_id, provider: row.history_provider,
-            threadId: row.history_thread_id, turnId: row.history_turn_id, providerStart: parseJson(row.provider_start),
-          },
-        }, key);
-        return { id, conflicted, runId: row.run_id ?? row.history_run_id };
-      } finally { database.close(); }
+    return this.#read(database => {
+      const row = database.prepare(`
+        SELECT
+          json_extract(payload_json, '$.commandIdentityConflicted') AS conflict,
+          json_extract(payload_json, '$.identity.provider') AS provider,
+          json_extract(payload_json, '$.identity.threadId') AS thread_id,
+          json_extract(payload_json, '$.identity.turnId') AS turn_id,
+          json_extract(payload_json, '$.terminalRevision') AS revision,
+          json_extract(payload_json, '$.completion.clientUserMessageId') AS completion_id,
+          json_extract(payload_json, '$.completion.runId') AS run_id,
+          json_extract(payload_json, '$.history.commandIdentityConflicted') AS history_conflict,
+          json_extract(payload_json, '$.history.clientUserMessageId') AS history_id,
+          json_extract(payload_json, '$.history.id') AS history_run_id,
+          json_extract(payload_json, '$.history.provider') AS history_provider,
+          json_extract(payload_json, '$.history.threadId') AS history_thread_id,
+          json_extract(payload_json, '$.history.turnId') AS history_turn_id,
+          json_extract(payload_json, '$.history.providerStart') AS provider_start
+        FROM provider_turn_terminal_outbox
+        WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+          AND json_valid(payload_json)
+      `).get(key.provider, key.threadId, key.turnId, terminalRevision);
+      if (!row) return null;
+      if (row.provider !== key.provider || row.thread_id !== key.threadId || row.turn_id !== key.turnId
+        || row.revision !== terminalRevision || (row.run_id && row.history_run_id && row.run_id !== row.history_run_id)) {
+        return { conflicted: true };
+      }
+      const { id, conflicted } = terminalMessageCommandEvidence({
+        commandIdentityConflicted: row.conflict === 1,
+        completion: { clientUserMessageId: row.completion_id },
+        history: {
+          commandIdentityConflicted: row.history_conflict === 1,
+          clientUserMessageId: row.history_id, provider: row.history_provider,
+          threadId: row.history_thread_id, turnId: row.history_turn_id, providerStart: parseJson(row.provider_start),
+        },
+      }, key);
+      return { id, conflicted, runId: row.run_id ?? row.history_run_id };
+
     });
   }
 
@@ -978,66 +980,46 @@ export class ProviderTurnTerminalStore {
     const key = identity(value);
     const revision = Number(value?.terminalRevision);
     if (!Number.isSafeInteger(revision) || revision < 2) return Promise.resolve(null);
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return selectPrecedingProjectionCompletedAt(database, key, revision, value.payload?.completion?.startedAt);
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return selectPrecedingProjectionCompletedAt(database, key, revision, value.payload?.completion?.startedAt);
     });
   }
 
   committedProjectionKeys(values) {
     if (!values.length) return Promise.resolve([]);
     const inputs = values.map(identity);
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return database.prepare(`
-          SELECT current.provider, current.thread_id AS threadId, current.turn_id AS turnId
-          FROM json_each(?) AS requested
-          JOIN provider_turn_terminals AS current
-            ON current.provider = json_extract(requested.value, '$.provider')
-            AND current.thread_id = json_extract(requested.value, '$.threadId')
-            AND current.turn_id = json_extract(requested.value, '$.turnId')
-        `).all(JSON.stringify(inputs));
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return database.prepare(`
+        SELECT current.provider, current.thread_id AS threadId, current.turn_id AS turnId
+        FROM json_each(?) AS requested
+        JOIN provider_turn_terminals AS current
+          ON current.provider = json_extract(requested.value, '$.provider')
+          AND current.thread_id = json_extract(requested.value, '$.threadId')
+          AND current.turn_id = json_extract(requested.value, '$.turnId')
+      `).all(JSON.stringify(inputs));
     });
   }
 
   startupPendingCommands({ after = null } = {}) {
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return database.prepare(`
-          SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
-          JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
-          WHERE command_state = 'intent'
-            ${after ? "AND (outbox.provider, outbox.thread_id, outbox.turn_id) > (?, ?, ?)" : ""}
-          ORDER BY provider, thread_id, turn_id, terminal_revision
-          LIMIT 100
-        `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return database.prepare(`
+        SELECT ${OUTBOX_COLUMNS} FROM provider_turn_terminal_outbox AS outbox
+        JOIN provider_turn_terminals AS terminal USING (provider, thread_id, turn_id, terminal_revision)
+        WHERE command_state = 'intent'
+          ${after ? "AND (outbox.provider, outbox.thread_id, outbox.turn_id) > (?, ?, ?)" : ""}
+        ORDER BY provider, thread_id, turn_id, terminal_revision
+        LIMIT 100
+      `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
     });
   }
 
   nextAttachmentRecoveries() {
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return database.prepare(`
-          SELECT provider, thread_id AS threadId, turn_id AS turnId, details_json, retry_at_ms AS retryAtMs
-          FROM codex_terminal_attachment_recovery WHERE retry_at_ms IS NOT NULL
-          ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
-        `).all().map(({ details_json, ...job }) => ({ ...job, details: JSON.parse(details_json) }));
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return database.prepare(`
+        SELECT provider, thread_id AS threadId, turn_id AS turnId, details_json, retry_at_ms AS retryAtMs
+        FROM codex_terminal_attachment_recovery WHERE retry_at_ms IS NOT NULL
+        ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
+      `).all().map(({ details_json, ...job }) => ({ ...job, details: JSON.parse(details_json) }));
     });
   }
 
@@ -1060,38 +1042,28 @@ export class ProviderTurnTerminalStore {
   pending({ limit = 100, channel = null } = {}) {
     const filter = channel === "telegram" ? "telegram_state IN ('intent', 'uncertain')"
         : "state = 'pending' OR command_state = 'intent' OR telegram_state IN ('intent', 'uncertain')";
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return database.prepare(`
-          SELECT ${OUTBOX_COLUMNS}
-          FROM provider_turn_terminal_outbox AS outbox
-          ${CURRENT_TERMINAL_PAYLOAD}
-          WHERE ${filter}
-          ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
-          LIMIT ?
-        `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return database.prepare(`
+        SELECT ${OUTBOX_COLUMNS}
+        FROM provider_turn_terminal_outbox AS outbox
+        ${CURRENT_TERMINAL_PAYLOAD}
+        WHERE ${filter}
+        ORDER BY created_at, provider, thread_id, turn_id, terminal_revision
+        LIMIT ?
+      `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
     });
   }
 
   pendingProjections({ limit = 100 } = {}) {
-    return this.#enqueue(() => {
-      const database = this.#database();
-      try {
-        return database.prepare(`
-          SELECT ${OUTBOX_COLUMNS}
-          FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
-          ${CURRENT_TERMINAL_PAYLOAD}
-          WHERE state = 'pending'
-          ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
-          LIMIT ?
-        `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
-      } finally {
-        database.close();
-      }
+    return this.#read(database => {
+      return database.prepare(`
+        SELECT ${OUTBOX_COLUMNS}
+        FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
+        ${CURRENT_TERMINAL_PAYLOAD}
+        WHERE state = 'pending'
+        ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
+        LIMIT ?
+      `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
     });
   }
 

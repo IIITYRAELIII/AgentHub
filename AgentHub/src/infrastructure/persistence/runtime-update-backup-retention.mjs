@@ -346,7 +346,8 @@ export class RuntimeUpdateBackupRetention {
         const evidence = await sealAutonomousInstallerStorage({ runtimeRoot: this.runtimeRoot, operation: source, cache: binding.cache.file, requireRetired: true });
         if (installerStorageDigest(evidence) !== binding.evidenceDigest) throw Error("backup-preview-changed");
         saved = { sourceId: source.operationId, sourceSha256: binding.sourceSha256, evidence };
-        const result = this.store.transition(operationId, { metadata: { installerStorageEvidence: saved } }, { expectedRevision: child.revision });
+        const result = await this.store.runMaintenanceMutation(() => this.store.transition(operationId,
+          { metadata: { installerStorageEvidence: saved } }, { expectedRevision: child.revision }), { requestId: operationId });
         if (!result.applied) throw Error("backup-retirement-cas");
       }
       if (installerStorageDigest(saved.evidence) !== binding.evidenceDigest) throw Error("backup-owner-proof-changed");

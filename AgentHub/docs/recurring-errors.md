@@ -212,6 +212,10 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
+When off-thread snapshots and server receipts share runtime.sqlite, prove they
+wait for one file writer, while a warm committed read and unrelated preparation
+remain available. Exercise a separate live helper, its lost reply, old live
+protocol and stopped-runtime custody using the same operation revision.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

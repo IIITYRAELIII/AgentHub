@@ -80,13 +80,16 @@ export function installerStorageDisposed(operation) {
 }
 
 export async function wakeInstallerRetention(store) {
-  return store.runMaintenanceMutation(() => {
-    const parent = store.getReadonly("storage-retention:v1");
-    const index = parent?.metadata?.ownerIds?.indexOf("runtime-update-backup");
-    if (!parent || index === undefined || index < 0 || ["succeeded", "failed"].includes(parent.status)) return false;
-    return store.transition(parent.operationId, { metadata: { ownerIndex: Math.min(index, parent.metadata.ownerIndex ?? 0), cursor: null } },
-      { expectedRevision: parent.revision }).applied;
-  }, { requestId: "storage-retention:v1" });
+  const parent = store.getReadonly("storage-retention:v1");
+  const index = parent?.metadata?.ownerIds?.indexOf("runtime-update-backup");
+  if (!parent || index === undefined || index < 0 || ["succeeded", "failed"].includes(parent.status)) return false;
+  const patch = { metadata: { ownerIndex: Math.min(index, parent.metadata.ownerIndex ?? 0), cursor: null } };
+  const expectedRevision = parent.revision;
+  const mutation = store.checkpointTransition
+    ? store.checkpointTransition(parent.operationId, patch, { expectedRevision })
+    : store.runMaintenanceMutation(() => store.transition(parent.operationId, patch, { expectedRevision }),
+      { requestId: parent.operationId });
+  return (await mutation).applied;
 }
 
 // No PID kill or inference from timestamps: absence is sufficient; a live or
@@ -210,7 +213,7 @@ export async function registerInstallerStorageEvidence({ runtimeRoot, store, ope
   const evidence = await sealAutonomousInstallerStorage({ runtimeRoot, operation, cache, requireRetired: true });
   if (!await installerWorkerRetired(evidence)) throw Error("installer-storage-worker-live");
   if (installerStorageDigest(store.getReadonly(operationId)) !== expectedOriginalSha256) throw Error("installer-storage-original-changed");
-  const receipt = store.create({ operationId: id, kind: "storage-retention", streamId: "agent-hub-runtime", threadId: "runtime-update-backup-provenance",
+  const receipt = await store.checkpointCreate({ operationId: id, kind: "storage-retention", streamId: "agent-hub-runtime", threadId: "runtime-update-backup-provenance",
     status: "succeeded", outcome: "succeeded", phase: "provenance", metadata: { owner: "runtime-update-backup", installerStorageEvidence: {
       sourceId: operationId, sourceSha256: expectedOriginalSha256, evidence } } });
   await wakeInstallerRetention(store); return receipt;
@@ -273,7 +276,7 @@ export async function registerLegacyInstallerCustody({ runtimeRoot, store, previ
     status: "succeeded", outcome: "succeeded", phase: "provenance", metadata: { owner: "runtime-update-backup", installerStorageEvidence: {
       sourceId: operation.operationId, sourceSha256: installerStorageDigest(operation), evidence } } };
   if (inspectOnly) return { readOnly: true, intake };
-  const receipt = store.create(intake); await wakeInstallerRetention(store); return receipt;
+  const receipt = await store.checkpointCreate(intake); await wakeInstallerRetention(store); return receipt;
 }
 
 export async function installerCustodyCurrent(evidence, runtimeRoot, store) {

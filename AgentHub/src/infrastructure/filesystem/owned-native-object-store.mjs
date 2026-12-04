@@ -188,7 +188,7 @@ export class OwnedNativeObjectStore {
     return row.status === "succeeded" ? this.readArchive(row.metadata.archive) : null;
   }
 
-  async #mutation(fn) { return this.store.runRestartMutation(fn); }
+  async #mutation(fn, options) { return this.store.runRestartMutation(fn, options); }
   async #create(id, binding) {
     return this.#mutation(() => {
       const row = this.store.create({ operationId: id, kind: "storage-retention", streamId: "agent-hub-runtime",
@@ -198,12 +198,12 @@ export class OwnedNativeObjectStore {
     });
   }
   async #patch(row, phase, metadata, succeeded = false) {
-    const result = await this.#mutation(async () => {
-      const nextMetadata = typeof metadata === "function" ? await metadata() : metadata;
-      return this.store.transition(row.operationId,
-        { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
-          phase, metadata: nextMetadata }, { expectedRevision: row.revision });
-    });
+    const update = nextMetadata => this.store.transition(row.operationId,
+      { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
+        phase, metadata: nextMetadata }, { expectedRevision: row.revision });
+    const result = typeof metadata === "function"
+      ? await this.#mutation(update, { prepare: metadata })
+      : await this.#mutation(() => update(metadata));
     if (!result.applied) throw fail("Original object-storage revision changed");
     await this.afterCheckpoint(phase, result.operation);
     return result.operation;

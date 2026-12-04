@@ -2,7 +2,8 @@ import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
-import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
+import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
 import { performance } from "node:perf_hooks";
 
 const ACCOUNT_ID_MAX_CHARS = 160;
@@ -99,12 +100,13 @@ export class TaskReadStateStore {
   #dataDir;
   #now;
   #revision = 0;
-  #mutations = new AsyncSqliteMutationQueue();
+  #mutations;
 
   constructor({ dataDir, now = () => Date.now(), lookupInterstreamOrigin } = {}) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
     if (!dataDir) throw new Error("TaskReadStateStore dataDir is required");
     this.#dataDir = dataDir;
+    this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#now = now;
   }
 

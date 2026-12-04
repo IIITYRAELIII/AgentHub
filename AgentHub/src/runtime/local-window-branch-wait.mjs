@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { installerScope } from "../application/installer-cutover.mjs";
+import { externalRuntimeMaintenanceCheckpoint } from "../infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
 import { assertWaitProcess, LocalWindowWaitRefusal, resolveBranchWaitDataDir, waitState } from "./local-window-branch-wait-observation.mjs";
@@ -27,11 +28,14 @@ export class LocalWindowBranchWait {
       throw new LocalWindowWaitRefusal("initial", "wait-protocol", "Установленный Hub не подтвердил режим ожидания ходов.");
     }
     const dataDir = await resolveBranchWaitDataDir(health, this.root, this.dataDir);
-    const operation = await this.store.runMaintenanceMutation(() => this.store.create({
+    const record = {
       ...installerScope(dataDir), operationId: id, status: "running", phase: "installer-waiting",
       metadata: { autonomousInstaller: { runtimeRoot: path.dirname(dataDir), mode: "wait", waitAdmissionProtocol: 2,
         releaseId: release, localWindowBranch: { commit, process, instanceToken: before.instanceToken } } },
-    }), { requestId: id }).catch(() => { throw new LocalWindowWaitRefusal("reservation", "original-write-failed"); });
+    };
+    const operation = await externalRuntimeMaintenanceCheckpoint(this.store, this.root,
+      { action: "create", operationId: id, record }, { control: this.control })
+      .catch(() => { throw new LocalWindowWaitRefusal("reservation", "original-write-failed"); });
     const binding = operation.metadata.autonomousInstaller;
     const selected = binding?.localWindowBranch;
     if (operation.phase !== "installer-waiting" || operation.revision !== 1 || binding?.releaseId !== release
@@ -54,18 +58,17 @@ export class LocalWindowBranchWait {
   }
 
   async settle(id, retired, diagnostic) {
-    const result = await this.store.runMaintenanceMutation(() => {
-      const current = this.store.get(id);
-      if (!current?.metadata?.autonomousInstaller?.localWindowBranch || current.status !== "running") return null;
-      if (retired && current.phase !== "installer-stopping") throw new Error("Допуск к остановке изменился.");
-      const changed = this.store.transition(id, retired
-        ? { status: "succeeded", outcome: "succeeded", phase: "local-window-retired" }
-        : { status: "failed", outcome: "wait-refused", phase: "installer-wait-refused",
-          ...(diagnostic ? { metadata: { autonomousWaitError: diagnostic } } : {}) },
-      { expectedRevision: current.revision });
-      if (!changed.applied) throw new Error("Квитанция ожидания изменилась.");
-      return changed.operation;
-    }, { requestId: id });
-    if (result && !retired) await this.control("installer-wait-wake", { operationId: id }).catch(() => {});
+    const current = this.store.get(id);
+    if (!current?.metadata?.autonomousInstaller?.localWindowBranch || current.status !== "running") return null;
+    if (retired && current.phase !== "installer-stopping") throw new Error("Допуск к остановке изменился.");
+    const changes = retired
+      ? { status: "succeeded", outcome: "succeeded", phase: "local-window-retired" }
+      : { status: "failed", outcome: "wait-refused", phase: "installer-wait-refused",
+        ...(diagnostic ? { metadata: { autonomousWaitError: diagnostic } } : {}) };
+    const result = await externalRuntimeMaintenanceCheckpoint(this.store, this.root, {
+      action: "transition", operationId: id, changes, revision: current.revision,
+    }, { control: this.control });
+    if (!result.applied) throw new Error("Квитанция ожидания изменилась.");
+    if (!retired) await this.control("installer-wait-wake", { operationId: id }).catch(() => {});
   }
 }

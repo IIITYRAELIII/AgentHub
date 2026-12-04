@@ -105,6 +105,7 @@ export class SingleInstanceGuard {
   #isAlive;
   #releaseId;
   #restartOperationId;
+  #runtimeWriterProtocol;
   #server = null;
   #handle = null;
   #token = randomUUID();
@@ -116,19 +117,21 @@ export class SingleInstanceGuard {
     isAlive = processIsAlive,
     releaseId = process.env.AGENT_HUB_RELEASE_ID,
     restartOperationId = process.env.AGENT_HUB_RESTART_OPERATION_ID,
+    runtimeWriterProtocol = null,
   }) {
     this.#dataDir = dataDir;
     this.#lockFile = lockFile;
     this.#isAlive = isAlive;
     this.#releaseId = String(releaseId ?? "").trim() || null;
     this.#restartOperationId = String(restartOperationId ?? "").trim() || null;
+    this.#runtimeWriterProtocol = runtimeWriterProtocol;
   }
 
   get instanceToken() {
     return this.#token;
   }
 
-  async acquire() {
+  async acquire({ writeRecord = true } = {}) {
     await mkdir(this.#dataDir, { recursive: true });
     const endpoint = pipeName(this.#dataDir);
     const server = createServer((socket) => {
@@ -136,7 +139,7 @@ export class SingleInstanceGuard {
       // disconnects early must not turn its socket write error into an owner
       // process failure or release the single-instance channel.
       socket.on("error", () => socket.destroy());
-      socket.end(this.#token);
+      socket.end(writeRecord ? this.#token : undefined);
     });
     try {
       await listen(server, endpoint);
@@ -144,7 +147,7 @@ export class SingleInstanceGuard {
       if (error?.code === "EADDRINUSE") {
         if (!isFilesystemSocket(endpoint) || await socketHasOwner(endpoint)) {
           server.close();
-          throw new Error("Telegram bot is already running for this data directory");
+          throw Object.assign(new Error("Telegram bot is already running for this data directory"), { code: "HUB_INSTANCE_OCCUPIED" });
         }
         await unlink(endpoint).catch((unlinkError) => {
           if (unlinkError?.code !== "ENOENT") throw unlinkError;
@@ -167,6 +170,7 @@ export class SingleInstanceGuard {
       if (existing?.legacy && this.#isAlive(existing.pid)) {
         throw new Error(`Telegram bot is already running (PID ${existing.pid})`);
       }
+      if (!writeRecord) return this;
       // Для нового формата свободный системный канал является источником истины:
       // даже переиспользованный системой PID не превращает аварийный lock в вечный.
       await unlink(this.#lockFile).catch((error) => {
@@ -192,6 +196,7 @@ export class SingleInstanceGuard {
         releaseId: this.#releaseId,
         restartOperationId: this.#restartOperationId,
         localStartOperationId: process.env.AGENT_HUB_LOCAL_START_OPERATION_ID ?? null,
+        ...(this.#runtimeWriterProtocol === 1 ? { runtimeWriterProtocol: 1 } : {}),
         ready,
       })}\n`;
     await this.#handle.truncate(0);
