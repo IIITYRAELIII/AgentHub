@@ -155,6 +155,78 @@ test("automatic backup retirement commits real deletion while an ordinary turn s
   assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
 });
 
+test("approved cleanup pauses between native entries when a turn starts and resumes the same child", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const taskRuns = new TaskRunRegistry();
+  const config = { readBusy: () => taskRuns.size > 0 };
+  const service = f.composition(config);
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const preview = await owner.preview({ candidate });
+  assert.equal(preview.status, "eligible");
+  const selected = [{ ownerId: owner.id, candidate, binding: preview.binding }];
+  const effects = [];
+  let turn;
+  const observeDelete = async (...args) => {
+    await deleteVerifiedWindowsEntry(...args);
+    effects.push(args[0]);
+    if (effects.length === 1) {
+      turn = taskRuns.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+    }
+  };
+  owner.deleteEntry = observeDelete;
+
+  await service.runApproved(selected);
+  const child = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  t.diagnostic(JSON.stringify({ operationId: child?.operationId, status: child?.status,
+    cursor: child?.metadata.updateBackupPrune?.next, effects: effects.length, activeRuns: taskRuns.size }));
+  assert.equal(effects.length, 1);
+  assert.equal(await f.count(), 6);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.updateBackupPrune.next, 1);
+  assert.equal(child.metadata.updateBackupPrune.intent, null);
+  const remaining = child.metadata.updateBackupPrune.proof.entries.length - 1;
+  assert.equal((await service.runApproved(selected)).state, "deferred");
+  assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
+
+  taskRuns.remove(turn);
+  const resumed = f.composition(config);
+  resumed.owners.find(candidate => candidate.id === owner.id).deleteEntry = observeDelete;
+  await resumed.runApproved(selected);
+  const completed = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(completed.operationId, child.operationId);
+  assert.equal(completed.status, "succeeded");
+  assert.equal(await f.count(), 5);
+  assert.equal(effects.length, remaining + 1);
+  assert.equal(new Set(effects).size, effects.length);
+});
+
+test("approved cleanup stops at the last guard when a turn starts before native dispatch", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const taskRuns = new TaskRunRegistry();
+  const service = f.composition({ readBusy: () => taskRuns.size > 0 });
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const { binding, status } = await owner.preview({ candidate });
+  assert.equal(status, "eligible");
+  owner.beforeDelete = async () => {
+    taskRuns.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+  };
+  let deleteCalls = 0;
+  owner.deleteEntry = (...args) => {
+    deleteCalls++;
+    return deleteVerifiedWindowsEntry(...args);
+  };
+  await service.runApproved([{ ownerId: owner.id, candidate, binding }]);
+  const child = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(deleteCalls, 0);
+  assert.equal(taskRuns.size, 1);
+  assert.equal(await f.count(), 6);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.updateBackupPrune.next, 0);
+  assert.equal(child.metadata.updateBackupPrune.intent, null);
+});
+
 test("stop during automatic backup retirement joins native work and later resumes the same child", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t);
   const taskRuns = new TaskRunRegistry([{ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" }]);

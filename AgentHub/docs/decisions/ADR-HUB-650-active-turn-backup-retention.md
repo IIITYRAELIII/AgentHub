@@ -5,7 +5,8 @@ obsolete update backups or disposed installer copies. The existing background
 scheduler allows their owner to work during ordinary turns after Ready. Other
 owners remain subject to the existing busy gate; the scheduler preserves their
 pending originals and discovery position until they can run. Explicit approved
-passes retain their existing admission.
+passes retain their busy check before each native deletion, including when a
+turn starts after the pass began.
 
 Keep the same retention lease, original child and bounded passes. A copy still
 needs the existing settled original, recovery protection and exact physical proof.

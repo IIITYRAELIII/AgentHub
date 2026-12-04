@@ -176,7 +176,7 @@ export class StorageRetentionService {
         let result;
         try {
           result = await this.#during("reconcile", () => owner.reconcile({
-            candidate: child.metadata.candidate, binding: child.metadata.binding, operationId: child.operationId, context,
+            candidate: child.metadata.candidate, binding: child.metadata.binding, operationId: child.operationId, context, approved: Boolean(approvedBinding),
           }), { owner: owner.id, retentionOperationId: child.operationId });
         } catch { result = { status: "unknown", reason: "owner-outcome-unknown" }; }
         return { child, result: bounded(result) };
@@ -191,7 +191,7 @@ export class StorageRetentionService {
         return { child, prepared: { candidate: child.metadata.candidate, binding: child.metadata.binding, scope } };
       }
     }
-    const preview = await this.#during("preview", () => owner.preview({ candidate, context }), { owner: owner.id });
+    const preview = await this.#during("preview", () => owner.preview({ candidate, context, approved: Boolean(approvedBinding) }), { owner: owner.id });
     if (preview?.status !== "eligible") return { child, result: { status: "retained", reason: reason(preview?.reason) } };
     const binding = bounded(preview.binding);
     if (approvedBinding && JSON.stringify(approvedBinding) !== JSON.stringify(binding)) {
@@ -331,7 +331,7 @@ export class StorageRetentionService {
         try {
           const result = await this.#during("prune", () => owner.prune({
             candidate: child.metadata.candidate, binding: child.metadata.binding,
-            operationId: child.operationId, context: admission,
+            operationId: child.operationId, context: admission, approved: Boolean(approved),
           }), { owner: owner.id, retentionOperationId: child.operationId });
           step = { child, result: bounded(result) };
         } catch {

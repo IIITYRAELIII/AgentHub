@@ -86,9 +86,9 @@ export class RuntimeUpdateBackupRetention {
   #runtimePin = null;
   #last = { limit: LIMIT, state: "not-run", limitMet: false };
 
-  constructor({ runtimeRoot, store, isStopping = () => false,
+  constructor({ runtimeRoot, store, isStopping = () => false, readBusy = () => false,
     deleteEntry = deleteVerifiedWindowsEntry, beforeDelete = null, maxEntries = 16, trace = null } = {}) {
-    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, deleteEntry, beforeDelete, maxEntries, trace });
+    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, readBusy, deleteEntry, beforeDelete, maxEntries, trace });
   }
 
   status() { return structuredClone(this.#last); }
@@ -281,8 +281,8 @@ export class RuntimeUpdateBackupRetention {
     return { parents, entries };
   }
 
-  async preview({ candidate }) {
-    if (this.isStopping()) return { status: "retained", reason: "backup-owner-stopping" };
+  async preview({ candidate, approved }) {
+    if (this.#shouldPause(approved)) return { status: "retained", reason: "backup-owner-stopping" };
     const { candidates } = await this.#inventory(), entry = candidates.find(e => e.id === candidate.id);
     if (!entry) return { status: "retained", reason: "backup-protected-or-within-limit" };
     try {
@@ -308,7 +308,11 @@ export class RuntimeUpdateBackupRetention {
     if (!result.applied) throw new Error("backup-retirement-cas");
   }
 
-  async #effect({ candidate, binding, operationId }, reconcile) {
+  #shouldPause(approved) {
+    return this.isStopping() || (approved === true && this.readBusy());
+  }
+
+  async #effect({ candidate, binding, operationId, approved }, reconcile) {
     const child = this.store.getReadonly(operationId);
     if (!child?.metadata?.admitted || child.metadata.owner !== this.id || child.metadata.candidate?.id !== candidate.id
       || digest(child.metadata.binding) !== digest(binding)) throw new Error("backup-retirement-original-required");
@@ -383,7 +387,7 @@ export class RuntimeUpdateBackupRetention {
       progress.next++; progress.intent = null; this.#save(operationId, progress);
     }
     while (progress.next < entries.length && used < this.maxEntries) {
-      if (this.isStopping()) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      if (this.#shouldPause(approved)) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       const target = entries[progress.next];
       await checkParents(target);
       const info = await lstat(target.file, { bigint: true });
@@ -395,6 +399,10 @@ export class RuntimeUpdateBackupRetention {
       progress.intent = { next: progress.next }; this.#save(operationId, progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
+      if (this.#shouldPause(approved)) {
+        progress.intent = null; this.#save(operationId, progress);
+        return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      }
       await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
       bytes += target.directory ? 0 : Number(target.size); used++;
       progress.logicalBytes = (progress.logicalBytes ?? 0) + (target.directory ? 0 : Number(target.size));
