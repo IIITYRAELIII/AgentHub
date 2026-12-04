@@ -918,22 +918,47 @@ async function retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, inc
   return true;
 }
 
+function retainedIncomingTree(raw) {
+  if (!raw || !Buffer.from(String(raw)).equals(Buffer.from(raw))) return null;
+  const [status, tree, ...fields] = String(raw).split("\0");
+  if (fields.pop() !== "" || fields.at(-1) !== "" || !/^[a-f0-9]{40}$/u.test(tree ?? "")) return null;
+  const recordEnd = fields.length - 1;
+  const separator = fields.indexOf("");
+  if (separator < 0) return null;
+  const isPath = file => file.split("/").every(part => part && part !== "." && part !== "..");
+  const conflicts = new Set(fields.slice(0, separator));
+  if (![...conflicts].every(isPath)) return null;
+  let hasConflictMessage = false;
+  for (let offset = separator + 1; offset < recordEnd;) {
+    const count = fields[offset++];
+    if (!/^[1-9][0-9]*$/u.test(count) || Number(count) > recordEnd - offset - 2) return null;
+    const end = offset + Number(count);
+    const paths = fields.slice(offset, end);
+    const [type, message] = fields.slice(end, end + 2);
+    if (!paths.every(isPath) || !message) return null;
+    if (type !== "Auto-merging") {
+      if (!/^CONFLICT \([^()]+\)$/u.test(type)) return null;
+      hasConflictMessage = true;
+      for (const file of paths) conflicts.add(file);
+    }
+    offset = end + 2;
+  }
+  if (status === "1" ? conflicts.size !== 0 : status !== "0" || !hasConflictMessage) return null;
+  return { tree, conflicts };
+}
+
 async function retainedIncomingTrees(git, prefix, candidate) {
   const [before, incoming, extra] = String(await git(["show", "-s", "--format=%P", candidate])).split(" ");
   if (before !== prefix || ![before, incoming].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))
       || extra !== undefined) return null;
   const trees = [];
   for (const side of ["-Xours", "-Xtheirs"]) {
-    // The stdin protocol reports clean/conflicted per record, including the
-    // terminating empty conflict list. A Git process error proves no path.
-    const raw = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", side, "--stdin"],
+    // Logical directory conflicts may have no unmerged index stage.
+    const raw = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "--messages", "-z", side, "--stdin"],
       { input: `${before} ${incoming}\n`, rawOutput: true });
-    if (!raw || !Buffer.from(String(raw)).equals(Buffer.from(raw))) return null;
-    const [status, tree, ...conflicts] = String(raw).split("\0");
-    if (conflicts.pop() !== "" || conflicts.pop() !== "" || !/^[a-f0-9]{40}$/u.test(tree ?? "")
-        || status !== (conflicts.length ? "0" : "1")
-        || conflicts.some(file => file.split("/").some(part => !part || part === "." || part === ".."))) return null;
-    trees.push({ tree, conflicts });
+    const replay = retainedIncomingTree(raw);
+    if (!replay) return null;
+    trees.push(replay);
   }
   return trees;
 }
@@ -960,7 +985,7 @@ async function retainedLegacyInsertions(git, { prefixReplay, replay, missing, re
   const incoming = await readIncomingTrees();
   if (!incoming) return missing;
   const incomingTrees = incoming.map(side => side.tree);
-  const incomingConflicts = incoming.flatMap(side => side.conflicts);
+  const incomingConflicts = incoming.flatMap(side => [...side.conflicts]);
   const merge = (ours, base, theirs) => maybe(git, ["merge-file", "--object-id", ours, base, theirs]);
   const additionsOnly = async (before, after) => before !== after && /^[1-9][0-9]*\t0\t/u.test(
     String(await git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", before, after])));
