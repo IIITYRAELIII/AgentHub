@@ -288,7 +288,11 @@ test("the Task card recovers the first lost reply and continues the issued Git r
     const panel = page.locator("[data-task-card-modal]");
     await panel.getByRole("button", { name: "Перебазировать на main", exact: true }).click();
     const continueButton = panel.getByRole("button", { name: "Продолжить ребейз", exact: true });
-    await continueButton.waitFor();
+    try { await continueButton.waitFor(); } catch (error) {
+      error.message += "\n" + JSON.stringify({ rebase: sql.hub.latestTaskRebase(taskId), rebaseCalls, receiptReads,
+        panel: await panel.innerText(), errors });
+      throw error;
+    }
     const conflict = sql.hub.latestTaskRebase(taskId);
     assert.equal(conflict.status, "conflict");
     assert.equal(await git(task.projectRoot, "rev-parse", "HEAD"), previous);

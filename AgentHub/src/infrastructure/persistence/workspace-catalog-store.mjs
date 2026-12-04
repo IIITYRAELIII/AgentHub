@@ -1621,7 +1621,7 @@ export class WorkspaceCatalogStore {
       WHERE json_extract(task_execution_json, '$.taskId')=? AND tool_name='hub_task_rebase'
       AND (receipt_state='succeeded' OR (receipt_state!='failed'
         AND json_extract(task_execution_json, '$.arguments.action')='start'))
-      ORDER BY created_at_ms DESC, rowid DESC LIMIT 1`).get(taskId));
+      ORDER BY created_at_ms DESC, completed_at_ms DESC, request_id DESC LIMIT 1`).get(taskId));
   }
 
   mcpOperation(requestId) {
