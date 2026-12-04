@@ -7,6 +7,7 @@ const KIND = MAINTENANCE_OPERATION_KINDS.STORAGE_RETENTION;
 const ROOT_ID = `storage-retention:v${STORAGE_RETENTION_VERSION}`;
 const SCOPE = Object.freeze({ streamId: "agent-hub-runtime", threadId: "storage-retention" });
 const TIMER = "storage-retention";
+const BACKUP_CONTINUE_MS = 1_000;
 const TERMINAL = new Set(["succeeded", "failed"]);
 const OUTCOMES = new Set(["removed", "already-removed", "retained", "unknown", "partial"]);
 
@@ -34,13 +35,14 @@ function summary() {
 export class StorageRetentionService {
   #flight = null;
   #activity = null;
+  #passTiming = null;
   #stopped = true;
   #closed = false;
   #last = { state: "not-run" };
 
   constructor({ store, owners, readContext, withLease, timers = null,
     isStopping = () => false, now = () => new Date(), clock = () => performance.now(),
-    intervalMs = 6 * 60 * 60_000, budgetMs = 20_000, maxUnits = 3, logger = console } = {}) {
+    intervalMs = 6 * 60 * 60_000, budgetMs = 20_000, maxUnits = 3, logger = console, trace = null } = {}) {
     for (const name of ["get", "create", "transition", "activeFor", "settle", "runMaintenanceMutation"]) {
       if (typeof store?.[name] !== "function") throw new TypeError(`Retention store requires ${name}`);
     }
@@ -52,7 +54,7 @@ export class StorageRetentionService {
         throw new TypeError("Retention owner must implement bounded discovery, preview, effect and reconciliation");
       }
     }
-    Object.assign(this, { store, owners, readContext, withLease, timers, isStopping, now, clock, logger });
+    Object.assign(this, { store, owners, readContext, withLease, timers, isStopping, now, clock, logger, trace });
     this.intervalMs = Math.max(60_000, Number(intervalMs) || 6 * 60 * 60_000);
     this.budgetMs = Math.min(20_000, Math.max(1, Number(budgetMs) || 20_000));
     this.maxUnits = Math.min(3, Math.max(1, Math.trunc(Number(maxUnits) || 3)));
@@ -71,14 +73,17 @@ export class StorageRetentionService {
 
   #schedule(delay) {
     if (this.#stopped || (this.#closed || this.isStopping())) return;
+    const scheduledAt = this.clock();
     this.timers?.schedule(TIMER, () => {
-      void this.runOnce().catch(() => {
+      const wake = { timerDelayMs: delay, timerWaitMs: Math.max(0, this.clock() - scheduledAt) };
+      void (this.#flight ?? this.#startPass(null, wake)).catch(() => {
         this.#last = { state: "deferred", reason: "owner-unavailable", retry: true };
         this.logger.warn?.("Storage retention deferred; original owner intents are retained.");
       }).finally(() => {
         const pending = (this.#last.pending ?? 0) - (this.#last.retainedPending ?? 0);
         const runnable = this.#last.more && this.#last.reason !== "active-turns";
-        this.#schedule(runnable ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
+        this.#schedule(this.#last.backupProgress ? BACKUP_CONTINUE_MS
+          : runnable ? 10_000 : pending || this.#last.retry ? 60_000 : this.intervalMs);
       });
     }, delay);
   }
@@ -96,20 +101,53 @@ export class StorageRetentionService {
     const previous = this.#activity;
     this.#activity = { phase, ...identity, startedAt: this.clock() };
     try { return await action(); }
-    finally { this.#activity = previous; }
+    finally {
+      if (this.#passTiming && Object.hasOwn(this.#passTiming, phase)) {
+        this.#passTiming[phase] += Math.max(0, this.clock() - this.#activity.startedAt);
+      }
+      this.#activity = previous;
+    }
   }
 
-  #startPass(approved = null) {
+  #startPass(approved = null, wake = {}) {
     if (this.#closed || this.isStopping()) {
       return Promise.resolve({ state: "deferred", reason: "runtime-not-ready-or-isolated", retry: true });
     }
-    this.#activity = { phase: "lease", startedAt: this.clock() };
+    const startedAt = this.clock();
+    this.#activity = { phase: "lease", startedAt };
+    const phases = this.trace ? { list: 0, preview: 0, prune: 0, reconcile: 0, checkpoint: 0,
+      sqliteQueueMs: 0, sqliteBusyMs: 0 } : null;
+    this.#passTiming = phases;
+    let leaseEnteredAt, leaseLeavingAt, outcome = "error";
     this.#flight = Promise.resolve().then(() => this.withLease(async lease => {
+      leaseEnteredAt = this.clock();
       try { return await this.#during("pass", () => this.#run(lease, approved)); }
-      finally { this.#activity = { phase: "lease-release", startedAt: this.clock() }; }
-    })).finally(() => {
+      finally {
+        leaseLeavingAt = this.clock();
+        this.#activity = { phase: "lease-release", startedAt: leaseLeavingAt };
+      }
+    })).then(result => {
+      outcome = result.state;
+      return result;
+    }).finally(() => {
       this.#flight = null;
       this.#activity = null;
+      this.#passTiming = null;
+      if (!phases) return;
+      const end = this.clock();
+      try {
+        this.trace.recordBestEffort({ commandId: ROOT_ID, stage: "storage-retention-pass", transport: "server-runtime",
+          outcome: outcome === "error" ? "failed" : "succeeded", observedAtMs: Date.now(),
+          monotonicDurationMs: Math.max(0, end - startedAt), sqliteBusyWaitMs: phases.sqliteBusyMs,
+          metadata: { ...wake, approved: Boolean(approved), state: outcome,
+            activeTurnsDeferred: outcome === "deferred" && this.#last.reason === "active-turns",
+            backupProgress: outcome !== "error" && this.#last.backupProgress === true,
+            ...(leaseEnteredAt === undefined ? { leaseAdmissionFailed: true } : {
+              leaseAdmissionMs: Math.max(0, leaseEnteredAt - startedAt),
+              leaseReleaseMs: Math.max(0, end - leaseLeavingAt),
+            }), listMs: phases.list, previewMs: phases.preview, pruneMs: phases.prune,
+            reconcileMs: phases.reconcile, checkpointMs: phases.checkpoint, sqliteQueueMs: phases.sqliteQueueMs } })?.catch?.(() => {});
+      } catch { /* Diagnostics do not own the original pass. */ }
     });
     return this.#flight;
   }
@@ -145,7 +183,10 @@ export class StorageRetentionService {
     return this.#during("checkpoint", () => this.store.runMaintenanceMutation(async () => {
       await lease.assertOwned();
       return operation();
-    }, { requestId }), { retentionOperationId: requestId });
+    }, { requestId, onTiming: this.#passTiming && (({ queueWaitMs, contentionWaitMs }) => {
+      this.#passTiming.sqliteQueueMs += queueWaitMs;
+      this.#passTiming.sqliteBusyMs += contentionWaitMs;
+    }) }), { retentionOperationId: requestId });
   }
 
   #create(lease, input) {
@@ -206,6 +247,7 @@ export class StorageRetentionService {
   async #run(lease, approved = null) {
     const started = this.clock();
     let used = 0;
+    let backupProgress = false;
     const context = structuredClone(await this.#during("context", () => this.readContext()));
     const allowsActiveTurns = owner => !approved && owner.backgroundWhileBusy === true;
     const runtimeAvailable = current => current?.ready && !current.isolated && current.releaseId === context.releaseId
@@ -363,10 +405,11 @@ export class StorageRetentionService {
         }
       }
       account(result);
+      if (allowsActiveTurns(owner) && result.status === "partial" && result.logicalBytes > 0) backupProgress = true;
       return true;
     };
     const deferForActiveTurns = () => this.#last = {
-      state: "deferred", reason: "active-turns", retry: true, more: true,
+      state: "deferred", reason: "active-turns", retry: true, more: true, backupProgress,
       pending: state.pending.length, retainedPending: retained.size, ...state.summary,
     };
     const nextPending = approved ? -1 : state.pending.findIndex(record => canContinue(record)
@@ -426,7 +469,7 @@ export class StorageRetentionService {
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more, retry, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
+      more, retry, backupProgress, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

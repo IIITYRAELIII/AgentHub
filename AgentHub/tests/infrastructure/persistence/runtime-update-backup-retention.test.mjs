@@ -150,7 +150,11 @@ test("automatic backup retirement commits real deletion while an ordinary turn s
   assert.deepEqual(await readRetainedFiles(), retainedBefore);
   assert.deepEqual(f.backups.map((_, i) => f.store.getReadonly(`update-${i}`)), originals);
   assert.equal(taskRuns.forEvent({ provider: "codex", threadId: turn.threadId, turnId: turn.turnId }), turn);
-  assert.ok(spans.some(span => span.commandId === child.operationId && span.stage === "storage-update-artifact-prune"));
+  const span = spans.find(span => span.commandId === child.operationId && span.stage === "storage-update-artifact-prune");
+  for (const field of ["inventoryMs", "validationMs", "checkpointMs", "nativeDeleteMs"]) {
+    assert.ok(span.metadata[field] > 0, field);
+  }
+  t.diagnostic(JSON.stringify({ operationId: child.operationId, ms: span.monotonicDurationMs, ...span.metadata }));
   await service.runOnce();
   assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
 });

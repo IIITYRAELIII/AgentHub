@@ -302,17 +302,23 @@ export class RuntimeUpdateBackupRetention {
     }
   }
 
-  #save(operationId, progress) {
+  #save(operationId, progress, onTiming) {
     const child = this.store.getReadonly(operationId);
-    const result = this.store.transition(operationId, { metadata: { updateBackupPrune: progress } }, { expectedRevision: child.revision });
-    if (!result.applied) throw new Error("backup-retirement-cas");
+    const started = onTiming && performance.now();
+    try {
+      const result = this.store.transition(operationId, { metadata: { updateBackupPrune: progress } }, { expectedRevision: child.revision });
+      if (!result.applied) throw new Error("backup-retirement-cas");
+    } finally {
+      if (onTiming) onTiming({ persistenceMs: performance.now() - started });
+    }
   }
 
   #shouldPause(approved) {
     return this.isStopping() || (approved === true && this.readBusy());
   }
 
-  async #effect({ candidate, binding, operationId, approved }, reconcile) {
+  async #effect({ candidate, binding, operationId, approved }, reconcile, measure, onTiming) {
+    const checkpoint = progress => measure("checkpointMs", () => this.#save(operationId, progress, onTiming));
     const child = this.store.getReadonly(operationId);
     if (!child?.metadata?.admitted || child.metadata.owner !== this.id || child.metadata.candidate?.id !== candidate.id
       || digest(child.metadata.binding) !== digest(binding)) throw new Error("backup-retirement-original-required");
@@ -339,13 +345,13 @@ export class RuntimeUpdateBackupRetention {
         // that positive receipt on SAME child; never rediscover or delete again.
         receipt = { sourceId: binding.sourceId, proofDigest: binding.proofDigest, entries: progress.next,
           root: binding.root, logicalBytes: progress.proof.entries.reduce((n, e) => n + (e.directory ? 0 : Number(e.size)), 0) };
-        progress.receipt = receipt; delete progress.proof; this.#save(operationId, progress);
+        progress.receipt = receipt; delete progress.proof; await checkpoint(progress);
       }
       if (receipt?.proofDigest !== binding.proofDigest || receipt.sourceId !== binding.sourceId
         || receipt.entries !== progress.next || progress.intent !== null) throw Error("backup-completion-receipt-changed");
       return { status: "already-removed", logicalBytes: 0 };
     }
-    const live = await this.#inventory();
+    const live = await measure("inventoryMs", () => this.#inventory());
     const record = live.entries.find(e => e.id === candidate.id);
     const original = record;
     if (!original || original.snapshotDigest !== binding.snapshotDigest
@@ -362,20 +368,20 @@ export class RuntimeUpdateBackupRetention {
     if (!progress) {
       // No owner proof means no per-entry effect could have been admitted.
       // Revalidate the original preview before creating that still-unused proof.
-      const proof = await this.#capture(original);
+      const proof = await measure("validationMs", () => this.#capture(original));
       if (digest(proof) !== binding.proofDigest) return { status: "unknown", reason: "backup-preview-changed" };
       progress = { proof, next: 0, intent: null, complete: false, logicalBytes: 0 };
-      this.#save(operationId, progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
+      await checkpoint(progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
     }
     const { entries, parents } = progress.proof;
-    if (digest(progress.proof) !== binding.proofDigest) return { status: "unknown", reason: "backup-owner-proof-changed" };
-    const checkParents = async target => {
+    if (await measure("validationMs", () => digest(progress.proof)) !== binding.proofDigest) return { status: "unknown", reason: "backup-owner-proof-changed" };
+    const checkParents = target => measure("validationMs", async () => {
       if (!await installerCustodyCurrent(original.evidence, this.runtimeRoot, this.store)) throw Error("backup-custody-current-changed");
       await assertDirectories(parents.filter(p => p.file !== target.file));
       for (const dir of entries.filter(e => e.directory && inside(e.file, target.file) && e.file !== target.file)) {
         if (!same(dir, await plainDirectory(dir.file))) throw new Error("backup-parent-changed");
       }
-    };
+    });
     let used = 0, bytes = 0;
     if (progress.intent) {
       const target = entries[progress.next];
@@ -384,44 +390,59 @@ export class RuntimeUpdateBackupRetention {
       if (info) return { status: "unknown", reason: "backup-delete-unconfirmed" };
       bytes += target.directory ? 0 : Number(target.size);
       progress.logicalBytes = (progress.logicalBytes ?? 0) + bytes;
-      progress.next++; progress.intent = null; this.#save(operationId, progress);
+      progress.next++; progress.intent = null; await checkpoint(progress);
     }
     while (progress.next < entries.length && used < this.maxEntries) {
       if (this.#shouldPause(approved)) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       const target = entries[progress.next];
       await checkParents(target);
-      const info = await lstat(target.file, { bigint: true });
+      const info = await measure("validationMs", () => lstat(target.file, { bigint: true }));
       if (info.isSymbolicLink() || !same(target, pin(info)) || info.nlink !== 1n
         || target.directory !== undefined && !info.isDirectory() || !target.directory && (!info.isFile() || String(info.size) !== target.size)) {
         throw new Error("backup-entry-changed");
       }
-      if (target.directory && (await readdir(target.file)).length) throw new Error("backup-directory-not-empty");
-      progress.intent = { next: progress.next }; this.#save(operationId, progress);
+      if (target.directory && (await measure("validationMs", () => readdir(target.file))).length) throw new Error("backup-directory-not-empty");
+      progress.intent = { next: progress.next }; await checkpoint(progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
       if (this.#shouldPause(approved)) {
-        progress.intent = null; this.#save(operationId, progress);
+        progress.intent = null; await checkpoint(progress);
         return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       }
-      await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
+      await measure("nativeDeleteMs", () => this.deleteEntry(target.file,
+        { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId }));
       bytes += target.directory ? 0 : Number(target.size); used++;
       progress.logicalBytes = (progress.logicalBytes ?? 0) + (target.directory ? 0 : Number(target.size));
-      progress.next++; progress.intent = null; this.#save(operationId, progress);
+      progress.next++; progress.intent = null; await checkpoint(progress);
     }
     if (progress.next < entries.length) return { status: "partial", logicalBytes: bytes };
     progress.complete = true;
     progress.receipt = { sourceId: binding.sourceId, proofDigest: binding.proofDigest, entries: entries.length,
       logicalBytes: progress.logicalBytes ?? 0, root: binding.root };
     delete progress.proof; // Completed child keeps its bound receipt, not a second full file inventory.
-    this.#save(operationId, progress);
-    await this.#inventory();
+    await checkpoint(progress);
+    await measure("inventoryMs", () => this.#inventory());
     return { status: "removed", logicalBytes: bytes };
   }
 
   async #run(input, reconcile) {
     const started = performance.now();
+    const timing = { inventoryMs: 0, validationMs: 0, checkpointMs: 0, nativeDeleteMs: 0,
+      sqlitePersistenceMs: 0, sqliteQueueMs: 0 };
+    let sqliteBusyWaitMs = 0;
+    const onTiming = this.trace && (({ persistenceMs, queueWaitMs = 0, contentionWaitMs = 0 }) => {
+      timing.sqlitePersistenceMs += persistenceMs;
+      timing.sqliteQueueMs += queueWaitMs;
+      sqliteBusyWaitMs += contentionWaitMs;
+    });
+    const measure = async (phase, action) => {
+      if (!this.trace) return action();
+      const phaseStart = performance.now();
+      try { return await action(); }
+      finally { timing[phase] += performance.now() - phaseStart; }
+    };
     let result;
-    try { result = await this.#effect(input, reconcile); return result; }
+    try { result = await this.#effect(input, reconcile, measure, onTiming); return result; }
     catch (error) {
       this.#last = { ...this.#last, state: "failed", reason: "backup-delete-unconfirmed", limitMet: false };
       result = { status: "unknown", reason: "backup-delete-unconfirmed" };
@@ -431,8 +452,9 @@ export class RuntimeUpdateBackupRetention {
       this.#last.elapsedMs = performance.now() - started;
       try {
         const logged = this.trace?.recordBestEffort({ commandId: input.operationId, stage: "storage-update-artifact-prune", transport: "server-runtime",
-          outcome: result?.status === "unknown" ? "unknown" : "succeeded", observedAtMs: Date.now(), monotonicDurationMs: this.#last.elapsedMs,
-          metadata: { logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
+          outcome: result?.status === "unknown" ? "unknown" : "succeeded", observedAtMs: Date.now(),
+          monotonicDurationMs: this.#last.elapsedMs, sqliteBusyWaitMs,
+          metadata: { ...timing, logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
             reconciliation: reconcile, artifactClass: input.binding?.evidenceDigest ? 0 : input.candidate.id.includes(":installer:") ? 1 : 2 } });
         logged?.catch?.(() => {});
       } catch { /* Diagnostic only; never repeat/change the owning effect. */ }

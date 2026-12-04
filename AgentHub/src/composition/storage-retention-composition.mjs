@@ -23,7 +23,7 @@ export function createStorageRetentionComposition({ config, store, taskBoard, ta
   timers, readReady, readBusy, isStopping, health, trace = null, environment = process.env } = {}) {
   if (!storageRetentionEnabled({ environment })) return null;
   const readGeneration = (operationId, generation) => readHistoricalRetentionGeneration({ dataDir: config.dataDir, operationId, generation });
-  const service = new StorageRetentionService({ store, timers, isStopping,
+  const service = new StorageRetentionService({ store, timers, isStopping, trace,
     owners: [new RuntimeUpdateBackupRetention({ runtimeRoot: environment.AGENT_HUB_RUNTIME_ROOT ?? defaultRuntimeRoot({ environment }), store,
       isStopping, readBusy, trace }),
       taskGitWorkspaces.storageRetentionOwner({ taskBoard, readGeneration: () => null,

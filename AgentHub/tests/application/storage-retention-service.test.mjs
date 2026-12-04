@@ -233,6 +233,44 @@ test("busy passes reconcile a backup child behind other pending work without adv
   assert.equal(service.status().reason, "active-turns");
 });
 
+test("productive backups resume promptly even while another owner is blocked by a turn", async t => {
+  for (const [result, nextDelay] of [
+    [{ status: "partial", logicalBytes: 16 }, 1000],
+    [{ status: "unknown", reason: "unresolved-effect" }, 60_000],
+  ]) {
+    await t.test(result.status, async t => {
+      const f = await setup(t);
+      const timers = [], spans = [];
+      const backup = { ...f.owner, id: "fixture-backup", backgroundWhileBusy: true,
+        list: async () => ({ items: [{ id: "one", cursor: "one" }], done: true }),
+        prune: async () => result };
+      const other = { ...f.owner, id: "fixture-other",
+        list: async () => assert.fail("busy owner must not run") };
+      f.context.busy = true;
+      const service = f.make({ owners: [backup, other], timers: { schedule: (id, run, delay) => timers.push({ run, delay }) },
+        trace: { recordBestEffort: span => spans.push(span) } });
+      service.scheduleInitial();
+      timers[0].run();
+      await service.runOnce();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(service.status().reason, "active-turns");
+      assert.deepEqual(timers.map(timer => timer.delay), [5000, nextDelay]);
+      const parent = f.store.getReadonly("storage-retention:v1");
+      assert.equal(parent.metadata.ownerIndex, 1);
+      const [child] = parent.metadata.pending;
+      assert.equal(f.store.getReadonly(child.operationId).status, "reconciling");
+      assert.equal(spans.length, 1);
+      assert.equal(spans[0].commandId, parent.operationId);
+      assert.equal(spans[0].stage, "storage-retention-pass");
+      assert.equal(spans[0].metadata.timerDelayMs, 5000);
+      assert.equal(spans[0].metadata.backupProgress, result.status === "partial");
+      assert.ok(spans[0].metadata.checkpointMs > 0);
+      await service.close();
+      t.diagnostic(JSON.stringify({ result: result.status, nextDelay: timers.at(-1).delay, child: child.operationId }));
+    });
+  }
+});
+
 test("approved cleanup refuses stale previews and preserves readiness and budget checks", async t => {
   const f = await setup(t, { maxUnits: 1 });
   f.owner.backgroundWhileBusy = true;
