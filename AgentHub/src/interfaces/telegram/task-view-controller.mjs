@@ -381,10 +381,10 @@ export function codexRolloutHistory(activity = {}, { userAuthor = "" } = {}) {
     if (!projectedMessages.length && !answer && !generatedImages.length && !trace.length) return [];
     const completed = Boolean(finalAnswer);
     const active = !completed && activeTurnIds.has(id);
-    const prompt = users[0]?.text ?? (projectedMessages.length ? "" : "Сообщение с вложением");
-    const messages = projectedMessages.length
-    ? [...projectedMessages]
-      : [{ itemId: `${id}:rollout-user:placeholder`, role: "user", text: prompt }];
+    // A rollout with a visible answer can still omit the input. The command
+    // or a later provider user observation owns that message.
+    const prompt = users[0]?.text ?? "";
+    const messages = [...projectedMessages];
     if (answer) {
       const responseItem = !completed ? activity.latestAgentMessages?.[id] : null;
       messages.push({

@@ -444,11 +444,18 @@ export function createDesktopSnapshotFactory({
     const prompt = promptBody?.text ?? displayUserPrompt(
       trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
     );
-    const responseItem = (Array.isArray(run.responseItems) ? run.responseItems : [])
-      .find((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
-    const responseProjection = codexAssistantResponseProjection(
-      run.responseText, run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences,
-    );
+    const responseItems = (Array.isArray(run.responseItems) ? run.responseItems : [])
+      .filter((item) => String(item?.id ?? "") === String(run.responseItemId ?? ""));
+    const responseItem = responseItems[0];
+    const exactItemReferences = responseItems.length === 1 && run.provider === "codex" && run.turnId && run.responseItemId
+      && responseItem?.turnId === run.turnId && responseItem.text === run.responseText
+      && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
+      ? responseItem.responseAnnotationReferences : null;
+    // The exact native item owns the marker positions and batches for its body.
+    const authoritativeEmpty = responseItem?.status === "completed" && exactItemReferences?.length === 0;
+    const responseReferences = exactItemReferences?.length || authoritativeEmpty ? exactItemReferences
+      : run.responseAnnotationReferences ?? responseItem?.responseAnnotationReferences;
+    const responseProjection = codexAssistantResponseProjection(run.responseText, responseReferences);
     const runUserMessages = Array.isArray(run.userMessages) ? run.userMessages : [];
     const turnReceiptsValue = receipts.forTurn?.({
       provider: run.provider,
@@ -588,7 +595,7 @@ export function createDesktopSnapshotFactory({
         ? run.responseAttachments.map((attachment) => ({ ...attachment }))
         : [],
       ...(responseProjection.text.trim() && !["analysis", "commentary", "reasoning", "partial_answer"].includes(responseItem?.phase)
-        && responseProjection.responseAnnotationReferences.length
+        && (responseProjection.responseAnnotationReferences.length || authoritativeEmpty)
         ? {
           responseAnnotationReferences: responseProjection.responseAnnotationReferences,
         }
@@ -704,6 +711,7 @@ export function createDesktopSnapshotFactory({
         answerTurnId: lastMessage.turnId,
       }),
     );
+    const lastAnswer = compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "";
     return {
       workspaceId: entry.workspaceId ?? null,
       workspaceName: entry.workspaceName ?? null,
@@ -738,7 +746,11 @@ export function createDesktopSnapshotFactory({
         Date.parse(visibleRun?.lastMeaningfulProgressAt ?? visibleRun?.startedAt ?? "") || 0,
       ),
       orderingActivityAtMs: backgroundThread ? 0 : tasks.orderingActivityAtMs(entry, { run: visibleRun, lastMessage }),
-      lastAnswer: compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "",
+      lastAnswer,
+      ...(lastAnswer && lastMessage?.turnId && Array.isArray(lastMessage.responseAnnotationReferences)
+        ? { lastAnswerReferences: lastMessage.responseAnnotationReferences,
+          lastAnswerClientUserMessageId: lastMessage.clientUserMessageId ?? null }
+        : {}),
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
       unread,

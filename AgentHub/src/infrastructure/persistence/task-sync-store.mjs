@@ -246,7 +246,9 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
         .flatMap((message) => {
           const role = cleanText(message?.role, 20);
           const text = cleanText(message?.text, role === "agent" ? 40_000 : 12_000);
-          if (!["user", "agent"].includes(role) || !text) return [];
+          if (!["user", "agent"].includes(role)) return [];
+          const attachments = cleanAttachments(message?.attachments);
+          if (!text && (role !== "user" || !attachments.length)) return [];
           const itemId = cleanText(message?.itemId, 200);
           const kind = cleanText(message?.kind, 40);
           const rawAuthor = cleanText(message?.author, 1_000);
@@ -303,7 +305,7 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
             ...(cleanText(message?.responseAnnotationRequest, 12_000)
               ? { responseAnnotationRequest: cleanText(message.responseAnnotationRequest, 12_000) }
               : {}),
-            attachments: cleanAttachments(message?.attachments),
+            attachments,
           }];
         }),
       };
@@ -912,6 +914,9 @@ function configure(database) {
       FOREIGN KEY (provider, thread_id, turn_position)
         REFERENCES task_read_model_turns (provider, thread_id, position) ON DELETE CASCADE
     ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS task_read_model_annotation_batch
+      ON task_read_model_messages(provider, thread_id, client_user_message_id)
+      WHERE role = 'user' AND client_user_message_id <> '';
     CREATE TABLE IF NOT EXISTS task_message_search_documents (
       id INTEGER PRIMARY KEY,
       document_key TEXT NOT NULL UNIQUE,
@@ -3128,6 +3133,34 @@ export class LocalTaskSyncStore {
     } finally {
       terminals.close();
     }
+  }
+
+  historyAnnotationBatch({ provider, threadId, turnId, clientUserMessageId }) {
+    const quoting = this.#database.prepare(`
+      SELECT position FROM task_read_model_turns WHERE provider = ? AND thread_id = ? AND id = ?
+      LIMIT 2
+    `).all(provider, threadId, turnId);
+    if (quoting.length !== 1) return null;
+    const rows = this.#database.prepare(`
+      SELECT turn.id, message.turn_position, message.item_id, message.response_annotations_json,
+        message.response_annotation_request, message.display_text, message.text
+      FROM task_read_model_messages message
+      JOIN task_read_model_turns turn ON turn.provider = message.provider AND turn.thread_id = message.thread_id
+        AND turn.position = message.turn_position
+      WHERE message.provider = ? AND message.thread_id = ? AND message.role = 'user'
+        AND message.client_user_message_id <> '' AND message.client_user_message_id = ?
+      LIMIT 2
+    `).all(provider, threadId, clientUserMessageId);
+    if (rows.length > 1) return { ambiguous: true };
+    const row = rows[0];
+    if (!row || row.turn_position >= quoting[0].position) return null;
+    const annotations = cleanResponseAnnotations(parseJsonArray(row.response_annotations_json));
+    if (!annotations.length || !row.id || !row.item_id) return null;
+    return {
+      provider, threadId, turnId: row.id, clientUserMessageId, itemId: row.item_id,
+      text: row.response_annotation_request || row.display_text || row.text,
+      responseAnnotations: annotations,
+    };
   }
 
   async readHistoryPage(references, { deferRecovery = false, ...options } = {}) {

@@ -57,6 +57,7 @@ const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
+const retainedAnnotationCards = new WeakMap();
 const responseAnnotationBodyOwners = new WeakMap();
 let activeSourceCitationCleanup = null;
 let sourceCitationNavigation = 0;
@@ -7248,7 +7249,7 @@ function retainedLiveFinal(messages, anchor) {
   return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
     && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
     && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
-    && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
+    && (!message.phase || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)));
 }
 
 function clearPendingLiveReadingPosition() {
@@ -9067,7 +9068,7 @@ function syncMessagePinActions() {
 
 function syncAnswerEnd(article, message) {
   const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
-    && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+    && (message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
   if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
@@ -9146,7 +9147,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     // Markdown собирается только безопасными DOM-узлами; сырой HTML не исполняется.
     if (renderResponseAnnotations(target, message)) return;
     if (role === "agent" && (message.provider || task?.provider) === "codex"
-      && (!message.phase || message.phase === "final_answer")) {
+      && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
       visualizationResponseOwners.set(target, {
         ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
       });
@@ -9388,7 +9389,7 @@ function renderResponseAnnotations(body, message) {
 
 function renderResponseCitation(citation) {
   const control = MessageView.responseCitationControl(citation);
-  return el(control.tagName, {
+  const node = el(control.tagName, {
     class: control.className,
     ...(control.unavailable ? {
       role: "group",
@@ -9408,6 +9409,8 @@ function renderResponseCitation(citation) {
     control.unavailable ? el("span", { class: "msg-response-citation-quote",
       "data-citation-unavailable": control.unavailable, "aria-hidden": "true" }) : null,
   ]);
+  if (control.interactive && citation.retainedAnnotation) retainedAnnotationCards.set(node, citation.retainedAnnotation);
+  return node;
 }
 
 function renderResponseCitations(message) {
@@ -9510,6 +9513,28 @@ function focusResponseAnnotationCard(button) {
     body.classList.remove("is-collapsed");
     updateUserMessageDisclosure(article);
   }
+  return highlightResponseAnnotation(target);
+}
+
+function focusRetainedResponseAnnotationCard(button) {
+  const retained = retainedAnnotationCards.get(button);
+  if (!retained || !button.dataset.responseCitationTarget) return false;
+  const index = String(button.dataset.responseCitationIndex ?? "");
+  const quoting = button.closest(".msg");
+  if (!quoting?.isConnected || retained.index !== Number(index)) return false;
+  const annotations = [];
+  annotations[retained.index - 1] = retained.annotation;
+  const body = el("div", { class: "msg-body" });
+  if (!renderResponseAnnotations(body, { role: "user", responseAnnotations: annotations })) return false;
+  activeSourceCitationCleanup?.();
+  recoveredCitationSource?.remove();
+  recoveredCitationSource = el("article", { class: "msg msg-user msg-recovered-citation" }, [body]);
+  quoting.before(recoveredCitationSource);
+  const target = body.querySelector(".msg-annotation-content");
+  return target ? highlightResponseAnnotation(target) : false;
+}
+
+function highlightResponseAnnotation(target) {
   target.classList.remove("is-citation-target");
   window.requestAnimationFrame(() => {
     target.classList.add("is-citation-target");
@@ -9775,7 +9800,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
 }
 
 function focusResponseCitation(button) {
-  return focusResponseAnnotationCard(button);
+  return focusResponseAnnotationCard(button) || focusRetainedResponseAnnotationCard(button);
 }
 
 function normalizedMessageText(value) {
@@ -11516,7 +11541,14 @@ function sourceMessageForSelection(selection) {
     && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
   }
-  const renderedKey = String(renderedRoot?.dataset?.messageKey ?? "");
+  // A nested article can carry a native key for its body or pins. The
+  // direct history child owns the complete message projection and its trace.
+  if (renderedRoot && chatLive.contains(renderedRoot)) renderedRoot = chatLive;
+  else if (renderedRoot?.parentElement !== chatLog) {
+    renderedRoot = Array.from(chatLog.children).find(node => node.contains(renderedRoot));
+  }
+  if (!renderedRoot?.contains(selection.surface)) return null;
+  const renderedKey = String(renderedRoot.dataset.messageKey ?? "");
   if (!renderedKey) return null;
   const messages = selectedResponseAnnotationSourceMessages();
   const index = messages.findIndex((message, messageIndex) => (
@@ -11526,7 +11558,10 @@ function sourceMessageForSelection(selection) {
   const groupIdentity = group
     ? responseAnnotationSourceIdentity({ ...messages[index], activityGroups: [group] }, { traceGroupId: group.id })
     : null;
-  return { message: group ? { ...messages[index], ...(groupIdentity ? { itemId: groupIdentity.itemId } : {}), activityGroups: [group] } : messages[index], root: renderedRoot };
+  if ((group && !groupIdentity) || messages.some((candidate, offset) =>
+    offset !== index && MessageView.messageKey(candidate, offset) === renderedKey)) return null;
+  return { message: group ? { ...messages[index], itemId: groupIdentity.itemId, activityGroups: [group] }
+    : messages[index], root: renderedRoot };
 }
 
 function bindResponseAnnotationBody(article, message, taskId) {

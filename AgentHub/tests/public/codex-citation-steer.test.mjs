@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -10,7 +11,11 @@ import { startCodexAgentMessage, completeCodexAgentMessage, codexAgentMessageSou
 import { upsertRunReasoningBlock } from "../../src/domain/run-activity.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { withDurableMessageMetadata } from "../../src/domain/stream-message-pin.mjs";
-import { codexAssistantResponseProjection, bindResponseAnnotationTarget } from "../../src/domain/codex-response-annotation.mjs";
+import {
+  bindResponseAnnotationTarget,
+  codexAnnotationPromptReferences,
+  codexAssistantResponseProjection,
+} from "../../src/domain/codex-response-annotation.mjs";
 import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -734,11 +739,22 @@ test("two local indices across annotated steers keep their explicit batch throug
     await store.load();
     const user = (id, text, quote, annotation) => ({ role: "user", itemId: `provider-${id}`, clientUserMessageId: id,
       text, responseAnnotationRequest: text, responseAnnotations: [{ text: quote, annotation }] });
-    const a = user("command-a", "Review A", "Selected fragment A", "Comment A");
-    const b = user("command-b", "и иконку сделай", "Управление Agent Hub", " ");
+    const a = user("e23438cc-d783-46ab-becf-3cdc9a42d957", "Review A", "Selected fragment A", "Comment A");
+    a.responseAnnotations.push({ text: "Selected fragment A2", annotation: "Comment A2" },
+      { text: "Selected fragment A3", annotation: "Comment A3" });
+    const b = user("75d1cc07-317a-4268-8852-2243796750be", "и иконку сделай", "Управление Agent Hub", " ");
+    const markers = ({ clientUserMessageId, responseAnnotations }) => {
+      const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
+      const prompt = `# Response annotations:\nInstructions.\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>`;
+      const providerInput = codexAnnotationPromptReferences(prompt, clientUserMessageId, responseAnnotations.length);
+      return [...providerInput.matchAll(/^Item [1-9]: (.+)$/gmu)].map(match => match[1]);
+    };
+    const [a1, a2, a3] = markers(a);
+    const [b1] = markers(b);
+    const [foreign1] = markers({ ...b, clientUserMessageId: "5c71eba4-ccda-46ed-8164-d5207e48c9a0" });
+    assert.ok(a1 && a2 && a3 && b1 && foreign1);
     const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(
-      'A :agent-annotation{index="1" batch="command-a"}\nB :agent-annotation{index="1" batch="command-b"}'
-      + '\nOld :agent-annotation{index="2"}\nForeign :agent-annotation{index="1" batch="foreign"}',
+      `A ${a1}\nB ${b1}\nA ${a2}\nA ${a3}\nOld :agent-annotation{index="4"}\nForeign ${foreign1}`,
     ), { byIndex: [null, null], origin: "native-item" });
     const legacy = bindResponseAnnotationTarget(codexAssistantResponseProjection('Old :agent-annotation{index="1"}'),
       { unresolved: true, origin: "native-item" });
@@ -749,9 +765,9 @@ test("two local indices across annotated steers keep their explicit batch throug
     });
     const assertAddressedCards = async (page, surface) => {
       const links = surface.locator("button[data-response-citation-target]");
-      await links.nth(1).waitFor();
+      await links.nth(3).waitFor();
       assert.deepEqual(await links.locator(".msg-response-citation-quote").allTextContents(),
-        ["Comment A", "и иконку сделай"]);
+        ["Comment A", "и иконку сделай", "Comment A2", "Comment A3"]);
       assert.notEqual(await links.nth(0).getAttribute("data-response-citation-target"),
         await links.nth(1).getAttribute("data-response-citation-target"));
       await links.nth(1).click();
@@ -791,7 +807,7 @@ test("two local indices across annotated steers keep their explicit batch throug
     const prompt = await page.evaluate(({ id, annotations }) => (
       window.AgentHubMessageLifecycle.responseAnnotationPrompt("Review", annotations, id)
     ), { id: a.clientUserMessageId, annotations: a.responseAnnotations });
-    assert.ok(prompt.includes(':agent-annotation{index="N" batch="command-a"}'));
+    assert.ok(prompt.includes(`:agent-annotation{index="N" batch="${a.clientUserMessageId}"}`));
     await assertAddressedCards(page, page.locator("[data-chat-log]"));
     await page.reload();
     await page.evaluate(() => window.AgentHub.showSelectedTask());
@@ -1255,4 +1271,158 @@ test("native A survives late completion observation and SQLite history while a n
     } finally { await cold.close(); }
     assert.deepEqual(errors, []);
   } finally { await browser.close(); store?.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("exact prior batch opens the saved comment in and outside the history window", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-prior-citation-"));
+  const local = { ...binding, projectRoot: directory };
+  const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+  const browser = await launchBrowser();
+  try {
+    await store.load();
+    const makeFinal = (id, body, messages) => {
+      const projection = codexAssistantResponseProjection(body);
+      return { id, status: "completed", completed: true, answer: projection.text, messages: [...messages, {
+        role: "agent", phase: "final_answer", itemId: "final-" + id, text: projection.text,
+        responseAnnotationReferences: projection.responseAnnotationReferences,
+      }] };
+    };
+    const priorCommand = "93361c06-a84a-4c28-9eaa-95d91d025cf1";
+    const priorBatch = Buffer.from(priorCommand.replaceAll("-", ""), "hex").toString("base64url");
+    const packet = { role: "user", itemId: "packet-origin", clientUserMessageId: priorCommand,
+      text: "Earlier prompt", responseAnnotations: [{ text: "Retained selection", annotation: "Retained comment" }] };
+    const earlier = makeFinal("first-turn", "First answer", [packet]);
+    const old = `Earlier :agent-annotation{index="1" batch="~${priorBatch}"}`;
+    const negative = '\nOld :agent-annotation{index="1"}\nForeign :agent-annotation{index="1" batch="other-thread-batch"}'
+      + '\nFuture :agent-annotation{index="1" batch="future-command"}';
+    const service = { role: "user", itemId: "service", clientUserMessageId: "service-command", text: "Service message" };
+    const latest = makeFinal("second-turn", old + negative, [service]);
+    await store.recordHistory(local, [earlier, latest, makeFinal("third-turn", "Third answer", [
+      { ...packet, itemId: "future", clientUserMessageId: "future-command" },
+    ])]);
+    await store.recordHistory({ ...local, threadId: "foreign-thread" }, [
+      makeFinal("foreign", "Foreign answer", [{ ...packet, clientUserMessageId: "other-thread-batch" }]),
+    ]);
+    const requests = [];
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => local.provider, threadId: () => local.threadId, chatId: () => 42 },
+      catalog: { entries: () => [local] },
+      historyReader: { readPage: (keys, options) => store.readHistoryPage(keys, options),
+        read: () => assert.fail("Exact batch path must not scan full history"),
+        readAnnotationBatch: key => { requests.push(key); return store.historyAnnotationBatch(key); } },
+      runs: { list: () => [] },
+      responseBudget: { fit: fitTaskHistoryPayload },
+    });
+    const readHistory = limit => api({ ...local, limit, before: 2, refreshSource: false, includeActive: false });
+    const history = await readHistory(1);
+    assert.deepEqual(history.items.map(item => item.id), ["second-turn"]);
+    const matches = history.items[0].messages.at(-1).responseAnnotationBatches;
+    assert.deepEqual(matches?.map(batch => [batch.turnId, batch.annotation.annotation]), [["first-turn", "Retained comment"]]);
+    assert.deepEqual(requests.map(request => request.clientUserMessageId), [priorCommand, "other-thread-batch", "future-command"]);
+    const inPage = await readHistory(2);
+    delete inPage.items.find(item => item.id === "second-turn").messages.at(-1).responseAnnotationBatches;
+    const exercise = async (dto, recovered) => {
+      const page = await browser.newPage();
+      try {
+        page.setDefaultTimeout(4_000);
+        const errors = await openFixture(page, { fixtureHistory: dto });
+        const assertCard = async () => {
+          await page.evaluate(() => window.AgentHub.showSelectedTask());
+          const links = page.locator("[data-chat-log] button[data-response-citation-target]");
+          await links.first().waitFor();
+          assert.deepEqual(await links.locator(".msg-response-citation-quote").allTextContents(), ["Retained comment"]);
+          assert.equal(await page.locator("[data-citation-unavailable]").count(), 2);
+          await links.first().click();
+          const target = page.locator(".msg-annotation-content.is-citation-target");
+          await target.getByText("Retained selection").waitFor();
+          assert.equal(await target.locator("xpath=ancestor::article[contains(@class,'msg-recovered-citation')]").count(), recovered ? 1 : 0);
+        };
+        await assertCard();
+        await page.reload();
+        await assertCard();
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    };
+    await exercise(history, true);
+    await exercise(inPage, false);
+    // Inject a duplicate retained projection to exercise the read-side refusal.
+    const db = new DatabaseSync(path.join(directory, "journal.sqlite"));
+    try {
+      assert.equal(db.prepare("UPDATE task_read_model_messages SET client_user_message_id = ? WHERE provider = ?"
+        + " AND thread_id = ? AND role = 'user' AND item_id = ?").run(priorCommand, local.provider, local.threadId, "future").changes, 1);
+    } finally { db.close(); }
+    const ambiguous = await readHistory(1);
+    assert.deepEqual(ambiguous.items[0].messages.at(-1).responseAnnotationBatches, [
+      { index: 1, clientUserMessageId: priorCommand, ambiguous: true },
+    ]);
+  } finally {
+    store.close();
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a trace selected in a saved message uses its outer history owner before and after reload", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-trace-outer-owner-"));
+  const file = path.join(directory, "rollout.jsonl");
+  const browser = await launchBrowser();
+  try {
+    const quote = "Exact commentary selected from history.";
+    const source = start() + message("native-history-quote", "commentary", quote)
+      + message("native-history-final", "final_answer", "Final response.")
+      + row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Final response." });
+    await writeFile(file, row("session_meta", { id: binding.threadId }) + source);
+    const activity = parseCodexRolloutActivity(source);
+    const reader = new TaskViewController({ findCodexRolloutPath: async () => file,
+      readCodexTracePage: readCodexTracePageInWorker });
+    const api = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => binding.provider, threadId: () => binding.threadId, chatId: () => 42 },
+      catalog: { entries: () => [{ ...binding, title: "History quote" }] },
+      historyReader: { refresh: (target, options) => reader.readHistory(target, options) },
+    });
+    const history = historyFor(activity);
+    history.items = history.items.map(turn => withDurableMessageMetadata({
+      ...turn, activityTimeline: (turn.activityGroups ?? []).map((_, groupIndex) => ({ groupIndex })),
+    }, binding));
+    const requests = [];
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const errors = await openFixture(page, { fixtureHistory: history, localWeb: true, surface: "browser",
+      tracePageReader: params => { requests.push(params); return api(params, { source: "test-fixture" }); } });
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await page.evaluate(() => window.AgentHub.showSelectedTask());
+      const details = page.locator("[data-chat-log] details.turn-trace").first();
+      await details.locator("summary").first().click();
+      const surface = details.locator(".turn-trace-reasoning").filter({ hasText: quote });
+      await surface.scrollIntoViewIfNeeded();
+      const owners = await surface.evaluate(node => {
+        const article = node.closest(".msg-agent");
+        return { inner: article?.dataset.messageKey, outer: article?.closest(".msg-stack")?.dataset.messageKey };
+      });
+      assert.ok(owners.inner && owners.outer && owners.inner !== owners.outer, JSON.stringify(owners));
+      await surface.evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      });
+      const point = await page.evaluate(() => {
+        const rect = getSelection().getRangeAt(0).getClientRects()[0];
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      });
+      await page.mouse.click(point.x, point.y, { button: "right" });
+      await page.locator('[data-action="annotate-selection"]').click();
+      await page.locator("[data-annotations] .annotation-quote").getByText(quote, { exact: true }).waitFor();
+      await page.getByText("Проверяем источник цитаты…", { exact: true }).waitFor({ state: "hidden" });
+      const saved = await page.evaluate(() => composerDraftState("stream-a").annotations[0]?.source);
+      assert.equal(saved?.itemId, "native-history-quote");
+      await page.locator("[data-annotations] .annotation-remove").click();
+    }
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests.map(request => [request.tracePage?.turnId, request.threadId]), [
+      [turnId, binding.threadId], [turnId, binding.threadId],
+    ]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); await rm(directory, { recursive: true, force: true }); }
 });

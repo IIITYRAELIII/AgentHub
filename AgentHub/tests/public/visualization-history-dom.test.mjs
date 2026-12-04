@@ -95,7 +95,7 @@ test("chat renders a Codex visualization in place and reopens it from SQLite his
   await writeFile(transcript, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   await store.load();
   await store.recordHistory(binding, [{ id: turnId, startedAt: start, completedAt: end, completed: true,
-    messages: [{ itemId: storedItemId, role: "agent", phase: "final_answer", text: answer }] }]);
+    messages: [{ itemId: storedItemId, role: "agent", phase: "final", text: answer }] }]);
   const { url } = await server.start();
   const frameUrl = new URL("/visualization-frame.html", url);
   const localFrame = await fetch(frameUrl, { method: "HEAD" });

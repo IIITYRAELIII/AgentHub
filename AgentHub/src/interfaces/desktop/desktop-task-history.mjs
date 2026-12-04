@@ -491,6 +491,24 @@ export function createDesktopTaskHistoryFactory({
     return clientUserMessageId ? receipts.forMessage?.({ provider, threadId, clientUserMessageId }) : null;
   }
 
+  function retainedAnnotationBatches(references, { provider, threadId, turnId }, messages, cache) {
+    if (!historyReader.readAnnotationBatch) return [];
+    return references.flatMap(({ index, target }) => {
+      const clientUserMessageId = target?.clientUserMessageId;
+      if (!target?.explicitBatch || !clientUserMessageId || messages.some(message =>
+        message.role === "user" && message.clientUserMessageId === clientUserMessageId)) return [];
+      const key = JSON.stringify([provider, threadId, turnId, clientUserMessageId]);
+      if (!cache.has(key)) cache.set(key, historyReader.readAnnotationBatch({ provider, threadId, turnId, clientUserMessageId }));
+      const batch = cache.get(key);
+      if (batch?.ambiguous) return [{ index, clientUserMessageId, ambiguous: true }];
+      const annotation = batch?.responseAnnotations[index - 1];
+      return annotation ? [{
+        index, clientUserMessageId, provider, threadId, turnId: batch.turnId, itemId: batch.itemId,
+        text: displayUserPrompt(batch.text), annotation,
+      }] : [];
+    });
+  }
+
   async function noteLegacyProbe(binding, turn) {
     const turnId = String(turn?.id ?? "").trim();
     if (!turnId) return;
@@ -1219,6 +1237,7 @@ export function createDesktopTaskHistoryFactory({
         sourceRefreshId = `${refresh.epoch}:${refresh.generation}`;
       }
     }
+    const annotationBatches = new Map();
     const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
       // A Stream reference is authoritative.  The caller may still carry the
@@ -1450,6 +1469,12 @@ export function createDesktopTaskHistoryFactory({
               const rootStartedAt = role === "user" && messageIndex === rootUserIndex
                 ? message.startedAt ?? item.startedAt ?? null
                 : null;
+              const references = role === "agent"
+                ? normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences) : [];
+              const retainedBatches = references.length
+                ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
+                  sourceMessages.slice(0, messageIndex), annotationBatches)
+                : [];
               return [{
                 itemId: String(message.itemId ?? ""),
                 ...(clientUserMessageId ? { clientUserMessageId } : {}),
@@ -1477,13 +1502,8 @@ export function createDesktopTaskHistoryFactory({
                   }
                   : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
-                  && message.responseAnnotationReferences.length
-                  ? {
-                    responseAnnotationReferences: normalizedCodexResponseAnnotationReferences(
-                      message.responseAnnotationReferences,
-                    ),
-                  }
-                  : {}),
+                  ? { responseAnnotationReferences: references } : {}),
+                ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),
                 ...(message.phase ? { phase: String(message.phase) } : {}),
                 ...(userSubmittedAt
                   ? { submittedAt: userSubmittedAt }

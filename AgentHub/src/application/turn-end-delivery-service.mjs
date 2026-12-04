@@ -4,6 +4,7 @@ import { normalizeServiceTier } from "../domain/token-usage.mjs";
 import { journalAccountingCoversTerminal } from "./work-log-usage-projection.mjs";
 import { terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-response-annotation.mjs";
 
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
@@ -239,6 +240,8 @@ export class TurnEndDeliveryService {
     const notificationBody = String(body || completion.finalAnswer
       || completion.message?.text || fallbackTurnEndMessage(completion.status)).trim();
     if (!notificationBody) return false;
+    const responseAnnotationReferences = notificationBody === String(completion.finalAnswer ?? "").trim()
+      ? normalizedCodexResponseAnnotationReferences(completion.responseAnnotationReferences) : [];
     this.rememberLastMessage({
       streamId: completion.streamId ?? null,
       provider: completion.provider,
@@ -253,6 +256,7 @@ export class TurnEndDeliveryService {
       clientUserMessageId: completion.clientUserMessageId,
       status: completion.status,
     }, notificationBody, {
+      ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       updatedAt: completion.completedAt,
       ...(Number.isSafeInteger(completion.terminalRevision) && completion.terminalRevision > 0
         ? { terminalRevision: completion.terminalRevision }

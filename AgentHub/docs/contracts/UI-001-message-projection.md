@@ -498,19 +498,25 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
   with the same index identity. Both names also accept square brackets.
   Mixed names and delimiters do not duplicate references to the same target.
-  New annotated submissions tell the provider to include
-  `batch="<clientUserMessageId>"` in the marker. In either delimiter form, an
-  explicit batch addresses only that exact annotated user command in the same
-  provider, Thread and turn, even when several commands share the same local
-  index. Codex and Claude live, replay, history, terminal and notification
+  Codex desktop admission supplies a complete reference marker for each
+  annotation on a UUID-addressed command. Its batch address is the command UUID
+  encoded as unpadded base64url with a leading `~`. The assistant parser decodes
+  only the canonical encoding to the full `clientUserMessageId` before
+  projection or persistence. Existing `batch="<clientUserMessageId>"` markers
+  remain readable. In either delimiter form, an explicit batch addresses only
+  that exact annotated user command in the same
+  provider and Thread, including a confirmed command from an earlier turn.
+  The command must precede the answer. When it is outside the history window,
+  a bounded indexed lookup verifies the earlier command and supplies only its
+  addressed annotation. Codex and Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
   invalid payloads retain only a readable generic fallback and do not enter
   structured state. Partial markers remain hidden while streaming. The UI
   resolves each valid index to its captured annotated user entity by exact
-  client command, source occurrence or native item identity within the same
-  provider/Thread/turn. Native items and trace groups retain that target across
+  client command, source occurrence or native item identity. Only the explicit
+  batch form may cross a turn boundary. Native items and trace groups retain that target across
   steer, observation, terminal storage and reload; a new input does not retarget
   an existing item. Missing, foreign or ambiguous explicit targets fail closed.
   A native item-start capture takes precedence over a target inferred from
@@ -518,6 +524,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   retain it only for the same provider/Thread/turn and native item/group identity;
   a later completion after steer B cannot replace item A's captured target.
   Incoming reference positions and explicit empty lists remain authoritative.
+  A snapshot carrying the exact terminal body also carries its structured
+  references. A subsequent body-only projection preserves previously displayed
+  references only at the same terminal revision and exact body. A trace
+  selection uses the keyed history owner, even when the nested article carries
+  a distinct native message key for body citation or pins.
   Native commentary is projected from its original provider text; its hidden
   response body must not create a second detached citation.
   Legacy references without target metadata retain the nearest preceding
@@ -719,6 +730,14 @@ The shared observation annotation-copy owner retains that native projection.
 Its legacy metadata-only, empty-answer and different-turn behavior remains
 available through the same constructor and publication entry points.
 This ephemeral revision is separate from durable terminal revision authority.
+
+A later snapshot that omits citation fields for the same native final item may
+keep the already received references when the Thread, turn, item, phase and body
+agree. The first terminal history render carries that proof from the exact live
+final or its bounded Codex rollout representation. Later body-only pages retain
+references only within the same canonical item and terminal revision. Explicit
+incoming references remain authoritative. Each card resolves its own batch
+identity and index, including repeated indices separated by unannotated turns.
 Native updates that precede the read also retain ownership of their item. The
 rollout reader carries the record position in its existing append-validated
 cache generation. An unchanged record or unrelated file growth cannot replace

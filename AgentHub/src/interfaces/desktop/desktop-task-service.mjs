@@ -445,7 +445,7 @@ export class DesktopTaskService {
       streamId: entry.streamId,
       provider: targetProvider,
       threadId: taskThread,
-      ...(indexedMessage || fastFocus ? { focusTurnId: turnId } : {}),
+      ...(indexedMessage || fastFocus || (record?.completedAt && taskThread === turnThread) ? { focusTurnId: turnId } : {}),
       ...(fastFocus ? { coldHistory: true } : {}),
       limit: fastFocus ? 1 : params.limit,
       maxAnswerChars: params.maxAnswerChars,

@@ -61,7 +61,7 @@
         "queue-thumbnail-headers", "queue-thumbnail-body"].includes(event.metadata?.action))
     || (event?.stage === "ui-render" && event.outcome === "succeeded" && event.metadata?.action === "queue-thumbnail-paint")
     || ["ui-control", "ui-render"].includes(event?.stage)
-      && ["startup-health-authenticated", "startup-health-headers", "startup-health-body", "startup-health-read", "startup-health-paint", "startup-first-working-paint"].includes(event?.metadata?.action);
+      && ["terminal-citation-received", "terminal-citation-paint", "startup-health-authenticated", "startup-health-headers", "startup-health-body", "startup-health-read", "startup-health-paint", "startup-first-working-paint"].includes(event?.metadata?.action);
 
   function persistUploadEvents() {
     try {

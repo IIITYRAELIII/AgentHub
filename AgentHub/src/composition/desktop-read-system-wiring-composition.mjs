@@ -193,6 +193,7 @@ export function createDesktopReadSystemWiring({
         readVisualization: services.readVisualization,
         readPage: services.readHistoryPage,
         refresh: services.refreshHistory,
+        readAnnotationBatch: services.readHistoryAnnotationBatch,
       },
       runs: {
         forTask: services.runForTask,
