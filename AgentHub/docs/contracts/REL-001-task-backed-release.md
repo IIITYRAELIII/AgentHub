@@ -564,6 +564,15 @@ metadata and uses the exact selected Task result as a parent. Historical Task
 branches and receipts keep their original history and validation. See
 [ADR-HUB-593](../decisions/ADR-HUB-593-source-only-task-trees.md).
 
+A managed Task may rebase onto the exact recorded published main from its card
+or through `hub_task_rebase`. Rebase writes neither dev nor PreRelease and
+does not change the Task workflow status or a previously selected result. Its
+new reference binds the exact rewritten result to its effective source base.
+Integrate uses that binding for that result and retains historical Claim and
+Test evidence. A conflict stays in the issued checkout until continued or
+cancelled against the original receipt. See
+[ADR-HUB-656](../decisions/ADR-HUB-656-managed-task-rebase.md).
+
 Existing lifecycle receipts remain available to recover the exact older
 operations they originally recorded. New Task-to-Task merges are normal Git
 history. See [ADR-HUB-573](../decisions/ADR-HUB-573-task-commit-with-merges.md).

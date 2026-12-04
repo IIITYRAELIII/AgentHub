@@ -2139,6 +2139,33 @@
     }
     const actions = [node("button", { type: "button", class: "board-task-quiet",
       text: "Операции задачи", onclick: () => emit("operation-read", { id: task.id }) })];
+    if (task.bucket === "workspace" && task.status !== "done"
+        && ["in_progress", "testing", "awaiting_implementation"].includes(taskWorkflowStatus(task))) {
+      const rebase = detail?.taskRebase;
+      const button = (text, action) => node("button", { type: "button", class: "board-task-quiet", text,
+        onclick(event) {
+          event.currentTarget.disabled = true;
+          emit("rebase", { id: task.id, action, expectedRevision: action === "start" ? task.revision : rebase.taskRevision,
+            ...(action !== "start" ? { operationRequestId: rebase.operationRequestId, argumentsHash: rebase.argumentsHash } : {}) });
+        } });
+      if (rebase?.status === "running") actions.push(node("span", { role: "status", text: "Перебазирую на main…" }));
+      else if (["conflict", "worktree_dirty", "prepared", "pending"].includes(rebase?.status)) {
+        const status = rebase.status === "conflict" ? "Разреши конфликт и добавь файлы в индекс выданной копии."
+          : rebase.status === "worktree_dirty" ? "Результат готов. В рабочей папке задачи есть локальные изменения."
+            : "Перебазирование ждёт продолжения.";
+        actions.push(node("p", { role: "status", text: status }));
+        if (rebase.blockingPath) actions.push(node("code", { text: rebase.blockingPath }));
+        if (rebase.conflictRoot) actions.push(node("code", { text: rebase.conflictRoot }),
+          node("ul", {}, rebase.conflicts.map(file => node("li", { text: file }))));
+        if (rebase.taskRevision === task.revision) actions.push(button("Продолжить ребейз", "continue"));
+        actions.push(button("Отменить ребейз", "cancel"));
+      } else {
+        actions.push(button("Перебазировать на main", "start"));
+        if (rebase?.status === "succeeded") actions.push(node("p", { role: "status",
+          text: `Новый HEAD ${rebase.headCommit}, база main ${rebase.baseCommit}` }));
+        if (rebase?.status === "cancelled") actions.push(node("p", { role: "status", text: "Ребейз отменён." }));
+      }
+    }
     for (const operation of detail?.taskOperations ?? []) {
       const stopped = operation.cancellation?.phase === "stopped";
       const label = operation.toolName === "hub_task_claim" ? "Подготовка задачи"
@@ -3392,7 +3419,7 @@
       const prior = openTaskDetails.get(id);
       if (task && result.task.revision === task.revision) {
         openTaskDetails.set(id, { ...(prior ?? {}), revision: task.detailsRevision,
-          task: result.task, taskOperations: result.taskOperations ?? [] });
+          task: result.task, taskOperations: result.taskOperations ?? [], taskRebase: result.taskRebase });
         renderOpenTaskCard();
       }
     },
@@ -3405,7 +3432,7 @@
       if (error) {
         openTaskDetails.set(id, { revision, error });
       } else if (result?.task?.id === id && result.task.detailsRevision === revision) {
-        openTaskDetails.set(id, { revision, task: result.task, taskOperations: result.taskOperations ?? [] });
+        openTaskDetails.set(id, { revision, task: result.task, taskOperations: result.taskOperations ?? [], taskRebase: result.taskRebase });
       } else {
         // A newer server result waits for the normal canonical board snapshot.
         // Do not overwrite newer metadata, edits or another opening with it.

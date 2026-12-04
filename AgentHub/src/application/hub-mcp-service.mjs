@@ -11,7 +11,7 @@ import { boundedMcpText, canonicalMcpValue, mcpArgumentsHash } from "../domain/m
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../domain/claim-forward-custody.mjs";
 import { rejectedTaskStartCommand, rejectedTaskStartDestination, rejectedTaskStartReplay, rejectedTaskStartResult } from "../domain/rejected-task-start.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
-import { normalizedInitialNativeTest } from "../domain/task-git-reference.mjs";
+import { normalizedInitialNativeTest, TaskRebaseRejectedError } from "../domain/task-git-reference.mjs";
 import { normalizedReleaseReference } from "../domain/task-checklist.mjs";
 import { normalizedTaskDescription, normalizedTaskText, normalizedTaskTitle, normalizedTaskWorkflowStatus, TASK_TITLE_MAX_LENGTH, TaskDependencyPendingError, TaskLifecycleBeginContentionError, TaskLifecycleBeginRejectedError, TaskLifecycleNoEffectError, TaskOperationReconciliationRefusedError, workflowAdmissionNoEffectEvidence, claimAdmissionNoEffectEvidence, claimAdmissionRefusalError, TaskClaimExecutorBusyError, ReleaseCandidateFrozenError, TaskAbsorptionCompositionError } from "../domain/task-board-task.mjs";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
@@ -39,7 +39,7 @@ const MUTATING_TOOLS = new Set([
   "hub_task_create", "hub_task_update", "hub_task_checklist_update", "hub_task_move", "hub_task_start", "hub_task_reassign", "hub_task_launch_cancel", "hub_task_claim", "hub_task_status_update", "hub_task_operation_cancel", "hub_task_legacy_git_adopt", "hub_task_complete", "hub_task_delete",
   "hub_task_attachment_add", "hub_workspace_rules_update", "hub_stream_rules_update",
   "hub_stream_message_send",
-  "hub_task_operation_reconcile",
+  "hub_task_operation_reconcile", "hub_task_rebase",
   TASK_COMPLETE_BATCH,
 ]);
 
@@ -60,6 +60,7 @@ function completionReceiptOwner(receipt, ownerId) {
 
 function definiteMcpMutationFailure(error) {
   return error instanceof TaskClaimCustodyRejectedError || error instanceof TaskInputValidationError
+    || error instanceof TaskRebaseRejectedError
     || error instanceof TaskIntegrationConflictError || error instanceof TaskAwaitIntegrationError
     || error instanceof TaskDependencyPendingError || error instanceof TaskWithdrawalDependencyError
     || error instanceof TaskLifecycleBeginRejectedError || error instanceof TaskWithdrawalBusyError
@@ -804,6 +805,13 @@ export class HubMcpService {
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
         dependency_override_reason: { type: "string", maxLength: 2000, description: "Only for an explicit user instruction to bypass a prerequisite release wait, e.g. Task consolidation. Persist that instruction here; ordinary start is not an override." },
       }, ["task_id"]),
+      tool("hub_task_rebase", "Rebase a managed Task onto the source projection of published main. Read the result receipt. If conflict, stage the listed files in the issued checkout, then continue or cancel using the original receipt ID and argument hash. No workflow status or release effect.", {
+        task_id: { type: "string" },
+        expected_task_revision: { type: "integer", minimum: 1 },
+        action: { type: "string", enum: ["start", "read", "continue", "cancel"] },
+        operation_request_id: { type: "string", description: "Original rebase request ID for read, continue or cancel." },
+        expected_arguments_hash: { type: "string", description: "Original rebase arguments hash for read, continue or cancel." },
+      }, ["task_id", "expected_task_revision", "action"]),
       tool("hub_task_status_update", "Change Task workflow status. Use status_mode=manual only for an explicit user instruction to set the status without Git or release effects. With the mode omitted, Integrate, Accept and verified Done use their existing Git and release evidence.", {
         task_id: { type: "string" },
         status_mode: { type: "string", enum: ["manual"], description: "Explicit user-selected workflow status. Cannot be combined with integration or delivery evidence." },
@@ -1098,9 +1106,95 @@ export class HubMcpService {
   }
 
   readDesktopTaskOperation(task, operationId, expectedHash) {
-    return this.#taskOperationReadback({ actorKind: "authenticated-user" }, {
+    const actor = { actorKind: "authenticated-user" };
+    const args = {
       operation_request_id: operationId, expected_arguments_hash: expectedHash, task_id: task.id,
-    });
+    };
+    const receipt = this.#taskOperationReadback(actor, args);
+    if (receipt.taskOperation?.toolName !== "hub_task_rebase" || receipt.taskOperation.status !== "unknown") return receipt;
+    return this.#recoverRebaseReceipt(operationId).then(() => this.#taskOperationReadback(actor, args));
+  }
+
+  async #recoverRebaseReceipt(requestId) {
+    const receipt = this.workspaceCatalog.mcpOperation(requestId);
+    const args = receipt?.taskExecution?.arguments;
+    if (receipt?.status !== "unknown" || receipt.toolName !== "hub_task_rebase"
+        || !args || argumentsHash(args) !== receipt.argumentsHash || this.#pendingMutations.has(requestId)) return null;
+    const rootId = args.action === "start" ? requestId : args.operation_request_id;
+    if (!rootId || !["start", "continue", "cancel"].includes(args.action)) return null;
+    const original = this.workspaceCatalog.mcpOperation(rootId);
+    const initial = original?.taskExecution?.arguments;
+    if (original?.toolName !== "hub_task_rebase" || initial?.action !== "start" || initial.request_id !== rootId
+        || initial.task_id !== args.task_id || initial.expected_task_revision !== args.expected_task_revision
+        || original.taskExecution.taskWorkspaceId !== receipt.taskExecution.taskWorkspaceId
+        || argumentsHash(initial) !== original.argumentsHash
+        || (rootId !== requestId && args.expected_arguments_hash !== original.argumentsHash)) return null;
+    let result;
+    try {
+      result = await this.taskLifecycle.rebaseOnMain({ taskId: args.task_id, taskRevision: args.expected_task_revision,
+        operationRequestId: rootId, action: "read" });
+    } catch { return null; }
+    if (!["succeeded", "cancelled"].includes(result.status)) return null;
+    const recovered = { id: args.task_id, taskRebase: { ...result, argumentsHash: original.argumentsHash,
+      taskRevision: args.expected_task_revision } };
+    try {
+      return (await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
+        workspaceId: receipt.workspaceId, toolName: receipt.toolName, result: recovered,
+        reconciliation: { kind: "managed-task-rebase-readback-v1", originalRequestId: rootId,
+          argumentsHash: receipt.argumentsHash, status: result.status,
+          headCommit: result.headCommit ?? null, baseCommit: result.baseCommit },
+      })).result;
+    } catch (error) {
+      const current = this.workspaceCatalog.mcpOperation(requestId);
+      if (current?.status === "succeeded" && current.argumentsHash === receipt.argumentsHash) return current.result;
+      throw error;
+    }
+  }
+
+  rebaseDesktopTask(params, context) {
+    const task = this.#taskById(params.id);
+    const operationId = params.operationId ?? context.commandId;
+    const args = { task_id: task.id, request_id: operationId, expected_task_revision: params.expectedRevision,
+      action: params.action, ...(params.operationRequestId ? { operation_request_id: params.operationRequestId,
+        expected_arguments_hash: params.argumentsHash } : {}) };
+    return this.runDesktopTaskOperation(task, operationId, null, () => this.#rebaseTask(args),
+      { receiptOnly: true, toolName: "hub_task_rebase", parameters: args });
+  }
+
+  latestTaskRebase(taskId) {
+    const row = this.workspaceCatalog.latestTaskRebaseOperation?.(taskId);
+    if (!row) return null;
+    if (row.result?.taskRebase) return row.result.taskRebase;
+    const args = row.taskExecution?.arguments;
+    if (args?.action !== "start") return null;
+    return { operationRequestId: row.requestId, argumentsHash: row.argumentsHash, taskRevision: args.expected_task_revision,
+      status: this.#pendingMutations.has(row.requestId) ? "running" : "pending" };
+  }
+
+  async #rebaseTask(args) {
+    const task = this.#taskById(args.task_id);
+    const { action, expected_task_revision: revision } = args;
+    if (!["start", "read", "continue", "cancel"].includes(action) || !Number.isSafeInteger(revision) || revision < 1) {
+      throw new TaskInputValidationError("Managed rebase requires an action and exact Task revision");
+    }
+    const originalId = requiredText(action === "start" ? args.request_id : args.operation_request_id,
+      "original rebase operation id", 200);
+    const original = this.workspaceCatalog.mcpOperation(originalId);
+    const originalArgs = original?.taskExecution?.arguments;
+    if (original?.toolName !== "hub_task_rebase" || originalArgs?.action !== "start"
+        || originalArgs.task_id !== task.id || original.taskExecution.taskWorkspaceId !== task.workspaceId
+        || originalArgs.expected_task_revision !== revision
+        || (action === "start" ? args.operation_request_id != null || args.expected_arguments_hash != null
+          : args.expected_arguments_hash !== original.argumentsHash || originalId === args.request_id)) {
+      throw new TaskInputValidationError("Managed rebase original receipt does not match");
+    }
+    if (action !== "start" && this.#pendingMutations.has(originalId)) throw new TaskInputValidationError("Original rebase is still running");
+    if (["start", "continue"].includes(action) && task.revision !== revision) {
+      throw new TaskInputValidationError("Task revision changed during rebase");
+    }
+    const result = await this.taskLifecycle.rebaseOnMain({ taskId: task.id, taskRevision: revision,
+      operationRequestId: originalId, action });
+    return { id: task.id, taskRebase: { ...result, argumentsHash: original.argumentsHash, taskRevision: revision } };
   }
 
   listTaskOperations(taskId) {
@@ -1160,6 +1254,7 @@ export class HubMcpService {
         || toolName === TASK_COMPLETE_BATCH
         || this.#reconciliationContinuation(toolName, args, existing) || custodyContinuation;
       if (!cleanupRecovery && (!continuation || existing.status !== "unknown" || this.#pendingMutations.has(requestId))) {
+        if (existing.status === "unknown" && toolName === "hub_task_rebase") await this.#recoverRebaseReceipt(requestId);
         return this.#taskOperationReadback(context, { operation_request_id: requestId, expected_arguments_hash: argumentsHash(args) });
       }
     }
@@ -1295,7 +1390,11 @@ export class HubMcpService {
     if (name === "hub_task_operation_get") {
       const actor = this.#authorize(args.context_token);
       if (args.archive_preview_page) return { archivePreviewPage: this.#archivePreviewPage(actor, args, args.archive_preview_page) };
-      const receipt = this.#taskOperationReadback(actor, args);
+      let receipt = this.#taskOperationReadback(actor, args);
+      if (receipt.taskOperation?.toolName === "hub_task_rebase" && receipt.taskOperation.status === "unknown") {
+        await this.#recoverRebaseReceipt(receipt.taskOperation.requestId);
+        receipt = this.#taskOperationReadback(actor, args);
+      }
       return { ...receipt, result: withArchiveCleanupInstruction(receipt.result) };
     }
     await this.#startupReconciliation;
@@ -1471,6 +1570,8 @@ export class HubMcpService {
         return this.#cancelTaskLaunch(context, args);
       case "hub_task_claim":
         return this.#claimTask(context, args);
+      case "hub_task_rebase":
+        return this.#rebaseTask(args);
       case "hub_task_status_update":
         return args.status_mode === undefined
           ? this.#updateTaskWorkflowStatus(context, args) : this.#updateManualTaskStatus(context, args);
@@ -3195,6 +3296,10 @@ export class HubMcpService {
     if (started.status === "unknown" && !this.#pendingMutations.has(requestId)) {
       const manualStatus = this.#manualTaskStatusOutcome(started, args);
       if (manualStatus) return (await this.#settleManualTaskStatus(started, manualStatus)).result;
+      if (toolName === "hub_task_rebase") {
+        const recovered = await this.#recoverRebaseReceipt(requestId);
+        if (recovered) return recovered;
+      }
     }
     if (started.status === "unknown" && !custodyConsume && !custodyStage && !interruption && !workflowReconciliationContinuation && !batchContinuation) {
       throw new Error(`MCP operation outcome is unknown; reconcile authoritatively before retrying request_id ${requestId}`);
@@ -3411,7 +3516,7 @@ export class HubMcpService {
         } finally { this.#pendingMutations.delete(requestId); }
       }
     };
-    const tracedTaskOperation = toolName === "hub_task_claim"
+    const tracedTaskOperation = toolName === "hub_task_claim" || toolName === "hub_task_rebase"
       || toolName === "hub_task_operation_reconcile" && args.dependency_input_recovery != null;
     const pending = tracedTaskOperation && this.taskGitWorkspaces?.withOperationTrace
       ? this.taskGitWorkspaces.withOperationTrace({ operationId: requestId, taskId: args.task_id }, execute)

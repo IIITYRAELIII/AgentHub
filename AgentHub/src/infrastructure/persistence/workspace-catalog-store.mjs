@@ -242,7 +242,7 @@ function configureSchema(database) {
         AND NEW.stream_id IS NOT NULL AND NEW.provider IS NOT NULL AND NEW.provider_thread_id IS NOT NULL)
       OR (NEW.actor_kind='authenticated-user' AND NEW.stream_id IS NULL
         AND NEW.provider IS NULL AND NEW.provider_thread_id IS NULL
-        AND NEW.tool_name IN ('hub_task_status_update','hub_task_create','hub_task_update','hub_task_complete','hub_task_delete')
+        AND NEW.tool_name IN ('hub_task_status_update','hub_task_create','hub_task_update','hub_task_complete','hub_task_delete','hub_task_rebase')
         AND json_extract(NEW.task_execution_json, '$.protocol') IS 'task-operation-interruption-v1'
         AND (NEW.tool_name='hub_task_create' OR json_extract(NEW.task_execution_json, '$.taskId') IS NOT NULL)
         AND json_extract(NEW.task_execution_json, '$.taskWorkspaceId') IS NEW.workspace_id))
@@ -1025,7 +1025,7 @@ export class WorkspaceCatalogStore {
     const workspace = user && workspaceId == null ? null : safeIdentifier(workspaceId, "workspace id");
     if (!["provider", "authenticated-user"].includes(actorKind)
         || (user && (streamId != null || provider != null || threadId != null
-          || !["hub_task_status_update", "hub_task_create", "hub_task_update", "hub_task_complete", "hub_task_delete"].includes(toolName) || taskExecution?.protocol !== "task-operation-interruption-v1"
+          || !["hub_task_status_update", "hub_task_create", "hub_task_update", "hub_task_complete", "hub_task_delete", "hub_task_rebase"].includes(toolName) || taskExecution?.protocol !== "task-operation-interruption-v1"
           || taskExecution.taskWorkspaceId !== workspace))) throw new Error("Invalid authenticated-user operation identity");
     const stream = user ? null : safeIdentifier(streamId, "stream id");
     const normalizedProvider = user ? null : safeIdentifier(provider, "provider");
@@ -1039,7 +1039,7 @@ export class WorkspaceCatalogStore {
         provider: normalizedProvider, threadId: normalizedThreadId, toolName: tool, argumentsHash: hash, actorKind }, error);
     }
     try {
-    if (taskExecution && ["hub_task_claim", "hub_task_status_update"].includes(tool)) {
+    if (taskExecution && ["hub_task_claim", "hub_task_status_update", "hub_task_rebase"].includes(tool)) {
       assertNoPendingTaskInterruption(this.#database, taskExecution.taskId);
     }
     const successor = readClaimCustodySuccessor(this.#database, id);
@@ -1614,6 +1614,14 @@ export class WorkspaceCatalogStore {
       AND (receipt_state NOT IN ('succeeded', 'failed')
         OR json_extract(task_execution_json, '$.cancellation') IS NOT NULL) ORDER BY created_at_ms`)
       .all(taskId).map(mcpOperationFromRow);
+  }
+
+  latestTaskRebaseOperation(taskId) {
+    return mcpOperationFromRow(this.#database.prepare(`SELECT * FROM hub_mcp_operations
+      WHERE json_extract(task_execution_json, '$.taskId')=? AND tool_name='hub_task_rebase'
+      AND (receipt_state='succeeded' OR (receipt_state!='failed'
+        AND json_extract(task_execution_json, '$.arguments.action')='start'))
+      ORDER BY created_at_ms DESC, completed_at_ms DESC, request_id DESC LIMIT 1`).get(taskId));
   }
 
   mcpOperation(requestId) {
