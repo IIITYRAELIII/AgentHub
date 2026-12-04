@@ -386,6 +386,32 @@ test("queued thumbnail failure and recovered paint survive a reporter outage und
   assert.equal(restored.trace.diagnostics().pending, 0);
 });
 
+test("exact final receipt and paint are replayed after a trace outage and reload", async () => {
+  const first = fixture();
+  first.trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  const metadata = { threadId: "exact-thread", turnId: "exact-turn", requestTraceId: "snapshot-read" };
+  first.trace.record("ui-control", "terminal-live-final-received", 0, "original-send", metadata);
+  first.trace.afterPaint("ui-render", "terminal-live-final-paint", first.trace.now(), "original-send",
+    metadata, () => ({ outcome: "succeeded", metadata: { count: 1 } }));
+  first.advanceWall(12); first.frames.shift()();
+  first.advanceWall(4); first.frames.shift()();
+  await first.trace.flush();
+
+  const restored = fixture(first.storage);
+  const spans = [];
+  restored.trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
+  await restored.trace.flush();
+  assert.deepEqual(spans.map(span => [span.metadata.action, span.outcome]), [
+    ["terminal-live-final-received", "succeeded"],
+    ["terminal-live-final-paint", "started"],
+    ["terminal-live-final-paint", "succeeded"],
+  ]);
+  assert.ok(spans.every(span => span.commandId === "original-send" && span.metadata.requestTraceId === "snapshot-read"));
+  assert.equal(spans[2].monotonicDurationMs, 16);
+  assert.equal(spans[2].metadata.count, 1);
+  assert.equal(restored.trace.diagnostics().retainedUpload, 0);
+});
+
 test("expired upload traces cannot poison fresh traces after a same-page outage", async () => {
   const { trace, storage, advanceWall, wallNow } = fixture();
   const staleId = "123e4567-e89b-12d3-a456-426614174010";
