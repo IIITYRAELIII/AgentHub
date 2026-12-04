@@ -1629,6 +1629,22 @@ export class MessageCommandLedgerStore {
     return record ? projectedReceipt(record) ?? receipt : receipt;
   }
 
+  projectReceipts(receipts) {
+    if (!receipts.length) return [];
+    const ids = [...new Set(receipts.map(clientMessageId))];
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.#database.prepare(`
+      SELECT ${COMMAND_RECORD_COLUMNS}, CAST(client_user_message_id AS BLOB) AS projection_id_bytes
+      FROM message_commands WHERE client_user_message_id IN (${placeholders})
+    `).all(...ids);
+    // The SQLite TEXT accessor truncates embedded NULs. Use the full key for row association.
+    const byId = new Map(rows.map(row => [Buffer.from(row.projection_id_bytes).toString("utf8"), row]));
+    return receipts.map(receipt => {
+      const row = byId.get(clientMessageId(receipt));
+      return row ? projectedReceipt(recordFromRow(row)) ?? receipt : receipt;
+    });
+  }
+
   records() {
     return this.#database.prepare(`
       SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands ORDER BY accepted_at_ms, client_user_message_id

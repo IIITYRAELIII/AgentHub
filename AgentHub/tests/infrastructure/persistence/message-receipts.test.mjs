@@ -17,6 +17,20 @@ test("message receipt projection leaves capacity for every durable active comman
   assert.equal(new MessageReceiptRegistry().limit, 600);
 });
 
+test("recent receipts preserve snapshot order and clone only the selected tail", () => {
+  const registry = new MessageReceiptRegistry();
+  for (let index = 0; index < 3; index += 1) {
+    registry.remember({ ...identity, clientUserMessageId: `client-${index}` },
+      `fingerprint-${index}`, { attachments: [{ id: `attachment-${index}` }] });
+  }
+  const original = registry.snapshot();
+  const recent = registry.recent(2);
+  assert.deepEqual(recent, original.slice(-2));
+  recent[0].result.attachments[0].id = "modified";
+  assert.deepEqual(registry.snapshot(), original);
+  assert.deepEqual(registry.recent(0), []);
+});
+
 test("message receipts survive persistence and reject changed content", async () => {
   const firstFingerprint = await messageRequestFingerprint({
     text: "Проверь",

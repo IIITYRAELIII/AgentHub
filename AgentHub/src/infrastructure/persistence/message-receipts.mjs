@@ -203,6 +203,11 @@ export class MessageReceiptRegistry {
     return true;
   }
 
+  recent(limit) {
+    if (!Number.isSafeInteger(limit) || limit < 1) return [];
+    return [...this.receipts.values()].slice(-limit).map((value) => structuredClone(value));
+  }
+
   snapshot() {
     return [...this.receipts.values()].map((value) => structuredClone(value));
   }

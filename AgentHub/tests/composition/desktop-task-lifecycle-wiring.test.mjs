@@ -10,6 +10,7 @@ import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
+import { MessageCommandLedgerStore } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
 import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 
@@ -190,6 +191,49 @@ test("addressed snapshot retains an accepted steer from runtime receipts during 
   assert.equal((await addressed({ knownVersion: repeated.version })).notModified, true);
 });
 
+
+test("snapshot receipt delta preserves recent order, exact older receipts and external cancellation", async t => {
+  const f = await composedBoardFixture(t);
+  const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a", projectRoot: f.root };
+  const retain = (clientUserMessageId) => {
+    const item = { ...identity, clientUserMessageId, id: clientUserMessageId, input: "fixture" };
+    f.receipts.reserve(item, `fingerprint-${clientUserMessageId}`,
+      { id: item.id, streamId: item.streamId, queued: true, deferred: true, accepted: true });
+    return item;
+  };
+  const older = retain("older");
+  const recentIds = Array.from({ length: 99 }, (_, index) => retain(`recent-${index}`).clientUserMessageId);
+  const newest = retain("newest");
+  for (const item of [older, newest]) {
+    await f.runtimeStateStore.saveDeferredIntake({ item, destination: "queued", receipt: f.receipts.get(item) });
+  }
+  const request = { snapshotProtocol: 4, compactSnapshot: true, messageReceiptIds: ["older", "missing", "older"] };
+  const before = await f.snapshot(request);
+  assert.deepEqual(before.collectionDeltas.messageReceipts.reset.map(receipt => receipt.clientUserMessageId),
+    [...recentIds, "newest", "older"]);
+  assert.ok(before.collectionDeltas.messageReceipts.reset[0].queued);
+  const known = { ...request, knownVersion: before.version,
+    ...Object.fromEntries(Object.entries(before.collectionDeltas).map(([name, value]) => [`${name}Version`, value.version])) };
+  assert.equal((await f.snapshot(known)).notModified, true);
+
+  const registryRevision = f.receipts.revision;
+  const external = new MessageCommandLedgerStore({ dataDir: f.root });
+  try {
+    assert.equal(external.get(recentIds[0]), null);
+    external.cancelQueuedInput(older);
+    external.cancelQueuedInput(newest);
+  } finally {
+    external.close();
+  }
+  assert.equal(f.receipts.revision, registryRevision);
+  const after = await f.snapshot(known);
+  assert.notEqual(after.notModified, true);
+  const delta = after.collectionDeltas.messageReceipts;
+  assert.equal(delta.baseVersion, before.collectionDeltas.messageReceipts.version);
+  assert.deepEqual(delta.removed, []);
+  assert.deepEqual(delta.upserts.map(receipt => [receipt.clientUserMessageId, receipt.cancelled]),
+    [["newest", true], ["older", true]]);
+});
 
 test("Android bridge HTTP reconnect removes the exact delivered steer card", { timeout: 45_000 }, async t => {
   const { launchBrowser, openFixture, snapshot, submit } = await import("../public/composer-production.fixture.mjs");
