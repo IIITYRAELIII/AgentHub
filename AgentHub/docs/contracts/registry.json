@@ -244,6 +244,8 @@
         "assets/local-window/panel.*",
         "src/composition/local-window-web/**",
         "src/domain/local-window-panel-package.mjs",
+        "src/runtime/local-window-branch-wait*.mjs",
+        "src/runtime/local-window-control.mjs",
         "src/runtime/local-window-panel-upgrade.mjs",
         "tests/runtime/local-window-control.test.mjs",
         "tests/runtime/autonomous_installer_test.py",

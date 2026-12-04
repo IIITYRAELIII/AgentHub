@@ -45,3 +45,14 @@ active turns, pending admission and unknown activity in the same callback as
 the stop permit CAS. The native retirement uses the original command ID and
 verifies the selected Hub. Reconciliation of ambiguous retirement only reads
 its outcome or fences a native retirement that never started.
+
+The panel and Hub can access one SQLite database through different Windows
+roots. The panel asks the authenticated, selected runtime for its lexical
+data directory and checks both real paths before creating the original in that
+scope. The panel keeps using its own physical store. Older protocol-2 runtimes
+without this answer retain the previous same-path behavior. An absent original,
+changed process, failed probe or unknown activity refuses before native stop.
+The existing receipt, maintenance original when present and command trace
+record the failing stage and field code under the same ID. The verified panel
+package advertises this behavior so it can also replace a retained two-group
+panel that predates the alias check.

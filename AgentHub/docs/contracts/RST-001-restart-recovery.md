@@ -8,6 +8,11 @@ server release so a failed or older branch cannot remove access to the panel.
 An installed package can advance the pin to a verified newer panel capability.
 Branch launch transfers the panel after the exact launch receipt reaches Ready.
 The transfer leaves the Ready Hub and its turn admission unchanged.
+For a branch launch after turns, the panel uses the selected runtime's
+admission scope when a Windows alias and the physical installation path differ.
+The scope is read over authenticated Desktop IPC and must resolve to the same
+installation and data directory. Refusal diagnostics keep the original
+operation ID and bounded cause codes in the existing receipts and trace.
 The browser's Server tab embeds the independent panel in a collapsed section.
 An authenticated local session grants an expiring embed URL scoped to its exact
 parent origin. The local browser entry opens Hub only when the running local

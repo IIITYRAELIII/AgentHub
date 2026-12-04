@@ -4,5 +4,6 @@ export function localWindowPanelLevel(manifest) {
   if (!declares("src/composition/local-window-web/browser-entry.mjs")) return 1;
   // The domain module itself is part of the verified package closure for the
   // two-group panel; old packages that only have /hub do not claim this level.
-  return declares("src/domain/local-window-panel-package.mjs") ? 3 : 2;
+  if (!declares("src/domain/local-window-panel-package.mjs")) return 2;
+  return declares("src/runtime/local-window-branch-wait-observation.mjs") ? 4 : 3;
 }
