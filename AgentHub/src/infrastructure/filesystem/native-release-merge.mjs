@@ -485,6 +485,25 @@ async function retainsJsonConflictContext(git, automaticTree, target, file, rawB
     && suffix.every((token, index) => actual[actual.length - suffix.length + index] === token);
 }
 
+function textConflictRanges(lines, before, result) {
+  const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
+  const ranges = [];
+  let opened = null, separator = false;
+  for (const [index, line] of lines.entries()) {
+    if (line === start) {
+      if (opened !== null) return null;
+      opened = index + 1; separator = false;
+    } else if (opened !== null && line === "=======") {
+      if (separator) return null;
+      separator = true;
+    } else if (line === end) {
+      if (opened === null || !separator) return null;
+      ranges.push([opened, index + 1]); opened = null;
+    }
+  }
+  return opened === null ? ranges : null;
+}
+
 // A conflict belongs to its marker ranges, not to every byte of its file.
 // In particular, replacing that whole file with one parent may discard clean
 // changes made by another selected Task outside the actual conflict.
@@ -493,8 +512,7 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
   try { rawBody = await git(["show", `${automaticTree}:${file}`], { rawOutput: true }); }
   catch { return true; }
   const lines = String(rawBody).split("\n");
-  const start = `<<<<<<< ${before}`, end = `>>>>>>> ${result}`;
-  if (!lines.includes(start)) {
+  if (!lines.includes(`<<<<<<< ${before}`)) {
     // Binary/type/delete conflicts have no text marker ranges. Existing exact
     // parent choices remain ordinary resolution; other bytes need review.
     const entry = async ref => new Map(await entries(git,
@@ -502,21 +520,8 @@ async function changesCleanConflictContext(git, automaticTree, target, file, bef
     const chosen = await entry(target);
     return chosen !== await entry(before) && chosen !== await entry(result);
   }
-  const ranges = [];
-  let opened = null, separator = false;
-  for (const [index, line] of lines.entries()) {
-    if (line === start) {
-      if (opened !== null) return true;
-      opened = index + 1; separator = false;
-    } else if (opened !== null && line === "=======") {
-      if (separator) return true;
-      separator = true;
-    } else if (line === end) {
-      if (opened === null || !separator) return true;
-      ranges.push([opened, index + 1]); opened = null;
-    }
-  }
-  if (opened !== null || !ranges.length) return true;
+  const ranges = textConflictRanges(lines, before, result);
+  if (!ranges?.length) return true;
   const patch = String(await git(["--literal-pathspecs", "-c", "diff.algorithm=myers", "diff", "--no-ext-diff", "--no-textconv",
     "--no-renames", "--no-color", "--no-indent-heuristic", "--unified=0", "--inter-hunk-context=0",
     automaticTree, target, "--", file], { rawOutput: true }));
@@ -952,6 +957,43 @@ async function repeatsConfirmedPrefixInsertion(git, { prefixBlob, candidateBlob,
   return true;
 }
 
+async function retainsHistoricalReplayConflicts(git, file, prefixReplay, replay) {
+  const rawPrefix = String(await git(["merge-tree", "--write-tree", "--name-only", "-z",
+    `--merge-base=${prefixReplay.replayBase}`, prefixReplay.replayBefore, prefixReplay.replayInput],
+  { acceptableExitCodes: [1] })).split("\0");
+  const prefixTree = rawPrefix.shift();
+  if (!/^[a-f0-9]{40}$/u.test(prefixTree)) return false;
+  const endOfPaths = rawPrefix.indexOf("");
+  if (endOfPaths < 0 || !rawPrefix.slice(0, endOfPaths).includes(file)) return false;
+  const conflictBlob = async (tree, head) => {
+    const entry = await metadataEntry(git, tree, file);
+    if (!/^100(?:644|755) [a-f0-9]{40}$/u.test(entry ?? "")) return null;
+    const blob = entry.slice(7);
+    const body = await git(["cat-file", "blob", blob], { rawOutput: true });
+    const value = String(body);
+    if (body.includes(0) || !Buffer.from(value).equals(body)) return null;
+    const lines = value.split("\n");
+    return { blob, lines, conflicts: textConflictRanges(lines, head, replay.replayInput) };
+  };
+  const [before, after] = await Promise.all([
+    conflictBlob(prefixTree, prefixReplay.replayBefore), conflictBlob(replay.replayTree, replay.replayBefore),
+  ]);
+  if (!before?.conflicts?.length || before.conflicts.length !== after?.conflicts?.length) return false;
+  const ranges = await retainedLineRanges(git, after.blob, before.blob);
+  if (!ranges) return false;
+  // The left marker names a different head. Both conflict payloads, the
+  // separator and the closing marker must map back to the same old block.
+  return after.conflicts.every(([first, last], index) => {
+    const [oldFirst, oldLast] = before.conflicts[index];
+    if (last - first !== oldLast - oldFirst) return false;
+    for (let offset = 0; offset < last - first; offset++) {
+      if (unchangedLineAt(first + offset, ranges) !== oldFirst + offset
+          || after.lines[first + offset] !== before.lines[oldFirst + offset]) return false;
+    }
+    return true;
+  });
+}
+
 // The confirmed prefix can already carry a resolution that retired an old
 // insertion. Replaying a historical Task can try to add it back. Transport
 // only that insertion debt from the exact prefix and check that the new
@@ -992,7 +1034,8 @@ async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) 
         || !entries.every(value => value.slice(0, 6) === entries[0].slice(0, 6))) continue;
     const [prefixBlob, candidateBlob, oldWanted, newWanted, ...incomingBlobs] = entries.slice(2).map(value => value.slice(7));
     if (oldWanted === prefixBlob) {
-      if (await repeatsConfirmedPrefixInsertion(git, { prefixBlob, candidateBlob, newWanted, incomingBlobs })) proven.add(file);
+      if (await repeatsConfirmedPrefixInsertion(git, { prefixBlob, candidateBlob, newWanted, incomingBlobs })
+          && await retainsHistoricalReplayConflicts(git, file, prefixReplay, replay)) proven.add(file);
       continue;
     }
     if (!await additionsOnly(prefixBlob, oldWanted) || !await additionsOnly(candidateBlob, newWanted)) continue;
@@ -1154,7 +1197,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     if (missing.length && confirmedPrefix && missing.some(file => conflicts.has(file))) {
       await confirmedPrefix.verify();
       missing = await retainedLegacyInsertions(git, { prefixReplay: await prepareReplay(task, confirmedPrefix.head),
-        replay: { replayBase, replayBefore, replayInput, conflicts }, missing });
+        replay: { replayBase, replayBefore, replayInput, replayTree, conflicts }, missing });
     }
     if (missing.length && retainedContent) missing = await retainedContent(task, missing);
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,

@@ -467,8 +467,9 @@ unconfirmed prefix invokes the applicable native content or history proof.
 When the historical replay leaves the confirmed file unchanged, an overlapping
 append can prove a repeated insertion only for the exact clean incoming file.
 The clean-side replay must insert one adjacent, byte-identical block already
-retained at its mapped position from the confirmed prefix. The incoming merge
-and prefix still require their own proofs.
+retained at its mapped position from the confirmed prefix. Both sides of every
+raw historical conflict must match their mapped block in the prefix replay.
+The incoming merge and prefix still require their own proofs.
 The ordinary confirmed path requires neither the primary working state nor the
 installed product. Exact upstream adoption and release publication keep their
 origin/publication checks. Legacy and multi-repository preparations still use

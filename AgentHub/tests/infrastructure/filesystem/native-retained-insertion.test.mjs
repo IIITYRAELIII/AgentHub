@@ -125,12 +125,17 @@ test("a confirmed conflict replay keeps an unchanged adjacent copy at its retain
       "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", "retained fixture"]);
   };
   const anchor = "function anchor() {\n  alpha();\n  beta();\n}\n\n";
-  const original = "function before() {\n  old();\n  preserved();\n}\n\nfunction after() {}\n";
-  const retained = original.replace("old()", "saved()").replace("function after", anchor + "function after");
-  const accepted = retained.replace("preserved()", "incoming()");
+  const original = "function before() {\n  old();\n  first();\n  second();\n  third();\n  preserved();\n}\n\n"
+    + "function after() {\n  firstAfter();\n  secondAfter();\n  thirdAfter();\n}\n\n"
+    + "function policy() {\n  originalPolicy();\n}\n\n"
+    + "function cleanup() {\n  originalCleanup();\n}\n";
+  const retained = original.replace("old()", "saved()").replace("function after", anchor + "function after")
+    .replace("originalPolicy()", "selectedPolicy()").replace("originalCleanup()", "selectedCleanup()");
+  const confirmed = retained.replace("selectedPolicy()", "acceptedPolicy()").replace("selectedCleanup()", "acceptedCleanup()");
+  const accepted = confirmed.replace("preserved()", "incoming()");
   const baseCommit = await commit(original);
   const resultCommit = await commit(retained, baseCommit);
-  const prefixHead = await commit(retained, resultCommit);
+  const prefixHead = await commit(confirmed, resultCommit);
   const incoming = await commit(accepted, resultCommit);
   const head = await commit(accepted, prefixHead, incoming);
   const prefix = { head: prefixHead, tree: await git(["rev-parse", prefixHead + "^{tree}"]) };
@@ -143,10 +148,26 @@ test("a confirmed conflict replay keeps an unchanged adjacent copy at its retain
     "merge-tree", "--write-tree", "--name-only", "-z", ...strategy, `--merge-base=${baseCommit}`, revision, resultCommit,
   ], { acceptableExitCodes: [1], rawOutput: true })).split("\0");
   assert.equal((await replay(prefixHead, "-Xours"))[0], prefix.tree);
+  assert.equal((await replay(prefixHead))[1], file);
   assert.equal((await replay(head))[1], file);
   assert.deepEqual(await git(["show", (await replay(head, "-Xours"))[0] + ":" + file], { rawOutput: true }),
     Buffer.from(accepted.replace(anchor, anchor + anchor)));
   await verify(head);
+
+  for (const value of [
+    accepted.replace("saved()", "lost()"),
+    accepted.replace("acceptedPolicy()", "lostPolicy()"),
+    accepted.replace("  acceptedPolicy();\n", ""),
+    accepted.replace("acceptedPolicy()", "selectedPolicy()"),
+  ]) {
+    const changedIncoming = await commit(value, prefixHead);
+    const automatic = await git(["merge-tree", "--write-tree", prefixHead, changedIncoming]);
+    const candidate = await commit(value, prefixHead, changedIncoming);
+    assert.equal(await git(["rev-parse", candidate + "^{tree}"]), automatic);
+    assert.deepEqual(await git(["show", (await replay(candidate, "-Xours"))[0] + ":" + file], { rawOutput: true }),
+      Buffer.from(value.replace(anchor, anchor + anchor)));
+    await assert.rejects(verify(candidate), { code: "RELEASE_SELECTED_CONTENT_MISSING" }, value);
+  }
 
   for (const value of [
     accepted.replace(anchor, ""),
