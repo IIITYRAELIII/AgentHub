@@ -38,11 +38,12 @@ operation row and revision remain authoritative.
 A stopped helper temporarily takes the existing instance socket without
 publishing a runtime health record. A concurrent helper waits for the slot,
 then checks the revision against the committed result. SQL and its result
-remain unchanged across the subsequent owner start. A currently running older Hub without the
-protocol still uses its existing direct helper transition and SQLite BUSY
-policy. The new path never writes a new format or moves these operations to
-another table. Drop the compatibility branch when installed Hubs without
-the protocol are outside the supported upgrade path.
+remain unchanged across the subsequent owner start. The socket name uses
+the physical data directory, so a Windows junction cannot create a second
+owner. If a running older Hub advertises its launch-path socket, its recorded
+token must match that socket before a helper uses the existing direct
+transition and SQLite BUSY policy. Startup also respects that live socket.
+The new path preserves the existing database format and tables.
 
 ## Evidence
 

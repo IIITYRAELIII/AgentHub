@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
+import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -109,12 +111,23 @@ test("maintenance preparation runs before writer admission and repeats after ext
   assert.equal(maintenance.getReadonly(input.operationId).revision, 2);
 });
 
-test("a live helper writes through authenticated Hub IPC and a lost reply preserves the original revision", async t => {
+for (const accessPath of ["direct", "hub-junction", "helper-junction"]) {
+  test(`live Hub IPC and lost reply preserve the original revision: ${accessPath}`, {
+    skip: accessPath !== "direct" && process.platform !== "win32",
+  }, t => exerciseLiveOwner(t, accessPath));
+}
+
+async function exerciseLiveOwner(t, accessPath) {
   const root = await mkdtemp(path.join(os.tmpdir(), "runtime-writer-ipc-"));
   const dataDir = path.join(root, "data");
-  const guard = new SingleInstanceGuard({ dataDir, runtimeWriterProtocol: 1 });
+  const aliasedDataDir = path.join(root, "linked-data");
+  await mkdir(dataDir);
+  if (accessPath !== "direct") await symlink(dataDir, aliasedDataDir, "junction");
+  const liveDataDir = accessPath === "hub-junction" ? aliasedDataDir : dataDir;
+  const helperDataDir = accessPath === "helper-junction" ? aliasedDataDir : dataDir;
+  const guard = new SingleInstanceGuard({ dataDir: liveDataDir, runtimeWriterProtocol: 1 });
   await guard.acquire();
-  const maintenance = new MaintenanceOperationStore({ dataDir });
+  const maintenance = new MaintenanceOperationStore({ dataDir: liveDataDir });
   const held = Promise.withResolvers();
   const release = Promise.withResolvers();
   const observed = Promise.withResolvers();
@@ -124,7 +137,7 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
       assert.equal(action, "runtime-maintenance-checkpoint");
       assert.equal(context.source, "desktop-control");
       observed.resolve();
-      const result = await runRuntimeMaintenanceCheckpoint(maintenance, { dataDir, instanceId: guard.instanceToken,
+      const result = await runRuntimeMaintenanceCheckpoint(maintenance, { dataDir: liveDataDir, instanceId: guard.instanceToken,
         cleanupInstallerStorage: approved => runApprovedInstallerStorageCleanup({
           runtimeRoot: root, store: maintenance, approved,
           readHealth: () => ({ live: true, ready: true, process: { releaseId: "current" },
@@ -144,7 +157,7 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
   await server.start();
 
   const installer = { ...input, streamId: "agent-hub-installer", status: "running", phase: "installer-waiting" };
-  const helper = new MaintenanceOperationStore({ dataDir, externalRuntimeRoot: root });
+  const helper = new MaintenanceOperationStore({ dataDir: helperDataDir, externalRuntimeRoot: root });
   const fixture = new URL("../../../src/infrastructure/persistence/maintenance-operation-store.mjs", import.meta.url);
   const source = `import { MaintenanceOperationStore } from ${JSON.stringify(fixture.href)};
     const { dataDir, root, record } = JSON.parse(process.argv[1]);
@@ -156,7 +169,7 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
   }, { retryContention: false });
   await held.promise;
   const result = promisify(execFile)(process.execPath, ["--input-type=module", "-e", source,
-    JSON.stringify({ dataDir, root, record: installer })]);
+    JSON.stringify({ dataDir: helperDataDir, root, record: installer })]);
   try {
     await Promise.race([observed.promise, delay(2500, undefined, { ref: false }).then(() => assert.fail("helper did not reach owner"))]);
     assert.equal(maintenance.get(input.operationId), null);
@@ -188,7 +201,7 @@ test("a live helper writes through authenticated Hub IPC and a lost reply preser
     runtimeRoot: root, approved: [{ ownerId: "runtime-update-backup", candidate: { id: "original", cursor: "1" }, binding: {} }],
   });
   assert.deepEqual(cleanup.result, { state: "deferred", reason: "active-turns", retry: true });
-});
+}
 
 test("a helper can update an original while a Hub from before the IPC protocol is live", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "runtime-writer-legacy-"));
@@ -209,6 +222,42 @@ test("a helper can update an original while a Hub from before the IPC protocol i
   assert.equal(maintenance.get(installer.operationId).revision, 2);
 });
 
+test("a published Hub using its launch junction still owns the physical directory", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "runtime-writer-legacy-junction-"));
+  const dataDir = path.join(root, "data");
+  const launchDir = path.join(root, "launch");
+  await mkdir(dataDir);
+  await symlink(dataDir, launchDir, "junction");
+  const instanceToken = randomUUID();
+  const id = createHash("sha256").update(launchDir.toLowerCase()).digest("hex").slice(0, 24);
+  const endpoint = `\\\\.\\pipe\\agent-hub-${id}`;
+  const previousHub = createServer(socket => {
+    socket.on("error", () => socket.destroy());
+    socket.end(instanceToken);
+  });
+  await new Promise((resolve, reject) => { previousHub.once("error", reject); previousHub.listen(endpoint, resolve); });
+  t.after(async () => {
+    await new Promise(resolve => previousHub.close(resolve));
+    await rm(root, { force: true, recursive: true });
+  });
+  const lockFile = path.join(dataDir, "bot.lock");
+  const oldRecord = JSON.stringify({ pid: process.pid, instanceToken, endpoint, ready: true });
+  await writeFile(lockFile, oldRecord);
+  const candidate = new SingleInstanceGuard({ dataDir });
+  await assert.rejects(candidate.acquire(), { code: "HUB_INSTANCE_OCCUPIED" });
+  const maintenance = new MaintenanceOperationStore({ dataDir });
+  const installer = { ...input, streamId: "agent-hub-installer" };
+  const result = await externalRuntimeMaintenanceCheckpoint(maintenance, root, {
+    action: "create", operationId: installer.operationId, record: installer,
+  }, {
+    requireLive: true,
+    control: () => assert.fail("previous Hub does not dispatch the new checkpoint action"),
+  });
+  assert.equal(result.revision, 1);
+});
+
 test("offline helper fences startup and serializes a competing helper without publishing a running Hub", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "runtime-writer-offline-"));
   const dataDir = path.join(root, "data");
@@ -217,14 +266,16 @@ test("offline helper fences startup and serializes a competing helper without pu
   await state.close();
   t.after(() => rm(root, { force: true, recursive: true }));
   const maintenance = new MaintenanceOperationStore({ dataDir });
-  const secondHelper = new MaintenanceOperationStore({ dataDir, externalRuntimeRoot: root });
+  const otherPath = process.platform === "win32" ? path.join(root, "junction") : dataDir;
+  if (otherPath !== dataDir) await symlink(dataDir, otherPath, "junction");
+  const secondHelper = new MaintenanceOperationStore({ dataDir: otherPath, externalRuntimeRoot: root });
   const installer = { ...input, streamId: "agent-hub-installer" };
   await maintenance.checkpointCreate(installer);
   let concurrent;
   const result = await externalRuntimeMaintenanceCheckpoint(maintenance, root,
     { action: "transition", operationId: installer.operationId, changes: { status: "running" }, revision: 1 }, {
       async write() {
-        const nextHub = new SingleInstanceGuard({ dataDir });
+        const nextHub = new SingleInstanceGuard({ dataDir: otherPath });
         await assert.rejects(nextHub.acquire(), /already running/u);
         await assert.rejects(access(path.join(dataDir, "bot.lock")), { code: "ENOENT" });
         concurrent = secondHelper.checkpointTransition(installer.operationId, { status: "failed" }, { expectedRevision: 1 });

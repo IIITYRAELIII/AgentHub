@@ -1,12 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { processIsAlive } from "./process-liveness.mjs";
 
 function pipeName(dataDir) {
   const id = createHash("sha256").update(path.resolve(dataDir).toLowerCase()).digest("hex").slice(0, 24);
+  return instanceEndpointForId(id);
+}
+
+function instanceEndpointForId(id) {
   if (process.platform === "win32") return `\\\\.\\pipe\\agent-hub-${id}`;
   if (process.platform === "linux") return `\0agent-hub-${id}`;
   return path.join(os.tmpdir(), `agent-hub-${id}.sock`);
@@ -32,11 +38,14 @@ function socketHasOwner(endpoint) {
 }
 
 export function instanceLockEndpoint(dataDir) {
-  return pipeName(dataDir);
+  try { return pipeName(realpathSync.native(dataDir)); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return pipeName(dataDir);
+  }
 }
 
-export function readInstanceLockOwner(dataDir, { timeoutMs = 2_000 } = {}) {
-  const endpoint = pipeName(dataDir);
+function readInstanceToken(endpoint, timeoutMs) {
   return new Promise((resolve, reject) => {
     const socket = connect(endpoint);
     let token = "";
@@ -61,6 +70,39 @@ export function readInstanceLockOwner(dataDir, { timeoutMs = 2_000 } = {}) {
       if (["ECONNREFUSED", "ENOENT"].includes(error?.code)) finish(resolve, null);
       else finish(reject, error);
     });
+  });
+}
+
+function advertisedEndpoint(lock, canonical) {
+  const endpoint = lock?.endpoint;
+  if (typeof endpoint !== "string" || endpoint === canonical) return null;
+  // Earlier Hub versions hashed the launch path. Only their instance-channel
+  // namespace is allowed when following an address from disk.
+  const match = /agent-hub-([a-f0-9]{24})(?:\.sock)?$/u.exec(endpoint);
+  return match && endpoint === instanceEndpointForId(match[1]) ? endpoint : null;
+}
+
+export async function readInstanceLockOwner(dataDir, { timeoutMs = 2_000 } = {}) {
+  const started = performance.now();
+  const canonical = instanceLockEndpoint(dataDir);
+  const direct = await readInstanceToken(canonical, timeoutMs);
+  if (direct) return direct;
+  const lock = parseLock(await readLockFile(path.join(dataDir, "bot.lock")));
+  const previous = advertisedEndpoint(lock, canonical);
+  if (!previous) return null;
+  const token = await readInstanceToken(previous, Math.max(1, timeoutMs - (performance.now() - started)));
+  if (token && token !== lock.instanceToken) throw new Error("Agent Hub instance identity changed");
+  return token;
+}
+
+function occupiedInstance() {
+  return Object.assign(new Error("Telegram bot is already running for this data directory"), { code: "HUB_INSTANCE_OCCUPIED" });
+}
+
+function readLockFile(file) {
+  return readFile(file, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
   });
 }
 
@@ -107,6 +149,7 @@ export class SingleInstanceGuard {
   #restartOperationId;
   #runtimeWriterProtocol;
   #server = null;
+  #endpoint = null;
   #handle = null;
   #token = randomUUID();
   #startedAt = new Date().toISOString();
@@ -133,7 +176,7 @@ export class SingleInstanceGuard {
 
   async acquire({ writeRecord = true } = {}) {
     await mkdir(this.#dataDir, { recursive: true });
-    const endpoint = pipeName(this.#dataDir);
+    const endpoint = instanceLockEndpoint(this.#dataDir);
     const server = createServer((socket) => {
       // The identity reply is best-effort for this one client. A probe that
       // disconnects early must not turn its socket write error into an owner
@@ -147,7 +190,7 @@ export class SingleInstanceGuard {
       if (error?.code === "EADDRINUSE") {
         if (!isFilesystemSocket(endpoint) || await socketHasOwner(endpoint)) {
           server.close();
-          throw Object.assign(new Error("Telegram bot is already running for this data directory"), { code: "HUB_INSTANCE_OCCUPIED" });
+          throw occupiedInstance();
         }
         await unlink(endpoint).catch((unlinkError) => {
           if (unlinkError?.code !== "ENOENT") throw unlinkError;
@@ -159,16 +202,18 @@ export class SingleInstanceGuard {
       }
     }
     this.#server = server;
+    this.#endpoint = endpoint;
 
     try {
-      const existing = parseLock(await readFile(this.#lockFile, "utf8").catch((error) => {
-        if (error?.code === "ENOENT") return "";
-        throw error;
-      }));
+      const existing = parseLock(await readLockFile(this.#lockFile));
       // Старый бот не держит системный канал. Его числовой lock нельзя отбирать,
       // пока PID жив: это обеспечивает безопасное обновление со старой версии.
       if (existing?.legacy && this.#isAlive(existing.pid)) {
         throw new Error(`Telegram bot is already running (PID ${existing.pid})`);
+      }
+      const previous = advertisedEndpoint(existing, endpoint);
+      if (previous && await socketHasOwner(previous)) {
+        throw occupiedInstance();
       }
       if (!writeRecord) return this;
       // Для нового формата свободный системный канал является источником истины:
@@ -182,6 +227,7 @@ export class SingleInstanceGuard {
     } catch (error) {
       await close(this.#server);
       this.#server = null;
+      await this.#removeEndpoint();
       throw error;
     }
   }
@@ -192,7 +238,7 @@ export class SingleInstanceGuard {
         pid: process.pid,
         instanceToken: this.#token,
         startedAt: this.#startedAt,
-        endpoint: pipeName(this.#dataDir),
+        endpoint: this.#endpoint,
         releaseId: this.#releaseId,
         restartOperationId: this.#restartOperationId,
         localStartOperationId: process.env.AGENT_HUB_LOCAL_START_OPERATION_ID ?? null,
@@ -216,7 +262,12 @@ export class SingleInstanceGuard {
     if (current?.instanceToken === this.#token) await unlink(this.#lockFile).catch(() => {});
     await close(this.#server);
     this.#server = null;
-    const endpoint = pipeName(this.#dataDir);
-    if (isFilesystemSocket(endpoint)) await unlink(endpoint).catch(() => {});
+    await this.#removeEndpoint();
+  }
+
+  async #removeEndpoint() {
+    const endpoint = this.#endpoint;
+    this.#endpoint = null;
+    if (endpoint && isFilesystemSocket(endpoint)) await unlink(endpoint).catch(() => {});
   }
 }
