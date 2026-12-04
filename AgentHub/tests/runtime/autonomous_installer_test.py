@@ -671,7 +671,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
 
         for scenario in ("panel", "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
                          "missing-child", "lost-evidence", "unreadable-owner", "changed-birth", "wrong-parent",
-                         "in-job", "reused-selected-pid", "missing-panel-fresh", "missing-image-fresh",
+                         "in-job", "separate-panel-job", "panel-in-hub-job", "unproved-hub-job",
+                         "reused-selected-pid", "missing-panel-fresh", "missing-image-fresh",
                          "new-panel-child-fresh", "closed-panel-fresh", "closed-panel-stale-row",
                          "closed-panel-reused-pid"):
             with self.subTest(scenario=scenario):
@@ -735,8 +736,14 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 ctypes, wintypes, _ = installer.native_api()
                 kernel = Mock()
                 kernel.OpenProcess.side_effect = lambda _access, _inherit, pid: pid
+                kernel.OpenJobObjectW.return_value = None if scenario == "unproved-hub-job" else 200
                 kernel.WaitForSingleObject.side_effect = lambda handle, _timeout: 258 if handle in live else 0
                 kernel.TerminateProcess.side_effect = terminate
+                def outside(pid, job=None):
+                    if job is not None:
+                        return pid != 101 and (pid != 104 or scenario != "panel-in-hub-job")
+                    return not ((pid == 103 and scenario == "in-job") or
+                                (pid == 104 and scenario in ("separate-panel-job", "panel-in-hub-job", "unproved-hub-job")))
                 with patch.object(installer, "native_api", return_value=(ctypes, wintypes, kernel)), \
                         patch.object(installer.os, "getpid", return_value=100), \
                         patch.object(installer, "process_snapshot", side_effect=snapshot), \
@@ -744,9 +751,9 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         patch.object(installer, "process_birth", side_effect=lambda pid: identity(pid)["created"]), \
                         patch.object(installer, "process_parent", side_effect=lambda pid: (
                             101 if scenario == "wrong-parent" and pid == 104 else rows[pid]["ParentProcessId"])), \
-                        patch.object(installer, "outside_jobs", side_effect=lambda pid: scenario != "in-job" or pid != 103):
+                        patch.object(installer, "outside_jobs", side_effect=outside):
                     before_effect = lambda: effects.append(True)
-                    if scenario in ("panel", "legacy-panel-switch", "closed-panel-fresh", "closed-panel-stale-row"):
+                    if scenario in ("panel", "separate-panel-job", "legacy-panel-switch", "closed-panel-fresh", "closed-panel-stale-row"):
                         retired = installer.stop_selected(root, expected_host=expected, trace=traces.append,
                                                           before_effect=before_effect)
                         self.assertEqual([item["pid"] for item in retired], [102, 101])

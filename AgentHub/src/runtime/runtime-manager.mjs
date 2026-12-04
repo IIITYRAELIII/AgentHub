@@ -17,6 +17,7 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
+import { localWindowPanelLevel } from "../domain/local-window-panel-package.mjs";
 import { configuredRuntimeDataDir, defaultRuntimeRoot, runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
@@ -30,8 +31,6 @@ import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, 
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
-const webPanelPath = "src/composition/local-window-web/panel-server.mjs";
-const browserEntryPath = "src/composition/local-window-web/browser-entry.mjs";
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
 
 async function exists(target) {
@@ -247,14 +246,15 @@ async function installPreparedRuntimeOwned({
     ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, installedPanelRelease))
       .then(result => result.manifest, () => null)
     : null;
-  const hasWebPanel = declaresFile(targetManifest, webPanelPath);
-  const hasBrowserEntry = declaresFile(targetManifest, browserEntryPath);
-  const priorHasBrowserEntry = declaresFile(priorPanel, browserEntryPath);
-  const upgradePanel = hasWebPanel && hasBrowserEntry && declaresFile(priorPanel, webPanelPath) && !priorHasBrowserEntry;
-  const pinLocalWindow = process.platform === "win32" && hasWebPanel && currentPointer.localWindowRelease !== releaseId
-    && (upgradePanel || !declaresFile(priorPanel, webPanelPath) || !releaseId.startsWith("local-branch-"))
-    && (hasBrowserEntry || !priorHasBrowserEntry);
-  const oldControlHash = hasWebPanel && declaresFile(priorPanel, "src/composition/local-window-control-stdio.mjs")
+  const panelLevel = localWindowPanelLevel(targetManifest);
+  const priorLevel = localWindowPanelLevel(priorPanel);
+  const upgradePanel = priorLevel > 0 && panelLevel > priorLevel;
+  // A local branch install runs inside the existing panel. The Ready Hub
+  // performs that transfer using the original receipt once dispatch is free.
+  const pinLocalWindow = process.platform === "win32" && panelLevel > 0 && currentPointer.localWindowRelease !== releaseId
+    && (!priorLevel || (upgradePanel ? Boolean(panelHandoff) :
+      panelLevel === priorLevel && !releaseId.startsWith("local-branch-")));
+  const oldControlHash = panelLevel > 0 && declaresFile(priorPanel, "src/composition/local-window-control-stdio.mjs")
     ? priorPanel.files.find(file => file.path === "AgentHub.RuntimeHost.exe")?.sha256
     : null;
   const obsoleteControl = oldControlHash ? { target: path.join(layout.root, "AgentHub.Control.exe"), obsoleteHash: oldControlHash } : null;
@@ -280,17 +280,18 @@ async function installPreparedRuntimeOwned({
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     const pointer = await guardTerminalPayloadRollbackPair(runtimeRoot, transition.pointer, supportsReferences);
     await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
-    const watchLegacyPanel = upgradePanel && pinLocalWindow && panelHandoff;
+    const watchPriorPanel = upgradePanel && pinLocalWindow;
     let panelBinding;
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
       async beforeCommit() {
         await beforeStableLauncherCommit?.();
-        if (watchLegacyPanel) panelBinding = await panelHandoff.inspect(installedPanelRelease);
+        if (watchPriorPanel) panelBinding = await panelHandoff.inspect(installedPanelRelease);
       },
       commitFile: commitStableFile,
       obsoleteControl,
     });
     if (pinLocalWindow) pointer.localWindowRelease = releaseId;
+    else if (priorLevel && !pointer.localWindowRelease) pointer.localWindowRelease = installedPanelRelease;
     try {
       await beforePointerCommit?.({ layout, releaseId, releaseRoot, pointer });
       if (previousPointer.current !== releaseId && !supportsReferences) {

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { listLocalBranches } from "../../src/runtime/local-window-branches.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
@@ -57,7 +58,12 @@ test("a lost reply reads the original, without retiring or launching again", asy
   assert.deepEqual(effects, ["--local-window-retire", "--local-window-launch", "--local-window-parent"]);
 });
 
-test("late Ready after same-ID reconciliation upgrades the legacy panel", { skip: process.platform !== "win32" }, async t => {
+test("late Ready after same-ID reconciliation upgrades the old panel", { skip: process.platform !== "win32" }, async t => {
+  await t.test("legacy panel", t => checkLateReadyPanelUpgrade(t, false));
+  await t.test("older browser panel", t => checkLateReadyPanelUpgrade(t, true));
+});
+
+async function checkLateReadyPanelUpgrade(t, modern) {
   const runtimeRoot = await root();
   t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const directory = path.join(runtimeRoot, "data", "local-window");
@@ -67,10 +73,20 @@ test("late Ready after same-ID reconciliation upgrades the legacy panel", { skip
   for (const id of [previous, release]) {
     const body = path.join(runtimeRoot, "releases", id);
     await mkdir(body, { recursive: true });
-    const files = [{ path: "src/composition/local-window-web/panel-server.mjs" }];
-    if (id === release) files.push({ path: "src/composition/local-window-web/browser-entry.mjs" });
+    const sources = ["src/composition/local-window-web/panel-server.mjs"];
+    if (modern || id === release) sources.push("src/composition/local-window-web/browser-entry.mjs");
+    if (modern && id === release) sources.push("src/domain/local-window-panel-package.mjs");
+    const files = [];
+    for (const relative of sources) {
+      const target = path.join(body, relative);
+      const content = Buffer.from("export {};");
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+      files.push({ path: relative, bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") });
+    }
+    await writeFile(path.join(body, "package.json"), '{"name":"agent-hub","version":"2.2.0"}');
     await writeFile(path.join(body, "runtime-manifest.json"),
-      JSON.stringify({ releaseId: id, publicationRevision: commit, files }));
+      JSON.stringify({ releaseId: id, version: "2.2.0", publicationRevision: commit, files }));
   }
   const choose = id => writeFile(pointer, JSON.stringify({ current: id, localWindowRelease: previous }));
   await choose(previous);
@@ -108,7 +124,7 @@ test("late Ready after same-ID reconciliation upgrades the legacy panel", { skip
   assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, release);
   assert.deepEqual(effects, [original, "open"]);
   assert.deepEqual(hostCalls, ["--local-window-launch", "--local-window-parent"]);
-});
+}
 
 for (const interrupted of [false, true]) {
   test(interrupted ? "reconciliation fences an interrupted original before a fresh restart"

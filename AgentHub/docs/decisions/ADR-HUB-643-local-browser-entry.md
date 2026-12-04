@@ -7,22 +7,25 @@ confirms the ready HTTP listener with a challenge tied to the local session
 secret. It falls back to the full panel if the instance or its listener is
 unavailable. Navigation never submits a runtime action.
 
-The installed browser-entry module identifies the migration from legacy
-standalone management. The autonomous Windows installer keeps the legacy
-panel through Hub turn drain and retirement. It takes the existing panel
+The installed browser-entry module identifies the first migration from legacy
+standalone management. The panel package module identifies the later two-group
+capability. The autonomous Windows installer keeps the existing panel
+through Hub turn drain and retirement. It takes the existing panel
 dispatch lock and records the existing panel's native births and parent before
 replacing the stable launcher. It publishes the compatible package and panel
-pin together, then joins that exact legacy Node and native wrapper before
+pin together, then joins that exact panel Node and native wrapper before
 launching the replacement Hub. Ordinary startup starts the selected independent owner.
 Older packages keep the compatible pin on subsequent local launches and
-rollback. A panel from an already compatible package needs no handoff.
+rollback. The installer accepts a panel Node in a separate Windows Job when
+its wrapper is independent and the Node is outside the verified Hub cohorts.
+A local launch of an older or same-capability package keeps the panel pin.
 
-The first branch launch from a legacy panel runs the installation policy of
-that panel, so the verified new Hub finishes the one-time transfer after the
-legacy owner records Ready for the exact branch launch. It acquires the panel
+The first branch launch across either capability boundary can run the
+installation policy of the old panel. The verified new Hub finishes the
+transfer after that owner records Ready for the exact branch launch. It acquires the panel
 dispatch lock followed by the physical installation lease. Only the panel pin
 changes. The native worker rechecks Ready, the original launch receipt and
-the current Hub Job, and joins the exact legacy panel process and wrapper.
+the current Hub Job, and joins the exact previous panel process and wrapper.
 The stable Host then starts the independent panel selected by the new pin.
 This keeps the legacy command receipt available to the incoming panel.
 A lost launch reply can leave that receipt pending until the old panel
