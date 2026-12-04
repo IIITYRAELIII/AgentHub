@@ -2307,6 +2307,7 @@ import fs from 'node:fs/promises';
 import {appendFileSync} from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
 const [pkg,root,id,action,input] = process.argv.slice(2);
 let packageBody=path.join(pkg,'runtime');
 if (!await fs.stat(packageBody).then(()=>true,error=>{if(error.code==='ENOENT') return false; throw error;})) {
@@ -2537,22 +2538,37 @@ async function captureReadyOwner(health,releaseId) {
 }
 async function finishReadyCheckpoint(changes,lock,runtimeRoot,evidenceKey) {
   return observeReadyPhase('durable-checkpoint',async()=>{
-    try {
-      const changed=await transitionCheckpoint(id,changes,{expectedRevision:op.revision,readyOwner:lock,runtimeRoot});
-      if(!changed.applied) throw Error('Original Ready checkpoint refused');
-      return changed.operation;
-    } catch(error) {
-      if(error.code!=='HUB_READY_CHECKPOINT_UNCONFIRMED') throw error;
-      const expected=changes.metadata[evidenceKey];
-      let saved;
-      try { saved=store.getReadonly(id); }
-      catch { /* Unavailable readback does not prove the CAS failed. */ }
+    const expected=changes.metadata[evidenceKey];
+    let uncertain=false;
+    for(;;) {
+      let saved, transportUnconfirmed=false;
+      try {
+        const changed=await transitionCheckpoint(id,changes,{expectedRevision:op.revision,readyOwner:lock,runtimeRoot});
+        if(changed.applied) return changed.operation;
+        if(!uncertain) throw Error('Original Ready checkpoint refused');
+        saved=changed.operation;
+      } catch(error) {
+        transportUnconfirmed=error.code==='HUB_READY_CHECKPOINT_UNCONFIRMED';
+        if(!uncertain && !transportUnconfirmed) throw error;
+        uncertain=true;
+      }
+      if(!saved) {
+        try { saved=store.getReadonly(id); }
+        catch { /* Unavailable readback does not prove the CAS failed. */ }
+      }
       const found=saved?.metadata?.[evidenceKey];
       if(saved?.revision===op.revision+1 && saved.status===changes.status && saved.outcome===changes.outcome
          && saved.phase===changes.phase && found?.releaseId===expected.releaseId && found.pid===expected.pid
          && found.hostPid===expected.hostPid) return saved;
-      return {operationId:id,state:'unknown',readyCheckpointUnconfirmed:true,effectsReplayed:false};
+      if(!transportUnconfirmed || saved?.revision!==op.revision || saved.createdAt!==op.createdAt
+         || saved.status!==op.status || saved.phase!==op.phase) break;
+      const {processIsAlive}=await load('src/infrastructure/process/process-liveness.mjs');
+      if(!processIsAlive(lock.pid) || !processIsAlive(expected.hostPid)) break;
+      // Re-enter only this CAS at the original revision. Each dispatch checks
+      // the same readyOwner and proves its token on the live signed endpoint.
+      await wait(250);
     }
+    return {operationId:id,state:'unknown',readyCheckpointUnconfirmed:true,effectsReplayed:false};
   });
 }
 async function storageCheckpoint() {

@@ -1147,26 +1147,38 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                   assert.deepEqual(readyOwner,{pid:123,releaseId:'new',ready:true,instanceToken:'fixture-owner',runtimeWriterProtocol:1});
                   const mode=fs.readFileSync(path.join(root,'reply-mode'),'utf8');
                   fs.appendFileSync(path.join(root,'checkpoint-calls'),'1');
-                  if(mode==='committed') {
-                    store.transition(request.operationId,request.changes,{expectedRevision:request.revision});
+                  const count=fs.readFileSync(path.join(root,'checkpoint-calls'),'utf8').length;
+                  if(mode==='committed' || (mode==='recoverable' && count===2)) {
+                    const result=store.transition(request.operationId,request.changes,{expectedRevision:request.revision});
+                    if(mode==='recoverable') return result;
                   }
                   throw Object.assign(Error('lost reply'),{code:'HUB_READY_CHECKPOINT_UNCONFIRMED'});
                 }
             """)
+            module('src/infrastructure/process/process-liveness.mjs', """
+                import fs from 'node:fs';
+                import path from 'node:path';
+                const root=process.argv[3];
+                export function processIsAlive(){
+                  return fs.readFileSync(path.join(root,'reply-mode'),'utf8')!=='owner-exited'
+                    || fs.readFileSync(path.join(root,'checkpoint-calls'),'utf8')==='';
+                }
+            """)
             lock=dict(pid=123,releaseId='new',ready=True,instanceToken='fixture-owner',runtimeWriterProtocol=1)
             (root/'data/bot.lock').write_text(json.dumps(lock),encoding='utf-8')
-            for mode in ['committed','pending']:
+            for mode in ['committed','recoverable','owner-exited']:
                 with self.subTest(replyLost=mode):
-                    original=dict(operationId='same-original',revision=6,status='running',phase='installer-backed-up')
+                    original=dict(operationId='same-original',revision=6,status='running',phase='installer-applying')
                     (root/'data/operation.json').write_text(json.dumps(original),encoding='utf-8')
                     (root/'reply-mode').write_text(mode,encoding='utf-8')
                     (root/'checkpoint-calls').write_text('',encoding='utf-8')
                     result=subprocess.run([shutil.which('node'),str(owner),str(pkg),str(root),'same-original','ready',str(input_path)],
                         capture_output=True,encoding='utf-8',timeout=15,creationflags=0x08000000)
                     self.assertEqual(result.returncode,0,result.stderr)
-                    self.assertEqual((root/'checkpoint-calls').read_text(encoding='utf-8'),'1')
+                    self.assertEqual((root/'checkpoint-calls').read_text(encoding='utf-8'),
+                                     '11' if mode=='recoverable' else '1')
                     op=installer._read_record(root/'data/operation.json')
-                    if mode=='committed':
+                    if mode!='owner-exited':
                         self.assertEqual(json.loads(result.stdout),op)
                         self.assertEqual((op['status'],op['phase'],op['revision']),('succeeded','ready',7))
                     else:
