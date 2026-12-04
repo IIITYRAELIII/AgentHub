@@ -291,7 +291,7 @@ test("completed backup preserves creator root through sealing and preview; ident
       return { ...page, items: page.items.map(op => op.operationId === original.id ? current : op) };
     },
     listInstallerStorageEvidenceReadonly: input => f.store.listInstallerStorageEvidenceReadonly(input),
-    latestStorageArtifactReadonly: (...args) => f.store.latestStorageArtifactReadonly(...args),
+    isLatestUpdateBackupRetiredReadonly: (...args) => f.store.isLatestUpdateBackupRetiredReadonly(...args),
   };
   const owner = new RuntimeUpdateBackupRetention({ runtimeRoot: f.root, store,
     deleteEntry: () => assert.fail("replacement must not reach native deletion") });
