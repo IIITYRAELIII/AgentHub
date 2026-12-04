@@ -160,6 +160,9 @@ export class DesktopReadModelService {
   }
 
   projectTask(task, accountId = this.accountId(), projectionRevision = null) {
+    if (task?.backgroundThread) {
+      return { ...task, readyAnswers: [], latestFinal: null, lastAnswerRevision: null, readCursor: null, unread: false };
+    }
     const answers = this.#projectAnswers(task, accountId, projectionRevision);
     const { latestFinal } = answers;
     const run = task?.run;
