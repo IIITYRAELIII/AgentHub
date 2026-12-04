@@ -159,6 +159,53 @@ test("automatic backup retirement commits real deletion while an ordinary turn s
   assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
 });
 
+test("late UNKNOWN cancels the fast continuation earned by the same backup", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const runs = new TaskRunRegistry();
+  const timers = [];
+  const service = f.composition({ readBusy: () => runs.size > 0,
+    timers: { schedule: (_id, run, delay) => timers.push({ run, delay }), clear() {} } });
+  t.after(() => service.close());
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const { status, binding } = await owner.preview({ candidate });
+  assert.equal(status, "eligible");
+
+  owner.maxEntries = 1;
+  let nativeEffects = 0, faults = 0;
+  owner.deleteEntry = async (...args) => {
+    if (nativeEffects === 2) {
+      faults++;
+      throw Error("unconfirmed native effect");
+    }
+    await deleteVerifiedWindowsEntry(...args);
+    nativeEffects++;
+  };
+  await service.runApproved([{ ownerId: owner.id, candidate, binding }]);
+  const original = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(original.metadata.updateBackupPrune.next, 1);
+
+  runs.add({ id: "busy-run", provider: "codex", threadId: "busy-thread", turnId: "busy-turn" });
+  service.scheduleInitial();
+  timers[0].run();
+  await service.runOnce();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const child = f.store.getReadonly(original.operationId);
+  assert.equal(nativeEffects, 2);
+  assert.equal(faults, 1);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.lastObservation.status, "unknown");
+  assert.equal(child.metadata.updateBackupPrune.next, 2);
+  assert.deepEqual(child.metadata.updateBackupPrune.intent, { next: 2 });
+  const root = f.store.getReadonly("storage-retention:v1");
+  assert.deepEqual(root.metadata.pending.map(item => item.operationId), [child.operationId]);
+  assert.equal(service.status().reason, "active-turns");
+  t.diagnostic(JSON.stringify({ operationId: child.operationId, nativeEffects, faults,
+    observation: child.metadata.lastObservation.status, delays: timers.map(timer => timer.delay) }));
+  assert.deepEqual(timers.map(timer => timer.delay), [5000, 60_000]);
+});
+
 test("approved cleanup pauses between native entries when a turn starts and resumes the same child", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t);
   const taskRuns = new TaskRunRegistry();

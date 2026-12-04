@@ -247,7 +247,7 @@ export class StorageRetentionService {
   async #run(lease, approved = null) {
     const started = this.clock();
     let used = 0;
-    let backupProgress = false;
+    const productiveBackups = new Set();
     const context = structuredClone(await this.#during("context", () => this.readContext()));
     const allowsActiveTurns = owner => !approved && owner.backgroundWhileBusy === true;
     const runtimeAvailable = current => current?.ready && !current.isolated && current.releaseId === context.releaseId
@@ -405,11 +405,15 @@ export class StorageRetentionService {
         }
       }
       account(result);
-      if (allowsActiveTurns(owner) && result.status === "partial" && result.logicalBytes > 0) backupProgress = true;
+      if (step.child && allowsActiveTurns(owner)) {
+        const { operationId } = step.child;
+        if (result.status === "partial" && result.logicalBytes > 0) productiveBackups.add(operationId);
+        else productiveBackups.delete(operationId);
+      }
       return true;
     };
     const deferForActiveTurns = () => this.#last = {
-      state: "deferred", reason: "active-turns", retry: true, more: true, backupProgress,
+      state: "deferred", reason: "active-turns", retry: true, more: true, backupProgress: productiveBackups.size > 0,
       pending: state.pending.length, retainedPending: retained.size, ...state.summary,
     };
     const nextPending = approved ? -1 : state.pending.findIndex(record => canContinue(record)
@@ -469,7 +473,7 @@ export class StorageRetentionService {
     const more = state.ownerIndex < this.owners.length;
     if (retry && !more) { state.ownerIndex = 0; state.cursor = null; await save(); }
     this.#last = { state: "idle", policyVersion: STORAGE_RETENTION_POLICY_VERSION, cycle,
-      more, retry, backupProgress, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
+      more, retry, backupProgress: productiveBackups.size > 0, pending: state.pending.length, retainedPending: retained.size, ...state.summary };
     return this.status();
   }
 }

@@ -16,8 +16,11 @@ the outstanding file operation before releasing the lease or closing stores.
 After restart, the existing owner continues the same child. A background
 partial pass with confirmed logical backup bytes schedules its next pass after
 one second, even when discovery of another owner is deferred by an ordinary
-turn. Each pass still releases the lease between invocations, and the normal
-delays continue to apply to passes without positive progress. Discovery cursors,
+turn. This delay requires that the latest durable outcome for an original in
+the pass is that productive partial. A later unknown, retained or completed
+outcome clears only that original's eligibility for the shorter delay. Each
+pass still releases the lease between invocations, and normal delays apply
+without eligible progress. Discovery cursors,
 pending-original rotation and per-entry admission stay in the same journal.
 
 The existing bounded trace records one scheduler span under the retention
