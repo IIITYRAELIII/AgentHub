@@ -136,6 +136,13 @@ test("backup original discovery pages are read-only under a live SQLite writer r
     assert.equal(cooperative.done, false);
     const last = store.listPackageBackupOriginsReadonly({ after: first.cursor });
     assert.equal(last.items.length, 3); assert.equal(last.done, true);
+    const options = { cooperative: true, after: "backup-30" };
+    const exact = store.listPackageBackupOriginsReadonly(options);
+    const draining = store.listPackageBackupOriginsReadonly({ ...options, lookahead: false });
+    assert.equal(exact.done, true);
+    assert.deepEqual(draining, { ...exact, done: false });
+    assert.deepEqual(store.listPackageBackupOriginsReadonly({ cooperative: true, lookahead: false, after: draining.cursor }),
+      { items: [], cursor: "backup-34", done: true });
     assert.equal(store.latestStorageArtifactReadonly("runtime-update-backup", "backup-00"), null);
   } finally { writer.exec("ROLLBACK"); writer.close(); }
   const legacy = new DatabaseSync(path.join(directory, "runtime.sqlite"));

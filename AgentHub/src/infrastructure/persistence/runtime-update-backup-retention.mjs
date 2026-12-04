@@ -53,7 +53,9 @@ async function discoverStorageRows(readPage) {
   const rows = [];
   let after = "";
   for (;;) {
-    const { items, cursor, done } = readPage({ after, cooperative: true });
+    // The inventory always drains the cursor. A final empty page costs less
+    // than fetching the next multi-megabyte receipt twice on every full page.
+    const { items, cursor, done } = readPage({ after, cooperative: true, lookahead: false });
     rows.push(...items);
     await yieldToEventLoop();
     if (done) return rows;

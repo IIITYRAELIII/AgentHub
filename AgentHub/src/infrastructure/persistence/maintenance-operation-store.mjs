@@ -115,7 +115,7 @@ function writeOperation(database, operation) {
   );
 }
 
-function readStorageDiscoveryPage(database, { index, scope, after, limit, cooperative }) {
+function readStorageDiscoveryPage(database, { index, scope, after = "", limit = 32, cooperative = false, lookahead = true }) {
   // A read-only consumer of a legacy database may run before writable schema
   // initialization. Once present, force the exact index to avoid a full sort
   // and repeated JSON predicates through the broader scope index.
@@ -123,9 +123,9 @@ function readStorageDiscoveryPage(database, { index, scope, after, limit, cooper
   const count = Math.min(exists && cooperative ? 4 : 32, Math.max(1, Math.trunc(limit) || 32));
   const rows = database.prepare(`SELECT operation_id, operation_json FROM maintenance_operations
     ${exists ? `INDEXED BY ${index}` : ""}
-    WHERE ${scope} AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, count + 1);
+    WHERE ${scope} AND operation_id > ? ORDER BY operation_id LIMIT ?`).all(after, lookahead ? count + 1 : count);
   const page = rows.slice(0, count);
-  return { page, cursor: page.at(-1)?.operation_id ?? after, done: rows.length <= count };
+  return { page, cursor: page.at(-1)?.operation_id ?? after, done: lookahead ? rows.length <= count : rows.length < count };
 }
 
 export class MaintenanceOperationStore {
@@ -220,22 +220,22 @@ export class MaintenanceOperationStore {
   }
 
   // Bounded original discovery, never a filesystem/scratch-directory sweep.
-  listPackageBackupOriginsReadonly({ after = "", limit = 32, cooperative = false } = {}) {
+  listPackageBackupOriginsReadonly(options = {}) {
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
       const { page, cursor, done } = readStorageDiscoveryPage(database, {
-        index: BACKUP_ORIGIN_INDEX, scope: BACKUP_ORIGIN_SCOPE, after, limit, cooperative,
+        ...options, index: BACKUP_ORIGIN_INDEX, scope: BACKUP_ORIGIN_SCOPE,
       });
       return { items: page.map(row => operationFromRow(row) ?? { operationId: row.operation_id, invalid: true }),
         cursor, done };
     } finally { database.close(); }
   }
 
-  listInstallerStorageEvidenceReadonly({ after = "", limit = 32, cooperative = false } = {}) {
+  listInstallerStorageEvidenceReadonly(options = {}) {
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
       const { page, cursor, done } = readStorageDiscoveryPage(database, {
-        index: INSTALLER_EVIDENCE_INDEX, scope: INSTALLER_EVIDENCE_SCOPE, after, limit, cooperative,
+        ...options, index: INSTALLER_EVIDENCE_INDEX, scope: INSTALLER_EVIDENCE_SCOPE,
       });
       return { items: page.map(row => operationFromRow(row)).filter(Boolean), cursor, done };
     } finally { database.close(); }
