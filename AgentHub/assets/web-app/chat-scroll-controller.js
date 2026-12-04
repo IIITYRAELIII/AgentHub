@@ -37,6 +37,7 @@
       this.animationGeneration = 0;
       this.exactNavigationGeneration = 0;
       this.exactNavigationActive = false;
+      this.nearTopDeferred = false;
       this.working = false;
       this.unreadCount = 0;
       this.pinned = this.isNearBottom();
@@ -45,11 +46,12 @@
       this.listeners = [];
       this.bind(scroll, "scroll", () => this.handleScroll(), { passive: true });
       for (const type of ["wheel", "touchstart", "pointerdown"]) {
-        this.bind(scroll, type, () => this.noteUserIntent(), { passive: true });
+        this.bind(scroll, type, event => this.noteUserIntent(type === "wheel" && event.deltaY < 0),
+          { passive: true });
       }
       this.bind(scroll, "keydown", (event) => {
         if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
-          this.noteUserIntent();
+          this.noteUserIntent(["ArrowUp", "PageUp", "Home"].includes(event.key));
         }
       });
       if (this.button) this.bind(this.button, "click", () => {
@@ -118,20 +120,24 @@
     }
 
     maybeLoadOlder() {
-      if (!this.onNearTop || this.nearTopPending || Number(this.scroll.scrollTop) > this.topThreshold) return;
+      if (!this.onNearTop || this.nearTopPending || this.nearTopDeferred
+        || Number(this.scroll.scrollTop) > this.topThreshold) return;
       this.nearTopPending = true;
       Promise.resolve(this.onNearTop()).catch(() => {}).finally(() => {
         this.nearTopPending = false;
       });
     }
 
-    noteUserIntent() {
+    noteUserIntent(towardOlder = false) {
+      const resumeOlder = this.nearTopDeferred && towardOlder;
+      this.nearTopDeferred = false;
       this.holdReadingPosition = false;
       this.onUserIntent?.();
       this.animationGeneration += 1;
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
       this.pinned = false;
+      if (resumeOlder) this.maybeLoadOlder();
     }
 
     syncExactNavigation() {
@@ -139,9 +145,10 @@
       this.updateButton(this.isNearBottom());
     }
 
-    beginExactNavigation() {
+    beginExactNavigation({ loadOlder = true } = {}) {
       this.noteUserIntent();
       this.exactNavigationActive = true;
+      this.nearTopDeferred = !loadOlder;
       return ++this.exactNavigationGeneration;
     }
 

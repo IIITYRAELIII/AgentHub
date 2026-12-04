@@ -148,6 +148,13 @@ final and a browser frame with working cards are separate observations.
   original message, including one outside the loaded or rendered window,
   without creating an extra source card. Test a neighboring item with the
   same text, a wrong hash, pagination, a Stream switch and SQLite reopen.
+- **Loaded annotation above the rendered tail.** An addressed final can
+  render before its earlier user annotation while the snapshot is deferred.
+  Its response citation already has the exact user message key. Reuse the
+  chat render window to reveal that message and focus its annotation on the
+  same click. Check two user commands with the same annotation index, the
+  visible-target control and the deferred snapshot, including the exact
+  focus, no duplicate card and no extra history read.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish

@@ -9534,7 +9534,7 @@ function focusResponseAnnotationCard(button) {
   const targetKey = String(button?.dataset?.responseCitationTarget ?? "");
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
-  const root = renderedResponseAnnotationSourceRoot(targetKey);
+  const root = revealCitationMessageRoot(targetKey, { stopAtSource: true });
   const article = root?.matches(".msg-user") ? root : root?.querySelector(":scope > .msg-user");
   if (!article) return false;
   materializeDeferredCitationSource(article, "message-body");
@@ -9625,6 +9625,26 @@ function renderedResponseAnnotationSourceRoot(renderedKey) {
     .find((node) => node.dataset.messageKey === renderedKey);
   if (historyRoot) return historyRoot;
   return chatLive.dataset?.messageKey === renderedKey ? chatLive : null;
+}
+
+function revealCitationMessageRoot(key, { stopAtSource = false } = {}) {
+  const owner = renderedResponseAnnotationSourceRoot(key);
+  if (owner) return owner;
+
+  const taskId = state.selectedId;
+  const messages = MessageView.conversationSurfaceMessages(state.messages.get(taskId) ?? []);
+  const index = messages.findIndex((message, offset) => MessageView.messageKey(message, offset) === key);
+  const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  if (index < 0 || messages.length - index <= limit) return null;
+
+  // The citation lands at the top of the enlarged tail. Wait for a user
+  // scrolling intent before loading history beyond the requested message.
+  const scrollController = stopAtSource ? chatScrollControllers.get(chatScroll) : null;
+  const navigation = scrollController?.beginExactNavigation({ loadOlder: false });
+  state.messageRenderLimits.set(taskId, messages.length - index);
+  renderMessages({ preserveTop: true });
+  scrollController?.completeExactNavigation(navigation);
+  return renderedResponseAnnotationSourceRoot(key);
 }
 
 function revealResponseCitationSource(article, surface) {
@@ -9728,20 +9748,7 @@ async function matchingCitationRange(message, surface, source) {
 
 function renderedCitationArticle(projection) {
   if (!projection) return null;
-  const key = MessageView.messageKey(projection.message, projection.index);
-  let owner = renderedResponseAnnotationSourceRoot(key);
-  if (!owner) {
-    const taskId = state.selectedId;
-    const messages = MessageView.conversationSurfaceMessages(state.messages.get(taskId) ?? []);
-    const index = messages.findIndex((message, offset) => MessageView.messageKey(message, offset) === key);
-    const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
-    if (index >= 0 && messages.length - index > limit) {
-      // Make the already-loaded message available for hash and range checks.
-      state.messageRenderLimits.set(taskId, messages.length - index);
-      renderMessages({ preserveTop: true });
-      owner = renderedResponseAnnotationSourceRoot(key);
-    }
-  }
+  const owner = revealCitationMessageRoot(MessageView.messageKey(projection.message, projection.index));
   return owner?.matches("article.msg, details.msg") ? owner : owner?.querySelector("article.msg, details.msg");
 }
 
