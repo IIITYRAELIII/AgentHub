@@ -195,6 +195,11 @@ For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
 deletion succeeds. Test a retry and restart with the deletion refused.
+A requested Mini App snapshot can wait for upload bandwidth while the Worker
+has already accepted a later interactive action. Keep the read's result
+under its original receipt and let another control pull claim the action.
+Hold a snapshot chunk at the bandwidth budget and verify that the action
+finishes before release, then check the original snapshot and its version.
 After a committed queue edit or withdrawal, update the exact card and draft
 without waiting for a full snapshot. Check a concurrent dispatch and reload.
 For opening a Task, trace the first preview, detail lookup, encoding and full

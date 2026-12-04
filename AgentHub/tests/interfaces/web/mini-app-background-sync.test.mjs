@@ -467,32 +467,46 @@ test("Worker-only snapshot is live on demand with journal sync off", async t => 
   await writeFile(secret, "synthetic-test-only".repeat(2));
   let version = "live-v1";
   let captures = 0;
+  let selections = 0;
   let journalReads = 0;
-  const routes = [], contexts = [];
+  const held = Promise.withResolvers();
+  const resumed = Promise.withResolvers();
+  let firstChunk = true;
+  const routes = [], contexts = [], spans = [];
   const publisher = new MiniAppPublisher({
     dataDirectory: root, publicUrl: "https://hub.test", syncSecretFile: secret,
     backgroundSyncEnabled: false, snapshotUserIds: ["42"],
+    controlBatchSize: 1,
+    recordCommandTrace: span => spans.push(span),
     journalDatabase: { metadata: () => { journalReads++; }, subscribe: () => () => {} },
     controlHandler: async ({ action, params, context }) => {
       contexts.push(context);
       if (action === "select-task") {
-        version = "live-v2";
+        version = ++selections === 1 ? "live-v2" : "live-v4";
         return { changed: true };
       }
       assert.equal(action, "snapshot");
       captures++;
       if (params.knownVersion === version) return { version, notModified: true };
-      return { version, tasks: version === "live-v3" ? ["x".repeat(1_050_000)] : [{ id: version }] };
+      return { version, tasks: version === "live-v3" ? Array.from({ length: 20_500 }, (_, index) =>
+        createHash("sha256").update(String(index)).digest("hex")) : [{ id: version }] };
     },
     fetchImpl: (url, options) => {
       routes.push(new URL(url).pathname);
       return remote.fetch(new Request(url, options));
     },
     webSocketFactory: () => { throw new Error("test socket unavailable"); },
-    backgroundBudget: { reserve: async () => 0 },
+    backgroundBudget: { reserve: async (bytes) => {
+      if (bytes >= 4096 && firstChunk) {
+        firstChunk = false;
+        held.resolve(bytes);
+        await resumed.promise;
+      }
+      return 0;
+    } },
     logger: { warn() {} },
   });
-  t.after(async () => { await publisher.close(); await rm(root, { force: true, recursive: true }); });
+  t.after(async () => { resumed.resolve(); await publisher.close(); await rm(root, { force: true, recursive: true }); });
   const authData = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: '{"id":42}' });
   const key = createHmac("sha256", "WebAppData").update("synthetic-Telegram-test-bot").digest();
   const check = [...authData.entries()].sort(([a],[b]) => a.localeCompare(b))
@@ -501,15 +515,23 @@ test("Worker-only snapshot is live on demand with journal sync off", async t => 
   const authorization = `tma ${authData}`;
   const snapshot = (query = "", options = {}) => remote.fetch(new Request(`https://hub.test/api/snapshot${query}`,
     { headers: { authorization }, ...options }));
-  async function completeSnapshot(read) {
-    let settled = false;
-    const pending = read.finally(() => { settled = true; });
-    for (let attempt = 0; !settled && attempt < 30; attempt++) {
-      await publisher.pollControl();
-      if (!settled) await delay(5);
+  async function completeRequest(request) {
+    let response;
+    const pending = request.then(value => { response = value; });
+    const deadline = performance.now() + 5000;
+    while (!response && performance.now() < deadline) {
+      const completedPoll = await Promise.race([
+        publisher.pollControl().then(() => true),
+        delay(500, false, { ref: false }),
+      ]);
+      if (!completedPoll) await Promise.race([pending, delay(10)]);
+      else if (!response) await delay(10);
     }
-    assert.ok(settled, "the admitted live read settled through the existing control lane");
-    const result = await pending;
+    assert.ok(response, "the admitted request settled while the control lane was available");
+    return response;
+  }
+  async function completeSnapshot(read) {
+    const result = await completeRequest(read);
     assert.equal(result.status, 200, await result.clone().text());
     return result.json();
   }
@@ -522,11 +544,10 @@ test("Worker-only snapshot is live on demand with journal sync off", async t => 
   assert.equal(captures, 0);
   const first = await completeSnapshot(snapshot());
   assert.equal(first.version, "live-v1");
-  const id = "b9ac717d-cde7-4780-8052-64ce00ab7841";
-  const mutation = await remote.fetch(new Request("https://hub.test/api/control", {
+  const select = (id) => remote.fetch(new Request("https://hub.test/api/control", {
     method: "POST", headers: { authorization }, body: JSON.stringify({ id, action: "select-task", params: { streamId: "fixture-stream" } }),
   }));
-  assert.equal(mutation.status, 202);
+  assert.equal((await select("b9ac717d-cde7-4780-8052-64ce00ab7841")).status, 202);
   await publisher.pollControl();
   const updated = await completeSnapshot(snapshot("?knownVersion=live-v1"));
   assert.equal(updated.version, "live-v2");
@@ -537,9 +558,34 @@ test("Worker-only snapshot is live on demand with journal sync off", async t => 
   assert.ok(contexts.every(context => context.userId === "42" && context.source === "telegram-mini-app"));
 
   version = "live-v3";
-  const large = await completeSnapshot(snapshot("?knownVersion=live-v2"));
+  const pendingLarge = snapshot("?knownVersion=live-v2");
+  await delay(15);
+  const startedPoll = publisher.pollControl();
+  const heldBytes = await Promise.race([held.promise, delay(5000, 0, { ref: false })]);
+  assert.equal(heldBytes, 65_536);
+  const snapshotCommandId = contexts.at(-1).commandId;
+  const id = "72bfdd12-f21e-4e8d-a851-69433eedeb32";
+  assert.equal((await select(id)).status, 202);
+  const getResult = remote.fetch(new Request(`https://hub.test/api/control/result?id=${id}&waitMs=5000`,
+    { headers: { authorization } }));
+  const result = await completeRequest(getResult);
+  assert.deepEqual(await result.json(), { ok: true, pending: false, id, result: { changed: true } });
+  assert.equal(selections, 2, "the newer action completes while the snapshot is still held");
+  assert.equal((await select(id)).status, 200);
+  assert.equal(selections, 2, "replaying the newer action does not execute it again");
+  const overflow = await completeRequest(snapshot("?knownVersion=distinct-older-view"));
+  assert.equal(overflow.status, 503, "an additional read cannot exceed the occupied delivery slot");
+  assert.equal(captures, 4);
+  resumed.resolve();
+  await startedPoll;
+  const large = await completeSnapshot(pendingLarge);
   assert.equal(large.version, "live-v3");
-  assert.equal(large.tasks[0].length, 1_050_000);
+  assert.equal(large.tasks.length, 20_500);
+  assert.equal(large.tasks[0], createHash("sha256").update("0").digest("hex"));
+  const snapshotTransfers = spans.filter(span => span.metadata.route === "/api/snapshot/chunk");
+  assert.ok(snapshotTransfers.length > 1);
+  assert.ok(snapshotTransfers.every(span => span.commandId === snapshotCommandId));
+  assert.equal((await completeSnapshot(snapshot("?knownVersion=live-v3"))).version, "live-v4");
   assert.equal(journalReads, 0);
 
   await publisher.close();
@@ -552,7 +598,7 @@ test("Worker-only snapshot is live on demand with journal sync off", async t => 
   assert.equal(olderPull.status, 200);
   assert.equal((await (await snapshot()).json()).version, "live-v3");
   console.log(JSON.stringify({ scenario: "worker-only-live-read", cold: first.version, afterAction: updated.version,
-    large: large.version, backgroundJournalReads: journalReads, liveCaptures: captures }));
+    large: large.version, heldBytes, selections, backgroundJournalReads: journalReads, liveCaptures: captures }));
 });
 
 async function sendBoundJournalPart(remote, upload, index) {

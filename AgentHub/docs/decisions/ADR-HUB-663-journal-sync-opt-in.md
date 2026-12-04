@@ -16,9 +16,17 @@ authenticates and checks the route. One in-flight read is shared for the
 same user, source and known version. Larger foreground replies reuse the
 existing chunked snapshot transfer with a version-checked readback. This
 is independent of the journal switch and performs no periodic upload.
+The existing receipt and result outbox own completion of that read. The live
+read releases the control pull before snapshot delivery waits for bytes.
+An in-flight read keeps its command ID across a repeated lease. Concurrent
+live reads are bounded by the control batch size, and close aborts and joins
+them.
 A Worker that has not seen the capability keeps the existing cached
-route for older Hub processes. Deploy the compatible Worker before a
-Worker-only Hub upgrade that turns off background publication.
+route for older Hub processes. For a Worker-only upgrade, pin the exact
+Worker release and verify that the previous Hub still reads through the
+cached route. Check the new Hub with that same Worker for an authorized cold
+read and an updated read after an action with synchronization off. Promote
+the desktop update after both checks.
 
 Use the existing SQLite publication worker and Mini App journal routes. A signed
 status request negotiates the receiver protocol. A full capture produces a

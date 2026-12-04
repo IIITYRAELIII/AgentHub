@@ -968,7 +968,10 @@ before sending and check it again at manifest commit. Requests from both Mini Ap
 and bounded retry delays. A receiver without the status route uses the bounded
 legacy formats. Unchanged data that exceeds the applicable budget is deferred
 without repeating full preparation or replacing the previously published
-copy. Direct reads and Mini App control are outside the upload lane.
+copy. Direct reads and Mini App control are outside the upload lane. A
+requested large Mini App snapshot still uses bounded chunk delivery, but
+waiting for its bytes does not hold the next control pull. The original
+read receives the exact result through its existing receipt and outbox.
 See [ADR-HUB-663](../decisions/ADR-HUB-663-journal-sync-opt-in.md).
 For HTTP control requests with a recognized command ID, send, runtime health
 and snapshot keep origin dispatch, authorization, body read and JSON parsing,

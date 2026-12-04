@@ -189,6 +189,8 @@ export class MiniAppPublisher {
   #syncing = null;
   #snapshotSyncing = null;
   #controlPolling = null;
+  #liveSnapshotCommands = new Map();
+  #liveSnapshotAbortController = new AbortController();
   #controlReceipts;
   #controlResultOutbox;
   #lastControlDeliveryError = null;
@@ -688,7 +690,7 @@ export class MiniAppPublisher {
     };
   }
 
-  async #handleControlCommand(rawCommand, secret) {
+  async #handleControlCommand(rawCommand, secret, { liveSnapshotSignal, liveSnapshotBusy = false } = {}) {
     let command;
     try {
       command = this.#validateRemoteCommand(rawCommand);
@@ -708,9 +710,11 @@ export class MiniAppPublisher {
         }),
         action: command.action,
         effect: async () => {
+          if (liveSnapshotBusy) throw new Error("Agent Hub live snapshot delivery is busy");
+          liveSnapshotSignal?.throwIfAborted();
           const value = await this.#controlHandler({ action: command.action, params: command.params, context });
-          if (command.action === "snapshot" && command.params.workerSnapshotTransfer === true) {
-            return this.#deliverLiveSnapshot(value, command.userId, secret, this.#controlAbortController?.signal);
+          if (liveSnapshotSignal) {
+            return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
           }
           await this.#afterControlEffect?.(value, command);
           this.#scheduleSnapshotChange();
@@ -753,6 +757,29 @@ export class MiniAppPublisher {
     return { handled: true, deliveryError };
   }
 
+  #dispatchControlCommand(command, secret) {
+    if (command?.action !== "snapshot" || command.params?.workerSnapshotTransfer !== true) {
+      return this.#handleControlCommand(command, secret);
+    }
+    const id = String(command.id ?? "").trim();
+    if (!id) return this.#handleControlCommand(command, secret);
+    if (this.#liveSnapshotCommands.has(id)) return { handled: true };
+    if (this.#liveSnapshotCommands.size >= this.#controlBatchSize) {
+      return this.#handleControlCommand(command, secret, { liveSnapshotBusy: true });
+    }
+    // The existing receipt and outbox still own the result. A foreground read
+    // waiting for bandwidth must release the pull lane for the next command.
+    const operation = this.#handleControlCommand(command, secret, {
+      liveSnapshotSignal: this.#liveSnapshotAbortController.signal,
+    }).then(({ deliveryError }) => {
+      if (deliveryError) throw deliveryError;
+    }).catch((error) => {
+      if (!this.#closed) this.#logger.warn?.("Mini App live snapshot delivery failed", error);
+    }).finally(() => this.#liveSnapshotCommands.delete(id));
+    this.#liveSnapshotCommands.set(id, operation);
+    return { handled: true };
+  }
+
   async pollControl() {
     if (this.#closed || !this.#controlHandler) return 0;
     if (this.#controlPolling) return this.#controlPolling;
@@ -774,7 +801,7 @@ export class MiniAppPublisher {
       let handled = 0;
       let deliveryError = null;
       const outcomes = await Promise.allSettled(
-        response.commands.map((command) => this.#handleControlCommand(command, secret)),
+        response.commands.map((command) => this.#dispatchControlCommand(command, secret)),
       );
       for (const outcome of outcomes) {
         if (outcome.status === "rejected") throw outcome.reason;
@@ -1160,17 +1187,18 @@ export class MiniAppPublisher {
     }
   }
 
-  async #deliverLiveSnapshot(snapshot, userId, secret, signal) {
+  async #deliverLiveSnapshot(snapshot, { id, userId }, secret, signal) {
+    signal.throwIfAborted();
     const bytes = Buffer.byteLength(JSON.stringify(snapshot ?? null));
     if (bytes < MAX_CONTROL_RESULT_BYTES - 1024) return snapshot;
     const version = String(snapshot?.version ?? "");
     if (!version) throw new Error("Agent Hub returned an invalid client snapshot");
-    const remote = await this.#backgroundStatus("snapshot", "", secret, signal, userId);
+    const remote = await this.#backgroundStatus("snapshot", "", secret, signal, userId, id);
     if (!remote) throw new Error("Receiver cannot transfer the live snapshot");
     const payload = { userId, snapshot, version, baseSyncId: String(remote.currentSyncId ?? ""),
       updatedAt: String(snapshot.generatedAt ?? version) };
     const upload = await captureBackgroundUpload({ kind: "snapshot", payload }, signal);
-    await this.#sendBackground(upload, secret, signal, null);
+    await this.#sendBackground(upload, secret, signal, null, null, id);
     return { workerSnapshotVersion: version };
   }
 
@@ -1374,10 +1402,12 @@ export class MiniAppPublisher {
     this.#controlDelayResolve?.();
     this.#controlDelayResolve = null;
     this.#controlAbortController?.abort();
+    this.#liveSnapshotAbortController.abort();
     await this.#syncing?.catch(() => {});
     await this.#snapshotSyncing?.catch(() => {});
     await this.#controlLoop?.catch(() => {});
     await this.#controlPolling?.catch(() => {});
+    await Promise.allSettled(this.#liveSnapshotCommands.values());
     await this.#journalPublication?.close();
     this.#pendingJournalUpload = null;
     await this.#backgroundStateWrites.catch(() => {});
