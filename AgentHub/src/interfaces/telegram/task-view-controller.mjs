@@ -478,7 +478,7 @@ export function taskViewMessages(exchange, { includeAgent = true } = {}) {
   return fallback;
 }
 
-function mergeCodexHistory(cachedHistory, sourceHistory, rolloutHistory, internalTurnIds = []) {
+function mergeCodexHistory(cachedHistory, sourceHistory, rolloutHistory, internalTurnIds = [], completedAtMsByTurnId = null) {
   const hidden = new Set((Array.isArray(internalTurnIds) ? internalTurnIds : [])
     .map((value) => String(value ?? "").trim())
     .filter(Boolean));
@@ -562,7 +562,12 @@ function mergeCodexHistory(cachedHistory, sourceHistory, rolloutHistory, interna
         ? leftId.localeCompare(rightId)
         : left.index - right.index;
     })
-    .map(({ item }) => item));
+    .map(({ item }) => {
+      const completedAtMs = completedAtMsByTurnId?.[item.id];
+      return item.completed && !item.completedAt && Number.isFinite(completedAtMs)
+        ? { ...item, completedAt: new Date(completedAtMs).toISOString() }
+        : item;
+    }));
 }
 
 export class TaskViewController {
@@ -586,7 +591,10 @@ export class TaskViewController {
         === String(identity?.threadId ?? "").toLowerCase();
   }
 
-  async readHistory(binding, { completedOnly = false, cachedOnly = false, limit = null, repairSubagentTurnIds = [], tracePage = null, traceTiming } = {}) {
+  async readHistory(binding, {
+    completedOnly = false, cachedOnly = false, limit = null, repairSubagentTurnIds = [],
+    tracePage = null, traceTiming, fullHistory = false,
+  } = {}) {
     const d = this.deps;
     if (tracePage) {
       if (binding.provider !== "codex") throw new Error("Trace detail is only available for Codex");
@@ -628,6 +636,11 @@ export class TaskViewController {
     }
     try {
       if (binding.provider === "codex") {
+        const rolloutOptions = {
+          freshnessMs: Number.POSITIVE_INFINITY,
+          tailBytes: CODEX_HISTORY_REFRESH_TAIL_BYTES,
+          ...(completedOnly && fullHistory ? { fullHistory: true } : {}),
+        };
         const directRolloutPath = await d.findCodexRolloutPath?.(binding.threadId, "");
         if (directRolloutPath) {
           const cached = d.taskSyncStore.history(task);
@@ -646,13 +659,7 @@ export class TaskViewController {
               turn.messages = [...retained, ...recovered];
             }
           }
-          const rolloutActivity = await d.readCodexRolloutActivity(
-            directRolloutPath,
-            {
-              freshnessMs: Number.POSITIVE_INFINITY,
-              tailBytes: CODEX_HISTORY_REFRESH_TAIL_BYTES,
-            },
-          );
+          const rolloutActivity = await d.readCodexRolloutActivity(directRolloutPath, rolloutOptions);
           const userAuthor = subagentPromptAuthor(
             binding,
             rolloutActivity?.parentThreadId,
@@ -666,6 +673,7 @@ export class TaskViewController {
             [],
             codexRolloutHistory(rolloutActivity, { userAuthor }),
             internalTurnIds,
+            completedOnly ? rolloutActivity?.completedAtMsByTurnId : null,
           );
           const snapshot = completedOnly ? null : await d.readCodexSnapshot({
             ...task,
@@ -684,10 +692,7 @@ export class TaskViewController {
         const result = await d.readCodexThread(binding.threadId, { fresh: true });
         const cached = d.taskSyncStore.history(task);
         const rolloutActivity = result.thread?.path
-          ? await d.readCodexRolloutActivity(result.thread.path, {
-            freshnessMs: Number.POSITIVE_INFINITY,
-            tailBytes: CODEX_HISTORY_REFRESH_TAIL_BYTES,
-          })
+          ? await d.readCodexRolloutActivity(result.thread.path, rolloutOptions)
           : null;
         const parentThreadId = result.thread?.parentThreadId || rolloutActivity?.parentThreadId;
         const userAuthor = subagentPromptAuthor(binding, parentThreadId, d.workspaceCatalogStore);
@@ -699,6 +704,7 @@ export class TaskViewController {
           codexThreadHistory(result.thread?.turns, { userAuthor }),
           codexRolloutHistory(rolloutActivity, { userAuthor }),
           internalTurnIds,
+          completedOnly ? rolloutActivity?.completedAtMsByTurnId : null,
         );
         const snapshot = completedOnly ? null : await d.readCodexSnapshot({
           ...task,

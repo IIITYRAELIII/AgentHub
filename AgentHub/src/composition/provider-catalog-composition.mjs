@@ -230,9 +230,11 @@ export function createProviderCatalogComposition({
   });
   const currentWorkspaceEntries = currentWorkspaceThreadEntries(workspaceCatalogStore);
   const visibleStreamIds = new Set(currentWorkspaceEntries.map((entry) => entry.streamId));
+  const background = workspaceCatalogStore.backgroundVisibility?.().thread;
   const initialEntries = catalogEntriesWithoutLiveActivity(taskSyncStore.catalog()).flatMap((entry) => {
     const binding = workspaceCatalogStore.resolveThread(entry);
-    return binding && visibleStreamIds.has(binding.streamId) ? [{ ...entry, ...binding }] : [];
+    return binding && visibleStreamIds.has(binding.streamId) && !background?.(binding)
+      ? [{ ...entry, ...binding }] : [];
   });
   const providerTaskCatalogBuilder = new ProviderTaskCatalogBuilder({
     durableEntries: async () => currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(
@@ -242,10 +244,13 @@ export function createProviderCatalogComposition({
       ],
     )),
     sources: agentProviders.catalogSources(),
-    managedRuns: () => taskRuns.values().map((run) => ({
-      ...run,
-      projectName: runProject(run).name,
-    })),
+    managedRuns: () => {
+      const background = workspaceCatalogStore.backgroundVisibility?.().thread;
+      return taskRuns.values().filter(run => !background?.(run)).map(run => ({
+        ...run,
+        projectName: runProject(run).name,
+      }));
+    },
     merge: mergeTaskCatalog,
     finalize: async (entries, context) => finalizeTaskCatalog(
       currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(entries)),

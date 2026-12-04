@@ -84,8 +84,9 @@ test("new and retry launch or steer cannot dispatch Spark; other model steer rem
 
 test("retired Task classifier cannot create a Spark Stream or resolve/launch its process", async () => {
   let effects = 0;
-  assert.throws(() => ensureDashBotStream({ ensureExperiments() { effects++; } }), { code: "CODEX_MODEL_RETIRED" });
-  const classifier = new CodexSparkTaskClassifier({ resolveExecutable: async () => { effects++; },
+  const model = "gpt-5.3-codex-spark";
+  assert.throws(() => ensureDashBotStream({ ensureExperiments() { effects++; } }, { model }), { code: "CODEX_MODEL_RETIRED" });
+  const classifier = new CodexSparkTaskClassifier({ model, resolveExecutable: async () => { effects++; },
     runProcess: async () => { effects++; } });
   await assert.rejects(classifier.classify({ text: "retained task" }), { code: "CODEX_MODEL_RETIRED" });
   assert.equal(effects, 0);

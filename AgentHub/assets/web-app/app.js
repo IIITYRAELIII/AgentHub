@@ -7949,6 +7949,8 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
   if (taskReferenceLink) return taskReferenceLink;
   const turn = window.AgentHubNavigationTabs.chatTurnLink(value, window.location.href);
   if (turn) return { href: window.AgentHubNavigationTabs.chatTurnRoute(turn), turnLink: true };
+  const streamLink = navigationTabs.chatStreamLink(value, window.location.href);
+  if (streamLink) return { href: streamLink, streamLink: true };
   const imageLink = projectedImageLink(value, fileContext.attachments);
   if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
@@ -8005,10 +8007,11 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     target.append(document.createTextNode(token));
     return;
   }
+  const sameTab = targetLink.taskId || targetLink.streamLink;
   const link = el("a", {
     href: targetLink.href,
-    target: targetLink.taskId || targetLink.turnLink ? null : "_blank",
-    rel: targetLink.taskId || targetLink.turnLink ? null : "noopener noreferrer",
+    target: sameTab || targetLink.turnLink ? null : "_blank",
+    rel: sameTab || targetLink.turnLink ? null : "noopener noreferrer",
     text: parts[1],
     title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
   });

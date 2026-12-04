@@ -175,6 +175,7 @@ export function createDesktopSnapshotFactory({
   restart,
   exchangeRates,
   maintenance = {},
+  backgroundVisibility = () => null,
   telemetry = {},
   board = {},
   server = {},
@@ -306,7 +307,7 @@ export function createDesktopSnapshotFactory({
     }
   }
 
-  function desktopMessageReceiptSnapshot(requestedIds) {
+  function desktopMessageReceiptSnapshot(requestedIds, background) {
     const addressed = requestedIds.map(id => receipts.forCommand?.(id)).filter(Boolean);
     const exactReceipts = new Map((receipts.recent?.() ?? []).slice(-100)
       .map(receipt => [receipt.clientUserMessageId, receipt]));
@@ -316,7 +317,8 @@ export function createDesktopSnapshotFactory({
       const threadId = String(receipt?.threadId ?? "").trim();
       const clientUserMessageId = String(receipt?.clientUserMessageId ?? "").trim();
       const result = receipt?.result;
-      if (!provider || !threadId || !clientUserMessageId || !result) return [];
+      if (!provider || !threadId || !clientUserMessageId || !result
+          || background?.({ provider, threadId, streamId: result.streamId })) return [];
       const displayText = String(result.displayText ?? "");
       const identity = { origin: result.origin, clientUserMessageId };
       // Older receipts stored the provider envelope in the display field.
@@ -632,7 +634,7 @@ export function createDesktopSnapshotFactory({
 
   function desktopTaskSnapshot(entry, {
     accountId = "", compactSnapshot = false, computeUnread = true, onProjection = null,
-    catalogTerminalReads = null,
+    catalogTerminalReads = null, backgroundThread = false,
   } = {}) {
     const displayTitle = taskDisplayTitle(entry);
     const task = {
@@ -641,7 +643,7 @@ export function createDesktopSnapshotFactory({
       projectRoot: entry.projectRoot,
       threadId: entry.threadId,
     };
-    const candidateRun = runs.forTask(task);
+    const candidateRun = backgroundThread ? null : runs.forTask(task);
     const boundRun = candidateRun
       && String(candidateRun.provider ?? "") === String(entry.provider ?? "")
       && String(candidateRun.threadId ?? "") === String(entry.threadId ?? "")
@@ -652,18 +654,18 @@ export function createDesktopSnapshotFactory({
     // synthesize only the minimal current-binding projection until its observer
     // is registered. A matching terminal run remains authoritative and is not
     // converted back into an active one.
-    const lastMessage = tasks.savedLastMessage(task);
+    const lastMessage = backgroundThread ? null : tasks.savedLastMessage(task);
     const savedAnswerTurnId = String(lastMessage?.turnId ?? "").trim();
     const catalogTurnId = String(entry.turnId ?? "").trim();
     let catalogTurnFinished = Boolean(catalogTurnId && catalogTurnId === savedAnswerTurnId);
-    if (!catalogTurnFinished && catalogTurnId && !boundRun
+    if (!backgroundThread && !catalogTurnFinished && catalogTurnId && !boundRun
       && (entry.running || entry.activityUnknown) && readState?.hasTerminalTurn) {
       const identity = { provider: task.provider, threadId: task.threadId, turnId: catalogTurnId };
       catalogTurnFinished = Boolean(readState.hasTerminalTurn(identity));
       catalogTerminalReads?.push({ identity, finished: catalogTurnFinished });
     }
-    const run = boundRun ?? (catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
-    const context = desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
+    const run = boundRun ?? (backgroundThread || catalogTurnFinished ? null : catalogActiveRun(entry, lastMessage));
+    const context = backgroundThread ? null : desktopContextSnapshot(entry.threadId, run?.turnId, entry.contextUsage);
     const internalMaintenanceObserver = isInternalMaintenanceObserver(run, context);
     const runActive = taskRunIsActive(run);
     const runTurnId = String(run?.turnId ?? "").trim();
@@ -721,24 +723,26 @@ export function createDesktopSnapshotFactory({
       threadTitle: entry.title,
       model: visibleRun?.model ?? entry.model ?? null,
       selected,
+      ...(backgroundThread ? { backgroundThread: true } : {}),
       running: Boolean(visibleRun) && visibleRun.activityUnknown !== true,
-      activityUnknown: visibleRun ? visibleRun.activityUnknown === true : entry.activityUnknown === true && !catalogTurnFinished,
-      executionOwner: visibleRun?.executionOwner ?? entry.executionOwner ?? null,
-      runtime: visibleRun?.appServer ?? (entry.executionOwner
+      activityUnknown: !backgroundThread && (visibleRun
+        ? visibleRun.activityUnknown === true : entry.activityUnknown === true && !catalogTurnFinished),
+      executionOwner: backgroundThread ? null : visibleRun?.executionOwner ?? entry.executionOwner ?? null,
+      runtime: visibleRun?.appServer ?? (!backgroundThread && entry.executionOwner
         ? tasks.executionRuntimeLabel(entry.executionOwner)
         : null),
-      startedAt: visibleRun?.startedAt ?? entry.startedAt ?? null,
-      updatedAtMs: Math.max(
+      startedAt: backgroundThread ? null : visibleRun?.startedAt ?? entry.startedAt ?? null,
+      updatedAtMs: backgroundThread ? 0 : Math.max(
         Number(entry.lastActivityAtMs) || 0,
         Number(entry.updatedAtMs) || 0,
         Date.parse(visibleRun?.lastMeaningfulProgressAt ?? visibleRun?.startedAt ?? "") || 0,
       ),
-      orderingActivityAtMs: tasks.orderingActivityAtMs(entry, { run: visibleRun, lastMessage }),
+      orderingActivityAtMs: backgroundThread ? 0 : tasks.orderingActivityAtMs(entry, { run: visibleRun, lastMessage }),
       lastAnswer: compactSnapshot && lastMessage?.turnId ? "" : lastMessage?.text ?? "",
       lastAnswerAt: lastMessage?.updatedAt ?? null,
       lastAnswerTurnId: lastMessage?.turnId ?? null,
       unread,
-      maintenance: maintenance.entryFor?.(task) ?? null,
+      maintenance: backgroundThread ? null : maintenance.entryFor?.(task) ?? null,
       context,
       run: desktopRunSnapshot(visibleRun, {
         operationKind: visibleRun ? "user-turn" : "",
@@ -751,6 +755,7 @@ export function createDesktopSnapshotFactory({
     const exactThread = String(threadId ?? "").trim();
     const exactStream = String(streamId ?? "").trim();
     if (!exactProvider || !exactThread) return null;
+    if (backgroundVisibility()?.thread({ provider: exactProvider, threadId: exactThread, streamId: exactStream })) return null;
     const matches = (entry) => String(entry?.provider ?? "").trim().toLowerCase() === exactProvider
       && String(entry?.threadId ?? "").trim() === exactThread
       && (!exactStream || String(entry?.streamId ?? "").trim() === exactStream);
@@ -847,10 +852,13 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const boardState = boardSnapshotState();
     const { workspaces } = boardState;
-    let entries = catalog.entries();
+    const visibility = backgroundVisibility();
+    const background = visibility?.thread;
+    const selected = selection.selectedTask();
+    let entries = catalog.entries().filter(entry => !background?.(entry) || visibility?.stream(entry.streamId));
     if (
-      !entries.some((entry) => tasks.entryIsSelected(entry, selection.selectedTask()))
-      && selection.hasThread()
+      !entries.some((entry) => tasks.entryIsSelected(entry, selected))
+      && selection.hasThread() && !background?.(selected)
     ) {
       const selectedTarget = selection.selectedTurnTarget();
       const transientTitle = String(
@@ -870,6 +878,7 @@ export function createDesktopSnapshotFactory({
     const taskSnapshots = entries.map((entry) => {
       const task = desktopTaskSnapshot(entry, {
         accountId, compactSnapshot, computeUnread: !projectTask, catalogTerminalReads,
+        backgroundThread: background?.(entry),
         onProjection: (diagnostic) => { snapshotTiming.selectedProjection = diagnostic; },
       });
       return projectTask ? projectTask(task) : task;
@@ -877,7 +886,7 @@ export function createDesktopSnapshotFactory({
     snapshotTiming.taskProjectionMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
     const selectedTaskSnapshot = taskSnapshots.find((task) => task.selected) ?? null;
     phaseStartedAt = monotonicNow();
-    if (selectedTaskSnapshot && !selectedTaskSnapshot.running && telemetry.recent) {
+    if (selectedTaskSnapshot && !selectedTaskSnapshot.backgroundThread && !selectedTaskSnapshot.running && telemetry.recent) {
       try {
         const [latestTelemetry] = await telemetry.recent({
           provider: selectedTaskSnapshot.provider,
@@ -892,7 +901,7 @@ export function createDesktopSnapshotFactory({
       }
     }
     snapshotTiming.telemetryMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
-    const selectedIdentity = selection.selectedTask();
+    const selectedIdentity = selected;
     const current = settings.current();
     const activeProvider = current.activeProvider;
     const claudeReasoningEfforts = current.claudeReasoningEfforts ?? current.reasoningEfforts;
@@ -932,10 +941,10 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const { boardTasks, archivedWorkspaces, boardLayout } = boardState;
     const receiptStartedAt = monotonicNow();
-    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds);
+    const messageReceipts = desktopMessageReceiptSnapshot(requestedReceiptIds, background);
     snapshotTiming.messageReceiptProjectionMs = Math.round((monotonicNow() - receiptStartedAt) * 10) / 10;
     snapshotTiming.addressedMessageReceipts = requestedReceiptIds.length;
-    const messagePins = pins.snapshot?.() ?? [];
+    const messagePins = (pins.snapshot?.() ?? []).filter(pin => !background?.(pin));
     const codexModelOptions = current.codexModels.map((model) => ({
       value: model.value, label: model.label,
     }));
@@ -1017,14 +1026,14 @@ export function createDesktopSnapshotFactory({
           selected: tasks.samePath(project.path, current.activeProjectRoot),
         })),
       },
-      pendingApprovals: approvals.snapshot(),
+      pendingApprovals: approvals.snapshot().filter(approval => !background?.(approval)),
       messageReceipts,
       messagePins,
       deferredInputs: [
-        ...deferred.pendingValues().map((item) => (
+        ...deferred.pendingValues().filter(item => !background?.(item)).map((item) => (
           deferredPendingInputSnapshot(item, deferred, receipts, deferredTaskTitle(item))
         )),
-        ...deferred.queuedValues().map((item) => ({
+        ...deferred.queuedValues().filter(item => !background?.(item)).map((item) => ({
           id: item.id,
           state: item.dispatchingAt
             ? "dispatching"

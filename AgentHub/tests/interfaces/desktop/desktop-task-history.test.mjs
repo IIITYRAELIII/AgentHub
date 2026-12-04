@@ -189,6 +189,7 @@ function fixture(overrides = {}) {
     state.refresh = async () => ({ history: structuredClone(state.history) });
   }
   const desktopTaskHistory = createDesktopTaskHistoryFactory({
+    backgroundVisibility: overrides.backgroundVisibility,
     selection: {
       activeProvider: () => state.activeProvider,
       threadId: () => state.threadId,
@@ -756,6 +757,124 @@ test("desktop history replaces an enriched App Server source occurrence", () => 
   assert.equal(users.length, 1);
   assert.equal(users[0].clientUserMessageId, "desktop-accepted");
   assert.deepEqual(users[0].origin, { streamId: "desktop-owner" });
+});
+
+test("the first DashBot click shows the bounded history while older turns are still loading", { timeout: 20_000 }, async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-dashbot-history-"));
+  const rolloutPath = path.join(directory, "rollout.jsonl");
+  const store = new LocalTaskSyncStore({ filePath: path.join(directory, "tasks.json") });
+  t.after(async () => {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.load();
+  const binding = { provider: "codex", threadId: "thread-1", streamId: "dashbot-stream",
+    workspaceName: "Other", streamName: "DashBot", projectRoot: directory };
+  const rows = [{ type: "session_meta", payload: { id: binding.threadId } }];
+  const completedIds = ["first-done", ...Array.from({ length: 29 }, (_, index) => `old-${index + 2}`), "second-done"];
+  for (const [index, turnId] of [...completedIds, "turn-live"].entries()) {
+    const timestamp = new Date(Date.UTC(2026, 6, 30, 10, index)).toISOString();
+    rows.push(
+      { type: "event_msg", timestamp, payload: { type: "task_started", turn_id: turnId } },
+      { type: "response_item", timestamp, payload: {
+        type: "message", role: "user", id: `user-${turnId}`,
+        internal_chat_message_metadata_passthrough: { turn_id: turnId },
+        content: [{ type: "input_text", text: `Synthetic request ${turnId}` }],
+      } },
+    );
+    if (turnId === "second-done") {
+      const commentary = "x".repeat(8_000);
+      for (let index = 0; index < 2_250; index += 1) {
+        rows.push({ type: "event_msg", timestamp, payload: {
+          type: "agent_message", turn_id: turnId, message: commentary, phase: "commentary",
+        } });
+      }
+    }
+    if (turnId !== "turn-live") {
+      rows.push({ type: "event_msg", timestamp, payload: {
+        type: "task_complete", turn_id: turnId, last_agent_message: `Result ${turnId}`,
+      } });
+    }
+  }
+  await writeFile(rolloutPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+  const view = createTaskViewComposition({
+    taskSyncStore: store,
+    findCodexRolloutPath: async () => rolloutPath,
+    readCodexRolloutActivity,
+  });
+  const reads = [];
+  const releaseOlder = Promise.withResolvers();
+  const startedOlder = Promise.withResolvers();
+  const importedOlder = Promise.withResolvers();
+  const { desktopTaskHistory, calls } = fixture({
+    entries: [binding],
+    backgroundVisibility: () => ({ thread: ref => ref.threadId === "thread-1" }),
+    readPage: (refs, options) => store.readHistoryPage(refs, options),
+    refresh: async (target, options) => {
+      reads.push(Boolean(options.fullHistory));
+      if (options.fullHistory) {
+        startedOlder.resolve();
+        await releaseOlder.promise;
+      }
+      const result = await view.readHistory(target, options);
+      if (options.fullHistory) importedOlder.resolve();
+      return result;
+    },
+    latestMessage: () => ({ turnId: "turn-live", text: "Live answer", updatedAt: "2026-07-30T11:00:00Z" }),
+  });
+  const query = { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId, limit: 30 };
+  const cold = await desktopTaskHistory({ ...query, coldHistory: true });
+  assert.equal(cold.total, 0);
+  assert.deepEqual(reads, []);
+  const followup = { ...query, refreshSource: true, preferLocalHistory: true };
+  const settling = desktopTaskHistory({ ...followup, knownVersion: cold.version });
+  let first;
+  try {
+    first = await Promise.race([
+      settling,
+      // The response must settle while the full reader is still held.
+      new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error("Page is waiting on the older rollout")), 5_000);
+        settling.then(() => clearTimeout(timer), () => clearTimeout(timer));
+      }),
+    ]);
+    assert.deepEqual(first.items.map(turn => turn.id), ["second-done"]);
+    assert.equal(first.total, 1);
+    assert.equal(first.sourceFresh, false);
+    assert.equal(first.recoveryDeferred, true);
+    assert.ok(first.sourceRefreshId);
+    await startedOlder.promise;
+    assert.deepEqual(reads, [false, true]);
+    assert.deepEqual(store.history(binding).map(turn => turn.id).sort(), ["second-done", "turn-live"]);
+    const pending = await desktopTaskHistory({
+      ...followup, knownVersion: first.version, sourceRefreshId: first.sourceRefreshId,
+    });
+    assert.equal(pending.notModified, true);
+    assert.equal(pending.sourceFresh, false);
+    assert.equal(pending.sourceRefreshId, first.sourceRefreshId);
+  } finally {
+    releaseOlder.resolve();
+  }
+  await importedOlder.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  const page = await desktopTaskHistory({
+    ...followup, knownVersion: first.version, sourceRefreshId: first.sourceRefreshId,
+  });
+  assert.deepEqual(reads, [false, true]);
+  assert.equal(page.sourceFresh, true);
+  assert.equal(calls.merged, null);
+  assert.equal(page.recoveryDeferred, undefined);
+  assert.equal(page.total, completedIds.length);
+  assert.deepEqual(page.items.map(turn => turn.id), completedIds.slice(1));
+  assert.equal(page.nextBefore, 1);
+  assert.match(JSON.stringify(page.items), /Result second-done/u);
+  assert.ok(store.history(binding).some(turn => turn.id === "turn-live"));
+  const older = await desktopTaskHistory({ ...query, before: page.nextBefore });
+  assert.deepEqual(older.items.map(turn => turn.id), ["first-done"]);
+  const activity = await readCodexRolloutActivity(rolloutPath, {
+    freshnessMs: Number.POSITIVE_INFINITY, tailBytes: Number.MAX_SAFE_INTEGER, reparseTail: true,
+  });
+  assert.deepEqual(Object.keys(activity.finalMessages), completedIds.slice(-8));
 });
 
 test("desktop task history resolves selection and merges the active run", async () => {

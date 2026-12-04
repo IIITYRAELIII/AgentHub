@@ -346,6 +346,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   The dialog's manual catalog refresh uses the provider owner and updates the
   picker only after a complete response; failure leaves existing choices intact.
 
+- DashBot text triage is background work. Its service Stream and Threads are
+  identified by their catalog binding or the Codex source marker. The bound
+  Stream appears in Other and opens its completed history on demand. A
+  background turn does not produce activity or recent cards, readiness effects,
+  unread badges or notifications. Intake acknowledgments and internal
+  diagnostics use their existing paths. See ADR-HUB-644.
+
 - Technical identifier presentation preserves complete Markdown links, including
   commit/runtime labels and punctuation inside their targets. Link-bearing lines
   remain in the message body rather than being split into technical rows.

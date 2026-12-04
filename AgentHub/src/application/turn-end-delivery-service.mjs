@@ -151,6 +151,7 @@ export class TurnEndDeliveryService {
     logger = console,
     now = Date.now,
     commandTrace = null,
+    isBackgroundThread = () => false,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     setTimer = setTimeout,
     clearTimer = clearTimeout,
@@ -180,6 +181,7 @@ export class TurnEndDeliveryService {
     this.logger = logger;
     this.now = now;
     this.commandTrace = commandTrace;
+    this.isBackgroundThread = isBackgroundThread;
     this.sleep = sleep;
     this.setTimer = setTimer;
     this.clearTimer = clearTimer;
@@ -677,6 +679,12 @@ export class TurnEndDeliveryService {
       if (!channel || !["intent", "uncertain"].includes(channel.state)) return null;
       const current = await this.terminalCommits.get(item);
       if (current?.terminalRevision !== item.terminalRevision) return null;
+      if (this.isBackgroundThread(item)) {
+        if (channel.state === "intent") {
+          await this.terminalCommits.failChannel(item, { error: "Background Thread has no user notification" });
+        }
+        return null;
+      }
       if (!channel.intent || typeof this.finalizeRunDelivery !== "function") {
         throw new Error("Telegram terminal intent cannot be materialized");
       }

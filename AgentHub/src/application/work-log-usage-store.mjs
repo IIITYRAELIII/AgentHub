@@ -521,6 +521,7 @@ export class WorkLogUsageStore {
       return structuredClone(searchWorkLogRecords(this.#ledger.turns, query, {
         ...options,
         workspaceResolver: this.#workspaceResolver(),
+        isBackgroundThread: this.#workspaceCatalogStore?.backgroundVisibility?.().thread,
       }));
     });
   }
@@ -796,6 +797,7 @@ export class WorkLogUsageStore {
     return projectWorkLogUsage(text, turns, {
       includeClaudeUsage,
       workspaceResolver: this.#workspaceResolver(),
+      isBackgroundThread: this.#workspaceCatalogStore?.backgroundVisibility?.().thread,
       accountCatalog,
       syncedUsageEvents,
       localDeviceId: this.#usageSyncDeviceId,
@@ -1135,6 +1137,7 @@ export class WorkLogUsageStore {
           imageBackfillVersion,
           localDeviceId: this.#usageSyncDeviceId,
           localDeviceLabel: this.#usageSyncDeviceLabel,
+          dashBotThreadIds: this.#workspaceCatalogStore?.backgroundVisibility?.().threadIds ?? [],
         }, { workspaceResolver: this.#workspaceResolver(), traceCommandId });
         if (!projection.conflict && !projection.projectionDeferred) return projection;
       }

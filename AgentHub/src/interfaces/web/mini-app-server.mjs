@@ -800,10 +800,14 @@ export class MiniAppServer {
     return this.#journalCache;
   }
 
-  async #journalMetadata() {
+  async #ensureJournalProjectionCurrent() {
     const projection = await this.#journalProjectionService
       ?.ensureAccountUsageProjectionCurrent();
     if (projection?.projected) this.#journalCache = null;
+  }
+
+  async #journalMetadata() {
+    await this.#ensureJournalProjectionCurrent();
     const metadata = typeof this.#journalDatabase.metadata === "function"
       ? await this.#journalDatabase.metadata()
       : null;
@@ -2105,6 +2109,7 @@ export class MiniAppServer {
     if (url.pathname === "/api/journal/turns") {
       if (!await this.#authorize(request, response)) return;
       try {
+        await this.#ensureJournalProjectionCurrent();
         const requestedVersion = String(url.searchParams.get("version") ?? "");
         const page = await this.#journalDatabase.turnPage({
           expectedVersion: requestedVersion,

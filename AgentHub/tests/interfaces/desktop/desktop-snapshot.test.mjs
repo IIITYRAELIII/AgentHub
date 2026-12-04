@@ -303,6 +303,7 @@ function fixture(overrides = {}) {
     ...overrides,
   };
   const factory = (overrides.createFactory ?? createDesktopSnapshotFactory)({
+    backgroundVisibility: overrides.backgroundVisibility,
     clock: {
       nowMs: () => 7_000,
       nowIso: () => "2026-07-30T10:02:00.000Z",
@@ -462,6 +463,36 @@ function fixture(overrides = {}) {
   }, state);
   return { ...factory, state, selected, run, entry };
 }
+
+test("DashBot remains selectable without live or completed activity while the ordinary stream stays active", async () => {
+  const background = { stream: id => id === "service", thread: ref => ref?.threadId === "dashbot" };
+  const setup = fixture({ selected: { threadId: "dashbot" }, backgroundVisibility: () => background });
+  setup.state.entries = [
+    { ...setup.entry, threadId: "dashbot", streamId: "service", workspaceName: "Other", title: "DashBot",
+      activityUnknown: true, lastActivityAtMs: Date.now() },
+    { ...setup.entry, threadId: "thread-1", title: "DashBot" },
+  ];
+  for (const active of [true, false]) {
+    setup.state.runForTask = task => task.threadId === "dashbot"
+      ? { ...setup.run, threadId: "dashbot", status: active ? "running" : "completed" } : null;
+    setup.state.revision = String(active);
+    const state = await setup.desktopSnapshot();
+    const bot = state.tasks.find(task => task.threadId === "dashbot");
+    const user = state.tasks.find(task => task.threadId === "thread-1");
+    assert.equal(state.selected.threadId, "dashbot");
+    assert.equal(bot.workspaceName, "Other");
+    assert.equal(bot.selected, true);
+    assert.equal(bot.running, false);
+    assert.equal(bot.activityUnknown, false);
+    assert.equal(bot.unread, false);
+    assert.equal(bot.orderingActivityAtMs, 0);
+    assert.equal(bot.run, null);
+    assert.equal(bot.context, null);
+    assert.equal(bot.lastAnswerAt, null);
+    assert.equal(user.running, true);
+    assert.equal(state.activeCount, 1);
+  }
+});
 
 test("composed exact read ACK does not await unrelated snapshot projections", async () => {
   let cursor = null;

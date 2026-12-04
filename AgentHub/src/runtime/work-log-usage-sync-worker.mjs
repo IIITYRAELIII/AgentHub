@@ -157,8 +157,10 @@ async function projectJournal(payload, id) {
     finally { phases[name] = performance.now() - start; }
   };
   const roots = (payload.projectRoots ?? []).map((root) => normalizeProjectRoot(root));
+  const dashBotThreadIds = new Set(payload.dashBotThreadIds ?? []);
   const scope = JSON.stringify([roots, payload.includeClaudeUsage, Boolean(payload.resolveWorkspaces),
-    payload.defaultProjectRoot, Intl.DateTimeFormat().resolvedOptions().timeZone]);
+    payload.defaultProjectRoot, Intl.DateTimeFormat().resolvedOptions().timeZone,
+    ...(dashBotThreadIds.size ? [[...dashBotThreadIds]] : [])]);
   const selectRecord = record => !roots.some(Boolean) || roots.some(root =>
     sameProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot), root));
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
@@ -245,6 +247,8 @@ async function projectJournal(payload, id) {
   const options = {
     preferredOpenDate: input.openDate,
     includeClaudeUsage: payload.includeClaudeUsage,
+    isBackgroundThread: record => record?.provider === "codex" &&
+      (dashBotThreadIds.has(record.threadId) || dashBotThreadIds.has(record.taskThreadId)),
     workspaceResolver: payload.resolveWorkspaces ? (reference) => bindings.get(bindingKey(reference)) : null,
     accountCatalog,
     localDeviceId: payload.localDeviceId,

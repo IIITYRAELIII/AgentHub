@@ -458,9 +458,14 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
   };
 }
 
+function completedHistoryTurn(turn) {
+  return turn?.completed === true && turn.active !== true;
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
+  backgroundVisibility = () => null,
   historyReader,
   runs,
   historyMerger,
@@ -575,34 +580,42 @@ export function createDesktopTaskHistoryFactory({
   }
 
   function scheduleRefresh(binding, {
-    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null,
+    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null, fullHistory = false,
   } = {}) {
     if (typeof historyReader.refresh !== "function") return null;
     const key = `${binding.provider}:${binding.threadId}`;
     const previous = refreshes.get(key);
     if (previous?.operation) {
       const pending = previous.operation;
-      return repairSubagentTurnIds.length
-        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds }))
+      return repairSubagentTurnIds.length || (fullHistory && !previous.fullHistory)
+        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds, fullHistory }))
         : pending;
     }
-    if (!force && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
+    if (!force && !(fullHistory && !previous?.fullHistory)
+      && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
     const refresh = {
       epoch: previous?.epoch ?? randomUUID(),
       generation: (previous?.generation ?? 0) + 1,
       successfulGeneration: previous?.successfulGeneration ?? 0,
       startedAt: Date.now(),
+      fullHistory,
       result: null,
       operation: null,
     };
     const read = async () => {
-      const refreshed = await historyReader.refresh(binding, { repairSubagentTurnIds });
+      const completedOnly = backgroundVisibility()?.thread(binding) === true;
+      const refreshed = await historyReader.refresh(binding, {
+        repairSubagentTurnIds,
+        ...(completedOnly ? { completedOnly: true } : {}),
+        ...(fullHistory ? { fullHistory: true } : {}),
+      });
       if (Array.isArray(refreshed?.history)) {
         cacheHistory(
           providerHistories,
           key,
           (await visibleProviderHistory(binding.provider, refreshed.history,
             (turn) => noteLegacyProbe(binding, turn)))
+            .filter(turn => !completedOnly || completedHistoryTurn(turn))
             .slice(-MAX_CACHED_TURNS_PER_HISTORY),
           { replace: true },
         );
@@ -688,6 +701,7 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: taskDisplayTitle(entry),
       chatId: selection.chatId(),
     };
+    const completedOnly = backgroundVisibility()?.thread(binding) === true;
     const streamThreads = selectedStreamId ? selectedStreamThreads
       : binding.streamId && typeof catalog.threadsForStream === "function"
       ? catalog.threadsForStream(binding.streamId)
@@ -924,13 +938,19 @@ export function createDesktopTaskHistoryFactory({
       throw new Error("Invalid subagent recovery turn IDs");
     }
     const refreshRequested = params.refreshSource === true || repairSubagentTurnIds.length > 0;
-    const preferLocal = params.refreshSource === true && params.preferLocalHistory === true
+    // The client settles the source after the initial page paints. A retained
+    // page also sends its known version. Only those reads need the older rollout.
+    const fullHistory = completedOnly && params.before == null && !deferProviderRefresh
+      && !params.focusTurnId && !repairSubagentTurnIds.length
+      && (params.refreshSource === true || Boolean(params.knownVersion));
+    const preferLocal = (fullHistory || (params.refreshSource === true && params.preferLocalHistory === true))
       && params.before == null && !params.focusTurnId && !repairSubagentTurnIds.length
       && typeof historyReader.refresh === "function";
     const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
     const refreshBeforePage = preferLocal ? refreshes.get(refreshKey) : null;
     const refreshWasSettled = refreshBeforePage && !refreshBeforePage.operation;
-    const requestedRefreshResult = settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
+    const requestedRefreshResult = fullHistory && !refreshBeforePage?.fullHistory
+      ? null : settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
     const readLocalPage = () => typeof historyReader.readPage === "function"
       ? measure("history-local-read", () => historyReader.readPage(threadBindings, {
         timing,
@@ -938,16 +958,27 @@ export function createDesktopTaskHistoryFactory({
         limit,
         ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
+        ...(completedOnly ? { completedOnly: true } : {}),
       }))
       : null;
-    let pagedHistory = preferLocal ? await readLocalPage() : null;
-    const replyFromLocalPage = Boolean(pagedHistory?.items.length);
-    if (!replyFromLocalPage) {
-      if (refreshRequested) {
-        sourceFresh = await measure("history-provider-refresh",
-          () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds }));
-      }
+    let pagedHistory = preferLocal || completedOnly ? await readLocalPage() : null;
+    // Import the bounded tail before deferring the older prefix. The local
+    // index can be empty or contain only previously visited turns.
+    if (preferLocal && fullHistory && !refreshBeforePage?.fullHistory) {
+      await measure("history-provider-refresh", () => scheduleRefresh(currentThreadBinding));
       pagedHistory = await readLocalPage();
+    }
+    const replyFromLocalPage = preferLocal && (fullHistory || Boolean(pagedHistory?.items.length));
+    if (!replyFromLocalPage) {
+      const loadCompletedHistory = completedOnly && !pagedHistory?.items.length
+        && !deferProviderRefresh && params.before == null;
+      if (refreshRequested || loadCompletedHistory || fullHistory) {
+        sourceFresh = await measure("history-provider-refresh",
+          () => scheduleRefresh(currentThreadBinding, { force: refreshRequested, repairSubagentTurnIds, fullHistory }));
+        pagedHistory = await readLocalPage();
+      } else if (!completedOnly) {
+        pagedHistory = await readLocalPage();
+      }
     }
     if (pagedHistory) {
       await measure("history-merge-visible-turns", async () => {
@@ -973,7 +1004,7 @@ export function createDesktopTaskHistoryFactory({
       // Pagination is calculated after durable/provider/active histories are
       // merged. Limiting the durable source here makes its page look like the
       // complete history and loses the cursor for older turns.
-      const cached = await historyReader.read(threadBinding);
+      const cached = await historyReader.read(threadBinding, completedOnly ? { completedOnly: true } : undefined);
       let threadHistory = mergeCachedTaskHistory(
         readCachedHistory(providerHistories, key),
         cached.history,
@@ -984,8 +1015,9 @@ export function createDesktopTaskHistoryFactory({
       );
       threadHistory = await visibleProviderHistory(threadBinding.provider, threadHistory,
         (turn) => noteLegacyProbe(threadBinding, turn));
-      if (currentThread && !deferProviderRefresh) scheduleRefresh(threadBinding);
+      if (currentThread && !deferProviderRefresh && !replyFromLocalPage) scheduleRefresh(threadBinding);
       for (const item of threadHistory) {
+        if (completedOnly && !completedHistoryTurn(item)) continue;
         history.push(item);
         historySources.set(item, {
           key,
@@ -997,7 +1029,7 @@ export function createDesktopTaskHistoryFactory({
     const pagedBaseLength = history.length;
     const pagedBaseMessageCount = visibleTaskHistoryMessageCount(history);
     const pagedBaseIds = new Set(history.map((item) => String(item?.id ?? "").trim()));
-    const indexedRun = params.includeActive === false ? null : runs.forTask(binding);
+    const indexedRun = completedOnly || params.includeActive === false ? null : runs.forTask(binding);
     const candidateRun = indexedRun
       && taskRunIsActive(indexedRun)
       && String(indexedRun.provider ?? "") === String(binding.provider ?? "")
@@ -1030,14 +1062,14 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    let savedCompletion = latestMessage(binding);
+    let savedCompletion = completedOnly ? null : latestMessage(binding);
     if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
       provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
       revision: savedCompletion.terminalRevision || 1,
     })) savedCompletion = null;
     let committedOpening = false;
     const expected = params.knownFinal;
-    if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+    if (!completedOnly && expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
       && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
       const terminal = historyReader.committedAnswer?.(expected);
       if (terminal && terminal.terminalRevision >= expected.revision
@@ -1151,7 +1183,7 @@ export function createDesktopTaskHistoryFactory({
       const turn = await measure("history-local-read", () => historyReader.readTurn({
         provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
       }));
-      if (turn?.id === focusTurnId) {
+      if (turn?.id === focusTurnId && (!completedOnly || completedHistoryTurn(turn))) {
         focusIndex = rawPage.length;
         focusOutsidePage = true;
         rawPage = [...rawPage, turn];
@@ -1175,9 +1207,10 @@ export function createDesktopTaskHistoryFactory({
         sourceFresh = requestedRefreshResult.sourceFresh;
       } else {
         let refresh = refreshes.get(refreshKey);
-        if (!refresh || (refresh === refreshBeforePage && refreshWasSettled)) {
+        if (!refresh || (fullHistory && !refresh.fullHistory) || (refresh === refreshBeforePage && refreshWasSettled)) {
           scheduleRefresh(currentThreadBinding, {
             force: true,
+            fullHistory,
             measureDeferredRefresh: (read) => measure("history-provider-refresh", read),
           });
           refresh = refreshes.get(refreshKey);
@@ -1197,6 +1230,7 @@ export function createDesktopTaskHistoryFactory({
       total,
       messageTotal,
       ...(sourceFresh === false ? { sourceFresh: false } : {}),
+      ...(fullHistory && sourceFresh === false && sourceRefreshId ? { recoveryDeferred: true } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
       ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
       start,
@@ -1507,7 +1541,10 @@ export function createDesktopTaskHistoryFactory({
       .digest("base64url")
       .slice(0, HISTORY_VERSION_LENGTH));
     // This request's refresh outcome also matters when its page bytes match.
-    const refreshOutcome = typeof sourceFresh === "boolean" ? { sourceFresh } : {};
+    const refreshOutcome = {
+      ...(typeof sourceFresh === "boolean" ? { sourceFresh } : {}),
+      ...(sourceRefreshId ? { sourceRefreshId } : {}),
+    };
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),

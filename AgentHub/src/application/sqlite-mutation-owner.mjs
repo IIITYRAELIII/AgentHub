@@ -13,7 +13,8 @@ const WORKSPACE_MUTATIONS = new Set([
   "checkpointClaimCustody",
   "mergeWorkspaces", "createWorkspaceFromStream", "createStream", "renameStream",
   "archiveStream", "updateStreamSettings", "updateStreamDeveloperRules", "moveStream",
-  "moveStreamToStart", "reorderStream", "moveStreamOrdered", "bindThread", "rebindThread",
+  "moveStreamToStart", "reorderStream", "moveStreamOrdered", "bindThread", "rebindThread", "commitDashBotThread",
+  "registerDashBotStream",
   "assignUnknownThread", "assignCatalogEntries", "moveThreadToNewStream", "setMeta",
   "deleteMeta", "completeThreadNaming",
 ]);
@@ -24,6 +25,7 @@ const WORKSPACE_READS = new Set([
   "claimCustodyForOriginal", "claimCustodyForTask", "claimCustodyNamespaceForTask", "claimCustodyTaskSnapshot", "mcpOperation", "pendingMcpOperations", "mcpOperations", "interstreamOriginForClientMessage", "preparationIsolationAuthority",
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
   "developerRulesForStream", "thread", "activeThread", "threadsForStream", "resolveThread", "resolveThreads", "hierarchy",
+  "backgroundVisibility",
   "taskOperationExecutions", "meta", "threadNaming", "mutationDiagnostics", "close",
 ]);
 

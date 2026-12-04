@@ -159,6 +159,11 @@ export function createDesktopShellComposition({
 
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
+  const visibleThreadsForStream = (streamId) => {
+    const background = workspaceCatalogStore.backgroundVisibility?.();
+    return workspaceCatalogStore.threadsForStream(streamId)
+      .filter(thread => !background?.thread(thread) || background.stream(streamId));
+  };
   const desktopReadSystem = createDesktopReadSystemWiring({
     config,
     models,
@@ -182,13 +187,17 @@ export function createDesktopShellComposition({
       preferences: (targetProvider) => agentPreferences.current(targetProvider),
       preferencesSnapshot: () => agentPreferences.snapshot(),
       formattedRateLimits: (targetProvider) => rateLimitTelemetry.formatted(targetProvider),
-      activeRunCount: () => taskRuns.values().filter(taskRunIsActive).length,
+      activeRunCount: () => {
+        const background = workspaceCatalogStore.backgroundVisibility?.().thread;
+        return taskRuns.values().filter(run => taskRunIsActive(run) && !background?.(run)).length;
+      },
+      backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility?.(),
       backgroundJobCount: () => backgroundJobs.size,
       readRateLimitHistory: (params) => rateLimitTelemetry.history(params),
       readProviderTurnTelemetry: (params) => providerTurnTelemetryStore?.recent?.(params) ?? [],
       readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
       refreshCatalog: refreshTaskCatalog,
-      threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
+      threadsForStream: visibleThreadsForStream,
       searchTurns: (...args) => workLogUsageStore.searchTurns(...args),
       searchMessages: (...args) => taskSyncStore.searchMessages(...args),
       messageSearchStatus: (...args) => taskSyncStore.messageSearchStatus(...args),
@@ -420,7 +429,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
-      threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
+      threadsForStream: visibleThreadsForStream,
       currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
       samePath,
       warn: (...args) => console.warn(...args),

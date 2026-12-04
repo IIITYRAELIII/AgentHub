@@ -13,6 +13,9 @@ import {
 import { REMOTE_CONTROL_WAKE_PROTOCOL } from "../../../src/interfaces/web/remote-control-wake-channel.mjs";
 import { CommandTraceService } from "../../../src/application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
+import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { DesktopTaskBoardController } from "../../../src/interfaces/desktop/desktop-task-board-controller.mjs";
 
 function attachmentChunkTransport(body, {
   contentType = "application/octet-stream",
@@ -20,13 +23,14 @@ function attachmentChunkTransport(body, {
   id,
   name = "attachment.bin",
   reorder = false,
+  resume = true,
 } = {}) {
   const chunks = Array.from({ length: Math.ceil(body.length / (16 * 1024)) }, (_, index) => {
     const value = body.subarray(index * 16 * 1024, Math.min(body.length, (index + 1) * 16 * 1024));
     return { index, size: value.length, hash: createHash("sha256").update(value).digest("hex"), value };
   });
   const hash = hashOverride || createHash("sha256").update(body).digest("hex");
-  return ({ mode, index }) => {
+  return ({ mode, index, offset = 0 }) => {
     if (mode === "manifest") {
       const descriptors = chunks.map(({ value: _value, ...descriptor }) => descriptor);
       return Response.json({
@@ -44,11 +48,13 @@ function attachmentChunkTransport(body, {
       });
     }
     const chunk = chunks[index];
-    return new Response(chunk?.value ?? "missing", {
-      status: chunk ? 200 : 404,
+    const start = resume ? offset : 0;
+    return new Response(chunk?.value.subarray(start) ?? "missing", {
+      status: chunk ? (start ? 206 : 200) : 404,
       headers: chunk ? {
         "Content-Type": "application/octet-stream",
-        "Content-Length": String(chunk.size),
+        "Content-Length": String(chunk.size - start),
+        ...(start ? { "Content-Range": `bytes ${start}-${chunk.size - 1}/${chunk.size}` } : {}),
         "X-Agent-Hub-Attachment-Protocol": "agent-hub-attachment-chunks-v1",
         "X-Agent-Hub-Attachment-Id": id,
         "X-Agent-Hub-Attachment-Hash": hash,
@@ -59,6 +65,137 @@ function attachmentChunkTransport(body, {
     });
   };
 }
+
+test("DashBot resumes three images from the same command and acknowledges intake while triage is busy", async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub644-dashbot-"));
+  const secretFile = path.join(directory, "secret");
+  await writeFile(secretFile, "s".repeat(64));
+  const ids = [
+    "018f6c86-3f34-7a31-8f27-16f5b96cca01",
+    "018f6c86-3f34-7a31-8f27-16f5b96cca02",
+    "018f6c86-3f34-7a31-8f27-16f5b96cca03",
+  ];
+  const command = {
+    id: "018f6c86-3f34-7a31-8f27-16f5b96ccb01", userId: "42", action: "board-task-ingest",
+    params: { text: "--- Сообщение 1 · Вы ---\nПроверить синтетическую пачку", sourceKey: "shared-dashboard:644",
+      sourceDetails: { bundleId: "synthetic-644" }, attachments: ids.map(id => `remote-attachment:${id}`) },
+  };
+  const signature = Buffer.from("89504e470d0a1a0a", "hex");
+  const bodies = ids.map((_, i) => Buffer.concat([signature, Buffer.alloc((18 + i) * 16 * 1024, i + 1)]));
+  const transports = ids.map((id, i) => attachmentChunkTransport(bodies[i], { id, name: `image-${i}.png`, contentType: "image/png" }));
+  const store = new TaskBoardStore({ databaseFile: path.join(directory, "journal.sqlite") });
+  const workspace = { id: "numbered-workspace", name: "Numbered Workspace", settings: { taskPrefix: "QA" } };
+  const workspaceCatalog = {
+    hierarchy: () => [workspace],
+    workspace: id => id === workspace.id ? workspace : null,
+  };
+  const triage = Promise.withResolvers();
+  const classifyCalls = [];
+  const taskBoard = new TaskBoardService({ store, workspaceCatalog, classify: async input => {
+    classifyCalls.push(input.commandId);
+    assert.deepEqual(input.workspaces, [{ id: workspace.id, name: workspace.name }]);
+    await triage.promise;
+    return { title: "Синтетическая пачка", correctedText: "Синтетическая пачка", category: "task",
+      workspaceId: workspace.id, confidence: 1 };
+  } });
+  const controller = new DesktopTaskBoardController({
+    taskBoard, workspaceCatalog, taskLauncher: {}, snapshot: () => ({}),
+  });
+  const chunkPulls = [], results = [], traces = [];
+  let polls = 0, bytes = 0, firstAttemptMs = null;
+  const client = new SharedDashboardBotClient({
+    publicUrl: "https://hub.example.com", hubId: "018f6c86-3f34-7a31-8f27-16f5b96ccc01", secretFile,
+    attachmentDirectory: path.join(directory, "attachments"),
+    recordCommandTrace: span => traces.push(span),
+    handler: ({ params, context }) => controller.ingest(params, context),
+    fetchImpl: async (url, init) => {
+      const request = JSON.parse(init.body);
+      if (url.endsWith("/pull") && !url.endsWith("/attachment/pull")) {
+        polls++;
+        return Response.json({ commands: [command] });
+      }
+      if (url.endsWith("/result")) {
+        assert.equal(request.ok, true, request.error);
+        results.push(request);
+        return Response.json({}, { status: results.length === 1 ? 503 : 200 });
+      }
+      assert.equal(request.commandId, command.id);
+      const slot = ids.indexOf(request.id);
+      const response = transports[slot](request);
+      if (request.mode !== "chunk") return response;
+      const sample = { slot, index: request.index, offset: request.offset ?? 0, complete: false };
+      chunkPulls.push(sample);
+      if (polls === 1 && request.index === 0 && slot === 1) {
+        throw Object.assign(new Error("synthetic headers reset"), { code: "ECONNRESET" });
+      }
+      if (polls === 1 && request.index === 0 && slot === 0 && sample.offset === 0) {
+        const partial = bodies[0].subarray(0, 8192);
+        bytes += partial.length;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(partial);
+            setTimeout(() => controller.error(Object.assign(new Error("synthetic body reset"), { code: "ECONNRESET" })), 10);
+          },
+        });
+        return new Response(stream, { status: 200, headers: response.headers });
+      }
+      sample.complete = true;
+      bytes += Number(response.headers.get("Content-Length"));
+      return response;
+    },
+  });
+  try {
+    const started = performance.now();
+    await assert.rejects(client.poll(), /retried/u);
+    firstAttemptMs = performance.now() - started;
+    assert.equal(store.list().length, 0);
+    assert.equal(results.length, 0);
+    const alreadyNumbered = await taskBoard.create({ text: "Existing Task", workspaceId: workspace.id });
+    assert.equal(alreadyNumbered.taskNumber, "QA-1");
+    await assert.rejects(client.poll(), /HTTP 503/u);
+    const bytesBeforeRetry = bytes;
+    assert.equal(await client.poll(), 1);
+    const task = store.list().find(candidate => candidate.id !== alreadyNumbered.id);
+    context.diagnostic(JSON.stringify({ commandId: command.id, polls, chunkRequests: chunkPulls.length, bytes,
+      batchBytes: bodies.reduce((total, body) => total + body.length, 0), firstAttemptMs: Math.round(firstAttemptMs),
+      totalMs: Math.round(performance.now() - started) }));
+    assert.equal(bytes, bytesBeforeRetry, "a late ACK does not download the three verified images again");
+    assert.equal(store.list().length, 2);
+    assert.deepEqual(results.map(result => [result.id, result.ok, result.result.taskId]), [
+      [command.id, true, task.id], [command.id, true, task.id],
+    ]);
+    assert.ok(chunkPulls.some(sample => sample.slot === 0 && sample.index === 0 && sample.offset === 8192));
+    const delivered = chunkPulls.filter(sample => sample.complete).map(sample => `${sample.slot}:${sample.index}`);
+    assert.equal(new Set(delivered).size, delivered.length, "verified chunks are never requested twice");
+    assert.equal(bytes, bodies.reduce((total, body) => total + body.length, 0));
+    assert.deepEqual(await Promise.all(store.task(task.id).sourceDetails.attachments.map(file => readFile(file))), bodies);
+    assert.ok(traces.some(span => span.commandId === command.id && span.stage === "dashboard-result" && span.outcome === "succeeded"));
+    assert.equal(task.bucket, "backlog");
+    assert.equal(task.taskNumber, "");
+    assert.notEqual(taskBoard.task(task.id).triageStatus, "completed");
+    triage.resolve();
+    await taskBoard.waitForTriage();
+    const placed = taskBoard.task(task.id);
+    assert.equal(placed.bucket, "workspace");
+    assert.equal(placed.workspaceId, workspace.id);
+    assert.equal(placed.taskNumber, "QA-2");
+
+    assert.equal(await client.poll(), 1);
+    await taskBoard.waitForTriage();
+    assert.equal(results.at(-1).result.taskId, task.id);
+    assert.equal(store.list().length, 2);
+    assert.deepEqual(classifyCalls, [command.id]);
+    assert.equal(taskBoard.task(task.id).taskNumber, "QA-2");
+    assert.equal(taskBoard.task(alreadyNumbered.id).taskNumber, "QA-1");
+    assert.equal((await taskBoard.create({ text: "Next Task", workspaceId: workspace.id })).taskNumber, "QA-3");
+  } finally {
+    triage.resolve();
+    await taskBoard.waitForTriage();
+    await client.close();
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("shared Dashboard bot signs requests, dispatches a Task, and reports its result", async (context) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-shared-bot-"));
@@ -323,6 +460,48 @@ test("shared Dashboard bot preserves retry guidance from a capacity response", a
     assert.equal(error.retryAfterMs, 60_000);
     return true;
   });
+});
+
+test("DashBot keeps the longest server cooldown across chunks, attachments and commands", async (context) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub644-retry-after-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const secretFile = path.join(directory, "secret");
+  await writeFile(secretFile, "s".repeat(64));
+  const first = "018f6c86-3f34-7a31-8f27-16f5b96cca01";
+  const second = "018f6c86-3f34-7a31-8f27-16f5b96cca02";
+  const third = "018f6c86-3f34-7a31-8f27-16f5b96cca03";
+  const transport = attachmentChunkTransport(Buffer.alloc(32 * 1024, 17), { id: first });
+  const command = (suffix, attachments) => ({
+    id: `018f6c86-3f34-7a31-8f27-16f5b96ccb0${suffix}`, userId: "42", action: "board-task-ingest",
+    params: { text: "Synthetic only", sourceKey: `shared-dashboard:${suffix}`,
+      attachments: attachments.map(id => `remote-attachment:${id}`) },
+  });
+  let commands;
+  const client = new SharedDashboardBotClient({
+    publicUrl: "https://hub.example.test", hubId: "018f6c86-3f34-7a31-8f27-16f5b96ccc01", secretFile,
+    attachmentDirectory: path.join(directory, "attachments"),
+    handler: () => assert.fail("a failed attachment cannot be acknowledged"),
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/dashboard-bot/pull")) return Response.json({ commands });
+      assert.ok(url.endsWith("/attachment/pull"), url);
+      const request = JSON.parse(init.body);
+      if (request.id === first && request.mode === "manifest") return transport(request);
+      if (request.id === first && request.index === 0) {
+        throw Object.assign(new Error("synthetic transport timeout"), { name: "TimeoutError" });
+      }
+      const cooldown = request.id === first ? 60 : request.id === second ? 90 : 120;
+      return Response.json({}, { status: 503, headers: { "Retry-After": String(cooldown) } });
+    },
+  });
+  context.after(() => client.close());
+  for (const [selection, expectedMs] of [
+    [[command("1", [first])], 60_000],
+    [[command("1", [first, second])], 90_000],
+    [[command("1", [first, second]), command("2", [third])], 120_000],
+  ]) {
+    commands = selection;
+    await assert.rejects(client.poll(), { status: 503, retryAfterMs: expectedMs });
+  }
 });
 
 test("shared Dashboard bot uses immediate drain and waits on the wake channel", async (context) => {
@@ -716,7 +895,7 @@ test("shared Dashboard bot downloads bundle attachments concurrently and preserv
   } finally {
     clearTimeout(concurrencyTimer);
   }
-  assert.deepEqual(started, attachmentIds);
+  assert.deepEqual(started.toSorted(), attachmentIds.toSorted());
   releaseSecond();
   await Promise.resolve();
   assert.equal(handled.length, 0);
@@ -1088,7 +1267,9 @@ for (const phase of ["headers", "body"]) {
       id: "018f6c86-3f34-7a31-8f27-16f5b96ccea3", userId: "private-user-id", action: "board-task-ingest",
       params: { text: "private-message-text", sourceKey: "shared-dashboard:123", attachments: [`remote-attachment:${attachmentId}`] },
     };
-    const transport = attachmentChunkTransport(Buffer.from("private-file-bytes"), { id: attachmentId, name: "private-file.bin" });
+    const transport = attachmentChunkTransport(Buffer.from("private-file-bytes"), {
+      id: attachmentId, name: "private-file.bin", resume: false,
+    });
     let stalled = true;
     let handled = 0;
     let results = 0;
@@ -1148,7 +1329,7 @@ for (const phase of ["headers", "body"]) {
         assert.equal(diagnostic.commandId, command.id);
         assert.equal(diagnostic.attachmentId, attachmentId);
         assert.deepEqual(Object.keys(diagnostic).sort(), [
-          "commandId", "attachmentId", "mode", "page", "index", "phase", "headersMs", "bodyMs",
+          "commandId", "attachmentId", "mode", "page", "index", "offset", "phase", "headersMs", "bodyMs",
           "status", "bytes", "activeAtStart", "elapsedMs", "activeAtFailure", "causeCode",
         ].sort());
         for (const privateValue of [secret, publicUrl, command.userId, command.params.text, "private-file.bin", "private-file-bytes"]) {

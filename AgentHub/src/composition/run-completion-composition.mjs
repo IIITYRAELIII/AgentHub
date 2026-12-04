@@ -16,6 +16,7 @@ function setBoundedMapValue(map, key, value, limit) {
 
 export function createRunCompletionComposition({
   config,
+  isBackgroundThread,
   lookupInterstreamOrigin,
   taskRuns,
   currentTarget,
@@ -114,6 +115,7 @@ export function createRunCompletionComposition({
     messageCommands: runtimeStateStore,
     readTerminalTelemetry: (identity) => providerTurnTelemetryStore?.terminalEvidence(identity),
     commandTrace,
+    isBackgroundThread,
   });
 
   const turnEndDelivery = new TurnEndDeliveryService({
@@ -138,6 +140,7 @@ export function createRunCompletionComposition({
     },
     saveState,
     commandTrace,
+    isBackgroundThread,
   });
 
   const codexRunFinalizer = new CodexRunFinalizer({

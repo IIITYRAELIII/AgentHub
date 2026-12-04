@@ -12,7 +12,7 @@ import { ClaudeEventService } from "../providers/claude/claude-event-service.mjs
 import { isContextCompactionItem } from "../providers/codex/context-compaction-tracker.mjs";
 import { CodexEventService } from "../providers/codex/codex-event-service.mjs";
 import { CodexHubMcpBridgeRecovery } from "../providers/codex/codex-hub-mcp-bridge-recovery.mjs";
-import { discoverCodexRollouts } from "../providers/codex/codex-turn-usage.mjs";
+import { discoverCodexRollouts, readCodexRolloutSession } from "../providers/codex/codex-turn-usage.mjs";
 import { resolveHubDeveloperInstructions } from "./hub-developer-instructions-composition.mjs";
 import {
   completeCodexLiveItem,
@@ -122,6 +122,8 @@ export function createProviderOperationComposition({
     initialize: initializeCodex,
     sendRpc,
     discoverLocalTasks: discoverCodexRollouts,
+    backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility(),
+    readRolloutSession: readCodexRolloutSession,
     logWarn: (...args) => console.warn(...args),
     selection: selectionStore,
     bindCreatedThread,
