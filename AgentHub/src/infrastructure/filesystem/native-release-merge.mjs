@@ -1905,6 +1905,10 @@ export async function mergeSelectedResults({
     if ((!devStorage && !releaseStorage) || typeof provisionNativeObjects !== "function") {
       throw failure("Native object storage authority differs from capture");
     }
+    const originalProvisioning = devStorage && state?.version === 1 && state.provisioningObjects === true
+      && !Object.hasOwn(state, "objectStorage") && state.next === 0 && state.head === baseCommit
+      && Array.isArray(state.merges) && state.merges.length === 0 && state.conflict === null && !state.merging
+      ? JSON.stringify(state) : null;
     if (!state) {
       state = { version: 1, identity, next: 0, head: baseCommit, merges: [], conflict: null, provisioningObjects: true,
         ...(ownsTaskMerge(identity) ? { keepTaskChangelog: true } : {}),
@@ -1914,7 +1918,15 @@ export async function mergeSelectedResults({
     if (state.provisioningObjects) {
       assertCurrentInputs();
       state.objectStorage = await provisionNativeObjects({ repository, sourceRoot,
-        inputs: [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])], identityHash });
+        inputs: [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])], identityHash,
+        ...(devStorage && { recordCheckoutCustody: true }),
+        ...(originalProvisioning && { assertOriginalProvisioning: async () => {
+          assertCurrentInputs();
+          if (JSON.stringify(await readJson(stateFile)) !== originalProvisioning) {
+            throw failure("Original native object provisioning journal changed", "RELEASE_NATIVE_CHECKOUT_CHANGED");
+          }
+        } }),
+      });
       assertCurrentInputs();
       const inputs = [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])];
       if (!await hasExactGitCommitObjects((args, options) => gitAt(repository, args, options), inputs)) {

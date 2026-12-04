@@ -4,7 +4,10 @@ import { randomBytes, createHash } from "node:crypto";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as releaseWriter, setTimeout as wait } from "node:timers/promises";
+import { taskGitIdentityHash } from "../../../src/domain/task-git-reference.mjs";
 import { OwnedNativeObjectStore, nativeObjectStorageDescriptor, ownedPackIndexContains } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
 import { mergeSelectedResults } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
@@ -248,7 +251,288 @@ test("lost completed consumer reply recovers same SQLite original without anothe
   for (const file of before) assert.deepEqual(after.get(file.path), file);
   const final = JSON.parse(await readFile(path.join(f.root, "one/merge.json"), "utf8"));
   const row = f.store.getReadonly(final.objectStorage.operationId);
-  assert.equal(row.status, "succeeded"); assert.equal(row.revision, 2);
+  assert.equal(row.status, "succeeded"); assert.equal(row.revision, process.platform === "win32" ? 3 : 2);
+});
+
+for (const scenario of ["fresh checkout", "torn plan staging", "lost reply after plan publication",
+  "unproved legacy checkout", "replaced checkout", "repacked pool",
+  "foreign index", "late pack replacement", "lost cancellation write"]) {
+  test("linked native consumer SQLite cancellation: " + scenario, { skip: process.platform !== "win32" }, async t => {
+    let repository, blocker, lockAttempts = 0;
+    const f = await fixture(t, { async gitAt(cwd, args, options) {
+      const output = await gitAt(cwd, args, options);
+      if (cwd === repository && args.includes("fsck") && lockAttempts === 0) {
+        blocker = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+        blocker.exec("BEGIN IMMEDIATE");
+        lockAttempts += 1;
+      }
+      return output;
+    } });
+    repository = path.join(f.root, "one", "repository");
+    const journalFile = path.join(path.dirname(repository), "merge.json");
+    try {
+      await assert.rejects(compose(f, "one"), /database is locked/u);
+    } finally {
+      blocker?.exec("ROLLBACK");
+      blocker?.close();
+    }
+    const journal = JSON.parse(await readFile(journalFile, "utf8"));
+    const operationId = "native-object-consumer:" + taskGitIdentityHash(journal.identity);
+    const original = f.store.getReadonly(operationId);
+    const importId = original.metadata.objectStorage.importOperationId;
+    assert.equal(journal.provisioningObjects, true);
+    assert.equal(original.status, "running");
+    assert.equal(original.phase, "consumer-checkout-owned");
+    assert.equal(original.revision, 2);
+    assert.ok(original.metadata.checkoutCustody[".git"]);
+    assert.equal(original.metadata.physicalGit, undefined);
+    assert.equal(f.store.getReadonly(importId).status, "succeeded");
+    const head = await gitAt(f.source, ["rev-parse", "HEAD"]);
+    const refs = await gitAt(f.source, ["show-ref"]);
+    const before = await objectFiles(path.join(repository, ".git", "objects"));
+    const originalGit = await lstat(path.join(repository, ".git"), { bigint: true });
+    assert.ok(before.length > 0);
+    t.diagnostic(JSON.stringify({ consumer: original.status, revision: original.revision,
+      import: "succeeded", objectStorage: journal.objectStorage ?? null, linkedFiles: before.length }));
+
+    if (scenario === "unproved legacy checkout") {
+      const legacy = { ...original, status: "requested", phase: "requested", revision: 1,
+        metadata: { objectStorage: original.metadata.objectStorage } };
+      const fixtureDatabase = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+      try {
+        fixtureDatabase.prepare("UPDATE maintenance_operations SET status = ?, revision = ?, operation_json = ? WHERE operation_id = ?")
+          .run("requested", 1, JSON.stringify(legacy), operationId);
+      } finally { fixtureDatabase.close(); }
+      await assert.rejects(compose(f, "one"), /missing original checkout custody/u);
+      assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), before);
+      assert.equal((await lstat(path.join(repository, ".git"), { bigint: true })).ino, originalGit.ino);
+      assert.equal(f.store.getReadonly(operationId).revision, 1);
+      return;
+    }
+    if (scenario === "torn plan staging") {
+      const inventory = await inventoryNativeCapture(repository, { allowSharedObjects: true });
+      const sha256 = createHash("sha256").update(JSON.stringify(inventory)).digest("hex");
+      const directory = path.join(path.dirname(repository), "consumer-cancel-" + sha256 + ".plan");
+      const staging = directory + ".stage-00000000-0000-4000-8000-000000000001";
+      await mkdir(staging);
+      await writeFile(path.join(staging, "plan.json"), "");
+    }
+    if (scenario === "lost reply after plan publication") {
+      const transition = f.store.transition.bind(f.store);
+      f.store.transition = (id, patch, options) => {
+        if (patch.phase === "consumer-cancelling-before-checkpoint") {
+          f.store.transition = transition;
+          throw Error("fixture interrupted after publishing the cancellation plan");
+        }
+        return transition(id, patch, options);
+      };
+      await assert.rejects(compose(f, "one"), /fixture interrupted after publishing/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), before);
+      const names = (await readdir(path.dirname(repository))).filter(name => name.startsWith("consumer-cancel-"));
+      assert.equal(names.length, 1);
+      assert.match(names[0], /^consumer-cancel-[a-f0-9]{64}\.plan$/u);
+      const plan = path.join(path.dirname(repository), names[0], "plan.json");
+      assert.equal((await lstat(plan, { bigint: true })).nlink, 1n);
+      const sha256 = createHash("sha256").update(await readFile(plan)).digest("hex");
+      assert.equal(names[0], "consumer-cancel-" + sha256 + ".plan");
+      const alias = path.join(f.root, "unexpected-plan-alias");
+      await link(plan, alias);
+      await assert.rejects(compose(f, "one"), /cancellation plan must have one link/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      await rm(alias);
+    }
+    if (scenario === "replaced checkout") {
+      const saved = path.join(f.root, "retained-original");
+      await rename(repository, saved);
+      for (const dir of [".git/refs/heads", ".git/refs/tags", ".git/objects/info", ".git/objects/pack"]) {
+        await mkdir(path.join(repository, dir), { recursive: true });
+      }
+      for (const entry of before) {
+        const relative = path.join(".git", "objects", entry.name);
+        await link(path.join(saved, relative), path.join(repository, relative));
+      }
+      for (const file of ["HEAD", "config"]) {
+        await writeFile(path.join(repository, ".git", file), await readFile(path.join(saved, ".git", file)));
+      }
+      await assert.rejects(compose(f, "one"), /original checkout directory was replaced/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      assert.ok((await lstat(repository)).isDirectory());
+      assert.ok((await lstat(saved)).isDirectory());
+      return;
+    }
+    if (scenario === "repacked pool") {
+      // Keep an independent historical consumer after the original pool names go away.
+      const peer = path.join(f.root, "peer");
+      await f.objects.provision({ repository: peer, sourceRoot: f.source,
+        inputs: [f.base, f.result], identityHash: "e".repeat(64) });
+      const extra = await gitAt(f.objects.repository, ["hash-object", "-w", "--stdin"], { input: "extra retained blob" });
+      await gitAt(f.objects.repository, ["update-ref", "refs/agent-hub/extra-fixture", extra]);
+      await gitAt(f.objects.repository, ["gc", "--prune=now"]);
+      const afterGc = await objectFiles(path.join(f.objects.repository, "objects"));
+      assert.ok(before.every(file => !afterGc.some(alias => alias.ino === file.ino)));
+      assert.equal(await gitAt(peer, ["show", f.result + ":change.txt"]), "selected result");
+    }
+    if (scenario === "foreign index") {
+      const index = path.join(repository, ".git", "index");
+      await writeFile(index, "foreign index");
+      await assert.rejects(compose(f, "one"), /checkout layout changed/u);
+      assert.equal(await readFile(index, "utf8"), "foreign index");
+      assert.equal(f.store.getReadonly(operationId).revision, 2);
+      return;
+    }
+    if (scenario === "late pack replacement") {
+      const pack = path.join(repository, ".git", "objects", "pack");
+      const displaced = path.join(f.root, "retained-pack");
+      f.objects.afterCheckpoint = async phase => {
+        if (phase === "consumer-cancelling-before-checkpoint") {
+          await rename(pack, displaced);
+          await mkdir(pack);
+          for (const name of await readdir(displaced)) await link(path.join(displaced, name), path.join(pack, name));
+        }
+      };
+      await assert.rejects(compose(f, "one"), /native|identity|changed/u);
+      assert.equal(f.store.getReadonly(operationId).phase, "consumer-cancelling-before-checkpoint");
+      assert.notEqual((await lstat(pack, { bigint: true })).ino, (await lstat(displaced, { bigint: true })).ino);
+      assert.deepEqual(await readdir(pack), await readdir(displaced));
+      return;
+    }
+
+    if (scenario === "lost cancellation write") {
+      const transition = f.store.transition.bind(f.store);
+      f.store.transition = (id, patch, options) => {
+        if (patch.phase === "consumer-cancelled-before-checkpoint") {
+          f.store.transition = transition;
+          throw Error("fixture cancellation write interrupted");
+        }
+        return transition(id, patch, options);
+      };
+      await assert.rejects(compose(f, "one"), /fixture cancellation write interrupted/u);
+      await assert.rejects(lstat(repository), { code: "ENOENT" });
+      assert.equal(f.store.getReadonly(operationId).phase, "consumer-cancelling-before-checkpoint");
+    }
+
+    const result = await compose(f, "one");
+    const recovered = JSON.parse(await readFile(journalFile, "utf8"));
+    assert.equal(result.tree, await gitAt(f.source, ["rev-parse", f.result + "^{tree}"]));
+    assert.notEqual(recovered.objectStorage.operationId, operationId);
+    assert.equal(recovered.objectStorage.importOperationId, importId);
+    const cancelled = f.store.getReadonly(operationId), retry = f.store.getReadonly(recovered.objectStorage.operationId);
+    assert.equal(cancelled.status, "failed");
+    assert.equal(cancelled.outcome, "cancelled-before-linked");
+    assert.equal(retry.status, "succeeded");
+    assert.equal(retry.metadata.previousCancelledConsumer, operationId);
+    assert.notEqual((await lstat(path.join(repository, ".git"), { bigint: true })).ino, originalGit.ino);
+    const preserved = new Map((await objectFiles(path.join(repository, ".git", "objects"))).map(file => [file.name, file]));
+    if (scenario !== "repacked pool") {
+      for (const file of before) assert.deepEqual(preserved.get(file.name), file);
+    }
+    assert.equal(await gitAt(f.objects.repository, ["show", f.result + ":change.txt"]), "selected result");
+    assert.equal((await compose(f, "one")).head, result.head);
+    assert.deepEqual(f.store.getReadonly(operationId), cancelled);
+    assert.equal(await gitAt(f.source, ["rev-parse", "HEAD"]), head);
+    assert.equal(await gitAt(f.source, ["show-ref"]), refs);
+  });
+}
+
+test("native consumer uses the recorded checkout for the first object link", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const repository = path.join(f.root, "one", "repository");
+  const displaced = path.join(f.root, "retained-original");
+  let bound;
+  f.objects.afterCheckpoint = async (phase, row) => {
+    if (phase !== "consumer-checkout-owned") return;
+    bound = row;
+    await rename(repository, displaced);
+    for (const dir of [".git/refs/heads", ".git/refs/tags", ".git/objects/info", ".git/objects/pack"]) {
+      await mkdir(path.join(repository, dir), { recursive: true });
+    }
+    for (const file of ["HEAD", "config"]) {
+      await writeFile(path.join(repository, ".git", file), await readFile(path.join(displaced, ".git", file)));
+    }
+  };
+  await assert.rejects(compose(f, "one"), /changed before completion|checkout directory was replaced/u);
+  assert.ok(bound);
+  assert.deepEqual(f.store.getReadonly(bound.operationId), bound);
+  assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), []);
+  assert.deepEqual(await objectFiles(path.join(displaced, ".git", "objects")), []);
+  assert.notEqual((await lstat(repository, { bigint: true })).ino, (await lstat(displaced, { bigint: true })).ino);
+});
+
+test("native consumer linked checkpoint rechecks recorded Git directories", { skip: process.platform !== "win32" }, async t => {
+  let repository, displaced, bound;
+  const f = await fixture(t, { async gitAt(cwd, args, options) {
+    const output = await gitAt(cwd, args, options);
+    if (cwd === repository && args.includes("--connectivity-only")) {
+      const tags = path.join(repository, ".git", "refs", "tags");
+      await rename(tags, displaced);
+      await mkdir(tags);
+    }
+    return output;
+  }, async afterCheckpoint(phase, row) {
+    if (phase === "consumer-checkout-owned") bound = row;
+  } });
+  repository = path.join(f.root, "one", "repository");
+  displaced = path.join(f.root, "retained-tags");
+  await assert.rejects(compose(f, "one"), /changed before completion/u);
+  assert.ok(bound);
+  assert.deepEqual(f.store.getReadonly(bound.operationId), bound);
+  assert.equal(String((await lstat(displaced, { bigint: true })).ino), bound.metadata.checkoutCustody[".git/refs/tags"].ino);
+  assert.ok((await objectFiles(path.join(repository, ".git", "objects"))).length > 0);
+});
+
+test("an interrupted original checkout can be cancelled before any object links", {
+  skip: process.platform !== "win32",
+}, async t => {
+  let stopped = false;
+  const f = await fixture(t, { afterCheckpoint: async phase => {
+    if (phase === "consumer-checkout-owned" && !stopped) {
+      stopped = true;
+      throw Error("fixture checkout allocated");
+    }
+  } });
+  await assert.rejects(compose(f, "one"), /fixture checkout allocated/u);
+  const root = path.join(f.root, "one");
+  const journal = JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
+  const id = "native-object-consumer:" + taskGitIdentityHash(journal.identity);
+  assert.deepEqual(await objectFiles(path.join(root, "repository", ".git", "objects")), []);
+  const result = await compose(f, "one");
+  assert.equal(result.tree, await gitAt(f.source, ["rev-parse", f.result + "^{tree}"]));
+  assert.equal(f.store.getReadonly(id).outcome, "cancelled-before-linked");
+});
+
+test("a brief SQLite contention retries even when the first link proof was slow", async t => {
+  const f = await fixture(t);
+  const queue = f.store.runRestartMutation.bind(f.store);
+  const transition = f.store.transition.bind(f.store);
+  let armed = false, attempts = 0, release;
+  f.store.runRestartMutation = (operation, options) => queue(async () => {
+    if (armed && attempts === 0) await wait(75);
+    return operation();
+  }, { ...options, timeoutMs: 40 });
+  f.store.transition = (id, patch, options) => {
+    if (patch.phase === "linked") {
+      attempts += 1;
+      if (attempts === 1) {
+        const writer = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+        writer.exec("BEGIN IMMEDIATE");
+        release = releaseWriter().then(() => { writer.exec("ROLLBACK"); writer.close(); });
+      }
+    }
+    return transition(id, patch, options);
+  };
+  const realGitAt = f.objects.gitAt;
+  f.objects.gitAt = async (cwd, args, options) => {
+    const result = await realGitAt(cwd, args, options);
+    if (path.basename(cwd) === "repository" && args.includes("fsck")) armed = true;
+    return result;
+  };
+  try {
+    await compose(f, "one");
+  } finally {
+    await release;
+  }
+  assert.equal(attempts, 2);
 });
 
 test("a later distinct selection imports only missing objects and preserves the first live consumer", async t => {

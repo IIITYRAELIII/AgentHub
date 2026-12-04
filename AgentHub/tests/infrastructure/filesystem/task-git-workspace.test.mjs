@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { access, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -18,7 +19,8 @@ import {
 } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { prepareTaskWorktreeDependencies } from "../../../src/infrastructure/filesystem/task-worktree-dependencies.mjs";
 import { canonicalPath } from "../../../src/infrastructure/filesystem/config.mjs";
-import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { taskGitIdentityHash, taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { interstreamAuditContentHash } from "../../../src/domain/interstream-message.mjs";
 import { unprovenProcessTaskGit } from "../../helpers/task-git-unproven-process.mjs";
 
@@ -381,6 +383,74 @@ test("ordinary Test integrates the final Task commit after two Git merges", asyn
   assert.equal(await readFile(path.join(dev.projectRoot, "first.txt"), "utf8"), "first.txt");
   assert.equal(await readFile(path.join(dev.projectRoot, "second.txt"), "utf8"), "second.txt");
   await git(root, "merge-base", "--is-ancestor", head, "dev");
+});
+
+test("ordinary Integrate retries the exact SHA after cancelling its unfinished Git consumer", {
+  skip: process.platform !== "win32", timeout: 180_000,
+}, async t => {
+  const root = await repository(t);
+  const dataDir = path.join(root, "..", path.basename(root) + "-consumer");
+  t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 3 }));
+  const store = new MaintenanceOperationStore({ dataDir });
+  let blocked, consumerRoot;
+  const owner = new TaskGitWorkspaceService({ dataDir, async runCommand(args, options) {
+    const result = await runTaskGitCommand(args, options);
+    if (!consumerRoot && path.basename(options.cwd) === "repository" && args.includes("fsck")
+        && args.includes("--connectivity-only")) {
+      consumerRoot = options.cwd;
+      blocked = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+      blocked.exec("BEGIN IMMEDIATE");
+    }
+    return result;
+  } });
+  const task = await owner.prepare({ taskId: "66566566-5665-4665-8665-665665665665", taskNumber: "HUB-665", projectRoot: root });
+  const base = await git(root, "rev-parse", "main");
+  // Repository attributes require the normal detached owner.
+  await writeFile(path.join(root, ".git", "info", "attributes"), "*.txt text\n");
+  await writeFile(path.join(task.projectRoot, "selected.txt"), "selected exact native result\n");
+  await git(task.projectRoot, "add", "selected.txt");
+  await git(task.projectRoot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "selection");
+  const selected = await git(task.projectRoot, "rev-parse", "HEAD");
+  const originalOperationId = "fixture-native-consumer-original";
+  const retryOperationId = "fixture-native-consumer-retry";
+  const integrate = operationId => owner.withTaskLock(task.taskId, lease => owner.withOrdinaryTestRepository({
+    taskId: task.taskId, projectRoot: task.projectRoot, operationId, lease,
+  }, async (owned, merge) => {
+    const result = await merge();
+    await owner.withNativeIntegrationTerminalOwned(result.snapshot, { operationId, lease: owned }, () => {});
+    return result;
+  }));
+  try {
+    await assert.rejects(integrate(originalOperationId), /database is locked/u);
+  } finally {
+    blocked?.exec("ROLLBACK");
+    blocked?.close();
+  }
+  assert.ok(consumerRoot);
+  assert.equal(await git(root, "rev-parse", "dev"), base);
+  const devBefore = await git(root, "reflog", "show", "--format=%H", "dev");
+  const journal = path.join(consumerRoot, "..", "merge.json");
+  const saved = JSON.parse(await readFile(journal, "utf8"));
+  const operation = "native-object-consumer:" + taskGitIdentityHash(saved.identity);
+  const original = store.getReadonly(operation);
+  const originalGit = await lstat(path.join(consumerRoot, ".git"), { bigint: true });
+  assert.equal(saved.provisioningObjects, true);
+  assert.equal(original.status, "running");
+  assert.equal(original.phase, "consumer-checkout-owned");
+  const result = await integrate(retryOperationId);
+  assert.equal(result.snapshot.headCommit, selected);
+  assert.equal(result.integration.integrated, true);
+  assert.equal(result.integration.nativeOperationId, retryOperationId);
+  assert.equal(await git(root, "rev-parse", "dev"), result.integration.dev.headCommit);
+  assert.equal(await git(root, "reflog", "show", "--format=%H", "dev"), result.integration.dev.headCommit + "\n" + devBefore);
+  assert.equal(await git(root, "rev-parse", "main"), base);
+  await git(root, "merge-base", "--is-ancestor", selected, "dev");
+  const recovered = JSON.parse(await readFile(journal, "utf8"));
+  assert.notEqual(recovered.objectStorage.operationId, operation);
+  assert.equal(recovered.objectStorage.importOperationId, original.metadata.objectStorage.importOperationId);
+  assert.equal(store.getReadonly(operation).outcome, "cancelled-before-linked");
+  assert.equal(store.getReadonly(recovered.objectStorage.operationId).status, "succeeded");
+  assert.notEqual((await lstat(path.join(consumerRoot, ".git"), { bigint: true })).ino, originalGit.ino);
 });
 
 test("withdrawal removes only its Task and ordinary Test reintegrates its full result", async (context) => {

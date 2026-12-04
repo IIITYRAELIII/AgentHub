@@ -49,6 +49,29 @@ explicit refused provisioning, not acceptance with a different storage policy.
 Unlinking/repacking the store cannot break a consumer: its own links retain data.
 Mutable dependency trees are not implicitly made hardlinks by this policy.
 
+On Windows an ordinary retry can cancel an unfinished consumer before dev
+promotion (HUB-665). The creating invocation reserves the root and .git
+exclusively and persists their physical identities and original Git
+subdirectories before linking objects. Object links and the linked checkpoint
+use those same directory identities. The unchanged initial merge journal
+and exact succeeded import bind this receipt. Present objects must belong to
+that import; historical links after a pool repack also require the complete
+closure and an independent pool copy. A legacy rev1 without recorded physical
+custody stays protected even if its layout and contents match. A cancellation
+plan is published by moving its private staging directory to a content-addressed
+name on Windows after the plan file is written and synced. The move leaves a
+single name for the plan file. The owner persists the cancellation intent before
+the first native deletion.
+The same sealed native boundary checks the plan and owns partial or lost-effect
+readback. Unknown input, extra Git state, held entries or foreign files retain
+the checkout. The cancelled row stays terminal with its original identity.
+Ordinary preparation starts with a new consumer keyed to that cancellation,
+reuses the existing import and creates a new physical Git directory. No Git
+materialization or checkout retirement runs inside the SQLite callback.
+A committed linked checkpoint keeps its fast readback, and terminal workflow
+receipts keep their original outcomes. The linked checkpoint's two-second
+contention budget starts at its first SQLite busy error, after filesystem proof.
+
 ## Complete archive before retirement
 
 The new :repository resource is distinct from the legacy bundle candidate and
