@@ -127,6 +127,74 @@ for (const { withCitation, whileHidden } of [
   });
 }
 
+for (const replaceTurn of [false, true]) {
+  test(`an offscreen final ${replaceTurn ? "cannot paint after its turn is superseded" : "is first measured after scrolling to it"}`, {
+    timeout: 25_000,
+  }, async t => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      const initial = activeSnapshot("viewport-active", "turn-viewport");
+      Object.assign(initial.tasks[0].run, {
+        response: "Partial answer [source](https://exam", responsePhase: "final_answer", responseItemId: "answer-viewport",
+      });
+      const history = structuredClone(finalHistory);
+      history.items[0].id = "previous";
+      history.items[0].messages = [{ role: "agent", itemId: "previous-answer", phase: "final",
+        text: Array.from({ length: 92 }, (_, n) => `Earlier paragraph ${n}`).join("\n\n") }];
+      history.messageTotal = 1;
+      const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, fixtureHistory: history });
+      await page.getByText("Earlier paragraph 0", { exact: true }).waitFor({ state: "attached" });
+      await page.evaluate(() => {
+        window.__finalTraceEvents = [];
+        window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__finalTraceEvents.push(...events));
+      });
+      const scroll = page.locator("[data-chat-scroll]");
+      await scroll.hover();
+      await page.mouse.wheel(0, -9000);
+      await page.waitForFunction(() => document.querySelector("[data-chat-scroll]").scrollTop < 50);
+      const full = "Completed answer. [source](https://example.com/read) End.";
+      const completed = structuredClone(initial);
+      completed.version = "viewport-completed";
+      Object.assign(completed.tasks[0].run, { response: full, responseFinalItemCompleted: true });
+      const showSnapshot = (value) => page.evaluate(next => {
+        window.__agentHubFixture.snapshot = next;
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, value);
+      await showSnapshot(completed);
+      const body = page.locator("[data-chat-live] [data-live-body]");
+      await body.getByRole("link", { name: "source" }).waitFor({ state: "attached" });
+      await page.waitForFunction(() => window.__finalTraceEvents.some(event => event.commandId === "client-turn-viewport"
+        && event.metadata?.action === "terminal-live-final-received"));
+      const geometry = await body.evaluate(node => ({ answerTop: node.getBoundingClientRect().top,
+        viewportBottom: node.closest("[data-chat-scroll]").getBoundingClientRect().bottom }));
+      t.diagnostic(JSON.stringify(geometry));
+      assert.ok(geometry.answerTop > geometry.viewportBottom);
+      await afterPaint(page);
+      const finalPaints = () => page.evaluate(async () => {
+        await window.AgentHubCommandTrace.flush();
+        return window.__finalTraceEvents.filter(event => event.commandId === "client-turn-viewport"
+          && event.metadata?.action === "terminal-live-final-paint" && event.outcome === "succeeded").length;
+      });
+      assert.equal(await finalPaints(), 0, "mounted content below the fold has not painted within the chat viewport");
+      if (replaceTurn) {
+        const next = activeSnapshot("viewport-next", "turn-next");
+        Object.assign(next.tasks[0].run, { response: "Next answer in progress", responseItemId: "answer-next" });
+        await showSnapshot(next);
+        await body.getByText("Next answer in progress").waitFor({ state: "attached" });
+      }
+      await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
+      if (!replaceTurn) {
+        await page.waitForFunction(() => window.__finalTraceEvents.some(event => event.commandId === "client-turn-viewport"
+          && event.metadata?.action === "terminal-live-final-paint" && event.outcome === "succeeded"));
+      }
+      await afterPaint(page);
+      assert.equal(await finalPaints(), replaceTurn ? 0 : 1);
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+}
+
 test("durable exact history absorbs a late active snapshot, while the next real turn remains active", {
   timeout: 30_000,
 }, async () => {
