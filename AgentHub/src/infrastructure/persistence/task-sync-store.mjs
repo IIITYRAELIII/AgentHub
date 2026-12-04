@@ -1579,22 +1579,26 @@ export class LocalTaskSyncStore {
       this.#historyLimit,
     ));
     const turns = this.#database.prepare(`
-      SELECT * FROM (
-        SELECT * FROM task_read_model_turns
-        WHERE provider = ? AND thread_id = ?
-        ORDER BY position DESC
-        LIMIT ?
-      ) ORDER BY position
-    `).all(provider, threadId, safeLimit);
+      SELECT * FROM task_read_model_turns
+      WHERE provider = ? AND thread_id = ?
+      ORDER BY position DESC LIMIT ?
+    `).all(provider, threadId, safeLimit).reverse();
     return this.#hydrateHistoryRows(turns);
   }
 
   #hydrateHistoryRows(turns) {
     if (!turns.length) return [];
-    const identities = turns.map(() => "(?, ?, ?)").join(", ");
-    const messages = this.#database.prepare(`
+    const first = turns[0];
+    const singleThread = turns.every(row => row.provider === first.provider && row.thread_id === first.thread_id);
+    // A fixed primary-key prefix lets SQLite return messages in position order
+    // without copying their text and attachments through a temporary sort.
+    const messages = singleThread ? this.#database.prepare(`
       SELECT * FROM task_read_model_messages
-      WHERE (provider, thread_id, turn_position) IN (${identities})
+      WHERE provider = ? AND thread_id = ? AND turn_position IN (${turns.map(() => "?").join(", ")})
+      ORDER BY turn_position, position
+    `).all(first.provider, first.thread_id, ...turns.map(row => Number(row.position))) : this.#database.prepare(`
+      SELECT * FROM task_read_model_messages
+      WHERE (provider, thread_id, turn_position) IN (${turns.map(() => "(?, ?, ?)").join(", ")})
       ORDER BY provider, thread_id, turn_position, position
     `).all(...turns.flatMap((row) => [row.provider, row.thread_id, Number(row.position)]));
     const messagesByTurn = new Map();
@@ -2971,7 +2975,7 @@ export class LocalTaskSyncStore {
     const normalizedItemId = cleanText(itemId, 200);
     const normalizedRole = cleanText(role, 20);
     const row = this.#database.prepare(`
-      SELECT * FROM task_read_model_turns
+      SELECT * FROM task_read_model_turns INDEXED BY task_read_model_turns_id
       WHERE provider = ? AND thread_id = ? AND id = ?
       ORDER BY position DESC LIMIT 1
     `).get(normalizedProvider, normalizedThreadId, normalizedTurnId);
@@ -3075,9 +3079,9 @@ export class LocalTaskSyncStore {
     const exactTurnId = cleanText(turnId, 200);
     if (!exactProvider || !exactThreadId || !exactTurnId) return null;
     const rows = this.#database.prepare(`
-      SELECT * FROM task_read_model_turns
+      SELECT * FROM task_read_model_turns INDEXED BY task_read_model_turns_id
       WHERE provider = ? AND thread_id = ? AND id = ?
-      LIMIT ?
+      ORDER BY position LIMIT ?
     `).all(exactProvider, exactThreadId, exactTurnId, requireUnique ? 2 : 1);
     return rows.length === 1 ? this.#hydrateHistoryRows(rows)[0] ?? null : null;
   }
