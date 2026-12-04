@@ -521,6 +521,7 @@ export class WorkLogUsageStore {
       return structuredClone(searchWorkLogRecords(this.#ledger.turns, query, {
         ...options,
         workspaceResolver: this.#workspaceResolver(),
+        isBackgroundThread: this.#workspaceCatalogStore?.backgroundVisibility?.().thread,
       }));
     });
   }
@@ -727,18 +728,20 @@ export class WorkLogUsageStore {
     projectRoot = this.#defaultProjectRoot,
     projectionProjectRoots,
     workLogFile,
+    traceCommandId = "",
   }) {
     if (typeof this.#usageSyncStore?.synchronizeTaskTitles === "function"
       && typeof this.#usageSyncStore?.projectJournal === "function" && !this.#beforeProjectionWrite) {
       return this.#usageSyncStore.synchronizeTaskTitles({
         titles, projectRoot, defaultProjectRoot: this.#defaultProjectRoot,
       }, {
+        traceCommandId,
         mutationLock: (mutate) => this.#repository.enqueue(
           () => this.#repository.applyExternalMutation(mutate), { load: false, pointRead: true },
         ),
       }).then(async (result) => {
         if (!result.projectionRequired) return { updated: 0, projected: false, reason: "unchanged" };
-        const projection = await this.project(workLogFile, { projectRoot, projectionProjectRoots });
+        const projection = await this.project(workLogFile, { projectRoot, projectionProjectRoots, traceCommandId });
         return { updated: result.updated, projected: projection.projected };
       });
     }
@@ -794,6 +797,7 @@ export class WorkLogUsageStore {
     return projectWorkLogUsage(text, turns, {
       includeClaudeUsage,
       workspaceResolver: this.#workspaceResolver(),
+      isBackgroundThread: this.#workspaceCatalogStore?.backgroundVisibility?.().thread,
       accountCatalog,
       syncedUsageEvents,
       localDeviceId: this.#usageSyncDeviceId,
@@ -1133,6 +1137,7 @@ export class WorkLogUsageStore {
           imageBackfillVersion,
           localDeviceId: this.#usageSyncDeviceId,
           localDeviceLabel: this.#usageSyncDeviceLabel,
+          dashBotThreadIds: this.#workspaceCatalogStore?.backgroundVisibility?.().threadIds ?? [],
         }, { workspaceResolver: this.#workspaceResolver(), traceCommandId });
         if (!projection.conflict && !projection.projectionDeferred) return projection;
       }

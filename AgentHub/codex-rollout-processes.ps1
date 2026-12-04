@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$probeClock = [System.Diagnostics.Stopwatch]::StartNew()
 
 Add-Type -TypeDefinition @'
 using System;
@@ -73,39 +74,110 @@ public static class AgentHubRestartManager
     [DllImport("rstrtmgr.dll")]
     private static extern int RmEndSession(uint handle);
 
+    public interface IRestartManagerApi
+    {
+        int Start(out uint handle);
+        int Register(uint handle, string fileName);
+        int GetList(uint handle, out uint needed, ref uint count, ProcessInfo[] info, ref uint reasons);
+        int End(uint handle);
+    }
+
+    private sealed class NativeApi : IRestartManagerApi
+    {
+        public int Start(out uint handle)
+        {
+            return RmStartSession(out handle, 0, Guid.NewGuid().ToString("N"));
+        }
+        public int Register(uint handle, string fileName)
+        {
+            return RmRegisterResources(handle, 1, new[] { fileName }, 0, null, 0, null);
+        }
+        public int GetList(uint handle, out uint needed, ref uint count, ProcessInfo[] info, ref uint reasons)
+        {
+            return RmGetList(handle, out needed, ref count, info, ref reasons);
+        }
+        public int End(uint handle) { return RmEndSession(handle); }
+    }
+
     public static int[] ProcessesUsing(string fileName)
     {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        return ProcessesUsing(fileName, () => clock.ElapsedMilliseconds);
+    }
+
+    public static int[] ProcessesUsing(string fileName, Func<long> elapsedMilliseconds)
+    {
+        return ProcessesUsing(fileName, new NativeApi(), elapsedMilliseconds);
+    }
+
+    // The same native owner is executable with controlled ports; no second algorithm.
+    public static int[] ProcessesUsing(string fileName, IRestartManagerApi api, Func<long> elapsedMilliseconds)
+    {
+        if (api == null || elapsedMilliseconds == null) throw new ArgumentNullException();
+        EnsureWithinDeadline(elapsedMilliseconds);
         uint handle;
-        var key = Guid.NewGuid().ToString("N").Substring(0, 32);
-        var result = RmStartSession(out handle, 0, key);
+        var result = api.Start(out handle);
         if (result != 0) throw new InvalidOperationException("RmStartSession failed: " + result);
+        Exception queryFailure = null;
         try
         {
-            result = RmRegisterResources(handle, 1, new[] { fileName }, 0, null, 0, null);
+            EnsureWithinDeadline(elapsedMilliseconds);
+            result = api.Register(handle, fileName);
             if (result != 0) throw new InvalidOperationException("RmRegisterResources failed: " + result);
-            uint needed = 0;
-            uint count = 0;
             uint reasons = 0;
-            result = RmGetList(handle, out needed, ref count, null, ref reasons);
-            if (result == 0) return new int[0];
-            if (result != MoreData) throw new InvalidOperationException("RmGetList failed: " + result);
-            var info = new ProcessInfo[needed];
-            count = needed;
-            result = RmGetList(handle, out needed, ref count, info, ref reasons);
-            if (result != 0) throw new InvalidOperationException("RmGetList failed: " + result);
-            var processIds = new int[count];
-            for (var index = 0; index < count; index++) processIds[index] = info[index].Process.ProcessId;
-            return processIds;
+            ProcessInfo[] info = null;
+            while (true)
+            {
+                EnsureWithinDeadline(elapsedMilliseconds);
+                uint needed;
+                uint count = info == null ? 0 : (uint)info.Length;
+                result = api.GetList(handle, out needed, ref count, info, ref reasons);
+                EnsureWithinDeadline(elapsedMilliseconds);
+                if (result == 0)
+                {
+                    if (count > (info == null ? 0u : (uint)info.Length))
+                        throw new InvalidOperationException("RmGetList returned an invalid filled count");
+                    var processIds = new int[count];
+                    for (var index = 0; index < count; index++) processIds[index] = info[index].Process.ProcessId;
+                    return processIds;
+                }
+                if (result != MoreData) throw new InvalidOperationException("RmGetList failed: " + result);
+                // ERROR_MORE_DATA is native buffer negotiation, not an operation
+                // retry. Consume only the newly reported capacity, never partial IDs.
+                if (needed == 0 || (info != null && needed <= (uint)info.Length))
+                    throw new InvalidOperationException("RmGetList returned an invalid required count");
+                info = new ProcessInfo[checked((int)needed)];
+            }
+        }
+        catch (Exception error)
+        {
+            queryFailure = error;
+            throw;
         }
         finally
         {
-            RmEndSession(handle);
+            try
+            {
+                var endResult = api.End(handle);
+                if (endResult != 0) throw new InvalidOperationException("RmEndSession failed: " + endResult);
+            }
+            catch (Exception cleanupFailure)
+            {
+                if (queryFailure != null) throw new AggregateException(queryFailure, cleanupFailure);
+                throw;
+            }
         }
+    }
+
+    private static void EnsureWithinDeadline(Func<long> elapsedMilliseconds)
+    {
+        if (elapsedMilliseconds() >= 5000)
+            throw new TimeoutException("Restart Manager process enumeration timed out");
     }
 }
 '@
 
-$rootProcessIds = @([AgentHubRestartManager]::ProcessesUsing($RolloutPath) | Where-Object { $_ -gt 0 })
+$rootProcessIds = @([AgentHubRestartManager]::ProcessesUsing($RolloutPath, [Func[long]]{ $probeClock.ElapsedMilliseconds }) | Where-Object { $_ -gt 0 })
 $allProcesses = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
 $byId = @{}
 foreach ($process in $allProcesses) {

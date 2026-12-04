@@ -220,12 +220,15 @@ test("scoped active lookup preserves original order and committed visibility bef
   const at = "2026-11-30T03:00:00.000Z";
   const store = new MaintenanceOperationStore({ dataDir: directory, now: () => at });
   const first = store.create({ ...scope, operationId: "a-active", status: "blocked" });
-  const last = store.create({ ...scope, operationId: "z-active", status: "requested" });
+  const last = store.create({ ...scope, threadId: "legacy-fixture", operationId: "z-active", status: "requested" });
   store.create({ ...scope, operationId: "later-terminal", status: "succeeded", updatedAt: "2026-11-30T04:00:00.000Z" });
   store.create({ ...scope, operationId: "later-other", threadId: "other-root", status: "running",
     updatedAt: "2026-11-30T05:00:00.000Z" });
   const writer = new DatabaseSync(file);
   try {
+    // Historical stores could persist multiple active originals in one scope.
+    writer.prepare(`UPDATE maintenance_operations SET thread_id = ?, operation_json = ?
+      WHERE operation_id = ?`).run(scope.threadId, JSON.stringify({ ...last, threadId: scope.threadId }), last.operationId);
     writer.exec("DROP INDEX IF EXISTS maintenance_operations_active_scope_idx");
     const reopened = new MaintenanceOperationStore({ dataDir: directory, now: () => at });
     writer.exec("BEGIN IMMEDIATE");
@@ -246,6 +249,21 @@ test("scoped active lookup preserves original order and committed visibility bef
   } finally {
     writer.close();
   }
+});
+
+test("a second new installer original cannot reserve a scope with active work", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-installer-admission-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const scope = { kind: "restart", streamId: "agent-hub-installer", threadId: "runtime-root" };
+  const store = new MaintenanceOperationStore({ dataDir });
+  const other = new MaintenanceOperationStore({ dataDir });
+  const input = { ...scope, operationId: "original-wait", status: "running" };
+  const waiting = store.create(input);
+  assert.deepEqual(other.create(input), waiting);
+  assert.throws(() => other.create({ ...input, operationId: "other-installer" }), /Another installer operation/u);
+  assert.equal(other.getReadonly("other-installer"), null);
+  store.settle(waiting.operationId, { succeeded: false });
+  assert.equal(other.create({ ...input, operationId: "other-installer" }).status, "running");
 });
 
 test("a reordered stale transition cannot overwrite a newer revision", async (t) => {

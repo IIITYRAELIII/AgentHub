@@ -1,6 +1,5 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { isRetiredCodexModel } from "../domain/agent-runtime-settings.mjs";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -18,6 +17,7 @@ import { createWorkLogUsageStore } from "../application/work-log-usage-store.mjs
 import { TaskBoardService } from "../application/task-board-service.mjs";
 import { TaskCompositionPlanService } from "../application/task-composition-plan-service.mjs";
 import { TaskIntegrationService } from "../application/task-integration-service.mjs";
+import { DASHBOT_STREAM_META_KEY } from "../domain/task-board-task.mjs";
 import { StreamHandoffService } from "../application/stream-handoff-service.mjs";
 import { AGENT_HUB_VERSION } from "../infrastructure/filesystem/agent-hub-package.mjs";
 import { samePath } from "../infrastructure/filesystem/config.mjs";
@@ -328,18 +328,15 @@ export async function createHubInfrastructure({
     globalFile: path.join(config.dataDir, "global-pre-turn-instructions.md"),
   });
   await startupStep("pre-turn-guide", () => preTurnInstructions.loadGuide());
-  const triageEnabled = config.taskBoard.triageEnabled && !isRetiredCodexModel(config.taskBoard.triageModel ?? "gpt-5.3-codex-spark");
-  const dashBotStream = triageEnabled
+  const dashBotStream = config.taskBoard.triageEnabled
     ? await startupStep("dashbot-stream", () => rawWorkspaceCatalogStore.runMutation(() => ensureDashBotStream(rawWorkspaceCatalogStore, {
       model: config.taskBoard.triageModel,
       projectRoot: config.projectRoot,
     })))
     : null;
-  const existingDashBotStream = dashBotStream ?? rawWorkspaceCatalogStore.hierarchy()
-    .find((workspace) => workspace.name === "Other")?.streams
-    .find((stream) => stream.name === "DashBot") ?? null;
+  const existingDashBotStreamId = dashBotStream?.id ?? rawWorkspaceCatalogStore.meta(DASHBOT_STREAM_META_KEY);
   const dashBotTerraStream = await startupStep("dashbot-terra-stream", () => rawWorkspaceCatalogStore.runMutation(() => ensureDashBotTerraStream(rawWorkspaceCatalogStore, {
-    firstStreamId: existingDashBotStream?.id ?? null,
+    firstStreamId: existingDashBotStreamId ?? null,
     projectRoot: config.projectRoot,
   })));
   const { workspaceCatalogStore, taskBoardStore } = createPersistenceMutationCapabilities({
@@ -359,15 +356,16 @@ export async function createHubInfrastructure({
     workspaceCatalog: workspaceCatalogStore,
     streamId: dashBotTerraStream.id,
   });
-  const taskClassifier = triageEnabled
+  const taskClassifier = dashBotStream
     ? new CodexSparkTaskClassifier({
       requestedExecutable: config.codexExecutable,
       executableArgs: config.codexExecutableArgs,
       projectRoot: config.projectRoot,
-      model: config.taskBoard.triageModel,
+      model: dashBotStream.settings.model,
       stopProcess: (worker) => stopProcessTree(worker.pid),
       workspaceCatalog: workspaceCatalogStore,
       streamId: dashBotStream.id,
+      commandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span),
     })
     : null;
   const taskBoard = new TaskBoardService({
@@ -377,7 +375,6 @@ export async function createHubInfrastructure({
     autoPlaceConfidence: config.taskBoard.autoPlaceConfidence,
     recordEvent: (event) => workspaceCatalogStore.recordWorkspaceEvent(event),
   });
-  await startupStep("task-board-recovery", () => recoverTaskBoardStartup(taskBoard));
   const workLogUsageIdentityStore = await usageSyncIdentity(config, agentHubRoot);
   const workLogUsageRemoteConfigStore = new UsageSyncRemoteConfigStore({
     file: path.join(config.dataDir, "usage-sync-remote.json"),
@@ -451,7 +448,8 @@ export async function createHubInfrastructure({
     readClaimCustodyNamespace: taskId => workspaceCatalogStore.claimCustodyNamespaceForTask(taskId) });
   const releaseGitWorkspaces = new TaskIntegrationGitService({ dataDir: config.dataDir,
     readPreparationAuthority: root => workspaceCatalogStore.preparationIsolationAuthority(root),
-    readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id) });
+    readPreparationOriginal: id => workspaceCatalogStore.mcpOperation(id),
+    readAcceptedAwaitOutcome: id => taskBoardStore.lifecycleOutcome(id) });
   const registeredReleaseProjectRoots = workspaceCatalogStore.hierarchy()
     .filter((workspace) => workspace.settings?.releaseWorkflowEnabled === true)
     .map((workspace) => ({
@@ -513,6 +511,22 @@ export async function createHubInfrastructure({
     mcpAdmissionCoordinator,
     captureUnexpectedException: (error, context) => sentryDiagnostics.captureUnexpectedException(error, context),
   });
+  let backgroundJournalProjection;
+  function ensureBackgroundJournal() {
+    const ids = workspaceCatalogStore.backgroundVisibility().threadIds;
+    if (!ids.length) return null;
+    const key = JSON.stringify(ids);
+    if (backgroundJournalProjection?.key === key) return backgroundJournalProjection.promise;
+    const promise = workLogUsageStore.project(null, {
+      projectRoot: config.projectRoot,
+      projectionProjectRoots: globalWorkLogProjectRoots,
+    }).catch(error => {
+      if (backgroundJournalProjection?.promise === promise) backgroundJournalProjection = null;
+      throw error;
+    });
+    backgroundJournalProjection = { key, promise };
+    return promise;
+  }
   const serverOptions = {
     botToken: config.token,
     allowedUserIds: config.allowedUserIds,
@@ -525,13 +539,15 @@ export async function createHubInfrastructure({
     assetBundleProvider: runtimeAssetBundleProvider(runtimeCommandRoot),
     journalDatabaseFile,
     journalProjectionService: {
-      ensureAccountUsageProjectionCurrent: (options = {}) => (
-        workLogUsageStore.ensureAccountUsageProjectionCurrent({
+      ensureAccountUsageProjectionCurrent: async (options = {}) => {
+        const background = await ensureBackgroundJournal();
+        const usage = await workLogUsageStore.ensureAccountUsageProjectionCurrent({
           projectRoot: config.projectRoot,
           projectionProjectRoots: globalWorkLogProjectRoots,
           ...options,
-        })
-      ),
+        });
+        return background?.projected && !usage.projected ? { ...usage, projected: true } : usage;
+      },
     },
     usageSyncRemoteConfigStore: workLogUsageRemoteConfigStore,
     fileTransferPolicy,
@@ -558,6 +574,7 @@ export async function createHubInfrastructure({
     instanceId: serverInstanceId, releaseId: serverReleaseId,
     readHealth: () => agentHubRuntimeHealth.snapshot() });
   await startupStep("command-trace-initialize", () => commandTrace.initialize());
+  await startupStep("task-board-recovery", () => recoverTaskBoardStartup(taskBoard));
   for (const record of startupRecords) record(commandTrace.service);
   workLogUsageSyncStore.setTraceService(commandTrace.service);
   workLogUsageStore.setTraceService(commandTrace.service);

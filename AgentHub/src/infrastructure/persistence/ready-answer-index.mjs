@@ -172,8 +172,11 @@ function retainedInterstreamOrigin(database, key, payload, lookupOrigin) {
     WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision<? ORDER BY terminal_revision DESC`);
   let expected = key.terminalRevision - 1;
   for (const row of earlier.iterate(...address, key.terminalRevision)) {
+    // A compact outbox row only owns a payload while it matches the current terminal.
+    // Older writers can leave an empty superseded row, which ends the origin proof.
+    if (row.terminal_revision !== expected || row.payload_json === "") break;
     const previous = JSON.parse(row.payload_json);
-    if (row.terminal_revision !== expected || (previous.history?.promptPreview || previous.completion?.prompt) !== prompt) break;
+    if ((previous.history?.promptPreview || previous.completion?.prompt) !== prompt) break;
     if (hasInput(previous)) return readyAnswerIsInterstream(key, previous, lookupOrigin);
     expected -= 1;
   }

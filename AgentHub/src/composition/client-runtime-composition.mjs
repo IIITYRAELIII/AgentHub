@@ -144,6 +144,7 @@ export async function createClientRuntimeComposition({
     runtimeCommandRoot,
     journalDatabaseFile,
     taskBoard,
+    githubAccount: infrastructure.githubAccount,
     handleDesktopControl: api.deferredHandleDesktopControl,
     reconcileRemoteDesktopControl: api.deferredReconcileRemoteDesktopControl,
     forgetDesktopControl: api.deferredForgetDesktopControl,

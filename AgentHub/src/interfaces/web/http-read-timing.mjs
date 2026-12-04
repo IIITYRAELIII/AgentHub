@@ -2,7 +2,7 @@ import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
-const ROUTES = new Set(["snapshot", "health", "static", "task-history", "control"]);
+const ROUTES = new Set(["snapshot", "health", "static", "task-history", "control", "attachment-preview"]);
 
 // Opt-in, content-free request timing through the existing trace worker. The
 // original client ID is diagnostic only and never becomes mutation authority.
@@ -55,7 +55,8 @@ export function createHttpReadTiming({ commandId, route, response, record,
   return {
     commandId,
     responseBody(metadata) {
-      if (ended || (route !== "task-history" && route !== "control" && route !== "snapshot")) return;
+      if (ended || (route !== "task-history" && route !== "control" && route !== "snapshot"
+        && route !== "attachment-preview")) return;
       write = { metadata, started: now(), at: clock() };
       emit("http-response-write", "started", write.at, metadata);
     },

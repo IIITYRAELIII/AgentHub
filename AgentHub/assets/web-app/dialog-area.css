@@ -824,19 +824,19 @@ html[data-view="chat"][data-surface][data-theme] {
   width: 100%;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user {
   align-items: stretch;
   align-self: flex-end;
   max-width: min(35.75rem, 78%) !important;
   width: min(35.75rem, 78%) !important;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user > .msg-user {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user > .msg-user {
   align-self: stretch;
   width: 100% !important;
 }
 
-&:not([data-surface="mobile"]) .chat-log .msg-stack-user > .msg-actions {
+&:not([data-surface="mobile"]) .chat-log > .msg-stack-user > .msg-actions {
   left: 0;
   right: auto;
   width: 100% !important;
@@ -860,7 +860,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .chat-log .msg-agent:not(.msg-live),
-.chat-scroll > .msg-live {
+.chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: var(--dialog-bubble-agent);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-md);
@@ -868,7 +868,7 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 12px 16px;
 }
 
-.chat-scroll > .msg-live {
+.chat-scroll > .live-turn-layout > .msg-live {
   margin-left: auto;
   margin-right: auto;
   margin-top: 28px;
@@ -916,6 +916,13 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .msg-delivery {
   margin-left: 0;
+}
+
+.msg-current-action {
+  margin-block-start: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .msg-delivery.is-failed {
@@ -992,6 +999,39 @@ html[data-view="chat"][data-surface][data-theme] {
   white-space: pre-wrap;
 }
 
+.msg-interstream > .msg-head {
+  white-space: nowrap;
+}
+
+.msg-interstream > .msg-head > .msg-author,
+.msg-interstream .msg-deferred-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-user-bubble[data-interstream-collapsed] {
+  align-items: center;
+  display: grid;
+  gap: 0 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.msg-user-bubble[data-interstream-collapsed] > .msg-disclosure {
+  margin: 0;
+  white-space: nowrap;
+}
+
+.msg-interstream .msg-user-bubble[data-interstream-collapsed] > .msg-body::after {
+  content: none;
+}
+
+.msg-user-bubble[data-interstream-collapsed] > .attachment-strip,
+.msg-stack:has(> .msg-interstream > [data-interstream-collapsed]) > .msg-actions {
+  display: none;
+}
+
 .msg-agent .msg-body,
 .msg-live .msg-body {
   background: transparent;
@@ -1035,6 +1075,31 @@ html[data-view="chat"][data-surface][data-theme] {
   gap: 6px;
   height: 26px;
   padding: 0 9px;
+}
+
+.turn-history-items > .turn-history-user {
+  margin-inline-start: auto;
+  min-width: 0;
+  width: min(35.75rem, 78%);
+}
+
+&[data-surface="mobile"] .turn-history-items > .turn-history-user {
+  width: 88%;
+}
+
+.turn-history-items > .turn-history-user .msg-user-bubble {
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.turn-history-items .msg-stack > .msg-actions {
+  flex-wrap: wrap;
+  position: static;
+}
+
+.turn-history-items .msg-action {
+  padding-inline: 5px;
+  white-space: nowrap;
 }
 
 .msg-action:hover,
@@ -1205,7 +1270,11 @@ html[data-view="chat"][data-surface][data-theme] {
 .msg-reasoning ul,
 .msg-reasoning ol {
   margin: 12px 0;
-  padding-left: 18px;
+}
+
+.msg-body ol,
+.msg-reasoning ol {
+  padding-left: 2.25em;
 }
 
 .msg-body ul,
@@ -1543,7 +1612,8 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .activity-feed > .activity-list,
 .turn-trace-activities > .activity-list,
-.turn-trace > .turn-trace-groups > .activity-list {
+.turn-trace > .turn-trace-groups > .activity-list,
+.turn-history-items > .activity-list {
   background: var(--dialog-sunken);
   border-radius: 10px;
   display: grid;
@@ -1648,7 +1718,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 &[data-theme="pulsar"] .chat-log .msg-agent:not(.msg-live),
-&[data-theme="pulsar"] .chat-scroll > .msg-live {
+&[data-theme="pulsar"] .chat-scroll > :where(.live-turn-layout) > .msg-live {
   background: transparent;
   border-color: transparent;
   border-radius: 0;
@@ -1720,7 +1790,7 @@ html[data-view="chat"][data-surface][data-theme] {
   border-radius: 0;
 }
 
-&[data-theme="pulsar"]:not([data-surface="mobile"]) .chat-log .msg-stack-user {
+&[data-theme="pulsar"]:not([data-surface="mobile"]) .chat-log > .msg-stack-user {
   align-self: flex-end;
 }
 
@@ -2406,7 +2476,7 @@ html[data-view="chat"][data-surface][data-theme] {
   }
 
   .chat-log,
-  .msg-live,
+  .chat-scroll > .live-turn-layout > .msg-live,
   .queue {
     width: calc(100% - 24px);
   }

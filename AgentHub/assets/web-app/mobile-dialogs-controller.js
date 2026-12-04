@@ -117,7 +117,6 @@
     for (const [label, glyph, action] of [
       ["Новый Workspace", "plus", "workspace-new"],
       ["Новая папка", "folder", "workspace-folder-new"],
-      ["Архив Workspace", "archive-tray", "workspace-archive-open"],
     ]) drawerFooter.append(textButton(label, glyph, () => {
       close(drawer);
       rail.querySelector(`[data-action="${action}"]`)?.click();
@@ -553,9 +552,6 @@
         ]), streams().map((stream) => stream.id), state.connection]);
         if (model !== lastModel) { lastModel = model; renderSwitcher(); }
         enhanceRail(); syncViewport();
-        const archiveCount = rail.querySelector("[data-workspace-archive-count]")?.textContent?.trim();
-        const archiveButton = drawerFooter.querySelector('[data-mobile-workspace-action="workspace-archive-open"]');
-        archiveButton.querySelector("span").textContent = `Архив Workspace${archiveCount ? ` (${archiveCount})` : ""}`;
       } finally { syncing = false; }
     }
     return { sync, showSelected, openStream, handleBack };

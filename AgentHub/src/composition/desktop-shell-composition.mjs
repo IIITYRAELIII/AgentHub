@@ -1,3 +1,4 @@
+import { createDesktopHistoryProjection } from "../interfaces/desktop/desktop-task-history.mjs";
 import { createDesktopReadSystemWiring } from "./desktop-read-system-wiring-composition.mjs";
 import { createDesktopCommandWiring } from "./desktop-command-wiring-composition.mjs";
 import { createDesktopRunRouterWiring } from "./desktop-run-router-wiring-composition.mjs";
@@ -13,7 +14,7 @@ import { DesktopDirectoryPickerService } from "../interfaces/desktop/desktop-dir
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
-import { readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -158,6 +159,11 @@ export function createDesktopShellComposition({
 
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
+  const visibleThreadsForStream = (streamId) => {
+    const background = workspaceCatalogStore.backgroundVisibility?.();
+    return workspaceCatalogStore.threadsForStream(streamId)
+      .filter(thread => !background?.thread(thread) || background.stream(streamId));
+  };
   const desktopReadSystem = createDesktopReadSystemWiring({
     config,
     models,
@@ -181,13 +187,17 @@ export function createDesktopShellComposition({
       preferences: (targetProvider) => agentPreferences.current(targetProvider),
       preferencesSnapshot: () => agentPreferences.snapshot(),
       formattedRateLimits: (targetProvider) => rateLimitTelemetry.formatted(targetProvider),
-      activeRunCount: () => taskRuns.values().filter(taskRunIsActive).length,
+      activeRunCount: () => {
+        const background = workspaceCatalogStore.backgroundVisibility?.().thread;
+        return taskRuns.values().filter(run => taskRunIsActive(run) && !background?.(run)).length;
+      },
+      backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility?.(),
       backgroundJobCount: () => backgroundJobs.size,
       readRateLimitHistory: (params) => rateLimitTelemetry.history(params),
       readProviderTurnTelemetry: (params) => providerTurnTelemetryStore?.recent?.(params) ?? [],
       readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
       refreshCatalog: refreshTaskCatalog,
-      threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
+      threadsForStream: visibleThreadsForStream,
       searchTurns: (...args) => workLogUsageStore.searchTurns(...args),
       searchMessages: (...args) => taskSyncStore.searchMessages(...args),
       messageSearchStatus: (...args) => taskSyncStore.messageSearchStatus(...args),
@@ -284,10 +294,17 @@ export function createDesktopShellComposition({
       commandTrace: commandTraceService,
       hasAllowedUsers: () => Boolean(config.allowedUserIds.size),
       androidEnabled: () => Boolean(config.components.androidApp),
+      readCodexAnnotationSource: async (identity, startedAt) => {
+        const file = await findCodexRolloutPath(identity.threadId, startedAt);
+        return file ? readCodexAnnotationSourceInWorker(file, identity) : null;
+      },
       readCachedHistory,
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
-      readExactHistoryTurn: (identity) => taskSyncStore.historyTurn(identity),
+      readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
+      ...createDesktopHistoryProjection({
+        taskSyncStore, turnEndDelivery, warn: (...args) => console.warn(...args),
+      }),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();
         let file;
@@ -313,7 +330,6 @@ export function createDesktopShellComposition({
           }
         }
       },
-      readHistoryPage: (...args) => taskSyncStore.readHistoryPage(...args),
       refreshHistory,
       attachmentImporter: importCodexDesktopAttachments,
       warn: (...args) => console.warn(...args),
@@ -414,7 +430,7 @@ export function createDesktopShellComposition({
       committedAnswer: (identity) => taskReadStateStore.committedAnswer(identity),
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
-      threadsForStream: (streamId) => workspaceCatalogStore.threadsForStream(streamId),
+      threadsForStream: visibleThreadsForStream,
       currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
       samePath,
       warn: (...args) => console.warn(...args),
@@ -541,7 +557,7 @@ export function createDesktopShellComposition({
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
   const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
-  const runtimeHealth = () => {
+  const runtimeHealth = ({ includeInstallerWaitScope } = {}) => {
     const health = agentHubRuntimeHealth.snapshot();
     return {
       ...health,
@@ -552,6 +568,7 @@ export function createDesktopShellComposition({
         pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
         maintenanceCount: streamMaintenance.activeCount(),
       }),
+      ...(includeInstallerWaitScope ? { localBranchWaitDataDir: config.dataDir } : {}),
       ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
         ? { packageHandoff: { protocol: 1 } } : {}),
       process: {
@@ -626,7 +643,8 @@ export function createDesktopShellComposition({
       noteRunActivity: (...args) => taskProgress.noteActivity(...args),
       scheduleProgressUpdate: (...args) => taskProgress.schedule(...args),
       rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
-      persistDeferredCancellation: (item) => runtimeStateStore.cancelDeferredInput(item),
+      persistDeferredCancellation: (item, options) => runtimeStateStore.cancelDeferredInput(item, options),
+      writeComposerReservation: (...args) => runtimeStateStore.writeComposerReservation(...args),
       reserveDeferredSteer: (item) => runtimeStateStore.reserveDeferredSteer(item),
       findDurableDeferredInput: (identity) => runtimeStateStore.deferredInputForCancellation(identity),
       telegram,

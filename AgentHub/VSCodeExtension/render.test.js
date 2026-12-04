@@ -162,6 +162,24 @@ function panelHarness() {
   };
 }
 
+test("ready reply from the open Hub panel reaches VS Code notifications", async () => {
+  const harness = panelHarness();
+  const notices = [];
+  const { WorkLogViewProvider } = loadExtension({
+    ViewColumn: { Active: 1 },
+    window: { createWebviewPanel: () => harness.panel, showInformationMessage: text => notices.push(text) },
+  });
+  const provider = new WorkLogViewProvider(providerContext());
+  provider.renderPanelShell = async () => {};
+  provider.scheduleRefresh = () => {};
+  await provider.openPanel();
+  harness.handlers.message({ type: "agenthub:answer-ready", stream: "Hub - Vega" });
+  for (const kind of ["question", "interstream"]) {
+    harness.handlers.message({ type: "agenthub:answer-ready", kind, stream: "Hub - Vega" });
+  }
+  assert.deepEqual(notices, ["Ответ готов · Hub - Vega", "Вопрос агента · Hub - Vega", "Межпоточный ответ · Hub - Vega"]);
+});
+
 test("file targets separate line and column from Windows paths", () => {
   const { editorFileTarget } = loadExtension({ FileType: { File: 1 } });
   assert.deepEqual(editorFileTarget("D:/work/extension.js:23"), {
@@ -403,14 +421,14 @@ test("shared webview loads the active runtime, never a workspace shadow", async 
     assert.match(result.html, /url\("vscode-webview-resource:.*themes[\\/]pulsar[\\/]pulsar-aurora\.png"\)/u);
     assert.doesNotMatch(result.html, /url\(["']?\.\/pulsar-aurora\.png/u);
     assert.match(result.html, /style-src vscode-webview:\/\/test 'nonce-[^']+'/u);
-    assert.match(result.html, /frame-src http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html;/u);
+    assert.match(result.html, /frame-src http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html blob:;/u);
     assert.match(result.html, /rel="agent-hub-visualization-frame" href="http:\/\/127\.0\.0\.1:8787\/visualization-frame\.html"/u);
     assert.ok(result.roots.some(uri => uri.fsPath === path.join(runtimeAssets, "visualization-frame.html")));
     const offline = await sharedWebviewHtml(webview, {
       runtimeUri: vscodeUri(runtimeRoot),
       extensionUri: vscodeUri(extensionRoot),
     });
-    assert.match(offline.html, /frame-src 'none';/u);
+    assert.match(offline.html, /frame-src blob:;/u);
     assert.doesNotMatch(offline.html, /agent-hub-visualization-frame/u);
     assert.doesNotMatch(result.html, /browser-device-auth\.js/u);
     assert.ok(result.roots.every((uri) => (
@@ -509,6 +527,8 @@ test("VS Code shell permits only extension, selected runtime and attachment root
   assert.deepEqual([...provider.themes], THEMES);
   assert.equal(provider.panelRuntimeRoot, runtime);
   assert.ok(harness.panel.webview.html.includes("vscode-webview-resource:"));
+  const connectPolicy = /connect-src ([^;]+);/u.exec(harness.panel.webview.html)?.[1];
+  assert.equal(connectPolicy, "http://127.0.0.1:* http://localhost:*");
   assert.match(harness.panel.webview.html, /href="http:\/\/localhost:8787\/visualization-frame\.html"/u);
   assert.ok(!harness.panel.webview.html.includes("browser-device-auth.js"));
 });
@@ -536,7 +556,7 @@ test("VS Code on an IPv6 Hub serves only the packaged frame and keeps control on
     await provider.renderPanelShell();
     frameUrl = /rel="agent-hub-visualization-frame" href="([^"]+)"/u.exec(harness.panel.webview.html)?.[1];
     assert.match(frameUrl, /^http:\/\/127\.0\.0\.1:\d+\/visualization-frame\.html$/u);
-    assert.ok(harness.panel.webview.html.includes(`frame-src ${frameUrl};`));
+    assert.ok(harness.panel.webview.html.includes(`frame-src ${frameUrl} blob:;`));
     assert.doesNotMatch(harness.panel.webview.html, /\[::1\]/u);
     const response = await fetch(frameUrl);
     assert.equal(response.status, 200);
@@ -1408,6 +1428,7 @@ test("VS Code resolves, opens, copies and offers saving only the exact attachmen
     await provider.handleControlMessage({ id: action, action, params: { id: "exact-attachment" } });
     assert.equal(harness.messages.at(-1).id, action);
     assert.equal(harness.messages.at(-1).ok, true);
+    if (action === "resolve-attachment") assert.deepEqual(opened, []);
   }
   assert.deepEqual(resolved, Array(4).fill("exact-attachment"));
   assert.equal(harness.messages[0].result.url, `vscode-webview-resource:${target}`);

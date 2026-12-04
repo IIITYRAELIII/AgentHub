@@ -1,6 +1,6 @@
 import { ManagedRunLifecycleService } from "../application/managed-run-lifecycle-service.mjs";
 import { TerminalTurnCommitService } from "../application/terminal-turn-commit-service.mjs";
-import { TurnEndDeliveryService } from "../application/turn-end-delivery-service.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES, TurnEndDeliveryService } from "../application/turn-end-delivery-service.mjs";
 import { CodexRunFinalizer } from "../providers/codex/codex-run-finalizer.mjs";
 import { ProviderTurnTerminalStore } from "../infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { ProviderRunTerminalStore } from "../infrastructure/persistence/provider-run-terminal-store.mjs";
@@ -16,6 +16,7 @@ function setBoundedMapValue(map, key, value, limit) {
 
 export function createRunCompletionComposition({
   config,
+  isBackgroundThread,
   lookupInterstreamOrigin,
   taskRuns,
   currentTarget,
@@ -55,7 +56,9 @@ export function createRunCompletionComposition({
   defaultNotificationChatId,
   changedFilesForRun,
   persistManagedRunHistory,
+  readHistoryProjection,
   resolveCodexTerminalAttachments,
+  readCodexGeneratedImages,
   runtimeStateStore,
   commandTrace = null,
   wakeDeferredInputs = () => {},
@@ -112,6 +115,7 @@ export function createRunCompletionComposition({
     messageCommands: runtimeStateStore,
     readTerminalTelemetry: (identity) => providerTurnTelemetryStore?.terminalEvidence(identity),
     commandTrace,
+    isBackgroundThread,
   });
 
   const turnEndDelivery = new TurnEndDeliveryService({
@@ -119,7 +123,11 @@ export function createRunCompletionComposition({
     terminalCommits,
     runLifecycleTerminals,
     taskRuns,
+    attachmentRecoveryStore: terminalStore,
+    resolveCodexTerminalAttachments,
     persistHistory: persistManagedRunHistory,
+    readHistoryProjection,
+    readHistoryTerminal: identity => terminalStore.get(identity, { maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES }),
     projectTurn: (...args) => runJournal.projectTurn(...args),
     flushTurnProjections: (...args) => runJournal.flushTurnProjections(...args),
     ensureTurnUsageFact: (...args) => runJournal.ensureTurnUsageFact(...args),
@@ -132,6 +140,7 @@ export function createRunCompletionComposition({
     },
     saveState,
     commandTrace,
+    isBackgroundThread,
   });
 
   const codexRunFinalizer = new CodexRunFinalizer({
@@ -151,6 +160,8 @@ export function createRunCompletionComposition({
     markRunCompleted: (run) => managedRunLifecycle.markCompleted(run),
     completeRun: (run) => managedRunLifecycle.complete(run),
     resolveTerminalAttachments: resolveCodexTerminalAttachments,
+    readGeneratedImages: readCodexGeneratedImages,
+    holdAttachmentRecovery: (identity) => turnEndDelivery.holdAttachmentRecovery(identity),
   });
 
   return {

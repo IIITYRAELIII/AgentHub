@@ -257,7 +257,8 @@ def verify_release_descriptor(package: dict, extracted: Path, release: dict) -> 
         raise ValueError("Extracted public version/build differs from release")
 
 
-def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> dict:
+def extract_verified(archive: Path, expected_sha256: str, destination: Path, *, manifest_only=False,
+                     installed_runtime: Path | None = None) -> dict:
     archive = windows_filesystem_path(archive)
     if not archive.is_file() or archive.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("Ready archive is missing or exceeds its budget")
@@ -308,11 +309,39 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> 
                     "runtime/runtime-manifest.json", "runtime/AgentHub.RuntimeHost.exe"}
         if not required.issubset(names):
             raise ValueError("Incomplete Windows ready package")
+        installed = (installed_runtime/"releases"/descriptor["releaseId"]/"runtime-manifest.json"
+                     if installed_runtime is not None else None)
+        if installed is not None and installed.exists():
+            _plain_chain(installed.parent)
+            _plain(installed)
+            installed_sha = file_hash(installed)
+            if installed_sha not in (indexed["runtime/runtime-manifest.json"]["sha256"],
+                                      descriptor.get("preparedManifestSha256")):
+                installed = None
+        else:
+            installed = None
+        if installed is not None:
+            checked = set()
+            for name, record in indexed.items():
+                if not name.startswith("runtime/") or name == "runtime/runtime-manifest.json":
+                    continue
+                file = installed.parent.joinpath(*PurePosixPath(name).parts[1:])
+                if file.parent not in checked:
+                    _plain_chain(file.parent)
+                    checked.add(file.parent)
+                if _plain(file).st_size != record["bytes"] or file_hash(file) != record["sha256"]:
+                    raise ValueError("Existing runtime differs from the verified package")
         destination.mkdir(parents=True, exist_ok=False)
         owned_destination = destination.resolve(strict=True)
         try:
             for name, entry in names.items():
-                target = destination.joinpath(*PurePosixPath(name).parts)
+                if installed is not None and name not in ("package-manifest.json","runtime/runtime-manifest.json"):
+                    continue
+                if manifest_only and name not in ("package-manifest.json", "runtime/runtime-manifest.json"):
+                    continue
+                target = (destination/"runtime-manifest.public.json"
+                          if installed is not None and name == "runtime/runtime-manifest.json"
+                          else destination.joinpath(*PurePosixPath(name).parts))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 digest = hashlib.sha256()
                 size = 0
@@ -324,7 +353,8 @@ def extract_verified(archive: Path, expected_sha256: str, destination: Path) -> 
                 if name in indexed and (size != indexed[name]["bytes"] or digest.hexdigest() != indexed[name]["sha256"]):
                     raise ValueError("Ready package file integrity mismatch")
             if version_fields:
-                runtime = json.loads((destination/"runtime/runtime-manifest.json").read_text(encoding="utf-8"))
+                manifest = destination/("runtime-manifest.public.json" if installed is not None else "runtime/runtime-manifest.json")
+                runtime = json.loads(manifest.read_text(encoding="utf-8"))
                 if (semantic_fields(runtime) != version_fields or runtime.get("releaseVersion") != descriptor["version"]
                         or runtime.get("releaseId") != descriptor["releaseId"]
                         or runtime.get("publicationRevision") != descriptor.get("sourceCommit")):
@@ -366,6 +396,10 @@ def original_status(operation_id: str, original) -> dict:
     result = {"operationId": operation_id, "status": original.get("status"), "phase": original.get("phase"),
               "outcome": original.get("outcome"), "effectsReplayed": False}
     metadata = original.get("metadata") or {}
+    installer_binding = metadata.get("autonomousInstaller") or {}
+    if installer_binding.get("forceReason"):
+        result.update(requestedMode=installer_binding["requestedMode"], effectiveMode=installer_binding["mode"],
+                      forceReason=installer_binding["forceReason"])
     if metadata.get("autonomousCodexPreflight"):
         result["codexPreflight"] = metadata["autonomousCodexPreflight"]
     if metadata.get("autonomousCodexStartupRejection"):
@@ -458,7 +492,27 @@ def _plain_chain(path: Path):
         _plain(ancestor, directory=True)
 
 
-def _read_record(path: Path) -> dict:
+def runtime_volume_parent(root: Path) -> Path:
+    parent = root.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    _plain_chain(parent)
+    if root.exists():
+        _plain_chain(root)
+        if _plain(root, directory=True).st_dev != _plain(parent, directory=True).st_dev:
+            raise ValueError("Cannot create package staging on the selected runtime volume")
+    return parent
+
+
+def ready_rollback_command(node, package, root, release_id):
+    source = root/"releases"/release_id
+    _plain_chain(source)
+    script = ("import {pathToFileURL} from 'node:url'; const {installReadyPackage}=await import(pathToFileURL(process.argv[1])); "
+              "await installReadyPackage({packageRoot:process.argv[2],runtimeRoot:process.argv[3],command:'rollback'});")
+    return [node,"--input-type=module","--eval",script,str(source/"src/runtime/ready-package-installation.mjs"),
+            node_path(package),str(root)]
+
+
+def _read_record(path: Path, *, allow_null=False) -> dict | None:
     before = _plain(path)
     if before.st_size > MAX_METADATA_BYTES:
         raise ValueError("Oversized update preparation record")
@@ -467,18 +521,28 @@ def _read_record(path: Path) -> dict:
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         raise ValueError("Update preparation record changed during read")
     result = json.loads(body.decode("utf-8"))
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) and not (allow_null and result is None):
         raise ValueError("Invalid update preparation record")
     return result
 
 
-def _write_record(path: Path, value: dict):
+def _write_record(path: Path, value: dict | None):
     # Exclusive publication: a process crash can leave a partial record, which
     # refuses rather than being repaired, adopted or interpreted as absence.
     with windows_filesystem_path(path).open("x", encoding="utf-8") as output:
         json.dump(value, output, sort_keys=True, separators=(",", ":"))
         output.flush()
         os.fsync(output.fileno())
+
+
+def _write_package_owner_input(path: Path, value: dict | None):
+    # Preflight can verify again after original readback. The install input
+    # can already be sealed before stopping the previous runtime.
+    try:
+        _write_record(path, value)
+    except FileExistsError:
+        if _read_record(path, allow_null=value is None) != value:
+            raise RuntimeError("Retained installer package input changed")
 
 
 @contextmanager
@@ -678,7 +742,7 @@ def historical_main():
         parser.error("--sha256 is required with --url or --archive")
     if args.sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
         parser.error("--sha256 must be 64 lowercase hexadecimal characters")
-    if sum((args.rollback, args.inspect_package, args.prepare_update, args.update_status, args.offline)) > 1:
+    if sum((args.rollback, args.inspect_package, args.prepare_update, args.update_status)) > 1:
         parser.error("Choose one installer operation")
     if args.prepare_update or args.update_status:
         if not args.release or args.release == "latest" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.operation_id or ""):
@@ -725,7 +789,9 @@ def node_path(value: Path) -> str:
 
 def install_recipient_package(args, *, offline=None):
     args.scratch_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="agenthub-package-", dir=windows_filesystem_path(args.scratch_root)) as temporary:
+    root = args.runtime_root.resolve() if offline is None else offline[0]
+    with ExitStack() as staging:
+        temporary = staging.enter_context(tempfile.TemporaryDirectory(prefix="agenthub-package-", dir=windows_filesystem_path(args.scratch_root)))
         scratch = Path(temporary)
         archive = args.archive
         selected = None
@@ -739,13 +805,19 @@ def install_recipient_package(args, *, offline=None):
         elif args.url:
             archive = scratch/"release.zip"
             download(args.url, archive)
-        descriptor = extract_verified(archive, checksum, scratch/"verified")
+        # Inspection only needs the two bound manifests. Installation owns one
+        # tree on the actual runtime volume regardless of download location.
+        metadata_only = args.inspect_package or args.rollback
+        package = scratch/"verified" if metadata_only else Path(staging.enter_context(
+            tempfile.TemporaryDirectory(prefix=".agenthub-payload-",dir=windows_filesystem_path(runtime_volume_parent(root)))))/"verified"
+        descriptor = extract_verified(archive, checksum, package, manifest_only=metadata_only,
+                                      installed_runtime=None if metadata_only else root)
         if selected:
-            verify_release_descriptor(descriptor, scratch/"verified", selected)
+            verify_release_descriptor(descriptor, package, selected)
         if args.inspect_package:
-            manifest = (scratch/"verified/runtime/runtime-manifest.json").read_bytes()
+            manifest = (package/"runtime/runtime-manifest.json").read_bytes()
             print(json.dumps({"schema": 1, "kind": "verified-package-input", "releaseId": descriptor["releaseId"],
-                              "packageManifestSha256": file_hash(scratch/"verified/package-manifest.json"),
+                              "packageManifestSha256": file_hash(package/"package-manifest.json"),
                               "runtimeManifestSha256": hashlib.sha256(manifest).hexdigest(),
                               "runtimeManifestBase64": base64.b64encode(manifest).decode("ascii")}))
             return
@@ -755,33 +827,33 @@ def install_recipient_package(args, *, offline=None):
         subprocess.run([node, "-e", "require('node:sqlite')"], check=True, capture_output=True)
         # Explicit offline update only; the existing owner checks live/unknown
         # process evidence. No automatic start, stop, autostart or retry.
-        if offline is None:
-            root = args.runtime_root.resolve()
-        else:
+        if offline is not None:
             root, identity = offline
             assert_offline_root(args.runtime_root, root, identity)
+        environment = clean_installer_environment()
         if args.rollback:
-            result = subprocess.run([node, node_path(scratch/"verified/install-prepared.mjs"), "rollback", str(root)],
-                                    check=False, env=clean_installer_environment())
+            current = _read_record(root/"current.json").get("current", "")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",current):
+                raise ValueError("Current runtime identity is unavailable for rollback")
+            result = subprocess.run(ready_rollback_command(node, package, root, current),check=False,env=environment)
             if result.returncode:
                 raise RuntimeError("Rollback did not report success; inspect the existing runtime owner before retrying")
         else:
             script = scratch/"installer-owner.mjs"
             script.write_text(OWNER_MODULE, encoding="utf-8")
             def invoke(action, value=None):
-                command = [node, node_path(script), node_path(scratch/"verified"), str(root), "offline-install", action]
-                if value is not None or action == "package-preflight":
+                command = [node, node_path(script), node_path(package), str(root), "offline-install", action]
+                if action != "previous":
                     input_file = scratch/("input-"+action+".json")
                     _write_record(input_file, value)
                     command.append(node_path(input_file))
-                result = subprocess.run(command, check=False, capture_output=True, encoding="utf-8",
-                                        env=clean_installer_environment())
+                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",env=environment)
                 if result.returncode:
                     raise RuntimeError("Installation owner "+action+" failed: "+result.stderr.strip())
                 return json.loads(result.stdout)
             previous = invoke("previous") if (root/"current.json").exists() else None
-            package = invoke("package-preflight", previous)
-            invoke("package-install", dict(previous=previous,package=package,
+            proof = invoke("package-preflight", previous)
+            invoke("package-install", dict(previous=previous,package=proof,
                    projectRoot=str(args.project_root.resolve()) if args.project_root else None))
         print(f"Package {descriptor['releaseId']} processed. Runtime was not started.")
 
@@ -1151,6 +1223,7 @@ def command_arguments(text):
 
 
 HUB_NODE_ENTRIES = {"agent-hub-main.mjs", "agent-hub-server.mjs", "server.mjs", "bot.mjs"}
+PANEL_NODE_ENTRY = Path("src/composition/local-window-web/panel-server.mjs")
 
 
 def node_entrypoint(row):
@@ -1192,6 +1265,93 @@ def descendant_birth_matches(parent, child):
         return 0 < int(parent["Created"]) <= int(child["Created"])
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def runtime_cohort_job_name(root, host_pid):
+    if (root/".agent-hub-release-acceptance.json").exists():
+        digest = hashlib.sha256(str(root).upper().encode("utf-8")).hexdigest().upper()
+        return "Local\\IIITYRAELIII.AgentHub.Acceptance." + digest
+    return f"Local\\IIITYRAELIII.AgentHub.{host_pid}"
+
+
+def panel_outside_runtime_cohorts(root, child, rows):
+    if outside_jobs(child):
+        return True
+    # A panel Node can join a separate Windows Job. Bind every discoverable
+    # Hub cohort to its live native Host before excluding this exact child.
+    _, _, kernel = native_api()
+    runtime_hosts = set()
+    runtime_nodes = []
+    for pid, row in rows.items():
+        if not selected_process(row, root):
+            continue
+        image = Path(row["ExecutablePath"]).resolve()
+        if image != root/"AgentHub.RuntimeHost.exe":
+            runtime_nodes.append(int(row["ParentProcessId"]))
+            continue
+        args = command_arguments(row.get("CommandLine"))
+        if args[1:] in (["--local-window-web"], ["--local-window"]):
+            continue
+        host = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+        if not host:
+            return False
+        job = None
+        try:
+            if process_exited(host):
+                return False
+            identity = process_identity(host)
+            if int(identity["created"])//10 != int(row["Created"])//10 or Path(identity["image"]) != image:
+                return False
+            job = kernel.OpenJobObjectW(4, False, runtime_cohort_job_name(root, pid))
+            if not job or outside_jobs(host, job) or not outside_jobs(child, job) or process_exited(host):
+                return False
+            runtime_hosts.add(pid)
+        finally:
+            if job: kernel.CloseHandle(job)
+            kernel.CloseHandle(host)
+    return all(parent in runtime_hosts for parent in runtime_nodes)
+
+
+def retain_independent_panel(root, host, rows):
+    # RuntimeHost breaks away from the Hub before starting its panel child.
+    host_pid = int(host["ProcessId"])
+    children = [row for row in rows.values()
+                if int(row["ParentProcessId"]) == host_pid and descendant_birth_matches(host, row)]
+    if len(children) != 1:
+        return None
+    child = children[0]
+    entry = node_entrypoint(child)
+    if not entry or not entry.is_absolute():
+        return None
+    try:
+        relative = entry.resolve().relative_to(root/"releases")
+    except ValueError:
+        return None
+    if len(relative.parts) != len(PANEL_NODE_ENTRY.parts) + 1 or Path(*relative.parts[1:]) != PANEL_NODE_ENTRY:
+        return None
+
+    _, _, kernel = native_api()
+    handles = []
+    identities = []
+    try:
+        for row in (host, child):
+            handle = kernel.OpenProcess(0x1000 | 0x100000, False, int(row["ProcessId"]))
+            if not handle:
+                return None
+            handles.append(handle)
+            identity = process_identity(handle)
+            if (int(identity["created"])//10 != int(row["Created"])//10
+                    or Path(identity["image"]) != Path(row["ExecutablePath"]).resolve()):
+                return None
+            identities.append(identity)
+        if (process_parent(handles[1]) != host_pid or not outside_jobs(handles[0])
+                or not panel_outside_runtime_cohorts(root, handles[1], rows)
+                or any(map(process_exited, handles))):
+            return None
+        return handles.pop(0), identities[0], (int(child["ProcessId"]), identities[1])
+    finally:
+        for handle in handles:
+            kernel.CloseHandle(handle)
 
 
 def selected_process(row, root):
@@ -1280,32 +1440,187 @@ def terminate_retained(pid, handle, identity):
     return dict(pid=pid, **identity, forced=True)
 
 
+def installed_panel_host_image(root, image):
+    image = Path(image or "").resolve()
+    return image.parent == root and (image.name.lower() == "agenthub.runtimehost.exe"
+        or re.fullmatch(r"\.stable-runtime-replaced-[a-f0-9-]{36}\.exe", image.name))
+
+
+def capture_legacy_panel(root, release):
+    pointer = _read_record(root/"current.json")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release) or (
+            pointer.get("localWindowRelease", pointer.get("current")) != release):
+        raise RuntimeError("Legacy panel pin changed before handoff")
+    rows = {int(row["ProcessId"]): row for row in process_snapshot()}
+    expected_entry = root/"releases"/release/PANEL_NODE_ENTRY
+    expected_parents = set()
+    for row in rows.values():
+        entry = node_entrypoint(row)
+        if entry and entry.name == PANEL_NODE_ENTRY.name and entry.is_absolute() and entry.resolve() == expected_entry:
+            expected_parents.add(int(row["ParentProcessId"]))
+    if not expected_parents:
+        return
+
+    panels = [row for row in rows.values()
+              if int(row["ProcessId"]) in expected_parents and installed_panel_host_image(root, row.get("ExecutablePath"))
+              and command_arguments(row.get("CommandLine"))[1:] in (["--local-window-web"], ["--local-window"])]
+    if len(panels) != 1 or len(expected_parents) != 1:
+        raise RuntimeError("Legacy panel has no unique verified native owner")
+    parent = panels[0]
+    proof = retain_independent_panel(root, parent, rows)
+    if proof is None:
+        raise RuntimeError("Legacy panel ownership is unproved")
+    host_handle, host, (pid, identity) = proof
+    _, _, kernel = native_api()
+    try:
+        if node_entrypoint(rows[pid]).resolve() != expected_entry:
+            raise RuntimeError("Live panel belongs to a different installed release")
+        return dict(release=release, host=dict(pid=int(parent["ProcessId"]), **host),
+                    node=dict(pid=pid, **identity))
+    finally:
+        kernel.CloseHandle(host_handle)
+
+
+def retire_legacy_panel(root, binding, selected):
+    pointer = _read_record(root/"current.json")
+    if pointer.get("current") != selected or pointer.get("localWindowRelease") != selected:
+        raise RuntimeError("New panel pin is not selected for handoff")
+    release = binding["release"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release) or release == selected:
+        raise RuntimeError("Invalid legacy panel handoff release")
+    c, _, k = native_api()
+    processes = []
+
+    def reopen(expected, access):
+        handle = k.OpenProcess(0x1000 | 0x100000 | access, False, expected["pid"])
+        if not handle:
+            error = c.get_last_error()
+            if error == 87:
+                return None
+            raise native_process_error(error, "OpenProcess")
+        processes.append(handle)
+        if process_birth(handle) != expected["created"]:
+            raise RuntimeError("Legacy panel process birth changed before handoff")
+        return handle
+
+    try:
+        host, node = binding["host"], binding["node"]
+        host_handle = reopen(host, 0)
+        child = reopen(node, 1)
+        if child and not process_exited(child):
+            # The installer can move the mapped stable EXE after capture.
+            # Keep its original native birth and parent, independent of its path.
+            if (not host_handle or process_exited(host_handle) or process_parent(child) != host["pid"]
+                    or not outside_jobs(host_handle)
+                    or not installed_panel_host_image(root, process_identity(host_handle)["image"])):
+                raise RuntimeError("Legacy panel changed before handoff")
+            rows = {int(row["ProcessId"]): row for row in process_snapshot()}
+            entry = node_entrypoint(rows.get(node["pid"], {}))
+            args = command_arguments(rows.get(host["pid"], {}).get("CommandLine"))
+            if (not entry or entry.resolve() != root/"releases"/release/PANEL_NODE_ENTRY
+                    or args[1:] not in (["--local-window-web"], ["--local-window"])
+                    or not panel_outside_runtime_cohorts(root, child, rows)):
+                raise RuntimeError("Legacy panel commands changed before handoff")
+            terminate_retained(node["pid"], child, dict(created=node["created"], image=node["image"]))
+        for handle in reversed(processes):
+            if k.WaitForSingleObject(handle, 5000) != 0:
+                raise RuntimeError("Legacy panel did not release its native owner")
+    finally:
+        for handle in processes:
+            k.CloseHandle(handle)
+
+
 class RetirementScopeChanged(RuntimeError):
     """The updater has no authority to retire or replace the current Host."""
 
 
 def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=None, expected_host=None, before_effect=None):
-    c, w, k = native_api(); records = []
+    records = []
     retained = scope.setdefault("handles",{}) if scope is not None else {}
     known_rows = scope.setdefault("rows",{}) if scope is not None else {}
     authorized = scope.setdefault("authorized",set()) if scope is not None else set()
+    panel_proofs = {}
+    exited_panels = {}
     started = time.monotonic(); deadline = started + 45
     metrics = dict(snapshotCalls=0, snapshotMs=0, captureMs=0, terminateMs=0, waitMs=0, captured=0,
                    nativeStopAttempted=False)
     def budget():
         if time.monotonic() >= deadline:
             raise RuntimeError("Selected process retirement did not converge")
+    def observe_panel_exit(pid):
+        proof = panel_proofs.get(pid)
+        if proof is None:
+            return
+        handle, identity, _ = proof
+        try:
+            exited = process_exited(handle)
+        except OSError as error:
+            raise RetirementScopeChanged("Independent native panel exit is unproved") from error
+        if exited:
+            exited_panels.setdefault(pid, set()).add(int(identity["created"])//10)
+            k.CloseHandle(handle)
+            del panel_proofs[pid]
+    def is_exited_panel(pid, row):
+        if pid not in exited_panels:
+            return False
+        try:
+            return int(row.get("Created") or 0)//10 in exited_panels[pid]
+        except (TypeError, ValueError):
+            return False
     def snapshot():
         budget(); before = time.monotonic()
         try:
             rows = {int(row["ProcessId"]): row for row in process_snapshot()}
-            if expected_host is not None:
-                for pid, row in rows.items():
-                    image = row.get("ExecutablePath")
-                    if image and Path(image).resolve() == root/"AgentHub.RuntimeHost.exe" and (
-                            pid != expected_host["pid"] or int(row["Created"])//10 != int(expected_host["created"])//10):
+            for pid in list(panel_proofs):
+                observe_panel_exit(pid)
+            hosts = set()
+            panels = set()
+            for pid, row in rows.items():
+                # WMI can repeat an old row after the native object has exited.
+                # Only this exact birth is excluded if Windows reuses its PID.
+                if is_exited_panel(pid, row):
+                    panels.add(pid)
+                    continue
+                image = row.get("ExecutablePath")
+                if not image or Path(image).resolve() != root/"AgentHub.RuntimeHost.exe":
+                    continue
+                try:
+                    same_pid = expected_host is not None and pid == expected_host["pid"]
+                    if same_pid and int(row["Created"])//10 != int(expected_host["created"])//10:
                         raise RetirementScopeChanged("Selected native Host changed before retirement")
-            return rows
+                    previous_panel = panel_proofs.get(pid)
+                    args = command_arguments(row["CommandLine"]) if row.get("CommandLine") else []
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    raise RetirementScopeChanged("Native Host identity is unavailable") from error
+                if args[1:] in (["--local-window-web"], ["--local-window"]):
+                    try:
+                        proof = None if same_pid else retain_independent_panel(root, row, rows)
+                    except (OSError, RuntimeError, KeyError, TypeError, ValueError) as error:
+                        raise RetirementScopeChanged("Independent native panel ownership is unproved") from error
+                    if proof is None:
+                        observe_panel_exit(pid)
+                        if is_exited_panel(pid, row):
+                            panels.add(pid)
+                            continue
+                        raise RetirementScopeChanged("Independent native panel ownership is unproved")
+                    if previous_panel:
+                        k.CloseHandle(proof[0])
+                        if proof[1:] != previous_panel[1:]:
+                            raise RetirementScopeChanged("Independent native panel identity changed")
+                    else:
+                        panel_proofs[pid] = proof
+                    panels.add(pid)
+                    continue
+                if expected_host is not None and not same_pid:
+                    raise RetirementScopeChanged("Selected native Host changed before retirement")
+                hosts.add(pid)
+            if len(hosts) > 1:
+                raise RetirementScopeChanged("Multiple native Hosts match the selected installation")
+            for pid in panel_proofs.keys() - panels:
+                observe_panel_exit(pid)
+                if pid in panel_proofs:
+                    raise RetirementScopeChanged("Independent native panel disappeared from process discovery")
+            return rows, panels
         finally:
             metrics["snapshotCalls"] += 1
             metrics["snapshotMs"] += (time.monotonic()-before)*1000
@@ -1322,14 +1637,15 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                        nativeOperation=getattr(error,"native_operation","OpenProcess"),
                        winerror=getattr(error,"winerror",None),handleState=k.WaitForSingleObject(handle,0)))
     try:
+        c, w, k = native_api()
         # Root discovery is version independent; descendants are captured before
         # parents are stopped. A foreign Hub root cuts off that branch.
         while True:
-            bypid = snapshot()
+            bypid, panels = snapshot()
             for pid, (handle, _) in list(retained.items()):
                 if process_exited(handle) or pid not in authorized:
                     k.CloseHandle(handle); del retained[pid]
-            wanted = {pid for pid, row in bypid.items() if selected_process(row, root)}
+            wanted = {pid for pid, row in bypid.items() if pid not in panels and selected_process(row, root)}
             edges = {}
             for pid, item in retained.items():
                 if not process_exited(item[0]): wanted.add(pid)
@@ -1337,7 +1653,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             while changed:
                 changed = False
                 for pid, row in bypid.items():
-                    if pid in wanted or int(row["ParentProcessId"]) not in wanted: continue
+                    if pid in wanted or pid in panels or int(row["ParentProcessId"]) not in wanted: continue
                     parent_pid = int(row["ParentProcessId"])
                     parent_row = bypid.get(parent_pid)
                     if not parent_row or not descendant_birth_matches(parent_row, row): continue
@@ -1406,7 +1722,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
             metrics["captured"] = max(metrics["captured"],len(retained))
             # One fresh discovery for the complete batch, while every original
             # native handle is retained. Never query all WMI processes per PID.
-            fresh = snapshot() if retained else {}
+            fresh, _ = snapshot() if retained else ({}, set())
             for pid, (handle, _) in retained.items():
                 budget()
                 if process_exited(handle): continue
@@ -1474,6 +1790,7 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
         emit("failed")
         raise
     finally:
+        for handle, _, _ in panel_proofs.values(): k.CloseHandle(handle)
         if scope is None:
             for handle, _ in retained.values(): k.CloseHandle(handle)
 
@@ -1564,7 +1881,7 @@ def selected_runtime_job_scope(root, worker):
                     manifestSha256=file_hash(root/"releases"/release_id/"runtime-manifest.json"))
     host, node = ready_process_proof(root, previous)
     c, _, k = native_api()
-    job = k.OpenJobObjectW(4, False, f"Local\\IIITYRAELIII.AgentHub.{host['pid']}")
+    job = k.OpenJobObjectW(4, False, runtime_cohort_job_name(root, host["pid"]))
     if not job:
         raise RuntimeError("Selected runtime Job is unavailable; independence unproved")
     try:
@@ -1765,7 +2082,7 @@ def assert_launched(root, pid, created, web=None):
     finally: k.CloseHandle(handle)
 
 
-INSTALL_MODES = {"wait": "Дождаться текущих ходов", "force": "Завершить все ходы"}
+INSTALL_MODES = {"wait": "Дождаться ходов, если Hub умеет ждать", "force": "Завершить все ходы"}
 
 
 def choose_install_mode(value, chooser=None):
@@ -1777,7 +2094,7 @@ def choose_install_mode(value, chooser=None):
         if value not in INSTALL_MODES: raise ValueError("Installation mode was not selected")
         return value
     if not sys.stdin.isatty():
-        raise ValueError("Choose --mode wait (Дождаться текущих ходов) or --mode force (Завершить все ходы)")
+        raise ValueError("Choose --mode wait (wait if supported; legacy Hub may be stopped) or --mode force")
     import tkinter as tk
     window = tk.Tk(); window.title("Обновление Agent Hub")
     selected = []
@@ -1791,6 +2108,28 @@ def choose_install_mode(value, chooser=None):
     return selected[0]
 
 
+def select_wait_admission_protocol(health, root, previous):
+    state = health.get("installerCutover")
+    if health.get("live") is True and health.get("ready") is True and "installerCutover" not in health:
+        return None
+    if (health.get("live") is True and health.get("ready") is True
+            and isinstance(state, dict) and type(state.get("protocol")) is int and state["protocol"] == 1):
+        if type(state.get("waitAdmissionProtocol")) is int and state["waitAdmissionProtocol"] == 2:
+            return 2
+        # Only the published predecessor verified to fence journal admission
+        # can use the omitted-field handshake. A malformed v2 is not v1.
+        if ("waitAdmissionProtocol" not in state and state.get("admissionClosed") is False
+                and "operationId" in state and state["operationId"] is None):
+            manifest = (root/"releases"/previous["releaseId"]/"runtime-manifest.json").read_bytes()
+            if hashlib.sha256(manifest).hexdigest() != previous["manifestSha256"]:
+                raise RuntimeError("Previous installation changed before wait admission")
+            source = json.loads(manifest)
+            if (source.get("releaseVersion") == "2.1.31+build.29931213"
+                    and source.get("publicationRevision") == "8bd28c9a278b9541faa8e339d59f34811aa17395"):
+                return 1
+    raise RuntimeError("This Hub cannot confirm wait-current mode; choose --mode force explicitly")
+
+
 def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep, claim=None):
     """Observe the existing run/admission owner; never infer idle from failure."""
     def read_state(health):
@@ -1798,7 +2137,8 @@ def wait_for_current_turns(probe, operation_id, expected, record=lambda value: N
         if (not health.get("live") or not health.get("ready") or health.get("process") != expected
                 or state.get("protocol") != 1 or state.get("operationId") != operation_id
                 or state.get("mode") != "wait" or type(state.get("admissionClosed")) is not bool
-                or (claim is None and not state["admissionClosed"])
+                or (claim is None and (not state["admissionClosed"] or "waitAdmissionProtocol" in state
+                    or type(state.get("revision")) is not int or state["revision"] <= 0))
                 or (claim is not None and state.get("waitAdmissionProtocol") != 2)):
             raise RuntimeError("Cannot confirm waiting installation identity/admission; no force stop authorized")
         counts = [state.get("activeCount"), state.get("unknownCount")]
@@ -1834,7 +2174,19 @@ import {appendFileSync} from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 const [pkg,root,id,action,input] = process.argv.slice(2);
-const load = p => import(pathToFileURL(path.join(pkg,'runtime',p)).href);
+let packageBody=path.join(pkg,'runtime');
+if (!await fs.stat(packageBody).then(()=>true,error=>{if(error.code==='ENOENT') return false; throw error;})) {
+  const {createHash}=await import('node:crypto');
+  const descriptor=JSON.parse(await fs.readFile(path.join(pkg,'package-manifest.json'),'utf8'));
+  if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(descriptor.releaseId??'')) throw Error('Invalid moved package identity');
+  packageBody=path.join(root,'releases',descriptor.releaseId);
+  const manifest=await fs.readFile(path.join(packageBody,'runtime-manifest.json'));
+  const hash=createHash('sha256').update(manifest).digest('hex');
+  if (hash!==descriptor.files?.find(f=>f.path==='runtime/runtime-manifest.json')?.sha256
+    && hash!==descriptor.preparedManifestSha256)
+    throw Error('Moved package manifest changed');
+}
+const load = p => import(pathToFileURL(path.join(packageBody,p)).href);
 if (["previous", "package-preflight", "package-install"].includes(action)) {
   const {createHash}=await import('node:crypto');
   const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -1857,6 +2209,14 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
       if(current===path.dirname(current)) break;
     }
   }
+  async function requireVolume(source) {
+    const destination = await statOrMissing(releases) ? releases
+      : await statOrMissing(root) ? root : path.dirname(root);
+    await verifyPlainDirectories(destination);
+    const [from,to]=await Promise.all([fs.lstat(source,{bigint:true}),fs.lstat(destination,{bigint:true})]);
+    if(!from.isDirectory() || from.isSymbolicLink() || !to.isDirectory()
+      || to.isSymbolicLink() || from.dev!==to.dev) throw Error('Verified package tree must be on the selected runtime volume');
+  }
   async function readPrevious() {
     const pointer=await fs.readFile(path.join(root,'current.json'),'utf8')
       .then(JSON.parse,error=>{ if(error.code==='ENOENT') return null; throw error; });
@@ -1866,25 +2226,29 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
     await verifyPlainDirectories(directory);
     await verifyRuntimeManifest(directory,pointer.current);
     const raw=await fs.readFile(path.join(directory,'runtime-manifest.json'));
-    return {releaseId:pointer.current,manifestSha256:hash(raw)};
+    const {releaseVersion,version}=JSON.parse(raw);
+    return {releaseId:pointer.current,manifestSha256:hash(raw),artifactVersion:releaseVersion ?? version};
   }
   function samePrevious(actual,expected) {
     return actual?.releaseId===expected?.releaseId && actual?.manifestSha256===expected?.manifestSha256;
   }
   if(action==='previous') {
     const previous=await readPrevious();
-    if(!previous) throw Error('Current runtime is missing');
-    console.log(JSON.stringify(previous));
+    const identity=previous===null ? null : {releaseId:previous.releaseId,manifestSha256:previous.manifestSha256};
+    console.log(JSON.stringify(identity));
     process.exit(0);
   }
   const supplied=JSON.parse(await fs.readFile(input,'utf8'));
-  const manifest=await fs.readFile(path.join(pkg,'runtime','runtime-manifest.json'));
+  const source=path.join(pkg,'runtime');
+  const manifest=await fs.readFile(await statOrMissing(source) ? path.join(source,'runtime-manifest.json')
+    : path.join(pkg,'runtime-manifest.public.json'));
   const descriptor=await fs.readFile(path.join(pkg,'package-manifest.json'));
   const selected=JSON.parse(manifest), declared=JSON.parse(descriptor);
   if(declared.schema!==1 || !releaseIdPattern.test(selected.releaseId ?? '') || declared.releaseId!==selected.releaseId
-    || declared.version!==selected.releaseVersion)
+    || declared.version!==selected.releaseVersion || declared.sourceCommit!==selected.publicationRevision
+    || declared.files?.find(file=>file.path==='runtime/runtime-manifest.json')?.sha256!==hash(manifest))
     throw Error('Selected runtime and package identities differ');
-  const {manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
+  const {calendarVersion,manifestVersionIdentity}=await load('src/domain/agent-hub-version.mjs');
   manifestVersionIdentity(selected);
   const proof={releaseId:selected.releaseId,manifestSha256:hash(manifest),descriptorSha256:hash(descriptor)};
   const target=path.join(releases,selected.releaseId);
@@ -1895,30 +2259,36 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
     const installed=await fs.readFile(path.join(target,'runtime-manifest.json'));
     if(!runtimeManifestMatchesPackage(installed,manifest)) throw Error('Release ID already exists with different bytes');
     await verifyRuntimeManifest(target,selected.releaseId);
-    return true;
+    return hash(installed);
   }
-  const {installPreparedRuntime,activateRuntime,runtimeStatus}=await load('src/runtime/runtime-manager.mjs');
+  let manager=await load('src/runtime/runtime-manager.mjs');
   const {protectRuntimeDirectory,protectRuntimeConfig}=await load('src/infrastructure/filesystem/runtime-security.mjs');
   const {withPublicationLock}=await load('src/infrastructure/process/publication-lock.mjs');
   const {initialRuntimeProjectConfiguration}=await load('src/infrastructure/filesystem/config.mjs');
-  if([verifyRuntimeManifest,runtimeManifestMatchesPackage,installPreparedRuntime,activateRuntime,runtimeStatus,
+  if([verifyRuntimeManifest,runtimeManifestMatchesPackage,manager.installPreparedRuntime,manager.activateRuntime,manager.runtimeStatus,
     protectRuntimeDirectory,protectRuntimeConfig,withPublicationLock,initialRuntimeProjectConfiguration]
     .some(port=>typeof port!=='function')) throw Error('Selected package has no compatible installation primitives');
   const previous=await readPrevious();
   const expected=action==='package-preflight'?supplied:supplied.previous;
   if(!samePrevious(previous,expected)) throw Error('Selected runtime changed before package installation');
+  await requireVolume(pkg);
+  if(await statOrMissing(source)) await verifyRuntimeManifest(source,selected.releaseId);
   await verifyTargetIfPresent();
   if(action==='package-preflight') {
-    console.log(JSON.stringify(proof));
+    // Calendar-version distributions predate the autonomous wait protocol.
+    // Use the verified installed manifest, never the request or the ZIP name.
+    const legacyCalendar=/^(2026\.\d{2}\.\d{2})(?:\.[1-9]\d*)?$/u.exec(previous?.artifactVersion ?? '');
+    const beforeWaitProtocol=legacyCalendar && calendarVersion(legacyCalendar[1]) && legacyCalendar[1]<'2026.11.18';
+    console.log(JSON.stringify({
+      ...proof, ...(beforeWaitProtocol ? { previousCalendarVersion: previous.artifactVersion } : {}),
+    }));
     process.exit(0);
   }
   if(Object.keys(proof).some(key=>proof[key]!==supplied.package?.[key])) throw Error('Selected package changed after preflight');
   async function requireStopped() {
-    const status=await runtimeStatus({runtimeRoot:root,requireProcessEvidence:true});
+    const status=await manager.runtimeStatus({runtimeRoot:root,requireProcessEvidence:true});
     if(status.running) throw Error('Runtime is running; use the existing owner stopped-writer window');
   }
-  const source=path.join(pkg,'runtime');
-  const {randomUUID}=await import('node:crypto');
   const {constants}=await import('node:fs');
   await requireStopped();
   await fs.mkdir(root,{recursive:true});
@@ -1928,16 +2298,17 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
     if(!samePrevious(await readPrevious(),expected)) throw Error('Selected current changed before installation');
     await fs.mkdir(releases,{recursive:true});
     await protectRuntimeDirectory(releases);
-    if(!await verifyTargetIfPresent()) {
-      const staging=path.join(releases,'.distribution-'+randomUUID());
-      try {
-        await fs.cp(source,staging,{recursive:true,errorOnExist:true,force:false});
-        await verifyRuntimeManifest(staging,selected.releaseId);
-        if(hash(await fs.readFile(path.join(staging,'runtime-manifest.json')))!==proof.manifestSha256)
-          throw Error('Staged package manifest changed');
-        await requireStopped();
-        await fs.rename(staging,target);
-      } finally { await fs.rm(staging,{recursive:true,force:true}); }
+    let targetSha=await verifyTargetIfPresent();
+    if(!targetSha) {
+      await requireVolume(source);
+      if(hash(await fs.readFile(path.join(source,'runtime-manifest.json')))!==proof.manifestSha256)
+        throw Error('Staged package manifest changed');
+      await requireStopped();
+      await fs.rename(source,target);
+      await verifyRuntimeManifest(target,selected.releaseId);
+      targetSha=proof.manifestSha256;
+      packageBody=target;
+      manager=await load('src/runtime/runtime-manager.mjs');
     }
     const config=path.join(root,'config.json');
     const configInfo=await statOrMissing(config);
@@ -1953,10 +2324,21 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
     async function beforeCommit() {
       await requireStopped();
       if(!samePrevious(await readPrevious(),expected)) throw Error('Current changed during installation');
+      if(hash(await fs.readFile(path.join(target,'runtime-manifest.json')))!==targetSha)
+        throw Error('Installed runtime manifest differs from the verified package');
     }
-    await installPreparedRuntime({runtimeRoot:root,releaseRoot:target,releaseId:selected.releaseId,
-      beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
-    await activateRuntime({sourceRoot:target,runtimeRoot:root,retireLegacyConfig:false,retireWorkspaceRuntime:false});
+    const panelHandoff=supplied.panelUpgrade ? {
+      inspect:async release=>JSON.parse(execFileSync(supplied.panelUpgrade.python,
+        [supplied.panelUpgrade.installer,'--capture-legacy-panel',root,release],{windowsHide:true,encoding:'utf8'})),
+      retire:async (binding,selected)=>execFileSync(supplied.panelUpgrade.python,
+        [supplied.panelUpgrade.installer,'--retire-legacy-panel',root,JSON.stringify(binding),selected],{windowsHide:true,stdio:'pipe'}),
+    } : undefined;
+    await beforeCommit();
+    await manager.installPreparedRuntime({runtimeRoot:root,releaseRoot:target,releaseId:selected.releaseId,
+      expectedManifestSha256:targetSha,panelHandoff,beforeStableLauncherCommit:beforeCommit,beforePointerCommit:beforeCommit});
+    if(hash(await fs.readFile(path.join(target,'runtime-manifest.json')))!==targetSha)
+      throw Error('Installed runtime manifest differs from the verified package');
+    await manager.activateRuntime({sourceRoot:target,runtimeRoot:root,retireLegacyConfig:false,retireWorkspaceRuntime:false});
   },{lockTarget:path.join(root,'publication'),timeoutMs:10000});
   console.log(JSON.stringify({installed:selected.releaseId,restarted:false}));
   process.exit(0);
@@ -2052,11 +2434,14 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     let current=store.get(id);
     for(;;) {
       const binding=current?.metadata?.autonomousInstaller;
+      const ownsLegacyWait=binding?.waitAdmissionProtocol===1
+        && binding.nativeStopFence===1 && binding.workerPid===process.ppid;
       if(current?.status==='failed' && current.phase==='installer-wait-refused') return current;
       if(current?.status!=='running' || binding?.mode!=='wait'
+        || (binding.waitAdmissionProtocol===1 && !ownsLegacyWait)
         || (current.phase!=='installer-waiting'
-          && !(current.phase==='installer-stopping' && binding.waitAdmissionProtocol===2)
-          && !(current.phase==='installer-retiring' && binding.waitAdmissionProtocol===2
+          && !(current.phase==='installer-stopping' && (binding.waitAdmissionProtocol===2 || ownsLegacyWait))
+          && !(current.phase==='installer-retiring' && (binding.waitAdmissionProtocol===2 || ownsLegacyWait)
             && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))
         throw Error('Not a pre-stop waiting original');
       const changed=store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
@@ -2067,13 +2452,20 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     }
   });
 } else if(action==='wait-complete') {
-  if(!op || op.phase!=='installer-waiting' || op.metadata?.autonomousInstaller?.mode!=='wait'
-     || op.metadata.autonomousInstaller.waitAdmissionProtocol===2)
-    throw Error('Not a waiting original');
-  if(process.platform==='win32' && (await fs.realpath(op.metadata.autonomousInstaller.runtimeRoot)).toLowerCase()!==root.toLowerCase())
+  const binding=op?.metadata?.autonomousInstaller;
+  const state=value.state;
+  if(op?.status!=='running' || op.phase!=='installer-waiting' || binding?.mode!=='wait'
+     || binding.waitAdmissionProtocol!==1 || binding.nativeStopFence!==1 || binding.workerPid!==process.ppid
+     || state?.operationId!==id || state.revision!==op.revision || state.mode!=='wait'
+     || state.protocol!==1 || Object.hasOwn(state,'waitAdmissionProtocol') || state.admissionClosed!==true
+     || state.activeCount!==0 || state.unknownCount!==0 || state.pendingAdmission!==false
+     || !value.process?.instanceId || value.process.releaseId!==binding.previous?.releaseId
+     || !Number.isSafeInteger(value.process.pid) || value.process.pid!==value.oldProcesses?.[1]?.pid)
+    throw Error('Legacy waiting original or drain proof changed');
+  if(process.platform==='win32' && (await fs.realpath(binding.runtimeRoot)).toLowerCase()!==root.toLowerCase())
     throw Error('Waiting admission root changed before stopping');
   const changed=await mutate(()=>store.transition(id,{phase:'installer-stopping',metadata:{autonomousWait:value}},
-    {expectedRevision:op.revision}));
+    {expectedRevision:state.revision}));
   if(!changed.applied) throw Error('Waiting checkpoint changed'); op=changed.operation;
 } else if(action==='create') {
   if(value.physicalRuntimeRoot!==undefined && (value.mode!=='wait'
@@ -2085,10 +2477,12 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}}));
 } else if(action==='force-begin-refused') {
   const {isDeepStrictEqual}=await import('node:util');
+  const binding=op?.metadata?.autonomousInstaller;
+  const refusedNativeStop=value.error?.nativeStopAttempted===false && binding?.nativeStopFence===1;
   if(!isDeepStrictEqual(op,value.expectedOriginal) || op?.status!=='running'
-    || !['installer-preparing','installer-stopping'].includes(op.phase)
-    || op.metadata?.autonomousInstaller?.mode!=='force'
-    || op.metadata.autonomousInstaller.workerPid!==process.ppid)
+    || (!['installer-preparing','installer-stopping'].includes(op.phase)
+      && !(op.phase==='installer-retiring' && refusedNativeStop))
+    || binding?.mode!=='force' || binding.workerPid!==process.ppid)
     throw Error('Force refusal does not own the original before native stop');
   const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'force-refused',
     phase:'installer-force-refused-before-stop',metadata:{autonomousError:value.error}},
@@ -2099,10 +2493,12 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const [before,after]={
     'force-begin':['installer-preparing','installer-stopping'],
     'native-stop-begin':['installer-stopping','installer-retiring'],
-    'apply-begin':['installer-backed-up','installer-applying'],
+    'apply-begin':['installer-retiring','installer-applying'],
   }[action];
   const binding=op?.metadata?.autonomousInstaller;
-  if(op?.status!=='running' || op.phase!==before || !binding
+  const provedStopped=action==='apply-begin' && op?.phase==='installer-stopping'
+    && (binding?.workerPid===process.ppid || op.metadata?.autonomousResume || op.metadata?.autonomousPartialResume);
+  if(op?.status!=='running' || (op.phase!==before && !provedStopped) || !binding
     || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
     throw Error('Installer effect checkpoint does not own this phase');
   const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
@@ -2119,29 +2515,6 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const key=action==='resume-prestop'?'autonomousResume':'autonomousPartialResume';
   const changed=await mutate(()=>store.transition(id,{phase:'installer-stopping',metadata:{[key]:{...value,workerPid:process.ppid}}},{expectedRevision:op.revision}));
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
-} else if(action==='backup') {
-  const {backupStoppedRuntime}=await load('src/infrastructure/persistence/runtime-maintenance-backup.mjs');
-  const projection='src/interfaces/web/maintenance-startup-probe.mjs';
-  const descriptor=JSON.parse(await fs.readFile(path.join(pkg,'package-manifest.json'),'utf8'));
-  // Older verified packages still own the same stopped backup without a viewer.
-  const withBackupProgressProbe=descriptor.files.some(file=>file.path==='runtime/'+projection)
-    ? (await load(projection)).withBackupProgressProbe : (_options,copy)=>copy();
-  const sealed=await withBackupProgressProbe({runtimeRoot:root,operationId:id,createdAt:op.createdAt,
-    onTiming:timing=>appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
-      JSON.stringify({operationId:id,...timing})+'\n')},async onProgress=>{
-    const proof=await backupStoppedRuntime({runtimeRoot:root,destination:value.destination,onProgress,
-      onCreated:async scope=>{
-        const {installerBackupIntent}=await load('src/infrastructure/persistence/autonomous-installer-storage.mjs');
-        const attempt=await installerBackupIntent(scope);
-        const saved=await mutate(()=>store.transition(id,{metadata:{autonomousBackupAttempt:attempt}},{expectedRevision:op.revision}));
-        if(!saved.applied) throw Error('Backup creation checkpoint refused'); op=saved.operation;
-      },
-      assertStopped:async()=>execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'})});
-    const {sealRuntimeUpdateBackup}=await load('src/infrastructure/persistence/runtime-update-backup-retention.mjs');
-    return sealRuntimeUpdateBackup(proof);
-  });
-  const changed=await mutate(()=>store.transition(id,{phase:'installer-backed-up',metadata:{autonomousBackup:sealed}},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Original backup checkpoint refused'); op=changed.operation;
 } else if(action==='restore') {
   const {createHash}=await import('node:crypto');
   const pointer=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
@@ -2293,6 +2666,8 @@ def autonomous_worker(request_file):
     lock = ExitStack()
     admitted = False; previous = None; install_started = False; descriptor = None
     waiting = False
+    wait_admission_protocol = None
+    legacy_create_unconfirmed = False
     retirement_scope = {}
     replacement_host = None
     codex_preflight = None
@@ -2309,18 +2684,20 @@ def autonomous_worker(request_file):
         with (cache/"stop-targets.jsonl").open("a",encoding="utf-8") as out:
             out.write(json.dumps(dict(operationId=request["operationId"],processes=value))+"\n")
             out.flush(); os.fsync(out.fileno())
-    node = shutil.which("node"); package = cache/"verified"
+    node = shutil.which("node"); package = None
     def owner(action, value=None):
         data = cache/("input-"+action+".json")
-        if value is not None:
-            if action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
+        if value is not None or action == "package-preflight":
+            if action in ("package-preflight", "package-install"):
+                _write_package_owner_input(data, value)
+            elif action in ("wait-probe", "wait-close", "wait-wake") and data.exists():
                 if _read_record(data) != value:
                     raise RuntimeError("Retained installer IPC input changed")
             else:
                 _write_record(data,value)
         before = time.monotonic()
-        result = subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),request["operationId"],action,
-                                 *([str(data)] if value is not None else [])],
+        result = subprocess.run([node,str(cache/"installer-owner.mjs"),node_path(package),str(root),request["operationId"],action,
+                                 *([str(data)] if value is not None or action == "package-preflight" else [])],
                                 check=False, capture_output=True,encoding="utf-8",env=environment,creationflags=0x08000000)
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
         if result.returncode:
@@ -2334,12 +2711,33 @@ def autonomous_worker(request_file):
         except (OSError,RuntimeError,ValueError) as error:
             stage("wait-wake-error "+str(error))
 
+    def settle_force_refusal(error, *, refused_native_stop=False):
+        # A joined refusal may leave the original in retiring if the SQLite
+        # transition committed and the worker did not receive its response.
+        try:
+            original = read_update_original(root,request["operationId"])
+            phases = ("installer-preparing", "installer-stopping")
+            if refused_native_stop:
+                phases += ("installer-retiring",)
+            if (original and original.get("status") == "running" and original.get("phase") in phases
+                    and original.get("metadata",{}).get("autonomousInstaller") == binding):
+                diagnostic = dict(code=type(error).__name__,diagnostic=str(error)[:1000])
+                if refused_native_stop:
+                    diagnostic["nativeStopAttempted"] = False
+                owner("force-begin-refused",dict(expectedOriginal=original,error=diagnostic))
+                wake_admission(previous_launch_root or root)
+        except (OSError, RuntimeError, ValueError) as checkpoint_error:
+            stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+
     try:
         lock.enter_context(installer_runtime_mutex(root))
         environment = clean_installer_environment()
         worker_proof = verified_worker_scope(root, cache, worker_handle)
         job_scope = worker_proof.get("retirementScope")
         _write_record(cache/"worker-started.json",worker_proof)
+        old = read_update_original(root,request["operationId"])
+        if old is not None and not (request.get("resume") or request.get("resumePartial")):
+            stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
         stage("verifying-package")
         archive = Path(request["archive"]) if request.get("archive") else None
         checksum = request.get("sha256")
@@ -2347,12 +2745,16 @@ def autonomous_worker(request_file):
             archive, tag, selected = fetch_release(request["release"],cache)
             if checksum and checksum != selected["sha256"]: raise ValueError("Additional package pin differs")
             checksum = selected["sha256"]
-        descriptor = extract_verified(archive,checksum,package)
+        payload = lock.enter_context(tempfile.TemporaryDirectory(prefix=".agenthub-payload-",
+            dir=windows_filesystem_path(runtime_volume_parent(root))))
+        package = Path(payload)/"verified"
+        descriptor = extract_verified(archive, checksum, package, installed_runtime=root)
         if request.get("release"): verify_release_descriptor(descriptor,package,selected)
         if not node: raise RuntimeError("Node.js 22.5 or newer is required")
         subprocess.run([node,"-e","require('node:sqlite')"],check=True,capture_output=True,env=environment,creationflags=0x08000000)
         (cache/"installer-owner.mjs").write_text(OWNER_MODULE,encoding="utf-8")
         previous = owner("previous")
+        verified_package = owner("package-preflight", previous)
         if job_scope is not None and any(previous.get(key) != job_scope[key]
                                          for key in ("releaseId", "manifestSha256")):
             raise RuntimeError("Selected runtime changed before installation admission")
@@ -2363,36 +2765,44 @@ def autonomous_worker(request_file):
         stage("checking-package-before-stop")
         verified_package = owner("package-preflight",previous)
         package_input = cache/"input-package-install.json"
-        _write_record(package_input,dict(previous=previous,package=verified_package))
+        _write_record(package_input,dict(previous=previous,package=verified_package,
+                          panelUpgrade=dict(python=sys.executable,installer=str(Path(__file__).resolve()))))
         mode = request["mode"]
         if mode not in INSTALL_MODES: raise ValueError("Missing explicit installation mode")
         wait_process = None
-        atomic_wait_admission = False
         admission_root = root
         previous_launch_root = None
         previous_processes = None
         previous_observed_stopped = False
+        force_reason = None
         if mode == "wait":
             # A wait timeout is an observation failure. Keep the exact Ready
             # process and launch address as authority before trying IPC again.
             previous_processes, (previous_launch_root, admission_root) = ready_process_proof(root,previous,with_roots=True)
-            while True:
-                support = owner("wait-probe",dict(launchRoot=str(admission_root)))
-                if support.get("observation") != "timeout":
-                    break
-                if ready_process_proof(root,previous,with_roots=True) != (previous_processes,(previous_launch_root,admission_root)):
-                    raise RuntimeError("Waiting Hub changed during IPC timeout")
-                recheck_job_scope()
-                stop_trace(dict(stage="wait-ipc-retry",action="initial-probe"))
-                time.sleep(1)
-            if (not support.get("live") or not support.get("ready")
-                    or support.get("installerCutover",{}).get("protocol") != 1
-                    or support["installerCutover"].get("waitAdmissionProtocol") != 2):
-                raise RuntimeError("This Hub cannot confirm wait-current mode; choose --mode force explicitly")
-            wait_process = support.get("process")
-            atomic_wait_admission = True
-            if not wait_process or wait_process.get("pid") != previous_processes[1]["pid"]:
-                raise RuntimeError("Waiting endpoint is not the selected native Hub")
+            if verified_package.get("previousCalendarVersion"):
+                force_reason = "calendar-runtime-predates-wait"
+            else:
+                while True:
+                    support = owner("wait-probe",dict(launchRoot=str(admission_root)))
+                    if support.get("observation") != "timeout":
+                        break
+                    if ready_process_proof(root,previous,with_roots=True) != (previous_processes,(previous_launch_root,admission_root)):
+                        raise RuntimeError("Waiting Hub changed during IPC timeout")
+                    recheck_job_scope()
+                    stop_trace(dict(stage="wait-ipc-retry",action="initial-probe"))
+                    time.sleep(1)
+                wait_admission_protocol = select_wait_admission_protocol(support, root, previous)
+                wait_process = support.get("process")
+                if (not isinstance(wait_process, dict) or wait_process.get("pid") != previous_processes[1]["pid"]
+                        or wait_process.get("releaseId") != previous["releaseId"] or not wait_process.get("instanceId")):
+                    raise RuntimeError("Waiting endpoint is not the selected native Hub")
+                if wait_admission_protocol is None:
+                    force_reason = "authenticated-runtime-has-no-wait"
+            if force_reason:
+                selected_admission_root = admission_root
+                mode = "force"
+                admission_root = root
+                stop_trace(dict(stage="wait-unavailable-selected-force",reason=force_reason))
         else:
             try:
                 previous_processes, (previous_launch_root, _) = ready_process_proof(root,previous,with_roots=True)
@@ -2410,8 +2820,10 @@ def autonomous_worker(request_file):
                                          requestSha256=file_hash(request_file)))
         if admission_root != root:
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
-        if atomic_wait_admission:
-            binding["waitAdmissionProtocol"] = 2
+        if wait_admission_protocol is not None:
+            binding["waitAdmissionProtocol"] = wait_admission_protocol
+        if force_reason:
+            binding.update(requestedMode=request["mode"],forceReason=force_reason,selectedOldProcesses=previous_processes)
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
             proof = verify_partial_stop_resume(root,Path(request["resumePartial"]["cache"]),old)
@@ -2427,8 +2839,12 @@ def autonomous_worker(request_file):
         else:
             if mode != "wait":
                 recheck_job_scope()
+            # The legacy runtime closes admission as soon as create commits.
+            legacy_create_unconfirmed = wait_admission_protocol == 1
+            waiting = legacy_create_unconfirmed
             op = owner("create",binding)
             if op["metadata"].get("autonomousInstaller") != binding: raise RuntimeError("Original installer binding differs")
+            legacy_create_unconfirmed = False
         stage("checking-codex-before-stop")
         codex_preflight = owner("codex-preflight")
         _write_record(cache/"codex-preflight.json",codex_preflight)
@@ -2459,57 +2875,52 @@ def autonomous_worker(request_file):
                 return observe_wait_ipc("wait-close",dict(process=wait_process,oldProcesses=proof,
                     launchRoot=str(admission_root)))
 
-            wait_for_current_turns(
+            settled = wait_for_current_turns(
                 lambda: observe_wait_ipc("wait-probe",dict(launchRoot=str(admission_root))),
                 request["operationId"],wait_process,
                 record=lambda state: stop_trace(dict(stage="waiting-current-turns",state=state)),
-                claim=claim_waiting_runtime)
-            verify_waiting_process()
+                claim=claim_waiting_runtime if wait_admission_protocol == 2 else None)
+            proof = verify_waiting_process()
+            if wait_admission_protocol == 1:
+                owner("wait-complete",dict(process=wait_process,state=settled,oldProcesses=proof))
             waiting = False
-        if mode == "force" and not request.get("resume") and not request.get("resumePartial"):
+        historical = request.get("resume") or request.get("resumePartial")
+        if mode == "force" and not historical:
             try:
+                if force_reason and ready_process_proof(root,previous,with_roots=True) != (
+                        previous_processes,(previous_launch_root,selected_admission_root)):
+                    raise RetirementScopeChanged("Selected legacy runtime changed before force admission")
                 owner("force-begin")
             except (OSError, RuntimeError, ValueError) as error:
-                # There has been no native stop call. The same journal row may
-                # already say stopping if the owner exited after committing CAS.
-                try:
-                    original = read_update_original(root,request["operationId"])
-                    if (original and original.get("status") == "running"
-                            and original.get("phase") in ("installer-preparing","installer-stopping")
-                            and original.get("metadata",{}).get("autonomousInstaller") == binding):
-                        owner("force-begin-refused",dict(expectedOriginal=original,
-                            error=dict(code=type(error).__name__,diagnostic=str(error)[:1000])))
-                        wake_admission(previous_launch_root or root)
-                except (OSError, RuntimeError, ValueError) as checkpoint_error:
-                    stage("force-refusal-checkpoint-error "+str(checkpoint_error))
+                settle_force_refusal(error)
                 raise
-        admitted = True; stage("stopping-selected-runtime")
+        stage("stopping-selected-runtime")
         launch_environment = dict(environment, AGENT_HUB_STARTUP_PRESENTATION_ID=request["operationId"])
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
         try:
-            historical = request.get("resume") or request.get("resumePartial")
+            admitted = True
             stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
                                     expected_host=expected_previous_host,
                                     before_effect=None if historical else lambda: owner("native-stop-begin"))
-        except BaseException:
-            if atomic_wait_admission and retirement_scope.get("refusedBeforeNativeStop") is True:
-                waiting = True
+        except BaseException as error:
+            if retirement_scope.get("refusedBeforeNativeStop") is True and not historical:
                 admitted = False
+                if wait_admission_protocol is not None:
+                    waiting = True
+                else:
+                    settle_force_refusal(error,refused_native_stop=True)
             raise
         if previous_observed_stopped and not stopped:
             previous_launch_root = root
         _write_record(cache/"retired.json",dict(processes=stopped))
-        stage("backing-up-durable-state")
-        owner("backup",dict(destination=str(cache/"backup"),python=sys.executable,installer=str(Path(__file__).resolve())))
         stage("installing-verified-package")
         stop_selected(root,inspect_only=True)
         owner("apply-begin")
         install_started = True
-        with (cache/"install.stdout").open("w",encoding="utf-8") as out, (cache/"install.stderr").open("w",encoding="utf-8") as err:
-            subprocess.run([node,str(cache/"installer-owner.mjs"),str(package),str(root),
-                            request["operationId"],"package-install",str(package_input)],check=True,
-                           stdout=out,stderr=err,env=environment,creationflags=0x08000000)
+        with (cache/"install.stdout").open("w",encoding="utf-8") as out:
+            result = owner("package-install", _read_record(package_input))
+            out.write(json.dumps(result)+"\n")
         stage("starting-new-host")
         _write_record(cache/"launch-intent.json",dict(releaseId=descriptor["releaseId"],installerPid=os.getpid()))
         with (cache/"host.stdout").open("w",encoding="utf-8") as out, (cache/"host.stderr").open("w",encoding="utf-8") as err:
@@ -2524,9 +2935,18 @@ def autonomous_worker(request_file):
         stage("error "+type(error).__name__+": "+str(error))
         if waiting:
             # A failed observation is not permission to kill/restore a live Hub.
-            owner("wait-failed",dict(code=type(error).__name__,diagnostic=str(error)[:1000]))
-            if atomic_wait_admission:
-                wake_admission(admission_root)
+            try:
+                if legacy_create_unconfirmed:
+                    original = read_update_original(root,request["operationId"])
+                    waiting = bool(original and original.get("metadata",{}).get("autonomousInstaller") == binding)
+                if waiting:
+                    refused = owner("wait-failed",dict(code=type(error).__name__,diagnostic=str(error)[:1000]))
+                    if wait_admission_protocol == 2:
+                        wake_admission(admission_root)
+                    else:
+                        _write_record(cache/"result.json",refused)
+            except (OSError, RuntimeError, ValueError) as checkpoint_error:
+                stage("wait-refusal-checkpoint-error "+str(checkpoint_error))
         if admitted and previous and not isinstance(error, RetirementScopeChanged):
             # The synchronous installer child is already joined. Retire only
             # this selected installation, restore verified prior code through
@@ -2607,21 +3027,28 @@ def autonomous_main():
         return autonomous_worker(Path(sys.argv[2]))
     if len(sys.argv)>1 and sys.argv[1]=="--assert-stopped":
         return stop_selected(Path(sys.argv[2]).resolve(),inspect_only=True)
+    if len(sys.argv)==4 and sys.argv[1]=="--capture-legacy-panel":
+        print(json.dumps(capture_legacy_panel(Path(sys.argv[2]).resolve(),sys.argv[3])))
+        return
+    if len(sys.argv)==5 and sys.argv[1]=="--retire-legacy-panel":
+        return retire_legacy_panel(Path(sys.argv[2]).resolve(),json.loads(sys.argv[3]),sys.argv[4])
     if len(sys.argv)>1 and sys.argv[1]=="--assert-launch":
         return assert_launched(Path(sys.argv[2]).resolve(),int(sys.argv[3]),sys.argv[4],
                                json.loads(sys.argv[5]) if len(sys.argv)>5 else None)
-    parser=argparse.ArgumentParser(description="Autonomous AgentHub installer: verify, stop selected Hub, back up, install, start and verify Ready.")
+    parser=argparse.ArgumentParser(description="Autonomous AgentHub installer: verify, retire selected Hub, install, start and verify Ready.")
     source=parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--release"); source.add_argument("--archive",type=Path)
     parser.add_argument("--sha256"); parser.add_argument("--runtime-root",type=Path,required=True)
     parser.add_argument("--scratch-root",type=Path,required=True)
     parser.add_argument("--operation-id"); parser.add_argument("--prepare-update",action="store_true")
     parser.add_argument("--mode",choices=INSTALL_MODES,
-                        help="wait: Дождаться текущих ходов; force: Завершить все ходы")
+                        help="wait: wait if supported, otherwise stop a verified legacy runtime; force: stop all current turns")
     parser.add_argument("--update-status",action="store_true")
     parser.add_argument("--resume-prestop",action="store_true",help="Continue the exact published pre-stop refusal, retaining its UNKNOWN history")
     parser.add_argument("--resume-partialstop",action="store_true",help="Continue the bound d148 partial-stop failure after previous Ready is restored")
     parser.add_argument("--inspect-package",action="store_true")
+    parser.add_argument("--rollback",action="store_true")
+    parser.add_argument("--project-root",type=Path)
     parser.add_argument("--offline",action="store_true",
                         help="Install after Hub is fully stopped, without launching a worker or starting Hub")
     args=parser.parse_args()
@@ -2631,6 +3058,7 @@ def autonomous_main():
             parser.error("--offline is separate from autonomous installation, continuation and readback")
         return historical_main()
     if args.inspect_package: return historical_main()
+    if args.rollback or args.project_root: parser.error("Use --offline for rollback or initial project configuration")
     if os.name!="nt": raise RuntimeError("This installer requires Windows")
     root=args.runtime_root.resolve(strict=True); _plain_chain(root)
     if args.update_status and args.operation_id:

@@ -80,14 +80,15 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
 }
 
-function hydrationMessageKey(message) {
+function hydrationMessageKey(message, itemIdOverride) {
   const params = message?.params ?? {};
+  const threadId = String(params.threadId ?? "").trim();
   const turnId = String(params.turnId ?? params.turn?.id ?? "").trim();
-  const itemId = String(params.itemId ?? params.item?.id ?? "").trim();
-  return turnId && itemId ? `${turnId}\0${itemId}` : "";
+  const itemId = String(itemIdOverride ?? params.itemId ?? params.item?.id ?? "").trim();
+  return turnId && itemId ? JSON.stringify([threadId, turnId, itemId]) : "";
 }
 
-function coalesceHydrationMessages(messages) {
+function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
   const completed = new Set();
   for (const message of messages) {
     if (message?.method === "item/completed") {
@@ -95,14 +96,14 @@ function coalesceHydrationMessages(messages) {
       if (key) completed.add(key);
     }
     if (message?.method === "turn/completed") {
-      const turnId = String(message.params?.turn?.id ?? message.params?.turnId ?? "").trim();
       for (const item of Array.isArray(message.params?.turn?.items) ? message.params.turn.items : []) {
-        const itemId = String(item?.id ?? "").trim();
-        if (turnId && itemId) completed.add(`${turnId}\0${itemId}`);
+        const key = hydrationMessageKey(message, item?.id);
+        if (key) completed.add(key);
       }
     }
   }
   const deltas = new Map();
+  const liveOccurrences = new Set();
   const replay = [];
   for (const message of messages) {
     if (message?.method !== "item/agentMessage/delta") {
@@ -110,14 +111,29 @@ function coalesceHydrationMessages(messages) {
       continue;
     }
     const key = hydrationMessageKey(message);
-    if (key && completed.has(key)) continue;
     const existing = key ? deltas.get(key) : null;
+    const superseded = key && completed.has(key);
+    const firstLiveDelta = liveDrain && key && message.params?.threadId
+      && !message.agentHubHydratedNotification && !message.params?.agentHubHydrationReplay
+      && !liveOccurrences.has(key);
+    if (firstLiveDelta) {
+      liveOccurrences.add(key);
+      // Keep the first wire position even when the text is covered by a
+      // completion or is folded into an earlier hydration notification.
+      if (superseded || existing) {
+        const { threadId, turnId, itemId } = message.params;
+        replay.push({ method: message.method, agentHubLiveDelta: true, agentHubOccurrenceOnly: true,
+          params: { threadId, turnId, itemId } });
+      }
+    }
+    if (superseded) continue;
     if (existing) {
       existing.params.delta += String(message.params?.delta ?? "");
       continue;
     }
     const buffered = {
       ...message,
+      ...(firstLiveDelta ? { agentHubLiveDelta: true } : {}),
       params: {
         ...message.params,
         delta: String(message.params?.delta ?? ""),
@@ -132,6 +148,7 @@ function coalesceHydrationMessages(messages) {
 
 export class CodexAppServerTransport {
   #childRetirement = null;
+  #releasedThreads = new Map();
 
   constructor({
     spawnProcess,
@@ -348,10 +365,92 @@ export class CodexAppServerTransport {
   }
 
   request(method, params = {}, options = {}) {
+    const threadId = params?.threadId;
+    if (method === "thread/unsubscribe" && threadId) return this.#releaseThread(threadId, options);
+    if (method === "turn/start" || method === "thread/compact/start" || method === "thread/resume") {
+      const release = this.#releasedThreads.get(threadId);
+      if (release?.sent) return this.#requestAfterRejoin(release, method, params, options);
+      if (release) this.#releasedThreads.delete(threadId);
+    }
     return this.#request(method, params, options);
   }
 
-  #request(method, params, { timeoutMs = null, priority = null } = {}, wireObservation = null) {
+  #releaseThread(threadId, { canUnsubscribe, ...options }) {
+    const existing = this.#releasedThreads.get(threadId);
+    if (existing) return existing.result;
+    const entry = { child: this.child, sent: false, result: null, rejoin: null };
+    this.#releasedThreads.set(threadId, entry);
+    const forget = () => {
+      if (this.#releasedThreads.get(threadId) === entry) this.#releasedThreads.delete(threadId);
+    };
+    entry.result = this.#request("thread/unsubscribe", { threadId }, {
+      timeoutMs: this.threadResumeTimeoutMs,
+      ...options,
+      beforeDispatch: () => {
+        if (this.#releasedThreads.get(threadId) !== entry || canUnsubscribe?.() === false) return false;
+        entry.sent = true;
+        return true;
+      },
+    }).then((result) => {
+      if (!entry.sent || result?.status === "notLoaded") forget();
+      return result;
+    }, (error) => {
+      if (error?.deliveryOutcome !== "unknown") forget();
+      throw error;
+    });
+    return entry.result;
+  }
+
+  async #requestAfterRejoin(release, method, params, options) {
+    const explicitResume = method === "thread/resume";
+    if (!release.rejoin) {
+      // turn/start can succeed during the unload grace period without delivering
+      // any Thread events. Rejoin before emitting the next event-producing RPC.
+      const { threadId } = params;
+      release.rejoin = (async () => {
+        await release.result.catch(() => {});
+        this.#assertRejoinProcess(release);
+        const result = await this.#request("thread/resume",
+          explicitResume ? params : { threadId, excludeTurns: true },
+          explicitResume ? options : undefined);
+        if (result?.thread?.id !== threadId) throw new Error("Codex resumed a different Thread");
+        if (this.#releasedThreads.get(threadId) === release) this.#releasedThreads.delete(threadId);
+        return result;
+      })().catch((error) => {
+        release.rejoin = null;
+        throw error;
+      });
+      if (explicitResume) return release.rejoin;
+    }
+    if (explicitResume) {
+      await release.rejoin;
+      this.#assertRejoinProcess(release);
+      return this.#request(method, params, options);
+    }
+    try {
+      await release.rejoin;
+      this.#assertRejoinProcess(release);
+    } catch (error) {
+      throw Object.assign(new Error("Cannot rejoin the Codex Thread before starting work", { cause: error }), {
+        code: error?.code,
+        deliveryOutcome: "not-sent",
+        uncertain: false,
+      });
+    }
+    return this.#request(method, params, options);
+  }
+
+  #assertRejoinProcess(release) {
+    if (!this.child || this.child !== release.child || this.child === this.endingChild) {
+      throw Object.assign(new Error("Codex App Server changed before the Thread could rejoin"), {
+        code: "CODEX_APP_SERVER_GENERATION_CHANGED",
+        deliveryOutcome: "not-sent",
+        uncertain: false,
+      });
+    }
+  }
+
+  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch } = {}, wireObservation = null) {
     if (!this.child || this.child === this.endingChild) {
       const error = new Error("Codex App Server is not running");
       error.deliveryOutcome = "not-sent";
@@ -367,6 +466,7 @@ export class CodexAppServerTransport {
         method,
         params,
         priority: normalizedPriority,
+        beforeDispatch,
         timeoutMs: timeoutMs == null
           ? method === "thread/resume" ? this.threadResumeTimeoutMs : this.rpcTimeoutMs
           : positiveInteger(timeoutMs, this.rpcTimeoutMs),
@@ -469,6 +569,19 @@ export class CodexAppServerTransport {
   }
 
   #dispatchRequest(request) {
+    if (request.beforeDispatch) {
+      try {
+        if (!request.beforeDispatch()) {
+          clearTimeout(request.timer);
+          request.resolve({ status: "skipped" });
+          return;
+        }
+      } catch (error) {
+        clearTimeout(request.timer);
+        request.reject(error);
+        return;
+      }
+    }
     this.pending.set(request.id, request);
     this.activeRequests[request.priority] += 1;
     request.sentAt = performance.now();
@@ -735,7 +848,7 @@ export class CodexAppServerTransport {
           const replay = coalesceHydrationMessages(hydration.messages);
           stats.replayedMessages += replay.length;
           stats.coalescedMessages += hydration.messages.length - replay.length;
-          for (const message of replay) this.#dispatchMessage(message);
+          for (const message of replay) this.#dispatchMessage({ ...message, agentHubHydratedNotification: true });
         }
       } finally {
         stats.currentWireBytes -= hydration.wireBytes;
@@ -804,6 +917,10 @@ export class CodexAppServerTransport {
       return;
     }
     const threadId = String(message.params?.threadId ?? "").trim();
+    if (message.method === "thread/closed") {
+      const release = this.#releasedThreads.get(threadId);
+      if (release?.sent && !release.rejoin) this.#releasedThreads.delete(threadId);
+    }
     const hydration = threadId ? this.threadHydrations.get(threadId) : null;
     if (hydration) {
       hydration.messages.push(message);
@@ -832,7 +949,7 @@ export class CodexAppServerTransport {
       if (this.child !== child) return;
       this.messageDrainScheduled = false;
       if (this.stopOperation?.child === child) return;
-      const messages = coalesceHydrationMessages(this.messageQueue.splice(0));
+      const messages = coalesceHydrationMessages(this.messageQueue.splice(0), { liveDrain: true });
       for (const queued of messages) {
         Promise.resolve()
           .then(() => {
@@ -870,6 +987,7 @@ export class CodexAppServerTransport {
     this.interactiveDispatchStreak = 0;
     this.threadReadCache.clear();
     this.threadHydrations.clear();
+    this.#releasedThreads.clear();
     this.messageQueue.length = 0;
     this.messageDrainScheduled = false;
     this.initialization = null;

@@ -24,7 +24,9 @@ import {
   visibleCodexAssistantText,
 } from "../../domain/codex-response-annotation.mjs";
 import { interstreamMessageDetails } from "../../domain/interstream-message.mjs";
+import { latestTurnExchangeUser } from "../../domain/run-activity.mjs";
 import { codexParentThreadId } from "./codex-subagent-accounting.mjs";
+import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
@@ -42,6 +44,7 @@ const CODEX_ROLLOUT_LINE_BYTES = 4 * 1024 * 1024;
 const CODEX_ROLLOUT_PROVENANCE_BYTES = 256 * 1024;
 const CODEX_ROLLOUT_OCCURRENCE_CACHE_LIMIT = 512;
 const CODEX_AGENT_MESSAGE_CHARS = 200_000;
+const CODEX_ACTIVITY_TURN_LIMIT = 8;
 const CODEX_ACTIVITY_CACHE_LIMIT = 200;
 const CODEX_ACTIVE_ACTIVITY_CACHE_LIMIT = 16;
 const CODEX_ACTIVITY_CACHE_BYTE_LIMIT = 32 * 1024 * 1024;
@@ -51,6 +54,7 @@ const AMBIGUOUS_GENERATED_IMAGE_CALL_OWNER = Object.freeze({ state: "ambiguous" 
 const LEGACY_TURN_ID = "__legacy__";
 const codexActivityCache = new Map();
 const codexActiveActivityCache = new Map();
+const codexHistoryActivityCache = new Map();
 const codexActivityReadsInFlight = new Map();
 
 function retainCachedActivity(cache, key, value, limit, byteLimit) {
@@ -309,7 +313,7 @@ function rememberCodexTerminalLifecycle(metadata, entry) {
   } else if (kind === "turn_aborted") {
     metadata.terminalStatusesByTurnId.set(turnId, "aborted");
   }
-  while (metadata.terminalStatusesByTurnId.size > CODEX_TERMINAL_STATUS_CACHE_LIMIT) {
+  while (!metadata.fullHistory && metadata.terminalStatusesByTurnId.size > CODEX_TERMINAL_STATUS_CACHE_LIMIT) {
     const removable = [...metadata.terminalStatusesByTurnId.keys()]
       .find((candidate) => candidate !== metadata.requestedTerminalTurnId);
     metadata.terminalStatusesByTurnId.delete(removable ?? metadata.terminalStatusesByTurnId.keys().next().value);
@@ -416,7 +420,7 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
         responseAnnotationReferences: structuredClone(nativeProjection.responseAnnotationReferences),
         ...(nativeProjection.responseAnnotationTarget ? { responseAnnotationTarget: nativeProjection.responseAnnotationTarget } : {}),
       });
-      while (metadata.latestAgentMessages.size > 8) {
+      while (!metadata.fullHistory && metadata.latestAgentMessages.size > CODEX_ACTIVITY_TURN_LIMIT) {
         metadata.latestAgentMessages.delete(metadata.latestAgentMessages.keys().next().value);
       }
     } else metadata.latestAgentMessages.delete(turnId);
@@ -457,7 +461,7 @@ function rememberCodexTurnMessage(metadata, turnId, message, item = null, rollou
     else metadata.responseAnnotationReferences.delete(turnId);
   }
   metadata.latestMessages.set(turnId, bounded);
-  while (metadata.latestMessages.size > 8) {
+  while (!metadata.fullHistory && metadata.latestMessages.size > CODEX_ACTIVITY_TURN_LIMIT) {
     metadata.latestMessages.delete(metadata.latestMessages.keys().next().value);
   }
 }
@@ -525,7 +529,7 @@ function rememberCodexUserMessage(metadata, turnId, {
   }
   if (messages.length > 20) metadata.incompleteUserTurnIds.add(turnId);
   metadata.userMessages.set(turnId, messages.slice(-20));
-  while (metadata.userMessages.size > 8) {
+  while (!metadata.fullHistory && metadata.userMessages.size > CODEX_ACTIVITY_TURN_LIMIT) {
     metadata.userMessages.delete(metadata.userMessages.keys().next().value);
     metadata.userProjectionIncomplete = true;
   }
@@ -663,17 +667,6 @@ function generatedImagePaths(entry) {
   return generatedImagePathsFromText(text);
 }
 
-function generatedImagePathIdentity(value) {
-  const candidate = String(value ?? "").trim();
-  if (!candidate) return "";
-  const normalized = /^(?:[A-Za-z]:[\\/]|\\\\)/u.test(candidate)
-    ? path.win32.normalize(candidate)
-    : path.normalize(candidate);
-  return /^[A-Za-z]:/u.test(normalized)
-    ? `${normalized[0].toLowerCase()}${normalized.slice(1)}`
-    : normalized;
-}
-
 function rememberCodexImagePaths(metadata, turnId, paths, type = "generated-path") {
   if (!turnId || !paths.length) return;
   const current = metadata.generatedImageSources.get(turnId) ?? [];
@@ -691,7 +684,7 @@ function rememberCodexImagePaths(metadata, turnId, paths, type = "generated-path
     }
   }
   metadata.generatedImageSources.set(turnId, current.slice(-8));
-  while (metadata.generatedImageSources.size > 8) {
+  while (!metadata.fullHistory && metadata.generatedImageSources.size > CODEX_ACTIVITY_TURN_LIMIT) {
     metadata.generatedImageSources.delete(metadata.generatedImageSources.keys().next().value);
   }
 }
@@ -824,8 +817,10 @@ function rolloutToolActivity(entry) {
     tool: completed ? "Инструмент завершён" : "Используется инструмент",
   };
   const id = boundedTraceId(payload.id ?? payload.call_id ?? `${payloadType}:${tool}`);
+  const sourceItemId = normalizedResponseAnnotationItemId(payload.id);
   return {
     id: `item:${id}`,
+    ...(sourceItemId ? { sourceItemId } : {}),
     type,
     label: labels[type],
     detail: tool,
@@ -911,6 +906,8 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
       const group = { ...projected, activities: [] };
       const target = responseAnnotationTargetForMessages(metadata.userMessages.get(turnId));
       if (target) group.responseAnnotationTarget = target;
+      const predecessor = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+      if (predecessor) group.exchangeAfterUser = predecessor;
       groups.push(group);
       index.byId.set(id, group);
     }
@@ -923,10 +920,11 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
     const current = mutableGroup(groups.at(-1));
     const activities = codexActivityIndex(index, current);
     const existing = activities.get(activity.id) ?? -1;
-    if (existing >= 0) current.activities[existing] = activity;
+    if (existing >= 0) current.activities[existing] = { ...current.activities[existing], ...activity };
     else {
       activities.set(activity.id, current.activities.length);
-      current.activities.push(activity);
+      const predecessor = latestTurnExchangeUser(metadata.userMessages.get(turnId));
+      current.activities.push(predecessor ? { ...activity, exchangeAfterUser: predecessor } : activity);
       if (current.activities.length > CODEX_TRACE_ACTIVITIES_PER_GROUP_LIMIT) {
         current.activities.shift();
         current.omittedActivities = (current.omittedActivities ?? 0) + 1;
@@ -950,7 +948,7 @@ function rememberCodexTraceEntry(metadata, turnId, entry) {
     first.omittedGroupsBefore = (removed.omittedGroupsBefore ?? 0) + 1;
   }
   if (groups.length) metadata.activityGroups.set(turnId, groups);
-  while (metadata.activityGroups.size > 8) {
+  while (!metadata.fullHistory && metadata.activityGroups.size > CODEX_ACTIVITY_TURN_LIMIT) {
     const oldestTurnId = metadata.activityGroups.keys().next().value;
     metadata.activityGroups.delete(oldestTurnId);
     metadata.activityGroupIndexes.delete(oldestTurnId);
@@ -1224,7 +1222,7 @@ function observeCodexEntry(
     }
     if (message) {
       metadata.finalMessages.set(turnId, message);
-      while (metadata.finalMessages.size > 8) {
+      while (!metadata.fullHistory && metadata.finalMessages.size > CODEX_ACTIVITY_TURN_LIMIT) {
         const removable = [...metadata.finalMessages.keys()]
           .find((candidate) => candidate !== metadata.requestedTerminalTurnId);
         metadata.finalMessages.delete(removable ?? metadata.finalMessages.keys().next().value);
@@ -1448,9 +1446,68 @@ export function parseCodexRolloutRunning(text) {
   return parseCodexRolloutActivity(text).running;
 }
 
+function completedCodexFinalItem(entry) {
+  const payload = entry?.type === "event_msg" ? entry.payload : null;
+  const item = payload?.type === "item_completed" ? payload.item : null;
+  return item?.type === "AgentMessage" && item.phase === "final_answer" ? item : null;
+}
+
+function isEmptyCodexTextItem(content, type) {
+  return Array.isArray(content) && content.length > 0
+    && content.every((part) => part?.type === type && part.text === "");
+}
+
+function codexRecordMayGenerateAttachments(entry) {
+  const payload = entry?.payload;
+  if (entry?.type === "turn_context" || entry?.type === "token_usage_record") return false;
+  if (entry?.type === "event_msg") {
+    if (["token_count", "thread_settings_applied"].includes(payload?.type)) return false;
+    return payload?.type !== "item_completed"
+      || !["UserMessage", "AgentMessage", "Reasoning", "Plan"].includes(payload.item?.type);
+  }
+  if (entry?.type !== "response_item") return true;
+  if (payload?.type === "reasoning") return false;
+  if (payload?.type !== "message") return true;
+  if (["user", "system", "developer"].includes(payload.role)) return false;
+  return !isEmptyCodexTextItem(payload.content, "output_text");
+}
+
+function codexEmptyFinalProof(lines, terminalIndex, threadId, turnId, maximumLineBytes) {
+  let sawEmptyFinal = false;
+  let mayHaveAttachments = false;
+  for (let index = terminalIndex - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.length || line.length > maximumLineBytes) return null;
+    let entry;
+    try { entry = JSON.parse(line.toString("utf8")); } catch { return null; }
+    const payload = entry?.payload;
+    if (entry?.type === "event_msg") {
+      if (payload?.type === "task_started") {
+        return payload.turn_id === turnId && sawEmptyFinal ? { mayHaveAttachments } : null;
+      }
+      if (payload?.type === "task_complete" || payload?.type === "turn_aborted") return null;
+      const item = completedCodexFinalItem(entry);
+      if (item) {
+        if (payload.thread_id !== threadId || payload.turn_id !== turnId
+          || !isEmptyCodexTextItem(item.content, "Text")) return null;
+        sawEmptyFinal = true;
+      }
+      if (payload?.type === "agent_message" && codexAssistantResponseProjection(payload.message).text.trim()
+        && !["commentary", "partial_answer"].includes(payload.phase)) return null;
+    } else if (entry?.type === "response_item" && payload?.type === "message"
+      && payload.role === "assistant" && payload.phase === "final_answer"
+      && !isEmptyCodexTextItem(payload.content, "output_text")) return null;
+    mayHaveAttachments ||= codexRecordMayGenerateAttachments(entry);
+  }
+  return null;
+}
+
+// A null result is positive evidence of an empty final. An empty string leaves
+// the answer unresolved and allows the caller to recover late provider output.
 export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId, {
   tailBytes = CODEX_ROLLOUT_TAIL_BYTES,
   maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
+  onEmptyFinalProof,
 } = {}) {
   if (!rolloutPath || !threadId || !turnId) return "";
   const handle = await open(rolloutPath, "r");
@@ -1475,14 +1532,42 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
     const lines = completeJsonlLines(tail.subarray(0, read), {
       startsAtZero: start === 0 || preceding[0] === 0x0a,
     });
+    let sawLaterFinal = false;
+    let sawLaterAttachment = false;
+    let sawUnscopedLaterAttachment = read < tail.length || (read > 0 && tail[read - 1] !== 0x0a);
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       const line = lines[index];
-      if (!line.length || line.length > maximumLineBytes) continue;
+      if (!line.length) continue;
+      if (line.length > maximumLineBytes) {
+        sawUnscopedLaterAttachment = true;
+        continue;
+      }
       let entry;
-      try { entry = JSON.parse(line.toString("utf8")); } catch { continue; }
+      try { entry = JSON.parse(line.toString("utf8")); } catch {
+        sawUnscopedLaterAttachment = true;
+        continue;
+      }
       if (entry?.type !== "event_msg" || entry.payload?.type !== "task_complete"
-        || entry.payload?.turn_id !== turnId) continue;
+        || entry.payload?.turn_id !== turnId) {
+        const owner = codexEntryTurnId(entry);
+        if (owner === turnId) {
+          sawLaterFinal ||= Boolean(completedCodexFinalItem(entry))
+            || (entry.payload?.phase === "final_answer" && Boolean(codexResponseItemMessage(entry, "assistant")));
+          sawLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
+        } else if (!owner) {
+          sawUnscopedLaterAttachment ||= codexRecordMayGenerateAttachments(entry);
+        }
+        continue;
+      }
       if (entry.payload.error) return "";
+      if (entry.payload.last_agent_message === null && !sawLaterFinal) {
+        const proof = codexEmptyFinalProof(lines, index, threadId, turnId, maximumLineBytes);
+        if (proof) {
+          onEmptyFinalProof?.({ mayHaveAttachments: proof.mayHaveAttachments
+            || sawLaterAttachment || sawUnscopedLaterAttachment });
+          return null;
+        }
+      }
       return codexAssistantResponseProjection(entry.payload.last_agent_message).text.trim();
     }
     return "";
@@ -1500,6 +1585,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
     pinCache = false,
     reparseTail = false,
+    fullHistory = false,
     pinCacheState = null,
     exactTerminalTurnId = "",
     activityOnly = false,
@@ -1562,7 +1648,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
   // An empty rollout can be the gap before Codex writes the new history.
   const sourceAvailability = info.size === 0 ? { sourceUnavailable: true } : null;
-  if (nowMs - info.mtimeMs > freshnessMs) {
+  if (!fullHistory && nowMs - info.mtimeMs > freshnessMs) {
     const cached = cachedActivity(normalized, shouldPinCache());
     return ({
       running: false,
@@ -1600,7 +1686,9 @@ export async function readCodexRolloutActivityOnCurrentThread(
         cached?.userMessageSnapshotAuthorityByTurnId ?? {},
     });
   }
-  const identityCached = cachedActivity(normalized, shouldPinCache());
+  // A complete history read cannot use, overwrite or evict a live activity entry.
+  const identityCached = fullHistory
+    ? codexHistoryActivityCache.get(normalized) : cachedActivity(normalized, shouldPinCache());
   const cached = reparseTail ? null : identityCached;
   const cachedExactTerminalKnown = !requestedTerminalTurnId
     || (cached?.terminalStatusesByTurnId ?? []).some(([turnId]) => turnId === requestedTerminalTurnId)
@@ -1674,8 +1762,10 @@ export async function readCodexRolloutActivityOnCurrentThread(
   const lastSeenAtByTurnId = new Map(appendOnly ? cached.lastSeenAtByTurnId : []);
   const observationStart = appendOnly
     ? cached.size
-    : Math.max(0, info.size - Math.max(1, Number(tailBytes) || CODEX_ROLLOUT_TAIL_BYTES));
+    : fullHistory ? 0
+      : Math.max(0, info.size - Math.max(1, Number(tailBytes) || CODEX_ROLLOUT_TAIL_BYTES));
   const metadata = {
+    fullHistory,
     requireSourceProvenance: true,
     inferActiveTurns: !appendOnly && observationStart > 0,
     terminatedTurnIds: new Set(),
@@ -1941,7 +2031,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     vscodeTurnIds: metadata.vscodeTurnIds,
     startedAtMsByTurnId: metadata.startedAtMsByTurnId,
   });
-  cacheActivity(normalized, {
+  const cacheEntry = {
     size: info.size,
     mtimeMs: info.mtimeMs,
     agentMessageGeneration,
@@ -1987,7 +2077,13 @@ export async function readCodexRolloutActivityOnCurrentThread(
       .slice(-CODEX_ROLLOUT_OCCURRENCE_CACHE_LIMIT),
     discardUntilNewline,
     suffix: await rolloutSuffix(normalized, info.size),
-  }, shouldPinCache());
+  };
+  if (fullHistory) {
+    cacheEntry.cacheBytes = Buffer.byteLength(JSON.stringify(cacheEntry));
+    retainCachedActivity(codexHistoryActivityCache, normalized, cacheEntry, 1, CODEX_ACTIVITY_CACHE_BYTE_LIMIT);
+  } else {
+    cacheActivity(normalized, cacheEntry, shouldPinCache());
+  }
   return ({
     ...(activityOnly ? { scanBytes: info.size - inputStart } : {}),
     ...withoutStalePromptlessTurns(
@@ -2038,6 +2134,7 @@ function codexActivityReadKey(rolloutPath, {
   tailBytes,
   maximumLineBytes,
   reparseTail,
+  fullHistory,
   exactTerminalTurnId,
 }) {
   return [
@@ -2046,6 +2143,7 @@ function codexActivityReadKey(rolloutPath, {
     `tail:${String(tailBytes)}`,
     `line:${String(maximumLineBytes)}`,
     `reparse:${reparseTail === true}`,
+    `full:${fullHistory === true}`,
     `terminal:${String(exactTerminalTurnId ?? "").trim()}`,
   ].join("\u0000");
 }
@@ -2069,6 +2167,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     maximumLineBytes = CODEX_ROLLOUT_LINE_BYTES,
     pinCache = false,
     reparseTail = false,
+    fullHistory = false,
     exactTerminalTurnId = "",
   } = options;
   if (!normalized) {
@@ -2079,6 +2178,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
       maximumLineBytes,
       pinCache,
       reparseTail,
+      fullHistory,
       exactTerminalTurnId,
     });
   }
@@ -2087,6 +2187,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     tailBytes,
     maximumLineBytes,
     reparseTail,
+    fullHistory,
     exactTerminalTurnId,
   });
   const active = codexActivityReadsInFlight.get(key);
@@ -2106,6 +2207,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     maximumLineBytes,
     pinCache: initiallyPinned,
     reparseTail,
+    fullHistory,
     exactTerminalTurnId,
   }).then(async (activity) => {
     if (pinCacheState.requested && !initiallyPinned) {

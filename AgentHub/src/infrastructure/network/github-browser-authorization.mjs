@@ -1,7 +1,7 @@
 import {
   GITHUB_OAUTH_CALLBACK, GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_LIFETIME_MS, GITHUB_OAUTH_ORIGIN, GITHUB_OAUTH_POLL_MS,
   GITHUB_OAUTH_SCOPES, githubOAuthChallenge, githubOAuthExpiry, githubOAuthOpaque, githubOAuthRandom,
-  githubOAuthRefreshPair, githubOAuthToken, readGitHubOAuthJson, unsealGitHubRefreshResult,
+  githubOAuthRefreshKey, githubOAuthRefreshPair, githubOAuthToken, readGitHubOAuthJson, unsealGitHubRefreshResult,
 } from "./github-oauth-protocol.mjs";
 
 export class GitHubBrowserAuthorization {
@@ -56,10 +56,12 @@ export class GitHubBrowserAuthorization {
       ...(result.refreshToken != null && { refreshToken: result.refreshToken, refreshExpiresAt: result.refreshExpiresAt }) };
   }
 
-  async refresh({ refreshToken, verifier, deadline }, { signal } = {}) {
+  async refresh({ refreshToken, verifier, deadline }, { signal, readbackOnly = false } = {}) {
     try {
       const bounded = AbortSignal.timeout(20_000);
-      const response = await this.#post("/github/refresh", { refreshToken, verifier, deadline },
+      const endpoint = readbackOnly ? "/github/refresh-result" : "/github/refresh";
+      const proof = readbackOnly ? { key: await githubOAuthRefreshKey(refreshToken) } : { refreshToken };
+      const response = await this.#post(endpoint, { ...proof, verifier, deadline },
         signal ? AbortSignal.any([bounded, signal]) : bounded);
       if (["pending", "reconnect", "unknown"].includes(response.status)) return { status: response.status };
       if (response.status === "refreshed") {

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,39 +8,45 @@
   <link rel="icon" type="image/png" href="/agent-hub-mark.png">
   <link rel="stylesheet" href="/panel.css">
   <script src="/panel.js" defer></script>
-  <script src="/manual-locks.js" defer></script>
 </head>
 <body>
   <main>
-    <header>
-      <h1 lang="ru">Управление Agent Hub</h1>
-      <p id="state" class="state" aria-live="polite">Checking Hub status…</p>
+    <section aria-labelledby="management-heading">
+      <h1 id="management-heading" lang="ru">Управление Agent Hub</h1>
+      <p id="state" class="state" aria-live="polite">Проверяем состояние Hub…</p>
       <dl class="runtime">
-        <div><dt>Build</dt><dd id="release">—</dd></div>
-        <div><dt>Commit</dt><dd><code id="commit">—</code></dd></div>
+        <div><dt>Сборка</dt><dd id="release">—</dd></div>
+        <div><dt>Коммит</dt><dd><code id="commit">—</code></dd></div>
       </dl>
       <div class="controls">
-        <button id="restart" class="danger" disabled>Restart Now</button>
-        <button id="stop" class="danger" disabled>Stop Hub</button>
+        <button id="restart" class="danger" disabled>Перезапустить сейчас</button>
+        <button id="stop" class="danger" disabled>Завершить Hub</button>
       </div>
-      <p class="hint">Restarting or stopping Hub interrupts active turns.</p>
-    </header>
+      <p class="hint">Перезапуск и остановка Hub прервут активные ходы.</p>
+      <div id="runtime-feedback">
+        <div id="command-feedback" class="feedback" hidden>
+          <p id="operation" role="status" hidden></p>
+          <p id="operation-error" class="error" role="alert" hidden></p>
+          <button id="reconcile" hidden>Проверить результат</button>
+        </div>
+      </div>
+      <p id="runtime-error" class="error" role="alert" hidden></p>
+      <p id="runtime-command-error" class="error" role="alert" hidden></p>
+    </section>
     <section aria-labelledby="branch-heading">
-      <h2 id="branch-heading">Launch a Branch</h2>
-      <label class="field" for="branch">Branch</label>
-      <select id="branch" aria-describedby="selection prerelease-notice" disabled><option value="">Loading branches…</option></select>
+      <h2 id="branch-heading">Запуск ветки</h2>
+      <label class="field" for="branch">Ветка</label>
+      <select id="branch" aria-describedby="selection prerelease-notice" disabled><option value="">Загружаем ветки…</option></select>
       <p class="hint" id="selection"></p>
       <p class="hint" id="prerelease-notice" aria-live="polite" hidden></p>
+      <p class="hint" id="branch-warning" role="status" hidden></p>
       <div class="controls">
-        <button id="launch" class="primary" disabled>Launch Branch</button>
-        <button id="branches">Refresh Branches</button>
+        <button id="launch" class="primary" disabled>Запустить ветку</button>
+        <button id="launch-after-turns" disabled>Запустить ветку после ходов</button>
+        <button id="branches">Обновить список веток</button>
       </div>
-    </section>
-    <section aria-labelledby="operation-heading">
-      <h2 id="operation-heading">Latest Operation</h2>
-      <p id="operation" role="status">No operations yet.</p>
-      <p id="error" class="error" role="alert" hidden></p>
-      <button id="reconcile" hidden>Check Result</button>
+      <div id="branch-feedback"></div>
+      <p id="branch-command-error" class="error" role="alert" hidden></p>
     </section>
   </main>
 </body>

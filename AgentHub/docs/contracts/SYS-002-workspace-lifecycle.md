@@ -26,6 +26,12 @@ Image responses are non-cacheable and restricted to same-origin embedding.
 Direct navigation retains attachment disposition and CSP sandbox, including
 for SVG. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
 
+Chat document previews use the same session and path resolution as image
+previews. An explicit document preview mode accepts supported document formats
+and returns bounded, non-cacheable attachment bytes as octet-stream. It does
+not change authorization for direct Workspace file downloads or tickets.
+See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
+
 ## Runtime command transport
 
 Local runtime command files belong to the installation's runtime data and are
@@ -40,6 +46,10 @@ owner's pending work and already launched clients. See
 The Dashboard closes a Task card independently of its delivery workflow.
 The card moves to the closed archive and retains its workflow status, Git
 references, requirements, checklist, attachments, and activity history.
+Ordinary Dashboard Close removes the Task's managed branches and working
+directories. Explicit archive with artifact retention keeps them. The Tasks
+archive displays cards under their retained workflow status. A user can reassign
+an archived card without reopening it.
 When cleanup leaves paths or branches, the confirmation asks
 "Всё равно закрыть?" and lists the remaining items. A second confirmation is
 required if unexpected leftovers first appear after cleanup, and the user can
@@ -56,6 +66,13 @@ update cascades check the complete transaction; they also fence older writers.
 An archived release reference cannot be edited or unlinked by normal metadata
 operations. These references do not project a second `checklistParent`.
 
+Explicit Task reassignment changes the Stream in the Task transaction. The
+previous Stream's active turn and queue do not block assignment. The old
+provider binding retains its history and loses authority to supersede the
+current Task result. Only a safely available previous executor allows the
+existing automatic launch. Otherwise launch is a separate explicit action.
+See [ADR-HUB-564](../decisions/ADR-HUB-564-manual-task-card-controls.md).
+
 Catalog mutations composed inside one synchronous catalog transaction retain
 that outer SQLite owner. Nested operations use savepoints: an inner refusal
 rolls back its own writes, and an outer refusal rolls back all nested writes.
@@ -67,6 +84,9 @@ or migration authority is introduced.
   every legacy `purge_after_ms` value before archive data is projected, and no
   elapsed-time cleanup remains.
 - System Workspaces cannot be archived or permanently deleted.
+- The archive dialog opens from the last row of the Workspace list, even
+  when the archive or the filtered list is empty. The mobile drawer uses
+  the same row.
 - Permanent deletion is available only from the archive UI and requires the
   complete current Workspace name with exact case.
 - The catalog reads the current row after `BEGIN IMMEDIATE`, validates its name,

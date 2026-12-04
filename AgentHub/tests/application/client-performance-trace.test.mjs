@@ -21,10 +21,11 @@ test("terminal history diagnostics retain only bounded exact identity, never con
   const event = { commandId: "original-client-id", stage: "ui-render", outcome: "succeeded",
     observedAtMs: 1000, monotonicDurationMs: 12, metadata: { action: "history-terminal-paint",
       streamId: "stream-a", provider: "codex", threadId: "thread-new", turnId: "turn-1",
-      terminalRevision: 1, text: "private", url: "https://private", error: "secret" } };
+      terminalRevision: 1, textRendered: true, citationCount: 1,
+      text: "private", url: "https://private", error: "secret" } };
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata,
     { action: "history-terminal-paint", streamId: "stream-a", provider: "codex",
-      threadId: "thread-new", turnId: "turn-1", terminalRevision: 1 });
+      threadId: "thread-new", turnId: "turn-1", terminalRevision: 1, textRendered: true, citationCount: 1 });
   event.metadata = { threadId: "x".repeat(201), streamId: "secret path/", turnId: "private text",
     provider: "unknown", terminalRevision: Infinity };
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 1000 })[0].metadata, {});
@@ -37,11 +38,14 @@ test("client ACK shares existing monotonic measurement conversion", () => {
   assert.equal(span.stage, "client-ack"); assert.equal(span.monotonicDurationMs, 300);
 });
 
-test("stream selection retains request start only on its bounded HTTP resource span", () => {
+test("stream selection and send retain request start only on their bounded HTTP resource span", () => {
   const event = { commandId: "selection-1", stage: "ui-control", outcome: "succeeded", observedAtMs: 2000,
     monotonicDurationMs: 900, metadata: { action: "http-control-resource", trigger: "stream-selection",
       httpRequestId: "wire-1", fetchCount: 1, fetchInvokedAtMs: 1100, browserRequestStartedAtMs: 1500,
       browserBeforeRequestMs: 400, browserRequestToHeadersMs: 480 } };
+  assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 2000 })[0].metadata, event.metadata);
+  event.metadata.trigger = "send-message";
+  event.outcome = "failed";
   assert.deepEqual(clientPerformanceTraceSpans({ events: [event] }, { now: 2000 })[0].metadata, event.metadata);
   event.metadata = { ...event.metadata, fetchCount: 3, browserRequestStartedAtMs: 2001, url: "private" };
   const [span] = clientPerformanceTraceSpans({ events: [event] }, { now: 2000 });

@@ -7,7 +7,7 @@ import { taskProjectRoot } from "../domain/task-project-root.mjs";
 const interruptibleTaskTools = new Set(["hub_task_claim", "hub_task_status_update"]);
 
 export function taskOperationInterruptible(toolName, args) {
-  if (interruptibleTaskTools.has(toolName)) return true;
+  if (interruptibleTaskTools.has(toolName)) return toolName !== "hub_task_status_update" || args?.status_mode !== "manual";
   return toolName === "hub_task_complete" && Boolean(args)
     && (args.completion_mode === "close" || (!args.completion_mode && !args.absorbed_into_task_id
       && !args.absorption_mode && !args.expected_cleanup_token && !Object.hasOwn(args, "confirm_cleanup")));
@@ -160,30 +160,34 @@ export class TaskOperationInterruption {
     }
     const finalize = async lease => {
       await lease.assertOwned();
-      let jobRecoveries;
+      let selectedRecovery, jobRecoveries;
       try {
         if (guardRecovery) {
           if (!old?.cancellation || old.cancellation.cancellationRequestId !== cancellationRequestId) {
             throw new Error("Guard recovery requires the exact requested cancellation");
           }
-          await this.taskGit.recoverProcessTreeGuard(taskId, { ...guardRecovery, operationId: operationRequestId, lease });
+          selectedRecovery = await this.taskGit.recoverProcessTreeGuard(taskId,
+            { ...guardRecovery, operationId: operationRequestId, lease });
         }
         jobRecoveries = await this.taskGit.recoverCancelledProcessTreeGuardsOwned?.(taskId, {
           operationId: operationRequestId, lease,
-        });
+        }) ?? [];
+        if (selectedRecovery && !jobRecoveries.some(item => item.guard.taskId === selectedRecovery.guard.taskId
+          && item.guard.guardId === selectedRecovery.guard.guardId)) jobRecoveries.push(selectedRecovery);
       } catch (error) {
         if (error?.code !== "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING") throw error;
         return publicCancellation({ ...cancellation, waitingFor: "windows-owned-job-retirement" });
       }
       await this.taskGit.assertNoProcessTreeGuardOwned(taskId, { lease });
-      const retiredJobs = jobRecoveries?.filter(item => item.proof.kind === "windows-owned-job-retired") ?? [];
-      const fencedJobs = jobRecoveries?.filter(item => item.proof.kind === "windows-owned-job-fenced-before-execution") ?? [];
+      const retiredJobs = jobRecoveries.filter(item => item.proof.kind === "windows-owned-job-retired"
+        || item.proof.kind === "windows-owned-job-retired-without-result");
+      const fencedJobs = jobRecoveries.filter(item => item.proof.kind === "windows-owned-job-fenced-before-execution");
       for (const [outcome, jobs] of [["retired", retiredJobs], ["fenced-before-execution", fencedJobs]]) {
         if (jobs.length) try { this.record({ commandId: operationRequestId, stage: "task-operation-cancel-job-proof",
           outcome, count: jobs.length }); } catch {}
       }
       const root = args.status === "testing" ? guardRecovery?.repositoryRoot
-        ?? jobRecoveries?.find(item => item.guard.taskId === taskId)?.guard.repositoryRoot
+        ?? jobRecoveries.find(item => item.guard.taskId === taskId)?.guard.repositoryRoot
         ?? taskProjectRoot({
           workspace: task.workspaceId ? this.catalog.workspace?.(task.workspaceId) : null,
           stream: task.streamId ? this.catalog.stream?.(task.streamId) : null,

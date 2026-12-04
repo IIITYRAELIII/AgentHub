@@ -589,11 +589,12 @@ test("rollout history restores a completed turn missing from Codex App Server", 
   assert.equal(recorded.at(-1).id, missingTurnId);
 });
 
-test("rollout history represents a final image-only turn", () => {
+test("rollout history retains the final when the source omits the user item", () => {
   const [exchange] = codexRolloutHistory({
     finalMessages: { "turn-1": "Ответ на скриншот" },
   });
-  assert.equal(exchange.prompt, "Сообщение с вложением");
+  assert.equal(exchange.prompt, "");
+  assert.deepEqual(exchange.messages.map(({ role }) => role), ["agent"]);
   assert.equal(exchange.answer, "Ответ на скриншот");
   assert.equal(exchange.completed, true);
 });

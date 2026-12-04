@@ -58,7 +58,66 @@
     };
   }
 
+  function chatTurnRoute(params) {
+    const parts = ["chat", params.provider, params.taskThreadId, "turn", params.turnThreadId, params.turnId];
+    if (params.itemId) parts.push("message", params.role, params.itemId);
+    return "#/" + parts.map(encodeURIComponent).join("/");
+  }
+
+  function parseChatTurnRoute(hash) {
+    let parts;
+    try {
+      if (!String(hash).startsWith("#/")) return null;
+      parts = String(hash).slice(2).split("/").map(decodeURIComponent);
+    } catch {
+      return null;
+    }
+    const [page, provider, taskThreadId, target, turnThreadId, turnId, message, role, itemId] = parts;
+    if (page !== "chat" || !["codex", "claude"].includes(provider) || target !== "turn"
+      || !taskThreadId || !turnThreadId || !turnId || ![6, 9].includes(parts.length)
+      || parts.some(part => /[\u0000-\u001f]/u.test(part))) return null;
+    if (parts.length === 9 && (message !== "message" || !["user", "agent"].includes(role) || !itemId)) return null;
+    return { provider, taskThreadId, turnThreadId, turnId, ...(itemId ? { role, itemId } : {}) };
+  }
+
+  function hubChatLinkHash(href, base) {
+    const input = String(href ?? "");
+    if (input.startsWith("#/")) return input;
+    if (!input.startsWith("/#/") && !/^https?:\/\//iu.test(input)) return "";
+    try {
+      const current = new URL(base);
+      const url = new URL(input, current);
+      const localHub = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
+        && url.protocol === "http:" && url.port === "8787";
+      if ((url.origin !== current.origin && !localHub)
+        || url.username || url.password || url.pathname !== "/" || url.search) return "";
+      return url.hash;
+    } catch {
+      return "";
+    }
+  }
+
+  function chatStreamLink(href, base) {
+    const hash = hubChatLinkHash(href, base);
+    const match = /^#\/chat\/stream\/([^/]+)$/u.exec(hash);
+    if (!match) return "";
+    try {
+      const streamId = decodeURIComponent(match[1]);
+      return /^[^\u0000-\u001f]+$/u.test(streamId) ? resolvedChatRoute(null, { streamId }).hash : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function chatTurnLink(href, base) {
+    return parseChatTurnRoute(hubChatLinkHash(href, base));
+  }
+
   window.AgentHubNavigationTabs = Object.freeze({
+    chatStreamLink,
+    chatTurnLink,
+    chatTurnRoute,
+    parseChatTurnRoute,
     currentNavigationTab,
     isStandaloneNavigationTab,
     normalizeNavigationTab,

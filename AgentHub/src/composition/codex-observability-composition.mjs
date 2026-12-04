@@ -3,6 +3,7 @@ import path from "node:path";
 import { turnEndKey } from "../application/turn-end-notifications.mjs";
 import { fallbackTurnEndMessage } from "../application/turn-end-delivery-service.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
+import { DASHBOT_THREAD_SOURCE } from "../domain/task-board-task.mjs";
 import { taskGitDiff } from "../infrastructure/filesystem/task-git-diff.mjs";
 import {
   backupCodexHistoricalReconciliation,
@@ -15,7 +16,9 @@ import {
 import { resolveCodexJournalProject } from "../providers/codex/codex-journal-project.mjs";
 import { CODEX_AUDIT_SOURCE_KINDS } from "../providers/codex/codex-subagent-accounting.mjs";
 import { CodexTerminalAudit } from "../providers/codex/codex-terminal-audit.mjs";
-import { createCodexTerminalAttachmentResolver } from "../providers/codex/codex-terminal-attachments.mjs";
+import {
+  createCodexGeneratedImageCapture, createCodexTerminalAttachmentResolver,
+} from "../providers/codex/codex-terminal-attachments.mjs";
 import { CodexTerminalReconciliationService } from "../providers/codex/codex-terminal-reconciliation-service.mjs";
 import {
   discoverCodexRollouts,
@@ -52,6 +55,7 @@ export function createCodexAccountingResolutionPorts(accounting) {
 
 export function createCodexObservabilityComposition({
   config,
+  backgroundVisibility = () => null,
   sendRpc,
   scheduleDeferredRestartIfReady,
   taskRuns,
@@ -74,6 +78,7 @@ export function createCodexObservabilityComposition({
   operationStore,
   streamIdForThread,
   importCodexAssistantAttachments,
+  commandTrace,
 }) {
   const rolloutPathsByProviderTaskId = new Map();
   const compactions = new ContextCompactionTracker({
@@ -149,6 +154,10 @@ export function createCodexObservabilityComposition({
     readRolloutActivity: readCodexRolloutActivity,
     readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
     importAttachments: importCodexAssistantAttachments,
+  });
+  const generatedImages = createCodexGeneratedImageCapture({
+    importAttachments: importCodexAssistantAttachments,
+    commandTrace,
   });
   const accountingPorts = createCodexAccountingResolutionPorts(accounting);
 
@@ -237,14 +246,24 @@ export function createCodexObservabilityComposition({
       await saveState();
       console.log(`Retracted premature Codex terminal turn ${identity.turnId}`);
     },
-    resolveProject: (thread) => resolveCodexJournalProject(thread, {
-      findProject,
-      readSession: readCodexRolloutSession,
-      resolveParentProject: (providerTaskId) => {
-        const parent = resolveTaskByProviderRef({ provider: "codex", providerTaskId });
-        return parent ? findProject(parent.projectRoot) : null;
-      },
-    }),
+    resolveProject: async (thread) => {
+      const { id, path: file, source } = thread;
+      const threadSource = thread.threadSource ?? thread.thread_source;
+      if (threadSource === DASHBOT_THREAD_SOURCE || backgroundVisibility()?.thread({
+        provider: "codex", threadId: id, taskThreadId: thread.parentThreadId,
+      })) return null;
+      const session = !threadSource && file && (source === "exec" || !source)
+        ? await readCodexRolloutSession(file) : null;
+      if (session?.threadId === id && session.threadSource === DASHBOT_THREAD_SOURCE) return null;
+      return resolveCodexJournalProject(thread, {
+        findProject,
+        readSession: session ? () => session : readCodexRolloutSession,
+        resolveParentProject: (providerTaskId) => {
+          const parent = resolveTaskByProviderRef({ provider: "codex", providerTaskId });
+          return parent ? findProject(parent.projectRoot) : null;
+        },
+      });
+    },
     reconcile: (...args) => terminalReconciliation.reconcile(...args),
     discoverHistoricalThreads: () => discoverCodexRollouts(),
     discoverSupplementalThreads: () => discoverCodexSubagentRollouts(),
@@ -284,6 +303,7 @@ export function createCodexObservabilityComposition({
     knownRolloutPath,
     rememberRolloutPath,
     resolveTerminalAttachments,
+    generatedImages,
     async rememberSeenTurn(task, turnId) {
       setBounded(lastSeenTaskTurnIds, taskRunKey(task), turnId, 500);
       await saveState();

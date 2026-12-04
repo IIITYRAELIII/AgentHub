@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import test from "node:test";
 import os from "node:os";
 import path from "node:path";
+import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 const THEMES = (await readdir(new URL("themes/", WEB_APP_ROOT), { withFileTypes: true }))
@@ -238,12 +239,301 @@ test("Collapsed separate task column defers card updates but keeps its count cur
   }
 });
 
+test("Chat task sections share a Workspace split and collapse independently", { timeout: 45_000 }, async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(() => {
+      localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
+    });
+    await openFixture(page);
+    const panel = page.locator("[data-workspace-task-panel]");
+    const split = panel.getByRole("separator");
+    const streamToggle = panel.locator("[data-stream-task-toggle]");
+    const workspaceToggle = panel.locator("[data-workspace-task-toggle]");
+    const height = () => panel.evaluate(element => {
+      const stream = element.querySelector("[data-stream-task-section]").getBoundingClientRect().height;
+      const workspace = element.querySelector("[data-workspace-task-section]").getBoundingClientRect().height;
+      return +(stream / (stream + workspace)).toFixed(2);
+    });
+    const setTasks = (rows) => page.evaluate(({ tasks, workspaces }) => {
+      const chats = [["one", "stream"], ["one", "another"], ["two", "other"]].map(([workspaceId, streamId]) => ({
+        id: streamId, title: streamId, workspaceId, streamId, streamName: streamId,
+        provider: "codex", threadId: streamId, selected: streamId === "stream",
+      }));
+      document.documentElement.dataset.view = "chat";
+      window.AgentHub.setTasks(chats);
+      window.AgentHubTaskBoard.setSnapshot({
+        tasks, workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream",
+      });
+    }, { tasks: [
+      ...rows,
+      task("other-stream", { workspaceId: "two", streamId: "other" }),
+      task("other-workspace", { workspaceId: "two" }),
+    ], workspaces });
+    const select = streamId => page.evaluate(id => window.AgentHub.selectTask(id), streamId);
+    const few = [task("1", { streamId: "stream" }), task("2")];
+    const dense = [...few, ...Array.from({ length: 28 }, (_, i) => task(`more-${i}`, { streamId: "stream" }))];
+    await setTasks(few);
+    await split.waitFor({ state: "visible" });
+    assert.equal(await height(), 0.5);
+    const { x, y, width, height: handleHeight } = await split.boundingBox();
+    await page.mouse.move(x + width / 2, y + handleHeight / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2, y + handleHeight / 2 + 99, { steps: 6 });
+    await page.mouse.up();
+    const saved = await height();
+    assert.ok(saved > 0.6 && saved < 0.8, `drag visibly resized both lists: ${saved}`);
+    const geometry = () => panel.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      const rail = element.closest("[data-activity-rail]");
+      return { top: rect.top, height: rect.height, stacked: rail.hasAttribute("data-activity-headings-stacked"),
+        divider: element.querySelector("[data-workspace-task-resizer]").getBoundingClientRect().top };
+    });
+    const before = await geometry();
+    await setTasks(dense);
+    assert.equal(await height(), saved);
+    const after = await geometry();
+    assert.ok(Math.abs(after.divider - before.divider) < 1, "card count keeps divider pixel position " + JSON.stringify({ before, after }));
+    assert.equal(await panel.locator("[data-stream-task-list]").evaluate(list => list.scrollHeight > list.clientHeight), true);
+
+    await streamToggle.click();
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await split.isVisible(), false);
+    await select("another");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await panel.locator('[data-stream-task-list] [data-board-task-id="other-stream"]').isVisible(), true);
+    await workspaceToggle.click();
+    assert.equal(await split.isVisible(), false);
+    await select("stream");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await panel.locator("[data-workspace-task-list] [data-board-task-id]").count(), dense.length);
+    await streamToggle.click();
+    assert.equal(await height(), saved);
+    await workspaceToggle.click();
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    await workspaceToggle.click();
+    assert.equal(await height(), saved);
+    await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "false");
+    await workspaceToggle.click();
+    assert.equal(await height(), 0.5);
+    await split.press("ArrowUp");
+    assert.equal(await height(), 0.45);
+    await workspaceToggle.click();
+    await select("stream");
+    assert.equal(await height(), saved);
+    await streamToggle.click();
+
+    await page.reload({ waitUntil: "load" });
+    await setTasks(dense);
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await panel.locator("[data-stream-task-list] [data-board-task-id]").count(), 0);
+    assert.equal(await panel.locator("[data-workspace-task-list] [data-board-task-id]").count(), dense.length);
+    await select("other");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "false");
+    await select("stream");
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.equal(await workspaceToggle.getAttribute("aria-expanded"), "true");
+    await streamToggle.click();
+    assert.equal(await height(), saved);
+    await page.setViewportSize({ width: 1100, height: 540 });
+    assert.equal(await height(), saved);
+    assert.equal(await split.isVisible(), true);
+    if (process.env.HUB615_SCREENSHOT) await page.screenshot({ path: process.env.HUB615_SCREENSHOT });
+    await select("other");
+    await workspaceToggle.click();
+    assert.equal(await height(), 0.45);
+    assert.match(await page.title(), /Agent Hub/);
+    assert.equal(new URL(page.url()).hostname, "agent-hub.test");
+    assert.deepEqual(errors, []);
+
+    await page.evaluate(() => document.dispatchEvent(new CustomEvent("agenthub:stream-view-settings-change", {
+      detail: { key: "activityTasksSeparateColumn", value: false },
+    })));
+    await setTasks(few);
+    await page.waitForFunction(() => document.documentElement.dataset.activityTaskColumn !== "separate");
+    const combined = await geometry();
+    await setTasks(dense);
+    assert.deepEqual(await geometry(), combined);
+    assert.equal(await height(), saved);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Chat and Dashboard drag use the durable Task order and retain the Stream", { timeout: 45_000 }, async (t) => {
+  const { chromium } = await import("playwright");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-task-panel-order-"));
+  const databaseFile = path.join(directory, "board.sqlite");
+  let store = new TaskBoardStore({ databaseFile });
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const create = (text) => store.create({ text, bucket: "workspace", workspaceId: "one", taskPrefix: "HUB" });
+  const start = (record) => store.claim(record.id, {
+    workspaceId: "one", streamId: "stream", provider: "codex",
+    threadId: "fixture-thread", turnId: record.id, operationId: `claim-${record.id}`,
+  });
+  const older = start(create("Older stream task"));
+  const workspaceTask = create("Workspace task");
+  const newer = start(create("Newer stream task"));
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 840 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true"));
+    await openFixture(page);
+    await page.evaluate(() => window.AgentHub.setTasks([{
+      id: "stream", title: "Nova", workspaceId: "one", streamId: "stream", streamName: "Nova",
+      provider: "codex", threadId: "fixture-thread", selected: true,
+    }]));
+    const payload = () => ({
+      tasks: store.list({ includeDone: false }),
+      workspaces, selectedWorkspaceId: "one", selectedStreamId: "stream",
+    });
+    const snapshot = () => page.evaluate(data => window.AgentHubTaskBoard.setSnapshot(data), payload());
+    const applyMove = async (id, beforeId) => {
+      const move = await page.evaluate(() => window.__boardActions.filter(action => action.type === "move").at(-1));
+      assert.equal(move?.id, id);
+      assert.equal(move.beforeId, beforeId);
+      assert.equal(move.bucket, "workspace");
+      assert.equal(move.workspaceId, "one");
+      store.move(move.id, move);
+      await snapshot();
+      await page.evaluate(move => window.AgentHubTaskBoard.finishAction({ ...move, succeeded: true }), move);
+    };
+    const byId = (root, id) => root.locator(`[data-board-task-id="${id}"]`);
+    const ids = (root) => root.locator("[data-board-task-id]").evaluateAll(cards => cards.map(card => card.dataset.boardTaskId));
+    const stream = page.locator("[data-stream-task-list]");
+    const other = page.locator("[data-workspace-task-list]");
+    const streamToggle = page.locator("[data-stream-task-toggle]");
+    await snapshot();
+    assert.deepEqual(await ids(stream), [newer.id, older.id]);
+    await byId(stream, newer.id).dragTo(byId(other, workspaceTask.id));
+    assert.deepEqual(await page.evaluate(() => window.__boardActions.filter(action => action.type === "move")), []);
+    const olderCard = byId(stream, older.id);
+    const box = await olderCard.boundingBox();
+    await byId(stream, newer.id).dragTo(olderCard, {
+      targetPosition: { x: 16, y: Math.floor(box.height * 0.8) },
+    });
+    await applyMove(newer.id, null);
+    assert.equal(store.task(newer.id).streamId, "stream");
+    assert.deepEqual(await ids(stream), [older.id, newer.id]);
+
+    await streamToggle.click();
+    assert.deepEqual(await ids(stream), []);
+    assert.deepEqual(await ids(other), [workspaceTask.id, older.id, newer.id]);
+    await byId(other, newer.id).dragTo(byId(other, workspaceTask.id), {
+      targetPosition: { x: 16, y: 5 },
+    });
+    await applyMove(newer.id, workspaceTask.id);
+    assert.equal(store.task(newer.id).streamId, "stream");
+    assert.deepEqual(await ids(other), [newer.id, workspaceTask.id, older.id]);
+
+    await page.locator('[data-view-button="dashboard"]').click();
+    await page.locator('[data-task-board-view="workspaces"]').click();
+    const column = page.locator('[data-board-column-id="workspace:one"]');
+    assert.deepEqual(await ids(column), [newer.id, workspaceTask.id, older.id]);
+    await byId(column, newer.id).dragTo(byId(column, older.id));
+    await applyMove(newer.id, older.id);
+    assert.equal(store.task(newer.id).streamId, "stream");
+
+    const newest = start(create("Newest Stream task"));
+    store.close();
+    store = new TaskBoardStore({ databaseFile });
+    await snapshot();
+    assert.deepEqual(await ids(column), [newest.id, workspaceTask.id, newer.id, older.id]);
+    await page.locator('[data-view-button="chat"]').click();
+    assert.equal(await streamToggle.getAttribute("aria-expanded"), "false");
+    assert.deepEqual(await ids(other), [newest.id, workspaceTask.id, newer.id, older.id]);
+    await streamToggle.click();
+    assert.deepEqual(await ids(stream), [newest.id, newer.id, older.id]);
+    assert.deepEqual(await ids(other), [workspaceTask.id]);
+  } finally { await browser.close(); }
+});
+
 async function setBoard(page, boardWorkspaces = workspaces) {
   await page.evaluate(({ tasks, workspaces }) => {
     document.documentElement.dataset.view = "dashboard";
     window.AgentHubTaskBoard.setSnapshot({ tasks, workspaces, columnOrder: ["notes", "workspace:two", "workspace:one"] });
   }, { tasks, workspaces: boardWorkspaces });
 }
+
+test("Busy and archived Task cards offer reassignment and address the original revision", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const width of [1440, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 860 } });
+      try {
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await openFixture(page);
+        const entries = [task("1", { status: "started", streamId: "old", revision: 7, workflowStatus: "testing" }),
+          task("2", { status: "done", streamId: "next", revision: 11, workflowStatus: "awaiting_implementation" }),
+          task("3", { status: "started", streamId: "next", revision: 12, workflowStatus: "testing",
+            assignedStartPending: true })];
+        await page.evaluate(tasks => {
+          document.documentElement.dataset.view = "dashboard";
+          window.AgentHubTaskBoard.setSnapshot({
+            tasks, workspaces: [{ id: "one", name: "Agent HUB", streams: [{ id: "old", name: "Old" }, { id: "next", name: "Next" }] }],
+            conversations: [{ streamId: "old", running: true }], deferredInputs: [{ streamId: "old" }],
+          });
+        }, entries);
+        for (const entry of entries) {
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
+          await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          const card = page.locator("[data-task-card-modal]");
+          assert.equal(await card.locator("[data-task-archive-trigger]").count(), entry.status === "done" ? 0 : 1);
+          const assignedStart = card.getByRole("button", { name: "Запустить в назначенном Stream" });
+          assert.equal(await assignedStart.count(), entry.assignedStartPending ? 1 : 0);
+          if (entry.assignedStartPending) {
+            if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+              await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-assigned-" + width + ".png") });
+            }
+            await assignedStart.click();
+            assert.deepEqual(await page.evaluate(() => {
+              const { provider, ...action } = window.__boardActions.at(-1);
+              return action;
+            }), { type: "start", id: entry.id, workspaceId: "one", streamId: entry.streamId,
+              expectedRevision: entry.revision, clientUserMessageId: "board-task:3:assigned:12" });
+            await page.locator(`[data-board-task-id="${entry.id}"]`).first().click();
+          }
+          await card.getByRole("button", { name: "Переназначить…" }).click();
+          const picker = page.locator("[data-task-start-modal]");
+          const other = entry.streamId === "old" ? "next" : "old";
+          const next = picker.getByRole("button", { name: other === "next" ? /Next/u : /Old/u });
+          assert.equal(await next.isEnabled(), true);
+          assert.equal(await picker.locator("[data-task-start-submit]").isEnabled(), true);
+          if (process.env.AGENT_HUB_QA_SCREENSHOT && entry.id === "1") {
+            await page.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", "-" + width + ".png") });
+          }
+          await next.click();
+          const { clientUserMessageId, provider, ...action } = await page.evaluate(() => window.__boardActions.at(-1));
+          assert.ok(clientUserMessageId.startsWith(`board-task:${entry.id}:`));
+          assert.ok(provider);
+          assert.deepEqual(action, { type: "start", id: entry.id, workspaceId: "one",
+            streamId: other, reassign: true, expectedRevision: entry.revision });
+          if (entry.status === "done") await page.locator("[data-task-board-completed-toggle]").click();
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});
 
 test("Task card opens exact journal links and fences on-demand Git previews", { timeout: 30_000 }, async () => {
   const { chromium } = await import("playwright");

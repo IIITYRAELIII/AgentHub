@@ -180,6 +180,14 @@ part owner and a view-only capability. Public upload callers cannot claim that
 service mode. The public view streams stored parts rather than buffering the
 whole file. Existing message, queue and receipt ownership is unchanged.
 
+For the shared Dashboard bot's signed download route, a chunk offset is
+relative to the bound chunk. A partial response uses HTTP 206 with the exact
+`Content-Range` and suffix length and carries the full chunk SHA-256. The Hub
+checks the metadata and the SHA-256 of the joined complete chunk before that
+chunk enters the final file. A full HTTP 200 response remains compatible
+during rolling deployment. This download extension has no effect on the
+composer's separate resumable upload protocol.
+
 ## Migration and surface limits
 
 VS Code also carries this protocol over its authenticated desktop pipe when
@@ -198,9 +206,16 @@ whole-body request. Existing attachment filenames and history remain readable;
 there is no data rewrite or automatic message replay.
 
 The chat composer in Browser, the shared Mini App/Android UI and VS Code uses the
-negotiated upload protocol. Task-card and bug-report attachment pickers retain
-the legacy 20 MiB transport; migrating these independent preparation flows is
-outside this change. Native Telegram bot-file intake keeps its upstream getFile limit;
+negotiated upload protocol. Task-card attachment pickers retain the legacy 20 MiB
+transport. The feedback form stages selected files and clipboard images through
+the existing upload protocol with the 20 MiB per-file feedback limit.
+After confirmation, the Hub checks GitHub issue access, then sends the selected
+files to storage.to with seven-day expiry. The provider owns download access
+and removal after expiry. Only the confirmed text and temporary public links
+go to GitHub REST. A staging or storage failure leaves the draft available.
+If an earlier publish result was unconfirmed, a later staging failure keeps
+that report ID and its warning.
+See ADR-HUB-616. Native Telegram bot-file intake keeps its upstream getFile limit;
 large files must be attached through Hub's web interface. Running a separate
 local Telegram Bot API server is outside this change.
 

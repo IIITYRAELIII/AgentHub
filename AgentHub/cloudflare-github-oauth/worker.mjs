@@ -1,7 +1,7 @@
 import {
   GITHUB_OAUTH_CALLBACK, GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_LIFETIME_MS, GITHUB_OAUTH_ORIGIN,
-  GITHUB_OAUTH_REFRESH_MAX_MS,
-  githubOAuthChallenge, githubOAuthExpiry, githubOAuthOpaque, githubOAuthRandom, githubOAuthRefreshPair,
+  GITHUB_OAUTH_REFRESH_MAX_MS, GITHUB_OAUTH_REFRESH_RESULT_MS,
+  githubOAuthChallenge, githubOAuthExpiry, githubOAuthOpaque, githubOAuthRandom, githubOAuthRefreshKey, githubOAuthRefreshPair,
   githubOAuthToken, readGitHubOAuthJson, sealGitHubRefreshResult,
 } from "../src/infrastructure/network/github-oauth-protocol.mjs";
 
@@ -86,14 +86,15 @@ export default {
         if (!githubOAuthOpaque(body?.state) || !githubOAuthOpaque(body?.verifier)) return invalid();
         return await attempt(env, body.state, "poll", { verifier: body.verifier, refresh: body.refresh === true });
       }
-      if (request.method === "POST" && url.pathname === "/github/refresh") {
+      if (request.method === "POST" && ["/github/refresh", "/github/refresh-result"].includes(url.pathname)) {
+        const readback = url.pathname === "/github/refresh-result";
         const body = await input(request);
-        if (!githubOAuthToken(body?.refreshToken) || !githubOAuthOpaque(body.verifier)
-            || !githubOAuthExpiry(body.deadline)
+        if (!(readback ? githubOAuthOpaque(body?.key) : githubOAuthToken(body?.refreshToken))
+            || !githubOAuthOpaque(body.verifier) || !githubOAuthExpiry(body.deadline)
             || body.deadline > Date.now() + GITHUB_OAUTH_REFRESH_MAX_MS + GITHUB_OAUTH_LIFETIME_MS) return invalid();
         if (body.deadline <= Date.now()) return status("unknown");
-        const key = await githubOAuthChallenge("refresh:" + body.refreshToken);
-        return await attempt(env, "refresh-admission:" + key, "refresh", { ...body, key });
+        const key = readback ? body.key : await githubOAuthRefreshKey(body.refreshToken);
+        return await attempt(env, "refresh-admission:" + key, readback ? "read-refresh" : "refresh", { ...body, key });
       }
       if (request.method === "GET" && url.pathname === "/github/callback") {
         const states = url.searchParams.getAll("state");
@@ -127,6 +128,10 @@ export class GitHubOAuthAttempt {
     if (action === "/receive") return this.#receive(body.code);
     if (action === "/poll") return this.#poll(body.verifier, body.refresh);
     if (action === "/refresh") return this.#refresh(body);
+    if (action === "/read-refresh") {
+      const challenge = await githubOAuthChallenge(body.verifier);
+      return this.#refreshReadback(this.storage.kv.get("refresh"), challenge, body.deadline, body.key);
+    }
     if (action === "/store-refresh-result") return this.#storeRefreshResult(body);
     if (action === "/read-refresh-result") return this.#readRefreshResult(body.challenge);
     return missing();
@@ -179,12 +184,7 @@ export class GitHubOAuthAttempt {
     const current = this.storage.kv.get("refresh");
     const now = Date.now();
     if (deadline <= now) return status("unknown");
-    if (current) {
-      if (current.challenge !== challenge || current.deadline !== deadline) return status("unknown");
-      if (current.status === "refreshed") return attempt(this.env, resultName, "read-refresh-result", { challenge });
-      if (current.status === "exchanging") return status(now - current.startedAt < 20_000 ? "pending" : "unknown");
-      return status(current.status);
-    }
+    if (current) return this.#refreshReadback(current, challenge, deadline, key);
     const admitted = { challenge, deadline, status: "exchanging", startedAt: now };
     this.storage.kv.put("refresh", admitted);
     await this.storage.setAlarm(deadline);
@@ -196,7 +196,7 @@ export class GitHubOAuthAttempt {
       const pair = await exchange(this.env, { grant_type: "refresh_token", refresh_token: refreshToken });
       if (pair === "reconnect") completed.status = "reconnect";
       else if (githubOAuthRefreshPair(pair) && pair.refreshToken !== refreshToken) {
-        const until = Math.min(deadline, Date.now() + GITHUB_OAUTH_LIFETIME_MS);
+        const until = Math.min(deadline, Date.now() + GITHUB_OAUTH_REFRESH_RESULT_MS);
         result = await sealGitHubRefreshResult(pair, verifier);
         // A previous Worker can delete one whole object on alarm. Purging the
         // sealed result must never delete the separate provider admission.
@@ -210,6 +210,20 @@ export class GitHubOAuthAttempt {
     return completed.status === "refreshed" ? json({ status: completed.status, result }) : status(completed.status);
   }
 
+  async #refreshReadback(current, challenge, deadline, key) {
+    const now = Date.now();
+    if (!current || current.challenge !== challenge || current.deadline !== deadline || now >= deadline) {
+      return status("unknown");
+    }
+    if (current.status === "reconnect") return status("reconnect");
+    if (current.status === "exchanging" && now - current.startedAt < 20_000) return status("pending");
+    // The result object can be durable even when the owner crashed before
+    // recording completion. A readback never admits another exchange.
+    const result = await attempt(this.env, "refresh-result:" + key, "read-refresh-result", { challenge });
+    if (result.status !== 404) return result;
+    return status(current.status === "refreshed" ? "reconnect" : "unknown");
+  }
+
   async #storeRefreshResult({ challenge, until, result }) {
     if (Date.now() >= until) return json({ status: "unknown" }, 409);
     await this.storage.setAlarm(until);
@@ -221,7 +235,7 @@ export class GitHubOAuthAttempt {
   #readRefreshResult(challenge) {
     const current = this.storage.kv.get("result");
     return current?.challenge === challenge && Date.now() < current.until
-      ? json({ status: "refreshed", result: current.result }) : status("unknown");
+      ? json({ status: "refreshed", result: current.result }) : missing();
   }
 
   async alarm() { await this.storage.deleteAll(); }

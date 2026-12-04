@@ -31,7 +31,7 @@ export async function inspectOperationalGitLocks(dataDir) {
   const guards = path.join(dataDir, "task-process-tree-guards");
   for (const entry of await children(guards)) {
     if (!entry.isDirectory() || !/^[a-zA-Z0-9-]+$/u.test(entry.name)) continue;
-    for (const { file, record } of await evidence(path.join(guards, entry.name))) {
+    for (const { file, record, selection } of await evidence(path.join(guards, entry.name))) {
       const exact = record?.taskId === entry.name && typeof record?.guardId === "string";
       rows.push({
         kind: "git-process-guard", name: "Git process guard", lockPath: file,
@@ -43,6 +43,7 @@ export async function inspectOperationalGitLocks(dataDir) {
         repositoryRoot: exact ? record.repositoryRoot ?? null : null,
         guardVersion: exact ? record.version : null,
         scope: exact ? record.scope : null,
+        selection: exact ? selection : null,
       });
     }
   }

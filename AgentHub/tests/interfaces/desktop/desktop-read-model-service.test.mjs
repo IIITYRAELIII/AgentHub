@@ -3,6 +3,12 @@ import test from "node:test";
 import { DesktopReadModelService } from "../../../src/interfaces/desktop/desktop-read-model-service.mjs";
 import { taskHasUnreadAnswer } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
 
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+
 function serviceFixture({ allowed = false, android = false, snapshot = null, cursor = null } = {}) {
   const snapshots = [];
   const reads = [];
@@ -60,6 +66,20 @@ test("Desktop read model binds snapshots to the authenticated account", async ()
   });
   assert.equal(snapshots.length, 1);
   assert.equal(service.accountId(), "local");
+});
+
+test("a stored completion does not give a background DashBot an unread badge", async () => {
+  const tasks = [
+    { provider: "codex", threadId: "dashbot", backgroundThread: true },
+    { provider: "codex", threadId: "thread-1" },
+  ];
+  const { service } = serviceFixture({ snapshot: { tasks } });
+  const { tasks: [bot, user] } = await service.snapshot();
+  assert.equal(bot.unread, false);
+  assert.equal(bot.latestFinal, null);
+  assert.deepEqual(bot.readyAnswers, []);
+  assert.equal(user.unread, true);
+  assert.equal(user.latestFinal.turnId, "turn-1");
 });
 
 test("Desktop read model uses the owner account for configured remote clients", () => {
@@ -204,4 +224,46 @@ test("Desktop read model does not revive stale unread without a canonical final"
   const [task] = (await service.snapshot()).tasks;
   assert.equal(task.latestFinal, null);
   assert.equal(task.unread, false);
+});
+
+test("snapshot reuses unchanged answer projections while retaining exact account and run state", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "hub-task-projection-"));
+  const store = new TaskReadStateStore({ dataDir });
+  t.after(async () => { await store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const terminals = new ProviderTurnTerminalStore({ dataDir });
+  await store.initialize();
+  const task = { provider: "codex", threadId: "thread-1" };
+  const identity = { ...task, turnId: "turn-1" };
+  const updatedAt = "2026-08-05T10:00:00.000Z";
+  const { service } = serviceFixture({ snapshot: { tasks: [task] }, allowed: true });
+  service.lastTaskMessage = () => null;
+  let answerReads = 0;
+  let revisionReads = 0;
+  service.readStateStore = {
+    get projectionRevision() { revisionReads++; return store.projectionRevision; },
+    get: value => store.get(value),
+    readyAnswers: (...args) => { answerReads++; return store.readyAnswers(...args); },
+  };
+  const current = async context => (await service.snapshot({}, context)).tasks[0];
+  const initial = await current();
+  assert.equal(initial.unread, false);
+  assert.equal(answerReads, 1);
+  task.running = true;
+  task.run = { turnId: "live", operationKind: "user-turn" };
+  assert.equal((await current()).running, true);
+  assert.equal(answerReads, 1, "same answer revision should not repeat SQLite reads");
+  assert.equal(revisionReads, 2);
+  await terminals.commit({
+    ...identity, finalAnswer: "First answer", lastMessage: { text: "First answer", updatedAt },
+    payload: { completion: { ...identity, completedAt: updatedAt }, history: identity },
+  });
+  assert.equal((await current()).latestFinal.turnId, identity.turnId);
+  assert.equal(answerReads, 2, "commit in a different connection must invalidate the cache");
+  await store.markRead({ ...identity, accountId: "owner", answerAt: updatedAt,
+    answerTurnId: identity.turnId, answerRevision: 1 });
+  assert.equal((await current()).unread, false);
+  const remote = await current({ userId: "separate" });
+  assert.equal(remote.unread, true);
+  assert.equal(remote.latestFinal.turnId, identity.turnId);
+  assert.equal(answerReads, 4);
 });

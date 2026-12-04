@@ -7,37 +7,14 @@ import { CommandTraceService } from "../../src/application/command-trace-service
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { MiniAppPublisher } from "../../src/interfaces/web/mini-app-publisher.mjs";
-import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
+import { captureClientRuntimeOptions, importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
 
 // Execute the unchanged composition root to its client-runtime handoff. Only
 // direct startup/business ports are inert; no source parsing or Hub startup.
 async function runtimeRecorder(trace) {
   trace.measureBestEffort ??= (_input, operation) => operation();
-  const noop = () => {};
   const reached = new Error("client runtime captured");
-  let options;
-  await assert.rejects(importCompositionWithPorts(
-    new URL("../../src/composition/agent-hub-composition.mjs", import.meta.url), {
-      "../infrastructure/filesystem/config.mjs": { canonicalizeProjectRoots: noop, AGENT_HUB_ROOT: "fixture", loadConfig: () => ({ provider: "codex", miniApp: { enabled: false }, codexRpcTimeoutSeconds: 1 }) },
-      "../providers/claude/claude-run-io.mjs": { stopProcessTree: noop },
-      "../providers/codex/codex-settings.mjs": { CODEX_COLLABORATION_MODE_LABELS: {}, CODEX_COLLABORATION_MODES: [], CODEX_REASONING_EFFORTS: [], CODEX_REASONING_LABELS: {} },
-      "../../send-message.mjs": { resolveChatId: noop },
-      "../providers/codex/codex-approvals.mjs": { formatPermissionsApproval: noop, parseApprovalCallback: noop },
-      "../infrastructure/filesystem/runtime-layout.mjs": { defaultRuntimeRoot: () => "fixture" },
-      "../interfaces/web/local-web-auth.mjs": { ensureLocalWebSecret: noop },
-      "../interfaces/web/server-page.mjs": { agentHubAutostartShortcut: noop },
-      "./hub-static-settings.mjs": { createHubStaticSettings: () => ({}) },
-      "./infrastructure-composition.mjs": { createHubInfrastructure: () => ({ commandTraceService: trace }) },
-      "./command-trace-composition.mjs": { measureStartupBeforeTrace: async (_stage, action) => ({ value: await action(), record: noop }) },
-      "./state-composition.mjs": { createStateComposition: () => ({ selectionStore: {}, agentPreferences: {} }) },
-      "../application/provider-model-catalog-service.mjs": { ProviderModelCatalogService: class {} },
-      "./agent-hub-deferred-ports.mjs": { createAgentHubDeferredPorts: () => ({ ports: {}, api: {} }) },
-      "./provider-application-composition.mjs": { createProviderApplicationComposition: () => ({}) },
-      "./client-runtime-composition.mjs": { createClientRuntimeComposition: value => { options = value; throw reached; } },
-      "./interaction-shell-phase-composition.mjs": { configureMcpTaskLauncher: noop, createInteractionShellPhase: noop },
-      "./execution-bootstrap-phase-composition.mjs": { createExecutionBootstrapPhase: noop },
-      "../runtime/hub-session-state.mjs": { HubSessionState: class {} },
-    }), error => error === reached);
+  const options = await captureClientRuntimeOptions({ infrastructure: { commandTraceService: trace } });
   assert.equal(options.infrastructure.commandTraceService, trace, "root must forward the existing sink to client runtime");
   let recorder;
   const { createClientRuntimeComposition } = await importCompositionWithPorts(

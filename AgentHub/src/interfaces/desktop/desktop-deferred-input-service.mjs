@@ -34,7 +34,8 @@ export class DesktopDeferredInputService {
     ]) requiredFunction(dependencies[name], name);
     if (dependencies.persistCancellation != null) requiredFunction(dependencies.persistCancellation, "persistCancellation");
     if (dependencies.findDurableInput != null) requiredFunction(dependencies.findDurableInput, "findDurableInput");
-    if (!dependencies.composerTransfers?.remember || !dependencies.composerTransfers?.has
+    if (!dependencies.composerTransfers?.remember || !dependencies.composerTransfers?.itemForCommit
+      || !dependencies.composerTransfers?.confirm
       || !dependencies.composerTransfers?.forget || !dependencies.composerTransfers?.ready) {
       throw new TypeError("composerTransfers is required");
     }
@@ -47,21 +48,24 @@ export class DesktopDeferredInputService {
     const action = String(params.action ?? "");
     if (!id) throw new Error("Не указан идентификатор сообщения");
     const actionKey = action.startsWith("composer-")
-      ? `${action}\0${String(params.token ?? "").trim()}`
+      ? `${action}\0${String(params.token ?? "").trim()}\0${String(params.clientUserMessageId ?? "")}`
       : action === "edit"
       ? `${action}\0${String(params.text ?? "").trim()}`
       : action === "move" ? `${action}\0${String(params.direction ?? "")}`
       : action === "cancel" ? `${action}\0${String(params.clientUserMessageId ?? "")}` : action;
     const commandTrace = this.#d.commandTrace;
+    const targetClientUserMessageId = String(params.clientUserMessageId ?? "");
     const measure = trace?.commandId && commandTrace?.measureBestEffort
       ? (phase, operation) => commandTrace.measureBestEffort({
         commandId: trace.commandId, transport: trace.transport, stage: `deferred-${phase}`,
         metadata: { action: "deferred-input", subaction: TRACED_ACTIONS.has(action) ? action : "unknown",
-          ...(trace.wireRequestId ? { wireRequestId: trace.wireRequestId } : {}) },
+          ...(trace.wireRequestId ? { wireRequestId: trace.wireRequestId } : {}),
+          ...(action.startsWith("composer-") && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(targetClientUserMessageId)
+            ? { targetClientUserMessageId } : {}) },
       }, operation)
       : (_phase, operation) => operation();
     return measure("action", () => this.#withAction(id, actionKey,
-      () => measure("execute", () => this.#execute(id, action, params, context, measure))));
+      () => measure("execute", () => this.#execute(id, action, params, context, measure, trace?.commandId))));
   }
 
   #withAction(id, action, operation) {
@@ -78,9 +82,9 @@ export class DesktopDeferredInputService {
     });
   }
 
-  async #execute(id, action, params, context, measure) {
+  async #execute(id, action, params, context, measure, commandId) {
     const d = this.#d;
-    const save = () => measure("state-save", () => d.saveState());
+    const save = () => measure("state-save", () => d.saveState(commandId ? { commandId } : undefined));
     await measure("composer-ready", () => d.composerTransfers.ready());
     const projectedItem = d.pendingInputs.get(id) ?? d.queuedInputs.get(id);
     const item = projectedItem ?? (action === "cancel"
@@ -91,16 +95,23 @@ export class DesktopDeferredInputService {
       throw new Error("Идентификатор исходного сообщения не совпадает");
     }
     if (!item) {
-      if (action === "composer-commit" && d.composerTransfers.has({ id, token: params.token })) {
-        return { accepted: true, id, committed: true, message: "Сообщение возвращено в композер" };
+      if (action === "composer-commit") {
+        const transferred = d.composerTransfers.itemForCommit(params);
+        if (transferred) return this.#finishComposerTransfer(transferred, measure, { retry: true });
       }
       const completed = action === "steer" ? d.findReceiptByResultId(id)?.result : null;
       if (completed?.steered === true) return completed;
       throw new Error("Сохранённое сообщение уже обработано");
     }
-    if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save);
-    if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token, save, measure);
-    if (action === "composer-release") return this.#releaseComposerTransfer(item, params.token, save);
+    if (action.startsWith("composer-") && TRACED_ACTIONS.has(action)) {
+      await measure("composer-ownership", () => d.persistCancellation?.(item, {
+        checkComposer: true,
+        composerToken: item.composerTransfer?.token,
+      }));
+      if (action === "composer-prepare") return this.#prepareComposerTransfer(item, save, measure);
+      if (action === "composer-commit") return this.#commitComposerTransfer(item, params.token, save, measure);
+      return this.#releaseComposerTransfer(item, params.token, save, measure);
+    }
     if (item.composerTransfer) {
       throw new Error("Сообщение уже возвращается в композер");
     }
@@ -398,7 +409,7 @@ export class DesktopDeferredInputService {
     };
   }
 
-  async #prepareComposerTransfer(item, save) {
+  async #prepareComposerTransfer(item, save, measure) {
     const d = this.#d;
     if (item.dispatchingAt || d.isProcessing(item.id)) {
       throw new Error("Сообщение уже отправляется и не может быть возвращено в композер");
@@ -417,14 +428,24 @@ export class DesktopDeferredInputService {
     }
     const previous = this.#itemState(item);
     const wasScheduled = d.cancelSchedule(item.id);
-    item.composerTransfer = {
+    const reservation = {
       token: String(d.createComposerTransferId()).trim(),
       paused: item.paused === true,
+      ...(d.writeComposerReservation ? { ledgerOwned: true } : {}),
     };
+    item.composerTransfer = reservation;
     item.paused = true;
     delete item.dispatchingAt;
     try {
-      await save();
+      if (d.writeComposerReservation) {
+        const owned = await measure("composer-reserve", () => d.writeComposerReservation(item, null, reservation));
+        if (!owned) {
+          delete reservation.ledgerOwned;
+          await save();
+        }
+      } else {
+        await save();
+      }
     } catch (error) {
       this.#restoreItemState(item, previous);
       if (wasScheduled) d.scheduleQueued(item, 0);
@@ -447,9 +468,18 @@ export class DesktopDeferredInputService {
     }
     const destination = d.pendingInputs.has(item.id) ? "pending" : "queued";
     d.cancelSchedule(item.id);
-    await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken));
-    d.pendingInputs.delete(item.id);
-    d.queuedInputs.delete(item.id);
+    const removeFromQueue = () => {
+      d.pendingInputs.delete(item.id);
+      d.queuedInputs.delete(item.id);
+    };
+    if (item.composerTransfer.ledgerOwned === true) {
+      const grant = { id: item.id, token: normalizedToken };
+      await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken, null, { ledgerOwned: true }));
+      const composerGrant = d.composerTransfers.pendingLedgerGrant(grant);
+      if (!composerGrant) throw new Error("Сохранённый перенос черновика не найден");
+      return this.#finishComposerTransfer(item, measure, { composerGrant, removeFromQueue });
+    }
+    await measure("composer-transfer", () => d.composerTransfers.remember(item, normalizedToken, removeFromQueue));
     try {
       await save();
     } catch (error) {
@@ -457,14 +487,48 @@ export class DesktopDeferredInputService {
       (destination === "queued" ? d.queuedInputs : d.pendingInputs).set(item.id, item);
       throw error;
     }
-    d.updateReceipt(item, "cancelled");
-    await measure("presentation", () => d.updateMessage(item, "✏️ Сообщение возвращено в основной композер."));
-    d.scheduleNext(item);
-    return { accepted: true, id: item.id, committed: true, message: "Сообщение возвращено в композер" };
+    return this.#finishComposerTransfer(item, measure);
   }
 
-  async #releaseComposerTransfer(item, token, save) {
+  async #finishComposerTransfer(item, measure, { retry = false, composerGrant, removeFromQueue } = {}) {
     const d = this.#d;
+    const grant = { id: item.id, token: item.composerTransfer?.token };
+    let outcome;
+    try {
+      outcome = await measure("composer-ledger", () => d.persistCancellation?.(item, {
+        composerToken: grant.token, ...(composerGrant ? { composerGrant } : {}),
+      }));
+      if (composerGrant && outcome?.owned !== true) throw new Error("Перенос черновика не подтверждён");
+    } catch (error) {
+      // Canonical provider acceptance leaves the files with the original. Other
+      // failures retain the pending grant for retry or recovery.
+      if (composerGrant || (error?.code === "ERR_DEFERRED_CANCEL_UNCONFIRMED" && error.composerOwnershipLost === true)) {
+        d.composerTransfers.forget(grant, { onlyPending: true });
+      }
+      throw error;
+    }
+    removeFromQueue?.();
+    d.composerTransfers.confirm(grant);
+    d.updateReceipt(item, "cancelled");
+    if (!retry || (outcome?.owned && !outcome.duplicate)) {
+      await measure("presentation", () => d.updateMessage(item, "✏️ Сообщение возвращено в основной композер."));
+      d.scheduleNext(item);
+    }
+    return { accepted: true, id: item.id, clientUserMessageId: item.clientUserMessageId,
+      committed: true, message: "Сообщение возвращено в композер" };
+  }
+
+  async #releaseComposerTransfer(item, token, save, measure) {
+    const d = this.#d;
+    const assertAvailable = () => {
+      if ((d.pendingInputs.get(item.id) ?? d.queuedInputs.get(item.id)) !== item
+        || item.dispatchingAt || d.isProcessing(item.id)) {
+        throw Object.assign(new Error("Сообщение уже отправляется; отмена переноса не подтверждена"), {
+          code: "ERR_DEFERRED_CANCEL_UNCONFIRMED",
+        });
+      }
+    };
+    assertAvailable();
     const normalizedToken = String(token ?? "").trim();
     if (!item.composerTransfer) {
       return { accepted: true, id: item.id, released: true };
@@ -473,16 +537,28 @@ export class DesktopDeferredInputService {
       throw new Error("Перенос черновика устарел; очередь не изменена");
     }
     const previous = this.#itemState(item);
-    const wasPaused = item.composerTransfer.paused === true;
+    const { paused: wasPaused, ledgerOwned } = item.composerTransfer;
+    if (ledgerOwned) {
+      const released = await measure("composer-unreserve", () => d.writeComposerReservation(item, normalizedToken, null));
+      if (!released) throw new Error("Снятие резерва черновика не подтверждено");
+    }
     delete item.composerTransfer;
     if (wasPaused) item.paused = true;
     else delete item.paused;
     try {
-      await save();
+      if (!ledgerOwned) await save();
     } catch (error) {
+      await d.persistCancellation?.(item, { checkComposer: true });
+      assertAvailable();
       this.#restoreItemState(item, previous);
       throw error;
     }
+    // Saving can yield to the dispatcher. Only a still-owned queue row can
+    // authorize the client to discard the restored draft.
+    await measure("composer-release-readback", () => d.persistCancellation?.(item, {
+      checkComposer: true, composerToken: null,
+    }));
+    assertAvailable();
     if (d.queuedInputs.has(item.id) && !wasPaused) d.scheduleQueued(item, 0);
     return { accepted: true, id: item.id, released: true };
   }

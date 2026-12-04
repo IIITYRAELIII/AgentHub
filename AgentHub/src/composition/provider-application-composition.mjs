@@ -1,5 +1,7 @@
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
+import { providerRunTerminalIdentity } from "../domain/provider-run-terminal.mjs";
+import { TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
 import { retargetTelegramClientSelections } from "../application/client-task-selection-service.mjs";
 import { StreamContextMaintenanceService } from "../application/stream-context-maintenance-service.mjs";
 import { UsageSyncAutoService } from "../application/usage-sync-auto-service.mjs";
@@ -206,6 +208,7 @@ export async function createProviderApplicationComposition({
   const readStoppedTurnRollout = createStoppedTurnRolloutReader(commandTraceService);
   const codexObservability = createCodexObservabilityComposition({
     config,
+    backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility?.(),
     sendRpc: api.sendRpc,
     scheduleDeferredRestartIfReady: api.scheduleDeferredRestartIfReady,
     taskRuns: runtimeData.taskRuns,
@@ -234,10 +237,12 @@ export async function createProviderApplicationComposition({
       threadId,
     })?.streamId ?? null,
     importCodexAssistantAttachments: api.importCodexAssistantAttachments,
+    commandTrace: commandTraceService,
   });
 
   const completion = createRunCompletionComposition({
     config,
+    isBackgroundThread: identity => workspaceCatalogStore.backgroundVisibility?.().thread(identity) === true,
     lookupInterstreamOrigin: id => workspaceCatalogStore.interstreamOriginForClientMessage(id),
     taskRuns: runtimeData.taskRuns,
     currentTarget: () => ({
@@ -277,6 +282,38 @@ export async function createProviderApplicationComposition({
     },
     afterCompletion: async (run) => {
       const maintenance = streamContextMaintenance.maintainAfterTurn(run);
+      const terminalIdentity = providerRunTerminalIdentity(run);
+      if (run.provider === "codex" && run.executionOwner === TASK_EXECUTION_OWNERS.HUB && terminalIdentity) {
+        const transport = late.codexTransport();
+        const generation = transport.generation;
+        const { threadId, turnId } = terminalIdentity;
+        const { clientUserMessageId } = run;
+        const canUnsubscribe = () => transport.running && transport.generation === generation
+          && !hostState.stopping && !hostState.restartRequest
+          && !streamContextMaintenance.isActive(run)
+          && !runtimeData.taskRuns.values().some((active) => (
+            taskRunIsActive(active) && String(active.provider ?? "").trim().toLowerCase() === terminalIdentity.provider
+            && String(active.threadId ?? "").trim() === threadId
+          ))
+          && !late.runCoordinator().hasPendingAdmission((target) => (
+            target.provider === "codex" && target.threadId === threadId
+          ));
+        void maintenance.then(async () => {
+          if (!canUnsubscribe()) return;
+          const span = commandTraceService?.startBestEffortSpan?.({
+            commandId: clientUserMessageId, stage: "codex-thread-unsubscribe",
+            transport: "codex-app-server", metadata: { threadId, turnId, generation },
+          });
+          try {
+            const result = await api.sendRpc("thread/unsubscribe", { threadId }, { canUnsubscribe });
+            span?.finish({ outcome: result?.status === "skipped" ? "skipped" : "succeeded",
+              metadata: { status: result?.status } });
+          } catch (error) {
+            span?.finish({ outcome: error?.uncertain ? "unknown" : "failed" });
+            console.warn("Cannot release Codex Thread subscription:", error.message);
+          }
+        }).catch((error) => console.warn("Cannot schedule Codex Thread release:", error.message));
+      }
       resumePostTurnWork({
         maintenance,
         restartPending: Boolean(hostState.restartRequest && !hostState.stopping),
@@ -300,7 +337,9 @@ export async function createProviderApplicationComposition({
     defaultNotificationChatId,
     changedFilesForRun: accounting.changedFilesForRun,
     persistManagedRunHistory: api.persistManagedRunHistory,
+    readHistoryProjection: identity => runtimeData.taskSyncStore.historyTurn(identity),
     resolveCodexTerminalAttachments: codexObservability.resolveTerminalAttachments,
+    readCodexGeneratedImages: codexObservability.generatedImages.read,
     runtimeStateStore,
     commandTrace: commandTraceService,
   });
@@ -410,6 +449,7 @@ export async function createProviderApplicationComposition({
   });
   const taskCatalogFinalization = createTaskCatalogFinalizationComposition({
     projects,
+    commandTrace: commandTraceService,
     titleReconcileIntervalMs: taskTitleReconcileIntervalMs,
     journalDatabaseFile,
     projectionProjectRoots: globalWorkLogProjectRoots,
@@ -474,6 +514,8 @@ export async function createProviderApplicationComposition({
     runCoordinator: late.runCoordinator,
     turnTemporaryFiles: runtimeData.turnTemporaryFiles,
     commandTrace: commandTraceService,
+    observeCodexGeneratedImage: codexObservability.generatedImages.observe,
+    confirmCodexGeneratedImages: codexObservability.generatedImages.confirm,
     turnSpeechButtons: runtimeData.turnSpeechButtons,
     turnTokenUsage: codexObservability.turnTokenUsage,
     cancelledManagedClaudeTasks: runtimeData.cancelledManagedClaudeTasks,
@@ -539,6 +581,7 @@ export async function createProviderApplicationComposition({
     taskCatalogCacheMs,
     runProject: taskServices.runProject,
     finalizeTaskCatalog: api.finalizeTaskCatalog,
+    reconcileTaskCatalogTitles: taskCatalogFinalization.reconcileTitles,
     findProject,
     saveState: api.saveState,
     ...providerOperations,

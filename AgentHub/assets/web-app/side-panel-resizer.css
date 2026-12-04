@@ -9,8 +9,16 @@
   z-index: 1000;
 }
 
+body:has([data-settings-panel]:not([hidden])) [data-side-panel-resizer] {
+  pointer-events: none;
+}
+
 [data-side-panel-resizer][hidden] {
   display: none;
+}
+
+body:has(.settings-panel.open) [data-side-panel-resizer] {
+  pointer-events: none;
 }
 
 html[data-side-panel-resizing],

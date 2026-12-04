@@ -211,7 +211,9 @@ test("terminal history keeps the observed date separate from recovery wall time"
 async function sqliteHistoryFixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-managed-history-"));
   const databaseFile = path.join(root, "task-sync.sqlite");
-  const store = new LocalTaskSyncStore({ filePath: path.join(root, "legacy.json"), databaseFile });
+  const store = new LocalTaskSyncStore({
+    filePath: path.join(root, "legacy.json"), databaseFile, writeHistoryInWorker: true,
+  });
   await store.load();
   const writer = new DatabaseSync(databaseFile);
   const traceStore = new CommandTraceWorkerStore({ databaseFile: path.join(root, "trace.sqlite") });
@@ -270,12 +272,14 @@ test("the committed final returns while a later history write is still waiting",
     assert.equal(span.metadata.terminalRevision, 1);
     const preparation = ["revisionLookupMs", "responsePreparationMs", "historyReadMs",
       "historyMergeMs", "receiptProjectionMs", "historyFinalizeMs"];
-    for (const key of [...preparation, "prepareMs", "captureMs", "queueWaitMs", "transactionMs", "postCommitMs"]) {
+    for (const key of [...preparation, "prepareMs", "captureMs", "queueWaitMs",
+      "transactionMs", "workerRoundTripMs", "storeWorkOutsideTransactionMs", "postCommitMs"]) {
       const time = span.metadata[key];
       assert.ok(Number.isFinite(time) && time >= 0, key);
     }
     const prepareTotal = preparation.reduce((sum, key) => sum + span.metadata[key], 0);
     assert.ok(Math.abs(prepareTotal - span.metadata.prepareMs) < 0.0001);
+    assert.ok(span.metadata.workerRoundTripMs >= span.metadata.transactionMs);
     assert.equal("prepareFailedPhase" in span.metadata, false);
     assert.ok(!JSON.stringify(span).includes(completion.answer));
   } finally {
@@ -283,6 +287,18 @@ test("the committed final returns while a later history write is still waiting",
     await Promise.allSettled([persist, foreignWrite]);
   }
   assert.equal(store.historyTurn(later)?.answer, "Later answer");
+});
+
+test("concurrent terminal history writes retain both turns from the same Thread", async t => {
+  const { store, service, run, completion } = await sqliteHistoryFixture(t);
+  const later = { ...run, turnId: "turn-later", clientUserMessageId: "original-later" };
+  const writes = await Promise.all([
+    service.persist(run, { ...completion, completedAt: "2026-08-05T11:00:00.000Z" }),
+    service.persist(later, { ...completion, answer: "Another final", completedAt: "2026-08-05T11:01:00.000Z" }),
+  ]);
+  assert.ok(writes.every(result => !result.failed));
+  assert.deepEqual(store.history(run).map(turn => [turn.id, turn.answer]),
+    [[run.turnId, completion.answer], [later.turnId, "Another final"]]);
 });
 
 test("prepare trace retains the revision wait and the failing history read under the original ID", async (t) => {

@@ -14,6 +14,7 @@ const TRACE_MEASUREMENTS = [
   "queueWaitMs", "durationMs", "recordCount", "invalidRecordCount", "eventCount", "factCount",
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs",
+  "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataDeltaReads", "titleMetadataRows",
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
@@ -27,6 +28,7 @@ function workerError(value) {
   error.code = value?.code;
   error.errcode = value?.errcode;
   if (value?.stack) error.stack = value.stack;
+  if (value?.measurements) Object.defineProperty(error, "measurements", { value: value.measurements });
   return error;
 }
 export class WorkLogUsageSyncWorkerStore {
@@ -195,10 +197,19 @@ export class WorkLogUsageSyncWorkerStore {
     });
   }
 
-  synchronizeTaskTitles(payload, { mutationLock = null } = {}) {
-    return this.#request("synchronize-task-titles", {
-      ...payload, serializeMutation: typeof mutationLock === "function",
-    }, { mutationLock });
+  async synchronizeTaskTitles(payload, { mutationLock = null, traceCommandId = "" } = {}) {
+    const request = { ...payload, serializeMutation: typeof mutationLock === "function" };
+    const options = { mutationLock, traceCommandId };
+    try {
+      return await this.#request("synchronize-task-titles", request, options);
+    } catch (error) {
+      if (error.code !== "JOURNAL_REVISION_CONFLICT") throw error;
+      // The response settles after the first owner releases its grant. An
+      // earlier batch may already have committed before the stale CAS.
+      const result = await this.#request("synchronize-task-titles", request, options);
+      const committed = error.measurements?.updated ?? 0;
+      return committed ? { ...result, updated: result.updated + committed, projectionRequired: true } : result;
+    }
   }
 
   usageSyncSnapshot(payload) {

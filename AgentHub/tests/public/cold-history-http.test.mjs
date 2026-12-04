@@ -217,7 +217,8 @@ async function verifyColdHistory(newerRequests = "none") {
         },
         "task-history": async (params, context) => {
           if (params.streamId !== taskB.streamId) return readHistory(params, context);
-          const study = { id: params.clientTraceId, limit: params.limit, startedAt: performance.now() };
+          const study = { id: params.clientTraceId, limit: params.limit, cold: params.coldHistory === true,
+            startedAt: performance.now() };
           studies.push(study);
           const beforePaint = studies.length === 1;
           if (!beforePaint) await followup;
@@ -315,13 +316,9 @@ async function verifyColdHistory(newerRequests = "none") {
       assert.ok(phaseTrace.some(span => span.stage === stage && span.outcome === "succeeded"
         && span.monotonicDurationMs >= 0), stage);
     }
-    const repair = traces.find(span => span.commandId === studies[0].id
-      && span.stage === "history-terminal-identity-repair-sqlite");
-    assert.equal(repair?.outcome, "succeeded");
-    assert.equal(repair.metadata.attempts, 1);
-    for (const key of ["queueWaitMs", "executionMs", "persistenceMs", "contentionWaitMs"]) {
-      assert.ok(Number.isFinite(repair.metadata[key]) && repair.metadata[key] >= 0, key);
-    }
+    assert.equal((await response.json()).result.recoveryDeferred, true);
+    assert.ok(!phaseTrace.some(span => span.stage === "history-terminal-identity-repair-sqlite"),
+      "the first paint must not depend on the mutation queue");
     const parsedResponse = phaseTrace.find(span => span.action === "http-history-json-parse" && span.outcome === "succeeded");
     const resource = phaseTrace.find(span => span.action === "http-history-resource");
     assert.ok(parsedResponse);
@@ -381,7 +378,9 @@ async function verifyColdHistory(newerRequests = "none") {
     const visibleTurns = studies[0].total - studies[0].start;
     if (latestOutsideTail) assert.ok(visibleTurns >= 3 && visibleTurns < 30, "heavy page fits the transport budget");
     else assert.equal(visibleTurns, 30);
-    assert.equal(studies.filter(study => study.id === studies[0].id).length, 1);
+    assert.equal(studies.filter(study => study.cold && study.id === studies[0].id).length, 1);
+    const sameNavigationSettled = studies.some(study => !study.cold && study.id === studies[0].id);
+    assert.ok(sameNavigationSettled, "post-paint recovery keeps the opening trace ID");
   } finally {
     releaseFollowup();
     releaseSelect();

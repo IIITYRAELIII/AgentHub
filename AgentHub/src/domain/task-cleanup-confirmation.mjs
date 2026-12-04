@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import { mcpArgumentsHash } from "./mcp-arguments-hash.mjs";
 
+export const RETAINED_ARCHIVE_TOKEN_PREFIX = "retained-archive:";
+
+function validCleanupToken(result, retained) {
+  const token = result.cleanupToken ?? "";
+  return typeof token === "string" && (/^[a-f0-9]{64}$/u.test(token)
+    || (retained && token.startsWith(RETAINED_ARCHIVE_TOKEN_PREFIX)
+      && /^[a-f0-9]{64}$/u.test(token.slice(RETAINED_ARCHIVE_TOKEN_PREFIX.length))));
+}
+
 export class TaskCleanupConfirmationRejectedError extends Error {
   constructor(taskId, action) {
     super(`Task ${action} confirmation is stale or missing; read the preview again`);
@@ -15,7 +24,7 @@ export function taskCleanupIsConfirmed(args) {
 
 export function cleanupConfirmationCapsule(result) {
   if (result?.confirmationRequired !== true || !["complete", "delete"].includes(result.action)
-      || !/^[a-f0-9]{64}$/u.test(result.cleanupToken ?? "") || !result.task?.id
+      || !validCleanupToken(result, result.action === "complete" && result.preview?.retainedWithoutCleanup === true) || !result.task?.id
       || !Number.isSafeInteger(result.task.revision)) return null;
   const task = Object.fromEntries(["id", "taskNumber", "revision", "status", "workflowStatus"]
     .filter(key => result.task[key] != null).map(key => [key, result.task[key]]));
@@ -41,7 +50,7 @@ export function archivedArtifactPreview(result) {
 
 export function archivedArtifactCapsule(result) {
   const preview = archivedArtifactPreview(result);
-  if (!preview || !/^[a-f0-9]{64}$/u.test(result.cleanupToken ?? "")) return null;
+  if (!preview || !validCleanupToken(result, result.archive?.retainedWithoutCleanup === true)) return null;
   const raw = JSON.stringify(preview);
   return { id: result.id, taskId: result.id, status: result.status, workflowStatus: result.workflowStatus,
     cleanupToken: result.cleanupToken, archivePreview: true, archiveArtifactsRemain: preview.remainingArtifacts.length > 0,

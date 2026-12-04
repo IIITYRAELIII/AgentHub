@@ -113,6 +113,51 @@ Preserve confirmed fields when an update omits them. Rebuild only from the full
 canonical inputs, including sync data. Test partial hydration, save and reload,
 and a subsequent rebuild with existing records.
 
+### R55. Citations disappear or bind to the wrong source
+
+A rendered answer can lose its citation cards when a full live projection
+hands off to sparse history, or when a later reread replaces that history.
+The answer body can stay identical while either the final's references or
+the exact user packets they target disappear. These are separate inputs.
+Preserving references alone can leave literal citation markers in the answer
+if the source annotations vanish. A successful provider completion, a durable
+final and a browser frame with working cards are separate observations.
+
+- **First visible frame.** Carry the canonical final's references and the
+  exact source packets already available at the same handoff. A sparse
+  run-level list must not mask richer exact-final data. Check the first frame
+  where the answer text is visible, including a terminal snapshot without a
+  preceding live final and a history page with thin user rows. Follow with
+  two sparse rereads after live state is retired, then a complete page.
+- **Omission and clearing.** Retain omitted metadata only with proven identity.
+  For a final, compare provider, Thread, turn, item, terminal revision, body
+  and compatible phase. Commentary and changed identity must not inherit.
+  For annotations, bind to the exact user command or verified packet. Treat an
+  explicit empty list from the authoritative source as a clear for that
+  field. Check clearing of both references and source annotations, including
+  an omitted field after the clear. A stale live snapshot must not revive it.
+- **Batch identity.** Citation indices are local to a batch. Two steers can
+  both contain citation 1. Carry the exact address through command intake,
+  provider input, parsing, storage and rendering. Decode a valid compact
+  address to its canonical ID before looking up the batch. Keep malformed,
+  missing, future, foreign or ambiguous addresses unresolved. Never guess a
+  match from text, order, a similar ID or the first available index. Check two
+  batches with the same index and a late steer with several selections.
+- **Open the original.** Verify the stored locator, body and range hashes.
+  Resolve native and rollout aliases only with exact evidence. Focus the
+  original message, including one outside the loaded or rendered window,
+  without creating an extra source card. Test a neighboring item with the
+  same text, a wrong hash, pagination, a Stream switch and SQLite reopen.
+- **Evidence.** Record the original command and turn identity, provider
+  completion, durable projection, browser receipt and first paint with counts
+  of references and rendered cards. A saved final alone does not establish
+  what the missing intermediate browser frame contained. Retain the proven
+  failure and its negative control separately from a suspected live cause.
+
+Extend this entry when a citation fix exposes another verified mechanism.
+Record the boundary, the failing sequence and a regression check that
+observes the first affected frame or exact navigation result.
+
 ## Persistence, timing and execution
 
 ### R01. A database write failure obscures an earlier effect
@@ -124,6 +169,8 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+Hold the history writer through both the first and repeated latest-page reads.
+The committed page must stay available until recovery can supply a settled cursor.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
@@ -271,6 +318,12 @@ encoded file where supported.
 Bind the actual Workspace, Stream, Thread, turn and loaded version as applicable.
 Use the exact contradictory readback to discard a stale hypothesis. Test a
 same-name neighbor and the original symptom on the affected object.
+
+An addressed citation can still fall back to a plain label when the focused
+history DTO loses the revision already stored on that exact completed turn.
+Compare SQLite, `focusedItem`, and the first visible frame on a direct link and
+reload. Check that the citation opens its source, unknown and mismatched
+revisions cannot select the focused item, and the read count stays the same.
 
 ### R24. Truncated output hides a verification gap
 Read in bounded parts with observable end markers. Record contiguous coverage

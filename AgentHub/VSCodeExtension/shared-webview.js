@@ -155,10 +155,11 @@ async function sharedWebviewHtml(webview, locations) {
   const csp = [
     "default-src 'none'",
     `img-src ${webview.cspSource} data: blob: https:`,
+    `media-src ${webview.cspSource}`,
     `style-src ${webview.cspSource} 'nonce-${nonce}'`,
     `script-src ${webview.cspSource} 'nonce-${nonce}'`,
     "connect-src http://127.0.0.1:* http://localhost:*",
-    "frame-src " + (visualizationFrame || "'none'"),
+    "frame-src " + (visualizationFrame ? visualizationFrame + " blob:" : "blob:"),
     "font-src 'none'",
   ].join("; ");
   html = html.replace(

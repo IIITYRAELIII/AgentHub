@@ -38,7 +38,9 @@ For an activated repository, Accept appends the exact Test result to the
 current PreRelease and verifies the whole accepted composition. Ordinary
 Git conflicts use a separate Hub-owned worktree in the same common directory.
 The Release Manager pins a clean, detached build worktree with its own
-immutable commit and tree. Later accepts can advance PreRelease while that
+immutable commit and tree. Pinning checks the Release Manager's exact input,
+managed checkout and ref. Accept and release verification own composition
+proof. Later accepts can advance PreRelease while that
 build retains the checked bytes. Publication stays separate and requires exact
 main and origin to match the verified build before manual delivery is confirmed.
 Legacy repositories continue using their existing ownership until migration.
@@ -83,16 +85,18 @@ request matches the existing Git and GitHub CLI scope set
 account rights, and organization policies. No separate private email scope is
 requested; the authenticated account's numeric noreply address is the fallback.
 The shared Git/gh/API credential owner enforces expiry and renews an expired
-access token on demand when the connection has a valid refresh grant. Authenticated
-sign-in can return both tokens to a compatible Hub. Both tokens are protected by
-DPAPI and rotated atomically under the same Git profile identity. The refresh
-operation uses the Worker's existing durable owner. It retains a short-lived
-encrypted result so a lost response can be read back using the same attempt.
-An uncertain GitHub exchange cannot trigger another exchange of the same grant.
-The account stays selected on temporary failures. A legacy connection without
-a refresh grant, an expired or rejected grant, or an unrecoverable exchange
-requires explicit sign-in. Application registration and real grants belong to
-the deployment owner.
+access token in the background or on demand when the connection has a valid
+refresh grant. Authenticated sign-in can return both tokens to a compatible
+Hub. Both tokens are protected by DPAPI and rotated atomically under the same
+Git profile identity. Temporary failures keep the account selected and save the
+five-minute retry deadline with the original attempt across restart.
+The Worker holds the encrypted result long enough for the next recovery cycle.
+For an uncertain admission, a readback proves the same attempt and cannot
+admit another exchange of the grant. A disconnected or replaced profile stops
+the old recovery. A legacy connection without a refresh grant, an expired or
+rejected grant, or a confirmed unavailable completed result requires explicit
+sign-in. Application registration and real grants belong to the deployment
+owner. See ADR-HUB-640.
 Cancellation/replacement invalidate pending authorization immediately, but replies
 join the existing credential writer through publication/readback and cleanup.
 Pre-publication cancellation preserves the original selection; a publication that
@@ -148,6 +152,11 @@ must recheck the Task under its lease before creating any files. Unidentified
 legacy entries, original receipts, shared Git objects, dev, PreRelease and the
 separate Task artifacts remain available.
 
+Explicit `archive` with `retain_artifacts=true` closes the card in the Task
+store and preserves workflow status, Git artifacts and publication evidence.
+Its confirmation binds the exact Task revision and needs no Git inspection
+or release receipt.
+
 The explicit legacy archive mode does not attest delivery. It can clean exact, clean,
 Task-owned branches and worktrees using the existing published-result proof
 independently of which runtime is currently installed. Unverified repositories,
@@ -157,6 +166,19 @@ artifacts. Partial cleanup leaves its originally admitted plan for readback,
 and an addressed continuation observes the remaining artifacts without
 repeating the deletion. Closure with unapproved leftovers requires a fresh
 explicit confirmation.
+
+## User-selected Task status (ADR-HUB-628)
+
+Dashboard status selection and explicit MCP manual status update the card even
+in a release-enabled Workspace. The Task revision, visible status and original
+lifecycle outcome are saved atomically. Manual changes preserve the underlying
+release status, release revision, selected results, Git references, turn bindings
+and prepared PreRelease. Moving a card manually to or from Await does not add
+or remove an accepted release result. A successful ordinary workflow transition
+replaces the manual selection and uses the existing release evidence and owners.
+
+Manual Done leaves the card open. Close remains a separate operation with its
+usual artifact, publication and cleanup checks.
 
 ## Verified manual delivery (ADR-HUB-466)
 
@@ -262,6 +284,12 @@ main or an independently advanced dev preserves the original conflict and
 refuses stale delivery. A completed retry reads back the original result
 without moving later dev. Integrate with stale dev stops before preparing a
 detached Task merge and leaves synchronization to the main owner.
+An explicitly selected independent checkpoint may read an original completed
+result by its journal hash and operation identity. The replacement's managed dev
+must have the exact completed commit, tree and clean index and worktree, and
+its main must equal the agreed revision. Its refs, object storage and linked
+worktree metadata must be physically independent. The checkpoint readback creates no new
+delivery, never applies an unfinished result, and does not retire the old guard.
 
 ## Scope after removal of the release mechanism (ADR-HUB-463)
 
@@ -356,6 +384,13 @@ original journal and Git objects. It may prepare against newer dev only before
 a target is admitted. Historical captures and issued conflict checkouts retain
 their original format and owner. See ADR-HUB-584.
 
+A repeated Test can use the sealed agreed main for selected-content replay when
+Git finds exactly that main and one earlier result of the same Task as the two
+common bases. The earlier result requires a committed Test receipt and its
+matching prepared journal. The recorded Test commit must have the exact tree
+and ordered parents and belong to the current dev history. A new original seals
+that evidence at preparation. Existing originals keep their recorded authority.
+
 Task Git still validates exact main/publication baseline, registered repository
 identity, branch, commit, selected content and worktree state. It does not adopt
 rolling dev, another checkout or a broader operational aggregate as Task source.
@@ -401,8 +436,13 @@ be recovered explicitly after the addressed Claim has durably stopped. Under
 the Task, dependency and shared input leases, recovery confirms the project,
 runtime compatibility, intent, pinned marker, installed lock, package graph
 and bounded inventory. The intent and marker must originate within the
-original Claim's lifetime. The final graph reads must match the lock and
-package metadata identities and hashes in the inventory before publication.
+original Claim's lifetime. For an unpublished input, one bounded inventory
+records file and directory observations for publication. The installed lock
+and package manifests read by graph validation also supply their inventory
+hashes. The installed lock and graph are validated before any mode change.
+Already read-only files keep their modes and timestamps. Writable files are
+hashed through their open descriptors after sealing. For a graph file, that
+hash must match the bytes already validated by the graph check.
 After graph validation and the ownership fence, the no-replace publication
 checks exact directory membership, file identity and link targets against
 the bounded inventory, along with the retained evidence and staged proof.
@@ -464,6 +504,17 @@ manifest. The owner checks the current canonical selection and reads current
 Git and Task authority before promotion and CAS. The confirmed tree proves the
 retained paths across disjoint appends. An overlap, historical metadata or an
 unconfirmed prefix invokes the applicable native content or history proof.
+When the historical replay leaves the confirmed file unchanged, an overlapping
+append can prove a repeated insertion only for the exact clean incoming file.
+The clean-side replay must insert one adjacent, byte-identical block already
+retained at its mapped position from the confirmed prefix. Both sides of every
+raw historical conflict must match their mapped block in the prefix replay.
+The incoming merge and prefix still require their own proofs.
+The retained insertion proof reads both incoming replay sides once. It uses
+an entry only if both complete Git records show that the path, its ancestors
+and descendants are free of unresolved conflicts. This includes conflicts
+reported in structured messages without unmerged index stages. A conflict at
+an unrelated path does not change this entry's proof.
 The ordinary confirmed path requires neither the primary working state nor the
 installed product. Exact upstream adoption and release publication keep their
 origin/publication checks. Legacy and multi-repository preparations still use
@@ -479,6 +530,18 @@ The application checks the current Task plan first. The Git owner reads
 publication once after the mutable adoption and historical checks, using the
 same record for the publish base and metadata. Each effect boundary reads the
 live inputs again.
+
+For a historical Claim in an approved common Git migration, Accept can use
+the reviewed main to check the selected Task's inherited release metadata and
+replay its own content delta.
+The original successful Integrate receipt, native journal, selected result,
+Claim, repository and exact dev merge must bind that same approved main. Keep
+the composition, published and retained-content bases from the confirmed
+PreRelease. Full rebuilds use this same proof for each exact selected result
+whose Claim predates the reviewed main. Reread the original evidence at
+promotion, on resume and when validating the prepared or retained selection.
+This compatibility applies to
+retained versioned Tasks from before source-only projection.
 
 ## Native content and conflict preservation
 
@@ -508,6 +571,20 @@ Every actual ordered merge parent, automatic tree, resolution binding and
 selected result is checked. Normal issued resolution continuation stays within
 the original native owner namespace and finite lock ownership; unresolved
 checkouts remain available for their supported continuation.
+
+When a sealed older publication precedes the Task Claim, native Test replays
+from the Claim if it matches the main commit of the original Integrate and
+belongs to the unique common history of the exact source and dev parents.
+The common base can prove that ancestry without replacing the Claim as the
+start of the full selected delta.
+
+When a rebuild replays a previously accepted Task result, the Git owner can
+read its exact prior resolution through the confirmed checkpoint and manifest
+chain. This proves an omission only for complete, identical lines independently
+added by both current Git conflict stages. The retained copy must match the
+accepted location between the same unique anchors, and all other automatic
+clean content must remain byte-exact. The binding is verified on reopen
+against the same Task, result, manifest digest, historical parents and tree.
 
 The existing independently verified automatic absence, contained publication
 replay, ordered later automatic/resolution proof and exact literal duplicate

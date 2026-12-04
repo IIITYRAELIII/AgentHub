@@ -4,7 +4,7 @@ import path from "node:path";
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
 import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
-import { terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
+import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
@@ -179,6 +179,13 @@ function configure(database) {
       committed_at TEXT NOT NULL,
       PRIMARY KEY (provider, thread_id, turn_id)
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS codex_terminal_attachment_recovery (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      details_json TEXT NOT NULL, retry_at_ms INTEGER,
+      PRIMARY KEY (provider, thread_id, turn_id)
+    );
+    CREATE INDEX IF NOT EXISTS codex_terminal_attachment_due_idx
+      ON codex_terminal_attachment_recovery(retry_at_ms, provider, thread_id, turn_id) WHERE retry_at_ms IS NOT NULL;
     CREATE TABLE IF NOT EXISTS provider_turn_terminal_outbox (
       provider TEXT NOT NULL,
       thread_id TEXT NOT NULL,
@@ -308,13 +315,14 @@ function configure(database) {
   `);
 }
 
-function selectTerminal(database, key) {
+function selectTerminal(database, key, maximumPayloadBytes = null) {
   return terminalRow(database.prepare(`
     SELECT provider, thread_id, turn_id, terminal_revision, status, final_answer,
       usage_identity, last_message_json, payload_json, content_hash, committed_at
     FROM provider_turn_terminals
     WHERE provider = ? AND thread_id = ? AND turn_id = ?
-  `).get(key.provider, key.threadId, key.turnId));
+      AND (? IS NULL OR payload_bytes BETWEEN 1 AND ?)
+  `).get(key.provider, key.threadId, key.turnId, maximumPayloadBytes, maximumPayloadBytes));
 }
 
 function selectOutbox(database, key) {
@@ -618,21 +626,6 @@ export class ProviderTurnTerminalStore {
         // original revision/identity for supported same-ID reconciliation.
         const telegramIntent = terminalStatusCorrection
           ? null : requestedTelegramIntent ?? inheritedTelegramIntent;
-        const hash = contentHash({
-          status,
-          finalAnswer,
-          usageIdentity,
-          lastMessageText: String(lastMessage?.text ?? "").trim(),
-          responseAttachments: basePayload?.completion?.responseAttachments ?? [],
-          telegramIntent,
-          ...([basePayload?.completion, basePayload?.history].some((part) => (
-            text(part?.operationKind) && text(part.operationKind) !== "user-turn"
-          )) ? {
-              classification: [basePayload?.completion, basePayload?.history].map((part) => ({
-                operationKind: text(part?.operationKind) || "user-turn",
-              })),
-            } : {}),
-        });
         if (expectedTerminalRevision != null
           && current?.terminalRevision !== expectedTerminalRevision) {
           database.exec("COMMIT");
@@ -657,6 +650,39 @@ export class ProviderTurnTerminalStore {
             absorbed: true,
           };
         }
+        if (current && value.preserveResponseAttachments) {
+          const known = mergeTerminalResponseAttachments(current.payload?.completion?.responseAttachments,
+            current.payload?.history?.responseAttachments);
+          for (const part of [basePayload?.completion, basePayload?.history]) {
+            if (part && typeof part === "object" && !Array.isArray(part)) {
+              part.responseAttachments = mergeTerminalResponseAttachments(known, part.responseAttachments);
+            }
+          }
+        }
+        // A managed observation can follow an earlier terminal commit or be a
+        // content duplicate. A settled row prevents reopening the same scan.
+        if (key.provider === "codex" && value.attachmentRecovery) {
+          database.prepare(`
+            INSERT INTO codex_terminal_attachment_recovery
+              (provider, thread_id, turn_id, details_json, retry_at_ms) VALUES (?, ?, ?, ?, 0)
+            ON CONFLICT(provider, thread_id, turn_id) DO NOTHING
+          `).run(key.provider, key.threadId, key.turnId, JSON.stringify(value.attachmentRecovery));
+        }
+        const hash = contentHash({
+          status,
+          finalAnswer,
+          usageIdentity,
+          lastMessageText: String(lastMessage?.text ?? "").trim(),
+          responseAttachments: basePayload?.completion?.responseAttachments ?? [],
+          telegramIntent,
+          ...([basePayload?.completion, basePayload?.history].some((part) => (
+            text(part?.operationKind) && text(part.operationKind) !== "user-turn"
+          )) ? {
+              classification: [basePayload?.completion, basePayload?.history].map((part) => ({
+                operationKind: text(part?.operationKind) || "user-turn",
+              })),
+            } : {}),
+        });
         if (current?.contentHash === hash) {
           database.exec("COMMIT");
           return { terminal: current, outbox: currentOutbox, created: false };
@@ -817,11 +843,11 @@ export class ProviderTurnTerminalStore {
     return statuses;
   }
 
-  get(value) {
+  get(value, { maximumPayloadBytes = null } = {}) {
     const key = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
-      try { return selectTerminal(database, key); } finally { database.close(); }
+      try { return selectTerminal(database, key, maximumPayloadBytes); } finally { database.close(); }
     });
   }
 
@@ -994,6 +1020,37 @@ export class ProviderTurnTerminalStore {
           ORDER BY provider, thread_id, turn_id, terminal_revision
           LIMIT 100
         `).all(...(after ? [after.provider, after.threadId, after.turnId] : [])).map(outboxRow);
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  nextAttachmentRecoveries() {
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        return database.prepare(`
+          SELECT provider, thread_id AS threadId, turn_id AS turnId, details_json, retry_at_ms AS retryAtMs
+          FROM codex_terminal_attachment_recovery WHERE retry_at_ms IS NOT NULL
+          ORDER BY retry_at_ms, provider, thread_id, turn_id LIMIT 8
+        `).all().map(({ details_json, ...job }) => ({ ...job, details: JSON.parse(details_json) }));
+      } finally {
+        database.close();
+      }
+    });
+  }
+
+  updateAttachmentRecovery(value, retryAtMs) {
+    const { provider, threadId, turnId } = identity(value);
+    return this.#enqueue(() => {
+      const database = this.#database();
+      try {
+        database.prepare(`
+          UPDATE codex_terminal_attachment_recovery
+          SET retry_at_ms = ?, details_json = CASE WHEN ? IS NULL THEN '{}' ELSE details_json END
+          WHERE provider = ? AND thread_id = ? AND turn_id = ? AND retry_at_ms IS NOT NULL
+        `).run(retryAtMs, retryAtMs, provider, threadId, turnId);
       } finally {
         database.close();
       }

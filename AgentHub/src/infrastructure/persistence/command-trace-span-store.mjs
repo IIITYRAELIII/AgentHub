@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { normalizeCommandTraceSpan } from "../../domain/command-trace-span.mjs";
 
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+const RENDER_SAMPLE_RETENTION_MS = 5 * 60 * 1_000;
 const DEFAULT_MAX_SPANS = 250_000;
 const MAX_BATCH_SIZE = 10_000;
 const MAX_TIMELINE_LIMIT = 5_000;
@@ -163,7 +164,12 @@ export class CommandTraceSpanStore {
       DELETE FROM command_trace_spans
       WHERE observed_at_ms < ?
     `).run(Math.max(0, Number(nowMs) - this.retentionMs)).changes;
-    const excess = Math.max(0, rowCount - Number(expired) - this.maxSpans);
+    const expiredRenderSamples = database.prepare(`
+      DELETE FROM command_trace_spans
+      WHERE stage = 'ui-render-sample' AND observed_at_ms < ?
+    `).run(Math.max(0, Number(nowMs) - RENDER_SAMPLE_RETENTION_MS)).changes;
+    const expiredCount = Number(expired) + Number(expiredRenderSamples);
+    const excess = Math.max(0, rowCount - expiredCount - this.maxSpans);
     const overflow = excess === 0 ? 0 : database.prepare(`
       DELETE FROM command_trace_spans
       WHERE sequence <= COALESCE((
@@ -173,7 +179,7 @@ export class CommandTraceSpanStore {
         LIMIT 1 OFFSET ?
       ), -1)
     `).run(excess - 1).changes;
-    return Number(expired) + Number(overflow);
+    return expiredCount + Number(overflow);
   }
 
   initialize() {

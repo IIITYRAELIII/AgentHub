@@ -1,14 +1,27 @@
+import { createHash } from "node:crypto";
 import { normalizedResponseAnnotationItemId } from "./response-annotation-source.mjs";
 import { boundedTraceId } from "./codex-trace-budget.mjs";
-import { normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
+import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
 
 const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
+
+export function normalizedNativeTraceOrder(value) {
+  const { sequence, index } = value ?? {};
+  return typeof sequence === "string" && /^[\da-f-]{36}$/u.test(sequence)
+    && Number.isSafeInteger(index) && index >= 0 ? { sequence, index } : undefined;
+}
 
 function normalizedRunActivity(activity, fallbackId) {
   const id = String(activity.id ?? "").trim()
     || fallbackId;
+  const exchangeAfterUser = normalizedResponseAnnotationTarget(activity.exchangeAfterUser);
+  const nativeOrder = normalizedNativeTraceOrder(activity.nativeOrder);
+  const sourceItemId = normalizedResponseAnnotationItemId(activity.sourceItemId);
   return {
     id,
+    ...(sourceItemId ? { sourceItemId } : {}),
+    ...(exchangeAfterUser ? { exchangeAfterUser } : {}),
+    ...(nativeOrder ? { nativeOrder } : {}),
     type: String(activity.type ?? "stage"),
     label: String(activity.label ?? "Действие"),
     detail: String(activity.detail ?? ""),
@@ -46,8 +59,14 @@ function currentRunActivityGroup(run) {
   return group;
 }
 
+export function latestTurnExchangeUser(messages) {
+  const user = (messages ?? []).findLast(message => message?.role === "user");
+  return normalizedResponseAnnotationTarget(user);
+}
+
 export function upsertRunReasoningBlock(run, {
-  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "", responseAnnotationTarget,
+  id, sourceItemId = id, kind = "reasoning", phase, text = "", delta = "",
+  responseAnnotationTarget, exchangeAfterUser, nativeOrder,
 } = {}) {
   if (!run) return null;
   const groupKind = phase === "partial_answer" ? phase : kind === "commentary" ? "commentary" : "reasoning";
@@ -62,6 +81,10 @@ export function upsertRunReasoningBlock(run, {
     groups.push(group);
   }
   if (phase === "commentary" || phase === "partial_answer") group.phase = phase;
+  const predecessor = normalizedResponseAnnotationTarget(exchangeAfterUser);
+  if (predecessor && !Object.hasOwn(group, "exchangeAfterUser")) group.exchangeAfterUser = predecessor;
+  const position = normalizedNativeTraceOrder(nativeOrder);
+  if (position && !group.nativeOrder) group.nativeOrder = position;
   if (text) group.reasoning = String(text).trim();
   else if (delta) group.reasoning = `${group.reasoning}${String(delta)}`.slice(-40_000);
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
@@ -71,13 +94,49 @@ export function upsertRunReasoningBlock(run, {
   return group;
 }
 
-export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
+function uniqueTraceSources(entries) {
+  const sources = new Map();
+  for (const entry of entries) {
+    const sourceItemId = normalizedResponseAnnotationItemId(entry?.sourceItemId);
+    if (sourceItemId) sources.set(sourceItemId, sources.has(sourceItemId) ? null : entry);
+  }
+  return sources;
+}
+
+export function preserveRunActivityNativeOrder(previous, groups) {
+  const previousEntries = Array.isArray(previous) ? previous : [];
+  if (!groups.length || !previousEntries.some(group => group.nativeOrder
+    || group.activities?.some(activity => activity.nativeOrder))) return groups;
+  const activities = entries => entries.flatMap(group => group.activities ?? []);
+  const previousGroups = uniqueTraceSources(previousEntries);
+  const previousActivities = uniqueTraceSources(activities(previousEntries));
+  const currentGroups = uniqueTraceSources(groups);
+  const currentActivities = uniqueTraceSources(activities(groups));
+  function preserve(entry, prior, incoming) {
+    const sourceItemId = normalizedResponseAnnotationItemId(entry.sourceItemId);
+    if (incoming.get(sourceItemId) !== entry) return entry;
+    const corresponding = prior.get(sourceItemId);
+    const nativeOrder = normalizedNativeTraceOrder(corresponding?.nativeOrder);
+    const exchangeAfterUser = normalizedResponseAnnotationTarget(corresponding?.exchangeAfterUser);
+    // Wire start order can survive a snapshot written in completion order.
+    return corresponding?.id === entry.id && nativeOrder && exchangeAfterUser
+      ? { ...entry, nativeOrder, exchangeAfterUser } : entry;
+  }
+  return groups.map(group => ({
+    ...preserve(group, previousGroups, currentGroups),
+    activities: (group.activities ?? []).map(activity => preserve(activity, previousActivities, currentActivities)),
+  }));
+}
+
+export function preserveRunActivityAnnotationTargets(run, groups, owner = null) {
   const values = Array.isArray(groups) ? groups : [];
   if (!run?.provider || !run.threadId || !run.turnId
-    || owner.provider && owner.provider !== run.provider
-    || owner.threadId && owner.threadId !== run.threadId
-    || owner.turnId && owner.turnId !== run.turnId) return values;
-  return values.map((group) => {
+    || owner?.provider && owner.provider !== run.provider
+    || owner?.threadId && owner.threadId !== run.threadId
+    || owner?.turnId && owner.turnId !== run.turnId) return values;
+  const projected = !owner || owner.turnId === run.turnId
+    ? preserveRunActivityNativeOrder(run.activityGroups, values) : values;
+  return projected.map((group) => {
     const nativeItemId = normalizedResponseAnnotationItemId(group?.sourceItemId);
     if (!nativeItemId) return group;
     const items = (run.responseItems ?? []).filter(item => item.id === nativeItemId && item.turnId === run.turnId);
@@ -85,13 +144,16 @@ export function preserveRunActivityAnnotationTargets(run, groups, owner = {}) {
     if (items.length > 1 || previous.length > 1) return group;
     const captured = preferredResponseAnnotationTarget(previous[0]?.responseAnnotationTarget, items[0]?.responseAnnotationTarget);
     const target = preferredResponseAnnotationTarget(captured, group.responseAnnotationTarget);
-    return target ? { ...group, responseAnnotationTarget: target } : group;
+    const exchangeAfterUser = group.exchangeAfterUser ?? (!previous[0]?.nativeOrder ? previous[0]?.exchangeAfterUser : null);
+    return { ...group, ...(target ? { responseAnnotationTarget: target } : {}),
+      ...(exchangeAfterUser ? { exchangeAfterUser } : {}) };
   });
 }
 
-export function retainPartialAnswerGroups(previous, groups, { preferRetained = false } = {}) {
+export function retainPartialAnswerGroups(previous, groups, { preferRetained = false, retainCommentary = false } = {}) {
   if (!Array.isArray(previous)) return groups;
-  const retained = previous.filter(group => group.phase === "partial_answer" && group.sourceItemId && group.reasoning);
+  const retained = previous.filter(group => group.sourceItemId && group.reasoning
+    && (group.phase === "partial_answer" || (retainCommentary && group.phase === "commentary")));
   if (!retained.length) return groups;
   const next = [...groups];
   // A bounded or interrupted snapshot may omit an already observed item.
@@ -124,7 +186,12 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
     // A tool still present in another observed group keeps that fresh
     // position. Retain the older copy only when it is absent from the snapshot.
     const observedElsewhere = new Set(next.flatMap(candidate => (candidate.activities ?? []).map(activity => activity.id)));
-    activities = activities.map(activity => known.has(activity.id) ? { ...known.get(activity.id), ...activity } : activity);
+    activities = activities.map(activity => {
+      const previousActivity = known.get(activity.id);
+      if (!previousActivity) return activity;
+      const { sourceItemId, nativeOrder, exchangeAfterUser, ...details } = previousActivity;
+      return { ...details, ...(!nativeOrder && exchangeAfterUser ? { exchangeAfterUser } : {}), ...activity };
+    });
     let before = activities.length;
     for (const activity of [...owned].reverse()) {
       const existing = activity.id ? activities.findIndex(candidate => candidate.id === activity.id) : -1;
@@ -144,6 +211,9 @@ export function replaceRunActivityGroups(run, groups) {
     id: String(group?.id ?? `group:${index}`),
     ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
       ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
+    ...(Object.hasOwn(group ?? {}, "exchangeAfterUser")
+      ? { exchangeAfterUser: normalizedResponseAnnotationTarget(group.exchangeAfterUser) } : {}),
+    ...(normalizedNativeTraceOrder(group?.nativeOrder) ? { nativeOrder: normalizedNativeTraceOrder(group.nativeOrder) } : {}),
     ...(normalizedResponseAnnotationItemId(group?.sourceItemId)
       ? { sourceItemId: normalizedResponseAnnotationItemId(group.sourceItemId) } : {}),
     reasoning: String(group?.reasoning ?? ""),
@@ -250,6 +320,7 @@ export function codexItemActivity(item, completed) {
   const itemId = String(item.id ?? item.itemId ?? "").trim();
   const base = {
     id: `item:${itemId || `${item.type ?? "stage"}:${String(item.command ?? item.tool ?? "").slice(0, 80)}`}`,
+    ...(normalizedResponseAnnotationItemId(itemId) ? { sourceItemId: itemId } : {}),
     status: completed ? "completed" : "running",
   };
   if (item.type === "commandExecution") {
@@ -307,4 +378,107 @@ export function codexItemActivity(item, completed) {
   const subagent = codexSubagentActivity(item, completed);
   if (subagent) return { ...base, ...subagent };
   return null;
+}
+
+function mergeMatchingExchangePredecessors(left, right) {
+  for (const key of ["clientUserMessageId", "sourceOccurrenceId", "itemId"]) {
+    if (left?.[key] && right[key]) return left[key] === right[key] ? { ...left, ...right } : null;
+  }
+  return null;
+}
+
+/** Comparable native start positions refine the retained sequence. Legacy records keep their slots. */
+export function turnActivitySeries({ activities, activityGroups, userMessages, messages }) {
+  const groups = Array.isArray(activityGroups) ? activityGroups : [];
+  const grouped = groups.some(group => group.activities?.length);
+  const timeline = [];
+  const series = new Map();
+  if (!grouped && !activities?.length) return { timeline, series };
+  const events = groups.flatMap((group, groupIndex) => [
+    ...(String(group.reasoning ?? "").trim() ? [{ groupIndex, order: group.nativeOrder }] : []),
+    ...(grouped ? (group.activities ?? []).map((activity, index) => ({
+      activity, order: activity.nativeOrder, groupId: group.id ?? groupIndex, activityIndex: index,
+    })) : []),
+  ]);
+  if (!grouped) events.push(...activities.map((activity, index) => ({
+    activity, order: activity.nativeOrder, groupId: null, activityIndex: index,
+  })));
+  const sequences = new Map();
+  for (const [slot, event] of events.entries()) {
+    const { sequence, index } = event.order ?? {};
+    if (!sequence || !Number.isSafeInteger(index)) continue;
+    if (!sequences.has(sequence)) sequences.set(sequence, { entries: [], ordered: true });
+    const position = sequences.get(sequence);
+    if (position.entries.at(-1)?.index > index) position.ordered = false;
+    position.entries.push({ slot, event, index });
+  }
+  for (const { entries, ordered } of sequences.values()) {
+    if (ordered) continue;
+    const sorted = entries.toSorted((a, b) => a.index - b.index);
+    for (const [i, { slot }] of entries.entries()) events[slot] = sorted[i].event;
+  }
+  let pending = [];
+  let anchor = null;
+  const users = Array.isArray(userMessages) ? userMessages : Array.isArray(messages) ? messages : [];
+  let precedingUser = normalizedResponseAnnotationTarget(users.find(user =>
+    user?.role === "user" && user.providerAccepted !== false));
+  const firstCallOccurrences = new Map();
+  function flush() {
+    if (!pending.length) return;
+    // The address follows the first call. Growth of the series is checked by the separate page generation.
+    const first = pending[0];
+    const firstCall = JSON.stringify([first.groupId, first.activity.id ?? first.activityIndex]);
+    const occurrence = firstCallOccurrences.get(firstCall) ?? 0;
+    firstCallOccurrences.set(firstCall, occurrence + 1);
+    const seriesId = createHash("sha256")
+      .update(firstCall).update(":").update(String(occurrence))
+      .digest("base64url");
+    const clientId = anchor?.clientUserMessageId;
+    // A provider item ID may be reused by another user message in the same turn.
+    const placement = clientId && users.some(user =>
+      user?.role === "user" && user.providerAccepted !== false && user.clientUserMessageId === clientId)
+      ? { clientUserMessageId: clientId } : anchor;
+    timeline.push({ seriesId, count: pending.length, ...(placement ? { exchangeAfterUser: placement } : {}) });
+    series.set(seriesId, pending.map(event => event.activity));
+    pending = [];
+    anchor = null;
+  }
+  for (const event of events) {
+    if (!event.activity) {
+      if (event.groupIndex == null) continue;
+      flush();
+      timeline.push({ groupIndex: event.groupIndex });
+      const observedUser = normalizedResponseAnnotationTarget(groups[event.groupIndex].exchangeAfterUser);
+      if (observedUser) precedingUser = mergeMatchingExchangePredecessors(precedingUser, observedUser) ?? observedUser;
+      continue;
+    }
+    const nextAnchor = normalizedResponseAnnotationTarget(event.activity.exchangeAfterUser);
+    if (nextAnchor) {
+      // A matching partial observation adds aliases without discarding the known user identity.
+      const matching = mergeMatchingExchangePredecessors(precedingUser, nextAnchor);
+      if (pending.length && precedingUser && !matching) flush();
+      precedingUser = matching ?? nextAnchor;
+      anchor = precedingUser;
+    }
+    pending.push(event);
+  }
+  flush();
+  return { timeline, series };
+}
+
+/** Details stay on the run/turn. Chat projections carry descriptors, never action bodies. */
+export function turnActivityPreview(turn = {}) {
+  const { activities, activityGroups } = turn;
+  const activityCount = Array.isArray(activities) ? activities.length : 0;
+  const { timeline, series } = turnActivitySeries(turn);
+  return {
+    ...(activityCount ? { activityCount } : {}),
+    ...(series.size ? { activityTimeline: timeline } : {}),
+    ...(Array.isArray(activityGroups) && activityGroups.length ? {
+      activityGroups: activityGroups.map(({ activities: entries, ...group }) => assistantTraceAnnotationPresentation({
+        ...structuredClone(group),
+        ...(entries?.length ? { activityCount: entries.length } : {}),
+      })),
+    } : {}),
+  };
 }

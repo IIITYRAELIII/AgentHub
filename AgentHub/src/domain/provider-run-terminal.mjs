@@ -52,3 +52,19 @@ export function terminalMessageCommandEvidence(payload, terminal) {
     explicit: explicitIds.some(cleanId),
   };
 }
+
+export function terminalResponseAttachmentKey(value) {
+  return String(value?.id ?? value?.path ?? value?.url ?? "").trim()
+    || JSON.stringify(value ?? null);
+}
+
+export function mergeTerminalResponseAttachments(known, recovered) {
+  const attachmentList = value => Array.isArray(value) ? value : [];
+  const attachments = new Map(attachmentList(known).map(item => [terminalResponseAttachmentKey(item), item]));
+  for (const item of attachmentList(recovered)) {
+    const key = terminalResponseAttachmentKey(item);
+    const previous = attachments.get(key);
+    if (!previous || (previous.missing && !item.missing)) attachments.set(key, item);
+  }
+  return [...attachments.values()];
+}

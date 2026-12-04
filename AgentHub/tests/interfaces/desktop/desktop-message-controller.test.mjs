@@ -12,6 +12,7 @@ import {
   interstreamMessageDetails,
 } from "../../../src/domain/interstream-message.mjs";
 import { DeferredComposerTransferRegistry } from "../../../src/application/deferred-composer-transfer-registry.mjs";
+import { codexAssistantResponseProjection } from "../../../src/domain/codex-response-annotation.mjs";
 
 test("same-id transport retry preserves the accepted attachment through receipt reload and steering", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retry-owned-attachment-"));
@@ -167,6 +168,53 @@ function controller(overrides = {}) {
     discardPreparedAttachments: overrides.discardPreparedAttachments ?? (async () => {}),
   });
 }
+
+test("plain desktop send bypasses composer recovery while resend observes its traced grant phases", async () => {
+  const recovery = Promise.withResolvers();
+  let readinessChecks = 0;
+  const calls = [];
+  const spans = [];
+  const service = createDesktopMessageController({
+    attachmentPaths: async () => [],
+    resolveTarget: async () => ({ provider: "codex", threadId: "thread", streamId: "stream" }),
+    receipts: new MessageReceiptRegistry(),
+    persistReceipts: () => assert.fail("durable send has no receipt snapshot"),
+    durableIntake: true,
+    runCoordinator: {
+      submitClientInput: () => assert.fail("non-durable admission"),
+      acceptClientInput: async ({ clientUserMessageId }) => {
+        calls.push(clientUserMessageId);
+        return { accepted: true, id: clientUserMessageId, queued: true };
+      },
+      steer: () => assert.fail("unexpected provider call"),
+    },
+    composerTransfers: {
+      ready: () => { readinessChecks++; return recovery.promise; },
+      resolve: value => value, claim: async value => value, consume: async () => true,
+    },
+    commandTrace: {
+      async measureBestEffort(input, operation) { spans.push(input); return operation(); },
+    },
+  });
+  const send = clientUserMessageId => service.sendMessage({ text: "fixture", clientUserMessageId });
+  const plain = send("plain");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readinessChecks, 0);
+  assert.equal((await plain).accepted, true);
+
+  const resend = service.sendMessage({
+    text: "fixture draft", clientUserMessageId: "resend", composerTransfer: { id: "old", token: "token" },
+  }, { traceWireId: "wire" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["plain"]);
+  assert.equal(readinessChecks, 1);
+  recovery.resolve();
+  assert.equal((await resend).accepted, true);
+  assert.deepEqual(calls, ["plain", "resend"]);
+  assert.deepEqual(spans.filter(span => span.commandId === "resend").map(span => span.stage),
+    ["message-target-resolution", "message-composer-ready", "message-composer-claim", "message-composer-consume"]);
+  assert.ok(spans.filter(span => span.commandId === "resend").every(span => span.metadata.wireRequestId === "wire"));
+});
 
 test("desktop message consumes an exact deferred composer grant and preserves its origin", async () => {
   const messageOrigin = {
@@ -1066,6 +1114,38 @@ test("desktop admission retains full long quotes and exact locators in its recei
     await messages.sendMessage({ text: "Вопрос", responseAnnotations: [annotation], clientUserMessageId });
     assert.deepEqual(receipts.get({ clientUserMessageId }).result.responseAnnotations, [annotation]);
   }
+});
+
+test("Codex admission supplies three complete citation markers and preserves the original receipt identity", async () => {
+  const clientUserMessageId = "e23438cc-d783-46ab-becf-3cdc9a42d957";
+  const responseAnnotations = [1, 2, 3].map(index => ({ text: `Selection ${index}`, annotation: `Comment ${index}` }));
+  const instruction = `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.`;
+  const literal = 'This example stays literal: :agent-annotation{index="1"}';
+  const text = `# Response annotations:\nInstructions.\n${instruction}\n<response-annotations>\n${JSON.stringify(responseAnnotations)}\n</response-annotations>\n\n## My request:\n${literal}`;
+  const request = { text, clientUserMessageId, responseAnnotations, followUpMode: "steer" };
+  const receipts = new MessageReceiptRegistry();
+  const submitted = [];
+  const options = { receipts, runCoordinator: {
+    submitClientInput: async command => { submitted.push(command); return { accepted: true, steered: true }; },
+    steer: async () => assert.fail("the controller must use the existing intake owner"),
+  } };
+  await controller(options).sendMessage(request);
+  const [command] = submitted;
+  assert.equal(command.clientUserMessageId, clientUserMessageId);
+  assert.equal(command.followUpMode, "steer");
+  assert.ok(command.input.endsWith(literal));
+  assert.ok(command.input.includes(JSON.stringify(responseAnnotations)));
+  assert.ok(!command.input.includes(clientUserMessageId));
+  const markers = [...command.input.matchAll(/^Item [1-3]: (.+)$/gmu)].map(match => match[1]);
+  assert.deepEqual(codexAssistantResponseProjection(markers.join("\n")).responseAnnotationReferences
+    .map(({ index, target }) => [index, target.clientUserMessageId, target.explicitBatch]),
+  [1, 2, 3].map(index => [index, clientUserMessageId, true]));
+
+  const restored = new MessageReceiptRegistry();
+  restored.restore([...receipts.receipts.values()]);
+  await controller({ ...options, receipts: restored }).sendMessage(request);
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(restored.get({ clientUserMessageId }).result.responseAnnotations, responseAnnotations);
 });
 
 test("deferred Desktop images remain persistent and visible in the queue", async () => {

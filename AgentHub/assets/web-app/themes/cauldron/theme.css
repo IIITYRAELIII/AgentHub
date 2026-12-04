@@ -365,7 +365,7 @@ html[data-theme="cauldron"] :is(.task-card-modal, .workspace-card-modal, .settin
 }
 
 html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-log .msg.msg-agent:not(.msg-live),
-html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-scroll > .msg.msg-live {
+html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-scroll > :where(.live-turn-layout) > .msg.msg-live {
   position: relative;
   isolation: isolate;
   background: transparent;
@@ -461,7 +461,7 @@ html[data-theme="cauldron"][data-view="chat"][data-surface] form.composer .compo
 
 @media (max-width: 700px) {
   html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-log .msg.msg-agent:not(.msg-live),
-  html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-scroll > .msg.msg-live {
+  html[data-theme="cauldron"][data-view="chat"][data-surface] .chat-scroll > :where(.live-turn-layout) > .msg.msg-live {
     padding: 21px 20px 25px 32px;
   }
   html[data-theme="cauldron"][data-view="chat"][data-surface] .msg.msg-agent::before {

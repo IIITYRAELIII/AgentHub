@@ -105,7 +105,33 @@ test("uncertain Spark suggestion leaves a Task in the backlog", async (t) => {
   await service.waitForTriage();
   const task = service.task(created.id);
   assert.equal(task.bucket, "backlog");
+  assert.equal(task.taskNumber, "");
   assert.equal(task.triageStatus, "completed");
+});
+
+test("Workspace move numbers an existing card and preserves its content and workflow", async (t) => {
+  const service = await fixture(t);
+  const workspace = service.workspaceCatalog.workspace("agent-hub");
+  const legacy = await service.create({ text: "Existing Task\n\nOriginal description", workspaceId: workspace.id });
+  assert.equal(legacy.taskNumber, "");
+  workspace.settings = { taskPrefix: "HUB" };
+  const existing = await service.create({ text: "Numbered Task", workspaceId: workspace.id });
+  const moved = await service.move({
+    id: legacy.id, bucket: "workspace", workspaceId: workspace.id, beforeId: existing.id,
+  });
+  assert.equal(moved.taskNumber, "HUB-2");
+  for (const field of ["rawText", "title", "description", "workflowStatus", "status", "workspaceId", "streamId"]) {
+    assert.equal(moved[field], legacy[field], field);
+  }
+  assert.ok(moved.boardOrder < service.task(existing.id).boardOrder);
+
+  const backlog = await service.create({ text: "Backlog Task" });
+  assert.equal(backlog.taskNumber, "");
+  const placement = { id: backlog.id, bucket: "workspace", workspaceId: workspace.id };
+  assert.equal((await service.move(placement)).taskNumber, "HUB-3");
+  assert.equal((await service.move(placement)).taskNumber, "HUB-3");
+  assert.equal(service.task(existing.id).taskNumber, "HUB-1");
+  assert.equal((await service.create({ text: "Next Task", workspaceId: workspace.id })).taskNumber, "HUB-4");
 });
 
 test("Telegram bundle rules are passed to Spark outside the Task text", async (t) => {
@@ -201,6 +227,43 @@ test("a Telegram text reply retriages the same Task with the clarification", asy
   assert.equal(classifierInputs.length, 2);
   assert.match(classifierInputs[1], /ЭКЗАМЕНЫ[\s\S]*надо сдать/u);
   assert.equal(service.snapshot().length, 1);
+});
+
+test("a DashBot result for the old text leaves a newer clarification pending", { timeout: 3_000 }, async (t) => {
+  const firstStarted = Promise.withResolvers();
+  const allowFirst = Promise.withResolvers();
+  const secondStarted = Promise.withResolvers();
+  const allowSecond = Promise.withResolvers();
+  const calls = [];
+  const service = await fixture(t, async ({ text }) => {
+    calls.push(text);
+    if (calls.length === 1) {
+      firstStarted.resolve();
+      await allowFirst.promise;
+      return { title: "Устаревший результат", correctedText: "Старый текст", category: "task" };
+    }
+    secondStarted.resolve();
+    await allowSecond.promise;
+    return { title: "Актуальный результат", correctedText: text, category: "task" };
+  });
+  try {
+    const task = await service.create({ text: "Старый текст", source: "telegram",
+      sourceDetails: { chatId: 42, userId: 42, messageId: 1 } });
+    await firstStarted.promise;
+    await service.appendSourceMessage({ source: "telegram", chatId: 42, userId: 42, messageId: 1, text: "Новое уточнение" });
+    allowFirst.resolve();
+    await secondStarted.promise;
+    assert.match(calls[1], /Новое уточнение/u);
+    assert.notEqual(service.task(task.id).title, "Устаревший результат");
+    allowSecond.resolve();
+    await service.waitForTriage();
+    assert.equal(service.task(task.id).title, "Актуальный результат");
+    assert.equal(calls.length, 2);
+  } finally {
+    allowFirst.resolve();
+    allowSecond.resolve();
+    await service.waitForTriage();
+  }
 });
 
 test("disabled Spark leaves new Tasks idle and clears recovered triage", async () => {

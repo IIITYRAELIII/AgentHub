@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
+import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
 
@@ -92,6 +93,224 @@ test("a disjoint refresh keeps the visible reading anchor and pages through the 
     assert.deepEqual(errors, []);
   } finally {
     await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
+test("cold history replaces provisional order and cursor after terminal recovery", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const commands = [];
+  let release;
+  let canonicalStart;
+  let writerCommitted = false;
+  const waiterStarted = Promise.withResolvers();
+  const writerHeld = new Promise(resolve => { release = resolve; });
+  const complete = Array.from({ length: 41 }, (_, i) => ({
+    id: `b-${i}`, completed: true, terminalRevision: 1, messages: [
+      { role: "agent", phase: "final", itemId: `answer-${i}`,
+        text: i >= 11 ? "答".repeat(i === 11 ? 39_900 : 39_300) : `Answer ${i}. ${"Sample paragraph. ".repeat(12)}` },
+    ],
+  }));
+  try {
+    const errors = await openClientEventFixture(page, {
+      surface: "web", localWeb: true, fixtureHistory: history("a"), assetOverrides,
+    });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      commands.push(params);
+      if (params.waitForHistoryRecovery) {
+        waiterStarted.resolve();
+        await writerHeld;
+        return route.fulfill({ json: { ok: true, result: {
+          provider: "codex", threadId: "thread-b", streamId: "stream-b", recoveryPending: false,
+        } } });
+      }
+      const provisional = !writerCommitted && params.before == null;
+      const turns = provisional ? complete.filter(turn => turn.id !== "b-20") : complete;
+      const end = params.before ?? turns.length;
+      const start = Math.max(0, end - params.limit);
+      const result = fitTaskHistoryPayload({
+        provider: "codex", threadId: "thread-b", streamId: "stream-b", start, end,
+        total: turns.length, messageTotal: turns.length, nextBefore: start || null,
+        version: provisional ? "provisional-b" : `canonical-b-${end}`,
+        ...(provisional ? { recoveryDeferred: true } : {}), items: turns.slice(start, end),
+      }, { maxBytes: 3_500_000, preferCompleteTail: params.coldHistory === true, includeTruncationProof: true });
+      if (!provisional && params.before == null) {
+        assert.equal(result.transportTruncated, true);
+        assert.equal(result.end, 41);
+        canonicalStart = result.start;
+        // The release source can shorten a final. dev can instead preserve it
+        // on the next page. Both policies move the canonical boundary.
+        assert.ok(canonicalStart === 11 || canonicalStart === 12);
+        if (canonicalStart === 11) {
+          const final = result.items[0].messages[0];
+          assert.ok(final.text.length < complete[11].messages[0].text.length);
+          assert.match(final.transportOriginalTextSha256, /^[a-f0-9]{64}$/u);
+        }
+      }
+      return route.fulfill({ json: { ok: true, result } });
+    });
+    await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="b-40"]').first().waitFor();
+    await waiterStarted.promise;
+    const ids = () => page.evaluate(() => window.__clientProjectionFixture.messages["stream-b"].map(m => m.turnId));
+    assert.deepEqual(await ids(), complete.filter(turn => turn.id !== "b-20").slice(-30).map(turn => turn.id));
+    const readRetainedAnswer = () => page.evaluate(() => {
+      const message = window.__clientProjectionFixture.messages["stream-b"].find(item => item.itemId === "answer-11");
+      return { length: message?.text.length, hasProof: Boolean(message?.transportOriginalTextSha256) };
+    });
+    const completeAnswer = { length: complete[11].messages[0].text.length, hasProof: false };
+    assert.deepEqual(await readRetainedAnswer(), completeAnswer);
+    const anchor = log.locator('[data-turn-id="b-10"]').first();
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    });
+    const control = page.locator("[data-history-load]");
+    await control.click();
+    assert.ok(commands.every(params => params.before == null), "a pending recovery cannot use the provisional cursor");
+    writerCommitted = true;
+    release();
+    await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-b"].length === 41);
+    assert.deepEqual(commands.filter(params => params.before != null).map(params => params.before), [canonicalStart, 10],
+      "the anchor is read at the canonical boundary, then pagination starts before it");
+    assert.deepEqual(await ids(), complete.map(turn => turn.id));
+    assert.deepEqual(await readRetainedAnswer(), completeAnswer,
+      "the existing hash proof preserves a fully loaded answer across shortened history");
+    const first = commands.find(params => params.coldHistory);
+    assert.ok(commands.some(params => params.refreshSource && params.clientTraceId === first.clientTraceId));
+    assert.ok(commands.some(params => params.recoveryReadback && params.clientTraceId === first.clientTraceId));
+    assert.deepEqual(errors, []);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
+test("DashBot replaces the provisional cursor after importing older turns", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const turns = Array.from({ length: 31 }, (_, index) => ({
+    id: `dashbot-${index}`, completed: true, messages: [
+      { role: "agent", phase: "final", itemId: `answer-${index}`, text: `Answer ${index}. ${"Sample paragraph. ".repeat(40)}` },
+    ],
+  }));
+  const token = "dashbot-history-refresh";
+  const provisional = { sourceFresh: false, recoveryDeferred: true, sourceRefreshId: token };
+  const historyPage = (start, end, total, items, version, extra) => ({
+    provider: "codex", threadId: "thread-b", streamId: "stream-b",
+    start, end, total, nextBefore: start || null, messageTotal: total, items, version, ...extra,
+  });
+  const ready = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const cursors = [];
+  try {
+    const initial = snapshot();
+    Object.assign(initial.tasks[1], { backgroundThread: true, running: false, run: null });
+    const errors = await openClientEventFixture(page, { surface: "web", fixtureSnapshot: initial, assetOverrides });
+    await page.route(/\/api\/control(?:\?|$)/u, async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.threadId !== "thread-b") return route.fallback();
+      let result;
+      if (params.before != null) {
+        cursors.push(params.before);
+        result = historyPage(0, 1, 31, turns.slice(0, 1), "older");
+      } else if (params.coldHistory) {
+        result = historyPage(0, 29, 29, turns.slice(1, 30), "cold", { sourceFresh: false });
+      } else if (!params.sourceRefreshId) {
+        result = historyPage(0, 30, 30, turns.slice(1), "tail", provisional);
+      } else {
+        assert.equal(params.sourceRefreshId, token);
+        pending.resolve();
+        await ready.promise;
+        result = historyPage(1, 31, 31, turns.slice(1), "settled", { sourceFresh: true });
+      }
+      await route.fulfill({ json: { ok: true, result } });
+    });
+    const log = page.locator("[data-chat-log]");
+    await page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+    await log.locator('[data-turn-id="dashbot-30"]').first().waitFor();
+    await pending.promise;
+    const anchor = log.locator('[data-turn-id="dashbot-15"]').first();
+    const offset = node => node.getBoundingClientRect().top
+      - document.querySelector("[data-chat-scroll]").getBoundingClientRect().top;
+    await anchor.evaluate(node => {
+      const scroll = document.querySelector("[data-chat-scroll]");
+      scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+      scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    });
+    const initialOffset = await anchor.evaluate(offset);
+    ready.resolve();
+    await page.waitForFunction(() => window.__clientProjectionFixture.pagination["stream-b"]?.hasOlder);
+    assert.ok(Math.abs(await anchor.evaluate(offset) - initialOffset) <= 2);
+    await page.locator("[data-history-load]").evaluate(button => button.click());
+    await log.locator('[data-turn-id="dashbot-0"]').first().waitFor({ state: "attached" });
+    assert.deepEqual(cursors, [1]);
+    assert.deepEqual(errors, []);
+  } finally {
+    ready.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+    await browser.close();
+  }
+});
+
+test("a late history recovery cannot repaint the newly selected Thread", { timeout: 20_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const writer = Promise.withResolvers();
+  const waiterStarted = Promise.withResolvers();
+  const waiterFinished = Promise.withResolvers();
+  const requests = [];
+  let committed = false;
+  const restored = history("b", 2);
+  const provisional = { ...restored, version: "b-before-recovery", recoveryDeferred: true,
+    items: restored.items.filter(turn => turn.id !== "turn-b-4") };
+  Object.assign(provisional, { end: 11, total: 11, messageTotal: 22 });
+  try {
+    const errors = await openClientEventFixture(page, {
+      surface: "web", localWeb: true, fixtureHistory: history("a"), assetOverrides,
+    });
+    await page.route("**/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "task-history" || params.streamId !== "stream-b") return route.fallback();
+      requests.push(params);
+      if (!params.waitForHistoryRecovery) return route.fulfill({ json: {
+        ok: true, result: committed ? restored : provisional,
+      } });
+      waiterStarted.resolve();
+      await writer.promise;
+      try {
+        await route.fulfill({ json: { ok: true, result: {
+          provider: "codex", threadId: "thread-b", streamId: "stream-b", recoveryPending: false,
+        } } });
+      } finally {
+        waiterFinished.resolve();
+      }
+    });
+    const tab = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+    const log = page.locator("[data-chat-log]");
+    await tab("b").click();
+    await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
+    await waiterStarted.promise;
+    await tab("a").click();
+    await log.locator('[data-turn-id="turn-a-11"]').first().waitFor();
+    committed = true;
+    writer.resolve();
+    await waiterFinished.promise;
+    assert.equal(await log.locator('[data-turn-id="turn-b-4"]').count(), 0);
+    assert.equal(requests.filter(params => params.recoveryReadback).length, 0);
+    await tab("b").click();
+    await log.locator('[data-turn-id="turn-b-4"][data-role="agent"]').waitFor();
+    assert.equal(await log.locator('[data-turn-id="turn-b-4"][data-role="agent"]').count(), 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    writer.resolve();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
     await browser.close();
   }
 });
@@ -352,7 +571,11 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5000);
     const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(), fixtureHistory: history("a"), assetOverrides });
-    await page.getByText("Loaded answer a/11", { exact: false }).first().waitFor();
+    const activeHistory = page.locator("[data-chat-log]");
+    await activeHistory.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    await page.evaluate(() => {
+      window.__viewA = document.querySelector('[data-chat-log] [data-turn-id="turn-a-11"].msg-agent');
+    });
     await page.evaluate((histories) => {
       const bridge = window.__fixtureBridge;
       const original = bridge.postMessage.bind(bridge);
@@ -387,7 +610,10 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }, { "stream-a": history("a"), "stream-b": history("b") });
     const click = (suffix) => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`).click();
     await click("b");
-    await page.getByText("Loaded answer b/11", { exact: false }).first().waitFor();
+    await activeHistory.locator('[data-turn-id="turn-b-0"]').first().waitFor();
+    await page.evaluate(() => {
+      window.__viewB = document.querySelector('[data-chat-log] [data-turn-id="turn-b-11"].msg-agent');
+    });
     const coldRequests = await page.evaluate(() => window.__reuse.reads.filter(row => row.params.streamId === "stream-b")
       .map(row => ({ action: row.action, knownVersion: row.params.knownVersion ?? "" })));
     t.diagnostic(JSON.stringify({ coldRequests }));
@@ -407,6 +633,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
       evidence.push(await page.evaluate(({ suffix, start }) => ({
         suffix, elapsedMs: performance.now() - start,
         hasLoadedText: document.querySelector("[data-chat-log]").textContent.includes(`Loaded answer ${suffix}/11`),
+        sameNode: Boolean(window[`__view${suffix.toUpperCase()}`]?.isConnected),
         scrollTop: document.querySelector("[data-chat-scroll]").scrollTop,
         held: window.__reuse.held.map(m => ({ action: m.action, streamId: m.params.streamId })),
       }), { suffix, start }));
@@ -419,12 +646,108 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         JSON.stringify({ url: page.url(), title: await page.title(), viewport: page.viewportSize(), coldRequests, evidence, expectedScrollB, errors }, null, 2));
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
+    assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok((await page.locator("[data-chat-log]").textContent()).includes("Loaded answer b/11"));
     assert.ok(Math.abs(await page.locator("[data-chat-scroll]").evaluate(node => node.scrollTop) - expectedScrollB) <= 2);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("Stream switching paints a local tail first and cancels older batches on a new selection", { timeout: 30_000 }, async (t) => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(),
+      fixtureHistory: history("a"), assetOverrides });
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    const readout = await page.evaluate(() => {
+      const bridge = window.__fixtureBridge;
+      const original = bridge.postMessage.bind(bridge);
+      bridge.postMessage = message => {
+        if (["open-task", "task-history", "select-task"].includes(message.action)) return;
+        return original(message);
+      };
+      const seed = Array.from({ length: 40 }, (_, index) => ({
+        id: `staged-${index}`, role: "agent", text: `Staged message ${index}`,
+        provider: "codex", threadId: "thread-b", turnId: `staged-turn-${index}`,
+      }));
+      window.AgentHub.setMessages("stream-b", seed);
+      const tab = suffix => document.querySelector(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+      const list = document.querySelector("[data-chat-log]");
+      const count = () => list.querySelectorAll('[data-message-id^="staged-"]').length;
+      const start = performance.now();
+      tab("b").click();
+      return { immediate: count(), hasLatest: Boolean(list.querySelector('[data-message-id="staged-39"]')),
+        renderMs: performance.now() - start };
+    });
+    t.diagnostic(JSON.stringify(readout));
+    assert.ok(readout.immediate > 0 && readout.immediate < 40, "only the visible tail should precede the first frame");
+    assert.equal(readout.hasLatest, true);
+    await log.locator('[data-message-id="staged-0"]').waitFor();
+    assert.equal(await log.locator('[data-message-id^="staged-"]').count(), 40);
+    const switches = await page.evaluate(async () => {
+      const tab = suffix => document.querySelector(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+      const list = document.querySelector("[data-chat-log]");
+      tab("a").click();
+      window.AgentHub.patchMessage("stream-b", "staged-39", { text: "Updated offscreen" });
+      tab("b").click();
+      const latest = list.querySelector('[data-message-id="staged-39"]')?.textContent;
+      tab("a").click();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      return { latest, leaked: Boolean(list.querySelector('[data-message-id^="staged-"]')),
+        current: list.dataset.messageOwnerKey };
+    });
+    assert.match(switches.latest ?? "", /Updated offscreen/u);
+    assert.deepEqual({ leaked: switches.leaked, current: switches.current }, { leaked: false, current: "stream-a" });
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test("exact navigation focuses a loaded item outside the first rendered batch", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(),
+      fixtureHistory: history("a"), assetOverrides });
+    const log = page.locator("[data-chat-log]");
+    await log.locator('[data-turn-id="turn-a-0"]').first().waitFor();
+    const result = await page.evaluate(async () => {
+      const bridge = window.__fixtureBridge;
+      const post = bridge.postMessage.bind(bridge);
+      bridge.postMessage = message => {
+        if (["open-task", "task-history", "select-task"].includes(message.action)) return;
+        return post(message);
+      };
+      const messages = Array.from({ length: 40 }, (_, index) => ({
+        id: `exact-${index}`, itemId: `item-${index}`, role: "agent", text: `Answer ${index}`,
+        provider: "codex", threadId: "thread-b", turnId: `turn-b-${index}`, terminalRevision: 1,
+      }));
+      const list = document.querySelector("[data-chat-log]");
+      const target = () => list.querySelector('[data-message-id="exact-6"]');
+      window.AgentHub.setMessages("stream-b", messages);
+      document.querySelector('.stream-tabs-track [data-stream-tab-id="stream-b"]').click();
+      const targetInFirstBatch = Boolean(target());
+      const firstCount = list.querySelectorAll("[data-message-id]").length;
+      window.AgentHub.setMessagesForExactNavigation("stream-b", messages, {
+        streamId: "stream-b", turnId: "turn-b-6", itemId: "item-6",
+        turnTarget: { provider: "codex", threadId: "thread-b", turnId: "turn-b-6", revision: 1 },
+      });
+      const focused = document.activeElement?.dataset.messageId;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      return { targetInFirstBatch, firstCount, focused, stillFocused: target() === document.activeElement,
+        highlighted: target()?.hasAttribute("data-pin-highlight"), count: list.querySelectorAll("[data-message-id]").length };
+    });
+    assert.ok(result.firstCount > 0 && result.firstCount < 40);
+    assert.equal(result.targetInFirstBatch, false);
+    assert.equal(result.focused, "exact-6");
+    assert.equal(result.stillFocused, true);
+    assert.equal(result.highlighted, true);
+    assert.equal(result.count, 40);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

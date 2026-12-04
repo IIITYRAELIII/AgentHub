@@ -55,6 +55,7 @@ export class RemoteControlWakeChannel {
   #waitPromise = null;
   #waitResolve = null;
   #fallbackTimer = null;
+  #deadlineTimer = null;
   #heartbeatTimer = null;
   #pongTimer = null;
   #lastAvailabilityRevision = null;
@@ -92,6 +93,8 @@ export class RemoteControlWakeChannel {
     this.#waitPromise = null;
     this.#clearTimeout(this.#fallbackTimer);
     this.#fallbackTimer = null;
+    this.#clearTimeout(this.#deadlineTimer);
+    this.#deadlineTimer = null;
     if (["connected", "wake"].includes(reason)) this.#pending = false;
     resolve(reason);
     return true;
@@ -197,7 +200,7 @@ export class RemoteControlWakeChannel {
     });
   }
 
-  async wait() {
+  async wait({ maxWaitMs = null } = {}) {
     if (this.#closed) return "closed";
     if (this.#pending) {
       this.#pending = false;
@@ -207,6 +210,10 @@ export class RemoteControlWakeChannel {
     this.#waitPromise = new Promise((resolve) => {
       this.#waitResolve = resolve;
     });
+    if (maxWaitMs !== null) {
+      this.#deadlineTimer = this.#setTimeout(() => this.#settle("retry"), maxWaitMs);
+      this.#deadlineTimer.unref?.();
+    }
     const waiting = this.#waitPromise;
     await this.#ensureSocket();
     if (!this.#open) this.#scheduleFallback();

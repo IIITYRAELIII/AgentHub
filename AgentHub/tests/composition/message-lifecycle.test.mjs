@@ -446,6 +446,29 @@ test("Stop cancels the run even when pausing one queued message fails", async ()
 });
 
 
+test("Codex history renders a retained commentary item once after an interrupted turn", () => {
+  const text = '::browser-complete{title="Проверил доступ к браузеру"}';
+  const copy = { role: "agent", itemId: "native-commentary", text };
+  const turn = {
+    provider: "codex", id: "interrupted", status: "aborted", active: false, answer: text,
+    activityGroups: [{ phase: "commentary", sourceItemId: copy.itemId, reasoning: text }],
+  };
+  const visibleAgent = (overrides = {}) => lifecycle.historicalMessagesForDisplay({
+    ...turn, messages: [copy], ...overrides,
+  }).find(message => message.role === "agent");
+  assert.equal(visibleAgent().traceOnly, true);
+  assert.equal(visibleAgent().text, "");
+  assert.equal(visibleAgent({ answer: "A distinct fallback" }).text, "A distinct fallback");
+  assert.equal(visibleAgent({ messages: [copy, { ...copy, phase: "final_answer" }] }).phase, "final_answer");
+  assert.equal(visibleAgent({ messages: [copy, { ...copy, itemId: "another-item" }] }).itemId, "another-item");
+  assert.equal(visibleAgent({ messages: [copy, { ...copy, phase: "partial_answer" }] }).phase, "partial_answer");
+  assert.equal(visibleAgent({ activityGroups: [] }).itemId, copy.itemId);
+  assert.equal(visibleAgent({ provider: "claude" }).itemId, copy.itemId);
+  assert.equal(visibleAgent({ messages: [{ ...copy, text: "A different body" }] }).text, "A different body");
+  assert.equal(visibleAgent({ messages: [{ ...copy, attachments: [{ id: "attachment" }] }] }).itemId, copy.itemId);
+  assert.equal(turn.activityGroups[0].reasoning, text);
+});
+
 test("completed history keeps every subagent result before the parent final", () => {
   const visible = lifecycle.historicalMessagesForDisplay({
     id: "turn-1",
@@ -1558,6 +1581,43 @@ test("live inter-Stream messages preserve the source agent author", () => {
 
   assert.equal(fromUserMessages[0].author, author);
   assert.equal(fromPrompt[0].author, author);
+});
+
+test("a synthetic inter-Stream root never binds to ambiguous, inferred or conflicting history", () => {
+  const origin = { kind: "interstream", requestId: "source-report" };
+  const input = {
+    provider: "codex", threadId: "thread-1", turnId: "turn-1",
+    clientUserMessageId: "mcp:source-report", prompt: "Same text", promptOrigin: origin,
+  };
+  const native = {
+    ...message("native", input.prompt), projectionAuthority: "canonical", clientUserMessageId: "",
+    turnUserSlot: "root",
+  };
+  const [legacy] = lifecycle.historicalMessagesForDisplay({
+    id: input.turnId, messages: [{ ...native, turnUserSlot: undefined }],
+  });
+  const cases = [
+    ["second root", [native, { ...native, itemId: "other-root" }]],
+    ["inferred slot", [legacy]],
+    ["ordinary steer", [{ ...native, turnUserSlot: "steer" }]],
+    ["client alias", [{ ...native, clientUserMessageId: "different-client" }]],
+    ["submission alias", [{ ...native, submissionId: "different-submission" }]],
+    ["different Thread", [{ ...native, threadId: "thread-other" }]],
+  ];
+  for (const [description, entries] of cases) {
+    const merged = lifecycle.mergeLiveUserMessages(entries, input);
+    assert.equal(merged.length, entries.length + 1, description);
+    for (const entry of entries) {
+      assert.equal(merged.find(item => item.itemId === entry.itemId).origin, undefined, description);
+    }
+    assert.equal(merged.at(-1).clientUserMessageId, input.clientUserMessageId, description);
+  }
+  const real = lifecycle.mergeLiveUserMessages([native], {
+    ...input,
+    userMessages: [{ itemId: "live-native", text: input.prompt, clientUserMessageId: input.clientUserMessageId, origin }],
+  });
+  assert.equal(real.length, 2);
+  assert.equal(real[0].origin, undefined);
 });
 
 test("inter-Stream rollout aliases the receipt without replacing the root user", () => {

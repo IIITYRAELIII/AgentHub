@@ -34,6 +34,21 @@ contain no record content, SQL values or paths and do not change retry bounds,
 transaction/CAS behavior or errors. These observations are not a latency fix or
 proof that an overlapping historical request held a particular SQLite lock.
 
+Provider catalog refresh saves and publishes its approved catalog revision
+before scheduling journal title reconciliation. The background owner keeps
+one active reconciliation and the latest published catalog. A failed derived
+write stays eligible on the next catalog refresh. Cold workers reconstruct from
+SQLite. Within a worker lifetime, previously checked titles read only the
+journal revision delta. Changed titles retain exact task seeks, and a write
+still uses the journal owner's mutation grant and SQLite revision CAS. Renames
+write at most 16 rows per transaction. A CAS conflict releases the grant before
+the bounded reread and takes a new grant only if the reread finds a write to
+commit. Previously committed batches retain their effects and count.
+One catalog refresh ID relates the durable save, in-memory publication,
+reconciliation queue and project spans to the worker round trip, mutation
+grant wait, metadata reads, SQLite and journal projection. The publication
+span records server visibility, not a browser paint.
+
 Workflow enum validation records a bounded original-ID input phase before the
 lifecycle owner. Deterministic historical malformed-original reconciliation
 separates validation, execution-retirement checks and receipt settlement through
@@ -396,6 +411,10 @@ publication, local intake and remote result confirmation. Started/terminal pairs
 share an operation span ID, UTC start and monotonic duration. Transport samples
 separate headers/body and retain bounded counts, HTTP status and allowlisted
 cause codes; ordinary successful chunks do not each create a trace span.
+Suffix responses carry the exact offset and the Durable Object's measured
+chunk preparation time. The client separately records the short retry window
+and traces model classification with the same original command ID. The
+classification duration is independent of the intake and result spans.
 Raw text, sender identity, filenames/paths, URLs, file bytes and credentials are
 excluded. Throwing, rejected or unavailable telemetry cannot change delivery.
 The existing trace worker persists failures as well as success; retention and
@@ -403,6 +422,23 @@ overflow remain owned by that worker. A successful remote result span is not
 proof that Telegram displayed a notification. Inspector transition timestamps
 and local spans do not retroactively establish unrecorded historical queue/I/O
 durations or exclusive network latency. Missing original IDs remain unknown.
+
+The original queued message ID also groups visible thumbnail reads. An
+operation ID and attachment index identify a preview across queue redraws.
+Transient failures retry one read at a time with backoff. Thumbnail generation
+deduplicates each source and serves unrelated sources with at most two
+generators. The existing queue timestamp provides its observed age when present
+and plausible. The measurements separate viewport observation, preview access,
+local session, HTTP headers, generator wait and work, body, decode and first
+paint where observed. Failed reads and the recovered paint use the existing
+bounded diagnostic buffer during reporter outages. Measurements omit source
+URLs and attachment content and provide no message ACK.
+
+Once Worker accepts a preview access request, transient readback failures poll
+that same command ID. Image-cache eviction leaves suspended access IDs alone,
+including IDs awaiting a conclusive admission result. A missing view can renew
+access once when its issued grant has expired, using the original attachment ID.
+A local missing file or an unexpired rejected grant cannot start another access request.
 
 Explicitly traced snapshot GETs carry their existing client trace ID to the
 HTTP owner; diagnostic health/static probes may supply the same bounded
@@ -884,11 +920,20 @@ not repeat terminal payload reads or enter the mutation lane solely for recovery
 This attachment upgrade does not invalidate the completed global Journal
 terminal-history backfill. Recent startup recovery and old-page repair retain
 their own bounded recovery version instead of rewriting unopened Threads.
+The first cold page and subsequent latest-page requests read committed rows
+without awaiting missing-turn or terminal-identity recovery. The existing
+post-paint refresh starts the bounded recovery through its existing SQLite
+owner. A waiter for the current Thread is independent of page reads and
+triggers one readback after that owner finishes. A full
+retained window excludes journal turns proven older than the retained range
+from repeated bulk recovery. Exact lookup can still address those turns.
+The opening trace ID joins the candidate search, terminal read, replay and
+SQLite writer timings to the first paint. See ADR-HUB-619.
 The history trace records one SQLite repair outcome under the original request
 ID for each page mutation. It separates time before
 dequeue, execution, persistence attempts and SQLite contention. The enclosing
-history repair span still measures the user-visible wait; these intervals are
-nested and must not be added to it.
+history repair span is background work for latest-page requests. The read and
+paint timings measure user-visible wait independently of recovery execution.
 
 Runtime durability saves coalesce pending requests before snapshot capture while
 preserving each caller's persistence fence. After the durable command ledger has
@@ -1388,16 +1433,20 @@ runtime observations and source/fixture AFTER are distinct acceptance evidence.
 The existing bounded recorder owns these measurements. See ADR-HUB-427.
 
 The direct HTTP history route uses the original navigation trace ID for the
-local page, terminal repair, attachment hydration, projection, response
+local page, post-paint terminal repair, attachment hydration, projection, response
 budget, versioning, JSON encode, optional compression and response-write
 phases. The browser measures request-to-headers, body transfer and JSON
 parsing separately when its resource timing includes the matching HTTP
 request. Node response finish describes handoff to the OS, and a gzip callback
 interval can include native-worker queue and event-loop scheduling. Neither
-is exclusive network time. When a fitted history page can carry the complete
-requested or newest final, trimming optional activity detail and older turns
-takes precedence over shortening that final. A cold chat page requests up to 30 turns. The
-first page on loopback uses identity encoding when accepted. Remote first pages
+is exclusive network time. History fitting trims optional detail and moves
+older turns behind the page cursor before shortening a completed turn's visible
+final that fits on its own. This also applies to scrollback. A cold chat page
+requests up to 30 turns. The first page on loopback uses identity encoding
+when accepted. Versioned history reserves the version and focus fields in the
+same response budget. History and live snapshots omit action bodies. Opening
+the actions disclosure reads its exact turn or group through a separate
+bounded task history request without waiting to show reasoning. Remote first pages
 up to 128 KiB can also bypass the shared gzip pool. Older pages and trace
 archive pages retain negotiated compression. An exact trace group uses
 identity on loopback when accepted. A forwarded exact trace group uses the
@@ -1424,10 +1473,11 @@ owner coalesces work for the same provider and Thread. The response identifies
 the pending refresh and marks the source as not fresh. The existing visible
 catch-up reads carry that identity and acknowledge completion only from a local
 page read after that refresh or a later successful refresh of the same Thread.
-An empty local page and explicit repairs
+An empty local page with missing-turn recovery pending is also available for
+this early response. Empty pages without pending recovery and explicit repairs
 retain the provider-first path. The provider work keeps the initiating history
 trace ID and its duration is reported separately from the local response.
-See ADR-HUB-517, ADR-HUB-536 and ADR-HUB-583-latest-history-delivery.
+See ADR-HUB-517, ADR-HUB-536, ADR-HUB-583-latest-history-delivery and ADR-HUB-619.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 

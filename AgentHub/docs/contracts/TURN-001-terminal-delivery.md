@@ -22,6 +22,18 @@ terminal.
 
 ## Invariants
 
+- Windows rollout-holder discovery treats Restart Manager `ERROR_MORE_DATA`
+  as buffer negotiation: resize to the actual required count and query the same
+  session again, without sleeping or retrying a provider operation. Partial arrays
+  are never absence evidence. The existing five-second outer process-probe deadline
+  remains unchanged; the native loop checks one monotonic five-second script budget
+  before/after calls, never restarting it on growth. Native errors, invalid count
+  replies and elapsed deadlines refuse. Every acquired session executes its
+  `RmEndSession` finally path on managed success/error/timeout; cleanup errors refuse.
+  A killed/crashed process cannot execute a managed finally, and no stronger
+  termination guarantee or native-absence inference is claimed. Fresh activity,
+  identity/UNKNOWN, cancellation and boot guards are unchanged (ADR-HUB-397).
+
 - New terminal payloads with a captured provider-start observation retain its
   exact acceptance timestamp separately from the original accounting/admission
   start. Command reconciliation after restart uses that captured value, including
@@ -290,6 +302,12 @@ terminal.
 - A later user turn cannot suppress or mutate the previous terminal entity.
 - Projection overlays the exact latest terminal independently of a later active
   turn, so both entities remain visible in provider sequence.
+- Managed Codex completion commits the final and known response attachments
+  with the exact pending discovery record. It releases admission before
+  optional rollout discovery. This discovery resumes after Ready on restart,
+  reads only the committed turn, and can add attachments in a later revision.
+  It never restarts the provider turn or delays the next admission. A failed
+  or incomplete scan retains the record and retries outside the terminal transaction.
 - Generated response attachments belong to the exact provider turn and are
   materialized into both the terminal completion and its history snapshot.
   Importing a file for live history is not evidence that terminal persistence

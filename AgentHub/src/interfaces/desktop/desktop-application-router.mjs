@@ -22,7 +22,7 @@ const MUTATION_ACTIONS = Object.freeze([
 
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
-  "refresh-model-catalog",
+  "refresh-model-catalog", "submit-bug-report",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
 ]);
@@ -88,7 +88,10 @@ export function createDesktopApplicationRouter({
     handlers: {
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
-      "runtime-health": handlers.runtimeHealth,
+      "runtime-health": ({ includeInstallerWaitScope, ...params }, context) => handlers.runtimeHealth({
+        ...params,
+        ...(includeInstallerWaitScope === true && context?.source === "desktop-control" ? { includeInstallerWaitScope: true } : {}),
+      }),
       "manual-lock-inventory": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
         return handlers.manualLockInventory(params);

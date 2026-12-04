@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { messageInputWithAttachments } from "../../domain/attachment-files.mjs";
+import { codexAnnotationPromptReferences } from "../../domain/codex-response-annotation.mjs";
 import { messageWithTaskReferences } from "../../domain/task-board-task.mjs";
 import {
   createInterstreamMessage,
@@ -53,20 +54,25 @@ export function createDesktopMessageController({
       transport,
       metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},
     };
+    const measure = commandTrace?.measureBestEffort
+      ? (stage, operation) => commandTrace.measureBestEffort({ ...traceInput, stage }, operation)
+      : (_stage, operation) => operation();
     const preparation = commandTrace?.startBestEffortSpan?.({ ...traceInput, stage: "attachment-preparation" });
+    const requestedComposerTransfer = params.composerTransfer && typeof params.composerTransfer === "object"
+      ? params.composerTransfer
+      : null;
     let target;
     try {
-      target = await resolveTarget(params, context);
+      target = await measure("message-target-resolution", () => resolveTarget(params, context));
       if (commandMapping) target = commandMapping.target(target);
-      await composerTransfers?.ready?.();
+      if (requestedComposerTransfer && composerTransfers?.ready) {
+        await measure("message-composer-ready", () => composerTransfers.ready());
+      }
     } catch (error) {
       preparation?.finish({ outcome: "failed", metadata: { errorCode: error?.code ?? null } });
       throw error;
     }
     if (!target.threadId) throw new Error("Сначала выберите или создайте поток");
-    const requestedComposerTransfer = params.composerTransfer && typeof params.composerTransfer === "object"
-      ? params.composerTransfer
-      : null;
     let composerTransfer = requestedComposerTransfer
       ? composerTransfers?.resolve?.(requestedComposerTransfer, target, { clientUserMessageId }) ?? null
       : null;
@@ -113,7 +119,11 @@ export function createDesktopMessageController({
       ? trustedInterstreamMessageDetails(text, { origin: messageOrigin, clientUserMessageId })
       : null;
     const displayText = interstreamBody?.text ?? String(params.displayText ?? text).trim();
-    const taskReferencedInput = messageWithTaskReferences(text, taskReferences);
+    // Keep the submitted payload and receipt hash stable across provider formatting changes.
+    const providerText = target.provider === "codex" && transport !== "mcp"
+      ? codexAnnotationPromptReferences(text, clientUserMessageId, responseAnnotations.length)
+      : text;
+    const taskReferencedInput = messageWithTaskReferences(providerText, taskReferences);
     const referencedInput = messageOrigin && !trustedInterstreamMessageDetails(taskReferencedInput, {
       origin: messageOrigin,
     })
@@ -156,9 +166,9 @@ export function createDesktopMessageController({
     };
     if (composerTransfer) {
       try {
-        composerTransfer = await composerTransfers.claim(requestedComposerTransfer, target, {
-          clientUserMessageId,
-        });
+        composerTransfer = await measure("message-composer-claim", () => composerTransfers.claim(
+          requestedComposerTransfer, target, { clientUserMessageId },
+        ));
       } catch (error) {
         await discardUnownedPreparedAttachments(attachments);
         preparation?.finish({ outcome: "failed", metadata: { errorCode: error?.code ?? null } });
@@ -204,7 +214,8 @@ export function createDesktopMessageController({
         // Ordinary retries reuse the already accepted files. Composer retries
         // can prepare replacement uploads, but must keep receipt-owned IDs.
         await discardUnownedPreparedAttachments(attachments);
-        const consumed = await composerTransfers.consume(composerTransfer, { clientUserMessageId });
+        const consumed = await measure("message-composer-consume", () =>
+          composerTransfers.consume(composerTransfer, { clientUserMessageId }));
         if (!consumed) throw new Error("Не удалось подтвердить владение переносом черновика");
       }
       return previous;
@@ -252,6 +263,7 @@ export function createDesktopMessageController({
           accepted: false,
           pending: false,
           rejected: true,
+          ...(error?.code === "MESSAGE_COMMAND_CAPACITY_EXHAUSTED" ? { deliveryOutcome: "not-sent" } : {}),
           error: String(error?.message ?? error),
         });
         await persistReceipts();
@@ -271,7 +283,8 @@ export function createDesktopMessageController({
       receipts.updateResult(receiptIdentity, storedResult);
       commandTrace?.recordBestEffort?.({ ...traceInput, stage: "message-receipt-projection", outcome: "succeeded" });
       if (composerTransfer) {
-        const consumed = await composerTransfers.consume(composerTransfer, { clientUserMessageId });
+        const consumed = await measure("message-composer-consume", () =>
+          composerTransfers.consume(composerTransfer, { clientUserMessageId }));
         if (!consumed) {
           receipts.updateResult(receiptIdentity, {
             attentionRequired: true,

@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { listLocalBranches } from "../../src/runtime/local-window-branches.mjs";
 import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { LocalWindowControl, observeLocalRuntime } from "../../src/runtime/local-window-control.mjs";
+import { LocalWindowBranchWait } from "../../src/runtime/local-window-branch-wait.mjs";
+import { upgradePanelAfterLocalLaunch } from "../../src/runtime/local-window-panel-upgrade.mjs";
+import { claimInstallerWaitCutover, installerCutoverOperation, installerCutoverSnapshot } from "../../src/application/installer-cutover.mjs";
+import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 
 const root = () => mkdtemp(path.join(os.tmpdir(), "local-window-"));
 const original = "11111111-1111-4111-8111-111111111111";
@@ -51,6 +57,76 @@ test("a lost reply reads the original, without retiring or launching again", asy
   assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, "ready");
   assert.deepEqual(effects, ["--local-window-retire", "--local-window-launch", "--local-window-parent"]);
 });
+
+test("late Ready after same-ID reconciliation upgrades the old panel", { skip: process.platform !== "win32" }, async t => {
+  await t.test("legacy panel", t => checkLateReadyPanelUpgrade(t, false));
+  await t.test("older browser panel", t => checkLateReadyPanelUpgrade(t, true));
+  await t.test("two-group panel", t => checkLateReadyPanelUpgrade(t, true, true));
+});
+
+async function checkLateReadyPanelUpgrade(t, modern, twoGroups = false) {
+  const runtimeRoot = await root();
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const directory = path.join(runtimeRoot, "data", "local-window");
+  const pointer = path.join(runtimeRoot, "current.json");
+  const previous = "legacy";
+  const release = "local-branch-" + commit + "-1234567890abcdef";
+  for (const id of [previous, release]) {
+    const body = path.join(runtimeRoot, "releases", id);
+    await mkdir(body, { recursive: true });
+    const sources = ["src/composition/local-window-web/panel-server.mjs"];
+    if (modern || id === release) sources.push("src/composition/local-window-web/browser-entry.mjs");
+    if ((modern && id === release) || twoGroups) sources.push("src/domain/local-window-panel-package.mjs");
+    if (twoGroups && id === release) sources.push("src/runtime/local-window-branch-wait-observation.mjs");
+    const files = [];
+    for (const relative of sources) {
+      const target = path.join(body, relative);
+      const content = Buffer.from("export {};");
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+      files.push({ path: relative, bytes: content.length, sha256: createHash("sha256").update(content).digest("hex") });
+    }
+    await writeFile(path.join(body, "package.json"), '{"name":"agent-hub","version":"2.2.0"}');
+    await writeFile(path.join(body, "runtime-manifest.json"),
+      JSON.stringify({ releaseId: id, version: "2.2.0", publicationRevision: commit, files }));
+  }
+  const choose = id => writeFile(pointer, JSON.stringify({ current: id, localWindowRelease: previous }));
+  await choose(previous);
+  let state = { state: "stopped", release: previous };
+  const hostCalls = [];
+  const controller = new LocalWindowControl({ runtimeRoot, observe: async () => state,
+    build: async () => ({ releaseId: release, commit }), install: ({ releaseId }) => choose(releaseId),
+    runHost: async (action, id) => {
+      hostCalls.push(action);
+      if (action === "--local-window-launch") {
+        await writeFile(path.join(directory, id + ".launched"), "666");
+        state = { state: "ready", pid: 50, release, commit, launch: id };
+        throw new Error("Lost launch reply");
+      }
+      assert.equal(action, "--local-window-parent");
+    },
+  });
+  const launch = await controller.request({ action: "launch-branch", id: original,
+    branch: { repository: runtimeRoot, ref: "refs/heads/dev", commit } });
+  assert.equal(launch.operation.phase, "unknown");
+  const effects = [];
+  const upgrade = upgradePanelAfterLocalLaunch({
+    runtimeRoot, releaseId: release, operationId: original,
+    retire: async request => { effects.push(request.operationId); }, openPanel: async () => { effects.push("open"); },
+  });
+  await delay(150);
+  assert.deepEqual(effects, []);
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, previous);
+  const reconcile = await controller.request({ action: "reconcile", id: original });
+  assert.equal(reconcile.operation.phase, "ready");
+  const timeout = new AbortController();
+  try {
+    assert.equal(await Promise.race([upgrade, delay(8_000, false, { signal: timeout.signal })]), true);
+  } finally { timeout.abort(); }
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).localWindowRelease, release);
+  assert.deepEqual(effects, [original, "open"]);
+  assert.deepEqual(hostCalls, ["--local-window-launch", "--local-window-parent"]);
+}
 
 for (const interrupted of [false, true]) {
   test(interrupted ? "reconciliation fences an interrupted original before a fresh restart"
@@ -116,6 +192,107 @@ test("a branch build failure preserves the live runtime and allows retry with an
   assert.equal(result.operation.commit, commit);
   assert.deepEqual(effects, ["--local-window-retire", "install", "--local-window-launch", "--local-window-parent"]);
 });
+
+for (const [scenario, expectedRefusal] of [
+  ["legacy", undefined], ["junction", undefined],
+  ["legacy-junction", { stage: "drain", code: "original-not-visible" }],
+  ["unknown", { stage: "drain", code: "unknown-turn-activity" }],
+  ["foreign", { stage: "scope", code: "different-runtime-storage" }],
+  ["changed-instance", { stage: "drain", code: "runtime-instance" }],
+]) {
+  test(`branch wait records exact admission and reconciliation for ${scenario}`, async t => {
+    const workspace = await root();
+    t.after(() => rm(workspace, { recursive: true, force: true }));
+    const runtimeRoot = path.join(workspace, "physical");
+    const launchRoot = scenario === "legacy" ? runtimeRoot : path.join(workspace, "launch");
+    const dataDir = path.join(runtimeRoot, "data");
+    const launchDataDir = path.join(launchRoot, "data");
+    const directory = path.join(dataDir, "local-window");
+    await mkdir(dataDir, { recursive: true });
+    if (scenario === "foreign") await mkdir(launchDataDir, { recursive: true });
+    else if (scenario !== "legacy") await symlink(runtimeRoot, launchRoot, process.platform === "win32" ? "junction" : "dir");
+    const store = new MaintenanceOperationStore({ dataDir: launchDataDir });
+    store.activeFor({ kind: "restart", streamId: "test", threadId: "test" });
+    const originalProcess = { pid: 42, instanceId: "ready-instance", releaseId: "old" };
+    let runs = [{ status: "running", activityUnknown: scenario === "unknown" }, { status: "finishing" }];
+    let state = { state: "ready", pid: 42, instanceToken: instance, release: "old", commit: "b".repeat(40) };
+    const effects = [], observations = [], trace = [];
+    let observationsBeforeClaim = 0, claims = 0;
+    const observe = () => ({ live: true, ready: true, process: originalProcess,
+      installerCutover: installerCutoverSnapshot({ operation: installerCutoverOperation(store, launchDataDir), runs }) });
+    const branchWait = new LocalWindowBranchWait({ root: runtimeRoot, dataDir,
+      control: async (action, params) => {
+        if (action === "installer-wait-wake") return true;
+        if (action === "runtime-health") {
+          const health = observe();
+          if (params.includeInstallerWaitScope && scenario !== "legacy" && scenario !== "legacy-junction") {
+            return { ...health, localBranchWaitDataDir: launchDataDir };
+          }
+          if (scenario === "changed-instance") return { ...health, process: { ...originalProcess, instanceId: "different" } };
+          return health;
+        }
+        if (++claims === 1) runs = [{ status: "running" }];
+        const result = await claimInstallerWaitCutover({ store, dataDir: launchDataDir, observe, isStopping: () => false }, params);
+        observations.push([result.installerCutover.activeCount, result.installerCutover.admissionClosed]);
+        return result;
+      },
+      sleep: async () => {
+        assert.deepEqual(effects, []);
+        assert.equal(observe().installerCutover.admissionClosed, false);
+        runs = ++observationsBeforeClaim === 1 ? [{ status: "finishing" }] : [];
+      },
+    });
+    const controller = new LocalWindowControl({ runtimeRoot, branchWait, observe: async () => state,
+      trace: { recordBestEffort: span => trace.push(span) },
+      build: async () => ({ releaseId: "exact", commit }),
+      install: async ({ releaseId, beforePointerCommit }) => {
+        await beforePointerCommit();
+        effects.push("install");
+        state = { state: "stopped", release: releaseId, commit };
+      },
+      runHost: async (action, id) => {
+        effects.push(action);
+        if (action === "--local-window-retire") {
+          assert.equal(observe().installerCutover.admissionClosed, true);
+          assert.deepEqual(runs, []);
+          state = { state: "stopped", release: "old" };
+        } else if (action === "--local-window-launch") {
+          await writeFile(path.join(directory, id + ".launched"), "666");
+          state = { state: "ready", release: "exact", commit, pid: 50, launch: id };
+          if (scenario === "junction") throw new Error("lost reply after native launch");
+        }
+      },
+    });
+    const command = { action: "launch-branch-after-turns", id: original,
+      branch: { repository: runtimeRoot, ref: "refs/heads/feature", commit } };
+    const phases = [];
+    const result = await controller.request(command, ({ operation }) => phases.push(operation.phase));
+    assert.ok(phases.includes("waiting"));
+    assert.equal(result.operation.commit, commit);
+    assert.equal(result.operation.phase, expectedRefusal ? "failed" : scenario === "junction" ? "unknown" : "ready", result.operation.error);
+    assert.deepEqual(result.operation.waitRefusal, expectedRefusal);
+    const replay = await controller.request({ action: "reconcile", id: original });
+    assert.equal(replay.operation.phase, expectedRefusal ? "failed" : "ready");
+    assert.deepEqual(replay.operation.waitRefusal, expectedRefusal);
+    if (expectedRefusal) {
+      assert.deepEqual(trace.at(-1).metadata, expectedRefusal);
+      assert.equal(trace.at(-1).commandId, original);
+    }
+    assert.deepEqual(observations, expectedRefusal ? [] : [[1, false], [0, true]]);
+    assert.deepEqual(effects, expectedRefusal ? []
+      : ["--local-window-retire", "install", "--local-window-launch", "--local-window-parent"]);
+    assert.equal(installerCutoverOperation(store, launchDataDir), null);
+    const receipt = store.getReadonly(original);
+    if (scenario === "foreign") {
+      assert.equal(receipt, null);
+    } else {
+      assert.equal(receipt.phase, expectedRefusal ? "installer-wait-refused" : "local-window-retired");
+      assert.equal(receipt.metadata.autonomousInstaller.runtimeRoot, scenario === "legacy-junction" ? runtimeRoot : launchRoot);
+      assert.deepEqual(receipt.metadata.autonomousWaitError, expectedRefusal);
+      assert.deepEqual(receipt.metadata.autonomousWait?.process, expectedRefusal ? undefined : originalProcess);
+    }
+  });
+}
 
 test("branch selection is grounded in a connected Git checkout and shows exact local and remote OIDs", async (t) => {
   const runtimeRoot = await root();

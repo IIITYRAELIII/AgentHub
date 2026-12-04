@@ -4,6 +4,8 @@
   const SEPARATE_COLUMN_STORAGE_KEY = "agent-hub:activity-tasks-separate-column:v1";
   const ALWAYS_SEPARATE_COLUMN_STORAGE_KEY = "agent-hub:activity-tasks-always-separate-column:v1";
   const TASKS_COLLAPSED_STORAGE_KEY = "agent-hub:activity-tasks-collapsed:v1";
+  const STREAM_TASKS_COLLAPSED_STORAGE_KEY = "agent-hub:stream-tasks-collapsed:v1";
+  const TASK_SECTION_RATIO_STORAGE_PREFIX = "agent-hub:task-section-ratio:v1:";
   const WORKSPACE_TASKS_COLLAPSED_STORAGE_KEY = "agent-hub:workspace-tasks-collapsed:v1";
   const RECENT_STREAMS_COLLAPSED_STORAGE_KEY = "agent-hub:recent-streams-collapsed:v1";
   const COLUMN_RATIO_STORAGE_KEY = "agent-hub:activity-task-column-ratio:v1";
@@ -35,12 +37,15 @@
     trigger,
     storage,
     key,
+    workspaceScoped = false,
     collapsedTitle = "Развернуть секцию",
     expandedTitle = "Свернуть секцию",
     onChange = () => {},
   } = {}) {
     if (!section || !toggle || !key) return null;
-    let collapsed = storedBoolean(storage, key);
+    const workspaceChoices = workspaceScoped ? new Map() : null;
+    let preferenceKey = workspaceScoped ? null : key;
+    let collapsed = preferenceKey ? storedBoolean(storage, preferenceKey) : false;
     const sync = () => {
       section.toggleAttribute("data-section-collapsed", collapsed);
       toggle.setAttribute("aria-expanded", String(!collapsed));
@@ -49,7 +54,9 @@
       return collapsed;
     };
     const toggleSection = () => {
-      collapsed = persistBoolean(storage, key, !collapsed);
+      if (!preferenceKey) return;
+      collapsed = persistBoolean(storage, preferenceKey, !collapsed);
+      workspaceChoices?.set(preferenceKey, collapsed);
       sync();
       onChange(collapsed);
     };
@@ -66,6 +73,15 @@
     return Object.freeze({
       get collapsed() {
         return collapsed;
+      },
+      setWorkspace(id) {
+        if (!workspaceChoices) return false;
+        const nextKey = id ? `${key}:${id}` : null;
+        if (nextKey === preferenceKey) return false;
+        preferenceKey = nextKey;
+        collapsed = nextKey ? workspaceChoices.get(nextKey) ?? storedBoolean(storage, nextKey) : false;
+        sync();
+        return true;
       },
       sync,
     });
@@ -195,6 +211,85 @@
     );
   }
 
+  function installTaskSectionSplit({ panel, handle, stream, workspace, storage }) {
+    const ratios = new Map();
+    let workspaceId = null;
+    let ratio = 0.5;
+    let pointer = null;
+
+    function apply(value) {
+      ratio = Math.min(1, Math.max(0, value));
+      panel.style.setProperty("--stream-task-share", `${ratio}fr`);
+      panel.style.setProperty("--workspace-task-share", `${1 - ratio}fr`);
+      handle.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    }
+
+    function save() {
+      if (!workspaceId) return;
+      ratios.set(workspaceId, ratio);
+      try { storage?.setItem(TASK_SECTION_RATIO_STORAGE_PREFIX + workspaceId, String(ratio)); } catch {}
+    }
+
+    function stop(commit) {
+      if (!pointer) return;
+      const { id, initialRatio } = pointer;
+      pointer = null;
+      if (commit) save();
+      else apply(initialRatio);
+      if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !event.isPrimary || handle.hidden || !workspaceId) return;
+      const grabOffset = event.clientY - handle.getBoundingClientRect().top;
+      pointer = { id: event.pointerId, initialRatio: ratio, grabOffset };
+      handle.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (event.pointerId !== pointer?.id) return;
+      const height = panel.clientHeight - handle.offsetHeight;
+      if (height <= 0) return;
+      const start = panel.getBoundingClientRect().top + panel.clientTop;
+      apply((event.clientY - start - pointer.grabOffset) / height);
+    });
+    handle.addEventListener("pointerup", (event) => {
+      if (event.pointerId === pointer?.id) stop(true);
+    });
+    handle.addEventListener("lostpointercapture", () => stop(false));
+    handle.addEventListener("pointercancel", () => stop(false));
+    handle.addEventListener("keydown", (event) => {
+      if (handle.hidden || !workspaceId) return;
+      const values = { ArrowUp: ratio - 0.05, ArrowDown: ratio + 0.05, Home: 0, End: 1 };
+      if (!Object.hasOwn(values, event.key)) return;
+      apply(values[event.key]);
+      save();
+      event.preventDefault();
+    });
+
+    return {
+      sync() {
+        handle.hidden = !workspaceId || stream.hasAttribute("data-section-collapsed")
+          || workspace.hasAttribute("data-section-collapsed");
+        if (handle.hidden) stop(false);
+      },
+      setWorkspace(id) {
+        if (workspaceId === id) return;
+        stop(false);
+        workspaceId = id;
+        let saved = ratios.get(id);
+        if (id && saved === undefined) {
+          try {
+            const stored = storage?.getItem(TASK_SECTION_RATIO_STORAGE_PREFIX + id);
+            if (stored != null && stored !== "") saved = Number(stored);
+          } catch {}
+        }
+        apply(Number.isFinite(saved) ? saved : 0.5);
+        this.sync();
+      },
+    };
+  }
+
   function installActivityRailLayout(documentRef = window.document, windowRef = window) {
     const root = documentRef.documentElement;
     const rail = documentRef.querySelector("[data-activity-rail]");
@@ -207,13 +302,16 @@
     const recentStreamToggle = documentRef.querySelector("[data-activity-recent-toggle]");
     const workspaceTaskSection = documentRef.querySelector("[data-workspace-task-section]");
     const workspaceTaskToggle = documentRef.querySelector("[data-workspace-task-toggle]");
+    const streamTaskSection = documentRef.querySelector("[data-stream-task-section]");
+    const streamTaskToggle = documentRef.querySelector("[data-stream-task-toggle]");
+    const taskSectionResizer = documentRef.querySelector("[data-workspace-task-resizer]");
     const content = documentRef.querySelector(".activity-rail-content");
     const resizer = documentRef.querySelector("[data-activity-column-resizer]");
     const workspace = rail?.closest?.("[data-workspace]");
     if (
       !root || !rail || !head || !taskToggle || !streamToggle || !streamColumn
       || !taskPanel || !recentStreamSection || !recentStreamToggle
-      || !workspaceTaskSection || !workspaceTaskToggle
+      || !workspaceTaskSection || !workspaceTaskToggle || !streamTaskSection || !streamTaskToggle || !taskSectionResizer
       || !content || !resizer || !workspace
     ) return null;
 
@@ -235,6 +333,13 @@
     let columnRatio = storedColumnRatio(windowRef.localStorage);
     let activePointerId = null;
     let currentState = null;
+    const taskSectionSplit = installTaskSectionSplit({
+      panel: taskPanel,
+      handle: taskSectionResizer,
+      stream: streamTaskSection,
+      workspace: workspaceTaskSection,
+      storage: windowRef.localStorage,
+    });
 
     const numericStyleValue = (value) => {
       const number = Number.parseFloat(String(value ?? ""));
@@ -271,18 +376,6 @@
         });
     };
 
-    const naturalTaskSectionHeight = (section) => verticalChrome(section)
-      + Array.from(section.children).reduce((height, child) => (
-        height + (child.matches?.(".workspace-task-list") ? naturalListHeight(child) : outerHeight(child))
-      ), 0);
-
-    const naturalPanelHeight = (panel) => verticalChrome(panel)
-      + Array.from(panel.children).reduce((height, child) => (
-        height + (child.matches?.(".workspace-task-section")
-          ? naturalTaskSectionHeight(child)
-          : outerHeight(child))
-      ), 0);
-
     const naturalStreamHeight = () => verticalChrome(streamColumn)
       + Array.from(streamColumn.children).reduce((height, section) => (
         height + verticalChrome(section)
@@ -293,8 +386,13 @@
         ), 0)
       ), 0);
 
+    // The combined rail reserves half its height for the task panel. Its
+    // scrollable contents must not drive automatic column separation.
     const combinedContentHeight = () => naturalStreamHeight()
-      + naturalPanelHeight(taskPanel);
+      + (streamTaskSection.hasAttribute("data-section-collapsed")
+        && workspaceTaskSection.hasAttribute("data-section-collapsed")
+        ? outerHeight(streamTaskSection) + outerHeight(workspaceTaskSection) + verticalChrome(taskPanel)
+        : content.clientHeight / 2);
 
     const intrinsicToggleWidth = (toggle) => {
       const style = windowRef.getComputedStyle(toggle);
@@ -488,15 +586,31 @@
       sync();
     });
 
-    installCollapsibleSection({
+    const syncTaskSections = () => {
+      taskSectionSplit.sync();
+      sync();
+    };
+    const streamTaskCollapse = installCollapsibleSection({
+      section: streamTaskSection,
+      toggle: streamTaskToggle,
+      trigger: streamTaskSection.querySelector(":scope > header"),
+      storage: windowRef.localStorage,
+      key: STREAM_TASKS_COLLAPSED_STORAGE_KEY,
+      workspaceScoped: true,
+      collapsedTitle: "Развернуть задачи потока",
+      expandedTitle: "Свернуть задачи потока",
+      onChange: syncTaskSections,
+    });
+    const workspaceTaskCollapse = installCollapsibleSection({
       section: workspaceTaskSection,
       toggle: workspaceTaskToggle,
       trigger: workspaceTaskSection.querySelector(":scope > header"),
       storage: windowRef.localStorage,
       key: WORKSPACE_TASKS_COLLAPSED_STORAGE_KEY,
+      workspaceScoped: true,
       collapsedTitle: "Развернуть задачи Workspace",
       expandedTitle: "Свернуть задачи Workspace",
-      onChange: sync,
+      onChange: syncTaskSections,
     });
     installCollapsibleSection({
       section: recentStreamSection,
@@ -534,9 +648,18 @@
       }, { passive: true });
     }
     sync();
-    return Object.freeze({ sync });
+    return Object.freeze({
+      sync,
+      setTaskWorkspace(id) {
+        if (!streamTaskCollapse.setWorkspace(id)) return;
+        workspaceTaskCollapse.setWorkspace(id);
+        taskSectionSplit.setWorkspace(id);
+        sync();
+      },
+    });
   }
 
+  const layout = installActivityRailLayout();
   window.AgentHubActivityRailLayout = Object.freeze({
     ALWAYS_SEPARATE_COLUMN_STORAGE_KEY,
     COLUMN_RATIO_STORAGE_KEY,
@@ -561,10 +684,9 @@
     persistColumnRatio,
     resolveActivityColumnSeparation,
     shouldSeparateActivityColumns,
+    setTaskWorkspace: (id) => layout?.setTaskWorkspace(id),
     storedColumnRatio,
     storedBoolean,
     taskPanelHasCards,
   });
-
-  installActivityRailLayout();
 })();

@@ -130,6 +130,10 @@ function completedLiveAnswer(previous, selected) {
     : "";
 }
 
+function normalizedTerminalCitationReferences(references) {
+  return globalThis.AgentHubMessageView?.normalizedResponseAnnotationReferences?.(references) ?? [];
+}
+
 function completedLiveAgentMessage(previous, selected) {
   const turnId = String(previous?.turnId ?? "").trim();
   const answer = completedLiveAnswer(previous, selected);
@@ -138,6 +142,11 @@ function completedLiveAgentMessage(previous, selected) {
   const completionTime = taskAnswerTurnId === turnId
     ? selected?.lastAnswerAt ?? previous?.time ?? null
     : previous?.time ?? null;
+  const saved = taskAnswerTurnId === turnId && String(selected?.lastAnswer ?? "").trim() === answer
+    && Array.isArray(selected.lastAnswerReferences) ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
+  const live = ["final", "final_answer", "finalAnswer"].includes(previous.responsePhase)
+    && String(previous.text ?? "").trim() === answer
+    ? normalizedTerminalCitationReferences(previous.responseAnnotationReferences) : [];
   return {
     id: `${previous.provider}:${previous.threadId}:${turnId}:completion-overlay:agent`,
     provider: previous.provider,
@@ -151,11 +160,13 @@ function completedLiveAgentMessage(previous, selected) {
     attachments: Array.isArray(previous.attachments)
       ? previous.attachments.map((attachment) => ({ ...attachment }))
       : [],
-    responseAnnotationReferences: Array.isArray(previous.responseAnnotationReferences)
-      ? previous.responseAnnotationReferences.map((reference) => ({ ...reference }))
-      : [],
+    responseAnnotationReferences: saved ?? live,
+    ...(taskAnswerTurnId === turnId && Number(selected.lastAnswerRevision) > 0
+      ? { terminalRevision: Number(selected.lastAnswerRevision) } : {}),
     time: completionTime,
     activities: Array.isArray(previous.activities) ? previous.activities : [],
+    activityCount: previous.activityCount,
+    activityTimeline: previous.activityTimeline,
     activityGroups: Array.isArray(previous.activityGroups) ? previous.activityGroups : [],
     turnStartedAt: previous.turnStartedAt ?? null,
     turnCompletedAt: completionTime,
@@ -169,18 +180,29 @@ function snapshotCompletionCandidate(selected, incomingTurnId = "") {
   const provider = String(selected?.provider ?? "").trim();
   const threadId = String(selected?.threadId ?? "").trim();
   if (!provider || !threadId) return null;
+  const references = Array.isArray(selected.lastAnswerReferences)
+    ? normalizedTerminalCitationReferences(selected.lastAnswerReferences) : null;
   return {
     provider,
     threadId,
     turnId,
     answer,
+    revision: Number(selected.lastAnswerRevision) || 0,
+    ...(references ? { references } : {}),
     time: selected?.lastAnswerAt ?? null,
   };
 }
 
 function snapshotCompletionReplacement(existing, completion) {
   const answer = String(completion?.answer ?? "").trim();
-  if (!answer || answer === String(existing?.answer ?? "").trim()) return null;
+  if (!answer) return null;
+  const final = existing?.messages?.findLast(message => message.role === "agent");
+  const previousRevision = Number(final?.terminalRevision) || 0;
+  if (completion.revision && previousRevision > completion.revision) return null;
+  if (answer === String(existing?.answer ?? "").trim() && completion.revision <= previousRevision) {
+    if (!completion.references || (previousRevision && !completion.revision)
+      || JSON.stringify(completion.references) === JSON.stringify(final?.responseAnnotationReferences)) return null;
+  }
   return completion;
 }
 
@@ -968,6 +990,7 @@ function mergeLiveUserMessages(messages, {
   userMessages = [],
   prompt = "",
   promptAuthor = "",
+  promptOrigin = null,
   clientUserMessageId = "",
   submittedAt = null,
   startedAt = null,
@@ -975,18 +998,20 @@ function mergeLiveUserMessages(messages, {
   attachments = [],
 } = {}) {
   const values = Array.isArray(messages) ? messages.slice() : [];
-  const live = Array.isArray(userMessages) && userMessages.length
+  const hasLiveItems = Array.isArray(userMessages) && userMessages.length > 0;
+  const live = hasLiveItems
     ? userMessages
-    : String(prompt ?? "").trim()
+    : String(prompt ?? "").trim() || (clientUserMessageId && attachments.length)
       ? [{
           itemId: `${String(turnId ?? "active-turn")}:live:user`,
           clientUserMessageId,
           text: prompt,
+          ...(promptOrigin ? { kind: "interstream", origin: promptOrigin } : {}),
         }]
       : [];
   for (const [index, message] of live.entries()) {
     const text = String(message?.text ?? "").trim();
-    if (!provider || !threadId || !turnId || !text) continue;
+    if (!provider || !threadId || !turnId) continue;
     const role = message?.role === "agent" && message?.kind === "subagent" ? "agent" : "user";
     const originRequestId = String(message?.origin?.requestId ?? "").trim();
     const directClientUserMessageId = String(message?.clientUserMessageId ?? "").trim();
@@ -998,6 +1023,10 @@ function mergeLiveUserMessages(messages, {
           clientUserMessageId,
         })
       : "";
+    const visibleAttachments = Array.isArray(message.attachments) && message.attachments.length
+      ? message.attachments
+      : turnUserSlot === "root" ? attachments : [];
+    if (!text && (role !== "user" || !visibleAttachments.length)) continue;
     const author = String(message?.author ?? "").trim()
       || (role === "agent" ? "Субагент (модель неизвестна)" : turnUserSlot === "root" ? String(promptAuthor ?? "").trim() : "")
       || "Вы";
@@ -1029,11 +1058,7 @@ function mergeLiveUserMessages(messages, {
       time: role === "user" && turnUserSlot === "root"
         ? message.submittedAt ?? submittedAt ?? message.time ?? time ?? null
         : role === "user" ? message.submittedAt ?? message.time ?? null : message.time ?? time ?? null,
-      attachments: Array.isArray(message.attachments) && message.attachments.length
-        ? message.attachments.map((attachment) => ({ ...attachment }))
-        : role === "user" && turnUserSlot === "root"
-          ? attachments.map((attachment) => ({ ...attachment }))
-          : [],
+      attachments: visibleAttachments.map((attachment) => ({ ...attachment })),
     };
     const clientKey = clientIdentityKey(candidate);
     const itemKey = identityKey(candidate);
@@ -1047,13 +1072,22 @@ function mergeLiveUserMessages(messages, {
       (clientKey && clientIdentityKey(existing) === clientKey)
       || (itemKey && identityKey(existing) === itemKey)
     ));
-    const fallbackDuplicateIndex = duplicateIndex < 0
-      && role === "user"
-      && turnUserSlot === "root"
-      && !candidate.origin
-      && sameTurnUsers.length > 0
-      ? values.indexOf(sameTurnUsers[0])
-      : duplicateIndex;
+    let fallbackDuplicateIndex = duplicateIndex;
+    if (duplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
+      if (text && !candidate.origin && sameTurnUsers.length > 0) {
+        fallbackDuplicateIndex = values.indexOf(sameTurnUsers[0]);
+      } else if (!hasLiveItems && originRequestId && resolvedClientUserMessageId === "mcp:" + originRequestId) {
+        // Only a canonical root with an explicit slot can identify an unaliased provider item.
+        const roots = sameTurnUsers.filter((existing) => existing.projectionAuthority === "canonical"
+          && existing.turnUserSlot === "root" && !existing.turnUserSlotInferred);
+        const root = roots[0];
+        if (roots.length === 1 && String(root.itemId ?? "").trim()
+          && submissionIdentityKeys(root).every((key) => key === "submission:" + resolvedClientUserMessageId)
+          && (!root.origin || String(root.origin.requestId ?? "").trim() === originRequestId)) {
+          fallbackDuplicateIndex = values.indexOf(root);
+        }
+      }
+    }
     if (fallbackDuplicateIndex < 0) {
       values.push(candidate);
       continue;
@@ -1064,6 +1098,7 @@ function mergeLiveUserMessages(messages, {
       ...candidate,
       id: existing.id ?? candidate.id,
       itemId: existing.itemId || candidate.itemId,
+      ...(duplicateIndex >= 0 && existing.turnUserSlot === "root" ? { turnUserSlot: "root" } : {}),
       clientUserMessageId: existing.clientUserMessageId || candidate.clientUserMessageId,
       author: candidate.author === "Вы" && String(existing.author ?? "").trim()
         ? existing.author
@@ -1619,8 +1654,25 @@ function historicalAgentResponseVisible(turn) {
 function historicalMessagesForDisplay(item) {
   const messages = Array.isArray(item?.messages) ? item.messages : [];
   const phaseGroups = Array.isArray(item.activityGroups) ? item.activityGroups : [];
-  const parentAgents = messages.filter((message) => message?.role === "agent" && message?.kind !== "subagent"
-    && !phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId));
+  const answer = String(item.answer ?? "");
+  const answerBody = answer.trim();
+  let answerRepeatsCommentary = false;
+  const parentAgents = messages.filter((message) => {
+    if (message?.role !== "agent" || message.kind === "subagent") return false;
+    if (phaseGroups.some(group => group.phase && group.phase === message.phase && group.sourceItemId === message.itemId)) {
+      return false;
+    }
+    if (item.provider !== "codex" || message.phase || !message.itemId || message.attachments?.length) return true;
+    // Older managed history copied the selected commentary into a phase-less
+    // answer. Only a group for the exact same item can account for that copy.
+    const body = String(message.text ?? "").trim();
+    const repeatsCommentary = body && phaseGroups.some(group => (
+      group.phase === "commentary" && group.sourceItemId === message.itemId
+      && String(group.responseAnnotationPresentation?.text ?? group.reasoning ?? "").trim() === body
+    ));
+    if (repeatsCommentary && body === answerBody) answerRepeatsCommentary = true;
+    return !repeatsCommentary;
+  });
   const visibleAgent = historicalAgentResponseVisible(item)
     ? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(message.phase))
       ?? parentAgents.at(-1)
@@ -1635,29 +1687,41 @@ function historicalMessagesForDisplay(item) {
       itemId: `${item.id}:prompt`,
       role: "user",
       author: item.promptAuthor,
+      ...(item.promptOrigin ? {
+        kind: "interstream",
+        origin: item.promptOrigin,
+        ...(item.promptOrigin.requestId ? { clientUserMessageId: "mcp:" + item.promptOrigin.requestId } : {}),
+      } : {}),
       text: item.prompt,
       responseAnnotations: item.promptAnnotations,
       responseAnnotationRequest: item.promptRequest,
     });
   }
-  if (!visibleAgent && historicalAgentResponseVisible(item) && (String(item?.answer ?? "").trim()
-    || phaseGroups.some(group => ["commentary", "partial_answer"].includes(group.phase) && group.reasoning))) {
+  const fallbackAnswer = answerRepeatsCommentary ? "" : answer;
+  if (!visibleAgent && historicalAgentResponseVisible(item) && (fallbackAnswer.trim()
+    || item.activityCount > 0
+    || phaseGroups.some(group => group.activityCount > 0
+      || (["commentary", "partial_answer"].includes(group.phase) && group.reasoning)))) {
     visible.push({
       itemId: `${item.id}:answer`,
       role: "agent",
-      text: String(item.answer ?? ""),
-      traceOnly: !String(item.answer ?? "").trim(),
-      ...(item.transportOriginalAnswerSha256
+      text: fallbackAnswer,
+      traceOnly: !fallbackAnswer.trim(),
+      ...(fallbackAnswer.trim() && item.transportOriginalAnswerSha256
         ? { transportOriginalTextSha256: item.transportOriginalAnswerSha256 } : {}),
     });
   }
   let userIndex = 0;
   return visible.map((message) => {
     if (message?.role !== "user") return message;
-    const turnUserSlot = String(message?.turnUserSlot ?? "").trim()
-      || (userIndex === 0 ? "root" : "steer");
+    const explicitSlot = String(message?.turnUserSlot ?? "").trim();
+    const turnUserSlot = explicitSlot || (userIndex === 0 ? "root" : "steer");
     userIndex += 1;
-    return { ...message, turnUserSlot };
+    return {
+      ...message,
+      turnUserSlot,
+      ...(!explicitSlot && turnUserSlot === "root" ? { turnUserSlotInferred: true } : {}),
+    };
   });
 }
 
@@ -1726,6 +1790,7 @@ function httpControlError(status, payload = {}) {
   const responseStatus = Number(status) || 0;
   const payloadError = String(payload?.error ?? "").trim();
   const error = new Error(payloadError || `Agent Hub: HTTP ${responseStatus}`);
+  Object.defineProperty(error, "statusCode", { value: responseStatus });
   if (payload?.errorCode === commandCapacityCode) error.code = commandCapacityCode;
   if ([502, 503, 504].includes(responseStatus) && !payloadError) {
     error.code = "AGENT_HUB_HTTP_GATEWAY";
@@ -1846,8 +1911,12 @@ function createHistoryMessageProjection({
       semanticSlot: String(message.semanticSlot ?? ""),
       pinEligible: message.pinEligible === true,
       clientUserMessageId: String(message.clientUserMessageId ?? ""),
+      ...(message.submissionId ? { submissionId: String(message.submissionId) } : {}),
+      sourceOccurrenceId: String(message.sourceOccurrenceId ?? ""),
       turnUserSlot: String(message.turnUserSlot ?? ""),
+      ...(message.turnUserSlotInferred ? { turnUserSlotInferred: true } : {}),
       role: message.role,
+      ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
       operationKind: String(item.operationKind ?? "user-turn"),
       ...(item.operationKindMigrationGuard
         ? { operationKindMigrationGuard: String(item.operationKindMigrationGuard) }
@@ -1876,13 +1945,16 @@ function createHistoryMessageProjection({
         responseAnnotations: message.responseAnnotations,
         responseAnnotationRequest: message.responseAnnotationRequest,
       } : message.role === "agent" ? {
-        responseAnnotationReferences: normalizedResponseAnnotationReferences(
-          message.responseAnnotationReferences,
-        ),
+        ...(Array.isArray(message.responseAnnotationReferences) ? {
+          responseAnnotationReferences: normalizedResponseAnnotationReferences(message.responseAnnotationReferences),
+        } : {}),
+        ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
       } : {}),
       activities: messageIndex === traceMessageIndex && Array.isArray(item.activities)
         ? item.activities
         : [],
+      ...(messageIndex === traceMessageIndex && item.activityCount != null ? { activityCount: item.activityCount } : {}),
+      ...(messageIndex === traceMessageIndex && item.activityTimeline ? { activityTimeline: item.activityTimeline } : {}),
       activityGroups: messageIndex === traceMessageIndex && Array.isArray(item.activityGroups)
         ? item.activityGroups
         : [],
@@ -1937,6 +2009,7 @@ function createHistoryMessageProjection({
         pinEligible: message.pinEligible === true,
         clientUserMessageId: String(message.clientUserMessageId ?? ""),
         role: message.role,
+        ...(message.role === "agent" && message.phase ? { phase: message.phase } : {}),
         ...(message.kind ? { kind: message.kind } : {}),
         ...(message.origin ? { origin: message.origin } : {}),
         ...(message.agentThreadId ? { agentThreadId: message.agentThreadId } : {}),
@@ -1944,13 +2017,16 @@ function createHistoryMessageProjection({
         author: conversationMessageAuthor(message, focusedTurn.provider),
         text: message.text,
         ...(message.role === "agent" ? {
-          responseAnnotationReferences: normalizedResponseAnnotationReferences(
-            message.responseAnnotationReferences,
-          ),
+          ...(Array.isArray(message.responseAnnotationReferences) ? {
+            responseAnnotationReferences: normalizedResponseAnnotationReferences(message.responseAnnotationReferences),
+          } : {}),
+          ...(message.responseAnnotationBatches?.length ? { responseAnnotationBatches: message.responseAnnotationBatches } : {}),
         } : {}),
         activities: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activities)
           ? focusedTurn.activities
           : [],
+        ...(itemId === focusedTraceItemId && focusedTurn.activityCount != null ? { activityCount: focusedTurn.activityCount } : {}),
+        ...(itemId === focusedTraceItemId && focusedTurn.activityTimeline ? { activityTimeline: focusedTurn.activityTimeline } : {}),
         activityGroups: itemId === focusedTraceItemId && Array.isArray(focusedTurn.activityGroups)
           ? focusedTurn.activityGroups
           : [],
@@ -2004,10 +2080,12 @@ function createHistoryMessageProjection({
         projectionState: canonicalProjectionState({ status: focusedTurn.status,
           terminalRevision: focusedTurn.terminalRevision, running: false, operationKind: "user-turn" }),
       } : {}),
-      responseAnnotationReferences: normalizedResponseAnnotationReferences(
-        focusedTurn.responseAnnotationReferences,
-      ),
+      ...(Array.isArray(focusedTurn.responseAnnotationReferences) ? {
+        responseAnnotationReferences: normalizedResponseAnnotationReferences(focusedTurn.responseAnnotationReferences),
+      } : {}),
       activities: Array.isArray(focusedTurn.activities) ? focusedTurn.activities : [],
+      activityCount: focusedTurn.activityCount,
+      activityTimeline: focusedTurn.activityTimeline,
       activityGroups: Array.isArray(focusedTurn.activityGroups) ? focusedTurn.activityGroups : [],
       time: focusedTurn.completedAt,
       turnStartedAt: focusedTurn.startedAt ?? null,

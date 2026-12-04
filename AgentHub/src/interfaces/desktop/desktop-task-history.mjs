@@ -10,7 +10,9 @@ import {
   withoutCodexInspectionAttachments,
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
-import { retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
+import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
+import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
+import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
   BODY_SOURCE_VERSION,
   normalizedResponseAnnotations,
@@ -44,7 +46,39 @@ import { codexVisualizationIdentity } from "../../domain/codex-visualization-ref
 
 const MAX_CACHED_HISTORIES = 12;
 const HISTORY_VERSION_LENGTH = 22;
+const HISTORY_VERSION_BYTES = Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH;
 const MAX_CACHED_TURNS_PER_HISTORY = 40;
+const MIN_HISTORY_BYTES = 64 * 1_024;
+
+function historyResponseBytes(value) {
+  return Math.min(Math.max(Number(value) || 3_500_000, MIN_HISTORY_BYTES), 3_500_000);
+}
+
+function fitActivityPage(identity, request, activities, maxBytes) {
+  const { offset = 0 } = request;
+  const generation = createHash("sha256").update(JSON.stringify(activities.map(activity => activity.id))).digest("base64url");
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > activities.length
+    || (offset > 0 && request.generation !== generation)) {
+    throw new Error("Список действий изменился. Открой его заново.");
+  }
+  const page = { turnId: request.turnId, scope: request.scope, groupId: request.groupId ?? "",
+    offset, generation, nextOffset: null, entries: [] };
+  const result = { ...identity, activityPage: page };
+  let entriesBytes = 0;
+  for (let index = offset; index < activities.length; index += 1) {
+    const bytes = utf8ByteLength(JSON.stringify(activities[index])) + (index > offset ? 1 : 0);
+    const nextOffset = index + 1 < activities.length ? index + 1 : null;
+    const envelope = { ...result, activityPage: { ...page, nextOffset, entries: [] } };
+    if (utf8ByteLength(JSON.stringify(envelope)) + entriesBytes + bytes > maxBytes) {
+      if (!page.entries.length) throw new TaskHistoryResponseBudgetError(maxBytes);
+      break;
+    }
+    entriesBytes += bytes;
+    page.entries.push(activities[index]);
+    page.nextOffset = nextOffset;
+  }
+  return result;
+}
 
 function annotationRequest(message, receipt) {
   return receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest;
@@ -383,9 +417,85 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
+export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
+  const recovering = new Map();
+  const recoveringPages = new Map();
+  const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
+  const recover = (identity, timing) => {
+    const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId]);
+    if (recovering.has(key)) return recovering.get(key);
+    const operation = Promise.resolve().then(() => turnEndDelivery.restoreMissingHistoryTurn(identity, { timing }))
+      .catch(error => { warn("Cannot recover missing terminal history", error?.code ?? error?.name); })
+      .finally(() => recovering.delete(key));
+    recovering.set(key, operation);
+    return operation;
+  };
+  return {
+    async readExactHistoryTurn(identity) {
+      const retained = taskSyncStore.historyTurn(identity);
+      if (retained || !identity.requireUnique) return retained;
+      const recovered = await recover(identity);
+      const current = taskSyncStore.historyTurn(identity);
+      if (current || !recovered) return current;
+      // Exact citations can address a durable turn older than the rolling page.
+      // An ambiguous retained turn must still fail closed.
+      return taskSyncStore.historyTurn({ ...identity, requireUnique: false }) ? null : recovered;
+    },
+    async waitForHistoryRecovery(references) {
+      const key = pageKey(references);
+      const operation = recoveringPages.get(key);
+      if (!operation) return false;
+      let timeout;
+      try {
+        await Promise.race([operation, new Promise(resolve => { timeout = setTimeout(resolve, 20_000); })]);
+        return recoveringPages.has(key);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    async readHistoryPage(references, { exactFocus = false, recoveryReadback = false, ...options } = {}) {
+      const { timing } = options;
+      if (options.deferRecovery || options.before != null || exactFocus) {
+        return taskSyncStore.readHistoryPage(references, options);
+      }
+      const key = pageKey(references);
+      const page = await taskSyncStore.readHistoryPage(references, {
+        ...options, deferRecovery: true, reportRecovery: true,
+      });
+      if (recoveringPages.has(key)) return { ...page, recoveryDeferred: true };
+      if (recoveryReadback) {
+        // The waiter observed completion. Do not retry failed or ineligible
+        // legacy candidates during its canonical, read-only follow-up.
+        const { recoveryDeferred, ...committed } = page;
+        return committed;
+      }
+      const findCandidates = () => taskSyncStore.missingRecentHistoryTurns(references, {
+        maximumPayloadBytes: MAX_HISTORY_REPLAY_PAYLOAD_BYTES,
+      });
+      const candidates = timing ? timing.sync("history-missing-turn-candidates", findCandidates) : findCandidates();
+      if (!candidates.length && !page.recoveryDeferred) return page;
+      const operation = Promise.resolve().then(async () => {
+        for (const identity of candidates) {
+          if (timing) await timing.measure("history-missing-turn-replay", () => recover(identity, timing));
+          else await recover(identity);
+        }
+        await taskSyncStore.readHistoryPage(references, options);
+      }).catch(error => warn("Cannot recover history page identities", error?.code ?? error?.name))
+        .finally(() => recoveringPages.delete(key));
+      recoveringPages.set(key, operation);
+      return { ...page, recoveryDeferred: true };
+    },
+  };
+}
+
+function completedHistoryTurn(turn) {
+  return turn?.completed === true && turn.active !== true;
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
+  backgroundVisibility = () => null,
   historyReader,
   runs,
   historyMerger,
@@ -409,6 +519,24 @@ export function createDesktopTaskHistoryFactory({
   function receiptForUserMessage(provider, threadId, message) {
     const { clientUserMessageId } = message;
     return clientUserMessageId ? receipts.forMessage?.({ provider, threadId, clientUserMessageId }) : null;
+  }
+
+  function retainedAnnotationBatches(references, { provider, threadId, turnId }, messages, cache) {
+    if (!historyReader.readAnnotationBatch) return [];
+    return references.flatMap(({ index, target }) => {
+      const clientUserMessageId = target?.clientUserMessageId;
+      if (!target?.explicitBatch || !clientUserMessageId || messages.some(message =>
+        message.role === "user" && message.clientUserMessageId === clientUserMessageId)) return [];
+      const key = JSON.stringify([provider, threadId, turnId, clientUserMessageId]);
+      if (!cache.has(key)) cache.set(key, historyReader.readAnnotationBatch({ provider, threadId, turnId, clientUserMessageId }));
+      const batch = cache.get(key);
+      if (batch?.ambiguous) return [{ index, clientUserMessageId, ambiguous: true }];
+      const annotation = batch?.responseAnnotations[index - 1];
+      return annotation ? [{
+        index, clientUserMessageId, provider, threadId, turnId: batch.turnId, itemId: batch.itemId,
+        text: displayUserPrompt(batch.text), annotation,
+      }] : [];
+    });
   }
 
   async function noteLegacyProbe(binding, turn) {
@@ -500,34 +628,42 @@ export function createDesktopTaskHistoryFactory({
   }
 
   function scheduleRefresh(binding, {
-    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null,
+    force = false, repairSubagentTurnIds = [], measureDeferredRefresh = null, fullHistory = false,
   } = {}) {
     if (typeof historyReader.refresh !== "function") return null;
     const key = `${binding.provider}:${binding.threadId}`;
     const previous = refreshes.get(key);
     if (previous?.operation) {
       const pending = previous.operation;
-      return repairSubagentTurnIds.length
-        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds }))
+      return repairSubagentTurnIds.length || (fullHistory && !previous.fullHistory)
+        ? pending.then(() => scheduleRefresh(binding, { force: true, repairSubagentTurnIds, fullHistory }))
         : pending;
     }
-    if (!force && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
+    if (!force && !(fullHistory && !previous?.fullHistory)
+      && Date.now() - (previous?.startedAt ?? 0) < refreshIntervalMs) return null;
     const refresh = {
       epoch: previous?.epoch ?? randomUUID(),
       generation: (previous?.generation ?? 0) + 1,
       successfulGeneration: previous?.successfulGeneration ?? 0,
       startedAt: Date.now(),
+      fullHistory,
       result: null,
       operation: null,
     };
     const read = async () => {
-      const refreshed = await historyReader.refresh(binding, { repairSubagentTurnIds });
+      const completedOnly = backgroundVisibility()?.thread(binding) === true;
+      const refreshed = await historyReader.refresh(binding, {
+        repairSubagentTurnIds,
+        ...(completedOnly ? { completedOnly: true } : {}),
+        ...(fullHistory ? { fullHistory: true } : {}),
+      });
       if (Array.isArray(refreshed?.history)) {
         cacheHistory(
           providerHistories,
           key,
           (await visibleProviderHistory(binding.provider, refreshed.history,
             (turn) => noteLegacyProbe(binding, turn)))
+            .filter(turn => !completedOnly || completedHistoryTurn(turn))
             .slice(-MAX_CACHED_TURNS_PER_HISTORY),
           { replace: true },
         );
@@ -589,7 +725,8 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    if (!params.visualization && !params.annotationSource) scheduleCatalogRefresh();
+    if (!params.visualization && !params.annotationSource && !params.activityPage
+      && !context?.addressedFirstPaint && !params.waitForHistoryRecovery) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
       ? catalog.threadsForStream(selectedStreamId)
@@ -613,6 +750,7 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: taskDisplayTitle(entry),
       chatId: selection.chatId(),
     };
+    const completedOnly = backgroundVisibility()?.thread(binding) === true;
     const streamThreads = selectedStreamId ? selectedStreamThreads
       : binding.streamId && typeof catalog.threadsForStream === "function"
       ? catalog.threadsForStream(binding.streamId)
@@ -625,6 +763,12 @@ export function createDesktopTaskHistoryFactory({
       taskTitle: binding.taskTitle,
       chatId: binding.chatId,
     })) : [binding];
+    if (params.waitForHistoryRecovery === true) {
+      const current = provider === binding.provider && selectedThreadId === binding.threadId;
+      const wait = () => historyReader.waitForRecovery?.(threadBindings);
+      return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId,
+        recoveryPending: current && await measure("history-recovery-wait", wait) === true };
+    }
     if (params.annotationSource) {
       const source = normalizedResponseAnnotationSource(params.annotationSource);
       if (!source || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0
@@ -641,8 +785,28 @@ export function createDesktopTaskHistoryFactory({
       if (turn?.id !== source.turnId) return result;
       const messages = Array.isArray(turn.messages) ? turn.messages : [];
       const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
-      if (matches.length !== 1) return result;
-      const message = matches[0];
+      if (matches.length > 1) return result;
+      let message = matches[0];
+      // Restoring a missing turn can materialize its native final in place of
+      // the rollout projection used when a quote was selected. In either
+      // direction only the exact completion from this Thread proves the alias.
+      if (!message && provider === "codex" && turn.completed === true && !turn.active && turn.status === "completed") {
+        const rolloutFinal = `${source.turnId}:rollout-agent:final`;
+        const finals = messages.filter(candidate => candidate.role === "agent" && candidate.kind !== "subagent"
+          && ["final", "final_answer", "finalAnswer"].includes(candidate.phase));
+        if (finals.length !== 1) return result;
+        const final = finals[0];
+        const nativeId = source.itemId === rolloutFinal ? final.itemId
+          : final.itemId === rolloutFinal ? source.itemId : null;
+        if (!/^msg_[a-z0-9_-]+$/iu.test(nativeId ?? "")) return result;
+        const nativeText = await measure("history-annotation-native-final", () =>
+          historyReader.readCodexAnnotationSource?.({
+            threadId: selectedThreadId, turnId: source.turnId, itemId: nativeId,
+          }, turn.startedAt));
+        if (!nativeText || nativeText !== final.text) return result;
+        message = final;
+      }
+      if (!message) return result;
       const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
@@ -661,6 +825,7 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        ...(message.itemId !== source.itemId ? { retainedItemId: message.itemId } : {}),
         text: String(message.text ?? ""),
         ...(source.version === BODY_SOURCE_VERSION ? {} : {
           reasoning: String(message.reasoning ?? ""),
@@ -677,6 +842,70 @@ export function createDesktopTaskHistoryFactory({
       const legacy = { ...result, annotationSource: { ...annotationSource,
         precedingAnnotations: precedingAnnotations.map(({ text, ...user }) => user) } };
       return Buffer.byteLength(JSON.stringify(legacy)) <= maxBytes ? legacy : result;
+    }
+    if (params.activityPage) {
+      const request = params.activityPage;
+      const { turnId, scope, groupId } = request;
+      const archive = scope === "archive" || scope === "archive-series";
+      const source = threadBindings.find(thread => thread.provider === provider && thread.threadId === selectedThreadId);
+      if ((!selectedStreamId && binding.streamId) || !source || typeof turnId !== "string" || !turnId || turnId.length > 200
+        || !["turn", "grouped", "group", "series", "archive", "archive-series"].includes(scope)
+        || ((scope === "group" || scope === "series" || archive)
+          ? typeof groupId !== "string" || !groupId || groupId.length > 300
+          : groupId != null && groupId !== "")) {
+        throw new Error("Некорректный источник выполненных действий");
+      }
+      const readActivities = async () => {
+        if (archive) {
+          if (provider !== "codex") throw new Error("Архив действий недоступен");
+          const { generation, sourceSize, sourceHash, offset: archiveOffset } = request.archiveSource ?? {};
+          if (typeof generation !== "string" || !generation || !Number.isSafeInteger(sourceSize) || sourceSize <= 0
+            || typeof sourceHash !== "string" || !sourceHash
+            || (scope === "archive-series" && (!Number.isSafeInteger(archiveOffset) || archiveOffset < 0))) {
+            throw new Error("Некорректный источник архива действий");
+          }
+          const page = await historyReader.refresh(source, {
+            tracePage: { turnId, generation, sourceSize, sourceHash,
+              ...(scope === "archive-series" ? { offset: archiveOffset } : { groupId }) },
+          });
+          if (page?.turnId !== turnId || page.generation !== generation || page.sourceSize !== sourceSize
+            || page.sourceHash !== sourceHash) throw new Error("Группа действий недоступна");
+          if (scope === "archive-series") {
+            const actions = page.offset === archiveOffset && turnActivitySeries({ activityGroups: page.groups }).series.get(groupId);
+            if (!actions) throw new Error("Группа действий недоступна");
+            return actions;
+          }
+          const groups = page.groups?.filter(group => group.id === groupId) ?? [];
+          if (groups.length !== 1) throw new Error("Группа действий недоступна");
+          return groups[0].activities ?? [];
+        }
+        const run = runs.forTask(source);
+        const isCurrentRun = run && taskRunIsActive(run) && run.provider === provider && run.threadId === selectedThreadId
+          && (run.turnId ?? run.id) === turnId;
+        const durable = isCurrentRun ? null : await historyReader.readTurn?.({ provider, threadId: selectedThreadId, turnId });
+        const key = `${provider}:${selectedThreadId}`;
+        const cached = isCurrentRun ? null : readCachedTurn(providerHistories, key, turnId);
+        const turn = isCurrentRun ? run : durable
+          ? mergeCachedTaskHistory(cached ? [cached] : [], [durable])[0]
+          : cached ?? readCachedTurn(hydratedHistories, key, turnId);
+        if (!turn) throw new Error("Действия этого хода недоступны");
+        if (scope === "series") {
+          const actions = turnActivitySeries(turn).series.get(groupId);
+          if (!actions) throw new Error("Группа действий недоступна");
+          return actions;
+        }
+        if (scope === "turn") return turn.activities ?? [];
+        const groups = turn.activityGroups ?? [];
+        if (scope === "grouped") return groups.flatMap(group => group.activities ?? []);
+        const matches = groups.filter(group => group.id === groupId);
+        if (matches.length !== 1) throw new Error("Группа действий недоступна");
+        return matches[0].activities ?? [];
+      };
+      const activities = await measure("history-activity-read", readActivities);
+      return sync("history-activity-fit", () => fitActivityPage(
+        { provider, threadId: selectedThreadId, streamId: selectedStreamId }, request,
+        activities, historyResponseBytes(params.maxResponseBytes),
+      ));
     }
     if (params.visualization) {
       const identity = codexVisualizationIdentity({ ...params.visualization, threadId: selectedThreadId });
@@ -746,9 +975,10 @@ export function createDesktopTaskHistoryFactory({
         throw error;
       }
       const presentationStarted = performance.now();
-      const groups = tracePage.groups.map(assistantTraceAnnotationPresentation);
+      const { activityGroups: groups = [], activityTimeline } = turnActivityPreview({ activityGroups: tracePage.groups });
       traceTiming?.("trace-history-presentation", "succeeded", performance.now() - presentationStarted);
-      return { provider, threadId: selectedThreadId, tracePage: { ...tracePage, groups } };
+      return { provider, threadId: selectedThreadId,
+        tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
     }
     const history = [];
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
@@ -763,29 +993,49 @@ export function createDesktopTaskHistoryFactory({
       throw new Error("Invalid subagent recovery turn IDs");
     }
     const refreshRequested = params.refreshSource === true || repairSubagentTurnIds.length > 0;
-    const preferLocal = params.refreshSource === true && params.preferLocalHistory === true
+    // The client settles the source after the initial page paints. A retained
+    // page also sends its known version. Only those reads need the older rollout.
+    const fullHistory = completedOnly && params.before == null && !deferProviderRefresh
+      && !params.focusTurnId && !repairSubagentTurnIds.length
+      && (params.refreshSource === true || Boolean(params.knownVersion));
+    const preferLocal = (fullHistory || (params.refreshSource === true && params.preferLocalHistory === true))
       && params.before == null && !params.focusTurnId && !repairSubagentTurnIds.length
       && typeof historyReader.refresh === "function";
     const refreshKey = `${currentThreadBinding.provider}:${currentThreadBinding.threadId}`;
     const refreshBeforePage = preferLocal ? refreshes.get(refreshKey) : null;
     const refreshWasSettled = refreshBeforePage && !refreshBeforePage.operation;
-    const requestedRefreshResult = settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
+    const requestedRefreshResult = fullHistory && !refreshBeforePage?.fullHistory
+      ? null : settledRefreshResult(refreshBeforePage, params.sourceRefreshId);
     const readLocalPage = () => typeof historyReader.readPage === "function"
       ? measure("history-local-read", () => historyReader.readPage(threadBindings, {
         timing,
         before: params.before,
         limit,
+        ...(params.recoveryReadback === true ? { recoveryReadback: true } : {}),
+        ...(params.focusTurnId ? { exactFocus: true } : deferProviderRefresh ? { deferRecovery: true } : {}),
         ...CHAT_HISTORY_VISIBILITY,
+        ...(completedOnly ? { completedOnly: true } : {}),
       }))
       : null;
-    let pagedHistory = preferLocal ? await readLocalPage() : null;
-    const replyFromLocalPage = Boolean(pagedHistory?.items.length);
-    if (!replyFromLocalPage) {
-      if (refreshRequested) {
-        sourceFresh = await measure("history-provider-refresh",
-          () => scheduleRefresh(currentThreadBinding, { force: true, repairSubagentTurnIds }));
-      }
+    let pagedHistory = preferLocal || completedOnly ? await readLocalPage() : null;
+    // Import the bounded tail before deferring the older prefix. The local
+    // index can be empty or contain only previously visited turns.
+    if (preferLocal && fullHistory && !refreshBeforePage?.fullHistory) {
+      await measure("history-provider-refresh", () => scheduleRefresh(currentThreadBinding));
       pagedHistory = await readLocalPage();
+    }
+    const replyFromLocalPage = preferLocal
+      && Boolean(fullHistory || pagedHistory?.items.length || pagedHistory?.recoveryDeferred);
+    if (!replyFromLocalPage) {
+      const loadCompletedHistory = completedOnly && !pagedHistory?.items.length
+        && !deferProviderRefresh && params.before == null;
+      if (refreshRequested || loadCompletedHistory || fullHistory) {
+        sourceFresh = await measure("history-provider-refresh",
+          () => scheduleRefresh(currentThreadBinding, { force: refreshRequested, repairSubagentTurnIds, fullHistory }));
+        pagedHistory = await readLocalPage();
+      } else if (!completedOnly) {
+        pagedHistory = await readLocalPage();
+      }
     }
     if (pagedHistory) {
       await measure("history-merge-visible-turns", async () => {
@@ -811,7 +1061,7 @@ export function createDesktopTaskHistoryFactory({
       // Pagination is calculated after durable/provider/active histories are
       // merged. Limiting the durable source here makes its page look like the
       // complete history and loses the cursor for older turns.
-      const cached = await historyReader.read(threadBinding);
+      const cached = await historyReader.read(threadBinding, completedOnly ? { completedOnly: true } : undefined);
       let threadHistory = mergeCachedTaskHistory(
         readCachedHistory(providerHistories, key),
         cached.history,
@@ -822,8 +1072,9 @@ export function createDesktopTaskHistoryFactory({
       );
       threadHistory = await visibleProviderHistory(threadBinding.provider, threadHistory,
         (turn) => noteLegacyProbe(threadBinding, turn));
-      if (currentThread && !deferProviderRefresh) scheduleRefresh(threadBinding);
+      if (currentThread && !deferProviderRefresh && !replyFromLocalPage) scheduleRefresh(threadBinding);
       for (const item of threadHistory) {
+        if (completedOnly && !completedHistoryTurn(item)) continue;
         history.push(item);
         historySources.set(item, {
           key,
@@ -835,7 +1086,7 @@ export function createDesktopTaskHistoryFactory({
     const pagedBaseLength = history.length;
     const pagedBaseMessageCount = visibleTaskHistoryMessageCount(history);
     const pagedBaseIds = new Set(history.map((item) => String(item?.id ?? "").trim()));
-    const indexedRun = params.includeActive === false ? null : runs.forTask(binding);
+    const indexedRun = completedOnly || params.includeActive === false ? null : runs.forTask(binding);
     const candidateRun = indexedRun
       && taskRunIsActive(indexedRun)
       && String(indexedRun.provider ?? "") === String(binding.provider ?? "")
@@ -868,14 +1119,14 @@ export function createDesktopTaskHistoryFactory({
         attachments: running.messageAttachments ?? [],
       });
     }
-    let savedCompletion = latestMessage(binding);
+    let savedCompletion = completedOnly ? null : latestMessage(binding);
     if (savedCompletion?.turnId && historyReader.supersededAnswer?.({
       provider: binding.provider, threadId: binding.threadId, turnId: savedCompletion.turnId,
       revision: savedCompletion.terminalRevision || 1,
     })) savedCompletion = null;
     let committedOpening = false;
     const expected = params.knownFinal;
-    if (expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+    if (!completedOnly && expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
       && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
       const terminal = historyReader.committedAnswer?.(expected);
       if (terminal && terminal.terminalRevision >= expected.revision
@@ -987,9 +1238,9 @@ export function createDesktopTaskHistoryFactory({
     let focusOutsidePage = false;
     if (focusSource && focusIndex < 0 && typeof historyReader.readTurn === "function") {
       const turn = await measure("history-local-read", () => historyReader.readTurn({
-        provider, threadId: selectedThreadId, turnId: focusTurnId,
+        provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
       }));
-      if (turn?.id === focusTurnId) {
+      if (turn?.id === focusTurnId && (!completedOnly || completedHistoryTurn(turn))) {
         focusIndex = rawPage.length;
         focusOutsidePage = true;
         rawPage = [...rawPage, turn];
@@ -1013,9 +1264,10 @@ export function createDesktopTaskHistoryFactory({
         sourceFresh = requestedRefreshResult.sourceFresh;
       } else {
         let refresh = refreshes.get(refreshKey);
-        if (!refresh || (refresh === refreshBeforePage && refreshWasSettled)) {
+        if (!refresh || (fullHistory && !refresh.fullHistory) || (refresh === refreshBeforePage && refreshWasSettled)) {
           scheduleRefresh(currentThreadBinding, {
             force: true,
+            fullHistory,
             measureDeferredRefresh: (read) => measure("history-provider-refresh", read),
           });
           refresh = refreshes.get(refreshKey);
@@ -1024,6 +1276,7 @@ export function createDesktopTaskHistoryFactory({
         sourceRefreshId = `${refresh.epoch}:${refresh.generation}`;
       }
     }
+    const annotationBatches = new Map();
     const payload = sync("history-project-page", () => ({
       ...(binding.streamId ? { streamId: binding.streamId } : {}),
       // A Stream reference is authoritative.  The caller may still carry the
@@ -1035,7 +1288,9 @@ export function createDesktopTaskHistoryFactory({
       total,
       messageTotal,
       ...(sourceFresh === false ? { sourceFresh: false } : {}),
+      ...(fullHistory && sourceFresh === false && sourceRefreshId ? { recoveryDeferred: true } : {}),
       ...(sourceRefreshId ? { sourceRefreshId } : {}),
+      ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
       start,
       end,
       nextBefore: start > 0 ? start : null,
@@ -1091,6 +1346,9 @@ export function createDesktopTaskHistoryFactory({
         });
         const promptAuthor = interstreamOriginAuthor(promptOrigin)
           || String(item.promptAuthor ?? "").trim();
+        // SQLite exposes the revision on the same completed turn as completedAtRevision.
+        const terminalRevision = Number(item.terminalRevision
+          ?? (item.completed === true && item.active !== true ? item.completedAtRevision : undefined));
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1107,15 +1365,12 @@ export function createDesktopTaskHistoryFactory({
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
-          terminalRevision: Number(item.terminalRevision) || null,
+          terminalRevision: Number.isSafeInteger(terminalRevision) && terminalRevision > 0 ? terminalRevision : null,
           operationKind: String(item.operationKind ?? "user-turn"),
           ...(!item.operationKind ? { operationKindMigrationGuard: "legacy-history-user-turn" } : {}),
           startedAt: item.startedAt ?? null,
           completedAt: item.completedAt ?? null,
-          activities: Array.isArray(item.activities) ? item.activities : [],
-          ...(Array.isArray(item.activityGroups) && item.activityGroups.length
-            ? { activityGroups: item.activityGroups.map(assistantTraceAnnotationPresentation) }
-            : {}),
+          ...turnActivityPreview(item),
           messages: (() => {
             const sourceMessages = coalesceInterstreamRootAlias(
               (Array.isArray(item.messages) ? item.messages : []).map((message) => {
@@ -1256,9 +1511,17 @@ export function createDesktopTaskHistoryFactory({
               const rootStartedAt = role === "user" && messageIndex === rootUserIndex
                 ? message.startedAt ?? item.startedAt ?? null
                 : null;
+              const references = role === "agent"
+                ? normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences) : [];
+              const retainedBatches = references.length
+                ? retainedAnnotationBatches(references, { provider: itemProvider, threadId: itemThreadId, turnId: item.id },
+                  sourceMessages.slice(0, messageIndex), annotationBatches)
+                : [];
               return [{
                 itemId: String(message.itemId ?? ""),
                 ...(clientUserMessageId ? { clientUserMessageId } : {}),
+                ...(role === "user" && message.submissionId ? { submissionId: String(message.submissionId) } : {}),
+                ...(role === "user" && message.turnUserSlot ? { turnUserSlot: String(message.turnUserSlot) } : {}),
                 ...(String(message.sourceOccurrenceId ?? "").trim()
                   ? { sourceOccurrenceId: String(message.sourceOccurrenceId).trim() }
                   : {}),
@@ -1281,13 +1544,8 @@ export function createDesktopTaskHistoryFactory({
                   }
                   : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
-                  && message.responseAnnotationReferences.length
-                  ? {
-                    responseAnnotationReferences: normalizedCodexResponseAnnotationReferences(
-                      message.responseAnnotationReferences,
-                    ),
-                  }
-                  : {}),
+                  ? { responseAnnotationReferences: references } : {}),
+                ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),
                 ...(message.phase ? { phase: String(message.phase) } : {}),
                 ...(userSubmittedAt
                   ? { submittedAt: userSubmittedAt }
@@ -1318,25 +1576,25 @@ export function createDesktopTaskHistoryFactory({
       const fitOptions = {
         ownedProjection: true,
         includeTruncationProof: true,
+        reservedBytes: HISTORY_VERSION_BYTES,
         ...(deferProviderRefresh ? {
           preferCompleteTail: true,
           knownFinal: params.knownFinal ?? entry.latestFinal,
-          reservedBytes: Buffer.byteLength(',"version":""') + HISTORY_VERSION_LENGTH,
         } : {}),
       };
-      const maxBytes = Math.min(
-        Math.max(Number(params.maxResponseBytes) || 3_500_000, 64 * 1_024),
-        3_500_000,
-      );
+      const maxBytes = historyResponseBytes(params.maxResponseBytes);
       if (!focused) return responseBudget.fit(payload, { ...fitOptions, maxBytes });
       // The selected turn has a bounded share of the same transport budget.
+      const focusBytes = Math.min(256 * 1_024, Math.floor(maxBytes / 2));
       const focus = responseBudget.fit({ items: [focused] }, {
-        maxBytes: Math.min(256 * 1_024, maxBytes / 2),
+        maxBytes: Math.max(focusBytes, MIN_HISTORY_BYTES),
+        reservedBytes: Math.max(0, MIN_HISTORY_BYTES - focusBytes),
       });
       const focusPayload = { focusedItem: focus.items[0] };
       const history = responseBudget.fit(payload, {
         ...fitOptions,
-        maxBytes: maxBytes - Buffer.byteLength(JSON.stringify(focusPayload), "utf8"),
+        maxBytes,
+        reservedBytes: HISTORY_VERSION_BYTES + Buffer.byteLength(JSON.stringify(focusPayload), "utf8") - 1,
       });
       return { ...history, ...focusPayload };
     });
@@ -1345,7 +1603,10 @@ export function createDesktopTaskHistoryFactory({
       .digest("base64url")
       .slice(0, HISTORY_VERSION_LENGTH));
     // This request's refresh outcome also matters when its page bytes match.
-    const refreshOutcome = typeof sourceFresh === "boolean" ? { sourceFresh } : {};
+    const refreshOutcome = {
+      ...(typeof sourceFresh === "boolean" ? { sourceFresh } : {}),
+      ...(sourceRefreshId ? { sourceRefreshId } : {}),
+    };
     if (params.knownVersion && String(params.knownVersion) === version) {
       return {
         ...(binding.streamId ? { streamId: binding.streamId } : {}),
@@ -1353,6 +1614,7 @@ export function createDesktopTaskHistoryFactory({
         threadId: binding.threadId,
         notModified: true,
         version,
+        ...(pagedHistory?.recoveryDeferred ? { recoveryDeferred: true } : {}),
         ...refreshOutcome,
       };
     }

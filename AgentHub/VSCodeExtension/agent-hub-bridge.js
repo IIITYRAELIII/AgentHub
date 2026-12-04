@@ -3,7 +3,7 @@
 const { createHash, randomUUID } = require("node:crypto");
 const { execFile } = require("node:child_process");
 const { watch } = require("node:fs");
-const { mkdir, readFile, stat, writeFile } = require("node:fs/promises");
+const { lstat, mkdir, open, readFile, stat, writeFile } = require("node:fs/promises");
 const { homedir } = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -62,6 +62,7 @@ function webviewHttpMessages(id, response, maxChunkChars = WEBVIEW_HTTP_CHUNK_CH
     id: String(id ?? ""),
     status: Number(response?.status) || 500,
     headers: response?.headers ?? { "Content-Type": "application/json; charset=utf-8" },
+    ...(response?.bodyEncoding ? { bodyEncoding: response.bodyEncoding } : {}),
   };
   if (body.length <= maxChunkChars) {
     return [{ type: "agenthub:http-result", ...common, body }];
@@ -453,6 +454,45 @@ class AgentHubBridge {
     return target;
   }
 
+  async previewAttachment(id, maxBytes) {
+    if (!safeAttachmentId(id) || !Number.isSafeInteger(maxBytes)
+      || maxBytes < 1 || maxBytes > MAX_ATTACHMENT_BYTES) {
+      return jsonResponse({ error: "Некорректный запрос предпросмотра" }, 400);
+    }
+    const unavailable = () => jsonResponse({ error: "Файл вложения недоступен" }, 404);
+    try {
+      const target = path.join(this.attachmentDirectory(), String(id).trim());
+      const entry = await lstat(target);
+      if (!entry.isFile() || entry.size < 1) return unavailable();
+      if (entry.size > maxBytes) return jsonResponse({ error: "Файл слишком большой для предпросмотра" }, 413);
+      const handle = await open(target, "r");
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.dev !== entry.dev || info.ino !== entry.ino || info.size !== entry.size) {
+          return unavailable();
+        }
+        const bytes = Buffer.allocUnsafe(info.size);
+        for (let offset = 0; offset < bytes.length;) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (!bytesRead) return unavailable();
+          offset += bytesRead;
+        }
+        const after = await handle.stat();
+        if (after.size !== info.size || after.mtimeMs !== info.mtimeMs) return unavailable();
+        return {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream", "Content-Length": String(bytes.length) },
+          bodyEncoding: "base64",
+          body: bytes.toString("base64"),
+        };
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return unavailable();
+    }
+  }
+
   async uploadAttachment(params) {
     const match = String(params.dataUrl ?? "").match(/^data:([^;,]+);base64,(.+)$/u);
     if (!match) throw new Error("Файл имеет неподдерживаемый формат");
@@ -714,6 +754,9 @@ class AgentHubBridge {
     }
     if (requestMethod !== "GET") {
       return jsonResponse({ error: "Method Not Allowed" }, 405);
+    }
+    if (url.pathname === "/api/attachment-preview") {
+      return this.previewAttachment(url.searchParams.get("id"), Number(url.searchParams.get("maxBytes")));
     }
     if (url.pathname === "/health") {
       try {

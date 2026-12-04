@@ -29,6 +29,7 @@ import { JournalDatabase } from "../../infrastructure/persistence/journal-databa
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -52,8 +53,12 @@ const STATIC_CONTENT_TYPES = new Map([
   [".svg", "image/svg+xml; charset=utf-8"],
   [".ttf", "font/ttf"],
   [".webp", "image/webp"],
+  [".wav", "audio/wav"],
   [".woff", "font/woff"],
   [".woff2", "font/woff2"],
+]);
+const WORKSPACE_DOCUMENT_EXTENSIONS = new Set([
+  ".docx", ".pdf", ".md", ".markdown", ".html", ".htm", ".txt", ".log", ".csv", ".tsv", ".json", ".xml",
 ]);
 const WORKSPACE_IMAGE_TYPES = new Map([
   [".apng", "image/png"],
@@ -111,13 +116,15 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "runtime-health",
   "send-message",
   "open-turn",
+  "workspace-message-open",
+  "board-task-read",
   "open-task",
   "select-task",
   "cancel-run",
   "deferred-input",
   "move-stream",
 ]);
-const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn"]);
+const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
 const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
@@ -395,6 +402,7 @@ function responseHeaders(contentType, {
   telegramRuntime = true,
   styleNonce = "",
   externalImages = false,
+  localWindow = false,
 } = {}) {
   return {
     "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-store",
@@ -403,7 +411,7 @@ function responseHeaders(contentType, {
       "base-uri 'none'",
       "connect-src 'self'",
       "form-action 'none'",
-      "frame-src 'self'",
+      `frame-src 'self' blob:${localWindow ? " " + LOCAL_WINDOW_ORIGIN : ""}`,
       "frame-ancestors 'none'",
       `img-src 'self' data: blob:${externalImages ? " http: https:" : ""}`,
       "object-src 'none'",
@@ -539,7 +547,9 @@ async function sendBoundedFile(
   contentType,
   method = "GET",
   headers = {},
+  timing = null,
 ) {
+  timing?.responseBody({ responseBytes: bytes });
   response.writeHead(200, {
     ...responseHeaders(contentType),
     "Content-Length": String(bytes),
@@ -792,10 +802,14 @@ export class MiniAppServer {
     return this.#journalCache;
   }
 
-  async #journalMetadata() {
+  async #ensureJournalProjectionCurrent() {
     const projection = await this.#journalProjectionService
       ?.ensureAccountUsageProjectionCurrent();
     if (projection?.projected) this.#journalCache = null;
+  }
+
+  async #journalMetadata() {
+    await this.#ensureJournalProjectionCurrent();
     const metadata = typeof this.#journalDatabase.metadata === "function"
       ? await this.#journalDatabase.metadata()
       : null;
@@ -1312,7 +1326,7 @@ export class MiniAppServer {
       }
       return;
     }
-    if (url.pathname === "/api/local-window") {
+    if (url.pathname === "/api/local-window" || url.pathname === "/api/local-window/embed") {
       if (method !== "POST" || !loopbackRequest(request) || this.#requireTelegramAuth
           || request.headers["sec-fetch-site"] !== "same-origin"
           || !this.#localAccessSecret || !this.#openLocalWindow) {
@@ -1326,8 +1340,19 @@ export class MiniAppServer {
         return;
       }
       try {
+        let frameUrl;
+        if (url.pathname.endsWith("/embed")) {
+          const parentOrigin = request.headers.origin;
+          if (parentOrigin === URL.parse("http://" + request.headers.host)?.origin) {
+            frameUrl = localWindowFrameUrl(parentOrigin, await this.#refreshLocalAccessSecret());
+          }
+          if (!frameUrl) {
+            json(response, 403, { error: "Требуется локальная страница Hub." }, method);
+            return;
+          }
+        }
         await this.#openLocalWindow();
-        json(response, 202, { ok: true }, method);
+        json(response, 202, { ok: true, ...(frameUrl ? { frameUrl } : {}) }, method);
       } catch {
         json(response, 503, { error: "Не удалось открыть панель через RuntimeHost." }, method);
       }
@@ -1410,7 +1435,9 @@ export class MiniAppServer {
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
             ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
             ...(timing && traceSelection ? { selectionTiming: timing } : {}),
-            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task") ? { historyTiming: timing } : {}),
+            ...(timing && action === "board-task-read" ? { boardTiming: timing } : {}),
+            ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task"
+              || action === "workspace-message-open") ? { historyTiming: timing } : {}),
           },
         });
         const loopback = loopbackRequest(request);
@@ -1423,9 +1450,9 @@ export class MiniAppServer {
           timing, headers: traceHeaders,
           coldHistory: action === "task-history" && params.coldHistory === true
             && (params.limit === 30 || params.limit === 2) && params.before == null
-            && params.refreshSource !== true && !params.tracePage,
+            && params.refreshSource !== true && !params.tracePage && !params.activityPage,
           interactive: (action === "task-history" && params.before == null
-            && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
+            && !params.activityPage && (!params.tracePage || (loopback && Boolean(params.tracePage.groupId))))
             || action === "open-task" || action === "open-turn" || action === "runtime-health"
             || (action === "snapshot" && params.compactSnapshot === true),
           loopback,
@@ -1543,7 +1570,10 @@ export class MiniAppServer {
       }
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      const preview = url.searchParams.get("preview") === "image";
+      const mode = url.searchParams.get("preview");
+      const imagePreview = mode === "image";
+      const documentPreview = mode === "document";
+      const preview = imagePreview || documentPreview;
       const authorizedPreview = preview && (
         authorization.source === "local-vscode-webview" || authorization.source === "trusted-device"
       );
@@ -1551,28 +1581,48 @@ export class MiniAppServer {
         json(response, 403, { error: "Локальные файлы Workspace доступны только локальному Agent Hub." }, method);
         return;
       }
+      const timing = preview ? createHttpReadTiming({
+        commandId: request.headers["x-agent-hub-trace-id"], route: "attachment-preview", response,
+        record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: { render: mode },
+      }) : null;
       try {
-        const file = await resolveWorkspaceFile(url.searchParams.get("path"));
+        const resolveFile = () => resolveWorkspaceFile(url.searchParams.get("path"));
+        const file = await (timing ? timing.measure("attachment-file-resolve", resolveFile) : resolveFile());
         const headers = { "Content-Disposition": downloadDisposition(file.name) };
         if (!preview) {
           await sendBoundedFile(response, file.target, file.bytes, file.type, method, headers);
           return;
         }
 
-        // Image documents can also be navigated to directly. Keep the image
-        // response sandboxed even when the source is an active SVG document.
+        // Preview bytes still use attachment disposition. Active formats are
+        // never returned as an executable document from the Hub origin.
         headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
         headers["Cross-Origin-Resource-Policy"] = "same-origin";
         const extension = path.extname(file.name).toLowerCase();
+        if (documentPreview) {
+          if (!WORKSPACE_DOCUMENT_EXTENSIONS.has(extension)) {
+            json(response, 415, { error: "Формат файла не поддерживается" }, method);
+            return;
+          }
+          if (file.bytes > MAX_ATTACHMENT_BYTES) {
+            json(response, 413, { error: "Файл слишком большой для предпросмотра" }, method);
+            return;
+          }
+          await sendBoundedFile(response, file.target, file.bytes, "application/octet-stream", method, headers, timing);
+          return;
+        }
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;
         if (!type.startsWith("image/")) {
           json(response, 415, { error: "Формат изображения не поддерживается" }, method);
           return;
         }
-        await sendBoundedFile(response, file.target, file.bytes, type, method, headers);
+        await sendBoundedFile(response, file.target, file.bytes, type, method, headers, timing);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
-        json(response, 404, { error: preview ? "Изображение недоступно" : String(error?.message ?? error) }, method);
+        json(response, 404, { error: imagePreview ? "Изображение недоступно"
+          : documentPreview ? "Файл недоступен" : String(error?.message ?? error) }, method);
       }
       return;
     }
@@ -1741,6 +1791,12 @@ export class MiniAppServer {
         return;
       }
       if (!await this.#authorize(request, response)) return;
+      const timing = createHttpReadTiming({
+        commandId: request.headers["x-agent-hub-trace-id"], route: "attachment-preview", response,
+        record: this.#recordCommandTrace, receivedAtMs: transportReceivedAtMs,
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+        requestMetrics: { render: "attachment" },
+      });
       if (!this.#attachmentDirectory) {
         json(response, 503, { error: "Хранилище вложений недоступно." }, method);
         return;
@@ -1755,11 +1811,15 @@ export class MiniAppServer {
             throw new Error("Миниатюра недоступна");
           }
           const thumbnail = await this.#attachmentThumbnails.create(target);
+          const thumbnailTimings = Number.isFinite(thumbnail.generationWaitMs) && Number.isFinite(thumbnail.generationMs)
+            ? { "Server-Timing": `thumbnail-queue;dur=${thumbnail.generationWaitMs.toFixed(2)}, thumbnail-generation;dur=${thumbnail.generationMs.toFixed(2)}` }
+            : {};
           if (String(request.headers["if-none-match"] ?? "") === thumbnail.etag) {
             response.writeHead(304, {
               ...responseHeaders(thumbnail.type),
               "Cache-Control": "private, max-age=31536000, immutable",
               ETag: thumbnail.etag,
+                ...thumbnailTimings,
             });
             response.end();
             return;
@@ -1769,11 +1829,12 @@ export class MiniAppServer {
               "Cache-Control": "private, max-age=31536000, immutable",
               ETag: thumbnail.etag,
               "X-Content-Type-Options": "nosniff",
+              ...thumbnailTimings,
             },
           });
           return;
         }
-        const info = await stat(target);
+        const info = await (timing ? timing.measure("attachment-file-stat", () => stat(target)) : stat(target));
         if (!info.isFile() || info.size < 1 || info.size > this.#attachmentUploadLimits.maxBytes) {
           throw new Error("Вложение отсутствует или повреждено");
         }
@@ -1781,7 +1842,7 @@ export class MiniAppServer {
           "Cache-Control": "private, max-age=300",
           "X-Content-Type-Options": "nosniff",
           ...(metadata.isImage ? {} : { "Content-Disposition": downloadDisposition(metadata.name) }),
-        });
+        }, timing);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
         json(response, 404, { error: "Вложение не найдено." }, method);
@@ -1907,6 +1968,9 @@ export class MiniAppServer {
       const timing = readTiming("health");
       const read = () => this.#health.snapshot();
       const { capabilities, startup, ...summary } = timing ? timing.sync("http-health-read", read) : read();
+      const challenge = request.headers["x-agent-hub-entry-challenge"];
+      const entryProof = challenge && summary.ready && !this.#requireTelegramAuth && loopbackRequest(request)
+        ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
       json(response, 200, {
         ok: true,
         ...summary,
@@ -1917,7 +1981,7 @@ export class MiniAppServer {
             operations: startup.operations.map(({ error: _error, ...operation }) => operation),
           },
         } : {}),
-      }, method, { timing });
+      }, method, { timing, headers: entryProof ? { "X-Agent-Hub-Entry-Proof": entryProof } : {} });
       return;
     }
     if (url.pathname === "/api/mobile/update" || url.pathname === "/api/mobile/update.apk") {
@@ -2061,6 +2125,7 @@ export class MiniAppServer {
     if (url.pathname === "/api/journal/turns") {
       if (!await this.#authorize(request, response)) return;
       try {
+        await this.#ensureJournalProjectionCurrent();
         const requestedVersion = String(url.searchParams.get("version") ?? "");
         const page = await this.#journalDatabase.turnPage({
           expectedVersion: requestedVersion,
@@ -2132,6 +2197,7 @@ export class MiniAppServer {
           telegramRuntime,
           styleNonce,
           externalImages: url.pathname === "/",
+          localWindow: url.pathname === "/" && !this.#requireTelegramAuth && loopbackRequest(request) && Boolean(this.#openLocalWindow),
           headers: frameHeaders,
         },
       );

@@ -78,8 +78,9 @@ async function openShell(page, { allThemes = false } = {}) {
 }
 
 // Настоящий путь обновления: снимок приносит новые данные потоков.
-async function publishSnapshot(page, { tick, running = true, unread = false, finalRevision = 0, streamName = "Первый", selectedIndex = 0 }) {
-  await page.evaluate(({ tick, running, unread, finalRevision, streamName, selectedIndex }) => {
+async function publishSnapshot(page, { tick, running = true, unread = false, finalRevision = 0, streamName = "Первый", otherStreamName = "Второй", selectedIndex = 0 }) {
+  await page.evaluate(({ tick, running, unread, finalRevision, streamName, otherStreamName, selectedIndex }) => {
+    const now = window.streamStatusFixtureClock ??= Date.now();
     const base = {
       status: running ? "running" : "ready",
       statusLabel: running ? "Идёт" : "Готов",
@@ -102,12 +103,12 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       workspaceId: "workspace-1",
       workspaceName: "Первый",
       streamId: `stream-${index}`,
-      streamName: index === 0 ? streamName : "Второй",
+      streamName: index === 0 ? streamName : otherStreamName,
       streamOrdinal: index + 1,
       provider: "codex",
       agentLabel: "Codex",
-      startedAt: new Date(Date.now() - 60_000).toISOString(),
-      lastActivity: new Date(Date.now() - (tick * 1000)).toISOString(),
+      startedAt: new Date(now - 60_000).toISOString(),
+      lastActivity: new Date(now - (tick * 1000)).toISOString(),
       progressStage: `Этап ${tick}`,
     })).concat([{
       ...base,
@@ -121,10 +122,10 @@ async function publishSnapshot(page, { tick, running = true, unread = false, fin
       streamOrdinal: 1,
       provider: "codex",
       agentLabel: "Codex",
-      startedAt: new Date(Date.now() - 60_000).toISOString(),
-      lastActivity: new Date(Date.now() - (tick * 1000)).toISOString(),
+      startedAt: new Date(now - 60_000).toISOString(),
+      lastActivity: new Date(now - (tick * 1000)).toISOString(),
     }]));
-  }, { tick, running, unread, finalRevision, streamName, selectedIndex });
+  }, { tick, running, unread, finalRevision, streamName, otherStreamName, selectedIndex });
 }
 
 // Метка ставится один раз и переживает обновление только вместе с самим узлом.
@@ -176,6 +177,7 @@ test("активная полоса переживает обновления с
   const nodes = { card: WORKSPACE_CARD, tab: STREAM_TAB };
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.clock.setFixedTime(new Date("2026-12-03T19:00:00Z"));
     await openShell(page);
     await publishSnapshot(page, { tick: 0 });
     await page.waitForSelector(STREAM_TAB);
@@ -188,6 +190,18 @@ test("активная полоса переживает обновления с
     assert.ok(Number.isInteger(before.cardTime), "у карточки Workspace нет анимации состояния");
     assert.ok(Number.isInteger(before.layerTime), "у слоя статуса вкладки нет анимации состояния");
 
+    await page.evaluate((tab) => {
+      document.querySelector(tab + " .stream-tab-title").sameProjectionProbe = true;
+      document.querySelector("[data-stream-tabs-track]").sameProjectionProbe = true;
+    }, STREAM_TAB);
+    await publishSnapshot(page, { tick: 0, otherStreamName: "Изменился сосед" });
+    assert.equal(await page.locator('.stream-tab[data-stream-tab-id="stream-1"] .stream-tab-title').textContent(), "Изменился сосед");
+    assert.equal(await page.locator(STREAM_TAB + " .stream-tab-title").evaluate(
+      (title) => title.sameProjectionProbe === true,
+    ), true, "an unchanged tab should keep its rendered content");
+    assert.equal(await page.locator("[data-stream-tabs-track]").evaluate(
+      track => track.sameProjectionProbe === true,
+    ), true, "a changed tab must not detach the rest of the track");
     // Несколько обновлений подряд, как при обычном опросе снимка.
     let last = before;
     for (let tick = 1; tick <= 4; tick += 1) {
@@ -320,16 +334,16 @@ const STATUS_SURFACES = [
 async function motionState(page) {
   return page.evaluate((selectors) => selectors.map((selector) => {
     const node = document.querySelector(selector);
-    const target = node?.querySelector(".stream-effect-layer") ?? node;
-    const animation = target?.getAnimations({ subtree: true })
+    const animation = node?.getAnimations({ subtree: true })
       .find((item) => item.animationName?.startsWith("stream-"));
-    const style = animation?.effect?.target ? getComputedStyle(animation.effect.target) : null;
+    const effect = animation?.effect;
+    const style = effect?.target ? getComputedStyle(effect.target, effect.pseudoElement) : null;
     return {
       selector,
       kept: window.statusSurfaceNodes?.get(selector) === node,
       time: animation ? Number(animation.currentTime) : null,
       playState: animation?.playState ?? null,
-      transform: style?.strokeDashoffset ?? null,
+      transform: (effect?.pseudoElement ? style?.transform : style?.strokeDashoffset) ?? null,
       opacity: style?.opacity ?? null,
       running: node?.hasAttribute("data-running") ?? false,
       unread: (node?.hasAttribute("data-unread") || node?.hasAttribute("data-answer-ready")) ?? false,
@@ -347,8 +361,7 @@ async function rememberStatusSurfaces(page) {
 async function waitForMotionProgress(page, before, delta = 100) {
   await page.waitForFunction(({ selectors, before, delta }) => selectors.every((selector, index) => {
     const node = document.querySelector(selector);
-    const target = node?.querySelector(".stream-effect-layer") ?? node;
-    const animation = target?.getAnimations({ subtree: true })
+    const animation = node?.getAnimations({ subtree: true })
       .find((item) => item.animationName?.startsWith("stream-"));
     return animation && Number(animation.currentTime) > before[index].time + delta;
   }), { selectors: STATUS_SURFACES, before, delta }, { timeout: 5000 });
@@ -443,7 +456,8 @@ test("общий механизм движения работает во все�
       await publishSnapshot(page, { tick: tick++ });
       const reattached = await motionState(page);
       for (let index = 0; index < reattached.length; index += 1) {
-        assert.ok(reattached[index].time >= before[index].time,
+        // Seeking to the saved phase can round currentTime at sub-microsecond precision.
+        assert.ok(reattached[index].time >= before[index].time - 0.001,
           `${theme.id}/${reattached[index].selector}: время сброшено (${before[index].time} -> ${reattached[index].time})`);
       }
       await waitForMotionProgress(page, before);
@@ -477,7 +491,7 @@ test("эффекты, смена Stream и возврат к диалогам с
         const reattached = await motionState(page);
         if (effect === "dynamic") {
           for (let index = 0; index < reattached.length; index += 1) {
-            assert.ok(reattached[index].time >= before[index].time,
+            assert.ok(reattached[index].time >= before[index].time - 0.001,
               `${theme}/${effect}: время сброшено при смене Stream`);
           }
           await waitForMotionProgress(page, before, 80);

@@ -5,8 +5,19 @@
 The Windows installation has an independent RuntimeHost entry for emergency
 control. The installed panel release remains pinned separately from the selected
 server release so a failed or older branch cannot remove access to the panel.
-The browser's Server tab opens the independent panel in a named browser tab.
-Starting its Windows owner from Hub requires an authenticated local session.
+An installed package can advance the pin to a verified newer panel capability.
+Branch launch transfers the panel after the exact launch receipt reaches Ready.
+The transfer leaves the Ready Hub and its turn admission unchanged.
+For a branch launch after turns, the panel uses the selected runtime's
+admission scope when a Windows alias and the physical installation path differ.
+The scope is read over authenticated Desktop IPC and must resolve to the same
+installation and data directory. Refusal diagnostics keep the original
+operation ID and bounded cause codes in the existing receipts and trace.
+The browser's Server tab embeds the independent panel in a collapsed section.
+An authenticated local session grants an expiring embed URL scoped to its exact
+parent origin. The local browser entry opens Hub only when the running local
+instance proves readiness, and otherwise opens the full independent panel
+without changing the Hub runtime. See ADR-HUB-643.
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.
@@ -30,12 +41,19 @@ does not validate the candidate for publication. A selected branch is recorded i
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
 
+The standalone and embedded panel render the same two control groups: Hub
+management and branch launch. Feedback and reconciliation for those actions
+remain in the corresponding group. See ADR-HUB-643-two-control-groups.
+The desktop-width groups share the height of the taller group. Embedded sizing
+tracks content changes from the signed frame, and the narrow layout stacks the
+groups without hiding their controls.
+
 ## Manual lock recovery (ADR-HUB-599)
 
-The local emergency panel reads lock evidence independently of the server.
+The authenticated local lock API reads evidence independently of the server.
 An unavailable Desktop IPC connection makes live state unknown. Durable task
 rows and on-disk lease observations remain available through their own readers.
-The panel uses its existing loopback Origin and session token, then uses
+The API uses the existing loopback Origin and session token, then uses
 authenticated Desktop IPC for actions that belong to a live Hub.
 
 Manual retirement of an interprocess lock requires the observed native file
@@ -280,10 +298,11 @@ effects remain under their original owners.
 The released runtime can use its three retained owners with an exact known v4
 registry that contains additional historical owners (ADR-HUB-425).
 The retained registry and historical child receipts stay in their existing
-store. The first background pass reserves already pending historical receipts
-for addressed reconciliation, and the retained receipts do not consume the
-background admission budget. Fresh eligible artifacts use the normal preview,
-intent, lease, and reconciliation. Unrecognized registry shapes still defer.
+store. The first background or approved pass reserves already pending historical
+receipts for addressed reconciliation before it can admit a fresh intent. The
+retained receipts do not consume the background admission budget. Fresh eligible
+artifacts use the normal preview, intent, lease, and reconciliation. Unrecognized
+registry shapes still defer.
 
 A Task-native transport with an absent adjacent capture checkout may use the
 same bundle owner if the Task is closed and its original native integration and
@@ -315,10 +334,15 @@ cooperative admission budget. Restart recovers that child through the existing
 store; release drift requires a new preview on that SAME unadmitted identity.
 An admitted or uncertain effect still follows original-owner reconciliation.
 A lost reply remains with the SAME original child and is reconciled, never replayed as a
-new delete. Unknown resources do not starve every other owner. A manual restart
-checks the current storage-retention pass before entering cutover. If a pass is
-still active, the original restart settles as a pre-cutover failure, input stays
-open, and the pass keeps its lease and original intent. The restart trace
+new delete. Reconciliation rotates pending originals while fresh eligible
+artifacts can use the same pass's remaining time and units, including artifacts
+from the same owner. Before creating a child, admission checks the existing
+parent metadata byte budget and reserves room for progress. If no space remains,
+the discovery cursor stays on the same candidate until reconciliation frees space.
+
+A manual restart checks the current storage-retention pass before entering
+cutover. If a pass is still active, the original restart settles as a pre-cutover
+failure, input stays open, and the pass keeps its lease and original intent. The restart trace
 identifies the phase that was in progress without recording its binding or paths.
 Once cutover starts, storage retention cannot start another pass. Shutdown stops
 new admission and drains the actual effect before closing stores or releasing the
@@ -447,6 +471,24 @@ Task and Git owners validate the evidence and persist recovery before removing
 the guard. A missing or damaged receipt cannot be replaced with PID absence.
 A generation without Job evidence keeps the existing after-guard boot-proof
 route. See ADR-HUB-524.
+
+A guard carrying the named Windows Job protocol can also be recovered when
+admission or completion records are unavailable. The exact Git owner fences
+the original launch permit and verifies through the kernel that the named Job
+is absent or drained before removing its guard. This proves that the original
+invocation can no longer write. Git effects and the original operation's
+outcome still come from the original owner and its durable journal. The
+stopped-runtime local panel can address a repository guard without a Task
+using its repository, scope, guard ID, original operation ID when present,
+and selected record. Rechecking the same recovery preserves a later guard.
+For an older anonymous Job with matching launch and admission records, recovery
+can ask the original helper to stop that Job under the same exact owner lease.
+It releases the guard only after matching completion arrives. The stop request
+itself does not prove retirement or the original Git result.
+For a selected historical repository guard without a Task, the stopped panel
+can also verify that Windows already booted after the guard was created. It
+binds that proof to the selected record and leaves the guard in place if Windows
+cannot attest to a later boot.
 
 ## Identity and owner
 
@@ -817,6 +859,13 @@ lock or start any runtime.
 
 ### Update backup retention (ADR-HUB-383)
 
+For new copy-free installer originals, the stopped release tree is published by
+same-volume rename of the verified ZIP extraction. The selected installer and
+Desktop handoff keep shared data and configuration in place and use the exact
+retained previous runtime for rollback. The backup provisions below apply to
+historical originals whose admitted protocol included a backup. See
+ADR-HUB-471-single-tree-installation.
+
 ADR-HUB-471 extends this SAME owner to autonomousInstaller/autonomousBackup.
 Autonomous and package backups share the existing five slots. Authenticated
 previous-ready rollback without unresolved retirement permits disposed-artifact
@@ -842,7 +891,7 @@ uses bounded read-only pages of canonical restart originals, never a disk scan.
 Only exact packageHandoff binding and packageBackup inventory authorize a copy;
 update originals themselves remain immutable. Failed, active, UNKNOWN, missing,
 changed, linked or otherwise unproven copies retain their recovery evidence.
-Protected copies consume the five slots; if they prevent convergence, cached
+Protected copies still present consume the five slots; if they prevent convergence, cached
 health reports the actual known count, protected/unverified count and limitMet=false.
 Unregistered legacy/offline directories are outside this inventory and never adopted.
 
@@ -854,14 +903,26 @@ Only the admitted backup tree may be traversed. Runtime data, WIP, packages,
 source checkouts and sibling scratch files are never cleanup candidates.
 
 Policy v4 adds the update-backup owner first while preserving the exact prior
-v1/v2/v3 owner identities and pending children. Existing readiness, busy, stopping,
-lease, timer and cooperative batch limits remain. One canonical retention child
+v1/v2/v3 owner identities and pending children. Ordinary active turns permit
+automatic work by the update-backup owner: its sealed copies and disposed
+installer artifacts have their own ownership checks. Other owners and explicit
+approved passes retain their busy gate. Readiness, stopping, lease, timer and
+cooperative batch limits still apply. The normal restart admission and shutdown
+drain continue to join or refuse an in-flight pass. See
+ADR-HUB-650-active-turn-backup-retention. One canonical retention child
 stores proof, cursor and per-entry intent before each native handle-bound delete.
 Ancestor identities are checked separately from that final-entry primitive.
 Unknown deletion is never repeated: same-child absence readback under unchanged
 parents may advance; an existing/replaced entry remains UNKNOWN. Partial batches
 continue only their not-yet-admitted entries. Errors never imply a successful cap,
 and neither ancestry checks nor hashing claim an atomic filesystem snapshot.
+When the native deletion joins with a lost reply, the owner may confirm absence
+and save progress immediately. A faulted producer cannot admit the next entry
+within that scope. SQLite contention retries the original progress checkpoint
+without retrying deletion. A failed follow-up census cannot undo an already
+committed deletion receipt. The last cursor and compact receipt share one
+checkpoint. A historical final cursor may be compacted under its existing child
+only with exact proof, unchanged ancestors and confirmed absence.
 
 
 `restart-package` is an authenticated local action on the existing restart
@@ -959,11 +1020,12 @@ security context are explicit v1 bounds; other layouts/authority refuse.
 
 ### Autonomous explicitly requested recipient update (ADR-HUB-467)
 
-The common recipient entry permanently offers "Дождаться текущих ходов"
+The common recipient entry offers "Дождаться ходов, если Hub умеет ждать"
 (`--mode wait`) and "Завершить все ходы" (`--mode force`). The selected mode is
-part of the immutable request and maintenance binding through independent
-worker dispatch. There is no version-specific wrapper or implicit wait-to-force
-transition. Without an explicit CLI mode an interactive entry offers both
+part of the immutable request through independent worker dispatch. The
+maintenance binding retains both requested and effective modes when an
+unsupported predecessor requires the selected-runtime force path. Without an
+explicit CLI mode an interactive entry offers both
 buttons; cancellation and noninteractive missing choice admit no dispatch.
 
 Wait requires a live authenticated selected runtime with fenced drain. With
@@ -974,10 +1036,23 @@ admissions and commits the same original's stopping phase in one synchronous
 idle decision. An earlier admission keeps the original waiting. Admission
 after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
-queue. Protocol 1 originals keep their original fenced wait behavior so an
-older installer and a newer runtime can still interoperate. Unknown activity,
-changed identity or unavailable fenced drain refuses before native retirement,
-preserving the live old Hub. Explicit force is still a separate choice.
+queue on protocol 2. The verified published 2.1.31 build 29931213 also supports
+wait via its protocol 1 journal fence. Its waiting original closes admission
+to new turns and leaves input in the durable queue. The installer observes the
+same Ready process and original with admission closed and no active, unknown
+or pending work, then commits stopping at the observed revision before native
+retirement. A joined refusal releases that original. This predecessor path
+is defined in ADR-HUB-639. A verified calendar runtime predating the wait
+protocol, or the exact live authenticated runtime explicitly lacking the
+capability in its health response, uses the existing selected-runtime force
+path. It records why it cannot wait before native stop. Ambiguous identity,
+malformed capability and unknown activity during an admitted wait refuse before
+native retirement. Once wait is negotiated there is no escalation.
+Calendar eligibility requires a valid date. In force mode a joined refusal
+before the first native stop keeps the original process selection and settles
+only that operation by CAS. This also covers a lost reply after the retiring
+checkpoint commits. An unconfirmed settlement leaves the original for
+readback. Neither outcome enters process retirement again.
 See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation

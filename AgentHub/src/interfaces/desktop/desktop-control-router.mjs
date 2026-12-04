@@ -1,6 +1,10 @@
 import { DurableCommandReceipts, commandFingerprint } from "../../infrastructure/persistence/durable-command-receipts.mjs";
 import { SqliteDurableCommandReceipts } from "../../infrastructure/persistence/sqlite-durable-command-receipts.mjs";
 import { clientCommandBoundaryTraceSpans } from "../../application/client-command-trace.mjs";
+import {
+  expiredGitHubIssueReport, githubIssueReportExpired, githubIssueReportId, githubIssueReportInWindow, githubIssueReportRetentionMs,
+  unconfirmedGitHubIssueReport,
+} from "../../application/github-issue-feedback.mjs";
 
 const DEFAULT_MINI_APP_LIMITS = Object.freeze({
   sources: Object.freeze(["telegram-mini-app", "trusted-device", "local-mini-app"]),
@@ -19,6 +23,16 @@ const DEFAULT_DESKTOP_MAX_RESPONSE_BYTES = 3_500_000;
  * not execute local-only commands, such as rewriting server configuration.
  */
 const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
+const FEEDBACK_ACTION = "submit-bug-report";
+const FEEDBACK_RECEIPT_PREFIX = "github-issue:";
+const FEEDBACK_RECEIPTS = Object.freeze({
+  action: FEEDBACK_ACTION, maxItems: 256, retentionMs: githubIssueReportRetentionMs,
+  expiredResult: (id, now) => githubIssueReportInWindow(id.slice(FEEDBACK_RECEIPT_PREFIX.length), now)
+    ? null : expiredGitHubIssueReport(),
+  canRetireInterrupted: (id, now) => id.startsWith(FEEDBACK_RECEIPT_PREFIX)
+    && githubIssueReportExpired(id.slice(FEEDBACK_RECEIPT_PREFIX.length), now),
+});
+const REMOTE_FEEDBACK_SOURCES = new Set(["telegram-mini-app", "trusted-device"]);
 const RECEIPT_SHAPE = "__agentHubControlReceiptShape";
 const SNAPSHOT_RESULT_KEYS = Object.freeze([
   "workspaceFolders",
@@ -77,6 +91,7 @@ export function createDesktopControlRouter({
   const receipts = receiptFile ? new ReceiptStore({
     ...receiptOptions,
     file: receiptFile,
+    retainedAction: durableMutations.has(FEEDBACK_ACTION) ? FEEDBACK_RECEIPTS : null,
     projectResult: projectDesktopReceiptResult,
     onTrace: ({ commandId, waitMs, lockCount, retryCount, transport, action }) => {
       commandTrace?.recordBestEffort?.({
@@ -119,6 +134,20 @@ export function createDesktopControlRouter({
   function durableFingerprintParams(params) {
     const { clientTiming: _clientTiming, clientTraceId: _clientTraceId, ...stableParams } = params;
     return stableParams;
+  }
+
+  function feedbackFingerprintParams(params, context) {
+    const source = context?.source ?? "";
+    const userId = String(context?.userId ?? "");
+    const owner = PRIVILEGED_CONTROL_SOURCES.includes(source) ? "local" : source;
+    if (owner !== "local" && (!REMOTE_FEEDBACK_SOURCES.has(source) || !userId)) {
+      throw new Error("Для отправки отчёта нужна авторизованная сессия Agent Hub.");
+    }
+    return {
+      owner, userId,
+      accountId: params.accountId, confirmed: params.confirmed,
+      title: params.title, text: params.text, attachments: params.attachments ?? [],
+    };
   }
 
   async function hydrateProjectedResult(value, context) {
@@ -203,11 +232,19 @@ export function createDesktopControlRouter({
       : invokeHandler();
     try {
       let result;
-      if (mutations.has(action)) {
+      const feedback = action === FEEDBACK_ACTION;
+      const fingerprintParams = feedback ? feedbackFingerprintParams(resolvedParams, context) : null;
+      const reportId = feedback ? githubIssueReportId(resolvedParams.reportId) : "";
+      if (feedback && (!mutations.has(action) || !receipts || !durableMutations.has(action))) {
+        throw new Error("Хранилище квитанций публикации GitHub недоступно.");
+      }
+      if (feedback && !reportId) {
+        result = { error: "Подтвердите публикацию отчёта в GitHub." };
+      } else if (mutations.has(action)) {
         const execute = () => concurrentMutations.has(action)
           ? measuredHandler()
           : serializeDesktopMutation(measuredHandler);
-        const commandId = String(context?.commandId ?? "").trim();
+        const commandId = reportId ? FEEDBACK_RECEIPT_PREFIX + reportId : String(context?.commandId ?? "").trim();
         if (!receipts || !commandId || !durableMutations.has(action)) {
           result = await mutationResultForClient(await execute(), context);
         } else {
@@ -215,7 +252,7 @@ export function createDesktopControlRouter({
           let liveResult = noLiveResult;
           const executeReceipt = () => receipts.execute({
             id: commandId,
-            fingerprint: commandFingerprint({
+            fingerprint: commandFingerprint(feedback ? { action, ...fingerprintParams } : {
               action,
               params: ["restart-package", "resume-package"].includes(action) ? resolvedParams : durableFingerprintParams(resolvedParams),
               source: context?.source ?? "",
@@ -230,9 +267,10 @@ export function createDesktopControlRouter({
               }
               return projectDesktopReceiptResult(liveResult);
             },
-            reconcile: typeof reconcileMutation === "function"
-              ? (receipt) => reconcileMutation({ action, params: resolvedParams, context, receipt })
-              : null,
+            reconcile: feedback ? () => ({ resolved: true, result: unconfirmedGitHubIssueReport() })
+              : typeof reconcileMutation === "function"
+                ? (receipt) => reconcileMutation({ action, params: resolvedParams, context, receipt })
+                : null,
             traceContext: { commandId: traceCommandId || commandId, transport: traceTransport, action },
           });
           const durableResult = action === "send-message" && commandTrace?.measureBestEffort
@@ -313,5 +351,6 @@ export function createDesktopControlRouter({
     handleDesktopControl,
     serializeDesktopMutation,
     forgetDesktopControl: (commandId) => receipts?.forget(commandId) ?? Promise.resolve(false),
+    close: () => receipts?.close?.(),
   };
 }

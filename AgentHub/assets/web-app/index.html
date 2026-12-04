@@ -56,6 +56,7 @@
   <script src="/journal-polling-policy.js" defer></script>
   <script src="/statistics-controls.js" defer></script>
   <script src="/attachments/interactions.js" defer></script>
+  <script src="/attachments/document-preview.js" defer></script>
   <script src="/file-transfer-owner.js" defer></script>
   <script src="/attachments/composer-files.js" defer></script>
   <script src="/attachments/upload.js" defer></script>
@@ -86,6 +87,7 @@
   <script src="/messages/projection.js" defer></script>
   <script src="/messages/lifecycle.js" defer></script>
   <script src="/messages/read-marker.js" defer></script>
+  <script src="/answer-notifications.js" defer></script>
   <script src="/messages/send-transaction.js" defer></script>
   <script src="/background-http-scheduler.js" defer></script>
   <script src="/hub-client.js" defer></script>
@@ -275,16 +277,6 @@
                 stroke-linecap="round" stroke-width="16"></line>
             </svg>
           </button>
-          <button type="button" class="icon-button workspace-archive-open" data-action="workspace-archive-open"
-            title="Архив удалённых Workspace" aria-label="Архив удалённых Workspace" hidden>
-            <svg data-phosphor-icon="archive-tray" viewBox="0 0 256 256" aria-hidden="true">
-              <rect x="24" y="56" width="208" height="40" rx="8" fill="none" stroke="currentColor"
-                stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></rect>
-              <path d="M208 96v104a8 8 0 0 1-8 8H56a8 8 0 0 1-8-8V96M96 136h64" fill="none"
-                stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></path>
-            </svg>
-            <span class="workspace-archive-count" data-workspace-archive-count></span>
-          </button>
           <button type="button" class="icon-button task-new" data-action="workspace-new"
             title="Новый Workspace" aria-label="Новый Workspace">
             <svg data-phosphor-icon="plus" viewBox="0 0 256 256" aria-hidden="true">
@@ -307,7 +299,15 @@
         <input type="search" data-task-filter placeholder="Поиск Workspace" aria-label="Поиск Workspace"
           autocomplete="off">
       </div>
-      <ul class="task-list" data-task-list></ul>
+      <ul class="task-list" data-task-list>
+        <li data-workspace-archive-row>
+          <button type="button" class="task-workspace-item workspace-archive-open" data-action="workspace-archive-open"
+            aria-haspopup="dialog">
+            <span class="task-workspace-name">Архив</span>
+            <span class="workspace-archive-count" data-workspace-archive-count aria-hidden="true" hidden></span>
+          </button>
+        </li>
+      </ul>
       <p class="rail-empty" data-task-empty>Пока нет Workspaces. Создайте новый кнопкой «+».</p>
     </aside>
 
@@ -468,6 +468,7 @@
             </button>
           </div>
           <div class="chat-log" data-chat-log></div>
+          <div class="live-turn-layout" data-live-turn-layout hidden>
           <article class="msg msg-live" data-chat-live data-role="agent" hidden>
             <div class="msg-head">
               <span class="msg-author" data-live-author>Агент</span>
@@ -475,16 +476,13 @@
               <span class="msg-turn-duration" data-live-turn-duration title="Длительность хода"
                 aria-label="Длительность хода" hidden></span>
             </div>
-            <div class="msg-reasoning msg-stage-detail" data-live-stage-detail hidden></div>
             <div class="msg-reasoning" data-live-reasoning hidden></div>
             <div class="live-turn-trace" data-live-trace hidden></div>
-            <details class="activity-feed" data-activity-feed hidden>
-              <summary data-activity-summary>Выполненные действия</summary>
-              <div class="activity-list" data-activity-list></div>
-            </details>
             <div class="msg-body" data-live-body></div>
             <div data-live-attachments hidden></div>
+            <div class="msg-stage msg-current-action" data-live-stage-detail hidden></div>
           </article>
+          </div>
           <div class="queue" data-queue hidden aria-label="Очередь сообщений"></div>
         </div>
         <div class="chat-navigation-stack" data-chat-navigation-stack>
@@ -812,16 +810,28 @@
           <section class="workspace-task-section is-stream" data-stream-task-section>
             <header>
               <strong>Задачи потока</strong>
+              <button type="button" class="workspace-task-section-collapse"
+                data-stream-task-toggle aria-expanded="true" aria-controls="stream-task-list"
+                aria-label="Свернуть задачи потока" title="Свернуть задачи потока">
+                <svg data-phosphor-icon="caret-up" viewBox="0 0 256 256" aria-hidden="true">
+                  <polyline points="48 160 128 80 208 160" fill="none" stroke="currentColor"
+                    stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></polyline>
+                </svg>
+              </button>
             </header>
-            <div class="workspace-task-list" data-stream-task-list></div>
+            <div class="workspace-task-list" id="stream-task-list" data-stream-task-list></div>
           </section>
+          <div class="workspace-task-resizer" data-workspace-task-resizer role="separator" tabindex="0" hidden
+            aria-label="Изменить высоту списков задач" aria-orientation="horizontal"
+            aria-controls="stream-task-list workspace-task-list" aria-valuemin="0" aria-valuemax="100"
+            aria-valuenow="50"></div>
           <section class="workspace-task-section is-workspace" data-workspace-task-section>
             <header>
               <strong>Задачи Workspace</strong>
               <span class="workspace-task-section-actions">
                 <button type="button" data-workspace-task-dashboard>Все</button>
                 <button type="button" class="workspace-task-section-collapse"
-                  data-workspace-task-toggle aria-expanded="true"
+                  data-workspace-task-toggle aria-expanded="true" aria-controls="workspace-task-list"
                   aria-label="Свернуть задачи Workspace" title="Свернуть задачи Workspace">
                   <svg data-phosphor-icon="caret-up" viewBox="0 0 256 256" aria-hidden="true">
                     <polyline points="48 160 128 80 208 160" fill="none" stroke="currentColor"
@@ -830,7 +840,7 @@
                 </button>
               </span>
             </header>
-            <div class="workspace-task-list" data-workspace-task-list></div>
+            <div class="workspace-task-list" id="workspace-task-list" data-workspace-task-list></div>
           </section>
         </section>
         <div class="activity-column-resizer" data-activity-column-resizer role="separator"
@@ -1775,10 +1785,11 @@
               <span class="server-state-dot" data-server-state-dot aria-hidden="true"></span>
             </header>
             <dl class="server-facts" data-server-facts></dl>
-            <div class="server-config-actions" data-local-window-action hidden>
-              <button type="button" class="chip-button ghost">Emergency Panel</button>
-              <span role="status" aria-live="polite"></span>
-            </div>
+            <details class="server-local-window" data-local-window-action hidden>
+              <summary>Управление Agent Hub</summary>
+              <p role="status" hidden></p>
+              <iframe title="Управление Agent Hub" sandbox="allow-scripts allow-same-origin" hidden></iframe>
+            </details>
           </section>
 
           <section class="server-card" aria-labelledby="server-config-title">
@@ -2022,24 +2033,6 @@
         </div>
       </section>
       <section class="settings-section">
-        <h3 class="settings-section-title">Потоки</h3>
-        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
-          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
-            data-prompt-templates-open="global" data-settings-global-quick-messages-entry aria-haspopup="dialog">
-            <span class="setting-name">Prompt-шаблоны</span>
-            <span class="setting-value" data-settings-global-quick-messages-count>0 шаблонов</span>
-          </button>
-        </div>
-        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
-          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
-            data-composer-shortcuts-open aria-haspopup="dialog">
-            <span class="setting-name">Сочетания клавиш</span>
-            <span class="setting-value" data-composer-shortcuts-summary>Стандартные</span>
-          </button>
-        </div>
-        <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
-      </section>
-      <section class="settings-section">
         <h3 class="settings-section-title">Интерфейс</h3>
         <div class="settings-card">
           <label class="setting-row setting-field">
@@ -2074,6 +2067,144 @@
           </div>
         </div>
       </section>
+      <section class="settings-section" data-notice-section>
+        <h3 class="settings-section-title">Уведомления</h3>
+        <div class="settings-card">
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="enabled" checked>
+            <span class="switch-text">Включить уведомления</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="reply" checked>
+            <span class="switch-text">Об ответе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="question" checked>
+            <span class="switch-text">О вопросе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="interstream">
+            <span class="switch-text">О межпоточном ответе</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <div class="workspace-task-workflow-setting notice-system-setting">
+            <label class="setting-switch workspace-task-workflow-switch">
+              <input type="checkbox" data-notice-switch="system" aria-describedby="notice-system-hint" checked>
+              <span class="switch-text">Системные уведомления</span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <details class="workspace-task-workflow-help-popover">
+              <summary class="workspace-task-workflow-help" aria-label="Что такое системные уведомления" aria-describedby="notice-system-hint">?</summary>
+              <div id="notice-system-hint" class="workspace-task-workflow-tooltip" role="tooltip">Показывать уведомления о выбранных событиях на рабочем столе, даже когда вкладка Hub в фоне. В VS Code уведомления появляются в окне редактора.</div>
+            </details>
+          </div>
+          <label class="setting-row notice-volume">
+            <span class="setting-name">Громкость</span>
+            <input type="range" min="0" max="100" value="65" data-notice-volume>
+            <output data-notice-level>65%</output>
+          </label>
+          <div class="setting-row" data-answer-notification-setting hidden>
+            <span class="setting-name">Разрешение браузера</span>
+            <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
+          </div>
+          <audio data-answer-notification-sound="ocean-reply" preload="none" src="/sounds/ocean-reply.wav"></audio>
+          <audio data-answer-notification-sound="ocean-question" preload="none" src="/sounds/ocean-question.wav"></audio>
+          <audio data-answer-notification-sound="ocean-interstream" preload="none" src="/sounds/ocean-interstream.wav"></audio>
+        </div>
+      </section>
+      <section class="settings-section">
+        <h3 class="settings-section-title">Потоки</h3>
+        <div class="settings-card stream-preferences" data-stream-preferences>
+          <div class="setting-row stream-preference-row">
+            <span class="setting-name">Эффект</span>
+            <span class="stream-preference-segment" role="group" aria-label="Эффект активности и готового ответа потока">
+              <button type="button" data-stream-effect-mode="static">Статичный</button>
+              <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
+            </span>
+          </div>
+          <details class="stream-preference-group">
+            <summary>Верхняя панель</summary>
+            <div class="stream-preference-options">
+              <div class="setting-row stream-preference-row">
+                <span class="setting-name">Порядок</span>
+                <span class="stream-preference-segment" role="group" aria-label="Порядок потоков">
+                  <button type="button" data-action="stream-order-mode" data-stream-order-mode="activity">Авто</button>
+                  <button type="button" data-action="stream-order-mode" data-stream-order-mode="manual">Фикс</button>
+                </span>
+              </div>
+              <div class="setting-row stream-preference-row">
+                <span class="setting-name">Ширина</span>
+                <span class="stream-preference-segment" role="group" aria-label="Режим ширины карточек потоков">
+                  <button type="button" data-stream-width-mode="auto">Авто</button>
+                  <button type="button" data-stream-width-mode="fixed">Фикс</button>
+                </span>
+              </div>
+              <label class="stream-preference-range" data-stream-card-range hidden>
+                <output><span data-stream-card-width-value></span> px</output>
+                <input type="range" step="1" data-stream-card-width aria-label="Ширина карточек потоков">
+              </label>
+              <label class="setting-switch">
+                <input type="checkbox" role="switch" aria-label="Отступ между карточками потоков" data-stream-gap-toggle>
+                <span class="switch-text">Отступ между карточками</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+          </details>
+          <details class="stream-preference-group">
+            <summary>Правая панель</summary>
+            <div class="stream-preference-options">
+              <label class="setting-switch">
+                <input type="checkbox" role="switch" aria-label="Отображать правую панель" data-activity-rail-visibility-toggle>
+                <span class="switch-text">Показывать панель</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <div class="stream-preference-options" data-activity-rail-settings>
+                <label class="setting-row stream-preference-row">
+                  <span class="setting-name">Показывать недавние за</span>
+                  <span class="stream-preference-duration">
+                    <input type="number" min="0" max="720" step="0.5" inputmode="decimal"
+                      data-stream-recent-hours aria-label="Часы для недавних потоков">
+                    <span>ч</span>
+                  </span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" aria-label="Подробные карточки потоков" data-stream-detailed-toggle>
+                  <span class="switch-text">Подробные карточки</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch">
+                  <input type="checkbox" role="switch" data-activity-task-separate-toggle>
+                  <span class="switch-text">Переносить задачи в отдельную колонку</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="setting-switch" data-activity-task-always-separate-setting hidden>
+                  <input type="checkbox" role="switch" data-activity-task-always-separate-toggle>
+                  <span class="switch-text">Задачи всегда в отдельной колонке</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+          </details>
+        </div>
+        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
+          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
+            data-prompt-templates-open="global" data-settings-global-quick-messages-entry aria-haspopup="dialog">
+            <span class="setting-name">Prompt-шаблоны</span>
+            <span class="setting-value" data-settings-global-quick-messages-count>0 шаблонов</span>
+          </button>
+        </div>
+        <div class="quick-messages-editor prompt-template-editor-card quick-messages-settings-row">
+          <button type="button" class="quick-message-editor-header prompt-template-entry-heading"
+            data-composer-shortcuts-open aria-haspopup="dialog">
+            <span class="setting-name">Сочетания клавиш</span>
+            <span class="setting-value" data-composer-shortcuts-summary>Стандартные</span>
+          </button>
+        </div>
+        <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
+      </section>
       <section class="settings-section">
         <h3 class="settings-section-title">Обратная связь</h3>
         <div class="settings-card bug-report-card">
@@ -2088,28 +2219,29 @@
               <line x1="128" y1="104" x2="128" y2="184" stroke="currentColor"
                 stroke-linecap="round" stroke-width="16"></line>
             </svg>
-            <span>Сообщить о баге.</span>
+            <span>Сообщить о баге</span>
           </button>
-          <form class="bug-report-form" data-bug-report-form hidden>
+          <form class="bug-report-form" data-bug-report-form novalidate hidden>
+            <p class="bug-report-hint" data-bug-report-account></p>
+            <button type="button" class="chip-button ghost" data-bug-report-login hidden>Перейти к входу в GitHub</button>
+            <label class="bug-report-field">
+              <span class="setting-name">Заголовок</span>
+              <input type="text" data-bug-report-title maxlength="200" required>
+            </label>
             <label class="bug-report-field">
               <span class="setting-name">Что произошло</span>
               <textarea data-bug-report-text rows="5" maxlength="20000"
-                placeholder="Опишите проблему и как её повторить&#10;Или просто скрин, если там очевидно"></textarea>
+                placeholder="Опишите проблему и как её повторить"></textarea>
             </label>
-            <div class="bug-report-screenshots" data-bug-report-screenshots hidden></div>
-            <input type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp"
-              multiple data-bug-report-files hidden aria-hidden="true">
-            <p class="bug-report-hint">Скриншот можно вставить из буфера: Ctrl+V.</p>
+            <div class="attachments" data-bug-report-attachments hidden aria-label="Вложения отчёта"></div>
+            <input type="file" multiple data-bug-report-file-input hidden>
+            <p class="bug-report-hint" data-bug-report-attachment-hint hidden>При отправке файлы загрузятся на storage.to. Любой, у кого есть ссылка, сможет скачать их в течение 7 суток.</p>
             <div class="bug-report-actions">
-              <button type="button" class="chip-button ghost" data-bug-report-attach>
-                Добавить скриншоты
-              </button>
-              <button type="submit" class="chip-button primary" data-bug-report-submit>
-                Отправить отчёт
-              </button>
+              <button type="button" class="chip-button ghost" data-bug-report-attach>Прикрепить файл</button>
+              <button type="submit" class="chip-button primary" data-bug-report-submit disabled>Опубликовать на GitHub</button>
             </div>
-            <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite"></p>
           </form>
+          <p class="bug-report-status" data-bug-report-status role="status" aria-live="polite" tabindex="-1" hidden></p>
         </div>
       </section>
       <div class="setting-status" data-status-slot hidden></div>
@@ -2202,6 +2334,7 @@
     <div class="attachment-viewer-stage">
       <div class="attachment-viewer-loading" data-attachment-viewer-loading role="status" aria-live="polite">Загрузка…</div>
       <img data-attachment-viewer-image alt="" referrerpolicy="no-referrer" hidden>
+      <div class="attachment-viewer-document msg-body" data-attachment-viewer-document hidden></div>
     </div>
     <button type="button" class="attachment-viewer-arrow is-next" data-attachment-viewer-next
       aria-label="Следующее изображение" title="Следующее изображение">
@@ -2213,6 +2346,8 @@
     <div class="attachment-viewer-caption" data-attachment-viewer-caption hidden>
       <span data-attachment-viewer-name></span>
       <span data-attachment-viewer-counter></span>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-original hidden>Открыть файл</button>
+      <button type="button" class="attachment-viewer-file-action" data-attachment-viewer-save hidden>Скачать</button>
     </div>
   </dialog>
 

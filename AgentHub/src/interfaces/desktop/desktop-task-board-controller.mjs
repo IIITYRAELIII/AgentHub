@@ -1,3 +1,4 @@
+import { mcpArgumentsHash } from "../../domain/mcp-arguments-hash.mjs";
 import { realpath, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -41,17 +42,22 @@ export class DesktopTaskBoardController {
     };
   }
 
-  read({ id, operationRequestId, argumentsHash, archivePreviewPage } = {}) {
+  read({ id, operationRequestId, argumentsHash, archivePreviewPage } = {}, context = null) {
     if (archivePreviewPage) return { archivePreviewPage: this.hubMcpService.readDesktopArchivePreviewPage(
       { id }, operationRequestId, argumentsHash, archivePreviewPage,
     ) };
     const operation = operationRequestId
       ? this.hubMcpService.readDesktopTaskOperation({ id }, operationRequestId, argumentsHash) : null;
+    const timing = context?.boardTiming;
+    const readCard = () => timing
+      ? timing.sync("task-card-read", () => this.taskBoard.card(id)) : this.taskBoard.card(id);
     let task = null;
-    try { if (id) task = this.taskBoard.card(id); }
+    try { if (id) task = readCard(); }
     catch (error) { if (!operation?.taskOperation?.terminal) throw error; }
-    if (!operation && !task) task = this.taskBoard.card(id);
-    return { task, taskOperations: id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [],
+    if (!operation && !task) task = readCard();
+    const readOperations = () => id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [];
+    const taskOperations = timing ? timing.sync("task-card-operation-read", readOperations) : readOperations();
+    return { task, taskOperations,
       ...(operation ? { operation } : {}) };
   }
 
@@ -78,7 +84,7 @@ export class DesktopTaskBoardController {
     });
   }
 
-  async ingest(params) {
+  async ingest(params, context) {
     const attachments = Array.isArray(params.attachments) ? params.attachments : [];
     const transcription = await this.#voiceTranscript(params, attachments);
     const sourceDetails = {
@@ -86,6 +92,10 @@ export class DesktopTaskBoardController {
       ...(attachments.length ? { attachments } : {}),
       ...(transcription.failures.length ? { voiceTranscriptionFailures: transcription.failures } : {}),
     };
+    delete sourceDetails.dashboardCommandId;
+    if (context?.source === "shared-dashboard-bot" && context.commandId) {
+      sourceDetails.dashboardCommandId = context.commandId;
+    }
     const mutate = () => {
       let task;
       if (Number.isSafeInteger(params.mergeMessageId)) {
@@ -202,10 +212,18 @@ export class DesktopTaskBoardController {
   async status(params, context = {}) {
     if (!this.taskLifecycle) throw new Error("Task lifecycle service is unavailable");
     const operationId = String(params.operationId ?? context.commandId ?? "").trim();
-    const run = () => this.taskLifecycle.updateWorkflowStatus({ taskId: params.id, status: params.status, operationId });
+    const taskId = params.id;
+    const manual = params.statusMode === "manual";
+    const parameters = manual ? { status_mode: "manual" } : {};
+    const run = () => manual
+      ? this.taskLifecycle.updateManualWorkflowStatus({
+        taskId, status: params.status, operationId,
+        argumentsHash: mcpArgumentsHash({ task_id: taskId, status: params.status, request_id: operationId, ...parameters }),
+      })
+      : this.taskLifecycle.updateWorkflowStatus({ taskId, status: params.status, operationId });
     const result = this.hubMcpService
       ? await this.hubMcpService.runDesktopTaskOperation(this.taskBoard.task(params.id), operationId, params.status, run,
-        { receiptOnly: context.taskOperationReceipt === true }) : await run();
+        { receiptOnly: context.taskOperationReceipt === true, parameters }) : await run();
     if (result?.taskOperation || result?.admission?.status === "not_admitted") return result;
     return { ...await this.#boardMutationSnapshot(params), lifecycleResult: result };
   }
@@ -292,6 +310,7 @@ export class DesktopTaskBoardController {
     return {
       ...await this.snapshot({ refresh: true }),
       startedBoardTask: result.startedBoardTask,
+      ...(result.assignment ? { taskAssignment: result.assignment } : {}),
     };
   }
 }

@@ -184,10 +184,6 @@
     return Boolean(isWide) && surface !== "mobile";
   }
 
-  function streamCardSettingsWrapperNeedsReplacement(currentWrapper, renderedWrapper) {
-    return !renderedWrapper || renderedWrapper !== currentWrapper;
-  }
-
   function setTextContentIfChanged(element, value) {
     if (!element) return false;
     const nextValue = String(value);
@@ -309,7 +305,7 @@
     if (task?.running) return {
       preview: text(user) ? `Вы: ${text(user)}` : answer,
       status: currentLive && (text(live.text) || text(live.reasoning)
-        || live.activities?.length || live.activityGroups?.length) ? "Отвечает" : "Готовит ответ",
+        || live.activityCount || live.activities?.length || live.activityGroups?.length) ? "Отвечает" : "Готовит ответ",
     };
     const failed = task?.failed || task?.error || ["failed", "cancelled"].includes(task?.status);
     if (failed) return { preview: answer || "Ответ не получен",
@@ -1103,10 +1099,9 @@
       this.fixedWidth = STREAM_CARD_MIN_WIDTH;
       this.gapEnabled = false;
       this.activityRecentMinutes = DEFAULT_ACTIVITY_RECENT_MINUTES;
-      this.open = false;
       this.frame = 0;
       this.autoWidths = new Map();
-      this.wrapper = null;
+      this.wrapper = documentRef.querySelector("[data-stream-preferences]");
       this.tabsObserver = null;
       this.rootObserver = null;
       this.timeLabelObservers = [];
@@ -1127,15 +1122,7 @@
         }
       }
       if (!this.tabs) return;
-      this.onDocumentClick = (event) => {
-        const wrapper = this.tabs.querySelector("[data-stream-card-settings]");
-        if (wrapper && !wrapper.contains(event.target)) this.close(wrapper);
-      };
-      this.onDocumentKeydown = (event) => {
-        if (event.key === "Escape") this.close(this.tabs.querySelector("[data-stream-card-settings]"));
-      };
-      this.document.addEventListener("click", this.onDocumentClick);
-      this.document.addEventListener("keydown", this.onDocumentKeydown);
+      if (this.wrapper) this.bindSettings(this.wrapper);
       this.window.addEventListener("resize", (event) => {
         if (event.isTrusted) this.autoWidths.clear();
         this.schedule();
@@ -1226,156 +1213,30 @@
     }
 
     sync() {
-      const orderToggle = this.tabs.querySelector(".stream-order-toggle");
-      if (!this.isActive()) {
+      if (this.wrapper) this.update(this.wrapper);
+      const desktopCards = this.isActive();
+      if (desktopCards) {
+        this.root.dataset.streamCardSettings = "true";
+        this.tabs.dataset.streamCardWidthMode = this.widthMode;
+        this.tabs.dataset.streamCardGapMode = this.gapEnabled ? "on" : "off";
+        if (this.widthMode === STREAM_CARD_WIDTH_MODES.FIXED) {
+          this.tabs.style.setProperty("--stream-card-width", `${this.fixedWidth}px`);
+        } else {
+          this.tabs.style.removeProperty("--stream-card-width");
+        }
+        this.updateCardPresentation(desktopCards);
+        this.alignOverflow();
+      } else if (this.root.hasAttribute("data-stream-card-settings")) {
         this.root.removeAttribute("data-stream-card-settings");
-        this.tabs.querySelector("[data-stream-card-settings]")?.remove();
-        if (orderToggle) orderToggle.hidden = false;
-        this.wrapper = null;
         this.tabs.removeAttribute("data-stream-card-width-mode");
         this.tabs.removeAttribute("data-stream-card-gap-mode");
         this.tabs.style.removeProperty("--stream-card-width");
         this.tabs.style.removeProperty("--stream-overflow-shift");
-        return;
+        this.updateCardPresentation(desktopCards);
       }
-      const overflow = this.tabs.querySelector(".stream-tabs-overflow");
-      if (!overflow || !orderToggle) return;
-      this.root.dataset.streamCardSettings = "true";
-      orderToggle.hidden = true;
-      let wrapper = this.tabs.querySelector("[data-stream-card-settings]");
-      if (streamCardSettingsWrapperNeedsReplacement(this.wrapper, wrapper)) {
-        wrapper?.remove();
-        wrapper = this.createWrapper(overflow, orderToggle);
-        this.wrapper = wrapper;
-      }
-      this.update(wrapper);
-      this.alignOverflow();
     }
 
-    createWrapper(overflow, orderToggle) {
-      const wrapper = this.document.createElement("span");
-      wrapper.className = "stream-card-settings";
-      wrapper.dataset.streamCardSettings = "true";
-      wrapper.innerHTML = `
-        <button type="button" class="stream-card-settings-toggle" data-stream-card-settings-toggle
-          aria-label="Настройки потоков" aria-expanded="false" title="Настройки потоков"></button>
-        <div class="stream-card-settings-menu" data-stream-card-settings-menu role="dialog"
-          aria-label="Настройки потоков" hidden>
-          <section class="stream-card-settings-group" aria-labelledby="stream-settings-status-title">
-            <h3 class="stream-card-settings-group-title" id="stream-settings-status-title">Потоки</h3>
-            <div class="stream-card-settings-section stream-card-settings-inline-section">
-              <span class="stream-card-settings-kicker">Эффект</span>
-              <span class="settings-segmented" role="group"
-                aria-label="Эффект активности и готового ответа потока">
-                <button type="button" data-stream-effect-mode="static">Статичный</button>
-                <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
-              </span>
-            </div>
-          </section>
-          <section class="stream-card-settings-group" aria-labelledby="stream-settings-top-title">
-            <h3 class="stream-card-settings-group-title" id="stream-settings-top-title">Верхняя панель</h3>
-            <div class="stream-card-settings-section stream-card-settings-inline-section">
-              <span class="stream-card-settings-kicker">Порядок</span>
-              <span class="settings-segmented" role="group" aria-label="Порядок потоков">
-                <button type="button" data-stream-order-mode="activity" title="По последней активности">Авто</button>
-                <button type="button" data-stream-order-mode="manual">Фикс</button>
-              </span>
-            </div>
-            <div class="stream-card-settings-section stream-card-settings-inline-section">
-              <span class="stream-card-settings-kicker">Ширина</span>
-              <span class="settings-segmented" role="group" aria-label="Режим ширины карточек потоков">
-                <button type="button" data-stream-width-mode="auto" aria-pressed="true">Авто</button>
-                <button type="button" data-stream-width-mode="fixed" aria-pressed="false">Фикс</button>
-              </span>
-              <label class="stream-card-settings-range" data-stream-card-range hidden>
-                <span><span data-stream-card-width-value>${this.fixedWidth}</span> px</span>
-                <input type="range" min="${STREAM_CARD_MIN_WIDTH}" max="${STREAM_CARD_MAX_WIDTH}" step="1"
-                  value="${this.fixedWidth}" data-stream-card-width aria-label="Ширина карточек потоков">
-                <small>${STREAM_CARD_MIN_WIDTH} — ${STREAM_CARD_MAX_WIDTH} px</small>
-              </label>
-            </div>
-            <div class="stream-card-settings-section stream-card-settings-gap-section">
-              <span class="stream-card-settings-kicker">Отступ</span>
-              <button type="button" class="stream-card-gap-toggle" role="switch" aria-checked="false"
-                aria-label="Отступ между карточками потоков" data-stream-gap-toggle>
-                <span class="switch-track" aria-hidden="true"></span>
-              </button>
-            </div>
-          </section>
-          <section class="stream-card-settings-group" aria-labelledby="stream-settings-right-title">
-            <div class="stream-card-settings-group-head">
-              <h3 class="stream-card-settings-group-title" id="stream-settings-right-title">Правая панель</h3>
-              <button type="button" class="stream-card-gap-toggle stream-card-settings-switch"
-                role="switch" aria-checked="true" aria-label="Отображать правую панель" title="Отображать"
-                data-activity-rail-visibility-toggle>
-                <span class="switch-track" aria-hidden="true"></span>
-              </button>
-            </div>
-            <div class="stream-card-settings-options" data-activity-rail-settings>
-            <div class="stream-card-settings-section stream-card-settings-recent-section">
-              <span class="stream-card-settings-kicker">Показывать недавние за</span>
-              <span class="stream-card-settings-duration">
-                <label>
-                  <input type="number" min="0" max="720" step="0.5" inputmode="decimal"
-                    data-stream-recent-hours aria-label="Часы для недавних потоков">
-                  <span>ч</span>
-                </label>
-              </span>
-            </div>
-            <div class="stream-card-settings-section stream-card-settings-gap-section"
-              title="Показывать агента, модель и среду в правой панели.">
-              <span class="stream-card-settings-kicker">Подробные карточки</span>
-              <button type="button" class="stream-card-gap-toggle stream-card-settings-switch"
-                role="switch" aria-checked="false" aria-label="Подробные карточки потоков"
-                data-stream-detailed-toggle>
-                <span class="switch-track" aria-hidden="true"></span>
-              </button>
-            </div>
-            <div class="stream-card-settings-section stream-card-settings-gap-section"
-              title="Когда в одну колонку не помещаются и потоки и задачи">
-              <span class="stream-card-settings-kicker">Переносить задачи в отдельную колонку</span>
-              <button type="button" class="stream-card-gap-toggle stream-card-settings-switch"
-                role="switch" aria-checked="true" aria-label="Переносить задачи в отдельную колонку"
-                data-activity-task-separate-toggle>
-                <span class="switch-track" aria-hidden="true"></span>
-              </button>
-            </div>
-            <div class="stream-card-settings-section stream-card-settings-gap-section"
-              title="Всегда показывать задачи и потоки в двух колонках"
-              data-activity-task-always-separate-setting hidden>
-              <span class="stream-card-settings-kicker">Задачи всегда в отдельной колонке</span>
-              <button type="button" class="stream-card-gap-toggle stream-card-settings-switch"
-                role="switch" aria-checked="false" aria-label="Задачи всегда в отдельной колонке"
-                data-activity-task-always-separate-toggle>
-                <span class="switch-track" aria-hidden="true"></span>
-              </button>
-            </div>
-            </div>
-          </section>
-        </div>`;
-      const sourceIcon = this.document.querySelector(".view-settings svg");
-      if (sourceIcon) {
-        const icon = sourceIcon.cloneNode(true);
-        icon.classList.add("stream-card-settings-icon");
-        wrapper.querySelector("[data-stream-card-settings-toggle]").append(icon);
-      }
-      overflow.after(wrapper);
-      const settingsButton = wrapper.querySelector("[data-stream-card-settings-toggle]");
-      const settingsMenu = wrapper.querySelector("[data-stream-card-settings-menu]");
-      settingsMenu.hidden = !this.open;
-      settingsButton.setAttribute("aria-expanded", String(this.open));
-      settingsButton.addEventListener("click", () => {
-        this.open = settingsMenu.hidden;
-        settingsMenu.hidden = !this.open;
-        settingsButton.setAttribute("aria-expanded", String(this.open));
-        if (this.open) this.update(wrapper);
-      });
-      wrapper.querySelectorAll("[data-stream-order-mode]").forEach((button) => {
-        button.addEventListener("click", () => {
-          if (button.dataset.streamOrderMode !== this.orderMode()) orderToggle.click();
-          this.window.setTimeout(() => this.schedule(), 0);
-        });
-      });
+    bindSettings(wrapper) {
       wrapper.querySelectorAll("[data-stream-width-mode]").forEach((button) => {
         button.addEventListener("click", () => {
           const nextMode = button.dataset.streamWidthMode === STREAM_CARD_WIDTH_MODES.FIXED
@@ -1386,14 +1247,14 @@
           }
           this.widthMode = nextMode;
           this.emitSetting("streamCardWidthMode", this.widthMode);
-          this.update(wrapper);
+          this.sync();
           this.refreshOverflow();
         });
       });
       wrapper.querySelector("[data-stream-gap-toggle]").addEventListener("click", () => {
         this.gapEnabled = !this.gapEnabled;
         this.emitSetting("streamCardGapEnabled", this.gapEnabled);
-        this.update(wrapper);
+        this.sync();
         this.refreshOverflow();
       });
       const updateRecentPeriod = () => {
@@ -1405,7 +1266,7 @@
           this.legacyRecentHours.dispatchEvent(new this.window.Event("change", { bubbles: true }));
         }
         this.emitSetting("activityRecentMinutes", this.activityRecentMinutes);
-        this.update(wrapper);
+        wrapper.querySelector("[data-stream-recent-hours]").value = String(this.activityRecentMinutes / 60);
       };
       wrapper.querySelector("[data-stream-recent-hours]").addEventListener("change", updateRecentPeriod);
       wrapper.querySelector("[data-activity-rail-visibility-toggle]").addEventListener("click", () => {
@@ -1446,6 +1307,8 @@
         });
       });
       const range = wrapper.querySelector("[data-stream-card-width]");
+      range.min = String(STREAM_CARD_MIN_WIDTH);
+      range.max = String(STREAM_CARD_MAX_WIDTH);
       range.addEventListener("input", (event) => {
         this.fixedWidth = Math.min(
           STREAM_CARD_MAX_WIDTH,
@@ -1455,7 +1318,7 @@
           wrapper.querySelector("[data-stream-card-width-value]"),
           this.fixedWidth,
         );
-        this.update(wrapper);
+        this.sync();
       });
       range.addEventListener("change", () => {
         this.emitSetting("streamCardFixedWidth", this.fixedWidth);
@@ -1475,8 +1338,7 @@
       if (Object.hasOwn(value ?? {}, "activityRecentMinutes")) {
         this.activityRecentMinutes = normalizeActivityRecentMinutes(value.activityRecentMinutes);
       }
-      if (this.wrapper?.isConnected) this.update(this.wrapper);
-      else this.schedule();
+      this.schedule();
       this.refreshOverflow();
       return settings;
     }
@@ -1529,12 +1391,6 @@
       wrapper.querySelectorAll("[data-stream-order-mode]").forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.streamOrderMode === orderMode));
       });
-      this.tabs.dataset.streamCardWidthMode = this.widthMode;
-      if (this.widthMode === STREAM_CARD_WIDTH_MODES.FIXED) {
-        this.tabs.style.setProperty("--stream-card-width", `${this.fixedWidth}px`);
-      } else {
-        this.tabs.style.removeProperty("--stream-card-width");
-      }
       wrapper.querySelectorAll("[data-stream-width-mode]").forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.streamWidthMode === this.widthMode));
       });
@@ -1542,43 +1398,29 @@
       if (range) range.value = String(this.fixedWidth);
       const widthValue = wrapper.querySelector("[data-stream-card-width-value]");
       setTextContentIfChanged(widthValue, this.fixedWidth);
-      this.tabs.dataset.streamCardGapMode = this.gapEnabled ? "on" : "off";
-      wrapper.querySelector("[data-stream-gap-toggle]")
-        ?.setAttribute("aria-checked", String(this.gapEnabled));
+      wrapper.querySelector("[data-stream-gap-toggle]").checked = this.gapEnabled;
       const railVisible = this.root.dataset.activityRailVisibility !== "hidden";
-      wrapper.querySelector("[data-activity-rail-visibility-toggle]")
-        ?.setAttribute("aria-checked", String(railVisible));
-      const railSettings = wrapper.querySelector("[data-activity-rail-settings]");
-      if (railSettings) railSettings.hidden = !railVisible;
+      wrapper.querySelector("[data-activity-rail-visibility-toggle]").checked = railVisible;
+      wrapper.querySelector("[data-activity-rail-settings]").hidden = !railVisible;
       const recentHours = Math.round(this.activityRecentMinutes / 30) / 2;
       const recentHoursInput = wrapper.querySelector("[data-stream-recent-hours]");
-      if (recentHoursInput) recentHoursInput.value = String(recentHours);
-      wrapper.querySelector("[data-stream-detailed-toggle]")?.setAttribute(
-        "aria-checked",
-        String(this.root.dataset.activityStreamCards === "detailed"),
-      );
-      wrapper.querySelector("[data-activity-task-separate-toggle]")?.setAttribute(
-        "aria-checked",
-        String(this.root.hasAttribute("data-activity-tasks-auto-separate")),
-      );
-      const alwaysSeparateSetting = wrapper.querySelector("[data-activity-task-always-separate-setting]");
-      if (alwaysSeparateSetting) {
-        alwaysSeparateSetting.hidden = !this.root.hasAttribute("data-activity-tasks-auto-separate");
-      }
-      wrapper.querySelector("[data-activity-task-always-separate-toggle]")?.setAttribute(
-        "aria-checked",
-        String(this.root.hasAttribute("data-activity-tasks-always-separate")),
-      );
+      if (this.document.activeElement !== recentHoursInput) recentHoursInput.value = String(recentHours);
+      wrapper.querySelector("[data-stream-detailed-toggle]").checked = this.root.dataset.activityStreamCards === "detailed";
+      const autoSeparate = this.root.hasAttribute("data-activity-tasks-auto-separate");
+      wrapper.querySelector("[data-activity-task-separate-toggle]").checked = autoSeparate;
+      wrapper.querySelector("[data-activity-task-always-separate-setting]").hidden = !autoSeparate;
+      wrapper.querySelector("[data-activity-task-always-separate-toggle]").checked =
+        this.root.hasAttribute("data-activity-tasks-always-separate");
       const effect = normalizeStatusEffect(this.root.dataset.streamStatusEffect);
       wrapper.querySelectorAll("[data-stream-effect-mode]").forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.streamEffectMode === effect));
       });
       const rangeWrap = wrapper.querySelector("[data-stream-card-range]");
       if (rangeWrap) rangeWrap.hidden = this.widthMode !== STREAM_CARD_WIDTH_MODES.FIXED;
-      this.updateCardPresentation();
     }
 
-    updateCardPresentation() {
+    updateCardPresentation(desktopCards) {
+      if (!desktopCards) this.autoWidths.clear();
       this.tabs.querySelectorAll(".stream-tab .task-time").forEach((time) => {
         const value = compactStreamActivityValue(time.textContent);
         if (value !== time.textContent.trim()) {
@@ -1595,7 +1437,7 @@
       });
       this.tabs.querySelectorAll(".stream-tab").forEach((tab) => {
         const streamId = tab.dataset.streamTabId;
-        if (this.widthMode === STREAM_CARD_WIDTH_MODES.FIXED) {
+        if (desktopCards && this.widthMode === STREAM_CARD_WIDTH_MODES.FIXED) {
           const width = `${this.fixedWidth}px`;
           tab.style.setProperty("box-sizing", "border-box", "important");
           tab.style.setProperty("flex", `0 0 ${width}`, "important");
@@ -1627,7 +1469,7 @@
       });
       this.window.requestAnimationFrame(() => {
         this.tabs.querySelectorAll(".stream-tab").forEach((tab) => {
-          if (this.widthMode === STREAM_CARD_WIDTH_MODES.AUTO) {
+          if (desktopCards && this.widthMode === STREAM_CARD_WIDTH_MODES.AUTO) {
             const width = resolveStableStreamCardWidth(
               this.autoWidths,
               tab.dataset.streamTabId,
@@ -1681,14 +1523,6 @@
       }
     }
 
-    close(wrapper) {
-      const button = wrapper?.querySelector("[data-stream-card-settings-toggle]");
-      const menu = wrapper?.querySelector("[data-stream-card-settings-menu]");
-      if (!button || !menu) return;
-      this.open = false;
-      button.setAttribute("aria-expanded", "false");
-      menu.hidden = true;
-    }
   }
 
   let installedStreamCardSettings = null;
@@ -1734,7 +1568,6 @@
     STREAM_CARD_WIDTH_MODES,
     STREAM_VIEW_SETTINGS_CHANGE_EVENT,
     streamCardSettingsAvailable,
-    streamCardSettingsWrapperNeedsReplacement,
     setTextContentIfChanged,
     STREAM_ORDER_MODES,
     calculateOverflowShift,

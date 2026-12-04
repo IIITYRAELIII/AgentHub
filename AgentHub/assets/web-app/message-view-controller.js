@@ -5,6 +5,10 @@
   const DEFERRED_USER_MESSAGE_THRESHOLD = 4_000;
   const DEFERRED_USER_MESSAGE_PREVIEW_CHARS = 1_600;
 
+  function isFinalResponsePhase(phase) {
+    return phase === "final" || phase === "final_answer" || phase === "finalAnswer";
+  }
+
   function annotationLocatorField(target) {
     return ["clientUserMessageId", "sourceOccurrenceId", "itemId"].find(key => target?.[key]);
   }
@@ -73,6 +77,8 @@
           ? message.responseCitationPresentations
           : [],
         activities: message?.activities ?? [],
+        activityCount: message?.activityCount ?? 0,
+        activityTimeline: message?.activityTimeline,
         activityGroups: message?.activityGroups ?? [],
         attachments: message?.attachments ?? [],
         withDiff: withDiff === true,
@@ -112,6 +118,32 @@
       const matches = batches.filter(batch => batch.candidate[field] === locator[field]);
       return matches.length === 1 ? matches[0] : null;
     };
+    const explicit = (locator, index) => {
+      const id = locator?.clientUserMessageId;
+      if (!scoped || locator.unresolved || !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(id ?? "")) return null;
+      const retained = (message.responseAnnotationBatches ?? []).filter(batch =>
+        batch.index === index && batch.clientUserMessageId === id);
+      if (retained.length > 1 || retained[0]?.ambiguous) return null;
+      const matches = values.flatMap((candidate, offset) => candidate?.role === "user"
+        && candidate.provider === message.provider && candidate.threadId === message.threadId
+        && candidate.clientUserMessageId === id && (sameScope(candidate)
+          || (candidate.turnId && candidate.projectionAuthority === "canonical"))
+        ? [{ candidate, offset }] : []);
+      if (matches.length > 1 || matches[0]?.offset >= messageIndex) return null;
+      const batch = retained[0];
+      const verified = batch?.provider === message.provider && batch.threadId === message.threadId
+        && batch.turnId && batch.turnId !== message.turnId && batch.itemId && batch.annotation;
+      if (matches.length) {
+        const match = matches[0];
+        if (verified && match.candidate.turnId !== batch.turnId) return null;
+        return match.candidate.responseAnnotations?.length
+          ? { ...match, ...(verified ? { retained: batch } : {}) } : null;
+      }
+      if (!verified) return null;
+      const responseAnnotations = [];
+      responseAnnotations[index - 1] = batch.annotation;
+      return { candidate: { ...batch, responseAnnotations }, offset: -1, retained: batch };
+    };
     // Old publishers copied one target onto all references, including indices
     // that target could never contain. Repair that known shape by unique index.
     const sample = references[0].target ?? capture;
@@ -131,7 +163,7 @@
       const unique = eligible.length === 1 ? eligible[0] : null;
       let target = null;
       if (locator) {
-        const exact = addressed(locator);
+        const exact = locator.explicitBatch ? explicit(locator, index) : addressed(locator);
         if (exact && !locator.unresolved) {
           if (locator.batchScoped) target = visibleAnnotation(exact, index) ? exact : null;
           else if (legacyBlanket) target = unique;
@@ -142,7 +174,7 @@
       const annotation = getAnnotation(target, index);
       const interactive = Boolean(target && annotation);
       if (interactive) {
-        const key = `${target.offset}\u001f${index}`;
+        const key = `${messageKey(target.candidate, target.offset)}\u001f${index}`;
         if (owned.has(key)) return [];
         owned.add(key);
       }
@@ -161,6 +193,7 @@
         ...(interactive && quote !== originalQuote ? { originalQuote } : {}),
         annotation: comment,
         targetMessageKey: interactive ? messageKey(target.candidate, target.offset) : "",
+        ...(target?.retained ? { retainedAnnotation: target.retained } : {}),
         ...(interactive && source ? { source } : {}),
         interactive,
       }];
@@ -366,13 +399,27 @@
     return match ? match[1] : null;
   }
 
-  function inlineMarkdownTokens(value) {
+  function inlineMarkdownTokens(value, end = Infinity) {
     const text = String(value ?? "");
-    const pattern = /(:codex-file-citation\{[^}\n]+\}|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>\)|\[[^\]\n]+\]\([^)\n]+\))/gu;
-    return [...text.matchAll(pattern)].map((match) => ({
-      index: match.index,
-      token: match[0],
-    }));
+    // Code delimiters must be whole backtick runs of the same length.
+    const pattern = /:codex-file-citation\{[^}\n]+\}|(?<!\x60)(\x60+)(?!\x60)[^\n]*?(?<!\x60)\1(?!\x60)|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(<[^>\n]+>\)|\[[^\]\n]+\]\([^)\n]+\)/gu;
+    if (end >= text.length) {
+      return Array.from(text.matchAll(pattern), match => ({ index: match.index, token: match[0] }));
+    }
+
+    // Only try starts in the preview, but match against the original text so
+    // the cutoff cannot turn the contents of an incomplete token into markup.
+    const tokenAt = new RegExp(pattern.source, "uy");
+    const tokens = [];
+    for (const { index } of text.slice(0, end).matchAll(/[:\x60*\[]/gu)) {
+      if (index < tokenAt.lastIndex) continue;
+      tokenAt.lastIndex = index;
+      const match = tokenAt.exec(text);
+      if (!match) continue;
+      if (tokenAt.lastIndex > end) break;
+      tokens.push({ index, token: match[0] });
+    }
+    return tokens;
   }
 
   function messageDisclosurePresentation(expanded) {
@@ -394,6 +441,10 @@
           String(message?.responseAnnotationRequest ?? message?.text ?? "").trim(),
         ].filter(Boolean).join("\n")
       : String(message?.text ?? "");
+    if (message.kind === "interstream") {
+      const sourceLine = text.trimStart().split(/\r\n?|\n/u, 1)[0];
+      return { text: sourceLine.slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS).trimEnd(), sourceLine };
+    }
     if (text.length < DEFERRED_USER_MESSAGE_THRESHOLD) return null;
     const head = text.slice(0, DEFERRED_USER_MESSAGE_PREVIEW_CHARS);
     const newline = head.lastIndexOf("\n");
@@ -403,7 +454,7 @@
       0,
       boundary >= Math.floor(DEFERRED_USER_MESSAGE_PREVIEW_CHARS * 0.75) ? boundary : head.length,
     ).trimEnd();
-    return `${preview}\n…`;
+    return { text: `${preview}\n…` };
   }
 
   function createDeferredDisclosureController(details, content, renderContent) {
@@ -447,6 +498,9 @@
       },
       sync,
       update,
+      dispose() {
+        details.removeEventListener("toggle", sync);
+      },
     });
   }
 
@@ -456,7 +510,7 @@
     // dots are not prose boundaries, and its label may itself contain a hash.
     const linkLines = new Set(source.split("\n").filter((line) =>
       inlineMarkdownTokens(line).some(({ token }) => token.startsWith("["))));
-    const tokenPattern = /(runtime|коммит)\s*(?:[:—–-]\s*)?(?:`([^`\r\n]+)`|(\d{12,}-[\p{L}\p{N}_-]+|[0-9a-f]{7,40}))/giu;
+    const tokenPattern = /runtime\s*(?:[:—–-]\s*)?(?:`([^`\r\n]+)`|(\d{12,}-[\p{L}\p{N}_-]+|[0-9a-f]{7,40}))/giu;
     const rows = [];
     const kept = [];
     const segments = source.split(/(\n)/u).flatMap((line) => linkLines.has(line)
@@ -476,8 +530,8 @@
         .replace(/[ \t]+/gu, " ")
         .trim();
       matches.forEach((match, index) => rows.push({
-        label: String(match[1]).toLocaleUpperCase("ru-RU"),
-        value: String(match[2] ?? match[3] ?? "").trim(),
+        label: "RUNTIME",
+        value: String(match[1] ?? match[2] ?? "").trim(),
         note: index === matches.length - 1 ? note : "",
       }));
     }
@@ -697,7 +751,10 @@
       let node = existing.get(key);
       if (!node || String(node.dataset?.messageContentSignature ?? "") !== signature) {
         const disclosureState = captureMarkdownDetailsState(node);
+        const turnHistoryWasOpen = node?.querySelector?.("details[data-turn-history]")?.open;
         node = createNode(spec, index);
+        const turnHistory = node.querySelector?.("details[data-turn-history]");
+        if (turnHistory && turnHistoryWasOpen) turnHistory.open = true;
         restoreMarkdownDetailsState(node, disclosureState);
       } else {
         updateNode(node, spec, index);
@@ -737,6 +794,8 @@
     }
     if (!surface.contains(range.startContainer) || !surface.contains(range.endContainer)) return null;
     const selected = (node) => range.intersectsNode(node);
+    const listTags = new Set(["OL", "UL"]);
+    const partialItems = new Set();
     const ordinals = new WeakMap();
     function ordinal(item) {
       const list = item.parentElement;
@@ -751,6 +810,34 @@
       }
       return ordinals.get(item);
     }
+    function selectableElement(node) {
+      const style = document.defaultView.getComputedStyle(node);
+      return !node.hidden && style.display !== "none" && style.visibility !== "hidden" && style.userSelect !== "none";
+    }
+
+    function includesItemContent(item) {
+      if (range.comparePoint(item, 0) === 0 && range.comparePoint(item, item.childNodes.length) === 0) return true;
+      const { SHOW_ELEMENT, SHOW_TEXT, FILTER_ACCEPT, FILTER_REJECT, FILTER_SKIP } = document.defaultView.NodeFilter;
+      const content = document.createTreeWalker(item, SHOW_ELEMENT | SHOW_TEXT, (node) => {
+        if (node.nodeType === 3) return node.length ? FILTER_ACCEPT : FILTER_SKIP;
+        if (listTags.has(node.tagName) || !selectableElement(node)) return FILTER_REJECT;
+        return node.tagName === "BR" ? FILTER_ACCEPT : FILTER_SKIP;
+      });
+      let found = false;
+      for (let node = content.nextNode(); node; node = content.nextNode()) {
+        found = true;
+        if (node.nodeType === 3) {
+          if (range.comparePoint(node, 0) !== 0 || range.comparePoint(node, node.length) !== 0) return false;
+        } else {
+          const lineBreak = document.createRange();
+          lineBreak.selectNode(node);
+          if (range.comparePoint(lineBreak.startContainer, lineBreak.startOffset) !== 0
+            || range.comparePoint(lineBreak.endContainer, lineBreak.endOffset) !== 0) return false;
+        }
+      }
+      return found;
+    }
+
     let ordered = false;
     function cloneSelected(node) {
       if (!selected(node)) return null;
@@ -759,18 +846,18 @@
         const end = node === range.endContainer ? range.endOffset : node.length;
         return end > start ? document.createTextNode(node.data.slice(start, end)) : null;
       }
-      if (node.nodeType !== 1) return null;
-      const style = document.defaultView.getComputedStyle(node);
-      if (node.hidden || style.display === "none" || style.visibility === "hidden" || style.userSelect === "none") return null;
+      if (node.nodeType !== 1 || !selectableElement(node)) return null;
       const clone = node.cloneNode(false);
       for (const child of node.childNodes) {
         const part = cloneSelected(child);
         if (part) clone.append(part);
       }
       if (!clone.hasChildNodes() && node.tagName !== "BR") return null;
-      if (node.tagName === "LI" && node.parentElement?.tagName === "OL") {
-        clone.setAttribute("value", String(ordinal(node)));
-        ordered = true;
+      if (node.tagName === "LI" && listTags.has(node.parentElement?.tagName)) {
+        const numbered = node.parentElement.tagName === "OL";
+        ordered ||= numbered;
+        if (!includesItemContent(node)) partialItems.add(clone);
+        else if (numbered) clone.setAttribute("value", String(ordinal(node)));
       }
       return clone;
     }
@@ -786,12 +873,14 @@
     function plain(node, depth = 0) {
       if (node.nodeType === 3) return [{ text: node.data }];
       if (node.tagName === "BR") return [{ text: "\n" }];
-      const list = node.tagName === "OL" || node.tagName === "UL";
+      const list = listTags.has(node.tagName);
       const parts = [...node.childNodes].flatMap((child) => plain(child, depth + (list ? 1 : 0)));
       if (node.tagName === "LI") {
+        const content = trimSeparators(parts);
+        if (partialItems.has(node)) return [...content, separator("\n")];
         const marker = node.parentElement.tagName === "OL" ? `${node.value}. ` : "- ";
         return [{ text: `${"  ".repeat(Math.max(0, depth - 1))}${marker}` },
-          ...trimSeparators(parts), separator("\n")];
+          ...content, separator("\n")];
       }
       if (list) return [separator("\n"), ...parts];
       if (blocks.has(node.tagName)) return [separator("\n"), ...parts, separator("\n")];
@@ -799,7 +888,30 @@
       if (node.tagName === "TD" || node.tagName === "TH") return [...parts, separator("\t")];
       return parts;
     }
-    return { text: trimSeparators(plain(clone)).map((part) => part.text).join(""), html: clone.innerHTML };
+    const text = trimSeparators(plain(clone)).map((part) => part.text).join("");
+    // Keep list semantics only for whole items. Partial items are separate
+    // blocks in the rich clipboard; nested lists are split before their parents.
+    for (const list of new Set([...partialItems].map((item) => item.parentElement))) {
+      let segment = null;
+      for (const child of [...list.childNodes]) {
+        if (partialItems.has(child)) {
+          const fragment = document.createElement("div");
+          fragment.append(...child.childNodes);
+          list.before(fragment);
+          segment = null;
+        } else if (child.tagName === "LI") {
+          if (!segment) {
+            segment = list.cloneNode(false);
+            if (list.tagName === "OL") segment.start = child.value;
+            list.before(segment);
+          }
+          segment.append(child);
+        } else if (segment) segment.append(child);
+        else list.before(child);
+      }
+      list.remove();
+    }
+    return { text, html: clone.innerHTML };
   }
 
   globalThis.AgentHubMessageView = Object.freeze({
@@ -825,6 +937,7 @@
     messageOwnsDeferredQueue,
     messageTailPagination,
     messageTimestampLabel,
+    isFinalResponsePhase,
     normalizedResponseAnnotationReferences,
     responseAnnotationCardControl,
     responseCitationControl,

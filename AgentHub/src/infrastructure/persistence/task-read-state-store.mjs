@@ -90,6 +90,7 @@ export function taskHasUnreadAnswer(task, cursor) {
 export class TaskReadStateStore {
   #database;
   #indexRevision;
+  #dataVersion;
   #readyStatement;
   #readyWithPending;
   #answerRecord;
@@ -256,6 +257,14 @@ export class TaskReadStateStore {
 
   get revision() { return this.#revision; }
 
+  // The read connection's data version also observes legacy writers that
+  // change pending terminals without updating the ready-answer revision.
+  get projectionRevision() {
+    if (!this.#database) return null;
+    this.#dataVersion ??= this.#database.prepare("PRAGMA data_version");
+    return `${this.#revision}:${this.#dataVersion.get().data_version}`;
+  }
+
   get readyAnswerRevision() {
     if (!this.#database) return 0;
     this.#indexRevision ??= this.#database.prepare("SELECT revision FROM ready_answer_revision WHERE singleton=1");
@@ -376,6 +385,8 @@ export class TaskReadStateStore {
     this.#database?.close();
     this.#database = null;
     this.#indexRevision = null;
+    this.#dataVersion = null;
+    this.#revision += 1;
     this.#readyStatement = null;
     this.#readyWithPending = null;
     this.#answerRecord = null;

@@ -23,6 +23,7 @@ function publicTaskCard(task) {
   const sourceDetails = { ...(task.sourceDetails ?? {}) };
   const attachments = taskAttachmentDescriptors(task);
   delete sourceDetails.attachments;
+  delete sourceDetails.dashboardCommandId;
   return { ...task, sourceDetails, attachments, text: taskDisplayText(task) };
 }
 
@@ -118,7 +119,8 @@ export class TaskBoardService {
       const card = publicTaskCard(task);
       if (!compactPresentation || includeDetails) return card;
       const { rawText, correctedText, description, ...summary } = card;
-      return { ...summary, text: card.title, presentationDeferred: true };
+      return { ...summary, text: card.title, presentationDeferred: true,
+        ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
     });
   }
 
@@ -311,6 +313,16 @@ export class TaskBoardService {
     return this.#withEvent(this.store.complete(id), "task.completed");
   }
 
+  commitRetainedArchive({ id, ...payload } = {}) {
+    return this.store.commitRetainedArchive(id, payload);
+  }
+
+  assignmentOutcome(operationId) { return this.store.assignmentOutcome(operationId); }
+
+  reassignCard({ id, ...payload } = {}) {
+    return this.store.reassignCard(id, payload);
+  }
+
   remove({ id } = {}) {
     return this.#resolved(this.store.remove(id), (removed) => {
       if (!removed) throw new Error("Задача не найдена");
@@ -342,9 +354,10 @@ export class TaskBoardService {
   claim({
     id, workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
+    expectedRevision = null,
   } = {}) {
     const result = this.store.claim(id, {
-      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission,
+      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission, expectedRevision,
     });
     return this.#resolved(result, (task) => {
       const event = this.#event("task.claimed", task, { provider, threadId, turnId, operationId, operationKind });
@@ -419,6 +432,14 @@ export class TaskBoardService {
   failLifecycleTransition(operationId, error) {
     requiredMethod(this.store, "failLifecycleTransition");
     return this.store.failLifecycleTransition(operationId, error);
+  }
+
+  commitManualWorkflowStatus(payload) {
+    return this.#resolved(this.store.commitManualWorkflowStatus(payload), ({ task, replayed }) => {
+      if (replayed) return task;
+      const event = this.#event("task.workflow-status.updated", task, { workflowStatus: task.workflowStatus });
+      return event && typeof event.then === "function" ? event.then(() => task) : task;
+    });
   }
 
   commitWorkflowTransition(payload = {}) {
@@ -635,12 +656,16 @@ export class TaskBoardService {
         text: task.rawText,
         workspaces,
         inputKind: task.sourceDetails?.bundleId ? "telegram-forward-bundle" : "plain",
+        ...(task.sourceDetails?.dashboardCommandId ? { commandId: task.sourceDetails.dashboardCommandId } : {}),
       });
       const confidence = Math.max(0, Math.min(1, Number(result?.confidence) || 0));
-      const suggestedWorkspace = workspaces.find((workspace) => workspace.id === result?.workspaceId) ?? null;
+      const suggestedWorkspace = workspaces.some((workspace) => workspace.id === result?.workspaceId)
+        ? this.workspaceCatalog.workspace(result.workspaceId)
+        : null;
       const wantsNotes = result?.category === "note";
       const autoPlace = confidence >= this.autoPlaceConfidence && (wantsNotes || suggestedWorkspace);
       await this.store.applyTriage(id, {
+        expectedRawText: task.rawText,
         title: result?.title,
         description: result?.description,
         correctedText: result?.correctedText || task.rawText,
@@ -653,7 +678,7 @@ export class TaskBoardService {
         autoPlace,
       });
     } catch (error) {
-      await this.store.markTriageFailed(id, error);
+      await this.store.markTriageFailed(id, error, { expectedRawText: task.rawText });
       throw error;
     }
   }

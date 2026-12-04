@@ -42,6 +42,7 @@
 
   function taskCleanupConfirmationText(confirmation = {}) {
     const preview = confirmation.preview ?? {};
+    if (preview.retainedWithoutCleanup) return "Карточка будет закрыта. Статус работы, ветки, рабочие копии и история сохранятся.";
     if (preview.archive && preview.remainingArtifacts?.length) {
       return ["Останутся файлы и ветки:", ...preview.remainingArtifacts.map(item => {
         if (item.kind === "worktree_registration") return "Запись worktree: " + item.path;
@@ -451,6 +452,7 @@
     const status = taskWorkflowStatus(task);
     const statusChanged = !pending && control.value !== status;
     if (statusChanged) control.value = status;
+    if (optionsChanged || statusChanged) control.__themedSelect?.render();
     return { optionsChanged, statusChanged };
   }
 
@@ -483,10 +485,10 @@
     ));
   }
 
-  function workspaceTaskSectionsForPanel(tasks, workspaceId, streamId) {
+  function workspaceTaskSectionsForPanel(tasks, workspaceId, streamId, { streamCollapsed = false } = {}) {
     const workspaceTasks = workspaceTasksForPanel(tasks, workspaceId);
     const normalizedStreamId = String(streamId ?? "").trim();
-    if (!normalizedStreamId) {
+    if (!normalizedStreamId || streamCollapsed) {
       return Object.freeze({
         streamTasks: [],
         workspaceTasks,
@@ -590,11 +592,15 @@
   }
 
   function taskStartActionLabels(task) {
-    const reassigning = task?.status === "started";
+    const reassigning = taskUsesReassignment(task);
     return Object.freeze({
       eyebrow: reassigning ? "Переназначить Task" : "Начать работу",
       newStreamSubmit: reassigning ? "Создать Stream и переназначить" : "Создать Stream и начать",
     });
+  }
+
+  function taskUsesReassignment(task) {
+    return Boolean(task?.streamId) || ["started", "done"].includes(task?.status) || task?.workflowStatus === "done";
   }
 
   function taskAttachmentCountLabel(attachments) {
@@ -777,6 +783,7 @@
     root,
     pointTargetAt = (x, y) => root?.ownerDocument?.elementFromPoint?.(x, y),
     onMove,
+    mapDropTarget = (drop) => drop,
     windowTarget = window,
     threshold = 7,
     canDrop = () => true,
@@ -845,11 +852,11 @@
       const card = movableCard(hit);
       const beforeId = taskIdOf(card);
       if (beforeId && beforeId === pointer?.taskId) return null;
-      return {
+      return mapDropTarget({
         destination,
         beforeId: beforeId || null,
         dropNode: beforeId ? card : column,
-      };
+      }, { source: pointer?.source, column, card, clientY: event.clientY });
     }
 
     function updateDropTarget(event) {
@@ -1045,6 +1052,7 @@
   const statusLanguageButtons = Array.from(document.querySelectorAll?.("[data-task-status-language]") ?? []);
   const workspacePanel = document.querySelector("[data-workspace-task-panel]");
   const activityRail = workspacePanel?.closest("[data-activity-rail]");
+  const streamTaskSection = workspacePanel?.querySelector("[data-stream-task-section]");
   const streamPanelList = document.querySelector("[data-stream-task-list]");
   const workspacePanelList = document.querySelector("[data-workspace-task-list]");
   const activityTaskHeading = document.querySelector("[data-activity-task-heading]");
@@ -1146,7 +1154,7 @@
     boardScope: "all",
     taskCardModalRequested: false,
     openTaskId: null,
-    startingTaskId: null,
+    startingTask: null,
     creatingWorkspaceId: null,
     draggingColumnId: null,
     editingTaskId: null,
@@ -1480,7 +1488,7 @@
     });
   }
 
-  async function moveTask(task, destination, beforeId = null) {
+  async function moveTask(task, destination, beforeId = null, { append = false } = {}) {
     if (boardMovePromptOpen || pendingBoardMoves.has(task.id) || state.savingStatusTaskId != null) return;
     let status = null;
     if (destination.startsWith("status:")) {
@@ -1520,7 +1528,7 @@
       emit("status", { id: task.id, status });
       return;
     }
-    if (destination === destinationValue(task) && !beforeId) return;
+    if (destination === destinationValue(task) && !beforeId && !append) return;
     const params = destination.startsWith("workspace:")
       ? { bucket: "workspace", workspaceId: destination.slice(10) } : { bucket: destination };
     if (!["backlog", "notes", "workspace"].includes(params.bucket)) return;
@@ -1538,6 +1546,43 @@
       const task = state.tasks.find((item) => item.id === taskId);
       if (task && task.status !== "done") moveTask(task, destination, beforeId);
     },
+  });
+
+  let panelDragSource = null;
+
+  function panelDropTarget(source, card, clientY) {
+    const list = card?.parentElement;
+    if (!source?.isConnected || !list || source === card || source.parentElement !== list
+      || (list !== streamPanelList && list !== workspacePanelList)) return null;
+    const destination = list.dataset.boardDestination;
+    if (!destination) return null;
+    const targetId = card.dataset.boardTaskId;
+    let beforeId = targetId;
+    const bounds = clientY != null ? card.getBoundingClientRect() : null;
+    if (bounds && clientY > bounds.top + bounds.height / 2) {
+      // Resolve "after" in the full Workspace order so hidden tasks retain
+      // their relative positions too.
+      const workspaceTasks = workspaceTasksForPanel(state.tasks, state.selectedWorkspaceId);
+      const target = workspaceTasks.findIndex((task) => task.id === targetId);
+      if (target < 0) return null;
+      const next = workspaceTasks[target + 1];
+      if (next?.id === source.dataset.boardTaskId) return null;
+      beforeId = next?.id ?? null;
+    }
+    return { destination, beforeId, dropNode: card };
+  }
+
+  function movePanelTask({ taskId, destination, beforeId }) {
+    const task = state.tasks.find((item) => item.id === taskId);
+    if (task && task.status !== "done" && destination === destinationValue(task)) {
+      moveTask(task, destination, beforeId, { append: true });
+    }
+  }
+
+  const pointerPanelTaskDrag = createTaskBoardPointerDrag({
+    root: workspacePanel,
+    mapDropTarget: (_drop, { source, card, clientY }) => panelDropTarget(source, card, clientY),
+    onMove: movePanelTask,
   });
 
   function draggedColumnId(dataTransfer) {
@@ -1608,15 +1653,8 @@
   function openStart(task) {
     const workspace = workspaceById(task.workspaceId);
     if (!workspace) return;
-    state.startingTaskId = task.id;
-    const reassigning = task.status === "started";
-    const currentStream = (workspace.streams ?? []).find((stream) => stream.id === task.streamId);
-    const currentAvailability = streamAvailability(
-      currentStream,
-      state.conversations,
-      state.deferredInputs,
-    );
-    const sourceBusy = reassigning && !currentAvailability.free;
+    const reassigning = taskUsesReassignment(task);
+    state.startingTask = { id: task.id, workspaceId: workspace.id, reassign: reassigning, expectedRevision: task.revision };
     const actionLabels = taskStartActionLabels(task);
     startEyebrow.textContent = actionLabels.eyebrow;
     startSubmit.textContent = actionLabels.newStreamSubmit;
@@ -1628,8 +1666,6 @@
       startOptions.append(node("button", {
         type: "button",
         class: "task-start-stream",
-        disabled: sourceBusy ? "" : null,
-        title: sourceBusy ? "У текущего исполнителя ещё есть активный ход или очередь" : null,
         onclick: () => {
           closeStart();
           emit("start", {
@@ -1639,6 +1675,7 @@
             provider: state.provider,
             clientUserMessageId: taskLaunchMessageId(task.id),
             reassign: reassigning,
+            ...(reassigning ? { expectedRevision: task.revision } : {}),
           });
         },
       }, [
@@ -1657,21 +1694,19 @@
     }
     startNewName.value = (task.title || task.text).slice(0, 80);
     startProvider.value = state.provider;
-    startNewName.disabled = sourceBusy;
-    startProvider.disabled = sourceBusy;
-    startNewForm.querySelector("button[type='submit']").disabled = sourceBusy;
     startModal.showModal?.();
     if (!startModal.open) startModal.setAttribute("open", "");
   }
 
   function closeStart() {
-    state.startingTaskId = null;
+    state.startingTask = null;
     startModal.close?.();
     startModal.removeAttribute("open");
   }
 
   function closeTaskCard() {
     taskDetailsOpening += 1;
+    taskCardOpeningTrace = null;
     openTaskDetails.clear();
     pendingTaskDetails.clear();
     taskCardBackdrop?.remove();
@@ -1994,6 +2029,19 @@
   const openTaskDetails = new Map();
   const pendingTaskDetails = new Map();
   let taskDetailsOpening = 0;
+  let taskCardOpeningTrace = null;
+
+  function traceFirstTaskCardFrame(task) {
+    const opening = taskCardOpeningTrace;
+    if (!opening || opening.sent || !taskCardModal?.open
+      || (task.presentationDeferred && !task.descriptionPreview)) return;
+    opening.sent = true;
+    const trace = window.AgentHubCommandTrace;
+    trace.afterPaint("ui-render", "task-card-first-paint", opening.started, opening.id, {
+      render: task.presentationDeferred ? "summary" : "full",
+    }, null, () => taskCardOpeningTrace === opening && state.openTaskId === task.id
+      && taskCardModal.open && taskCardModal.getClientRects().length > 0);
+  }
 
   function requestOpenTaskDetails() {
     const task = state.tasks.find(item => item.id === state.openTaskId);
@@ -2001,7 +2049,7 @@
       || pendingTaskDetails.get(task.id)?.revision === task.detailsRevision) return;
     const request = { revision: task.detailsRevision, opening: taskDetailsOpening };
     pendingTaskDetails.set(task.id, request);
-    emit("read", { id: task.id, ...request });
+    emit("read", { id: task.id, ...request, clientTraceId: taskCardOpeningTrace?.id });
   }
 
   function renderOpenTaskCard() {
@@ -2020,7 +2068,11 @@
     const previewDescription = document.querySelector("[data-task-preview-description]");
     if (previewNumber) previewNumber.textContent = task.taskNumber || "";
     if (previewTitle) previewTitle.textContent = task.title || task.text;
-    if (previewDescription) previewDescription.textContent = task.description || "Описание пока не добавлено.";
+    if (previewDescription) {
+      previewDescription.textContent = task.presentationDeferred
+        ? task.descriptionPreview || "Загружаю описание…"
+        : task.description || "Описание пока не добавлено.";
+    }
     taskCardStatus.closest(".task-card-status-field").hidden = task.bucket === "backlog";
     syncTaskStatusControl(taskCardStatus, task, state.statusLanguage, {
       pending: state.savingStatusTaskId === task.id,
@@ -2109,11 +2161,27 @@
           expectedRevision: task.revision, requestId: crypto.randomUUID() }),
       }));
     }
-    if (task.status !== "done" && taskWorkflowStatus(task) !== "done" && task.bucket === "workspace") {
+    if (task.bucket === "workspace") {
+      if (task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
+        actions.push(node("button", {
+          type: "button", class: "board-task-primary", text: "Запустить в назначенном Stream",
+          onclick: () => {
+            closeTaskCard();
+            emit("start", {
+              id: task.id,
+              workspaceId: task.workspaceId,
+              streamId: task.streamId,
+              provider: state.provider,
+              expectedRevision: task.revision,
+              clientUserMessageId: task.startRequestId ?? `board-task:${task.id}:assigned:${task.revision}`,
+            });
+          },
+        }));
+      }
       actions.push(node("button", {
         type: "button",
         class: "board-task-primary",
-        text: task.status === "started" ? "Переназначить…" : "Начать работу",
+        text: taskUsesReassignment(task) ? "Переназначить…" : "Начать работу",
         onclick: () => { closeTaskCard(); openStart(task); },
       }));
     }
@@ -2152,11 +2220,18 @@
     ]);
     taskCardActions.replaceChildren(node("div", { class: "task-primary-actions" }, actions), lifecycle);
     syncTaskCardBackdrop();
+    traceFirstTaskCardFrame(task);
   }
 
-  function openTaskCard(task, { modal = false } = {}) {
+  function openTaskCard(task, { modal = false, sourceEvent } = {}) {
     taskCardOpener = document.activeElement?.closest?.("[data-board-task-id]") ?? null;
     taskDetailsOpening += 1;
+    const trace = window.AgentHubCommandTrace;
+    const interaction = sourceEvent && trace.interactionFor(sourceEvent);
+    taskCardOpeningTrace = {
+      id: interaction?.commandId || trace.currentId() || trace.newId(),
+      started: interaction?.started ?? trace.now(),
+    };
     // Full history belongs only to the open card, never to every card visited.
     pendingTaskDetails.clear();
     openTaskDetails.clear();
@@ -2172,6 +2247,7 @@
     setTaskCardOriginalExpanded(false);
     renderOpenTaskCard();
     syncTaskCardPlacement();
+    traceFirstTaskCardFrame(task);
     if (taskCardContent) taskCardContent.scrollTop = 0;
     scheduleTaskCardEditorSizing();
     requestOpenTaskDetails();
@@ -2260,10 +2336,10 @@
     event.dataTransfer.setDragImage(canvas, 18, 18);
   }
 
-  function taskCard(task, { compact = false, linked = false, movable = !compact, boardRow = false } = {}) {
+  function taskCard(task, { compact = false, linked = false, movable = !compact, boardRow = false, panel = false } = {}) {
     const completed = task.status === "done";
     const pending = boardTaskPending(task.id);
-    const movableCard = movable && !completed && !pending;
+    const movableCard = (movable || panel) && !completed && !pending;
     const attachable = !linked && !completed && !pending;
     const card = node("article", {
       class: `board-task-card${task.status === "started" ? " is-started" : ""}${completed ? " is-completed" : ""}${compact ? " is-compact" : ""}`,
@@ -2279,20 +2355,24 @@
         if (boardRow && event.detail === 1) firstBoardClick = {
           card, id: task.id, x: event.clientX, y: event.clientY,
         };
-        openTaskCard(state.tasks.find((candidate) => candidate.id === task.id) ?? task);
+        openTaskCard(state.tasks.find((candidate) => candidate.id === task.id) ?? task, { sourceEvent: event });
       },
       onkeydown: (event) => {
         if (event.key !== "Enter" && event.key !== " ") return;
         event.preventDefault();
-        openTaskCard(task, { modal: boardRow && event.shiftKey });
+        openTaskCard(task, { modal: boardRow && event.shiftKey, sourceEvent: event });
       },
       ondragstart: attachable ? (event) => {
+        if (panel) panelDragSource = card;
         window.AgentHubCommandTrace.measure("ui-interaction", "task-drag-start", () => {
           TaskReferences.beginDrag(event.dataTransfer, task);
           setTaskDragImage(event, card);
         });
       } : null,
-      ondragend: attachable ? () => TaskReferences.endDrag() : null,
+      ondragend: attachable ? () => {
+        if (panelDragSource === card) panelDragSource = null;
+        TaskReferences.endDrag();
+      } : null,
     });
     if (pending) card.append(node("span", {
       class: "board-task-meta", "data-board-task-pending": "", role: "status",
@@ -2302,6 +2382,10 @@
       card.addEventListener("dragover", (event) => {
         if (hasColumnDrag(event.dataTransfer)) return;
         if (!TaskReferences.hasTransfer(event.dataTransfer)) return;
+        if (panel && !panelDropTarget(panelDragSource, card)) {
+          card.classList.remove("is-dragover");
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         card.classList.add("is-dragover");
@@ -2311,11 +2395,20 @@
         if (draggedColumnId(event.dataTransfer)) return;
         const draggedId = TaskReferences.fromTransfer(event.dataTransfer)?.taskId;
         if (!draggedId || draggedId === task.id) return;
+        card.classList.remove("is-dragover");
+        if (panel) {
+          if (panelDragSource?.dataset.boardTaskId !== draggedId) return;
+          const target = panelDropTarget(panelDragSource, card, event.clientY);
+          if (!target) return;
+          event.preventDefault();
+          event.stopPropagation();
+          movePanelTask({ ...target, taskId: draggedId });
+          return;
+        }
         const draggedTask = state.tasks.find((item) => item.id === draggedId);
         if (!draggedTask) return;
         event.preventDefault();
         event.stopPropagation();
-        card.classList.remove("is-dragover");
         const columnDestination = card.closest("[data-board-destination]")?.dataset.boardDestination;
         moveTask(draggedTask, columnDestination || destinationValue(task), task.id);
       });
@@ -2814,7 +2907,7 @@
   }
 
   const boardProjection = { rebuild: true, cards: new Map() };
-  const panelProjection = { rebuild: true, cards: new Map() };
+  const panelProjection = { rebuild: true, cards: new Map(), streamCollapsed: false };
   let panelHeadingDirty = true;
   let boardPaintGeneration = 0;
   let boardWasVisible = false;
@@ -2828,12 +2921,12 @@
     }
   }
 
-  function updateProjectedCards(container, cards, { compact = false, boardRow = false } = {}) {
+  function updateProjectedCards(container, cards, options = {}) {
     for (const task of cards.values()) {
       const previous = container.querySelector(`[data-board-task-id="${CSS.escape(task.id)}"]`);
       if (!previous) continue;
-      const replacement = taskCard(task, { compact, boardRow });
-      if (boardRow && state.openTaskId) {
+      const replacement = taskCard(task, options);
+      if (options.boardRow && state.openTaskId) {
         replacement.classList.toggle("is-selected", task.id === state.openTaskId);
         replacement.setAttribute("aria-current", String(task.id === state.openTaskId));
       }
@@ -2878,11 +2971,14 @@
     syncWorkspacePanelHeading();
     // The rail layout owns collapse independently of the panel's HTML hidden flag.
     if (workspacePanel.hidden || activityRail?.hasAttribute("data-task-column-collapsed")) return;
-    if (panelProjection.rebuild) {
-      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", renderWorkspacePanelContent);
+    const streamCollapsed = streamTaskSection?.hasAttribute("data-section-collapsed") ?? false;
+    if (panelProjection.rebuild || panelProjection.streamCollapsed !== streamCollapsed) {
+      window.AgentHubCommandTrace.measure("ui-render", "task-board-rail", () => renderWorkspacePanelContent(streamCollapsed));
+      panelProjection.streamCollapsed = streamCollapsed;
     } else if (panelProjection.cards.size) {
       window.AgentHubCommandTrace.measure("ui-render", "task-board-rail-card-update", () => {
-        updateProjectedCards(workspacePanel, panelProjection.cards, { compact: true });
+        pointerPanelTaskDrag.cancelForRerender(panelProjection.cards);
+        updateProjectedCards(workspacePanel, panelProjection.cards, { compact: true, panel: true });
       });
     }
     panelProjection.rebuild = false;
@@ -2947,9 +3043,10 @@
     })];
     const scopedTasks = singleStatusView && state.boardScope === "all"
       ? visibleTasks : selectedScopeTasks(visibleTasks);
-    const statuses = singleStatusView ? [state.statusFilter] : state.boardScope === "backlog" ? [] : state.completedOnly ? ["done"] : TASK_WORKFLOW_STATUSES.filter((status) => (
-      status !== "done" || scopedTasks.some((task) => taskWorkflowStatus(task) === "done")
-    ));
+    const statuses = singleStatusView ? [state.statusFilter] : state.boardScope === "backlog" ? []
+      : TASK_WORKFLOW_STATUSES.filter(status => state.completedOnly
+        ? (status === "done" && !scopedTasks.length) || scopedTasks.some(task => taskWorkflowStatus(task) === status)
+        : status !== "done" || scopedTasks.some(task => taskWorkflowStatus(task) === status));
     if (grouped) rendered.push(renderStatusMatrix(scopedTasks, statuses, emptyText));
     for (const status of state.boardView === "statuses" && !grouped ? statuses : []) {
       const presentation = taskWorkflowPresentation({ workflowStatus: status }, state.statusLanguage);
@@ -3014,6 +3111,7 @@
     if (!panelHeadingDirty) return;
     const workspace = workspaceById(state.selectedWorkspaceId);
     if (workspacePanel.hidden !== !workspace) workspacePanel.hidden = !workspace;
+    window.AgentHubActivityRailLayout.setTaskWorkspace(workspace?.id ?? null);
     if (activityTaskHeading) {
       const total = workspaceTasksForPanel(state.tasks, workspace?.id).length;
       const heading = window.AgentHubActivityRailLayout.countedActivityHeading("Задачи", total);
@@ -3022,19 +3120,25 @@
     panelHeadingDirty = false;
   }
 
-  function renderWorkspacePanelContent() {
-    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId);
-    streamPanelList.replaceChildren();
-    workspacePanelList.replaceChildren();
+  function renderWorkspacePanelContent(streamCollapsed) {
+    const sections = workspaceTaskSectionsForPanel(state.tasks, state.selectedWorkspaceId, state.selectedStreamId, {
+      streamCollapsed,
+    });
+    const destination = `workspace:${state.selectedWorkspaceId}`;
+    pointerPanelTaskDrag.cancelForRerender();
+    for (const list of [streamPanelList, workspacePanelList]) {
+      list.dataset.boardDestination = destination;
+      list.replaceChildren();
+    }
     if (!sections.streamTasks.length) {
       streamPanelList.append(node("p", { class: "workspace-task-empty", text: "Нет задач потока" }));
     } else {
-      for (const task of sections.streamTasks) streamPanelList.append(taskCard(task, { compact: true }));
+      for (const task of sections.streamTasks) streamPanelList.append(taskCard(task, { compact: true, panel: true }));
     }
     if (!sections.workspaceTasks.length) {
       workspacePanelList.append(node("p", { class: "workspace-task-empty", text: "Нет задач Workspace" }));
     } else {
-      for (const task of sections.workspaceTasks) workspacePanelList.append(taskCard(task, { compact: true }));
+      for (const task of sections.workspaceTasks) workspacePanelList.append(taskCard(task, { compact: true, panel: true }));
     }
   }
 
@@ -3144,6 +3248,7 @@
     });
     visibilityObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-view", "data-surface"] });
     if (activityRail) visibilityObserver.observe(activityRail, { attributes: true, attributeFilter: ["data-task-column-collapsed"] });
+    if (streamTaskSection) visibilityObserver.observe(streamTaskSection, { attributes: true, attributeFilter: ["data-section-collapsed"] });
   }
   taskCardModal?.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !event.defaultPrevented && taskCardIsDocked()) {
@@ -3254,7 +3359,7 @@
   });
   startNewForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const task = state.tasks.find((item) => item.id === state.startingTaskId);
+    const task = state.startingTask;
     if (!task) return;
     const streamName = startNewName.value.trim();
     if (!streamName) return;
@@ -3265,7 +3370,8 @@
       streamName,
       provider: startProvider.value,
       clientUserMessageId: taskLaunchMessageId(task.id),
-      reassign: task.status === "started",
+      reassign: task.reassign,
+      ...(task.reassign ? { expectedRevision: task.expectedRevision } : {}),
     });
   });
   document.querySelector("[data-workspace-task-dashboard]")?.addEventListener("click", () => {
@@ -3304,7 +3410,8 @@
       const started = trace?.now();
       renderOpenTaskCard();
       if (commandId) trace.afterPaint("ui-render", "task-card-details", started, commandId,
-        { count: result.task?.workLog?.length || 0 });
+        { count: result.task?.workLog?.length || 0 }, null,
+        () => taskDetailsOpening === opening && state.openTaskId === id);
     },
     showDiff({ id, generation, result, error }) {
       if (id !== state.openTaskId || generation !== diffGeneration || !taskCardDiff) return;

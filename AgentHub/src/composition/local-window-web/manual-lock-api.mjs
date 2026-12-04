@@ -1,5 +1,3 @@
-import { readFile } from "node:fs/promises";
-
 import { ManualLockControl } from "../../runtime/manual-lock-control.mjs";
 
 async function readAction(request) {
@@ -22,12 +20,6 @@ function json(response, status, value) {
 // listen(), authentication secrets, runtime restart or a second dispatch lane.
 export function createManualLockRoutes({ runtimeRoot, origin, token, control = new ManualLockControl({ runtimeRoot }) }) {
   return async (request, response) => {
-    if (request.method === "GET" && request.url === "/manual-locks.js") {
-      const source = await readFile(new URL("../../../assets/local-window/manual-locks.js", import.meta.url));
-      response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" });
-      response.end(source);
-      return true;
-    }
     if (request.url !== "/api/locks" || !["GET", "POST"].includes(request.method)) return false;
     const requestOrigin = request.headers.origin;
     if (request.headers["x-panel-token"] !== token

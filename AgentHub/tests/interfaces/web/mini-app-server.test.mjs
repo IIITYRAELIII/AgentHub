@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-test("only a protected local browser may open the Windows emergency panel after startup promotion", async () => {
+test("only a protected local browser may open or embed the Windows panel after startup promotion", async () => {
   const secret = "s".repeat(43);
   let opened = 0;
   const server = new MiniAppServer({ port: 0, localAccessSecret: secret,
@@ -30,6 +30,19 @@ test("only a protected local browser may open the Windows emergency panel after 
     assert.equal((await fetch(endpoint, { method: "POST",
       headers: { Cookie: cookie, "Sec-Fetch-Site": "same-origin" } })).status, 202);
     assert.equal(opened, 1);
+    const embed = new URL("api/local-window/embed", url);
+    const headers = { Cookie: cookie, "Sec-Fetch-Site": "same-origin", Origin: new URL(url).origin };
+    assert.equal((await fetch(embed, { method: "POST", headers: { ...headers, Cookie: "" } })).status, 401);
+    assert.equal((await fetch(embed, { method: "POST", headers: { ...headers, Origin: "http://127.0.0.1:9999" } })).status, 403);
+    assert.equal(opened, 1);
+    const response = await fetch(embed, { method: "POST", headers });
+    assert.equal(response.status, 202);
+    const frame = new URL((await response.json()).frameUrl);
+    assert.equal(frame.origin, LOCAL_WINDOW_ORIGIN);
+    assert.equal(frame.pathname, "/embed");
+    assert.equal(localWindowFrameParent(frame, secret), headers.Origin);
+    assert.equal(localWindowFrameParent(frame, secret, Date.now() + 31_000), null);
+    assert.equal(opened, 2);
   } finally { await server.close(); }
 });
 
@@ -50,6 +63,7 @@ import { createDesktopApplicationRouter } from "../../../src/interfaces/desktop/
 import { createRuntimeHealth } from "../../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
+import { LOCAL_WINDOW_ORIGIN, localWindowFrameParent } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 
 test("resumable upload HTTP authenticates, resumes chunks and streams the completed file", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-http-upload-"));
@@ -943,6 +957,8 @@ test("Mini App serves only safe persistent message attachment names", async () =
         etag: '"thumbnail-test"',
         file: thumbnail,
         type: "image/webp",
+        generationWaitMs: 1.25,
+        generationMs: 12.5,
       }),
     },
   });
@@ -957,11 +973,13 @@ test("Mini App serves only safe persistent message attachment names", async () =
     assert.equal(image.status, 200);
     assert.equal(image.headers.get("content-type"), "image/png");
     assert.equal(image.headers.get("content-length"), "2784684");
+    assert.equal(image.headers.get("server-timing"), null);
     assert.deepEqual(Buffer.from(await image.arrayBuffer()), body);
     const preview = await fetch(`${address.url}api/message-attachment/message-1.png?preview=1`);
     assert.equal(preview.status, 200);
     assert.equal(preview.headers.get("content-type"), "image/webp");
     assert.equal(preview.headers.get("etag"), '"thumbnail-test"');
+    assert.equal(preview.headers.get("server-timing"), "thumbnail-queue;dur=1.25, thumbnail-generation;dur=12.50");
     assert.match(preview.headers.get("cache-control"), /immutable/u);
     assert.equal(await preview.text(), "small-preview");
     assert.equal((await fetch(
@@ -1030,6 +1048,14 @@ test("versioned direct shell assets are complete, immutable, and cross-origin re
     assert.match(response.headers.get("cache-control"), /immutable/u);
     assert.equal(body.length, source.length);
     assert.equal(createHash("sha256").update(body).digest("hex"), createHash("sha256").update(source).digest("hex"));
+    for (const event of ["reply", "question", "interstream"]) {
+      const asset = `sounds/ocean-${event}.wav`;
+      const sound = await fetch(`${address.url}${asset}`);
+      assert.equal(sound.status, 200);
+      assert.equal(sound.headers.get("content-type"), "audio/wav");
+      assert.deepEqual(Buffer.from(await sound.arrayBuffer()),
+        await readFile(path.resolve(import.meta.dirname, "../../../assets/web-app", asset)));
+    }
   } finally {
     await server.close();
   }
@@ -2450,6 +2476,58 @@ test("Mini App serves compact totals first and bounded turn shells on demand", a
     )).status, 409);
   } finally {
     await server.close();
+  }
+});
+
+test("the first journal turn page refreshes a legacy DashBot index before checking its version", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-dashbot-first-page-"));
+  const database = new JournalDatabase(path.join(directory, "journal.sqlite"));
+  const dayMs = Date.UTC(2026, 8, 7);
+  const entry = (id, hour) => ({
+    turnRef: id, date: "07.09.2026", dayMs, workspaceId: "workspace-1", streamId: "stream-1",
+    provider: "codex", threadId: id, turnId: id, completedAtMs: dayMs + hour * 3_600_000,
+    html: `<div data-work-log-turn-entry>${id}</div>`,
+  });
+  const ordinary = [entry("ordinary-new", 11), entry("ordinary-old", 10)];
+  const projection = entries => ({ html: "<main></main>", entries });
+  const oldVersion = "before-dashbot-visibility";
+  const currentVersion = "after-dashbot-visibility";
+  await database.replaceProjection(projection([entry("dashbot-turn", 12), ...ordinary]), { version: oldVersion });
+  let projectionPending = true;
+  const server = new MiniAppServer({
+    host: "127.0.0.1",
+    port: 0,
+    journalDatabase: database,
+    journalProjectionService: {
+      ensureAccountUsageProjectionCurrent: async () => {
+        if (!projectionPending) return { projected: false };
+        await database.replaceProjection(projection(ordinary), { version: currentVersion });
+        projectionPending = false;
+        return { projected: true };
+      },
+    },
+  });
+  try {
+    const { url } = await server.start();
+    const route = `${url}api/journal/turns?workspaceId=workspace-1&profileMode=stream&limit=1`;
+    const first = await fetch(route);
+    assert.equal(first.status, 200);
+    const page = await first.json();
+    assert.deepEqual(page.turns.map(turn => turn.turnRef), ["ordinary-new"]);
+    assert.equal(page.version, currentVersion);
+    assert.equal(page.nextOffset, 1);
+    const next = await fetch(`${route}&offset=${page.nextOffset}&version=${page.version}`);
+    assert.equal(next.status, 200);
+    const last = await next.json();
+    assert.deepEqual(last.turns.map(turn => turn.turnRef), ["ordinary-old"]);
+    assert.equal(last.nextOffset, null);
+    const stale = await fetch(`${route}&version=${oldVersion}`);
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).version, currentVersion);
+  } finally {
+    await server.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

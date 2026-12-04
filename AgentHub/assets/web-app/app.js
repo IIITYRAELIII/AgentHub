@@ -38,6 +38,7 @@ const {
   responseAnnotationSourceHashesMatch,
   responseAnnotationSourceIdentity,
   responseAnnotationSourceMessages,
+  responseAnnotationSourceMessageKey,
   responseAnnotationSourceProjection,
   responseAnnotationSourceSurface,
   responseAnnotationSurfaceLocator,
@@ -56,6 +57,7 @@ const MessageView = window.AgentHubMessageView;
 const liveCardRenderController = window.AgentHubLiveCardRender.createLiveCardRenderController();
 const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
+const retainedAnnotationCards = new WeakMap();
 const responseAnnotationBodyOwners = new WeakMap();
 let activeSourceCitationCleanup = null;
 let sourceCitationNavigation = 0;
@@ -91,11 +93,15 @@ renderReadyReadMode();
 const observedReadyEnds = new Map();
 const readyEndsByQueue = new WeakMap();
 let readyEndFrame = null;
+function canObserveReadyEnds() {
+  return readyReadMode === "auto" && root.dataset.view === "chat" && !document.hidden && document.hasFocus();
+}
+
 const readyEndObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver(entries => {
+  if (!canObserveReadyEnds()) return;
   const visible = new Map();
   for (const { target, isIntersecting, intersectionRatio } of entries) {
-    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected || document.hidden
-      || readyReadMode !== "auto" || root.dataset.view !== "chat") continue;
+    if (!isIntersecting || intersectionRatio < 1 || !target.isConnected) continue;
     const observed = observedReadyEnds.get(target);
     const card = target.parentElement;
     if (!observed || card.dataset.turnId !== observed.final.turnId
@@ -115,8 +121,8 @@ function syncReadyEnds() {
   readyEndFrame = requestAnimationFrame(() => {
     readyEndFrame = null;
     const next = new Set();
-    if (readyReadMode === "auto" && !document.hidden && root.dataset.view === "chat") {
-      for (const pane of document.querySelectorAll("[data-stream-chat-task-id]")) {
+    if (streamChatColumns && canObserveReadyEnds()) {
+      for (const pane of streamChatColumns.querySelectorAll("[data-stream-chat-task-id]")) {
         const id = pane.dataset.streamChatTaskId;
         const task = state.tasks.find(item => item.id === id);
         if (!task?.readyAnswers?.length) continue;
@@ -164,6 +170,8 @@ for (const button of readyReadButtons) {
   });
 }
 document.addEventListener("visibilitychange", resetReadyEnds);
+window.addEventListener("blur", resetReadyEnds);
+window.addEventListener("focus", resetReadyEnds);
 document.addEventListener("close", resetReadyEnds, true);
 const journalGroupingButtons = [...document.querySelectorAll("[data-journal-grouping]")];
 const journalStreamGroupToggle = document.querySelector("[data-journal-stream-group-toggle]");
@@ -185,7 +193,7 @@ const taskList = document.querySelector("[data-task-list]");
 const taskEmpty = document.querySelector("[data-task-empty]");
 const taskCount = document.querySelector("[data-task-count]");
 const taskFilter = document.querySelector("[data-task-filter]");
-const workspaceArchiveOpen = document.querySelector("[data-action='workspace-archive-open']");
+const workspaceArchiveRow = taskList.querySelector("[data-workspace-archive-row]");
 const workspaceArchiveCount = document.querySelector("[data-workspace-archive-count]");
 const workspaceArchiveModal = document.querySelector("[data-workspace-archive-modal]");
 const workspaceArchiveList = document.querySelector("[data-workspace-archive-list]");
@@ -356,11 +364,15 @@ const promptTemplatesReload = document.querySelector("[data-prompt-templates-rel
 const settingsGlobalQuickMessagesCount = document.querySelector("[data-settings-global-quick-messages-count]");
 const bugReportToggle = document.querySelector("[data-bug-report-toggle]");
 const bugReportForm = document.querySelector("[data-bug-report-form]");
+const bugReportTitle = document.querySelector("[data-bug-report-title]");
 const bugReportText = document.querySelector("[data-bug-report-text]");
-const bugReportFiles = document.querySelector("[data-bug-report-files]");
-const bugReportAttach = document.querySelector("[data-bug-report-attach]");
-const bugReportScreenshots = document.querySelector("[data-bug-report-screenshots]");
+const bugReportAccount = document.querySelector("[data-bug-report-account]");
+const bugReportLogin = document.querySelector("[data-bug-report-login]");
 const bugReportSubmit = document.querySelector("[data-bug-report-submit]");
+const bugReportAttachmentsBox = document.querySelector("[data-bug-report-attachments]");
+const bugReportFileInput = document.querySelector("[data-bug-report-file-input]");
+const bugReportAttach = document.querySelector("[data-bug-report-attach]");
+const bugReportAttachmentHint = document.querySelector("[data-bug-report-attachment-hint]");
 const bugReportStatus = document.querySelector("[data-bug-report-status]");
 const bugReportFlow = window.AgentHubBugReportFlow;
 const telegramFullscreenButton = document.querySelector("[data-telegram-fullscreen]");
@@ -379,40 +391,66 @@ const serverFacts = document.querySelector("[data-server-facts]");
 const localWindowAction = document.querySelector("[data-local-window-action]");
 if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) {
   localWindowAction.hidden = false;
-  const button = localWindowAction.querySelector("button");
   const status = localWindowAction.querySelector("[role=status]");
-  button.addEventListener("click", async () => {
-    status.textContent = "";
-    const panel = window.open("", "agent-hub-emergency-panel");
-    if (!panel) {
-      status.textContent = "Allow pop-ups to open the emergency panel.";
+  const frame = localWindowAction.querySelector("iframe");
+  const panelOrigin = "http://127.0.0.1:47831";
+  let loadingPanel;
+  window.addEventListener("message", event => {
+    if (event.origin !== panelOrigin || event.source !== frame.contentWindow
+        || event.data?.type !== "agent-hub-panel-height") return;
+    const { height } = event.data;
+    if (Number.isSafeInteger(height) && height > 0) frame.style.height = height + "px";
+  });
+  localWindowAction.addEventListener("toggle", async () => {
+    if (!localWindowAction.open) {
+      if (loadingPanel) {
+        loadingPanel.abort();
+        frame.removeAttribute("src");
+      }
       return;
     }
-    panel.focus();
-    const awaitingPanel = () => {
-      try { return !panel.closed && panel.location.href === "about:blank"; }
-      catch { return false; }
-    };
-    if (!awaitingPanel()) return;
-    button.disabled = true;
+    if (!frame.hidden) return;
+    frame.style.removeProperty("height");
+    const loading = new AbortController();
+    loadingPanel = loading;
+    const signal = AbortSignal.any([loading.signal, AbortSignal.timeout(12000)]);
+    status.hidden = false;
+    status.textContent = "Открываем панель управления…";
     try {
       await protectedLocalSessionReady;
-      const response = await fetch("/api/local-window", {
+      const response = await fetch("/api/local-window/embed", {
         method: "POST",
         credentials: "same-origin",
-        signal: AbortSignal.timeout(10000),
+        signal,
       });
-      if (!response.ok) throw new Error("The emergency panel could not start.");
-      if (awaitingPanel()) {
-        panel.location.replace("http://127.0.0.1:47831/");
-      }
+      if (!response.ok) throw new Error();
+      const url = URL.parse((await response.json()).frameUrl);
+      if (url?.origin !== panelOrigin || url.pathname !== "/embed") throw new Error();
+      signal.throwIfAborted();
+      await new Promise((resolve, reject) => {
+        signal.addEventListener("abort", reject, { once: true });
+        window.addEventListener("message", function panelReady(event) {
+          if (event.origin !== panelOrigin || event.source !== frame.contentWindow
+              || event.data !== "agent-hub-panel-ready") return;
+          window.removeEventListener("message", panelReady);
+          signal.removeEventListener("abort", reject);
+          resolve();
+        }, { signal });
+        frame.src = url.href;
+      });
+      signal.throwIfAborted();
+      frame.hidden = false;
+      status.hidden = true;
     } catch {
-      // Keep the named tab at the same origin so the next click can retry.
-      if (awaitingPanel() && panel.document.body) {
-        panel.document.body.textContent = "The emergency panel could not start. Click Emergency Panel again to retry.";
+      if (!loading.signal.aborted) {
+        frame.removeAttribute("src");
+        const standalone = document.createElement("a");
+        standalone.href = panelOrigin + "/open";
+        standalone.textContent = "Открыть панель отдельно";
+        status.replaceChildren("Не удалось встроить панель. Сверните секцию и откройте её снова. ", standalone);
       }
     } finally {
-      button.disabled = false;
+      if (loadingPanel === loading) loadingPanel = null;
     }
   });
 }
@@ -432,6 +470,10 @@ const connectionBanner = document.querySelector("[data-restart-banner]");
 const attachmentViewer = document.querySelector("[data-attachment-viewer]");
 const attachmentViewerStage = document.querySelector(".attachment-viewer-stage");
 const attachmentViewerImage = document.querySelector("[data-attachment-viewer-image]");
+const attachmentViewerDocument = document.querySelector("[data-attachment-viewer-document]");
+const attachmentViewerOriginal = document.querySelector("[data-attachment-viewer-original]");
+const attachmentViewerSave = document.querySelector("[data-attachment-viewer-save]");
+const documentPreview = window.AgentHubDocumentPreview;
 const attachmentViewerLoading = document.querySelector("[data-attachment-viewer-loading]");
 const attachmentViewerClose = document.querySelector("[data-attachment-viewer-close]");
 const attachmentViewerPrevious = document.querySelector("[data-attachment-viewer-previous]");
@@ -1014,6 +1056,7 @@ function selectUsageUnit(value, { persist = false } = {}) {
     }
   }
   refreshUsageUnits();
+  if (persist && statisticsAccountPanelHost) decorateAccountPanel(statisticsAccountPanelHost);
   renderUsageHistory();
   renderUsageComparison();
   if (journalHtml) void renderJournal();
@@ -1527,7 +1570,17 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
-  node.replaceChildren(...next.childNodes);
+  const previousChildren = [...node.childNodes];
+  const nextChildren = [...next.childNodes];
+  const effect = nextChildren.find(child => child.matches?.(STREAM_STATUS_LAYER_SELECTOR));
+  // The effect layer can already have been moved out by streamEffectLayer.
+  // Compare the remaining presentation in order and retain unchanged nodes.
+  const comparable = effect && !previousChildren.includes(effect)
+    ? nextChildren.filter(child => child !== effect) : nextChildren;
+  if (previousChildren.length === comparable.length
+    && previousChildren.every((child, index) => child.isEqualNode(comparable[index]))) {
+    if (effect && !previousChildren.includes(effect)) node.prepend(effect);
+  } else node.replaceChildren(...nextChildren);
   const times = next.hasAttribute("data-answer-arrived") && !sameAnswer
     ? new Map([...previous.times].filter(([key]) => !previous.answerKeys.has(key)))
     : previous.times;
@@ -1538,13 +1591,17 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
 /* Возврат узла в документ перезапускает его анимации, поэтому уже пройденное
    время восстанавливается сразу после вставки. */
 function resumeAdoptedCardAnimations() {
+  const updates = [];
   for (const { node, times } of adoptedCardAnimations) {
     if (!node.isConnected) continue;
     for (const animation of node.getAnimations?.({ subtree: true }) ?? []) {
       const time = times.get(statusAnimationKey(animation));
-      if (time === undefined) continue;
-      try { animation.currentTime = time; } catch { /* анимация уже недоступна */ }
+      if (time !== undefined) updates.push({ animation, time });
     }
+  }
+  // Reading the next card's animations can flush styles dirtied by a seek.
+  for (const { animation, time } of updates) {
+    try { animation.currentTime = time; } catch { /* анимация уже недоступна */ }
   }
   adoptedCardAnimations = [];
 }
@@ -2650,8 +2707,10 @@ function workspaceCardFolderTarget() {
 
 function renderWorkspaceArchive() {
   const items = window.AgentHubStreamTabs.workspaceArchivePresentation(state.archivedWorkspaces);
-  if (workspaceArchiveOpen) workspaceArchiveOpen.hidden = items.length === 0;
-  if (workspaceArchiveCount) workspaceArchiveCount.textContent = String(items.length);
+  if (workspaceArchiveCount) {
+    workspaceArchiveCount.hidden = items.length === 0;
+    workspaceArchiveCount.textContent = items.length ? String(items.length) : "";
+  }
   if (workspaceArchiveEmpty) workspaceArchiveEmpty.hidden = items.length > 0;
   if (!workspaceArchiveList) return;
   workspaceArchiveList.hidden = items.length === 0;
@@ -3673,7 +3732,10 @@ function persistNavigationTab() {
 }
 
 function activateView(view) {
-  if (view === "journal") ensureJournalLoaded();
+  if (view === "journal") {
+    ensureJournalLoaded();
+    if (currentVersion && !journalRendered) void renderJournal();
+  }
   if (view === "statistics") {
     ensureJournalLoaded();
     requestUsageHistory(usageState.range);
@@ -3855,7 +3917,9 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   const next = navigationTabs.isStandaloneNavigationTab(view) ? view : "chat";
   const enteringChat = next === "chat" && root.dataset.view !== "chat";
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
+  const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
+  if (leavingJournal) unmountJournal();
   resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
     button.setAttribute("aria-pressed", String(button.dataset.viewButton === next));
@@ -4011,7 +4075,10 @@ function renderTasksContent() {
     return local || state.searchResults.has(task.id);
   });
   reusableWorkspaceCards = indexRenderedCards(taskList, ".task-workspace-item", "data-workspace-id");
-  taskList.replaceChildren();
+  for (const row of [...taskList.children]) {
+    if (row !== workspaceArchiveRow) row.remove();
+  }
+  const rows = document.createDocumentFragment();
   let visibleCount = visible.length;
   const { workspaceTasks, unassignedTasks } = window.AgentHubStreamTabs.taskListSections(visible);
   const hasWorkspace = workspaceTasks.length > 0
@@ -4026,25 +4093,26 @@ function renderTasksContent() {
        и каталог только мешает: показываем плоский результат. */
     if (filter) {
       for (const group of window.AgentHubStreamTabs.orderWorkspaceGroups(groups.values())) {
-        taskList.append(renderTaskWorkspaceItem(group));
+        rows.append(renderTaskWorkspaceItem(group));
       }
     } else {
       const sections = window.AgentHubStreamTabs.workspaceSections(groups.values(), {
         folderNames: workspaceFolderCatalogNames(),
       });
-      for (const group of sections.active) taskList.append(renderTaskWorkspaceItem(group));
+      for (const group of sections.active) rows.append(renderTaskWorkspaceItem(group));
       for (const entry of sections.catalog) {
         if (entry.type === "workspace") {
-          taskList.append(renderTaskWorkspaceItem(entry.group));
+          rows.append(renderTaskWorkspaceItem(entry.group));
           continue;
         }
-        taskList.append(renderTaskWorkspaceFolder(entry));
+        rows.append(renderTaskWorkspaceFolder(entry));
       }
     }
-    for (const task of unassignedTasks) taskList.append(renderTaskItem(task));
+    for (const task of unassignedTasks) rows.append(renderTaskItem(task));
   } else {
-    for (const task of visible) taskList.append(renderTaskItem(task));
+    for (const task of visible) rows.append(renderTaskItem(task));
   }
+  taskList.insertBefore(rows, workspaceArchiveRow);
 
   const hasTasks = state.tasks.length > 0;
   taskEmpty.hidden = hasTasks;
@@ -4200,7 +4268,7 @@ function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = fal
     "aria-label": folderMember ? name : null,
     title: "ПКМ — редактировать Workspace",
   }, [
-    streamEffectLayer(reusableWorkspaceCards.get(id)),
+    ...streamEffectLayers(reusableWorkspaceCards.get(id)),
     el("span", { class: "task-workspace-name", text: name }),
     el("span", {
       class: "task-workspace-time",
@@ -4292,6 +4360,13 @@ function streamEffectAttributes(tasks) {
 }
 
 let streamFrameId = 0;
+
+function streamEffectLayers(previousCard, options) {
+  const compositor = previousCard?.node.querySelector(":scope > .stream-run-compositor")
+    ?? el("span", { class: "stream-run-compositor", "aria-hidden": "true" },
+      el("span", { class: "stream-run-sprite" }));
+  return [streamEffectLayer(previousCard, options), compositor];
+}
 
 function streamEffectLayer(previousCard, { activityRail = false } = {}) {
   const existing = previousCard?.node.querySelector(STREAM_STATUS_LAYER_SELECTOR);
@@ -4495,12 +4570,15 @@ function renderActivityRail() {
         .filter(Boolean).join(". "),
       title,
     }, [
-      streamEffectLayer(reusableActivityCards.get(task.id), { activityRail: true }),
+      ...streamEffectLayers(reusableActivityCards.get(task.id), { activityRail: true }),
       renderStreamStatusCard(task, activityTitle, presentation),
     ]), cardAnswerIdentity([task]));
   };
   activityStreamList.replaceChildren(...sections.active.map(renderEntry));
   activityRecentList.replaceChildren(...sections.recent.map(renderEntry));
+  window.AgentHubCommandTrace.countStreamCardRenders({
+    activity: sections.active.length + sections.recent.length,
+  });
   traceActivityRail();
   resumeAdoptedCardAnimations();
   applyActivityRailState();
@@ -4525,8 +4603,13 @@ let streamTabsOverflowFrame = 0;
 let activeStreamTabDrag = null;
 
 function scheduleStreamTabsOverflow() {
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId();
   window.cancelAnimationFrame(streamTabsOverflowFrame);
-  streamTabsOverflowFrame = window.requestAnimationFrame(syncStreamTabsOverflow);
+  streamTabsOverflowFrame = window.requestAnimationFrame(() => {
+    if (commandId) trace.measure("ui-render", "stream-tabs-layout", syncStreamTabsOverflow, commandId);
+    else syncStreamTabsOverflow();
+  });
 }
 
 function syncStreamTabsOverflow() {
@@ -4544,23 +4627,24 @@ function syncStreamTabsOverflow() {
     return;
   }
   overflow.hidden = false;
+  const availableWidth = track.clientWidth;
+  const widths = groups.map(group => group.getBoundingClientRect().width);
   let used = 0;
   let visible = 0;
-  let exhausted = false;
-  groups.forEach((group, index) => {
-    const width = group.getBoundingClientRect().width;
-    const fits = !exhausted && (index === 0 || used + width <= track.clientWidth);
-    group.hidden = !fits;
-    if (fits) {
-      used += width;
-      visible += 1;
-    } else exhausted = true;
-  });
+  for (const width of widths) {
+    if (visible && used + width > availableWidth) break;
+    used += width;
+    visible += 1;
+  }
+  groups.forEach((group, index) => { group.hidden = index >= visible; });
   const hidden = Math.max(0, groups.length - visible);
   count.textContent = String(hidden);
   overflow.hidden = hidden === 0;
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
 }
+
+let renderedStreamTabsLayout = "";
+const renderedStreamTabPresentation = new WeakMap();
 
 function renderStreamTabs() {
   if (!streamTabs) return;
@@ -4579,9 +4663,9 @@ function renderStreamTabs() {
     streamTabs.hidden = true;
     streamTabs.replaceChildren();
     delete streamTabs.dataset.workspaceId;
+    renderedStreamTabsLayout = "";
     return;
   }
-  reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
   const overflowMenuOpen = window.AgentHubStreamTabs.preserveStreamOverflowMenuOpen(
     streamTabs.dataset.workspaceId,
     workspaceId,
@@ -4592,35 +4676,14 @@ function renderStreamTabs() {
   const ordered = orderedWorkspaceStreams(streams, workspaceId);
   const pinnedIds = window.AgentHubStreamTabs.pinnedWorkspaceStreamIds(state.selection, workspaceId);
   const open = new Set(state.openStreamsByWorkspace.get(workspaceId) ?? []);
-  const orderIsManual = streamOrderMode === "manual";
-  const orderToggleTitle = orderIsManual
-    ? "Ручной порядок. Переключить на порядок по последней активности."
-    : "История активности. Переключить на ручной порядок.";
-  const orderToggle = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-order-toggle",
-    "data-action": "stream-order-toggle",
-    "data-order-mode": streamOrderMode,
-    title: orderToggleTitle,
-    "aria-label": orderToggleTitle,
-    hidden: window.AgentHubStreamTabs.streamCardSettingsAvailable({
-      isWide: typeof window.matchMedia !== "function"
-        || window.matchMedia("(min-width: 860px)").matches,
-      surface: root.dataset.surface,
-    }),
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(
-    document,
-    orderIsManual ? "arrows-down-up" : "clock-counter-clockwise",
-    `stream-order-icon stream-order-icon-${streamOrderMode}`,
-  )]);
-  const createTab = el("button", {
-    type: "button",
-    class: "stream-tab-utility stream-tab-create",
-    "data-action": "stream-create",
-    "data-workspace-id": workspaceId,
-    title: "Создать поток и настроить будущий чат",
-    "aria-label": "Новый поток",
-  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
+  const draggable = window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null;
+  const layout = JSON.stringify([workspaceId, streamOrderMode, draggable, ordered.map(stream => stream.id)]);
+  const existingTrack = streamTabs.querySelector("[data-stream-tabs-track]");
+  const existingMenu = streamTabs.querySelector("[data-stream-tabs-overflow-menu]");
+  const retainLayout = layout === renderedStreamTabsLayout
+    && existingTrack?.children.length === ordered.length && existingMenu?.children.length === ordered.length;
+  if (!retainLayout) reusableStreamTabs = indexRenderedCards(streamTabs, ".stream-tab", "data-stream-tab-id");
+  let updated = false;
   const overflowItems = [];
   const groups = ordered.map((stream, index) => {
     const task = representativeStreamTask(stream);
@@ -4659,6 +4722,18 @@ function renderStreamTabs() {
       "aria-label": [streamName, agentLabel, task?.modelLabel, statusLabel].filter(Boolean).join(". "),
       title,
     };
+    const lastActivity = task?.lastActivity;
+    const answerIdentity = cardAnswerIdentity(task ? [task] : []);
+    const presentation = JSON.stringify([attributes, time, lastActivity, answerIdentity]);
+    const oldGroup = retainLayout ? existingTrack.children[index] : null;
+    const oldButton = oldGroup?.querySelector(".stream-tab");
+    if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    if (oldButton) reusableStreamTabs.set(stream.id, {
+      node: oldButton,
+      ...statusAnimationSnapshot(oldButton),
+      answerIdentity: renderedCardAnswerIdentities.get(oldButton) ?? "",
+    });
+    const timeTitle = lastActivity ? new Date(lastActivity).toLocaleString("ru-RU") : "";
     const content = () => [
       el("span", {
         class: "provider-dot",
@@ -4675,23 +4750,33 @@ function renderStreamTabs() {
       el("span", {
         class: `task-time${statusState === "failed" ? " is-failed" : ""}`,
         text: time,
-        title: task?.lastActivity ? new Date(task.lastActivity).toLocaleString("ru-RU") : "",
+        title: timeTitle,
       }),
     ];
     const button = adoptRenderedCard(reusableStreamTabs, stream.id, el("button", {
       ...attributes,
       class: "stream-tab",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
+      draggable,
     }, [
-      streamEffectLayer(reusableStreamTabs.get(stream.id)),
+      ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
       el("span", { class: "stream-tab-card" }, content()),
-    ]), cardAnswerIdentity(task ? [task] : []));
-    overflowItems.push(el("button", {
+    ]), answerIdentity);
+    renderedStreamTabPresentation.set(button, presentation);
+    const oldOverflowItem = oldGroup ? existingMenu.children[index] : null;
+    const overflowItem = el("button", {
       ...attributes,
       class: "stream-overflow-item",
-      draggable: window.AgentHubStreamTabs.streamsAreDraggable(streamOrderMode, surface) ? "true" : null,
-      hidden: true,
-    }, content()));
+      draggable,
+      hidden: oldOverflowItem?.hidden ?? true,
+    }, content());
+    if (oldGroup) {
+      oldGroup.toggleAttribute("data-current", task?.id === selected.id);
+      if (button !== oldButton) oldGroup.append(button);
+      oldOverflowItem.replaceWith(overflowItem);
+      updated = true;
+      return oldGroup;
+    }
+    overflowItems.push(overflowItem);
     return el("span", {
       class: "stream-tab-group",
       "data-current": task?.id === selected.id ? "" : null,
@@ -4700,7 +4785,21 @@ function renderStreamTabs() {
       button,
     ]);
   });
-  const leftControls = el("span", { class: "stream-tabs-controls" }, [orderToggle, createTab]);
+  if (retainLayout) {
+    streamTabs.hidden = false;
+    resumeAdoptedCardAnimations();
+    if (updated) scheduleStreamTabsOverflow();
+    return;
+  }
+  const createTab = el("button", {
+    type: "button",
+    class: "stream-tab-utility stream-tab-create",
+    "data-action": "stream-create",
+    "data-workspace-id": workspaceId,
+    title: "Создать поток и настроить будущий чат",
+    "aria-label": "Новый поток",
+  }, [window.AgentHubStreamTabs.createPhosphorIcon(document, "plus", "stream-tab-create-mark")]);
+  const leftControls = el("span", { class: "stream-tabs-controls" }, [createTab]);
   const track = el("span", { class: "stream-tabs-track", "data-stream-tabs-track": "" }, groups);
   const overflowButton = el("button", {
     type: "button",
@@ -4725,7 +4824,9 @@ function renderStreamTabs() {
     hidden: true,
   }, [overflowButton, overflowMenu]);
   streamTabs.dataset.workspaceId = workspaceId;
+  renderedStreamTabsLayout = layout;
   streamTabs.replaceChildren(leftControls, track, overflow);
+  window.AgentHubCommandTrace.countStreamCardRenders({ tabs: groups.length });
   reusableStreamTabs = new Map();
   resumeAdoptedCardAnimations();
   streamTabs.hidden = false;
@@ -4796,7 +4897,7 @@ function renderAnswerQueue(list, task) {
 function bindChatScrollDown(scroll, button, taskId = null) {
   if (!scroll || !button || chatScrollControllers.has(scroll)) return;
   chatScrollControllers.set(scroll, new ChatScrollController(scroll, button, {
-    onUserIntent: scroll === chatScroll ? () => { pendingLiveReadingPosition = null; } : null,
+    onUserIntent: scroll === chatScroll ? clearPendingLiveReadingPosition : null,
     onNearTop: scroll === chatScroll ? () => requestOlderHistory() : null,
     onReturnBottom: () => emit("history:return-bottom", { taskId: taskId ?? state.selectedId }),
   }));
@@ -5073,6 +5174,16 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
   return item;
 }
 
+function selectWorkspaceFromUi(workspaceId, event, preservePane) {
+  const trace = window.AgentHubCommandTrace;
+  const captured = trace.interactionFor(event);
+  const selectionTrace = captured ?? { commandId: trace.newId(), started: trace.now() };
+  trace.measure("ui-interaction", "workspace-open", () => {
+    const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+    if (target) selectTaskFromUi(target.id, { preserveTaskList: true, preservePane, selectionTrace });
+  }, selectionTrace.commandId);
+}
+
 let workspaceDblclickCandidate = null;
 taskList.addEventListener("click", (event) => {
   const workspace = event.target.closest("[data-workspace-select]");
@@ -5080,11 +5191,7 @@ taskList.addEventListener("click", (event) => {
   const workspaceId = String(workspace.dataset.workspaceSelect ?? "");
   if (event.detail === 1) workspaceDblclickCandidate = { workspaceId };
   else if (workspaceDblclickCandidate?.workspaceId !== workspaceId) workspaceDblclickCandidate = null;
-  const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  if (target) selectTaskFromUi(target.id, {
-    preserveTaskList: true,
-    preservePane: surface === "mobile",
-  });
+  selectWorkspaceFromUi(workspaceId, event, surface === "mobile");
 });
 taskList.addEventListener("dblclick", (event) => {
   const candidate = workspaceDblclickCandidate;
@@ -5124,8 +5231,7 @@ taskList.addEventListener("keydown", (event) => {
   if (!workspace) return;
   event.preventDefault();
   const workspaceId = String(workspace.dataset.workspaceSelect ?? "");
-  const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  if (target) selectTaskFromUi(target.id, { preserveTaskList: true });
+  selectWorkspaceFromUi(workspaceId, event, false);
 });
 taskList.addEventListener("toggle", (event) => {
   const details = event.target.closest?.("[data-workspace-folder-details]");
@@ -6022,16 +6128,18 @@ function selectTaskFromUi(id, {
   preserveTaskList = false,
   preserveStreamTabs = false,
   preservePane = false,
+  selectionTrace = null,
 } = {}) {
   if (!id) return;
-  const selectionStarted = performance.now();
+  const selectionStarted = selectionTrace?.started ?? performance.now();
+  const detail = { id, selectionStarted, selectionTraceId: selectionTrace?.commandId };
   const target = state.tasks.find(task => task.id === id);
   const saved = savedChatPosition(target);
   const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
     || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
-    emit("task:select", { id, selectionStarted });
+    emit("task:select", detail);
     return;
   }
   saveDraft();
@@ -6049,7 +6157,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", { id, selectionStarted });
+  emit("task:select", detail);
 }
 
 /* ================================================================== чат */
@@ -6058,6 +6166,89 @@ let activeChatId = null;
 let activeChatHistoryBinding = "";
 const INITIAL_MESSAGE_RENDER_LIMIT = 40;
 const MESSAGE_RENDER_PAGE_SIZE = 40;
+const RETAINED_CHAT_DOM_LIMIT = 2;
+const CHAT_SWITCH_RENDER_BATCH = 12;
+const retainedChatHistory = new Map();
+let renderedChatHistory = null;
+let chatHistoryRenderGeneration = 0;
+
+function chatHistoryRenderIdentity(task, limit) {
+  return {
+    taskId: task.id,
+    binding: chatBinding(task),
+    messages: state.messages.get(task.id),
+    diff: state.taskDiffs.get(task.id),
+    fileContext: JSON.stringify(currentFileLinkContext(task)),
+    limit,
+  };
+}
+
+function retainRenderedChatHistory() {
+  const view = renderedChatHistory;
+  if (!view || view.taskId !== chatLog.dataset.messageOwnerKey
+    || !view.messages || !chatLog.children.length || chatLog.children.length > INITIAL_MESSAGE_RENDER_LIMIT
+    || chatLog.querySelector("iframe, video, audio")) return;
+  const children = document.createDocumentFragment();
+  children.append(...chatLog.children);
+  retainedChatHistory.delete(view.taskId);
+  retainedChatHistory.set(view.taskId, { ...view, children });
+  if (retainedChatHistory.size > RETAINED_CHAT_DOM_LIMIT) {
+    retainedChatHistory.delete(retainedChatHistory.keys().next().value);
+  }
+}
+
+function restoreRenderedChatHistory(task, restoredScroll) {
+  const retained = retainedChatHistory.get(task.id);
+  if (!retained) return false;
+  retainedChatHistory.delete(task.id);
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const view = chatHistoryRenderIdentity(task, limit);
+  if (Object.keys(view).some(key => view[key] !== retained[key])) return false;
+  MessageView.claimKeyedChildrenOwner(chatLog, task.id);
+  chatLog.replaceChildren(retained.children);
+  renderedChatHistory = view;
+  renderHistoryLoader();
+  syncMessagePinActions();
+  scheduleUserMessageDisclosureSync();
+  if (!restoredScroll || restoredScroll.pinned) pinChatToBottom();
+  syncReadyEnds();
+  scheduleUnderfilledHistoryLoad();
+  return true;
+}
+
+function renderChatHistoryOnSwitch(task, restoredScroll) {
+  chatHistoryRenderGeneration++;
+  const trace = window.AgentHubCommandTrace;
+  const commandId = trace.currentId() || trace.newId();
+  if (retainedChatHistory.has(task.id) && trace.measure("ui-render", "messages-retained",
+    () => restoreRenderedChatHistory(task, restoredScroll), commandId,
+    restored => ({ outcome: restored ? "succeeded" : "superseded" }))) return;
+  const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+  const messages = state.messages.get(task.id);
+  const targetLimit = Math.min(limit, MessageView.conversationSurfaceMessages(messages ?? []).length);
+  if ((restoredScroll && !restoredScroll.pinned) || targetLimit <= CHAT_SWITCH_RENDER_BATCH) {
+    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    return;
+  }
+  let visible = CHAT_SWITCH_RENDER_BATCH;
+  renderMessages({ forceBottom: !restoredScroll, restoredScroll, tailLimit: visible }, commandId);
+  let generation = chatHistoryRenderGeneration;
+  const binding = activeChatHistoryBinding;
+  const expand = () => {
+    if (generation !== chatHistoryRenderGeneration || task.id !== state.selectedId
+      || binding !== activeChatHistoryBinding) return;
+    const added = Math.min(CHAT_SWITCH_RENDER_BATCH, targetLimit - visible);
+    visible += added;
+    // Keep an explicit anchor if the reader scrolled during the staged paint.
+    renderMessages({ preserveTop: true, prependedCount: added, tailLimit: visible >= targetLimit ? 0 : visible },
+      commandId);
+    generation = chatHistoryRenderGeneration;
+    if (visible < targetLimit) {
+      window.requestAnimationFrame(expand);
+    }
+  };
+  window.requestAnimationFrame(() => window.requestAnimationFrame(expand));
+}
 
 function messageCountLabel(count) {
   const value = Math.max(0, Number(count) || 0);
@@ -6311,6 +6502,9 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     if (activeChatId) clearPendingAnnotation(activeChatId);
     activeChatId = null;
     activeChatHistoryBinding = "";
+    renderedChatHistory = null;
+    retainedChatHistory.clear();
+    chatHistoryRenderGeneration++;
     renderedStreamChatDeckKey = "";
     streamChatColumns?.replaceChildren(chatPane);
     streamChatColumns.hidden = true;
@@ -6331,6 +6525,11 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     || String(chatLog.dataset.messageOwnerKey ?? "") !== String(task.id ?? "");
   if (taskChanged) {
     rememberChatPosition();
+    if (activeChatId === task.id && activeChatHistoryBinding !== historyBinding) {
+      retainedChatHistory.delete(task.id);
+      MessageView.claimKeyedChildrenOwner(chatLog, "");
+    } else retainRenderedChatHistory();
+    renderedChatHistory = null;
   }
   if (activeChatId && (activeChatId !== task.id || activeChatHistoryBinding !== historyBinding)) {
     const operation = pendingAnnotationOperations.get(activeChatId);
@@ -6365,7 +6564,7 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
     activeChatHistoryBinding = historyBinding;
     if (!state.messageRenderLimits.has(task.id)) state.messageRenderLimits.set(task.id, INITIAL_MESSAGE_RENDER_LIMIT);
     restoredScroll = savedChatPosition(task);
-    renderMessages({ forceBottom: !restoredScroll, restoredScroll });
+    renderChatHistoryOnSwitch(task, restoredScroll);
   }
   renderLive();
   // Both streams share the viewport. The restored offset can be clamped
@@ -6536,6 +6735,7 @@ function pinChatToBottom() {
 }
 
 let attachmentViewerOpen = false;
+let attachmentViewerFile = null;
 let attachmentViewerGallery = [];
 let attachmentViewerIndex = 0;
 let attachmentViewerReturnFocus = null;
@@ -6577,6 +6777,8 @@ function syncAttachmentViewerControls() {
   attachmentViewerCaption.hidden = length === 0;
   attachmentViewerName.textContent = String(selected.name ?? "Изображение");
   attachmentViewerCounter.textContent = length > 1 ? `${attachmentViewerIndex + 1} / ${length}` : "";
+  attachmentViewerOriginal.hidden = !attachmentViewerFile?.openOriginal;
+  attachmentViewerSave.hidden = !attachmentViewerFile;
 }
 
 function clearAttachmentViewerLoad() {
@@ -6634,20 +6836,27 @@ function settleAttachmentViewerLoad({ generation, index, loaded, message = "", f
   if (!loadedInTime) disposeAttachmentViewerResource(generation);
   clearAttachmentViewerLoad();
   if (loadedInTime) {
-    attachmentViewerImage.hidden = false;
+    if (attachmentViewerFile) attachmentViewerDocument.hidden = false;
+    else attachmentViewerImage.hidden = false;
     attachmentViewerLoading.hidden = true;
     attachmentViewerLoading.classList.remove("is-error");
     if (attempt) {
       window.AgentHubCommandTrace.afterPaint("ui-render", "attachment-viewer-paint",
         attempt.started, attempt.id, {}, null,
-        () => attachmentViewerLoadAuthority({ generation, index }).current && !attachmentViewerImage.hidden);
+        () => attachmentViewerLoadAuthority({ generation, index }).current
+          && !(attachmentViewerFile ? attachmentViewerDocument : attachmentViewerImage).hidden);
     }
     return true;
   }
   attachmentViewerImage.removeAttribute("src");
   attachmentViewerImage.hidden = true;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  const fallback = attachmentViewerFile
+    ? (loaded ? "Файл не загрузился вовремя" : "Не удалось открыть файл")
+    : (loaded ? "Изображение не загрузилось вовремя" : "Не удалось загрузить изображение");
   setAttachmentViewerLoading(
-    message || (loaded ? "Изображение не загрузилось вовремя" : "Не удалось загрузить изображение"),
+    message || fallback,
     true,
   );
   return true;
@@ -6666,7 +6875,7 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
       generation,
       index,
       loaded: false,
-      message: "Изображение не загрузилось вовремя",
+      message: attachmentViewerFile ? "Файл не загрузился вовремя" : "Изображение не загрузилось вовремя",
       failureKind: "timeout",
     });
   }, Math.max(1, authority.remainingMs));
@@ -6688,10 +6897,16 @@ function loadAttachmentViewerSource({ source = "", name = "Изображени�
   return true;
 }
 
-function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction } = {}) {
+function openAttachmentViewer({ dataUrl = "", name = "Изображение", gallery = [], index = 0, interaction, file = null } = {}) {
   if (!attachmentViewerOpen) attachmentViewerReturnFocus = document.activeElement;
   disposeAttachmentViewerResource();
-  attachmentViewerGallery = resourceInteractions.imageGallery(
+  attachmentViewerFile = file;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  attachmentViewerDocument.classList.remove("is-pdf");
+  attachmentViewer.setAttribute("aria-label", file ? "Предпросмотр файла" : "Просмотр изображения");
+  attachmentViewer.classList.toggle("is-document", Boolean(file));
+  attachmentViewerGallery = file ? [{ name }] : resourceInteractions.imageGallery(
     Array.isArray(gallery) && gallery.length ? gallery : [{ dataUrl, name, type: "image/*" }],
   );
   attachmentViewerIndex = resourceInteractions.galleryIndex(index, attachmentViewerGallery.length);
@@ -6745,6 +6960,27 @@ function showAttachmentViewer({
     generation,
     index: attachmentViewerIndex,
   });
+}
+
+function showAttachmentViewerDocument({ content, generation, index = 0 }) {
+  if (!attachmentViewerFile || !attachmentViewerLoadAuthority({ generation, index }).owned) return false;
+  attachmentViewerDocument.classList.toggle("is-pdf", Boolean(content.pdfUrl));
+  if (content.pdfUrl) {
+    const frame = el("iframe", {
+      src: content.pdfUrl, title: attachmentViewerName.textContent, referrerpolicy: "no-referrer",
+    });
+    frame.addEventListener("load", () => settleAttachmentViewerLoad({ generation, index, loaded: true }), { once: true });
+    attachmentViewerDocument.replaceChildren(frame);
+    // Lay out the browser PDF viewer while the loading label is active.
+    attachmentViewerDocument.hidden = false;
+    return true;
+  }
+  if (typeof content.markdown === "string") {
+    renderMarkdown(attachmentViewerDocument, content.markdown, {});
+  } else {
+    attachmentViewerDocument.replaceChildren(content.node);
+  }
+  return settleAttachmentViewerLoad({ generation, index, loaded: true });
 }
 
 function failAttachmentViewer({
@@ -6802,6 +7038,9 @@ function closeAttachmentViewer() {
   attachmentViewer.hidden = true;
   attachmentViewerImage.removeAttribute("src");
   attachmentViewerImage.hidden = true;
+  attachmentViewerDocument.replaceChildren();
+  attachmentViewerDocument.hidden = true;
+  attachmentViewerFile = null;
   setAttachmentViewerLoading();
   attachmentViewerGallery = [];
   attachmentViewerIndex = 0;
@@ -6835,6 +7074,14 @@ function navigateBack() {
 }
 
 attachmentViewerClose.addEventListener("click", closeAttachmentViewer);
+attachmentViewerOriginal.addEventListener("click", () => {
+  const resource = attachmentViewerFile?.resource;
+  if (resource) emit(resource.kind === "attachment" ? "attachment:open-original" : "resource:open-editor", { resource });
+});
+attachmentViewerSave.addEventListener("click", () => {
+  const resource = attachmentViewerFile?.resource;
+  if (resource) emit("resource:save", { resource });
+});
 attachmentViewerPrevious.addEventListener("click", (event) => moveAttachmentViewer(-1, event));
 attachmentViewerNext.addEventListener("click", (event) => moveAttachmentViewer(1, event));
 modalOverlays?.installDismissibleOverlay({
@@ -6934,7 +7181,7 @@ function rememberChatPosition() {
   });
 }
 
-function captureChatAnchor({ includeLive = false } = {}) {
+function captureChatAnchor({ includeLive = false, liveTurn = state.live.get(activeChatId) } = {}) {
   const viewportTop = chatScroll.getBoundingClientRect().top;
   const messages = [...chatLog.querySelectorAll("[data-message-id]")];
   const firstVisible = messages.find(node => node.getBoundingClientRect().bottom >= viewportTop);
@@ -6942,7 +7189,7 @@ function captureChatAnchor({ includeLive = false } = {}) {
   // the reader after a prepend, even when that message is above the viewport.
   const readingLive = includeLive && !firstVisible && !chatLive.hidden;
   const message = firstVisible ?? (readingLive ? messages.at(-1) : null);
-  const live = readingLive && state.live.get(activeChatId);
+  const live = readingLive && liveTurn;
   const body = live && chatLive.querySelector("[data-live-body]:not([hidden])");
   return {
     // Keep an absolute fallback too.  A history page may legitimately contain
@@ -7013,14 +7260,15 @@ function restoreRetainedChatScroll(snapshot) {
     const messages = [...chatLog.querySelectorAll("[data-message-id]")];
     const message = messages.find(node => node.dataset.messageId === anchor?.id);
     const final = retainedLiveFinal(state.messages.get(activeChatId), anchor);
-    const finalBody = final && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
-    if (anchor?.liveOffset != null && !chatLive.hidden
+    const finalBody = anchor?.bodyOffset != null && final
+      && messages.find(node => node.dataset.messageId === final.id)?.querySelector(".msg-body");
+    if (finalBody) {
+      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
+        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
+    } else if (anchor?.liveOffset != null && !chatLive.hidden
       && anchor.liveTurnId === state.live.get(activeChatId)?.turnId) {
       chatScroll.scrollTop += chatLive.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.liveOffset;
-    } else if (finalBody) {
-      chatScroll.scrollTop += finalBody.getBoundingClientRect().top
-        - chatScroll.getBoundingClientRect().top - anchor.bodyOffset;
     } else if (message) {
       chatScroll.scrollTop += message.getBoundingClientRect().top
         - chatScroll.getBoundingClientRect().top - anchor.offset;
@@ -7035,11 +7283,16 @@ function restoreRetainedChatScroll(snapshot) {
 }
 
 function retainedLiveFinal(messages, anchor) {
-  if (anchor?.bodyOffset == null) return null;
+  if (!anchor?.liveProvider || !anchor.liveThreadId || !anchor.liveTurnId) return null;
   return messages?.findLast(message => message.role === "agent" && message.kind !== "subagent"
     && Number(message.terminalRevision) > 0 && message.provider === anchor.liveProvider
     && message.threadId === anchor.liveThreadId && message.turnId === anchor.liveTurnId
-    && (!message.phase || message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)));
+    && (!message.phase || message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)));
+}
+
+function clearPendingLiveReadingPosition() {
+  pendingLiveReadingPosition = null;
+  chatLog.style.minHeight = "";
 }
 
 function matchesMessageTarget(message, { turnId, itemId, provider, threadId, role } = {}) {
@@ -7062,6 +7315,8 @@ function renderedMessageTarget(identity) {
 function focusRenderedMessage(identity, { behavior = "smooth" } = {}) {
   const target = renderedMessageTarget(identity);
   if (!target) return false;
+  const exchange = target.closest("details[data-turn-history]");
+  if (exchange) exchange.open = true;
   chatLog.querySelectorAll("[data-search-match], [data-pin-highlight]").forEach((node) => {
     node.removeAttribute("data-search-match");
     node.removeAttribute("data-pin-highlight");
@@ -7129,14 +7384,24 @@ function syncDeferredUserMessageBody(body, expanded) {
   state.expanded = expanded;
 }
 
-function updateUserMessageDisclosure(article) {
+function measureUserMessageDisclosure(article) {
   const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (!body) return;
   const bubble = article.querySelector(".msg-user-bubble");
   if (!bubble) return;
-  const id = messageDisclosureId(article);
   const deferred = deferredUserMessageBodyRenderers.has(body);
   const overflows = deferred || hasCollapsedOverflow(body.scrollHeight, USER_MESSAGE_COLLAPSE_HEIGHT_PX);
+  return { article, body, bubble, overflows };
+}
+
+function updateUserMessageDisclosure(article) {
+  applyUserMessageDisclosure(measureUserMessageDisclosure(article));
+}
+
+function applyUserMessageDisclosure(measurement) {
+  if (!measurement) return;
+  const { article, body, bubble, overflows } = measurement;
+  const id = messageDisclosureId(article);
   const existing = article.querySelector("[data-message-disclosure]");
   if (!overflows) {
     body.classList.remove("is-collapsed");
@@ -7145,9 +7410,7 @@ function updateUserMessageDisclosure(article) {
     return;
   }
 
-  const expanded = Boolean(id && expandedUserMessageIds.has(id));
-  syncDeferredUserMessageBody(body, expanded);
-  body.classList.toggle("is-collapsed", !expanded);
+  const interstream = article.classList.contains("msg-interstream");
   const button = existing ?? el("button", {
     type: "button",
     class: "msg-disclosure",
@@ -7164,18 +7427,21 @@ function updateUserMessageDisclosure(article) {
       ),
     );
   };
-  renderButton(expanded);
-  button.setAttribute("aria-expanded", String(expanded));
+  const setExpanded = (expanded) => {
+    syncDeferredUserMessageBody(body, expanded);
+    body.classList.toggle("is-collapsed", !expanded);
+    if (interstream) bubble.toggleAttribute("data-interstream-collapsed", !expanded);
+    renderButton(expanded);
+    button.setAttribute("aria-expanded", String(expanded));
+  };
+  setExpanded(Boolean(id && expandedUserMessageIds.has(id)));
   button.onclick = () => {
     const nextExpanded = body.classList.contains("is-collapsed");
-    syncDeferredUserMessageBody(body, nextExpanded);
-    body.classList.toggle("is-collapsed", !nextExpanded);
     if (id) {
       if (nextExpanded) expandedUserMessageIds.add(id);
       else expandedUserMessageIds.delete(id);
     }
-    renderButton(nextExpanded);
-    button.setAttribute("aria-expanded", String(nextExpanded));
+    setExpanded(nextExpanded);
   };
   if (!existing) bubble.append(button);
 }
@@ -7200,9 +7466,9 @@ function scheduleUserMessageDisclosureSync(roots = null) {
       : [...pendingUserMessageDisclosureArticles];
     syncAllUserMessageDisclosures = false;
     pendingUserMessageDisclosureArticles.clear();
-    for (const article of articles) {
-      updateUserMessageDisclosure(article);
-    }
+    // Measure the whole list before toggling classes or mounting controls.
+    const measurements = Array.from(articles, measureUserMessageDisclosure);
+    for (const measurement of measurements) applyUserMessageDisclosure(measurement);
   });
 }
 
@@ -7240,6 +7506,26 @@ function syncMessageUploadActions(head, message) {
     actions.append(button);
   }
   head?.append(actions);
+}
+
+function syncRejectedMessageAction(head, message) {
+  if (!head) return;
+  let button = head.querySelector("[data-dismiss-rejected-message]");
+  if (!message.dismissRejected) {
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = el("button", {
+      type: "button", class: "queue-action msg-dismiss-rejected", "data-dismiss-rejected-message": "",
+      text: "Убрать из чата",
+    });
+    head.append(button);
+  }
+  button.onclick = () => emit("message:dismiss-rejected", {
+    provider: message.provider, threadId: message.threadId, streamId: message.streamId,
+    clientUserMessageId: message.clientUserMessageId,
+  });
 }
 
 function patchRenderedMessage(node, message) {
@@ -7284,6 +7570,7 @@ function patchRenderedMessage(node, message) {
   } else {
     delivery?.remove();
   }
+  syncRejectedMessageAction(head, message);
   let duration = head?.querySelector(".msg-turn-duration");
   const durationLabel = role === "agent"
     ? MessageView.turnDurationLabel(message.turnStartedAt, message.turnCompletedAt)
@@ -7303,7 +7590,7 @@ function patchRenderedMessage(node, message) {
   }
 }
 
-function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = []) {
+function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPresentations = [], history) {
   const withDiff = index === lastAgentIndex && Boolean(taskDiff);
   let renderedMessage = citationPresentations.length
     ? { ...message, responseCitationPresentations: citationPresentations }
@@ -7313,12 +7600,13 @@ function messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationPre
       activityGroups: message.activityGroups.map((group) => traceCitationPresentation(group, message)),
     };
   }
+  if (history) renderedMessage = { ...renderedMessage, turnHistory: history };
   return {
     key: MessageView.messageKey(message, index),
     signature: MessageView.messageContentSignature(renderedMessage, {
       withDiff,
       diffText: taskDiff?.text ?? "",
-    }),
+    }) + (history ? JSON.stringify(history.items.flatMap(({ user }) => user ? [user] : [])) : ""),
     message: renderedMessage,
     withDiff,
     taskDiff,
@@ -7334,8 +7622,15 @@ function createRenderedMessage(spec) {
   ]);
 }
 
-function renderMessages(options = {}) {
-  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options));
+function renderMessages(options = {}, commandId) {
+  chatHistoryRenderGeneration++;
+  renderedChatHistory = null;
+  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options), commandId);
+  const task = currentTask();
+  if (task && !options.tailLimit) {
+    const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    renderedChatHistory = chatHistoryRenderIdentity(task, limit);
+  }
   syncReadyEnds();
 }
 
@@ -7351,11 +7646,11 @@ function renderMessagesContent({
   const taskId = String(task?.id ?? "");
   renderStreamChatHeader(task);
   const scrollController = chatScrollControllers.get(chatScroll);
-  if (exactNavigation) pendingLiveReadingPosition = null;
+  if (exactNavigation) clearPendingLiveReadingPosition();
   if (!restoredScroll && pendingLiveReadingPosition?.binding === activeChatHistoryBinding
     && retainedLiveFinal(state.messages.get(taskId), pendingLiveReadingPosition.anchor)) {
     restoredScroll = pendingLiveReadingPosition;
-    pendingLiveReadingPosition = null;
+    clearPendingLiveReadingPosition();
     preserveTop = false;
   }
   const scrollSnapshot = exactNavigation ? null : restoredScroll ?? scrollController?.capture();
@@ -7364,9 +7659,9 @@ function renderMessagesContent({
   // Обновление истории после финального ответа использует preserveTop. У низа
   // якорь первого видимого сообщения оставлял зазор после новой карточки.
   // Якорь нужен только читателю, который уже ушёл выше по истории.
-  const incrementalPrepend = Number(prependedCount) > 0 && !tailLimit;
+  const incrementalPrepend = Number(prependedCount) > 0;
   const anchor = !exactNavigation && preserveTop && !stickToBottom && !incrementalPrepend
-    ? captureChatAnchor()
+    ? captureChatAnchor({ includeLive: true })
     : null;
   // chatLog is a single physical DOM surface shared by every Stream. Claim it
   // before reading the new history so keyed reconciliation can never reuse a
@@ -7383,7 +7678,8 @@ function renderMessagesContent({
     : (state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT);
   const readingAnchor = anchor ?? (!stickToBottom && restoredScroll?.anchor);
   if (readingAnchor && allMessages.length > visibleLimit) {
-    const id = retainedLiveFinal(allMessages, readingAnchor)?.id ?? readingAnchor.id;
+    const id = (readingAnchor.bodyOffset != null && retainedLiveFinal(allMessages, readingAnchor)?.id)
+      || readingAnchor.id;
     const index = id ? allMessages.findIndex(message => message.id === id) : -1;
     if (index >= 0 && index < allMessages.length - visibleLimit) {
       visibleLimit = allMessages.length - index;
@@ -7412,10 +7708,10 @@ function renderMessagesContent({
       existingEmpty.textContent = emptyText;
     }
     if (exactNavigation) focusRenderedMessage(exactNavigation, { behavior: "auto" });
-    else if (anchor) restoreChatAnchor(anchor);
+    else if (anchor && anchor.liveOffset == null) restoreChatAnchor(anchor);
     else if (stickToBottom) pinChatToBottom();
     else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
-    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true }));
+    else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot));
     scheduleUnderfilledHistoryLoad();
     return;
   }
@@ -7428,6 +7724,26 @@ function renderMessagesContent({
   }
   const taskDiff = state.taskDiffs.get(taskId);
   const messageOffset = Math.max(0, allMessages.length - messages.length);
+  const exchangeUsers = turnExchangeUsers(messages);
+  const inlineUsers = new Set();
+  const turnHistories = new Map();
+  const live = state.live.get(taskId);
+  const liveTurn = turnExchangeKey(live);
+  const hasLive = liveTurn && liveCardHasContent(live);
+  const takeTurnHistory = (owner) => {
+    const history = turnHistoryPlan(owner, exchangeUsers);
+    for (const item of history.items) if (item.user) inlineUsers.add(item.user);
+    return history;
+  };
+  if (hasLive) takeTurnHistory(live);
+  const lastAgentByTurn = new Map();
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (message.role === "agent" && message.kind !== "subagent" && turn && (!hasLive || turn !== liveTurn)) {
+      lastAgentByTurn.set(turn, message);
+    }
+  }
+  for (const message of lastAgentByTurn.values()) turnHistories.set(message, takeTurnHistory(message));
   const citationsFor = (index) => MessageView.responseCitationPresentations(
     allMessages,
     messageOffset + index,
@@ -7435,9 +7751,9 @@ function renderMessagesContent({
   let prependedNodes = null;
   let newTailMessages = 0;
   const added = Math.min(messages.length, Math.max(0, Number(prependedCount) || 0));
-  if (!ownerChanged && added > 0 && added < messages.length) {
+  if (!ownerChanged && inlineUsers.size === 0 && added > 0 && added < messages.length) {
     const prefixSpecs = messages.slice(0, added).map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message))
     ));
     const expectedExistingKeys = messages.slice(added).map((message, index) => (
       MessageView.messageKey(message, added + index)
@@ -7450,9 +7766,9 @@ function renderMessagesContent({
     );
   }
   if (prependedNodes == null) {
-    const specs = messages.map((message, index) => (
-      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index))
-    ));
+    const specs = messages.flatMap((message, index) => inlineUsers.has(message) ? [] : [
+      messageRenderSpec(message, index, lastAgentIndex, taskDiff, citationsFor(index), turnHistories.get(message)),
+    ]);
     newTailMessages = !ownerChanged && !tailLimit && !incrementalPrepend && !stickToBottom
       ? specs.filter((spec, index) => index >= previousMessageKeys.size
         && !previousMessageKeys.has(String(spec?.key ?? ""))).length
@@ -7465,17 +7781,20 @@ function renderMessagesContent({
   syncMessagePinActions();
   if (exactNavigation) {
     focusRenderedMessage(exactNavigation, { behavior: "auto" });
-  } else if (anchor) {
+  } else if (anchor?.bodyOffset != null && retainedLiveFinal(allMessages, anchor)) {
+    restoreRetainedChatScroll({ binding: activeChatHistoryBinding, anchor, pinned: false });
+    scrollController?.addUnread(newTailMessages);
+  } else if (anchor && anchor.liveOffset == null) {
     restoreChatAnchor(anchor);
     scrollController?.addUnread(newTailMessages);
   }
   else if (stickToBottom) pinChatToBottom();
   else if (restoredScroll) restoreRetainedChatScroll(restoredScroll);
   else afterCurrentChatLayout(() => scrollController?.afterMutation(scrollSnapshot, {
-    preserveDistance: true,
+    preserveDistance: incrementalPrepend,
     newItemsCount: newTailMessages,
   }));
-  scheduleUnderfilledHistoryLoad();
+  if (!tailLimit) scheduleUnderfilledHistoryLoad();
 }
 
 function taskDiffSummary(text) {
@@ -7630,8 +7949,8 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
-function desktopFileLink(raw, fileContext = currentFileLinkContext()) {
-  const resolved = resourceInteractions.resolveFileReference(raw, fileContext);
+function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
+  const resolved = resourceInteractions.resolveFileReference(raw, fileContext, options);
   if (!resolved?.localPath) return null;
   return {
     candidates: resolved.candidates,
@@ -7667,6 +7986,10 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
   const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
+  const turn = window.AgentHubNavigationTabs.chatTurnLink(value, window.location.href);
+  if (turn) return { href: window.AgentHubNavigationTabs.chatTurnRoute(turn), turnLink: true };
+  const streamLink = navigationTabs.chatStreamLink(value, window.location.href);
+  if (streamLink) return { href: streamLink, streamLink: true };
   const imageLink = projectedImageLink(value, fileContext.attachments);
   if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
@@ -7711,7 +8034,7 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
@@ -7723,18 +8046,20 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
     target.append(document.createTextNode(token));
     return;
   }
+  const sameTab = targetLink.taskId || targetLink.streamLink;
   const link = el("a", {
     href: targetLink.href,
-    target: targetLink.taskId ? null : "_blank",
-    rel: targetLink.taskId ? null : "noopener noreferrer",
+    target: sameTab || targetLink.turnLink ? null : "_blank",
+    rel: sameTab || targetLink.turnLink ? null : "noopener noreferrer",
     text: parts[1],
     title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
   });
   if (targetLink.taskId) link.dataset.agentHubTaskReference = targetLink.taskId;
+  if (targetLink.turnLink) link.dataset.agentHubTurnLink = "";
   if (targetLink.localPath) link.dataset.agentHubLocalLink = targetLink.localPath;
   if (targetLink.imageMime) link.dataset.agentHubImageMime = targetLink.imageMime;
   target.append(link);
-  appendLocalResourceOverflow(target, link, targetLink, parts[1]);
+  if (showLocalActions) appendLocalResourceOverflow(target, link, targetLink, parts[1]);
 }
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
@@ -7766,8 +8091,9 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
         target.append(el("span", attributes));
       }
     } else if (token.startsWith("`")) {
-      const value = token.slice(1, -1);
-      const targetLink = desktopFileLink(value, fileContext);
+      const width = token.match(/^`+/u)[0].length;
+      const value = token.slice(width, -width);
+      const targetLink = width === 1 ? desktopFileLink(value, fileContext) : null;
       const code = el("code", { text: value });
       if (targetLink) {
         const link = el("a", {
@@ -7799,48 +8125,26 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
   target.append(document.createTextNode(text.slice(cursor)));
 }
 
-function appendReportPreviewLine(target, line) {
+function appendReportPreviewLine(target, line, end, resolveLink) {
   let cursor = 0;
-  for (const { index, token } of MessageView.inlineMarkdownTokens(line)) {
+  for (const { index, token } of MessageView.inlineMarkdownTokens(line, end)) {
     const before = line.slice(0, index);
     if ((before.match(/\\+$/u)?.[0].length ?? 0) % 2) continue;
     if (token.startsWith("*")) {
       const width = token.startsWith("**") ? 2 : 1;
       target.append(line.slice(cursor, index + width));
-      appendReportPreviewLine(target, token.slice(width, -width));
+      const content = token.slice(width, -width);
+      appendReportPreviewLine(target, content, content.length, resolveLink);
       target.append(token.slice(-width));
     } else if (/^\[[^\[\]]+\]\(/u.test(token) && !before.endsWith("!")) {
       target.append(line.slice(cursor, index));
-      appendMarkdownLinkToken(target, token, value => TaskReferences.link(markdownLinkValue(value)));
+      appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions: false });
     } else {
       continue;
     }
     cursor = index + token.length;
   }
-  target.append(line.slice(cursor));
-}
-
-function renderDeferredMessagePreview(target, source, message) {
-  const preview = el("p", { class: "msg-deferred-preview" });
-  if (message.kind !== "interstream" || !/agent-hub:\/\/task\//iu.test(source)) {
-    preview.textContent = source;
-  } else {
-    let fence = null;
-    const lines = source.split(/(\r\n?|\n)/u);
-    for (let index = 0; index < lines.length; index += 2) {
-      if (index) preview.append(lines[index - 1]);
-      const line = lines[index];
-      if (fence) {
-        preview.append(line);
-        if (MessageView.markdownFenceEnd(line, fence)) fence = null;
-      } else if ((fence = MessageView.markdownFenceStart(line))) {
-        preview.append(line);
-      } else {
-        appendReportPreviewLine(preview, line);
-      }
-    }
-  }
-  target.append(preview);
+  target.append(line.slice(cursor, end));
 }
 
 function markdownTableCells(line) {
@@ -7917,12 +8221,12 @@ function renderMarkdownTable(table, fileContext) {
 }
 
 function technicalTailLine(line) {
-  const match = String(line ?? "").match(/^\s*(?:[-*]\s+)?(runtime|коммит)\s*[:—-]\s*(?:`([^`]+)`|(\S+))(.*)$/iu);
+  const match = String(line ?? "").match(/^\s*(?:[-*]\s+)?runtime\s*[:—-]\s*(?:`([^`]+)`|(\S+))(.*)$/iu);
   if (!match) return null;
   return {
-    label: match[1].toLocaleUpperCase("ru-RU"),
-    value: String(match[2] ?? match[3] ?? "").trim(),
-    note: String(match[4] ?? "").replace(/^\s*[,;—-]?\s*/u, "").trim(),
+    label: "RUNTIME",
+    value: String(match[1] ?? match[2] ?? "").trim(),
+    note: String(match[3] ?? "").replace(/^\s*[,;—-]?\s*/u, "").trim(),
   };
 }
 
@@ -7964,23 +8268,54 @@ function renderMarkdownCodeBlock(lines, language = "") {
 }
 
 const visualizationResponseOwners = new WeakMap();
+const liveMarkdownPrefixes = new WeakMap();
 
-function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0) {
-  const disclosureState = MessageView.captureMarkdownDetailsState(target);
-  target.replaceChildren();
-  const lines = String(source ?? "").replace(/\r\n?/gu, "\n").split("\n");
+function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0, liveScope = "") {
+  const text = String(source ?? "").replace(/\r\n?/gu, "\n");
+  // A later closing tag can turn earlier literal text into a disclosure.
+  const trackPrefix = liveScope && !/<details\b/iu.test(text);
+  const previous = trackPrefix ? liveMarkdownPrefixes.get(target) : null;
+  const isAppend = previous?.scope === liveScope && (!previous.anchor || previous.anchor.parentNode === target)
+    && text.length > previous.text.length && text.startsWith(previous.text);
+  let anchor = isAppend ? previous.anchor : null;
+  let offset = isAppend ? previous.offset : 0;
+  if (isAppend) {
+    for (const card of previous.visualizations) {
+      if (card.anchor.parentNode !== target || !card.anchor.artifactReady) break;
+      ({ anchor, offset } = card);
+    }
+  }
+  const reusePrefix = Boolean(anchor);
+  const disclosureState = reusePrefix ? null : MessageView.captureMarkdownDetailsState(target);
+  if (reusePrefix) {
+    while (target.lastChild !== anchor) target.lastChild.remove();
+  } else target.replaceChildren();
+  if (!trackPrefix && liveScope) liveMarkdownPrefixes.delete(target);
+  const lines = text.slice(offset).split("\n");
   const visualization = window.AgentHubVisualization;
   const visualizationOwner = visualizationResponseOwners.get(target);
   const isVisualizationLine = (line) => visualizationOwner && visualization?.markerLine(line);
   const headingPattern = /^\s*(#{1,6})\s+(.+)$/u;
   const listItemPattern = /^\s*(?:([-+*])|(\d+)\.)\s+(.+)$/u;
+  let checkpoint = null;
+  const visualizations = [];
+  let measuredLine = 0;
+  let measuredOffset = offset;
+  let canCheckpoint = trackPrefix;
+  let canEndAtBlank = true;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) {
       index += 1;
+      // The parser must reach a terminated blank outside a block. Lists can
+      // consume later items past any number of blanks, so keep the list open.
+      if (canCheckpoint && canEndAtBlank && index < lines.length && target.lastChild) {
+        checkpoint = { index, anchor: target.lastChild };
+      }
       continue;
     }
+    canEndAtBlank = true;
     const fence = MessageView.markdownFenceStart(line);
     if (fence) {
       const code = [];
@@ -7991,14 +8326,22 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       continue;
     }
     if (isVisualizationLine(line)) {
+      // The next append may pass this boundary only after the exact card
+      // has loaded its artifact. An unavailable card must retry on append.
+      canCheckpoint = false;
       const { provider, threadId, streamId, turnId, itemId } = visualizationOwner;
       const load = provider === "codex" && threadId && streamId && turnId && itemId
         ? (markerHash, clientTraceId) => new Promise((resolve, reject) => emit("history:visualization", {
             provider, threadId, streamId, turnId, itemId, markerHash, clientTraceId, resolve, reject,
           }))
         : null;
-      target.append(visualization.card(line, load));
+      const card = visualization.card(line, load);
+      target.append(card);
       index += 1;
+      if (trackPrefix && index < lines.length) {
+        while (measuredLine < index) measuredOffset += lines[measuredLine++].length + 1;
+        visualizations.push({ anchor: card, offset: measuredOffset });
+      }
       continue;
     }
     const disclosure = detailsDepth < 32 ? MessageView.markdownDetailsAt(lines, index) : null;
@@ -8048,6 +8391,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     }
     const list = line.match(listItemPattern);
     if (list) {
+      canEndAtBlank = false;
       const ordered = Boolean(list[2]);
       const node = document.createElement(ordered ? "ol" : "ul");
       if (ordered && Number(list[2]) !== 1) node.start = Number(list[2]);
@@ -8105,7 +8449,15 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     const technicalRows = renderTechnicalRows(extracted.rows);
     if (technicalRows) target.append(technicalRows);
   }
-  MessageView.restoreMarkdownDetailsState(target, disclosureState);
+  if (disclosureState) MessageView.restoreMarkdownDetailsState(target, disclosureState);
+  if (checkpoint) {
+    liveMarkdownPrefixes.set(target, {
+      scope: liveScope, text, anchor: checkpoint.anchor, visualizations,
+      offset: text.length - lines.slice(checkpoint.index).join("\n").length,
+    });
+  } else if (reusePrefix || visualizations.length) {
+    liveMarkdownPrefixes.set(target, { scope: liveScope, text, anchor, offset, visualizations });
+  } else if (liveScope) liveMarkdownPrefixes.delete(target);
 }
 
 function activityDisclosureSummary({ label = "Выполненные действия", count = 0, stage = "" } = {}) {
@@ -8154,17 +8506,120 @@ function syncDeferredDisclosure(details) {
   deferredDisclosureControllers.get(details)?.sync();
 }
 
-function activityFeedNode(activities, { groupId = "", open = false } = {}) {
+function activityCountOf(value) {
+  return value?.activityCount ?? value?.activities?.length ?? 0;
+}
+
+const actionDisclosureLoads = new WeakMap();
+
+function clearActionDisclosure(details) {
+  const owner = actionDisclosureLoads.get(details);
+  if (!owner) return;
+  details.removeEventListener("toggle", owner.onToggle);
+  actionDisclosureLoads.delete(details);
+}
+
+function configureActionDisclosure(details, content, identity, scope, groupId, archiveSource, { inline = false, count } = {}) {
+  const { provider, threadId, turnId } = identity;
+  const streamId = identity.streamId ?? "";
+  const key = JSON.stringify([streamId, provider, threadId, turnId, scope, groupId, archiveSource, inline]);
+  const previous = actionDisclosureLoads.get(details);
+  if (previous?.key === key) {
+    previous.count = count;
+    return details;
+  }
+  clearActionDisclosure(details);
+  if (!inline) {
+    deferredDisclosureControllers.get(details)?.dispose();
+    deferredDisclosureControllers.delete(details);
+    details.open = false;
+  }
+  content.replaceChildren();
+  const owner = { key, onToggle, count, pending: false };
+  let started = false;
+  let requestedCount;
+  let reopenedWhilePending = false;
+  actionDisclosureLoads.set(details, owner);
+  details.addEventListener("toggle", onToggle);
+
+  function onToggle() {
+    if (!details.open || !details.isConnected) return;
+    if (owner.pending) {
+      if (scope === "series") reopenedWhilePending = true;
+      return;
+    }
+    if (started && (inline || scope === "archive-series" || scope === "series" && requestedCount === owner.count)) return;
+    void load(0);
+  }
+  async function load(offset, generation) {
+    if (owner.pending || !details.isConnected) return;
+    owner.pending = true;
+    const status = el("div", {
+      class: "activity-load-status", role: "status", "aria-label": "Загрузка выполненных действий",
+      text: "..................",
+    });
+    const current = () => details.isConnected && actionDisclosureLoads.get(details) === owner;
+    if (offset === 0) {
+      started = true;
+      requestedCount = owner.count;
+      content.replaceChildren(status);
+    }
+    else content.append(status);
+    try {
+      const read = new Promise((resolve, reject) => emit("history:activity-page", {
+        identity: { provider, threadId, turnId, streamId },
+        activityPage: { turnId, scope, ...(groupId ? { groupId } : {}), offset,
+          ...(generation ? { generation } : {}), ...(archiveSource ? { archiveSource } : {}) },
+        resolve, reject,
+      }));
+      const page = await read;
+      if (!current()) return;
+      status.replaceWith(...(page.entries.length ? page.entries.map(activityItemNode)
+        : [el("div", { role: "status", text: "Действий нет" })]));
+      if (page.nextOffset != null) {
+        const more = el("button", { type: "button", text: "Ещё действия" });
+        more.addEventListener("click", () => { more.remove(); void load(page.nextOffset, page.generation); }, { once: true });
+        content.append(more);
+      }
+    } catch (error) {
+      if (!current()) return;
+      const failure = el("div", { role: "status", text: error.message || "Не удалось загрузить действия" });
+      status.replaceWith(failure);
+      const retry = el("button", { type: "button", text: "Повторить" });
+      retry.addEventListener("click", () => { failure.remove(); retry.remove(); void load(offset, generation); }, { once: true });
+      content.append(retry);
+    } finally {
+      owner.pending = false;
+      if (reopenedWhilePending) {
+        reopenedWhilePending = false;
+        if (current()) onToggle();
+      }
+    }
+  }
+  return details;
+}
+
+function activityFeedNode(activities, {
+  groupId = "", open = false, identity = null, scope = "turn", count, existing, archiveSource, label,
+} = {}) {
   const values = Array.isArray(activities) ? activities : [];
-  if (!values.length) return null;
+  const lazy = count != null && identity?.provider && identity?.threadId && identity?.turnId;
+  if (!(lazy ? count : values.length)) return null;
+  const requestedGroup = ["group", "archive", "series", "archive-series"].includes(scope) ? groupId : "";
+  if (lazy && existing) {
+    renderActivityDisclosureSummary(existing.querySelector("summary"), { count, label });
+    return configureActionDisclosure(existing, existing.querySelector(".activity-list"), identity, scope,
+      requestedGroup, archiveSource, { count });
+  }
   const content = el("div", { class: "activity-list", "data-deferred-disclosure-content": "" });
   const details = el("details", {
     class: "activity-feed",
-    ...(groupId ? { "data-trace-group-id": groupId, open } : {}),
+    ...(groupId ? { "data-trace-group-id": groupId, open: !lazy && open } : {}),
   }, [
-    activityDisclosureSummary({ count: values.length }),
+    activityDisclosureSummary({ count: count ?? values.length, label }),
     content,
   ]);
+  if (lazy) return configureActionDisclosure(details, content, identity, scope, requestedGroup, archiveSource, { count });
   return configureDeferredDisclosure(details, content, (target) => {
     target.replaceChildren(...values.map(activityItemNode));
   });
@@ -8172,7 +8627,8 @@ function activityFeedNode(activities, { groupId = "", open = false } = {}) {
 
 function visibleTurnTraceGroups(groups) {
   return (Array.isArray(groups) ? groups : []).filter((group) => (
-    String(group?.reasoning ?? "").trim() || (group?.activities?.length ?? 0) > 0
+    String(group?.reasoning ?? "").trim() || activityCountOf(group) > 0
+    || Number(group?.omittedGroupsBefore) > 0
   ));
 }
 
@@ -8222,6 +8678,156 @@ function traceOutputNodes(group, identity) {
   return [el("div", { class: "turn-trace-phase", "data-phase": group.phase, text: label }), body];
 }
 
+function turnExchangeKey(message) {
+  const provider = String(message?.provider ?? "");
+  const thread = String(message?.threadId ?? "");
+  const turn = String(message?.turnId ?? "");
+  return provider && thread && turn ? JSON.stringify([provider, thread, turn]) : "";
+}
+
+function turnExchangeUsers(messages) {
+  const users = new Map();
+  for (const message of messages) {
+    const turn = turnExchangeKey(message);
+    if (!turn || message.role !== "user" || message.providerAccepted === false) continue;
+    if (!users.has(turn)) users.set(turn, []);
+    users.get(turn).push(message);
+  }
+  return users;
+}
+
+function turnHistoryPlan(owner, exchangeUsers) {
+  const users = exchangeUsers.get(turnExchangeKey(owner)) ?? [];
+  const steers = users.filter(message => message.turnUserSlot === "steer");
+  const groups = visibleTurnTraceGroups(owner.activityGroups);
+  const hasToolTimeline = Array.isArray(owner.activityTimeline);
+  const perPhaseActions = groups.some(group => group.phase === "partial_answer");
+  const items = [];
+  let placedSteers = 0;
+  function place(item, anchor) {
+    if (anchor) {
+      const matches = users.filter(user => ["clientUserMessageId", "itemId", "sourceOccurrenceId"]
+        .some(key => anchor[key] && user[key] === anchor[key]));
+      if (matches.length === 1) {
+        const slot = steers.indexOf(matches[0]) + 1;
+        while (placedSteers < slot) items.push({ user: steers[placedSteers++] });
+      }
+    }
+    items.push(item);
+  }
+  const entries = hasToolTimeline ? activityTimelineItems(owner.activityGroups, owner.activityTimeline)
+    : groups.length ? groups.flatMap(group => [
+    ...(String(group.reasoning ?? "").trim() || (perPhaseActions && group.activityCount > 0) ? [{ group }] : []),
+    ...(group.activities ?? []).map(activity => ({ activity })),
+  ]) : (owner.activities ?? []).map(activity => ({ activity }));
+  const positioned = new Map();
+  for (const [slot, entry] of entries.entries()) {
+    if (hasToolTimeline) break;
+    const position = (entry.group ?? entry.activity).nativeOrder;
+    if (!position?.sequence || !Number.isSafeInteger(position.index)) continue;
+    if (!positioned.has(position.sequence)) positioned.set(position.sequence, []);
+    positioned.get(position.sequence).push({ slot, entry, index: position.index });
+  }
+  // Late text may materialize an earlier item. Reorder only comparable native
+  // entries, leaving legacy entries and other observation sequences in place.
+  for (const sequence of positioned.values()) {
+    const ordered = sequence.toSorted((a, b) => a.index - b.index);
+    for (const [index, { slot }] of sequence.entries()) entries[slot] = ordered[index].entry;
+  }
+  for (const entry of entries) place(entry, (entry.group ?? entry.activity ?? entry.series).exchangeAfterUser);
+  while (placedSteers < steers.length) items.push({ user: steers[placedSteers++] });
+  return { items, groups, perPhaseActions, hasToolTimeline };
+}
+
+function turnHistoryEntries(history, owner, { readOnly = false, task = currentTask(), actionFeeds } = {}) {
+  const omission = traceOmissionNode(history.groups, owner);
+  const nodes = history.items.map(({ user, group, activity, series }) => {
+    if (series) return toolSeriesNode(series, owner, { actionFeeds });
+    if (activity) return el("div", { class: "activity-list" }, [activityItemNode(activity)]);
+    if (group) {
+      const actions = !history.hasToolTimeline && history.perPhaseActions && group.activityCount > 0
+        ? activityFeedNode(null, { count: group.activityCount, identity: owner, groupId: group.id,
+          scope: "group", existing: actionFeeds?.get(group.id) }) : null;
+      return el("section", { class: "turn-trace-block", "data-turn-history-item": group.sourceItemId }, [
+        ...traceOutputNodes(group, owner),
+        ...(actions ? [actions] : []),
+      ]);
+    }
+    const node = renderMessage({ ...user, messageKey: MessageView.messageKey(user) }, { readOnly, task });
+    return el("section", { class: "turn-history-user",
+      "data-turn-history-item": user.itemId || user.clientUserMessageId }, [node]);
+  }).filter(Boolean);
+  return omission ? [omission, ...nodes] : nodes;
+}
+
+function turnHistoryActionOptions(history, owner) {
+  if (history.hasToolTimeline) return null;
+  const grouped = history.groups.some(group => group.activityCount > 0);
+  if (grouped && history.perPhaseActions) return null;
+  const count = grouped
+    ? history.groups.reduce((total, group) => total + (group.activityCount ?? 0), 0)
+    : owner.activityCount;
+  return count ? { count, scope: grouped ? "grouped" : "turn" } : null;
+}
+
+function turnHistoryActionFeed(history, owner, actionFeeds) {
+  const options = turnHistoryActionOptions(history, owner);
+  if (!options) return null;
+  const groupId = TURN_TRACE_ACTIVITY_GROUP_ID;
+  const actions = activityFeedNode(null, { ...options, identity: owner, groupId, existing: actionFeeds?.get(groupId) });
+  actions?.classList.add("turn-trace-activities");
+  return actions;
+}
+
+function savedTurnHistoryNode(history, owner, options) {
+  const actionOptions = turnHistoryActionOptions(history, owner);
+  if (!actionOptions && !history.items.length && history.groups.every(group => !group.omittedGroupsBefore && !group.omittedActivities)) return null;
+  const actions = actionOptions ? el("div", { class: "activity-list" }) : null;
+  const content = el("div", { class: "turn-history-items turn-trace-groups", "data-deferred-disclosure-content": "" });
+  const details = el("details", { class: "turn-trace", "data-turn-history": "" }, [
+    activityDisclosureSummary({ count: history.items.length + (actionOptions?.count ?? 0) }),
+    content,
+  ]);
+  const render = (target) => {
+    target.replaceChildren(...turnHistoryEntries(history, owner, options));
+    if (actions) target.append(actions);
+  };
+  if (history.items.some(item => item.user)) {
+    // Exact user messages must be addressable by pins, search and citations
+    // while the completed turn's history is closed.
+    render(content);
+  } else {
+    configureDeferredDisclosure(details, content, render);
+  }
+  if (actions) {
+    configureActionDisclosure(details, actions, owner, actionOptions.scope, "", undefined, { inline: true });
+  }
+  return details;
+}
+
+function activityTimelineItems(groups, timeline) {
+  return timeline.flatMap(entry => {
+    if (entry.seriesId) return [{ series: entry }];
+    const group = groups?.[entry.groupIndex];
+    return group ? [{ group }] : [];
+  });
+}
+
+function toolSeriesNode(series, identity, { actionFeeds, archiveSource } = {}) {
+  const { count, seriesId } = series;
+  return activityFeedNode(null, {
+    groupId: seriesId, identity, count, label: "Вызовы инструментов",
+    scope: archiveSource ? "archive-series" : "series", archiveSource,
+    existing: actionFeeds?.get(seriesId),
+  });
+}
+
+function toolTimelineNodes(groups, timeline, identity, options) {
+  return activityTimelineItems(groups, timeline).map(({ group, series }) =>
+    series ? toolSeriesNode(series, identity, options)
+      : el("section", { class: "turn-trace-block" }, traceOutputNodes(group, identity))).filter(Boolean);
+}
+
 function requestTracePage(identity, tracePage, commandId) {
   const boundIdentity = { ...identity, streamId: identity.streamId || currentTask()?.streamId };
   return new Promise((resolve, reject) => emit("history:trace-page", { identity: boundIdentity,
@@ -8237,6 +8843,7 @@ function traceArchiveNode(identity) {
     el("summary", { text: "Все этапы" }), content, previous, next, status,
   ]);
   let page = null;
+  let source = null;
   let pending = false;
   const trace = window.AgentHubCommandTrace;
   const offsets = [];
@@ -8249,8 +8856,7 @@ function traceArchiveNode(identity) {
     status.textContent = "Загрузка…";
     try {
       const result = await requestTracePage(identity, {
-        turnId: identity.turnId, offset,
-        ...(page ? { generation: page.generation, sourceSize: page.sourceSize, sourceHash: page.sourceHash } : {}),
+        turnId: identity.turnId, offset, ...source,
       }, commandId);
       if (!details.isConnected) {
         trace.record("ui-render", "trace-page-paint", trace.now() - started, commandId, {}, Date.now(), "cancelled");
@@ -8259,10 +8865,18 @@ function traceArchiveNode(identity) {
       if (direction === "next") offsets.push(page.offset);
       if (direction === "previous") offsets.pop();
       page = result;
-      content.replaceChildren(...page.groups.map((group) => el("section", {}, [
-        ...(group.reasoning ? traceOutputNodes(group, identity) : []),
-        ...group.activities.map(activityItemNode),
-      ])));
+      const { generation, sourceSize, sourceHash } = result;
+      source = { generation, sourceSize, sourceHash };
+      content.replaceChildren(...(Array.isArray(page.activityTimeline)
+        ? toolTimelineNodes(page.groups, page.activityTimeline, identity, { archiveSource: { ...source, offset: page.offset } })
+        : page.groups.map(group => {
+        const actions = activityFeedNode(group.activities, { count: group.activityCount, identity,
+          groupId: group.id, scope: "archive", archiveSource: source });
+        return el("section", {}, [
+          ...(group.reasoning ? traceOutputNodes(group, identity) : []),
+          ...(actions ? [actions] : []),
+        ]);
+      })));
       status.textContent = "";
       trace.afterPaint("ui-render", "trace-page-paint", started, commandId, { direction, groupCount: page.groups.length },
         null, () => details.isConnected && details.open && page === result);
@@ -8297,13 +8911,18 @@ function traceOmissionNode(groups, identity = null) {
     : el("div", { class: "turn-trace-omission", text: "Показаны последние этапы" });
 }
 
-function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(), identity = null } = {}) {
+function turnTraceGroupsNode(values, { openGroupIds = new Set(), identity = null, actionFeeds } = {}) {
   const omission = traceOmissionNode(values, identity);
+  if (Array.isArray(identity?.activityTimeline)) {
+    const nodes = toolTimelineNodes(values, identity.activityTimeline, identity, { actionFeeds });
+    return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...nodes] : nodes);
+  }
   if (values.some(group => group.phase === "partial_answer")) {
     const blocks = values.map((group, index) => {
       const output = group.reasoning ? traceOutputNodes(group, identity) : [];
       const activities = activityFeedNode(group.activities, {
         groupId: group.id, open: openGroupIds.has(group.id),
+        count: group.activityCount, identity, scope: "group", existing: actionFeeds?.get(group.id),
       });
       return el("section", {
         class: "turn-trace-block",
@@ -8317,38 +8936,46 @@ function turnTraceGroupsNode(values, { liveStage = "", openGroupIds = new Set(),
     class: "turn-trace-block",
     "data-trace-index": String(index),
   }, traceOutputNodes(group, identity)));
-  if (content.activities.length) {
-    const activityContent = el("div", {
-      class: "activity-list",
-      "data-deferred-disclosure-content": "",
-    });
-    const activityDetails = el("details", {
-      class: "turn-trace-activities",
-      "data-trace-group-id": TURN_TRACE_ACTIVITY_GROUP_ID,
-      open: liveTraceDisclosureOpen({
-        groupId: TURN_TRACE_ACTIVITY_GROUP_ID,
-        openGroupIds,
-      }),
-    }, [
-      activityDisclosureSummary({ count: content.activities.length, stage: liveStage }),
-      activityContent,
-    ]);
-    blocks.push(configureDeferredDisclosure(activityDetails, activityContent, (target) => {
-      target.replaceChildren(...content.activities.map(activityItemNode));
-    }));
+  const actionCount = values.some(group => group.activityCount != null)
+    ? values.reduce((total, group) => total + activityCountOf(group), 0) : undefined;
+  const activities = activityFeedNode(content.activities, {
+    groupId: TURN_TRACE_ACTIVITY_GROUP_ID, open: liveTraceDisclosureOpen({ groupId: TURN_TRACE_ACTIVITY_GROUP_ID, openGroupIds }),
+    count: actionCount, identity, scope: "grouped", existing: actionFeeds?.get(TURN_TRACE_ACTIVITY_GROUP_ID),
+  });
+  if (activities) {
+    activities.classList.add("turn-trace-activities");
+    blocks.push(activities);
   }
   return el("div", { class: "turn-trace-groups" }, omission ? [omission, ...blocks] : blocks);
 }
 
-function turnTraceNode(groups, identity = null) {
+function turnTraceNode(identity) {
+  const groups = identity.activityGroups;
+  if (Array.isArray(identity?.activityTimeline)) {
+    const reasoningCount = identity.activityTimeline.filter(entry => entry.groupIndex != null).length;
+    if (identity.traceOnly || !reasoningCount) return turnTraceGroupsNode(groups ?? [], { identity });
+    const content = el("div", { "data-deferred-disclosure-content": "" });
+    const details = el("details", { class: "turn-trace" }, [activityDisclosureSummary({
+      label: "Рассуждения", count: reasoningCount,
+    }), content]);
+    return configureDeferredDisclosure(details, content, target => {
+      target.replaceChildren(turnTraceGroupsNode(groups ?? [], { identity }));
+    });
+  }
   const values = visibleTurnTraceGroups(groups);
   if (!values.length) return null;
   if (identity?.traceOnly || values.some(group => group.phase === "partial_answer")) return turnTraceGroupsNode(values, { identity });
-  const activityCount = values.reduce((total, group) => total + (group.activities?.length ?? 0), 0);
   const content = turnTraceContent(values);
+  const grouped = values.some(group => activityCountOf(group) > 0);
+  const actionCount = grouped
+    ? (values.some(group => group.activityCount != null)
+      ? values.reduce((total, group) => total + activityCountOf(group), 0) : undefined)
+    : identity?.activityCount;
+  const activities = grouped ? content.activities : identity?.activities ?? [];
+  const lazyActions = Boolean(actionCount && identity?.provider && identity?.threadId && identity?.turnId);
   const summary = turnTraceSummary({
     reasoningCount: content.reasoningBlocks.length,
-    activityCount,
+    activityCount: actionCount ?? activities.length,
   });
   if (traceOmissionNode(values)) summary.label += " · последние";
   const expanded = el("div", {
@@ -8359,7 +8986,8 @@ function turnTraceNode(groups, identity = null) {
     activityDisclosureSummary(summary),
     expanded,
   ]);
-  return configureDeferredDisclosure(details, expanded, (target) => {
+  const actionList = lazyActions ? el("div", { class: "activity-list" }) : null;
+  configureDeferredDisclosure(details, expanded, (target) => {
     const omission = traceOmissionNode(values, identity);
     if (omission) target.append(omission);
     values.filter(group => String(group.reasoning ?? "").trim()).forEach((group, index) => {
@@ -8368,10 +8996,13 @@ function turnTraceNode(groups, identity = null) {
         "data-trace-index": String(index),
       }, traceOutputNodes(group, identity)));
     });
-    if (content.activities.length) {
-      target.append(el("div", { class: "activity-list" }, content.activities.map(activityItemNode)));
-    }
+    if (actionList) target.append(actionList);
+    else if (activities.length) target.append(el("div", { class: "activity-list" }, activities.map(activityItemNode)));
   });
+  if (actionList) {
+    configureActionDisclosure(details, actionList, identity, grouped ? "grouped" : "turn", "", undefined, { inline: true });
+  }
+  return details;
 }
 
 function messageActionButton({ icon, label, action, onClick, pressed = null, disabled = false }) {
@@ -8459,7 +9090,7 @@ function renderMessageActions(message, role) {
 }
 
 function syncMessagePinActions() {
-  for (const button of chatLog.querySelectorAll("[data-message-pin]")) {
+  for (const button of chatScroll.querySelectorAll("[data-message-pin]")) {
     const article = button.closest(".msg-stack")?.querySelector("[data-message-key]");
     const messageKey = String(article?.dataset.messageKey ?? "");
     const pinned = pinsForTask().some((pin) => pin.messageKey === messageKey);
@@ -8475,7 +9106,7 @@ function syncMessagePinActions() {
 
 function syncAnswerEnd(article, message) {
   const isFinal = message.role === "agent" && message.kind !== "subagent" && message.terminalRevision > 0
-    && (message.semanticSlot === "final" || ["final", "final_answer"].includes(message.phase)
+    && (message.semanticSlot === "final" || MessageView.isFinalResponsePhase(message.phase)
       || (!message.phase && ["completed", "failed", "cancelled"].includes(message.projectionState)));
   const end = article.lastElementChild?.hasAttribute("data-answer-end") ? article.lastElementChild : null;
   if (isFinal && !end) article.append(el("span", { "data-answer-end": "", "aria-hidden": "true" }));
@@ -8485,6 +9116,7 @@ function syncAnswerEnd(article, message) {
 function renderMessage(message, { readOnly = false, task = currentTask() } = {}) {
   const role = message.role === "user" ? "user" : message.role === "system" ? "system" : "agent";
   const maintenance = role === "system" && message.kind === "maintenance";
+  const interstream = role === "user" && message.kind === "interstream";
   const subagent = role === "agent" && message.kind === "subagent";
   const subagentTitle = subagent ? subagentResponseTitle(message) : "";
   const article = el(subagent ? "details" : "article", {
@@ -8553,7 +9185,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     // Markdown собирается только безопасными DOM-узлами; сырой HTML не исполняется.
     if (renderResponseAnnotations(target, message)) return;
     if (role === "agent" && (message.provider || task?.provider) === "codex"
-      && (!message.phase || message.phase === "final_answer")) {
+      && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
       visualizationResponseOwners.set(target, {
         ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,
       });
@@ -8572,22 +9204,56 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     body.dataset.deferredMessageBody = "";
     configureDeferredUserMessageBody(body, {
       expanded: Boolean(message.id && expandedUserMessageIds.has(message.id)),
-      renderPreview: (target) => renderDeferredMessagePreview(target, deferredPreview, message),
+      renderPreview: (target) => {
+        const { text, sourceLine } = deferredPreview;
+        const preview = el("p", { class: "msg-deferred-preview" });
+        if (sourceLine && text.includes("](") && !MessageView.markdownFenceStart(sourceLine)) {
+          let fileContext;
+          appendReportPreviewLine(preview, sourceLine, text.length, (raw) => {
+            const value = markdownLinkValue(raw);
+            const taskLink = TaskReferences.link(value);
+            if (taskLink) return taskLink;
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task), { rejectExternalUris: true });
+          });
+        } else {
+          preview.textContent = text;
+        }
+        target.append(preview);
+      },
       renderFull: renderBody,
     });
   } else renderBody(body);
 
   if (maintenance) article.append(body);
-  else { article.append(head); if (!readOnly) syncMessageUploadActions(head, message); }
-  const trace = turnTraceNode(message.activityGroups, message);
-  const activity = trace ? null : activityFeedNode(message.activities);
+  else {
+    article.append(head);
+    if (!readOnly) {
+      syncMessageUploadActions(head, message);
+      syncRejectedMessageAction(head, message);
+    }
+  }
+  const traceIdentity = { ...message, streamId: message.streamId || task?.streamId };
+  const trace = message.turnHistory
+    ? savedTurnHistoryNode(message.turnHistory, traceIdentity, { readOnly, task })
+    : turnTraceNode(traceIdentity);
   if (trace) article.append(trace);
-  else if (activity) article.append(activity);
+  else {
+    const activity = activityFeedNode(message.activities, { count: message.activityCount, identity: traceIdentity });
+    if (activity) article.append(activity);
+  }
   const attachmentStrip = Array.isArray(message.attachments) && message.attachments.length > 0
-    ? renderAttachmentStrip(message.attachments, { readOnly: true })
+    ? renderAttachmentStrip(message.attachments, {
+      readOnly: true,
+      generatedFinal: !readOnly && role === "agent" && !subagent && message.provider === "codex"
+        && Number(message.terminalRevision) > 0 ? { message, taskId: task?.id } : null,
+    })
     : null;
   if (!maintenance && role === "user") {
     article.append(el("div", { class: "msg-user-bubble" }, [body, attachmentStrip]));
+    if (interstream) {
+      article.classList.add("msg-interstream");
+      updateUserMessageDisclosure(article);
+    }
   } else if (!maintenance) {
     article.append(body);
     if (attachmentStrip) article.append(attachmentStrip);
@@ -8664,8 +9330,18 @@ document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link) return;
   const localPath = link.dataset.agentHubLocalLink;
-  if (!event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey
-    && !event.metaKey && !event.shiftKey && link.closest("[data-chat-pane] .msg-body")) {
+  const ordinaryClick = !event.defaultPrevented && event.button === 0 && !event.altKey
+    && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  if (ordinaryClick && link.hasAttribute("data-agent-hub-turn-link")) {
+    const turn = window.AgentHubNavigationTabs.parseChatTurnRoute(link.hash);
+    if (turn) {
+      event.preventDefault();
+      if (link.closest("[data-attachment-viewer-document]")) closeAttachmentViewer();
+      emit("turn:open", turn);
+      return;
+    }
+  }
+  if (ordinaryClick && link.closest("[data-chat-pane] .msg-body")) {
     const preview = resourceInteractions.imageLinkPreview({
       href: link.href,
       localPath,
@@ -8685,6 +9361,14 @@ document.addEventListener("click", (event) => {
         }],
       });
       if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
+      return;
+    }
+    const format = localPath && documentPreview.kind({ name: localPath });
+    if (format) {
+      event.preventDefault();
+      const name = resourceInteractions.workspaceFilePath(localPath).replaceAll("\\", "/").split("/").at(-1);
+      const resource = resourceInteractions.linkResource({ href: link.href, localPath, name });
+      emitAttachmentOpen({ localPath, format, resource, name }, event);
       return;
     }
   }
@@ -8743,7 +9427,7 @@ function renderResponseAnnotations(body, message) {
 
 function renderResponseCitation(citation) {
   const control = MessageView.responseCitationControl(citation);
-  return el(control.tagName, {
+  const node = el(control.tagName, {
     class: control.className,
     ...(control.unavailable ? {
       role: "group",
@@ -8763,6 +9447,8 @@ function renderResponseCitation(citation) {
     control.unavailable ? el("span", { class: "msg-response-citation-quote",
       "data-citation-unavailable": control.unavailable, "aria-hidden": "true" }) : null,
   ]);
+  if (control.interactive && citation.retainedAnnotation) retainedAnnotationCards.set(node, citation.retainedAnnotation);
+  return node;
 }
 
 function renderResponseCitations(message) {
@@ -8848,19 +9534,45 @@ function focusResponseAnnotationCard(button) {
   const targetKey = String(button?.dataset?.responseCitationTarget ?? "");
   const index = String(button?.dataset?.responseCitationIndex ?? "");
   if (!targetKey || !index) return false;
-  const root = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === targetKey);
-  const target = root?.querySelector?.(
+  const root = renderedResponseAnnotationSourceRoot(targetKey);
+  const article = root?.matches(".msg-user") ? root : root?.querySelector(":scope > .msg-user");
+  if (!article) return false;
+  materializeDeferredCitationSource(article, "message-body");
+  const target = article.querySelector(
     `.msg-annotation-content[data-response-annotation-index="${index}"]`,
   );
   if (!target) return false;
-  const article = target.closest(".msg-user");
-  const body = article?.querySelector(".msg-body[data-user-message-disclosure]");
+  const exchange = article.closest("details[data-turn-history]");
+  if (exchange) exchange.open = true;
+  const body = article.querySelector(".msg-body[data-user-message-disclosure]");
   if (body?.classList.contains("is-collapsed")) {
     const id = messageDisclosureId(article);
     if (id) expandedUserMessageIds.add(id);
     body.classList.remove("is-collapsed");
     updateUserMessageDisclosure(article);
   }
+  return highlightResponseAnnotation(target);
+}
+
+function focusRetainedResponseAnnotationCard(button) {
+  const retained = retainedAnnotationCards.get(button);
+  if (!retained || !button.dataset.responseCitationTarget) return false;
+  const index = String(button.dataset.responseCitationIndex ?? "");
+  const quoting = button.closest(".msg");
+  if (!quoting?.isConnected || retained.index !== Number(index)) return false;
+  const annotations = [];
+  annotations[retained.index - 1] = retained.annotation;
+  const body = el("div", { class: "msg-body" });
+  if (!renderResponseAnnotations(body, { role: "user", responseAnnotations: annotations })) return false;
+  activeSourceCitationCleanup?.();
+  recoveredCitationSource?.remove();
+  recoveredCitationSource = el("article", { class: "msg msg-user msg-recovered-citation" }, [body]);
+  quoting.before(recoveredCitationSource);
+  const target = body.querySelector(".msg-annotation-content");
+  return target ? highlightResponseAnnotation(target) : false;
+}
+
+function highlightResponseAnnotation(target) {
   target.classList.remove("is-citation-target");
   window.requestAnimationFrame(() => {
     target.classList.add("is-citation-target");
@@ -8909,7 +9621,8 @@ function sourceMessageProjection(source) {
 
 function renderedResponseAnnotationSourceRoot(renderedKey) {
   if (!renderedKey) return null;
-  const historyRoot = Array.from(chatLog.children).find((node) => node.dataset?.messageKey === renderedKey);
+  const historyRoot = Array.from(chatScroll.querySelectorAll("[data-message-key]"))
+    .find((node) => node.dataset.messageKey === renderedKey);
   if (historyRoot) return historyRoot;
   return chatLive.dataset?.messageKey === renderedKey ? chatLive : null;
 }
@@ -8923,7 +9636,8 @@ function revealResponseCitationSource(article, surface) {
 
 function materializeDeferredCitationSource(article, surfaceKind) {
   if (!article || surfaceKind !== "message-body") return;
-  const body = article.querySelector(".msg-body[data-deferred-message-body]");
+  const body = [...article.querySelectorAll(".msg-body[data-deferred-message-body]")]
+    .find(node => node.closest("[data-role]") === article);
   if (!body || !deferredUserMessageBodyRenderers.has(body)) return;
   const disclosure = article.querySelector("[data-message-disclosure]");
   if (body.classList.contains("is-collapsed") && disclosure) disclosure.click();
@@ -8937,7 +9651,7 @@ async function openResponseCitationSource(button, commandId, started) {
   const streamId = currentTask()?.streamId;
   const threadId = currentTask()?.threadId;
   const navigation = ++sourceCitationNavigation;
-  const current = () => navigation === sourceCitationNavigation && button.isConnected
+  const current = () => navigation === sourceCitationNavigation && root.dataset.view === "chat"
     && taskId === state.selectedId && streamId === currentTask()?.streamId
     && threadId === currentTask()?.threadId;
   activeSourceCitationCleanup?.();
@@ -8976,38 +9690,68 @@ async function verifiedCitationSurface(surface, source, contentDigest) {
     && responseAnnotationSourceHashesMatch(source, { contentHash, surfaceHash, selectionHash });
 }
 
-async function matchingCitationSurface(message, surface, source, verifiedContentHash) {
-  const contentDigest = verifiedContentHash ?? responseAnnotationSha256(responseAnnotationSourceContent(message, source));
-  if (await verifiedCitationSurface(surface, source, contentDigest)) return surface;
+async function matchingCitationRange(message, surface, source) {
+  const contentDigest = responseAnnotationSha256(responseAnnotationSourceContent(message, source));
+  if (await verifiedCitationSurface(surface, source, contentDigest)) return source;
 
-  // Previously saved offsets include the old card text. Reconstruct that
-  // presentation only for an exact source read, leaving the current card alone.
+  // A receipt can update an inline card without changing the saved answer.
+  // Verify the old offsets against its reconstructed presentation, then
+  // translate only a selection outside the changed text to the real surface.
   const selector = "[data-response-citation-original-quote]";
   if (await contentDigest !== source.contentHash || !surface.querySelector(selector)) return null;
   const original = surface.cloneNode(true);
+  let shift = 0;
   for (const card of original.querySelectorAll(selector)) {
     const text = card.dataset.responseCitationOriginalQuote;
-    const quote = card.querySelector(".msg-response-citation-quote");
-    if (quote) quote.textContent = text;
-    else card.append(el("span", { class: "msg-response-citation-quote", text }));
-    delete card.dataset.responseCitationOriginalQuote;
+    let quote = card.querySelector(".msg-response-citation-quote");
+    if (!quote) {
+      quote = el("span", { class: "msg-response-citation-quote" });
+      card.append(quote);
+    }
+    const before = document.createRange();
+    before.selectNodeContents(original);
+    before.setEndBefore(quote);
+    const start = before.toString().length;
+    const displayed = quote.textContent;
+    if (displayed !== text) {
+      if (start + text.length <= source.start) shift += displayed.length - text.length;
+      else if (start < source.end) return null;
+      quote.textContent = text;
+    }
   }
-  return await verifiedCitationSurface(original, source, contentDigest) ? original : null;
+  if (!await verifiedCitationSurface(original, source, contentDigest)) return null;
+  const start = source.start + shift;
+  const end = source.end + shift;
+  const range = domRangeFromOffsets(surface, start, end);
+  return range && await responseAnnotationSha256(range.toString().trim()) === source.selectionHash ? { start, end } : null;
 }
 
-async function loadCitationBody(source, streamId, commandId) {
+function renderedCitationArticle(projection) {
+  if (!projection) return null;
+  const key = MessageView.messageKey(projection.message, projection.index);
+  let owner = renderedResponseAnnotationSourceRoot(key);
+  if (!owner) {
+    const taskId = state.selectedId;
+    const messages = MessageView.conversationSurfaceMessages(state.messages.get(taskId) ?? []);
+    const index = messages.findIndex((message, offset) => MessageView.messageKey(message, offset) === key);
+    const limit = state.messageRenderLimits.get(taskId) ?? INITIAL_MESSAGE_RENDER_LIMIT;
+    if (index >= 0 && messages.length - index > limit) {
+      // Make the already-loaded message available for hash and range checks.
+      state.messageRenderLimits.set(taskId, messages.length - index);
+      renderMessages({ preserveTop: true });
+      owner = renderedResponseAnnotationSourceRoot(key);
+    }
+  }
+  return owner?.matches("article.msg, details.msg") ? owner : owner?.querySelector("article.msg, details.msg");
+}
+
+async function resolveRetainedCitationItem(source, streamId, commandId) {
   if (!streamId || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0) return null;
   const message = await new Promise((resolve, reject) =>
     emit("history:annotation-source", { source, streamId, commandId, resolve, reject }));
-  if (responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey) return null;
-  const contentHash = await responseAnnotationSha256(responseAnnotationSourceContent(message, source));
-  if (contentHash !== source.contentHash) return null;
-  const context = [...(message.precedingAnnotations ?? []), message];
-  const surface = el("div", { class: "msg-body" });
-  renderAgentResponseBody(surface, { ...message,
-    responseCitationPresentations: MessageView.responseCitationPresentations(context, context.length - 1),
-  }, message.text);
-  return matchingCitationSurface(message, surface, source, contentHash);
+  if (responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey
+    || await responseAnnotationSha256(responseAnnotationSourceContent(message, source)) !== source.contentHash) return null;
+  return message.retainedItemId ?? source.itemId;
 }
 
 async function focusResponseCitationSource(button, { current, streamId, commandId }) {
@@ -9015,11 +9759,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
   const source = normalizedResponseAnnotationSource(target?.source);
   if (!source) return false;
   let projection = sourceMessageProjection(source);
-  const renderedKey = projection ? MessageView.messageKey(projection.message, projection.index) : "";
-  const rootNode = renderedResponseAnnotationSourceRoot(renderedKey);
-  let article = rootNode?.matches?.("article.msg, details.msg")
-    ? rootNode
-    : rootNode?.querySelector?.("article.msg, details.msg");
+  let article = renderedCitationArticle(projection);
   materializeDeferredCitationSource(article, source.surfaceKind);
   if (article && source.surfaceKind === "trace-reasoning") {
     for (const details of article.querySelectorAll("details.turn-trace")) {
@@ -9028,8 +9768,9 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
   }
   let recoveredTraceSurface = null;
+  const findSourceSurface = () => responseAnnotationSourceSurface(article, source);
   if (source.traceGroupId && article) {
-    let surface = responseAnnotationSourceSurface(article, source);
+    const surface = findSourceSurface();
     let group = surface && traceDetailSources.get(surface);
     const previewContent = group && responseAnnotationSourceContent(
       { ...projection.message, activityGroups: [group] }, source,
@@ -9043,32 +9784,40 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
     }
     projection = { ...projection, message: { ...projection.message, activityGroups: [group] } };
   }
-  const candidate = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
-  let surface = article && candidate ? await matchingCitationSurface(projection.message, candidate, source) : null;
+  let surface = recoveredTraceSurface || responseAnnotationSourceSurface(article, source);
+  let range = article && surface ? await matchingCitationRange(projection.message, surface, source) : null;
   if (!current()) return false;
-  if (!article?.isConnected) surface = null;
-  if (!surface || (surface !== candidate && !recoveredTraceSurface)) {
-    surface ??= await loadCitationBody(source, streamId, commandId);
-    if (!surface || !current()) return false;
-    const quotingArticle = button.closest("article.msg, details.msg");
-    if (!quotingArticle) return false;
-    article = el("article", { class: "msg msg-agent", "aria-label": "Исходное сообщение цитаты" }, [
-      el("div", { class: "msg-annotation-label", text: "Исходное сообщение цитаты" }),
-      surface,
-    ]);
-    quotingArticle.before(article);
-    recoveredCitationSource = article;
+  if (!range || !article?.isConnected) {
+    const itemId = await resolveRetainedCitationItem(source, streamId, commandId);
+    if (!itemId || !current()) return false;
+    const retainedSource = { ...source, itemId, messageKey: responseAnnotationSourceMessageKey({ ...source, itemId }) };
+    projection = sourceMessageProjection(retainedSource);
+    article = renderedCitationArticle(projection);
+    if (!article?.isConnected) {
+      const shown = await new Promise((resolve, reject) => emit("history:open-annotation-turn", {
+        source: retainedSource, streamId, commandId, current, resolve, reject,
+      }));
+      if (!shown || !current()) return false;
+      projection = sourceMessageProjection(retainedSource);
+      article = renderedCitationArticle(projection);
+    }
+    materializeDeferredCitationSource(article, source.surfaceKind);
+    surface = responseAnnotationSourceSurface(article, source);
+    range = surface && await matchingCitationRange({ ...projection.message, itemId: source.itemId }, surface, source);
+    if (!range || !current() || !article?.isConnected) return false;
   } else if (recoveredTraceSurface) {
     article.querySelector("[data-citation-trace]")?.remove();
     article.append(el("section", { "data-citation-trace": "" }, [surface]));
   }
-  const highlight = highlightResponseAnnotationRange(surface, source.start, source.end);
+  const highlight = highlightResponseAnnotationRange(surface, range.start, range.end);
   if (!highlight) return false;
   const previousTabIndex = surface.getAttribute("tabindex");
   const previousLabel = surface.getAttribute("aria-label");
   surface.tabIndex = -1;
   surface.dataset.responseCitationSourceFocus = "";
   surface.setAttribute("aria-label", `Цитируемый фрагмент: ${target.quote}`);
+  const surfaceExchange = surface.closest("details[data-turn-history]");
+  if (surfaceExchange) surfaceExchange.open = true;
   revealResponseCitationSource(article, surface);
   highlight.first.scrollIntoView({ behavior: "smooth", block: "center" });
   surface.focus({ preventScroll: true });
@@ -9089,7 +9838,7 @@ async function focusResponseCitationSource(button, { current, streamId, commandI
 }
 
 function focusResponseCitation(button) {
-  return focusResponseAnnotationCard(button);
+  return focusResponseAnnotationCard(button) || focusRetainedResponseAnnotationCard(button);
 }
 
 function normalizedMessageText(value) {
@@ -9111,12 +9860,13 @@ function liveCardHasContent(live) {
     liveTextAfterMessages(live)
     || normalizedMessageText(live.reasoning)
     || normalizedMessageText(live.stage)
+    || activityCountOf(live) > 0
     || visibleTurnTraceGroups(live.activityGroups).length
     || (Array.isArray(live.attachments) && live.attachments.length)
   ));
 }
 
-function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask()) {
+function populateLiveCard(node, live, fallbackAuthor = "Агент", task = currentTask(), history) {
   if (!node || !liveCardHasContent(live)) return false;
   const visibleText = liveTextAfterMessages(live);
   node.querySelector("[data-live-author]").textContent = live.author || fallbackAuthor;
@@ -9135,18 +9885,26 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     durationNode.textContent = durationLabel;
     durationNode.hidden = !durationLabel;
   }
-  const groups = visibleTurnTraceGroups(live.activityGroups).map((group) => traceCitationPresentation(group, live));
+  const visibleGroups = visibleTurnTraceGroups(live.activityGroups);
+  const groups = (history ? [] : live.activityTimeline ? live.activityGroups ?? [] : visibleGroups)
+    .map((group) => traceCitationPresentation(group, live));
   const stageDetail = node.querySelector("[data-live-stage-detail]");
-  const standaloneStageDetail = standaloneLiveStageDetail({ stage: live.stage, traceGroups: groups });
-  stageDetail.textContent = standaloneStageDetail;
-  stageDetail.hidden = !standaloneStageDetail;
+  const activeActivity = history?.items.findLast(({ activity }) =>
+    activity?.status === "running" || activity?.status === "waiting")?.activity;
+  const currentAction = history
+    ? liveStage.detail || [activeActivity?.label, String(activeActivity?.detail ?? "").split(/\r?\n/u, 1)[0]]
+      .filter(Boolean).join(" · ")
+    : standaloneLiveStageDetail({ stage: live.stage, traceGroups: visibleGroups });
+  stageDetail.textContent = currentAction;
+  stageDetail.hidden = !currentAction;
   const reasoning = node.querySelector("[data-live-reasoning]");
-  const standaloneReasoning = groups.length ? "" : live.reasoning || "";
+  const standaloneReasoning = visibleGroups.length ? "" : live.reasoning || "";
   const fileContext = currentFileLinkContext(task);
-  const activities = Array.isArray(live.activities) ? live.activities : [];
+  const activities = !history && Array.isArray(live.activities) ? live.activities : [];
   const historyMessages = state.messages.get(state.selectedId) ?? [];
   const liveMessage = {
     ...live,
+    streamId: live.streamId || task?.streamId,
     role: "agent",
     responseCitationPresentations: MessageView.responseCitationPresentations(
       [...historyMessages, { ...live, role: "agent" }],
@@ -9163,6 +9921,7 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     standaloneReasoning,
     traceGroups: groups,
     activities,
+    activityCount: live.activityCount,
     stageDetail: liveStage.detail,
     fileContext,
     bodyState: visualizationOwner ? {
@@ -9176,15 +9935,32 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   });
   reasoning.hidden = !standaloneReasoning;
   const liveTrace = node.querySelector("[data-live-trace]");
-  liveCardRenderController.reconcile(node, "trace", renderParts.trace, () => {
+  const traceOwner = [liveMessage.streamId, liveMessage.provider, liveMessage.threadId, liveMessage.turnId];
+  const historyItems = history?.items.filter(item => !item.activity).map(item => item.group
+    ? { group: traceCitationPresentation(item.group, liveMessage) } : item);
+  liveCardRenderController.reconcile(node, "trace",
+    history ? [traceOwner, historyItems, liveMessage.activityCount, history.perPhaseActions,
+      history.groups.map(({ id, activityCount, omittedGroupsBefore, omittedActivities }) =>
+        [id, activityCount, omittedGroupsBefore, omittedActivities])]
+      : { ...renderParts.trace, owner: traceOwner, activityTimeline: live.activityTimeline }, () => {
+    const actionFeeds = new Map(Array.from(liveTrace.querySelectorAll("details[data-trace-group-id]"),
+      details => [details.dataset.traceGroupId, details]));
+    if (history) {
+      const entries = turnHistoryEntries({ ...history, items: historyItems }, liveMessage, { actionFeeds });
+      const activity = turnHistoryActionFeed(history, liveMessage, actionFeeds);
+      if (activity) entries.push(activity);
+      liveTrace.replaceChildren(...(entries.length
+        ? [el("div", { class: "turn-history-items turn-trace-groups", "data-turn-history": "" }, entries)] : []));
+      return;
+    }
     const openGroupIds = new Set(Array.from(
       liveTrace.querySelectorAll("details[data-trace-group-id][open]"),
       (details) => details.dataset.traceGroupId,
     ));
-    liveTrace.replaceChildren(...(groups.length ? [turnTraceGroupsNode(groups, {
-      liveStage: liveStage.detail,
+    liveTrace.replaceChildren(...(groups.length || live.activityTimeline?.length ? [turnTraceGroupsNode(groups, {
       openGroupIds,
       identity: liveMessage,
+      actionFeeds,
     })] : []));
   });
   liveCardRenderController.reconcile(node, "trace-summary", renderParts.traceSummary, () => {
@@ -9196,14 +9972,22 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
       stage: renderParts.traceSummary.stageDetail,
     });
   });
-  liveTrace.hidden = groups.length === 0;
+  liveTrace.hidden = history ? !liveTrace.firstElementChild : groups.length === 0 && !live.activityTimeline?.length;
   const body = node.querySelector("[data-live-body]");
   liveCardRenderController.reconcile(node, "body", renderParts.body, () => {
     if (visualizationOwner) visualizationResponseOwners.set(body, visualizationOwner);
     else visualizationResponseOwners.delete(body);
     if (liveMessage.responseCitationPresentations.length) {
+      liveMarkdownPrefixes.delete(body);
       renderAgentResponseBody(body, liveMessage, visibleText, fileContext);
-    } else renderMarkdown(body, visibleText, fileContext);
+    } else {
+      const { provider, threadId, turnId, itemId, responsePhase } = liveMessage;
+      const scope = task?.id && provider && threadId && turnId && itemId
+        ? JSON.stringify([task.id, task.streamId, liveMessage.streamId, provider, threadId, turnId, itemId, responsePhase, fileContext])
+        : "";
+      if (!scope) liveMarkdownPrefixes.delete(body);
+      renderMarkdown(body, visibleText, fileContext, "agent", 0, scope);
+    }
   });
   body.hidden = !visibleText && liveMessage.responseCitationPresentations.length === 0;
   const attachmentStrip = node.querySelector("[data-live-attachments]");
@@ -9216,18 +10000,25 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
     });
     attachmentStrip.hidden = liveAttachments.length === 0;
   }
+  if (history) return true;
   const activityFeed = node.querySelector("[data-activity-feed]");
-  liveCardRenderController.reconcile(node, "activity-feed", renderParts.activityFeed, () => {
+  liveCardRenderController.reconcile(node, "activity-feed", { ...renderParts.activityFeed, owner: traceOwner,
+    lazy: live.activityCount != null, timeline: Boolean(live.activityTimeline) }, () => {
     activityFeed.open = liveActivityDisclosureOpen({
       open: activityFeed.open,
       wasHidden: activityFeed.hidden,
       visible: renderParts.activityFeed.visible,
     });
-    activityFeed.hidden = !renderParts.activityFeed.visible;
+    activityFeed.hidden = Boolean(live.activityTimeline) || !renderParts.activityFeed.visible;
     const activityList = node.querySelector("[data-activity-list]");
-    configureDeferredDisclosure(activityFeed, activityList, (target) => {
-      target.replaceChildren(...renderParts.activityFeed.activities.map(activityItemNode));
-    });
+    if (!activityFeed.hidden && live.activityCount && liveMessage.turnId) {
+      configureActionDisclosure(activityFeed, activityList, liveMessage, "turn", "");
+    } else {
+      clearActionDisclosure(activityFeed);
+      configureDeferredDisclosure(activityFeed, activityList, (target) => {
+        target.replaceChildren(...renderParts.activityFeed.activities.map(activityItemNode));
+      });
+    }
   });
   liveCardRenderController.reconcile(node, "activity-feed-summary", renderParts.activityFeedSummary, () => {
     renderActivityDisclosureSummary(node.querySelector("[data-activity-summary]"), {
@@ -9239,30 +10030,63 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
   return true;
 }
 
-function renderLive() {
+function renderLive(previousLive = null) {
   // Решение о прилипающей прокрутке принимаем до изменения высоты live-блока.
   // Иначе большой очередной фрагмент уже отодвинет низ дальше порога.
   const scrollController = chatScrollControllers.get(chatScroll);
   const scrollSnapshot = scrollController?.capture();
-  const owner = chatLog.dataset.messageOwnerKey;
-  const generation = scrollController?.animationGeneration;
-  const restoreScroll = () => {
-    if (chatLog.dataset.messageOwnerKey !== owner || scrollController?.animationGeneration !== generation) return;
-    scrollController?.afterMutation(scrollSnapshot, { preserveDistance: true });
-  };
   const stickToBottom = scrollSnapshot?.pinned || chatIsNearBottom();
   const live = state.live.get(state.selectedId);
-  if (!liveCardHasContent(live)) {
+  const layout = chatLive.parentElement;
+  const hasContent = liveCardHasContent(live);
+  if (hasContent && chatLog.style.minHeight) chatLog.style.minHeight = "";
+  const followingSameTurn = hasContent && previousLive && previousLive.turnId === live.turnId
+    && previousLive.provider === live.provider && previousLive.threadId === live.threadId;
+  const readingPrevious = previousLive && !stickToBottom && !chatLive.hidden && !scrollController?.exactNavigationActive;
+  const body = readingPrevious && followingSameTurn
+    ? chatLive.querySelector("[data-live-body]:not([hidden])") : null;
+  const bounds = body?.getBoundingClientRect();
+  const viewport = bounds && chatScroll.getBoundingClientRect();
+  const readingBody = bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom
+    && (bounds.top <= viewport.top || chatLog.getBoundingClientRect().bottom < viewport.top);
+  const bodyOffset = readingBody ? bounds.top - viewport.top : null;
+  if (readingPrevious && !followingSameTurn && previousLive.provider && previousLive.threadId && previousLive.turnId
+    && chatLive.getBoundingClientRect().top < chatScroll.getBoundingClientRect().bottom) {
+    // Removing the live card can temporarily clamp even a history reader to the bottom.
+    const anchor = captureChatAnchor({ includeLive: true, liveTurn: previousLive });
+    Object.assign(anchor, { liveProvider: previousLive.provider, liveThreadId: previousLive.threadId,
+      liveTurnId: previousLive.turnId });
+    if (!retainedLiveFinal(state.messages.get(activeChatId), anchor)) {
+      pendingLiveReadingPosition = { binding: activeChatHistoryBinding, pinned: false, anchor };
+      if (!hasContent && anchor.id && anchor.liveOffset == null) {
+        // Keep the last visible history lines in place during the gap before the final.
+        const heightToViewportEnd = chatScroll.getBoundingClientRect().bottom - chatLog.getBoundingClientRect().top;
+        if (heightToViewportEnd > chatLog.offsetHeight) chatLog.style.minHeight = heightToViewportEnd + "px";
+      }
+    }
+  }
+  if (!hasContent) {
     chatLive.hidden = true;
+    layout.hidden = true;
     if (stickToBottom) pinChatToBottom();
-    else window.requestAnimationFrame(restoreScroll);
     scheduleUnderfilledHistoryLoad();
     return;
   }
   chatLive.hidden = false;
-  populateLiveCard(chatLive, live);
+  layout.hidden = false;
+  const messages = MessageView.conversationSurfaceMessages(state.messages.get(state.selectedId) ?? []);
+  const history = turnHistoryPlan(live, turnExchangeUsers(messages));
+  populateLiveCard(chatLive, live, undefined, undefined, history);
+  syncMessagePinActions();
   if (stickToBottom) pinChatToBottom();
-  else window.requestAnimationFrame(restoreScroll);
+  else if (readingBody) {
+    if (!body.hidden) chatScroll.scrollTop += body.getBoundingClientRect().top - viewport.top - bodyOffset;
+    else if (previousLive.provider && previousLive.threadId && previousLive.turnId) {
+      pendingLiveReadingPosition = { binding: activeChatHistoryBinding, pinned: false,
+        anchor: { liveProvider: previousLive.provider, liveThreadId: previousLive.threadId,
+          liveTurnId: previousLive.turnId, bodyOffset } };
+    }
+  }
   scheduleUnderfilledHistoryLoad();
 }
 
@@ -9378,6 +10202,7 @@ function renderQueueForTask(taskId, container) {
       return (Number.isFinite(leftAt) ? leftAt : Number.POSITIVE_INFINITY)
         - (Number.isFinite(rightAt) ? rightAt : Number.POSITIVE_INFINITY);
     });
+  for (const node of container.querySelectorAll(".attachment-loading")) attachmentThumbnailObserver?.unobserve(node);
   container.replaceChildren();
   container.hidden = queued.length === 0;
   if (queued.length === 0) return;
@@ -9533,7 +10358,13 @@ function renderQueueForTask(taskId, container) {
     container.append(el("div", { class: "queue-item", "data-queue-id": entry.id }, [
       content,
       Array.isArray(entry.attachments) && entry.attachments.length
-        ? renderAttachmentStrip(entry.attachments, { readOnly: true })
+        ? renderAttachmentStrip(entry.attachments, {
+          readOnly: true,
+          queue: {
+            taskId, itemId: entry.id, commandId: entry.clientUserMessageId || entry.clientMessageId,
+            createdAt: entry.createdAt,
+          },
+        })
         : null,
       el("span", { class: "queue-actions" }, actions),
     ]));
@@ -9969,19 +10800,87 @@ const attachmentThumbnailObserver = typeof window.IntersectionObserver === "func
   }, { rootMargin: "160px" })
   : null;
 
-function observeAttachmentThumbnail(node, item) {
-  const load = () => {
+function loadVisibleAttachmentThumbnail(node, load) {
+  node.__agentHubLoadThumbnail = load;
+  if (attachmentThumbnailObserver) attachmentThumbnailObserver.observe(node);
+  else window.queueMicrotask(load);
+}
+
+const visibleGeneratedThumbnails = new Set();
+const generatedThumbnailPaintObserver = typeof window.IntersectionObserver === "function"
+  ? new window.IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && entry.intersectionRect.width > 0
+        && entry.intersectionRect.height > 0 && entry.target.isConnected) {
+        visibleGeneratedThumbnails.add(entry.target);
+        entry.target.__agentHubTraceThumbnail?.();
+      } else {
+        visibleGeneratedThumbnails.delete(entry.target);
+        if (!entry.target.isConnected) generatedThumbnailPaintObserver.unobserve(entry.target);
+      }
+    }
+  })
+  : null;
+const paintedGeneratedTurns = new Set();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) for (const image of visibleGeneratedThumbnails) image.__agentHubTraceThumbnail?.();
+});
+
+function generatedThumbnailTrace(image, { message, taskId }) {
+  const { provider, threadId, turnId } = message;
+  const terminalRevision = Number(message.terminalRevision);
+  if (!taskId || !threadId || !turnId || !generatedThumbnailPaintObserver) return;
+  const commandTrace = window.AgentHubCommandTrace;
+  const started = commandTrace.now();
+  const key = `${provider}\0${threadId}\0${turnId}`;
+  let pending = false;
+  function stop() {
+    generatedThumbnailPaintObserver.unobserve(image);
+    visibleGeneratedThumbnails.delete(image);
+  }
+  function current() {
+    return !document.hidden && state.selectedId === taskId && document.documentElement.dataset.view === "chat"
+      && image.isConnected && image.naturalWidth > 0 && visibleGeneratedThumbnails.has(image)
+      && image.closest("[data-chat-pane]") != null;
+  }
+  image.__agentHubTraceThumbnail = () => {
+    if (paintedGeneratedTurns.has(key)) return stop();
+    if (pending || !current()) return;
+    const root = state.messages.get(taskId)?.find((item) => item.role === "user" && item.turnUserSlot === "root"
+      && item.provider === provider && item.threadId === threadId && item.turnId === turnId);
+    if (!root?.clientUserMessageId) return stop();
+    pending = true;
+    if (!commandTrace.afterPaint("ui-render", "imagegen-thumbnail-paint", started, root.clientUserMessageId,
+      { provider, threadId, turnId, terminalRevision }, null,
+      () => current() && !paintedGeneratedTurns.has(key), (outcome) => {
+        pending = false;
+        if (outcome !== "succeeded") return;
+        paintedGeneratedTurns.add(key);
+        if (paintedGeneratedTurns.size > 128) paintedGeneratedTurns.delete(paintedGeneratedTurns.values().next().value);
+        stop();
+      })) pending = false;
+  };
+  image.addEventListener("load", () => {
+    if (image.isConnected && image.naturalWidth > 0) generatedThumbnailPaintObserver.observe(image);
+  }, { once: true });
+}
+
+function attachmentThumbnail(item, source, generatedFinal) {
+  const image = el("img", { alt: item.name || "вложение", loading: "lazy" });
+  if (generatedFinal && /^codex-generated-/u.test(item.id ?? "")) generatedThumbnailTrace(image, generatedFinal);
+  image.src = source;
+  return image;
+}
+
+function observeAttachmentThumbnail(node, item, generatedFinal) {
+  loadVisibleAttachmentThumbnail(node, () => {
     if (!node.isConnected) return;
     emit("attachment:thumbnail", {
       attachment: item,
       render: (source) => {
         if (!node.isConnected || !source) return;
         node.classList.remove("attachment-loading");
-        node.replaceChildren(el("img", {
-          src: source,
-          alt: item.name || "вложение",
-          loading: "lazy",
-        }));
+        node.replaceChildren(attachmentThumbnail(item, source, generatedFinal));
       },
       fail: ({ missing = false } = {}) => {
         if (!node.isConnected) return;
@@ -9999,13 +10898,74 @@ function observeAttachmentThumbnail(node, item) {
         }));
       },
     });
-  };
-  node.__agentHubLoadThumbnail = load;
-  if (attachmentThumbnailObserver) attachmentThumbnailObserver.observe(node);
-  else window.queueMicrotask(load);
+  });
 }
 
-function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
+const mountedQueueThumbnailUrls = new Map();
+function releaseMountedQueueThumbnailUrl(node) {
+  const release = mountedQueueThumbnailUrls.get(node);
+  if (!release) return;
+  mountedQueueThumbnailUrls.delete(node);
+  release();
+}
+
+const queueThumbnailUnmounts = new MutationObserver((mutations) => {
+  for (const mutation of mutations) {
+    for (const subtree of mutation.removedNodes) {
+      if (subtree.nodeType !== Node.ELEMENT_NODE || subtree.isConnected) continue;
+      releaseMountedQueueThumbnailUrl(subtree);
+      for (const node of subtree.querySelectorAll(".queue-thumbnail")) {
+        releaseMountedQueueThumbnailUrl(node);
+      }
+    }
+  }
+  if (!mountedQueueThumbnailUrls.size) queueThumbnailUnmounts.disconnect();
+});
+
+function renderQueueAttachmentThumbnail(node, attachment, source, queue, attachmentIndex) {
+  node.classList.add("queue-thumbnail");
+  const observedAt = performance.now();
+  loadVisibleAttachmentThumbnail(node, () => {
+    if (!node.isConnected) return;
+    emitIntent("attachment:queue-thumbnail", {
+      attachment, source, queue, attachmentIndex,
+      observedAfterMs: performance.now() - observedAt,
+      isCurrent: () => node.isConnected,
+      render: (preview, retainUrl, afterImageLoad) => {
+        if (!node.isConnected) return false;
+        releaseMountedQueueThumbnailUrl(node);
+        if (retainUrl) {
+          if (!mountedQueueThumbnailUrls.size) {
+            queueThumbnailUnmounts.observe(document.body, { childList: true, subtree: true });
+          }
+          mountedQueueThumbnailUrls.set(node, retainUrl());
+        } else if (!mountedQueueThumbnailUrls.size) {
+          queueThumbnailUnmounts.disconnect();
+        }
+        node.classList.remove("attachment-loading");
+        if (preview.source) {
+          const image = preview.image ?? el("img");
+          preview.image = null;
+          image.alt = attachment.name || "вложение";
+          const paint = () => afterImageLoad(() => image.isConnected && image.naturalWidth > 0);
+          image.addEventListener("load", paint, { once: true });
+          if (!image.src) image.src = preview.source;
+          node.replaceChildren(image);
+          if (image.complete && image.naturalWidth > 0) {
+            image.removeEventListener("load", paint);
+            paint();
+          }
+        } else {
+          node.replaceChildren(el("span", { class: "attachment-load-label", text: "Превью недоступно" }));
+        }
+        return true;
+      },
+    });
+  });
+  return node;
+}
+
+function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, removable = true, generatedFinal = null, queue }) {
   const strip = el("div", { class: "attachment-strip" });
   const gallery = resourceInteractions.imageGallery(items);
   items.forEach((item, index) => {
@@ -10051,27 +11011,30 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
     }
     const source = item.dataUrl || item.thumbnailUrl || item.url || "";
     const image = resourceInteractions.isImageAttachment(item);
+    const previewable = image || Boolean(documentPreview.kind(item));
     const missing = readOnly && (item.missing || (!source && !item.id));
+    const queueThumbnail = queue && image && !missing;
     const thumb = el(readOnly ? "button" : "div", {
-      class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${readOnly && image && !source && item.id ? " attachment-loading" : ""}`,
+      class: `attachment${image ? " attachment-image" : " attachment-file"}${!missing && (readOnly || image) ? " attachment-open" : ""}${missing ? " attachment-missing" : ""}${queueThumbnail || (readOnly && image && !source && item.id) ? " attachment-loading" : ""}`,
       title: readOnly
-        ? (missing ? "Файл недоступен" : (image ? "Открыть изображение" : `Скачать ${item.name || "файл"}`))
+        ? (missing ? "Файл недоступен" : image ? "Открыть изображение"
+          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "файл"}`)
         : item.name || "",
       ...(readOnly ? {
         type: "button",
         disabled: missing,
         "aria-label": missing
           ? `${item.name || "Файл"} недоступен`
-          : `${image ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
+          : `${previewable ? "Открыть" : "Скачать"} ${item.name || "вложение"}`,
       } : {}),
     }, missing
       ? [el("span", { class: "attachment-missing-label", text: "Файл недоступен" })]
-      : image && source
-        ? [el("img", { src: source, alt: item.name || "вложение", loading: "lazy" })]
+      : image && source && !queueThumbnail
+        ? [attachmentThumbnail(item, source, generatedFinal)]
         : image
           ? [el("span", {
             class: "attachment-load-label",
-            text: readOnly && item.id ? "Загрузка" : "Открыть",
+            text: queueThumbnail || (readOnly && item.id) ? "Загрузка" : "Открыть",
           })]
           : [el("span", { class: "attachment-file-card" }, [
             el("span", {
@@ -10100,8 +11063,12 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false }) {
         });
       });
     }
-    if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item);
-    if (!readOnly) {
+    if (queueThumbnail) {
+      strip.append(renderQueueAttachmentThumbnail(thumb, item, source, queue, index));
+      return;
+    }
+    if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item, generatedFinal);
+    if (!readOnly && removable) {
       thumb.append(el("button", {
         type: "button", class: "attachment-remove", "data-attachment-index": index,
         title: "Удалить вложение", "aria-label": "Удалить вложение", text: "×",
@@ -10583,7 +11550,7 @@ document.addEventListener("copy", (event) => {
   if (event.defaultPrevented || !event.clipboardData) return;
   if (document.activeElement?.matches("input, textarea, [contenteditable]:not([contenteditable='false'])")) return;
   const selection = selectedMessageDomRange();
-  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-chat-live]")) return;
+  if (!selection || selection.rangeCount !== 1 || !selection.message.closest("[data-chat-log], [data-live-turn-layout]")) return;
   const clipboard = MessageView.messageSelectionClipboard(selection.startSurface, selection.range);
   if (!clipboard) return;
   event.clipboardData.setData("text/plain", clipboard.text);
@@ -10606,22 +11573,33 @@ document.addEventListener("selectionchange", () => {
 });
 
 function sourceMessageForSelection(selection) {
+  const group = traceDetailSources.get(selection?.surface);
   let renderedRoot = selection?.message ?? null;
-  while (renderedRoot && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
+  while (renderedRoot && !renderedRoot.dataset?.messageKey
+    && renderedRoot !== chatLive && renderedRoot.parentElement !== chatLog) {
     renderedRoot = renderedRoot.parentElement;
   }
-  const renderedKey = String(renderedRoot?.dataset?.messageKey ?? "");
+  // A nested article can carry a native key for its body or pins. The
+  // direct history child owns the complete message projection and its trace.
+  if (renderedRoot && chatLive.contains(renderedRoot)) renderedRoot = chatLive;
+  else if (renderedRoot?.parentElement !== chatLog) {
+    renderedRoot = Array.from(chatLog.children).find(node => node.contains(renderedRoot));
+  }
+  if (!renderedRoot?.contains(selection.surface)) return null;
+  const renderedKey = String(renderedRoot.dataset.messageKey ?? "");
   if (!renderedKey) return null;
   const messages = selectedResponseAnnotationSourceMessages();
   const index = messages.findIndex((message, messageIndex) => (
     MessageView.messageKey(message, messageIndex) === renderedKey
   ));
   if (index < 0) return null;
-  const group = traceDetailSources.get(selection.surface);
   const groupIdentity = group
     ? responseAnnotationSourceIdentity({ ...messages[index], activityGroups: [group] }, { traceGroupId: group.id })
     : null;
-  return { message: group ? { ...messages[index], ...(groupIdentity ? { itemId: groupIdentity.itemId } : {}), activityGroups: [group] } : messages[index], root: renderedRoot };
+  if ((group && !groupIdentity) || messages.some((candidate, offset) =>
+    offset !== index && MessageView.messageKey(candidate, offset) === renderedKey)) return null;
+  return { message: group ? { ...messages[index], itemId: groupIdentity.itemId, activityGroups: [group] }
+    : messages[index], root: renderedRoot };
 }
 
 function bindResponseAnnotationBody(article, message, taskId) {
@@ -11103,7 +12081,7 @@ function prepareForRuntimeReload() {
     drafts: drafts.values(),
     modalOpen,
     requestPending: pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
-    bugReportAttachments,
+    bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim() || bugReportAttachments.length),
     bugReportSending,
   })) return false;
   return true;
@@ -11186,95 +12164,127 @@ function openPanel() {
   });
 }
 
-let bugReportAttachments = [];
 let bugReportSending = false;
+let bugReportReceipt = null;
+const unconfirmedBugReports = new Map();
+const bugReportAttachments = [];
+const BUG_REPORT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 
-function setBugReportStatus(message = "", state = "") {
-  if (!bugReportStatus) return;
-  bugReportStatus.textContent = message;
-  if (state) bugReportStatus.dataset.state = state;
-  else delete bugReportStatus.dataset.state;
+function renderBugReportAttachments() {
+  if (!bugReportAttachmentsBox) return;
+  bugReportAttachmentsBox.hidden = bugReportAttachments.length === 0;
+  if (bugReportAttachmentHint) bugReportAttachmentHint.hidden = bugReportAttachmentsBox.hidden;
+  bugReportAttachmentsBox.replaceChildren(...(bugReportAttachments.length
+    ? [renderAttachmentStrip(bugReportAttachments, { readOnly: false, removable: !bugReportSending })]
+    : []));
 }
 
-function setBugReportSending(value) {
-  bugReportSending = Boolean(value);
-  if (bugReportToggle) bugReportToggle.disabled = false;
-  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending;
-  if (bugReportAttach) bugReportAttach.disabled = bugReportSending;
-  if (bugReportText) bugReportText.disabled = bugReportSending;
-  if (bugReportSubmit) bugReportSubmit.textContent = bugReportSending ? "Отправляем…" : "Отправить отчёт";
+function removeBugReportAttachment(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= bugReportAttachments.length) return;
+  const [removed] = bugReportAttachments.splice(index, 1);
+  URL.revokeObjectURL(removed.url);
+  if (removed.prepared) window.AgentHubComposerFiles.settle([removed.prepared]);
+  pruneComposerFiles();
+  renderBugReportAttachments();
+}
+
+function addBugReportAttachments(files) {
+  if (bugReportSending) return;
+  let reason = "";
+  for (const file of files) {
+    if (bugReportAttachments.length === 8) { reason = "Можно приложить не больше 8 файлов."; break; }
+    const metadata = window.AgentHubComposerDraftReconciliation.safeAttachmentMetadata({
+      name: file.name, type: file.type || "application/octet-stream", size: file.size,
+    }, { maxBytes: BUG_REPORT_ATTACHMENT_MAX_BYTES });
+    if (!metadata) {
+      reason = "Проверьте имя и размер файла. Лимит вложения отчёта — 20 МиБ.";
+      continue;
+    }
+    bugReportAttachments.push({ ...metadata, file, url: URL.createObjectURL(file), uploadId: crypto.randomUUID() });
+  }
+  renderBugReportAttachments();
+  if (reason) setBugReportStatus(reason, "error");
+}
+
+bugReportAttach?.addEventListener("click", () => bugReportFileInput?.click());
+bugReportFileInput?.addEventListener("change", () => {
+  addBugReportAttachments(bugReportFileInput.files);
+  bugReportFileInput.value = "";
+});
+bugReportForm?.addEventListener("paste", (event) => {
+  const files = clipboardAttachmentFiles(event.clipboardData);
+  if (!files.length) return;
+  event.preventDefault();
+  addBugReportAttachments(files);
+});
+bugReportAttachmentsBox?.addEventListener("click", (event) => {
+  const remove = event.target.closest("[data-attachment-index]");
+  if (!bugReportSending && remove) removeBugReportAttachment(Number(remove.dataset.attachmentIndex));
+});
+
+function feedbackGitHubAccount() {
+  const github = lastServerPayload?.githubAccount;
+  return github?.status === "connected" && Number.isSafeInteger(github.account?.id) && github.account.id > 0
+    ? github.account : null;
+}
+
+function renderBugReportAccount() {
+  const account = feedbackGitHubAccount();
+  if (bugReportAccount) bugReportAccount.textContent = account
+    ? "Автор в GitHub: " + account.login
+    : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
+  if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
+  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
+}
+
+function setBugReportStatus(message = "", state = "", link = null) {
+  if (!bugReportStatus) return;
+  bugReportStatus.textContent = message;
+  bugReportStatus.hidden = !message && !link;
+  if (state) bugReportStatus.dataset.state = state;
+  else delete bugReportStatus.dataset.state;
+  if (link) {
+    const anchor = el("a", { href: link.url, text: link.label, target: "_blank", rel: "noopener noreferrer" });
+    if (vscodeMode) anchor.addEventListener("click", event => {
+      event.preventDefault();
+      emit("bug-report:open-issue", { href: link.url });
+    });
+    bugReportStatus.append(" ", anchor);
+  }
 }
 
 function applyBugReportFlowState(next) {
-  setBugReportSending(next.sending);
-  setBugReportStatus(next.status, next.statusState);
-  if (bugReportForm) bugReportForm.hidden = next.formHidden;
-  bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
-  if (next.focus) bugReportText?.focus();
-}
-
-function renderBugReportAttachments() {
-  if (!bugReportScreenshots) return;
-  bugReportScreenshots.hidden = bugReportAttachments.length === 0;
-  bugReportScreenshots.replaceChildren(...bugReportAttachments.map((item, index) => {
-    const card = el("div", { class: "bug-report-screenshot attachment-open" }, [
-      el("img", { src: item.dataUrl, alt: item.name || `Скриншот ${index + 1}` }),
-      el("span", { text: item.name || `Скриншот ${index + 1}` }),
-      el("button", {
-        type: "button",
-        class: "attachment-remove",
-        "data-bug-report-remove": index,
-        title: "Удалить скриншот",
-        "aria-label": `Удалить ${item.name || `скриншот ${index + 1}`}`,
-        text: "×",
-      }),
-    ]);
-    card.addEventListener("click", (event) => {
-      if (event.target.closest("[data-bug-report-remove]")) return;
-      openAttachmentViewer({
-        gallery: bugReportAttachments,
-        index,
-        interaction: window.AgentHubCommandTrace.interactionFor(event),
-      });
-    });
-    return card;
-  }));
-}
-
-async function readBugReportFiles(files) {
-  const selected = [...(files ?? [])].filter((file) => file && file.size > 0);
-  const room = Math.max(0, 8 - bugReportAttachments.length);
-  const supported = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]);
-  const accepted = selected.slice(0, room).filter((file) => (
-    supported.has(String(file.type).toLowerCase()) && file.size <= 20 * 1024 * 1024
-  ));
-  const loaded = await Promise.all(accepted.map((file) => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve({
-      name: file.name,
-      type: file.type,
-      size: file.size,
-      dataUrl: String(reader.result),
-    });
-    reader.onerror = () => reject(new Error(`Не удалось прочитать файл «${file.name}»`));
-    reader.readAsDataURL(file);
-  }))).catch((error) => {
-    setBugReportStatus(error.message, "error");
-    return [];
-  });
-  bugReportAttachments = [...bugReportAttachments, ...loaded].slice(0, 8);
+  bugReportSending = next.sending;
+  if (bugReportTitle) bugReportTitle.disabled = next.sending;
+  if (bugReportText) bugReportText.disabled = next.sending;
+  if (bugReportSubmit) bugReportSubmit.textContent = next.sending ? "Публикуем…" : "Опубликовать на GitHub";
+  if (bugReportAttach) bugReportAttach.disabled = next.sending;
   renderBugReportAttachments();
-  if (selected.length > room) setBugReportStatus("Можно приложить не больше восьми скриншотов.", "error");
-  else if (accepted.length !== selected.length) {
-    setBugReportStatus("Поддерживаются изображения до 20 МБ: PNG, JPEG, WebP, GIF или BMP.", "error");
-  } else if (loaded.length) setBugReportStatus();
+  if (bugReportForm) {
+    bugReportForm.hidden = next.formHidden;
+    bugReportForm.setAttribute("aria-busy", String(next.sending));
+  }
+  bugReportToggle?.setAttribute("aria-expanded", String(next.expanded));
+  setBugReportStatus(next.status, next.statusState, next.link);
+  renderBugReportAccount();
+  if ((next.focus || next.published) && bugReportStatus?.getClientRects().length) {
+    bugReportStatus.scrollIntoView({ block: "center" });
+    const target = next.published ? bugReportStatus.querySelector("a") : bugReportStatus;
+    target?.focus({ preventScroll: true });
+  }
 }
 
 bugReportToggle?.addEventListener("click", () => {
   const visible = bugReportForm?.hidden !== false;
   if (bugReportForm) bugReportForm.hidden = !visible;
   bugReportToggle.setAttribute("aria-expanded", String(visible));
-  if (visible) bugReportText?.focus();
+  renderBugReportAccount();
+  if (visible) (feedbackGitHubAccount() ? bugReportTitle : bugReportLogin)?.focus();
+});
+bugReportLogin?.addEventListener("click", () => {
+  closePanel();
+  setView("server");
+  githubAccountPanel?.querySelector("button.chip-button")?.focus();
 });
 document.addEventListener("contextmenu", (event) => {
   if (event.defaultPrevented) return;
@@ -11482,40 +12492,34 @@ modalOverlays?.installDismissibleOverlay({
   dialog: workspaceArchiveModal,
   close: closeWorkspaceArchive,
 });
-bugReportAttach?.addEventListener("click", () => bugReportFiles?.click());
-bugReportFiles?.addEventListener("change", () => {
-  void readBugReportFiles(bugReportFiles.files);
-  bugReportFiles.value = "";
-});
-document.addEventListener("paste", (event) => {
-  if (bugReportForm?.hidden !== false || bugReportSending) return;
-  const screenshots = [...(event.clipboardData?.items ?? [])]
-    .filter((item) => item.kind === "file" && String(item.type).toLowerCase().startsWith("image/"))
-    .map((item) => item.getAsFile())
-    .filter(Boolean);
-  if (screenshots.length === 0) return;
-  event.preventDefault();
-  void readBugReportFiles(screenshots);
-});
-bugReportScreenshots?.addEventListener("click", (event) => {
-  const remove = event.target.closest("[data-bug-report-remove]");
-  if (!remove || bugReportSending) return;
-  bugReportAttachments.splice(Number(remove.dataset.bugReportRemove), 1);
-  renderBugReportAttachments();
-});
+function currentBugReportDraft(account) {
+  return {
+    title: String(bugReportTitle?.value ?? "").trim(),
+    text: String(bugReportText?.value ?? "").trim(),
+    accountId: account.id,
+  };
+}
+
 bugReportForm?.addEventListener("submit", (event) => {
   event.preventDefault();
-  const text = String(bugReportText?.value ?? "").trim();
-  if (!text && bugReportAttachments.length === 0) {
-    setBugReportStatus("Введите описание бага или приложите скриншот.", "error");
+  if (bugReportSending) return;
+  const account = feedbackGitHubAccount();
+  if (!account) {
+    renderBugReportAccount();
+    setBugReportStatus("Войдите в GitHub, чтобы опубликовать отчёт.", "error");
     return;
   }
+  const draft = currentBugReportDraft(account);
+  if (!draft.title) {
+    setBugReportStatus("Укажите заголовок.", "error");
+    bugReportTitle?.focus();
+    return;
+  }
+  const key = JSON.stringify([draft.accountId, draft.title, draft.text, bugReportAttachments.map(item => item.uploadId)]);
+  const reportId = unconfirmedBugReports.get(key) ?? bugReportFlow.newReportId();
+  bugReportReceipt = { key, reportId };
   applyBugReportFlowState(bugReportFlow.pending());
-  emit("bug-report:submit", {
-    text,
-    attachments: bugReportAttachments.slice(),
-    reportId: crypto.randomUUID(),
-  });
+  emit("bug-report:submit", { ...draft, reportId, confirmed: true, attachments: [...bugReportAttachments] });
 });
 
 trustedDeviceCreate?.addEventListener("click", () => emit("devices:create"));
@@ -11621,7 +12625,21 @@ function trustedDeviceRow(device, revoked) {
   ].filter(Boolean));
 }
 
+const noticeHelp = settingsPanel.querySelector(".notice-system-setting details");
+const noticeHelpTrigger = noticeHelp.querySelector("summary");
+const noticeHint = noticeHelp.querySelector('[role="tooltip"]');
+
+function resetNoticeHelp() {
+  noticeHelp.open = false;
+  delete noticeHelp.dataset.dismissed;
+}
+
+for (const type of ["pointerenter", "focus", "click"]) {
+  noticeHelpTrigger.addEventListener(type, () => { delete noticeHelp.dataset.dismissed; });
+}
+
 function closePanel() {
+  resetNoticeHelp();
   const returnFocus = settingsPanelReturnFocus;
   settingsPanelReturnFocus = null;
   modalOverlays?.deactivateOverlay(panelScrim);
@@ -12251,7 +13269,7 @@ let serverAutostartState = {};
 function renderAutostartEntry(autostart = {}) {
   const supported = autostart.supported !== false;
   const label = localWindowAction && !localWindowAction.hidden
-    ? "Start Agent Hub and Emergency Panel at sign-in"
+    ? "Запускать Agent Hub и панель управления при входе в Windows"
     : "Автозапуск Agent Hub";
   const hint = supported
     ? ""
@@ -12564,6 +13582,13 @@ document.addEventListener("keydown", (event) => {
      панель под ним остаётся: иначе форма шаблонов, открытая из настроек,
      уносила бы за собой и сами настройки. */
   if (document.querySelector("dialog[open]")) return;
+  if (!settingsPanel.hidden && noticeHint.getClientRects().length) {
+    event.preventDefault();
+    noticeHelp.open = false;
+    noticeHelpTrigger.focus({ preventScroll: true });
+    noticeHelp.dataset.dismissed = "";
+    return;
+  }
   if (!dialog.hidden) closeDialog(null);
   if (!settingsPanel.hidden) closePanel();
 });
@@ -12609,8 +13634,9 @@ async function handleAction(action, trigger, event) {
     case "stream-create":
       emit("stream:new", { workspaceId: trigger.dataset.workspaceId });
       break;
-    case "stream-order-toggle":
-      applyStreamOrderMode(streamOrderMode === "manual" ? "activity" : "manual", { update: true });
+    case "stream-order-mode":
+      if (trigger.dataset.streamOrderMode === streamOrderMode) break;
+      applyStreamOrderMode(trigger.dataset.streamOrderMode, { update: true });
       state.selection.streamOrderMode = streamOrderMode;
       emit("selection:set", { key: "streamOrderMode", value: streamOrderMode });
       break;
@@ -12663,7 +13689,8 @@ async function handleAction(action, trigger, event) {
       const entry = (state.queue.get(taskId) ?? []).find((item) => item.id === trigger.dataset.queueId);
       if (!entry) break;
       const guard = queueComposerTransfer.begin(taskId);
-      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id, guard }, event);
+      if (guard) emitQueueAction("queue:edit", { taskId, id: entry.id,
+        clientUserMessageId: entry.clientUserMessageId, guard }, event);
       break;
     }
     case "queue-move":
@@ -13002,6 +14029,11 @@ const AgentHub = {
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
   },
+  currentChatReadingAnchor(id) {
+    if (activeChatId !== id || chatLog.dataset.messageOwnerKey !== id
+      || !chatScroll.clientHeight || scrollContainerIsNearBottom(chatScroll)) return null;
+    return captureChatAnchor().id ?? null;
+  },
   settleChatReadingPosition(id, { sourceFresh }) {
     const controller = chatScrollControllers.get(chatScroll);
     if (activeChatId !== id || !controller?.holdReadingPosition || chatLog.dataset.messageOwnerKey !== id) return;
@@ -13045,6 +14077,7 @@ const AgentHub = {
   releaseTaskHistory(taskId) {
     if (taskId === state.selectedId || state.visibleStreamTaskIds.includes(taskId)) return false;
     state.messages.delete(taskId);
+    retainedChatHistory.delete(taskId);
     state.historyPagination.delete(taskId);
     state.messageRenderLimits.delete(taskId);
     return true;
@@ -13067,12 +14100,14 @@ const AgentHub = {
     if (!sameMessages) state.messages.set(taskId, next);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
+      let focused = false;
       if (sameMessages && selectedSurfaceOwned && !expanded && !exactNavigation.workspaceSearch) {
         const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        focusRenderedMessage(exactNavigation, { behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth" });
-      } else {
-        renderMessages({ exactNavigation });
+        focused = focusRenderedMessage(exactNavigation, {
+          behavior: reducedMotion || exactNavigation.turnTarget ? "instant" : "smooth",
+        });
       }
+      if (!focused) renderMessages({ exactNavigation });
       renderLive();
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
@@ -13148,6 +14183,7 @@ const AgentHub = {
     const list = state.messages.get(taskId) ?? [];
     const message = list.find((item) => item.id === messageId);
     if (!message) return;
+    retainedChatHistory.delete(taskId);
     Object.assign(message, patch);
     mobileDialogs?.sync();
     if (taskId === state.selectedId) {
@@ -13164,23 +14200,37 @@ const AgentHub = {
   rollbackQueueComposerTransfer(applied) {
     return queueComposerTransfer.rollback(applied);
   },
-  completeBugReport(result = {}) {
-    applyBugReportFlowState(bugReportFlow.complete(result));
-    if (result.error) {
-      return;
+  completeBugReport(result = {}, { beforeReportRequest = false } = {}) {
+    if (bugReportReceipt) {
+      const { key, reportId } = bugReportReceipt;
+      if (beforeReportRequest) {
+        if (unconfirmedBugReports.has(key)) {
+          result = { ...result, unknown: true,
+            error: result.error + " Результат предыдущей публикации не подтверждён." };
+        }
+      } else if (result.unknown === true) unconfirmedBugReports.set(key, reportId);
+      else unconfirmedBugReports.delete(key);
     }
-    bugReportAttachments = [];
+    bugReportReceipt = null;
+    const next = bugReportFlow.complete(result);
+    applyBugReportFlowState(next);
+    if (!next.published) return;
+    while (bugReportAttachments.length) removeBugReportAttachment(bugReportAttachments.length - 1);
+    if (bugReportTitle) bugReportTitle.value = "";
     if (bugReportText) bugReportText.value = "";
-    renderBugReportAttachments();
-    showToast("Отчёт о баге отправлен");
   },
   /** Живой ход: { author, stage, reasoning, text } или null, чтобы скрыть. */
   setLive(taskId, live) {
     const next = live ?? null;
-    if (sameData(state.live.get(taskId) ?? null, next)) return;
+    const previous = state.live.get(taskId) ?? null;
+    if (sameData(previous, next)) return;
+    const turnChanged = turnExchangeKey(previous) !== turnExchangeKey(next);
     state.live.set(taskId, next);
     mobileDialogs?.sync();
-    if (taskId === state.selectedId) renderLive();
+    if (taskId === state.selectedId) {
+      if (turnChanged) renderMessages({ preserveTop: true });
+      renderLive(previous);
+    }
     else refreshSupplementaryStreamChat(taskId);
   },
   setSearchResults(query, results) {
@@ -13330,20 +14380,24 @@ const AgentHub = {
     const next = { ...state.selection, ...incoming };
     if (sameData(state.selection, next)) return;
     state.selection = next;
+    const previousActivityPeriod = activityRecentPeriodMinutes;
     if (Object.hasOwn(incoming, "activityRecentMinutes")) {
-      applyActivityRecentPeriod(incoming.activityRecentMinutes, { update: true });
+      applyActivityRecentPeriod(incoming.activityRecentMinutes);
     }
-    if (Object.hasOwn(incoming, "streamOrderMode")) {
-      applyStreamOrderMode(incoming.streamOrderMode, { update: true });
+    const hasStreamOrder = Object.hasOwn(incoming, "streamOrderMode");
+    if (hasStreamOrder) {
+      applyStreamOrderMode(incoming.streamOrderMode, { update: !state.selectedId });
     }
-    window.AgentHubStreamTabs.applyStreamCardSettings(incoming);
+    window.AgentHubStreamTabs.applyStreamCardSettings(next);
     renderOptions();
-    if (pinnedWorkspaceStreamsChanged) {
-      renderStreamTabs();
+    if (pinnedWorkspaceStreamsChanged || previousActivityPeriod !== activityRecentPeriodMinutes) {
       renderActivityRail();
     }
     if (state.selectedId) renderChat();
-    else renderComposerQuickMessages();
+    else {
+      if (pinnedWorkspaceStreamsChanged && !hasStreamOrder) renderStreamTabs();
+      renderComposerQuickMessages();
+    }
     if (claudeUsageChanged && journalHtml) void renderJournal();
   },
   setSelectionPending(key, pending, mutationId = "") {
@@ -13417,10 +14471,12 @@ const AgentHub = {
   /** Безопасная сводка и управление локальным Agent Hub Server. */
   setServerStatus(payload) {
     lastServerPayload = payload ?? {};
+    renderBugReportAccount();
     if (root.dataset.view === "server") renderServerStatus(lastServerPayload);
   },
   setGitHubAccount(payload, error = "") {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
+    renderBugReportAccount();
     window.AgentHubGitHubAccountPanel?.finish(githubAccountPanel, error);
     window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, lastServerPayload?.githubAccount, emit);
   },
@@ -13438,6 +14494,7 @@ const AgentHub = {
   openAttachmentViewer,
   attachmentViewerLoadAuthority,
   showAttachmentViewer,
+  showAttachmentViewerDocument,
   failAttachmentViewer,
   closeAttachmentViewer,
   openStream(workspaceId, streamId) {
@@ -16658,9 +17715,12 @@ let currentVersion = "";
 let currentJournalEtag = "";
 let journalSyncDeviceLabelPromptInFlight = false;
 const journalSyncDeviceLabelPrompted = new Set();
-const loadingDays = new Map();
-const loadingTurns = new Map();
+const loadingDays = new WeakMap();
+const loadingTurns = new WeakMap();
 const journalDayHtmlCache = new Map();
+const journalScopePageSizes = { stream: 15, date: 30, week: 15, month: 15 };
+const journalVisibleScopes = new Map();
+const virtualTemporalScopes = new WeakMap();
 let journalRendered = false;
 let journalRequested = false;
 let desiredOpenState = null;
@@ -16688,8 +17748,35 @@ function workLogDayKey(details) {
     ?? String(details?.dataset.lazyDay ?? "").trim();
 }
 
+function captureVirtualTurnState() {
+  const saved = { ...groupingStates[grouping]?.virtualTurns };
+  for (const owner of journal.querySelectorAll("[data-virtual-turn-state-key][data-virtual-page-count]")) {
+    const key = owner.dataset.virtualTurnStateKey;
+    const pages = Number(owner.dataset.virtualPageCount);
+    const previous = saved[key];
+    const table = owner.querySelector("[data-journal-turn-table]");
+    const replayPending = owner.dataset.virtualLoading === "true" && previous?.pages > pages;
+    const mounted = replayPending ? new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
+      .map((entry) => JournalView.turnIdentity(entry.dataset))) : null;
+    // Visible rows supply the latest choice. Keep saved choices only for rows still to be replayed.
+    const openIdentities = (selector, pending) => [
+      ...(mounted && pending ? pending.filter((identity) => !mounted.has(identity)) : []),
+      ...[...table.querySelectorAll(selector)]
+        .map((details) => JournalView.turnIdentity(details.closest("[data-work-log-turn-entry]")?.dataset))
+        .filter(Boolean),
+    ];
+    saved[key] = {
+      pages: replayPending ? previous.pages : pages,
+      turns: openIdentities("details[data-work-log-turn-details][open]", previous?.turns),
+      subagents: openIdentities("details[data-work-log-turn-children-details][open]", previous?.subagents),
+    };
+  }
+  return saved;
+}
+
 function captureOpenState() {
   return {
+    grouping,
     days: [...journal.querySelectorAll("details[data-work-log-day-section][open]")]
       .map(workLogDayKey)
       .filter(Boolean),
@@ -16710,16 +17797,20 @@ function captureOpenState() {
     workspaces: [...journal.querySelectorAll("details[data-work-log-workspace][open]")]
       .map((item) => item.dataset.workLogWorkspaceId)
       .filter(Boolean),
-    streams: [...journal.querySelectorAll("details[data-work-log-stream][open]")]
+    streams: [...journal.querySelectorAll("details[data-work-log-stream][open]:not([data-virtual-turn-state-key])")]
       .map((item) => ({
         workspaceId: item.closest("[data-work-log-workspace]")?.dataset.workLogWorkspaceId,
         streamId: item.dataset.workLogStreamId,
       }))
       .filter((item) => item.workspaceId && item.streamId),
+    virtualStreams: [...journal.querySelectorAll("details[data-work-log-stream][data-virtual-turn-state-key][open]")]
+      .map((item) => item.dataset.virtualTurnStateKey),
     turns: [...journal.querySelectorAll("details[data-work-log-turn-details][open]")]
+      .filter((item) => !item.closest("[data-journal-virtual-turns]"))
       .map((item) => item.closest("[data-work-log-turn-id]")?.dataset.workLogTurnId)
       .filter(Boolean),
     subagents: [...journal.querySelectorAll("details[data-work-log-turn-children-details][open]")]
+      .filter((item) => !item.closest("[data-journal-virtual-turns]"))
       .map((item) => item.closest("[data-work-log-turn-id]")?.dataset.workLogTurnId)
       .filter(Boolean),
     mobileDays: [...journal.querySelectorAll("[data-day-usage-table][data-mobile-expanded]")]
@@ -16740,13 +17831,16 @@ function captureOpenState() {
     virtualScopes: [...journal.querySelectorAll("details[data-journal-virtual-scope][open]")]
       .map((item) => item.dataset.journalVirtualScope)
       .filter(Boolean),
+    virtualTurns: captureVirtualTurnState(),
   };
 }
 
 function storedOpenState() {
   try {
     const stored = JSON.parse(localStorage.getItem(OPEN_STATE_KEY) || "null");
-    return stored && stored.version === 1 ? stored.value : null;
+    if (stored?.version !== 1) return null;
+    const saved = stored.value;
+    return !saved?.grouping || saved.grouping === grouping ? saved : null;
   } catch {
     return null;
   }
@@ -16754,10 +17848,12 @@ function storedOpenState() {
 
 function persistOpenState() {
   if (!journalRendered) return;
+  const openState = captureOpenState();
+  groupingStates[grouping] = openState;
   try {
     localStorage.setItem(OPEN_STATE_KEY, JSON.stringify({
       version: 1,
-      value: captureOpenState(),
+      value: openState,
     }));
   } catch {
     // Приватный режим Telegram может запрещать localStorage; состояние DOM
@@ -16803,7 +17899,16 @@ function prepareMobileControls(scope = journal) {
 
 function restoreOpenState(openState) {
   desiredOpenState = openState;
+  if (Array.isArray(openState.virtualScopes)) {
+    const savedScopes = new Set(openState.virtualScopes);
+    for (const details of journal.querySelectorAll("details[data-journal-virtual-scope]")) {
+      const open = savedScopes.has(details.dataset.journalVirtualScope);
+      if (openState.grouping === grouping || open) details.open = open;
+      if (details.open) materializeVirtualTemporalScope(details);
+    }
+  }
   for (const details of journal.querySelectorAll("details[data-work-log-day-section]")) {
+    if (details.hasAttribute("data-journal-virtual-scope")) continue;
     details.open = false;
   }
   const restoredDays = openState.days.map(plainDateText).filter(Boolean);
@@ -16848,14 +17953,20 @@ function restoreOpenState(openState) {
     }
   }
   if (Array.isArray(openState.streams)) {
-    for (const details of journal.querySelectorAll("details[data-work-log-stream]")) {
+    for (const details of journal.querySelectorAll("details[data-work-log-stream]:not([data-virtual-turn-state-key])")) {
       details.open = false;
     }
     for (const stream of openState.streams) {
       journal.querySelector(
         `[data-work-log-workspace-id="${selectorValue(stream.workspaceId)}"] `
-        + `details[data-work-log-stream-id="${selectorValue(stream.streamId)}"]`,
+        + `details[data-work-log-stream-id="${selectorValue(stream.streamId)}"]:not([data-virtual-turn-state-key])`,
       )?.setAttribute("open", "");
+    }
+  }
+  if (Array.isArray(openState.virtualStreams)) {
+    const openedStreams = new Set(openState.virtualStreams);
+    for (const details of journal.querySelectorAll("details[data-work-log-stream][data-virtual-turn-state-key]")) {
+      details.open = openedStreams.has(details.dataset.virtualTurnStateKey);
     }
   }
   for (const turnId of openState.turns) {
@@ -16893,11 +18004,6 @@ function restoreOpenState(openState) {
       + `[data-work-log-thread-id="${selectorValue(task.threadId)}"]`,
     )?.setAttribute("open", "");
   }
-  for (const key of openState.virtualScopes ?? []) {
-    journal.querySelector(
-      `details[data-journal-virtual-scope="${selectorValue(key)}"]`,
-    )?.setAttribute("open", "");
-  }
 }
 
 function removeJournalRateLimits() {
@@ -16918,25 +18024,40 @@ function isSupersededJournalFragment(error) {
   return error?.code === "JOURNAL_FRAGMENT_SUPERSEDED";
 }
 
-async function fetchJournalFragment(pathname, params) {
-  await localSessionReady;
+function journalFragmentOwner(node) {
+  const sequence = journalRenderSequence;
+  return () => sequence === journalRenderSequence && root.dataset.view === "journal" && node.isConnected;
+}
+
+function supersededJournalFragment() {
+  return Object.assign(new Error("Журнал обновился."), { code: "JOURNAL_FRAGMENT_SUPERSEDED" });
+}
+
+async function fetchJournalFragment(pathname, params, isCurrent) {
   const requestedVersion = currentVersion;
+  const requireCurrent = () => {
+    if (!isCurrent() || requestedVersion !== currentVersion) throw supersededJournalFragment();
+  };
+  await localSessionReady;
+  const headers = await authenticatedRequestHeaders();
+  requireCurrent();
   const query = new URLSearchParams({ ...params, version: requestedVersion });
   const response = await fetch(`${pathname}?${query}`, {
     cache: "no-store",
-    headers: await authenticatedRequestHeaders(),
+    headers,
   });
+  requireCurrent();
   const payload = await response.json();
-  if (requestedVersion !== currentVersion || response.status === 409
-    || payload.version && payload.version !== requestedVersion) {
+  requireCurrent();
+  if (response.status === 409 || payload.version && payload.version !== requestedVersion) {
     // A fragment belongs to its requested snapshot. Refresh through the normal
     // owner once per stale version, never replay an old page into the new DOM.
     // Do not await this refresh: the current render may itself await a fragment.
-    if (requestedVersion === currentVersion && journalFragmentRefreshVersion !== requestedVersion) {
+    if (journalFragmentRefreshVersion !== requestedVersion) {
       journalFragmentRefreshVersion = requestedVersion;
       void loadJournal({ force: true });
     }
-    throw Object.assign(new Error("Журнал обновился."), { code: "JOURNAL_FRAGMENT_SUPERSEDED" });
+    throw supersededJournalFragment();
   }
   if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
   return payload;
@@ -16977,39 +18098,42 @@ function materializeLazyDay(details, html, {
 async function loadLazyDay(details) {
   const date = details?.dataset.lazyDay;
   if (!date || !details.isConnected) return;
-  if (loadingDays.has(date)) return loadingDays.get(date);
+  if (loadingDays.has(details)) return loadingDays.get(details);
+  const isCurrent = journalFragmentOwner(details);
   desiredOpenState = captureOpenState();
   details.setAttribute("aria-busy", "true");
   const promise = (async () => {
     let html = journalDayHtmlCache.get(date);
     if (!html) {
-      const payload = await fetchJournalFragment("/api/journal/day", { date });
+      const payload = await fetchJournalFragment("/api/journal/day", { date }, isCurrent);
+      if (!isCurrent()) return;
       html = payload.html;
       journalDayHtmlCache.set(date, html);
     }
-    if (!details.isConnected) return;
+    if (!isCurrent()) return;
     materializeLazyDay(details, html);
     prepareMobileControls(journal);
     if (desiredOpenState) restoreOpenState(desiredOpenState);
   })().catch((error) => {
-    if (details.isConnected) {
+    if (isCurrent()) {
       details.removeAttribute("aria-busy");
       if (!isSupersededJournalFragment(error)) details.title = error.message;
     }
-  }).finally(() => loadingDays.delete(date));
-  loadingDays.set(date, promise);
+  }).finally(() => loadingDays.delete(details));
+  loadingDays.set(details, promise);
   return promise;
 }
 
 async function loadLazyTurn(details) {
   const turnId = details?.dataset.lazyTurnId;
   if (!turnId || !details.isConnected) return;
-  if (loadingTurns.has(turnId)) return loadingTurns.get(turnId);
-  desiredOpenState = captureOpenState();
+  if (loadingTurns.has(details)) return loadingTurns.get(details);
+  const isCurrent = journalFragmentOwner(details);
+  if (!details.closest("[data-journal-virtual-turns]")) desiredOpenState = captureOpenState();
   details.setAttribute("aria-busy", "true");
   const promise = (async () => {
-    const payload = await fetchJournalFragment("/api/journal/turn", { id: turnId });
-    if (!details.isConnected) return;
+    const payload = await fetchJournalFragment("/api/journal/turn", { id: turnId }, isCurrent);
+    if (!isCurrent()) return;
     const slot = details.querySelector("[data-lazy-turn-content]");
     if (!slot) throw new Error("Место для деталей хода не найдено.");
     const template = document.createElement("template");
@@ -17019,12 +18143,12 @@ async function loadLazyTurn(details) {
     details.removeAttribute("aria-busy");
     disableLocalLinks(details);
   })().catch((error) => {
-    if (details.isConnected) {
+    if (isCurrent()) {
       details.removeAttribute("aria-busy");
       if (!isSupersededJournalFragment(error)) details.title = error.message;
     }
-  }).finally(() => loadingTurns.delete(turnId));
-  loadingTurns.set(turnId, promise);
+  }).finally(() => loadingTurns.delete(details));
+  loadingTurns.set(details, promise);
   return promise;
 }
 
@@ -17346,7 +18470,7 @@ function periodGroupingContent(source, mode) {
       };
     });
   const cohort = ordered.map((period) => period.group);
-  ordered.forEach((period, index) => {
+  mountJournalScopePages(fragment, ordered, mode, (period, index) => {
     const section = journalGroupSection(period.group, cohort, {
       label: period.label,
       profileTitle: mode === "week" ? "Профиль недели" : "Профиль месяца",
@@ -17355,7 +18479,7 @@ function periodGroupingContent(source, mode) {
     });
     section.dataset.workLogPeriodSection = mode;
     section.open = index === 0;
-    fragment.append(section);
+    return section;
   });
   return fragment;
 }
@@ -18062,10 +19186,10 @@ function taskGroupingContent(source, mode) {
   if (!groups.length) return source.cloneNode(true);
   const list = document.createElement("div");
   list.dataset.workLogTaskGroups = "";
-  groups.forEach((group, index) => {
+  mountJournalScopePages(list, groups, mode, (group, index) => {
     const details = journalGroupSection(group, groups, { showStreams: mode !== "stream" });
     details.open = index === 0;
-    list.append(details);
+    return details;
   });
   return list;
 }
@@ -18112,10 +19236,12 @@ function dayGroupingContent(source) {
   const days = source.matches?.("details[data-work-log-day-section]")
     ? [source]
     : [...source.querySelectorAll("details[data-work-log-day-section]")];
-  days.forEach((day, dayIndex) => {
-    const date = day.querySelector("summary[data-work-log-day] strong")?.dataset.workLogDate
-      ?? plainDateText(day.querySelector("summary[data-work-log-day] strong")?.textContent);
-    if (!date) return;
+  const datedDays = days.map((day) => {
+    const heading = day.querySelector("summary[data-work-log-day] strong");
+    const date = heading?.dataset.workLogDate ?? plainDateText(heading?.textContent);
+    return { day, date };
+  }).filter(({ date }) => date);
+  mountJournalScopePages(list, datedDays, "date", ({ day, date }, dayIndex) => {
     if (day.hasAttribute("data-lazy-day")) {
       const sourceSummary = day.querySelector(":scope > summary[data-work-log-day]");
       const creditsValue = sourceSummary?.querySelector(
@@ -18160,8 +19286,7 @@ function dayGroupingContent(source) {
       const summary = journalLedgerSummary(total, { label: dateLabel, showStreams: false });
       summary.dataset.workLogDay = "";
       details.append(summary, el("div", { "data-lazy-day-content": "" }));
-      list.append(details);
-      return;
+      return details;
     }
     const workspaceGroups = workspaceGroupsFrom(day);
     const groups = workspaceGroups.length ? workspaceGroups : taskGroupsFrom(day);
@@ -18243,7 +19368,7 @@ function dayGroupingContent(source) {
     });
     expanded.append(picker, panels);
     details.append(summary, expanded);
-    list.append(details);
+    return details;
   });
   return list;
 }
@@ -18251,7 +19376,7 @@ function dayGroupingContent(source) {
 let journalRenderSequence = 0;
 let journalSyncLatestStatus = null;
 
-async function hydrateAllLazyDays({ isCurrent = () => true } = {}) {
+async function hydrateAllLazyDays(isCurrent) {
   const days = [...journal.querySelectorAll(
     "details[data-work-log-day-section][data-lazy-day]",
   )];
@@ -18259,7 +19384,7 @@ async function hydrateAllLazyDays({ isCurrent = () => true } = {}) {
     dateFor: (details) => details.dataset.lazyDay,
     cachedHtml: (date) => journalDayHtmlCache.get(date),
     fetchHtml: async (date) => (
-      await fetchJournalFragment("/api/journal/day", { date })
+      await fetchJournalFragment("/api/journal/day", { date }, isCurrent)
     ).html,
     rememberHtml: (date, html) => journalDayHtmlCache.set(date, html),
     materialize: (details, html) => materializeLazyDay(details, html, {
@@ -18446,9 +19571,8 @@ function decorateAccountPanel(scope = journal) {
   applyAccountPanelState(panel);
 }
 
-function mountStatisticsAccountPanel() {
+function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]")) {
   if (!statisticsAccountPanelHost) return;
-  const panel = journal.querySelector(":scope > [data-work-log-account-panel]");
   if (panel) statisticsAccountPanelHost.replaceChildren(panel);
   else if (!statisticsAccountPanelHost.querySelector("[data-work-log-account-panel]")) {
     statisticsAccountPanelHost.replaceChildren();
@@ -18556,6 +19680,7 @@ function virtualWorkspaceBreakdown(workspace) {
 function applyVirtualTurnQuery(node, scope, workspace, stream = null) {
   const query = JournalView.virtualTurnQuery(scope, workspace, stream);
   node.dataset.journalVirtualTurns = "";
+  node.dataset.virtualTurnStateKey = JSON.stringify([scope.key, workspace.id, stream?.id ?? null]);
   node.dataset.virtualWorkspaceId = query.workspaceId;
   node.dataset.virtualStreamId = query.streamId;
   node.dataset.virtualProvider = query.provider;
@@ -18759,11 +19884,21 @@ function virtualScopeSection(scope, index) {
     }
   } else {
     details.dataset.journalDayDate = scope.key;
-    expanded.append(virtualTemporalContent(scope));
+    virtualTemporalScopes.set(details, scope);
   }
   details.append(expanded);
   if (scope.mode === "stream" && index === 0) details.open = true;
   return details;
+}
+
+function materializeVirtualTemporalScope(details) {
+  const scope = virtualTemporalScopes.get(details);
+  if (!scope) return;
+  const content = virtualTemporalContent(scope);
+  refreshUsageUnits(content);
+  disableLocalLinks(content);
+  details.querySelector(":scope > [data-journal-ledger-expanded]").append(content);
+  virtualTemporalScopes.delete(details);
 }
 
 function renderVirtualWorkspaceProfile(summary, scopeKey) {
@@ -18788,22 +19923,21 @@ function renderVirtualWorkspaceProfile(summary, scopeKey) {
 
 async function loadVirtualWorkspaceProfile(details) {
   if (!details || details.dataset.virtualWorkspaceProfileLoaded === "true") return;
-  const renderSequence = journalRenderSequence;
+  const isCurrent = journalFragmentOwner(details);
   details.dataset.virtualWorkspaceProfileLoaded = "true";
   try {
     const payload = await fetchJournalFragment("/api/journal/turns", {
       workspaceId: details.dataset.workLogWorkspaceId ?? "",
       profileMode: "stream",
       limit: "1",
-    });
-    if (!details.isConnected || renderSequence !== journalRenderSequence) return;
+    }, isCurrent);
+    if (!isCurrent()) return;
     if (payload.profileSummary) {
       renderVirtualWorkspaceProfile(payload.profileSummary, details.dataset.journalVirtualScope ?? "");
     }
   } catch (error) {
     delete details.dataset.virtualWorkspaceProfileLoaded;
-    if (!details.isConnected || renderSequence !== journalRenderSequence
-      || isSupersededJournalFragment(error)) return;
+    if (!isCurrent() || isSupersededJournalFragment(error)) return;
     showToast(`Не удалось загрузить профиль Workspace: ${error.message}`);
   }
 }
@@ -18858,6 +19992,39 @@ function updateVirtualJournalSummary() {
   }
 }
 
+function mountJournalScopePages(list, scopes, mode, renderScope) {
+  const pageSize = journalScopePageSizes[mode] ?? scopes.length;
+  let visible = Math.min(scopes.length, journalVisibleScopes.get(mode) ?? pageSize);
+  const renderPage = (start, end) => {
+    const fragment = document.createDocumentFragment();
+    for (let index = start; index < end; index += 1) {
+      fragment.append(renderScope(scopes[index], index));
+    }
+    return fragment;
+  };
+  list.append(renderPage(0, visible));
+  if (visible >= scopes.length) return;
+
+  const more = el("button", {
+    type: "button", "data-journal-scope-show-more": "", text: "Показать ещё",
+  });
+  more.addEventListener("click", () => {
+    const next = Math.min(visible + pageSize, scopes.length);
+    const fragment = renderPage(visible, next);
+    const firstNewSummary = fragment.querySelector("summary");
+    refreshUsageUnits(fragment);
+    disableLocalLinks(fragment);
+    syncCollapseTurnButtons(fragment);
+    prepareMobileControls(fragment);
+    more.before(fragment);
+    visible = next;
+    journalVisibleScopes.set(mode, visible);
+    if (document.activeElement === more) firstNewSummary?.focus();
+    if (visible === scopes.length) more.remove();
+  });
+  list.append(more);
+}
+
 function renderVirtualJournal() {
   const scopes = JournalView.virtualJournalScopes(journalSummary, grouping, {
     includeClaudeUsage: state.selection.includeClaudeUsage !== false,
@@ -18865,9 +20032,9 @@ function renderVirtualJournal() {
   });
   const list = document.createElement("div");
   list.dataset.workLogTaskGroups = "";
-  scopes.forEach((scope, index) => list.append(virtualScopeSection(scope, index)));
+  mountJournalScopePages(list, scopes, grouping, virtualScopeSection);
   updateVirtualJournalSummary();
-  replaceJournalGroupedContent(list);
+  journal.replaceChildren(list);
   refreshUsageUnits(journal);
   disableLocalLinks();
   const saved = groupingStates[grouping];
@@ -18887,73 +20054,101 @@ function renderVirtualJournal() {
   journal.setAttribute("aria-busy", "false");
 }
 
+function appendVirtualTurnEntries(table, turns, saved) {
+  const known = new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
+    .map((entry) => JournalView.turnIdentity(entry.dataset)).filter(Boolean));
+  const openTurns = new Set(saved?.turns);
+  const openSubagents = new Set(saved?.subagents);
+  for (const item of Array.isArray(turns) ? turns : []) {
+    const template = document.createElement("template");
+    template.innerHTML = String(item?.html ?? "").trim();
+    const entry = template.content.firstElementChild;
+    if (!entry?.matches("[data-work-log-turn-entry]")) continue;
+    const identity = JournalView.turnIdentity(entry.dataset);
+    if (identity && known.has(identity)) continue;
+    if (identity) known.add(identity);
+    const copy = groupedTurn(entry, String(item?.date ?? ""));
+    if (openTurns.size || openSubagents.size) {
+      for (const row of [copy, ...copy.querySelectorAll("[data-work-log-turn-entry]")]) {
+        const key = JournalView.turnIdentity(row.dataset);
+        if (openTurns.has(key)) {
+          row.querySelector(":scope > details[data-work-log-turn-details]")?.setAttribute("open", "");
+        }
+        if (openSubagents.has(key)) {
+          const children = row.querySelector(":scope > details[data-work-log-turn-children-details]");
+          children?.setAttribute("open", "");
+          row.querySelector(":scope > details > summary > [data-toggle-subagents]")
+            ?.setAttribute("aria-pressed", "true");
+        }
+      }
+    }
+    table.append(copy);
+    for (const details of copy.querySelectorAll("details[data-lazy-turn-id][open]")) void loadLazyTurn(details);
+  }
+}
+
 async function appendVirtualTurnPage(container, { nextPage = false } = {}) {
   if (!container?.isConnected || container.dataset.virtualLoading === "true") return;
-  const renderSequence = journalRenderSequence;
-  if (container.dataset.virtualLoaded === "true" && !nextPage) return;
+  let pageCount = Number(container.dataset.virtualPageCount) || 0;
+  if (pageCount && !nextPage) return;
+  const isCurrent = journalFragmentOwner(container);
   const table = container.querySelector(":scope [data-journal-turn-table]")
     ?? container.querySelector("[data-journal-turn-table]");
   if (!table) return;
-  const offset = nextPage ? Math.max(0, Number(container.dataset.virtualNextOffset) || 0) : 0;
+  const saved = nextPage ? null : groupingStates[grouping]?.virtualTurns?.[container.dataset.virtualTurnStateKey];
+  let offset = nextPage ? Math.max(0, Number(container.dataset.virtualNextOffset) || 0) : 0;
   container.dataset.virtualLoading = "true";
   container.setAttribute("aria-busy", "true");
   try {
-    const payload = await fetchJournalFragment("/api/journal/turns", {
-      workspaceId: container.dataset.virtualWorkspaceId ?? "",
-      streamId: container.dataset.virtualStreamId ?? "",
-      provider: container.dataset.virtualProvider ?? "",
-      fromMs: container.dataset.virtualFromMs ?? "0",
-      toMs: container.dataset.virtualToMs ?? "0",
-      dates: container.dataset.virtualDateKeys ?? "",
-      profileMode: container.dataset.virtualProfileMode ?? "",
-      offset: String(offset),
-      limit: "30",
-    });
-    if (!container.isConnected || renderSequence !== journalRenderSequence) return;
-    if (payload.profileSummary) {
-      renderVirtualStreamProfiles(
-        payload.profileSummary,
-        container.closest("[data-journal-virtual-scope]")?.dataset.journalVirtualScope ?? "",
-      );
-      delete container.dataset.virtualProfileMode;
+    for (let remaining = saved?.pages || 1; remaining > 0; remaining -= 1) {
+      const payload = await fetchJournalFragment("/api/journal/turns", {
+        workspaceId: container.dataset.virtualWorkspaceId ?? "",
+        streamId: container.dataset.virtualStreamId ?? "",
+        provider: container.dataset.virtualProvider ?? "",
+        fromMs: container.dataset.virtualFromMs ?? "0",
+        toMs: container.dataset.virtualToMs ?? "0",
+        dates: container.dataset.virtualDateKeys ?? "",
+        profileMode: container.dataset.virtualProfileMode ?? "",
+        offset: String(offset),
+        limit: "30",
+      }, isCurrent);
+      if (!isCurrent()) return;
+      if (payload.profileSummary) {
+        renderVirtualStreamProfiles(
+          payload.profileSummary,
+          container.closest("[data-journal-virtual-scope]")?.dataset.journalVirtualScope ?? "",
+        );
+        delete container.dataset.virtualProfileMode;
+      }
+      table.querySelector("[data-journal-turn-show-more]")?.remove();
+      appendVirtualTurnEntries(table, payload.turns, saved);
+      if (!table.children.length) {
+        table.append(el("span", { "data-journal-turn-empty": "", text: "Ходов нет." }));
+      }
+      if (payload.nextOffset !== null && payload.nextOffset !== undefined) {
+        container.dataset.virtualNextOffset = String(payload.nextOffset);
+        const more = document.createElement("button");
+        more.type = "button";
+        more.dataset.journalTurnShowMore = "";
+        more.textContent = "Показать ещё";
+        more.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void appendVirtualTurnPage(container, { nextPage: true });
+        });
+        table.append(more);
+      } else {
+        delete container.dataset.virtualNextOffset;
+      }
+      pageCount += 1;
+      container.dataset.virtualPageCount = String(pageCount);
+      refreshUsageUnits(table);
+      disableLocalLinks(table);
+      if (!container.dataset.virtualNextOffset) break;
+      offset = Number(container.dataset.virtualNextOffset);
     }
-    table.querySelector("[data-journal-turn-show-more]")?.remove();
-    const known = new Set([...table.querySelectorAll("[data-work-log-turn-entry]")]
-      .map((entry) => JournalView.turnIdentity(entry.dataset)).filter(Boolean));
-    for (const item of Array.isArray(payload.turns) ? payload.turns : []) {
-      const template = document.createElement("template");
-      template.innerHTML = String(item?.html ?? "").trim();
-      const entry = template.content.firstElementChild;
-      if (!entry?.matches("[data-work-log-turn-entry]")) continue;
-      const identity = JournalView.turnIdentity(entry.dataset);
-      if (identity && known.has(identity)) continue;
-      if (identity) known.add(identity);
-      table.append(groupedTurn(entry, String(item?.date ?? "")));
-    }
-    if (!table.children.length) {
-      table.append(el("span", { "data-journal-turn-empty": "", text: "Ходов нет." }));
-    }
-    if (payload.nextOffset !== null && payload.nextOffset !== undefined) {
-      container.dataset.virtualNextOffset = String(payload.nextOffset);
-      const more = document.createElement("button");
-      more.type = "button";
-      more.dataset.journalTurnShowMore = "";
-      more.textContent = "Показать ещё";
-      more.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        void appendVirtualTurnPage(container, { nextPage: true });
-      });
-      table.append(more);
-    } else {
-      delete container.dataset.virtualNextOffset;
-    }
-    container.dataset.virtualLoaded = "true";
-    refreshUsageUnits(table);
-    disableLocalLinks(table);
   } catch (error) {
-    if (!container.isConnected || renderSequence !== journalRenderSequence
-      || isSupersededJournalFragment(error)) return;
+    if (!isCurrent() || isSupersededJournalFragment(error)) return;
     container.title = error.message;
     showToast(`Не удалось загрузить ходы: ${error.message}`);
   } finally {
@@ -18994,29 +20189,39 @@ function applyJournalGrouping() {
 }
 
 async function renderJournal() {
+  if (root.dataset.view !== "journal") return;
   return window.AgentHubCommandTrace.measure("ui-render", "journal", renderJournalContent);
 }
 
+function unmountJournal() {
+  persistOpenState();
+  journalRenderSequence += 1;
+  journalRendered = false;
+  desiredOpenState = null;
+  journal.replaceChildren();
+}
+
 async function renderJournalContent() {
-  const sequence = ++journalRenderSequence;
-  const template = document.createElement("template");
-  template.innerHTML = journalHtml;
+  journalRenderSequence += 1;
+  const isCurrent = journalFragmentOwner(journal);
+  journalRendered = false;
   journal.setAttribute("aria-busy", "true");
-  journal.replaceChildren(template.content.cloneNode(true));
-  removeJournalRateLimits();
   try {
     if (JournalView.virtualSummaryBuckets(journalSummary).length) {
-      if (sequence !== journalRenderSequence) return;
       renderVirtualJournal();
       return;
     }
+    const template = document.createElement("template");
+    template.innerHTML = journalHtml;
+    journal.replaceChildren(template.content);
+    removeJournalRateLimits();
     if (JournalView.requiresCompleteHistory(grouping)) {
-      await hydrateAllLazyDays({ isCurrent: () => sequence === journalRenderSequence });
+      await hydrateAllLazyDays(isCurrent);
     }
-    if (sequence !== journalRenderSequence) return;
+    if (!isCurrent()) return;
     applyJournalGrouping();
   } catch (error) {
-    if (sequence !== journalRenderSequence) return;
+    if (!isCurrent()) return;
     journal.setAttribute("aria-busy", "false");
     if (isSupersededJournalFragment(error)) return;
     showToast(`Не удалось собрать журнал: ${error.message}`);
@@ -19335,12 +20540,16 @@ async function requestJournal({ force = false, announce = false } = {}) {
     updateJournalSyncStatus(payload.usageSync);
     if (force || payload.version !== currentVersion) {
       const versionChanged = payload.version !== currentVersion;
-      const openState = journalRendered ? captureOpenState() : storedOpenState();
+      const openState = journalRendered ? captureOpenState() : groupingStates[grouping] ?? storedOpenState();
       if (openState) groupingStates[grouping] = openState;
       if (versionChanged) journalDayHtmlCache.clear();
       currentVersion = payload.version;
-      journalHtml = payload.html;
+      journalHtml = payload.html ?? "";
       journalSummary = payload.summary ?? null;
+      const template = document.createElement("template");
+      template.innerHTML = journalHtml;
+      mountStatisticsAccountPanel([...template.content.children]
+        .find((child) => child.hasAttribute("data-work-log-account-panel")) ?? null);
       await renderJournal();
       persistOpenState();
     }
@@ -19506,6 +20715,7 @@ journal.addEventListener("toggle", (event) => {
     } else if (opened.matches('[data-journal-virtual-mode="workspace"]')) {
       void loadVirtualWorkspaceProfile(opened);
     } else {
+      materializeVirtualTemporalScope(opened);
       const selectedPanel = opened.querySelector("[data-journal-day-panel]:not([hidden])");
       const flatTurns = selectedPanel?.querySelector("[data-journal-virtual-flat-turns]")
         ?? opened.querySelector(":scope > [data-journal-ledger-expanded] > [data-journal-virtual-flat-turns]");

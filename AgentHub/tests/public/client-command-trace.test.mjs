@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import vm from "node:vm";
 import test from "node:test";
 import { launchBrowser, openFixture, submit, bridgeCalls, snapshot } from "./composer-production.fixture.mjs";
 import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
+import { CommandTraceSpanStore } from "../../src/infrastructure/persistence/command-trace-span-store.mjs";
 
 const source = await readFile(new URL("../../assets/web-app/command-trace.js", import.meta.url), "utf8");
 
@@ -13,21 +16,251 @@ function fixture(storage = new Map()) {
   let sequence = 0;
   const frames = [];
   const timers = [];
+  let latestRenderTimer;
   const listeners = new Map();
+  const document = { hidden: false, documentElement: { dataset: { view: "chat" } },
+    querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: (name, callback) => listeners.set(name, callback) };
   const window = {
     performance: { now: () => clock }, crypto: { randomUUID: () => `trace-${++sequence}` },
-    document: { hidden: false, documentElement: { dataset: { view: "chat" } },
-      addEventListener: (name, callback) => listeners.set(name, callback) },
-    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    document,
+    setTimeout: (fn, delay) => {
+      timers.push(fn);
+      if (delay === 10_000) latestRenderTimer = timers.length - 1;
+      return timers.length;
+    },
+    clearTimeout: (id) => { timers[id - 1] = null; },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     requestAnimationFrame: (fn) => frames.push(fn), queueMicrotask, addEventListener() {},
   };
   const FixtureDate = class extends Date { static now() { return wallClock; } };
   vm.runInNewContext(source, { window, Date: FixtureDate });
-  return { trace: window.AgentHubCommandTrace, storage, advance: (ms) => { clock += ms; }, frames, timers,
+  return { trace: window.AgentHubCommandTrace, storage, document, advance: (ms) => { clock += ms; }, frames, timers,
     advanceWall: (ms) => { wallClock += ms; clock += ms; }, wallNow: () => wallClock,
-    hide: () => { window.document.hidden = true; listeners.get("visibilitychange")?.(); } };
+     runRenderTimer: () => timers[latestRenderTimer](),
+     visibility: (hidden) => { document.hidden = hidden; listeners.get("visibilitychange")?.(); },
+     hide: () => { document.hidden = true; listeners.get("visibilitychange")?.(); } };
 }
+
+test("render samples attribute work to their document and dispose of each interval", async () => {
+  const { trace, document, timers, advanceWall, hide } = fixture();
+  Object.assign(document.documentElement.dataset, {
+    view: "chat", theme: "nexus", background: "nexus", backgroundMotion: "off", streamStatusEffect: "static",
+  });
+  document.querySelectorAll = selector => selector.startsWith("[data-chat-log]")
+    ? [{ querySelectorAll: () => ["message"] }] : [];
+  const spans = [];
+  trace.bindDocument("tab-a", "test.asset");
+  trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
+  trace.measure("ui-snapshot", "apply-snapshot", () => null, "snapshot-id");
+  trace.measure("ui-render", "message-projection", () => null, "message-id");
+  trace.record("ui-long-task", "main-thread", 80, "interaction-id");
+  trace.countStreamCardRenders({ tabs: 2, activity: 3 });
+  trace.countStreamCardRenders({ activity: 1 });
+  advanceWall(10_000);
+  timers[0]();
+  await trace.flush();
+
+  assert.ok(spans.every(span => span.metadata.documentInstanceId === "tab-a"
+    && span.metadata.clientAssetRevision === "test.asset"));
+  const samples = () => spans.filter(span => span.stage === "ui-render-sample");
+  const [chat] = samples();
+  assert.equal(chat.commandId, "tab-a");
+  assert.equal(chat.monotonicDurationMs, 10_000);
+  assert.equal(chat.metadata.view, "chat");
+  assert.equal(chat.metadata.mountedMessageCount, 1);
+  assert.equal(chat.metadata.mountedLiveMessageCount, 0);
+  assert.equal(chat.metadata.mountedJournalRowCount, 0);
+  assert.equal(chat.metadata.snapshotApplyCount, 1);
+  assert.equal(chat.metadata.messageProjectionCount, 1);
+  assert.equal(chat.metadata.streamTabRenderCount, 2);
+  assert.equal(chat.metadata.activityCardRenderCount, 4);
+  assert.equal(chat.metadata.backgroundMotion, "off");
+  assert.equal(chat.metadata.streamStatusEffect, "static");
+
+  advanceWall(10_000);
+  timers[2]();
+  await trace.flush();
+  assert.equal(samples().length, 1, "an unchanged idle interval emits nothing");
+
+  document.documentElement.dataset.view = "journal";
+  document.querySelector = () => ({ querySelectorAll: () => ["heading", "turn"] });
+  advanceWall(100);
+  hide();
+  await trace.flush();
+  const journal = samples().at(-1);
+  assert.equal(journal.metadata.view, "journal");
+  assert.equal(journal.metadata.documentHidden, true);
+  assert.equal(journal.metadata.mountedJournalRowCount, 2);
+  assert.equal(journal.metadata.snapshotApplyCount, 0);
+  assert.equal(journal.metadata.activityCardRenderCount, 0);
+  assert.equal(timers[3], null);
+});
+
+test("a failed reporting attempt retries recent render samples in memory and expires older ones", async () => {
+  const { trace, storage, timers, advanceWall } = fixture();
+  let outage = true;
+  const reported = [];
+  trace.bindDocument("tab-a", "test.asset");
+  trace.bindReporter(async batch => {
+    if (outage) throw new Error("offline");
+    reported.push(...batch.events);
+  });
+  advanceWall(10_000);
+  timers[0]();
+  await trace.flush();
+  assert.equal(trace.diagnostics().pending, 1);
+  assert.doesNotMatch(JSON.stringify([...storage.values()]), /renderer-sample/u);
+
+  outage = false;
+  await trace.flush();
+  assert.equal(reported.filter(event => event.stage === "ui-render-sample").length, 1);
+
+  outage = true;
+  trace.countStreamCardRenders({ tabs: 1 });
+  advanceWall(10_000);
+  timers[2]();
+  await trace.flush();
+  assert.equal(trace.diagnostics().pending, 1);
+  advanceWall(300_001);
+  outage = false;
+  await trace.flush();
+  assert.equal(trace.diagnostics().pending, 0);
+  assert.equal(reported.filter(event => event.stage === "ui-render-sample").length, 1);
+});
+
+test("committed render samples replay with the same span identity after a lost response", async (t) => {
+  const { trace, advanceWall, wallNow, runRenderTimer } = fixture();
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-sample-retry-"));
+  const store = new CommandTraceSpanStore({ databaseFile: path.join(directory, "trace.sqlite"), clock: wallNow });
+  t.after(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  let loseResponse = true;
+  trace.bindDocument("tab-a", "test.asset");
+  trace.bindReporter(async batch => {
+    await store.appendMany(clientPerformanceTraceSpans(batch, { now: wallNow() }));
+    if (loseResponse) {
+      loseResponse = false;
+      throw new Error("response lost after commit");
+    }
+  });
+  trace.countStreamCardRenders({ tabs: 7 });
+  advanceWall(10_000);
+  runRenderTimer();
+  await trace.flush();
+  const first = await store.readCommandTimeline("tab-a");
+  assert.equal(first.length, 1);
+  assert.equal(first[0].metadata.streamTabRenderCount, 7);
+  assert.equal(trace.diagnostics().pending, 1);
+  await trace.flush();
+  assert.deepEqual(await store.readCommandTimeline("tab-a"), first);
+
+  trace.countStreamCardRenders({ tabs: 5 });
+  advanceWall(10_000);
+  runRenderTimer();
+  await trace.flush();
+  const timeline = await store.readCommandTimeline("tab-a");
+  assert.equal(timeline.length, 2);
+  assert.notEqual(timeline[0].spanId, timeline[1].spanId);
+  assert.equal(timeline[1].metadata.streamTabRenderCount, 5);
+});
+
+test("resuming after a long hide or a stalled renderer cannot poison ordinary trace batches", async () => {
+  const { trace, advanceWall, wallNow, visibility, runRenderTimer } = fixture();
+  const spans = [];
+  trace.bindDocument("tab-a", "test.asset");
+  trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch, { now: wallNow() })));
+  visibility(true);
+  await trace.flush();
+  advanceWall(86_400_001);
+  trace.countStreamCardRenders({ tabs: 8 });
+  visibility(false);
+  trace.record("ui-render", "ordinary-after-hide", 1, "resume");
+  trace.countStreamCardRenders({ tabs: 3 });
+  advanceWall(10_000);
+  runRenderTimer();
+  await trace.flush();
+  const samples = () => spans.filter(span => span.stage === "ui-render-sample");
+  const resumed = samples().at(-1);
+  assert.equal(resumed.monotonicDurationMs, 10_000);
+  assert.equal(resumed.metadata.streamTabRenderCount, 3);
+  assert.ok(spans.some(span => span.commandId === "resume"));
+
+  trace.countStreamCardRenders({ tabs: 6 });
+  advanceWall(86_400_001);
+  trace.record("ui-render", "ordinary-after-stall", 2, "stalled");
+  runRenderTimer();
+  await trace.flush();
+  assert.ok(spans.some(span => span.commandId === "stalled"));
+  assert.equal(samples().at(-1), resumed);
+  trace.countStreamCardRenders({ tabs: 2 });
+  advanceWall(10_000);
+  runRenderTimer();
+  await trace.flush();
+  assert.equal(samples().at(-1).metadata.streamTabRenderCount, 2);
+  assert.equal(trace.diagnostics().failedBatches, 0);
+});
+
+test("the browser reports the mounted live reply once and replaces it with one terminal message", { timeout: 50_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.clock.install();
+    const diagnostics = await openFixture(page, { surface: "web" });
+    const samples = [];
+    await page.route("**/api/command-trace/client-events", async route => {
+      const body = route.request().postDataJSON();
+      assert.doesNotMatch(JSON.stringify(body), /Fixture private reply/u);
+      samples.push(...clientPerformanceTraceSpans(body, { now: await page.evaluate(() => Date.now()) })
+        .filter(span => span.stage === "ui-render-sample").map(span => span.metadata));
+      await route.fulfill({ status: 204 });
+    });
+    const collect = async () => {
+      const before = samples.length;
+      const received = page.waitForResponse(response => response.url().endsWith("/api/command-trace/client-events")
+        && response.request().postDataJSON()?.events?.some(event => event.stage === "ui-render-sample"));
+      await page.clock.fastForward(10_000);
+      await received;
+      return samples[before];
+    };
+    const reply = { id: "final-answer", role: "agent", provider: "codex", threadId: "thread-a",
+      turnId: "fixture-turn", itemId: "final-answer", text: "Fixture private reply" };
+    const liveBody = page.locator("[data-chat-live] [data-live-body]");
+    await liveBody.waitFor({ state: "hidden" });
+    const empty = await collect();
+    assert.equal(empty.mountedMessageCount, 0);
+    assert.equal(empty.mountedLiveMessageCount, 0);
+
+    await page.evaluate(({ id: _id, ...message }) => window.AgentHub.setLive("stream-a", {
+      ...message, responsePhase: "final", projectionState: "active", operationKind: "user-turn",
+    }), reply);
+    await liveBody.getByText(reply.text).waitFor();
+    const live = await collect();
+    assert.equal(live.documentInstanceId, empty.documentInstanceId);
+    assert.equal(live.mountedMessageCount, 1);
+    assert.equal(live.mountedLiveMessageCount, 1);
+
+    await page.evaluate(message => {
+      const final = { ...message, phase: "final", terminalRevision: 1 };
+      window.__agentHubFixture.history = {
+        streamId: "stream-a", threadId: message.threadId, provider: message.provider,
+        start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "fixture-terminal",
+        items: [{ id: message.turnId, completed: true, terminalRevision: 1, messages: [final] }],
+      };
+      window.AgentHub.setLive("stream-a", null);
+      window.AgentHub.setMessages("stream-a", [final]);
+    }, reply);
+    await liveBody.waitFor({ state: "hidden" });
+    await page.locator("[data-chat-log]").getByText(reply.text, { exact: true }).waitFor({ timeout: 5000 });
+    const terminal = await collect();
+    assert.equal(terminal.documentInstanceId, empty.documentInstanceId);
+    assert.equal(terminal.mountedMessageCount, 1);
+    assert.equal(terminal.mountedLiveMessageCount, 0);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
 
 test("compaction estimate paint survives the common client batch without losing neighbouring measurements", async () => {
   const { trace, frames, advance } = fixture();
@@ -130,6 +363,53 @@ test("upload HTTP correlation and failed receipt status survive the existing bou
   assert.equal(spans[1].metadata.statusCode, 502);
   assert.equal(spans[1].outcome, "failed");
   assert.equal(JSON.stringify(spans).includes("private upstream"), false);
+});
+
+test("queued thumbnail failure and recovered paint survive a reporter outage under their original message ID", async () => {
+  const storage = new Map(), first = fixture(storage);
+  first.trace.bindReporter(async () => { throw new Error("reporter unavailable"); });
+  const original = "queued-preview-original";
+  first.trace.record("ui-control", "queue-thumbnail-headers", 9, original,
+    { statusCode: 503, attachmentIndex: 1 }, first.wallNow(), "failed");
+  first.trace.record("ui-render", "queue-thumbnail-paint", 525, original,
+    { attachmentIndex: 1 }, first.wallNow(), "succeeded");
+  await first.trace.flush();
+  const restored = fixture(storage), events = [];
+  restored.trace.bindReporter(async batch => events.push(...batch.events));
+  await restored.trace.flush();
+  const spans = clientPerformanceTraceSpans({ events });
+  assert.deepEqual(spans.map(span => [span.commandId, span.outcome, span.metadata.action, span.metadata.attachmentIndex]), [
+    [original, "failed", "queue-thumbnail-headers", 1],
+    [original, "succeeded", "queue-thumbnail-paint", 1],
+  ]);
+  assert.equal(spans[0].metadata.statusCode, 503);
+  assert.equal(restored.trace.diagnostics().pending, 0);
+});
+
+test("exact final receipt and paint are replayed after a trace outage and reload", async () => {
+  const first = fixture();
+  first.trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  const metadata = { threadId: "exact-thread", turnId: "exact-turn", requestTraceId: "snapshot-read" };
+  first.trace.record("ui-control", "terminal-live-final-received", 0, "original-send", metadata);
+  first.trace.afterPaint("ui-render", "terminal-live-final-paint", first.trace.now(), "original-send",
+    metadata, () => ({ outcome: "succeeded", metadata: { count: 1 } }));
+  first.advanceWall(12); first.frames.shift()();
+  first.advanceWall(4); first.frames.shift()();
+  await first.trace.flush();
+
+  const restored = fixture(first.storage);
+  const spans = [];
+  restored.trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
+  await restored.trace.flush();
+  assert.deepEqual(spans.map(span => [span.metadata.action, span.outcome]), [
+    ["terminal-live-final-received", "succeeded"],
+    ["terminal-live-final-paint", "started"],
+    ["terminal-live-final-paint", "succeeded"],
+  ]);
+  assert.ok(spans.every(span => span.commandId === "original-send" && span.metadata.requestTraceId === "snapshot-read"));
+  assert.equal(spans[2].monotonicDurationMs, 16);
+  assert.equal(spans[2].metadata.count, 1);
+  assert.equal(restored.trace.diagnostics().retainedUpload, 0);
 });
 
 test("expired upload traces cannot poison fresh traces after a same-page outage", async () => {
@@ -341,7 +621,9 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
     const events = [];
     trace.bindReporter(async (batch) => events.push(...batch.events));
     let current = true;
-    trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command", {}, null, () => {
+    trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command",
+      { historyCitationReferenceCount: 0 },
+      () => ({ outcome: "succeeded", metadata: { textRendered: true, citationCount: 0 } }), () => {
       if (mode === "throws") throw new Error("private diagnostic error");
       return current;
     });
@@ -353,7 +635,10 @@ test("paint completion rechecks its owner and a throwing diagnostic guard fails 
     assert.deepEqual(converted.map((event) => event.outcome), ["started", mode === "current" ? "succeeded" : "cancelled"]);
     assert.equal(converted[0].metadata.operationSpanId, converted[1].metadata.operationSpanId);
     assert.equal(converted[1].commandId, "root-command");
-    if (mode !== "current") assert.equal(converted[1].metadata.failureKind, "superseded");
+    if (mode === "current") {
+      assert.equal(converted[1].metadata.historyCitationReferenceCount, 0);
+      assert.equal(converted[1].metadata.citationCount, 0);
+    } else assert.equal(converted[1].metadata.failureKind, "superseded");
     assert.equal(trace.diagnostics().paintPending, 0);
     assert.equal(JSON.stringify(converted).includes("private diagnostic error"), false);
   }

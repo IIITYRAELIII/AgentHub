@@ -1,5 +1,14 @@
 # MCP-001 — Bounded Agent Hub tool bridge
 
+Explicit user instructions may call `hub_task_status_update` with `status_mode: "manual"`
+and any supported workflow status. Omit release, cutover and integration inputs
+in this mode. Optional expected revision and status compare against the visible
+card. An exact repeated request retains the original result. A lost terminal
+receipt can be reconciled only from the same atomic workflow outcome without
+running a workflow again. Omitting `status_mode` retains ordinary Integrate,
+Accept, return and evidence-based Done. Manual Done leaves Close separate.
+See ADR-HUB-628 and REL-001.
+
 `hub_task_complete` supports explicit `manual_delivery` with exact
 revision/release/manifest hash and the configured installation root. Existing
 authenticated mutation, original receipt, preview token and Task CAS remain
@@ -1097,6 +1106,26 @@ lease, cleanup and publication guards remain mandatory.
 
 ## Durable cleanup confirmation capsules (ADR-HUB-434)
 
+To close a card and retain its working directories and branches,
+`hub_task_complete` uses explicit `completion_mode=archive`
+with `retain_artifacts=true`, preview and exact confirmation. Its same-request
+outcome survives a lost reply. It has no source cleanup or publication effect.
+Its `retained-archive:` token binds the Task revision. A stale token is
+refused before Git inspection, and existing inventory tokens remain valid
+for their original preview.
+
+`hub_task_reassign` can also address an archived card. Its Task revision CAS
+and assignment receipt preserve the selected Stream and prior result across
+retry. `confirm_launch=true` preserves automatic launch for an available
+previous executor. A busy previous executor requires a separate
+`hub_task_start` after the held checkout is available. A pending assignment
+defaults to its current Stream, accepts `expected_task_revision`, and admits
+delivery through the existing exact-request start CAS. An explicitly supplied
+message can use an existing destination Thread with a context Task reference.
+Assignment-only results carry no message delivery. The bridge accepts them
+from the exact durable Task assignment outcome; deliveries retain their
+original interstream provenance and content hash.
+
 Task Complete in explicit archive mode uses the same preview and receipt
 protocol. The receipt distinguishes card closure from a confirmation describing
 leftovers after an incomplete cleanup. An exact original reconciles by
@@ -1115,8 +1144,8 @@ operation ID and arguments hash for the same page reads.
 
 `hub_task_complete_batch` archives the unique Task IDs in supplied order.
 Each item reports its own outcome and exact child receipt when one exists.
-Explicit batch archive retains artifacts and history. It uses the same
-single-card preview, token, Task lease and CAS internally. Optional
+Batch archive retains artifacts and history and keeps its inventory preview,
+token, Task lease and CAS. Optional
 `manual_delivery` invokes the existing Done transition with its real proof
 before archive, leaving each failed or unresolved item visible in the result.
 A bounded batch preserves the full index of item outcomes in the outer receipt.

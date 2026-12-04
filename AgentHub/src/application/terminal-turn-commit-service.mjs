@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
-import { normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence } from "../domain/provider-run-terminal.mjs";
+import {
+  mergeTerminalResponseAttachments, normalizeProviderRunTerminalStatus, terminalMessageCommandEvidence,
+  terminalResponseAttachmentKey,
+} from "../domain/provider-run-terminal.mjs";
 import { providerTurnAcceptance } from "../domain/task-runs.mjs";
 import { providerTerminalCompletionTime, terminalCompletionTime } from "../domain/turn-completion-time.mjs";
 
@@ -66,15 +69,10 @@ function responseAttachments(value) {
   return Array.isArray(value) ? value.map((item) => structuredClone(item)) : [];
 }
 
-function attachmentKey(value) {
-  return String(value?.id ?? value?.path ?? value?.url ?? "").trim()
-    || JSON.stringify(value ?? null);
-}
-
 function sameAttachments(left, right) {
   if (left.length !== right.length) return false;
   return left.every((item, index) => (
-    attachmentKey(item) === attachmentKey(right[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(right[index])
     && (item?.missing === true) === (right[index]?.missing === true)
   ));
 }
@@ -88,7 +86,7 @@ function richerAttachments(current, candidate) {
   if (candidate.length > current.length) return candidate;
   if (candidate.length < current.length) return current;
   const sameIdentity = candidate.every((item, index) => (
-    attachmentKey(item) === attachmentKey(current[index])
+    terminalResponseAttachmentKey(item) === terminalResponseAttachmentKey(current[index])
   ));
   if (!sameIdentity) return current;
   const currentMissing = current.filter((item) => item?.missing === true).length;
@@ -186,7 +184,8 @@ function historySnapshot(run, completion) {
 }
 
 export class TerminalTurnCommitService {
-  constructor({ store, messageCommands = null, commandTrace = null, readTerminalTelemetry = null, logger = console }) {
+  constructor({ store, messageCommands = null, commandTrace = null, readTerminalTelemetry = null,
+    isBackgroundThread = () => false, logger = console }) {
     if (!store?.commit || !store?.get) throw new TypeError("terminal turn store is required");
     if (messageCommands && typeof messageCommands.transitionMessageCommand !== "function") {
       throw new TypeError("message command transition port is invalid");
@@ -195,6 +194,7 @@ export class TerminalTurnCommitService {
     this.messageCommands = messageCommands;
     this.commandTrace = commandTrace;
     this.readTerminalTelemetry = readTerminalTelemetry;
+    this.isBackgroundThread = isBackgroundThread;
     this.logger = logger;
     this.terminals = new Map();
   }
@@ -202,6 +202,8 @@ export class TerminalTurnCommitService {
   async commit(completion, {
     run = null,
     channelIntents = {},
+    attachmentRecovery = null,
+    preserveResponseAttachments = false,
     expectedTerminalRevision = null,
   } = {}) {
     if (!completion?.provider || !completion?.threadId || !completion?.turnId) {
@@ -276,7 +278,9 @@ export class TerminalTurnCommitService {
           history: terminalHistory,
           ...(completionIdentity.conflicted ? { commandIdentityConflicted: true } : {}),
         },
-        channels: channelIntents,
+        channels: this.isBackgroundThread(completion) ? { ...channelIntents, telegram: null } : channelIntents,
+        attachmentRecovery,
+        preserveResponseAttachments,
         ...Number.isSafeInteger(expectedTerminalRevision)
           ? { expectedTerminalRevision }
           : {},
@@ -354,6 +358,7 @@ export class TerminalTurnCommitService {
     expectedCount = 1,
     resolveAttachments,
     maximumAttempts = 4,
+    mergeRecovered = false,
   } = {}) {
     if (typeof resolveAttachments !== "function") {
       throw new TypeError("terminal attachment resolver is required");
@@ -370,7 +375,10 @@ export class TerminalTurnCommitService {
     );
     let recovered = richerAttachments(completionAttachments, historyAttachments);
     let authoritativeRecovery = false;
-    if (recovered.length < targetCount) {
+    if (mergeRecovered) {
+      recovered = mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(completionAttachments, historyAttachments),
+        responseAttachments(await resolveAttachments()));
+    } else if (recovered.length < targetCount) {
       const resolved = responseAttachments(await resolveAttachments());
       authoritativeRecovery = generatedOutputAttachments(resolved).length >= targetCount;
       recovered = authoritativeRecovery ? resolved : richerAttachments(recovered, resolved);
@@ -399,9 +407,10 @@ export class TerminalTurnCommitService {
         currentHistoryAttachments,
       );
       const currentGenerated = generatedOutputAttachments(currentBest);
-      const desired = authoritativeRecovery && (
-        currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length
-      ) ? recovered : richerAttachments(currentBest, recovered);
+      const desired = mergeRecovered
+        ? mergeTerminalResponseAttachments(mergeTerminalResponseAttachments(currentCompletionAttachments, currentHistoryAttachments), recovered)
+        : authoritativeRecovery && (currentGenerated.length < targetCount || currentGenerated.length !== currentBest.length)
+          ? recovered : richerAttachments(currentBest, recovered);
       if (sameAttachments(currentCompletionAttachments, desired)
         && sameAttachments(currentHistoryAttachments, desired)) {
         return { enriched: false, terminal, outbox: null };
@@ -584,6 +593,7 @@ export class TerminalTurnCommitService {
   }
 
   async authorizeTelegramOutboxAttempt(identity, { deliveryId } = {}) {
+    if (this.isBackgroundThread(identity)) return false;
     const current = await this.get(identity);
     if (current?.terminalRevision !== identity?.terminalRevision) return false;
     const channel = await this.markChannelUncertain(identity, { deliveryId });

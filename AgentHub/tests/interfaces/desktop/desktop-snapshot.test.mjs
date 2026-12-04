@@ -14,6 +14,7 @@ import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-boa
 import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageCommandLedgerStore } from "../../../src/infrastructure/persistence/message-command-ledger-store.mjs";
+import { completeCodexAgentMessage } from "../../../src/providers/codex/codex-agent-message-reducer.mjs";
 
 import { DesktopControlServer, callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
 
@@ -26,12 +27,12 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   const board = new TaskBoardService({ store, workspaceCatalog: catalog });
   const workspace = catalog.createWorkspace({ name: "Snapshot presentation" });
   const details = "retained presentation ".repeat(20_000);
-  const created = [];
   for (let index = 0; index < 4; index += 1) {
-    created.push(await board.create({
+    await board.create({
       text: `Snapshot card ${index}\n\n${details}`, source: "test", bucket: "workspace", workspaceId: workspace.id,
-    }));
+    });
   }
+  const canonical = board.snapshot();
   const setup = fixture({ board, revision: () => `snapshot:${board.snapshotRevision}` });
   const server = new DesktopControlServer({
     runtimeRoot: directory,
@@ -54,21 +55,22 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   assert.ok(Buffer.byteLength(JSON.stringify(legacySnapshot), "utf8") < 4 * 1024 * 1024);
   assert.ok(legacySnapshot.boardTasks.every(task => task.presentationDeferred === true));
   const summaries = snapshot.collectionDeltas.boardTasks.reset;
-  assert.deepEqual(summaries.map(task => task.id), created.map(task => task.id));
-  for (const task of summaries) {
+  assert.equal(canonical.length, 4);
+  assert.deepEqual(summaries.map(task => task.id), canonical.map(task => task.id));
+  for (const [index, task] of summaries.entries()) {
     assert.equal(task.presentationDeferred, true);
     assert.equal(task.detailsDeferred, true);
     assert.equal(task.text, task.title);
     assert.equal(Object.hasOwn(task, "rawText"), false);
     assert.equal(Object.hasOwn(task, "correctedText"), false);
     assert.equal(Object.hasOwn(task, "description"), false);
+    assert.equal(task.descriptionPreview, canonical[index].description.slice(0, 320));
   }
   const addressed = summaries[0];
   const read = await callDesktopControl("task-read", { id: addressed.id }, { runtimeRoot: directory });
-  assert.ok(read.task.description === created[0].description);
+  assert.equal(read.task.description, canonical[0].description);
   assert.equal(read.task.detailsRevision, addressed.detailsRevision);
-  assert.equal(read.task.rawText, created[0].rawText);
-  assert.ok(board.snapshot()[0].description === created[0].description);
+  assert.equal(read.task.rawText, canonical[0].rawText);
   const oldRevision = addressed.detailsRevision;
   await board.update({ id: addressed.id, title: addressed.title, description: "changed exact presentation" });
   const changed = await setup.desktopSnapshot({ compactSnapshot: true, snapshotProtocol: 4,
@@ -302,6 +304,7 @@ function fixture(overrides = {}) {
     ...overrides,
   };
   const factory = (overrides.createFactory ?? createDesktopSnapshotFactory)({
+    backgroundVisibility: overrides.backgroundVisibility,
     clock: {
       nowMs: () => 7_000,
       nowIso: () => "2026-07-30T10:02:00.000Z",
@@ -461,6 +464,36 @@ function fixture(overrides = {}) {
   }, state);
   return { ...factory, state, selected, run, entry };
 }
+
+test("DashBot remains selectable without live or completed activity while the ordinary stream stays active", async () => {
+  const background = { stream: id => id === "service", thread: ref => ref?.threadId === "dashbot" };
+  const setup = fixture({ selected: { threadId: "dashbot" }, backgroundVisibility: () => background });
+  setup.state.entries = [
+    { ...setup.entry, threadId: "dashbot", streamId: "service", workspaceName: "Other", title: "DashBot",
+      activityUnknown: true, lastActivityAtMs: Date.now() },
+    { ...setup.entry, threadId: "thread-1", title: "DashBot" },
+  ];
+  for (const active of [true, false]) {
+    setup.state.runForTask = task => task.threadId === "dashbot"
+      ? { ...setup.run, threadId: "dashbot", status: active ? "running" : "completed" } : null;
+    setup.state.revision = String(active);
+    const state = await setup.desktopSnapshot();
+    const bot = state.tasks.find(task => task.threadId === "dashbot");
+    const user = state.tasks.find(task => task.threadId === "thread-1");
+    assert.equal(state.selected.threadId, "dashbot");
+    assert.equal(bot.workspaceName, "Other");
+    assert.equal(bot.selected, true);
+    assert.equal(bot.running, false);
+    assert.equal(bot.activityUnknown, false);
+    assert.equal(bot.unread, false);
+    assert.equal(bot.orderingActivityAtMs, 0);
+    assert.equal(bot.run, null);
+    assert.equal(bot.context, null);
+    assert.equal(bot.lastAnswerAt, null);
+    assert.equal(user.running, true);
+    assert.equal(state.activeCount, 1);
+  }
+});
 
 test("composed exact read ACK does not await unrelated snapshot projections", async () => {
   let cursor = null;
@@ -962,6 +995,32 @@ test("desktop snapshot exposes bounded delivery receipts for client reconciliati
   }]);
 });
 
+test("desktop snapshot distinguishes confirmed intake refusals from uncertain or accepted receipts", async () => {
+  const { desktopSnapshot, state } = fixture();
+  const rejected = {
+    accepted: false, rejected: true, pending: false,
+    error: "durable message command capacity is exhausted (500)",
+  };
+  state.receipts = [
+    ["ordinary", { ...rejected, commandState: "failed", streamId: "stream-1", responseAnnotations: [{ text: "Quote" }] }],
+    ["mcp:interstream", { ...rejected, displayTextKind: "interstream-body", displayText: "Failed request" }],
+    ["typed", { ...rejected, error: "Different internal text", deliveryOutcome: "not-sent" }],
+    ["mcp:uncertain", { ...rejected, unknown: true }],
+    ["unobserved", { ...rejected, deliveryOutcome: "unknown" }],
+    ["generic", { ...rejected, error: "Connection lost after starting" }],
+    ["launched", { ...rejected, turnId: "accepted-turn" }],
+    ["queued", { ...rejected, queued: true }],
+  ].map(([clientUserMessageId, result]) => ({
+    provider: "codex", threadId: "thread-1", clientUserMessageId, result,
+  }));
+
+  const { messageReceipts } = await desktopSnapshot();
+  assert.deepEqual(messageReceipts.filter(receipt => receipt.intakeRejected).map(receipt => receipt.clientUserMessageId),
+    ["ordinary", "mcp:interstream", "typed"]);
+  assert.equal(messageReceipts.find(receipt => receipt.clientUserMessageId === "mcp:uncertain").unknown, true);
+  assert.equal(messageReceipts.find(receipt => receipt.clientUserMessageId === "launched").turnId, "accepted-turn");
+});
+
 test("desktop snapshot exposes durable Stream message pins", async () => {
   const { desktopSnapshot, state } = fixture();
   state.messagePins = [{
@@ -999,9 +1058,28 @@ test("desktopContextSnapshot shows exact current estimate and never reuses pre-c
   assert.equal(desktopContextSnapshot("thread-1").estimated, true);
 });
 
+test("live snapshot distinguishes a completed exact final item from deltas", () => {
+  const { desktopRunSnapshot, run } = fixture();
+  const item = { id: run.responseItemId, turnId: run.turnId, phase: "final_answer", status: "inProgress" };
+  run.responseItems = [item];
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  item.status = "completed";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, true);
+  item.textComplete = false;
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  delete item.textComplete;
+  item.turnId = "foreign-turn";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+  item.turnId = run.turnId;
+  item.phase = "commentary";
+  assert.equal(desktopRunSnapshot(run).responseFinalItemCompleted, undefined);
+});
+
 test("desktopRunSnapshot preserves run fields and nested context", () => {
   const { desktopRunSnapshot, run } = fixture();
-  assert.deepEqual(desktopRunSnapshot(run), {
+  const { activityTimeline, ...snapshot } = desktopRunSnapshot(run);
+  assert.deepEqual(activityTimeline.map(entry => entry.seriesId ? entry.count : entry.groupIndex), [0, 1]);
+  assert.deepEqual(snapshot, {
     id: "run-1",
     turnId: "turn-1",
     provider: "codex",
@@ -1036,8 +1114,8 @@ test("desktopRunSnapshot preserves run fields and nested context", () => {
     startedAt: "2026-07-30T10:00:00.000Z",
     providerConnection: null,
     lastActivityAt: "2026-07-30T10:01:00.000Z",
-    activities: [{ id: 1 }, { id: 2 }],
-    activityGroups: [{ id: "commentary-1", reasoning: "Ход работы", activities: [{ id: 1 }] }],
+    activityCount: 2,
+    activityGroups: [{ id: "commentary-1", reasoning: "Ход работы", activityCount: 1 }],
     context: {
       usedTokens: 250,
       modelContextWindow: 1_000,
@@ -1065,6 +1143,48 @@ test("desktopRunSnapshot exposes live response citation references", () => {
   const { desktopRunSnapshot, run } = fixture();
   run.responseAnnotationReferences = [{ index: 1 }];
   assert.deepEqual(desktopRunSnapshot(run).responseAnnotationReferences, [{ index: 1 }]);
+});
+
+test("desktopRunSnapshot publishes both exact native final citations even if the run summary is sparse", () => {
+  const { desktopRunSnapshot, run } = fixture();
+  const references = ["second-batch", "first-batch"].map((clientUserMessageId, index) => ({
+    index: 1, position: { start: index ? 524 : 34, end: index ? 532 : 42 },
+    target: { clientUserMessageId, batchScoped: true, explicitBatch: true },
+  }));
+  const answer = "A".repeat(34) + "Цитата 1" + "\n\n" + "B".repeat(480) + "Цитата 1";
+  const item = { id: run.responseItemId, turnId: run.turnId, phase: "final_answer",
+    text: answer, responseAnnotationReferences: references };
+  Object.assign(run, { responseText: answer, responseItems: [item] });
+  for (const summary of [[], references.slice(0, 1)]) {
+    run.responseAnnotationReferences = summary;
+    for (const compactSnapshot of [false, true]) {
+      const snapshot = desktopRunSnapshot(run, { compactSnapshot });
+      assert.equal(snapshot.response, answer);
+      assert.deepEqual(snapshot.responseAnnotationReferences, references);
+    }
+  }
+  run.responseAnnotationReferences = [];
+  for (const mismatch of [{ turnId: "foreign-turn" }, { id: "foreign-item" }, { text: answer + " changed" },
+    { phase: "commentary" }]) {
+    run.responseItems = [{ ...item, ...mismatch }];
+    assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+  }
+  run.responseItems = [item, { ...item }];
+  assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+
+  const nativeItem = { ...item, type: "agentMessage", status: "completed" };
+  run.responseItems = [{ ...nativeItem, responseAnnotationReferences: undefined }];
+  assert.equal(desktopRunSnapshot(run).responseAnnotationReferences, undefined);
+  run.responseItems = [nativeItem];
+  const cleared = completeCodexAgentMessage(run, { turnId: run.turnId,
+    item: { id: nativeItem.id, type: nativeItem.type, text: answer, phase: nativeItem.phase } });
+  assert.deepEqual(cleared.responseAnnotationReferences, []);
+  run.responseAnnotationReferences = references;
+  for (const compactSnapshot of [false, true]) {
+    const snapshot = desktopRunSnapshot(run, { compactSnapshot });
+    assert.equal(snapshot.response, answer);
+    assert.deepEqual(snapshot.responseAnnotationReferences, []);
+  }
 });
 
 test("desktopRunSnapshot exposes generated response attachments without aliasing the run", () => {
@@ -1136,6 +1256,19 @@ test("desktopRunSnapshot leaves a sparse provider steer unbound from a remaining
   assert.equal(snapshot.userMessages[1].clientUserMessageId, "");
   assert.equal(snapshot.userMessages[1].responseAnnotationRequest, undefined);
   assert.deepEqual(snapshot.userMessages[1].attachments, []);
+});
+
+test("desktopTaskSnapshot carries structural terminal citations with its body", () => {
+  const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
+  const references = [{ index: 1, position: { start: 0, end: 8 } }];
+  state.lastMessage = { ...state.lastMessage, text: "Цитата 1", turnId: "terminal",
+    clientUserMessageId: "original", responseAnnotationReferences: references };
+  const full = desktopTaskSnapshot(entry);
+  assert.deepEqual([full.lastAnswer, full.lastAnswerTurnId, full.lastAnswerClientUserMessageId,
+    full.lastAnswerReferences], ["Цитата 1", "terminal", "original", references]);
+  const compact = desktopTaskSnapshot(entry, { compactSnapshot: true });
+  assert.equal(compact.lastAnswer, "");
+  assert.equal(compact.lastAnswerReferences, undefined);
 });
 
 test("desktopTaskSnapshot preserves task fields and run precedence", () => {
@@ -1964,6 +2097,19 @@ test("desktopRunSnapshot attributes a live inter-Stream message to its source ag
   assert.equal(snapshot.userMessages[0].clientUserMessageId, "mcp:live-interstream-1");
   assert.equal(snapshot.userMessages[0].author, "Agent HUB - Release Manager (Codex)");
   assert.deepEqual(snapshot.userMessages[0].origin, { kind: "interstream", ...messageOrigin });
+
+  // The provider may echo the body and alias before it supplies an origin on the item.
+  run.userMessages[0].text = "MCP smoke test.";
+  delete run.userMessages[0].origin;
+  run.userMessages.push({
+    role: "user", itemId: "ordinary-steer", clientUserMessageId: "client-own", text: "MCP smoke test.",
+  });
+  const firstFrame = desktopRunSnapshot(run);
+  assert.deepEqual(firstFrame.promptOrigin, snapshot.userMessages[0].origin);
+  assert.deepEqual(firstFrame.userMessages[0].origin, firstFrame.promptOrigin);
+  assert.equal(firstFrame.userMessages[0].kind, "interstream");
+  assert.equal(firstFrame.userMessages[1].origin, undefined);
+  assert.equal(firstFrame.userMessages[1].kind, undefined);
 });
 
 test("desktop projections preserve an interstream-shaped user literal", async () => {
@@ -2127,7 +2273,7 @@ test("compact remote snapshot omits answer text when the turn id is sufficient",
   assert.equal(snapshot.tasks[0].lastAnswerTurnId, "turn-previous");
 });
 
-test("compact remote snapshot keeps one bounded live activity representation", async () => {
+test("compact remote snapshot omits live activity bodies while retaining their count and reasoning", async () => {
   const activities = Array.from({ length: 50 }, (_, index) => ({
     id: `activity-${index}`,
     type: "command",
@@ -2140,9 +2286,11 @@ test("compact remote snapshot keeps one bounded live activity representation", a
 
   const snapshot = await desktopSnapshot({ compactSnapshot: true });
 
-  assert.deepEqual(snapshot.tasks[0].run.activities, []);
-  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities.length, 50);
-  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities[0].detail.length, 1_201);
+  assert.equal(snapshot.tasks[0].run.activities, undefined);
+  assert.equal(snapshot.tasks[0].run.activityCount, 50);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].activities, undefined);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].activityCount, 50);
+  assert.equal(snapshot.tasks[0].run.activityGroups[0].reasoning, "Проверяю");
   assert.ok(Buffer.byteLength(JSON.stringify(snapshot), "utf8") < 100_000);
 });
 

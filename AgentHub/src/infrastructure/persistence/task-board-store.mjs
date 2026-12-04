@@ -10,6 +10,7 @@ import { nativeTestMetadataDrift } from "../../domain/native-test-terminal-recov
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { configureTaskTurnProjection } from "./task-turn-projection.mjs";
+import { insertCatalogStream } from "./workspace-catalog-store.mjs";
 
 import {
   LEGACY_TELEGRAM_BUNDLE_PREFIX,
@@ -153,6 +154,7 @@ function configure(database) {
       start_destination_stream_id TEXT,
       start_effect_state TEXT,
       start_effect_owner_id TEXT,
+      start_handoff_stream_id TEXT,
       row_revision INTEGER NOT NULL DEFAULT 1
     );
     CREATE TABLE IF NOT EXISTS hub_workspace_deletion_fences (
@@ -231,6 +233,13 @@ function configure(database) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS hub_task_turn_bindings_task_idx
       ON hub_task_turn_bindings(task_id, claimed_at_ms DESC);
+    CREATE TABLE IF NOT EXISTS hub_task_assignment_outcomes (
+      operation_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      destination_stream_id TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      FOREIGN KEY (task_id) REFERENCES hub_board_tasks(id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS hub_task_work_log (
       id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL,
@@ -461,6 +470,9 @@ function configure(database) {
   if (!taskColumns.some((column) => column.name === "start_effect_owner_id")) {
     database.exec("ALTER TABLE hub_board_tasks ADD COLUMN start_effect_owner_id TEXT");
   }
+  if (!taskColumns.some((column) => column.name === "start_handoff_stream_id")) {
+    database.exec("ALTER TABLE hub_board_tasks ADD COLUMN start_handoff_stream_id TEXT");
+  }
   database.exec(`
     UPDATE hub_board_tasks
     SET start_effect_state = CASE
@@ -492,6 +504,9 @@ function configure(database) {
       UPDATE hub_board_tasks SET release_revision = row_revision;
       RELEASE task_release_revision_migration;
     `);
+  }
+  if (!taskColumns.some((column) => column.name === "manual_workflow_status")) {
+    database.exec("ALTER TABLE hub_board_tasks ADD COLUMN manual_workflow_status TEXT");
   }
   let bindingColumns = database.prepare("PRAGMA table_info(hub_task_turn_bindings)").all();
   if (!bindingColumns.some((column) => column.name === "requested_workflow_status")) {
@@ -611,12 +626,17 @@ function configure(database) {
         OR NEW.start_destination_stream_id IS NOT OLD.start_destination_stream_id
         OR NEW.start_effect_state IS NOT OLD.start_effect_state
         OR NEW.start_effect_owner_id IS NOT OLD.start_effect_owner_id
+        OR NEW.start_handoff_stream_id IS NOT OLD.start_handoff_stream_id
       )
       BEGIN
         UPDATE hub_board_tasks SET row_revision = OLD.row_revision + 1 WHERE id = OLD.id;
       END;
   `);
+  migrateDefaultTaskOrder(database);
   configureTaskChecklist(database);
+  if (!database.prepare("PRAGMA table_info(hub_task_turn_bindings)").all().some(column => column.name === "assignment_displaced")) {
+    database.exec("ALTER TABLE hub_task_turn_bindings ADD COLUMN assignment_displaced INTEGER NOT NULL DEFAULT 0");
+  }
   configureTaskTurnProjection(database);
   // Revision-changing edits are fenced, including updates via the existing
   // revision trigger. Opening a store may perform a no-op housekeeping UPDATE.
@@ -649,12 +669,55 @@ function configure(database) {
   `);
 }
 
+function migrateDefaultTaskOrder(database) {
+  const marker = "task-order-newest-first-v1";
+  const applied = database.prepare("SELECT 1 FROM hub_board_settings WHERE key = ?");
+  if (applied.get(marker)) return;
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    if (!applied.get(marker)) {
+      // The old schema recorded ranks but no separate manual-order flag.
+      // A strict time inversion identifies a custom order. Equal timestamps
+      // retain their saved order when the chronological default is reversed.
+      database.exec(`
+        WITH positions AS (
+          SELECT id, bucket, workspace_id, created_at_ms,
+            LAG(created_at_ms) OVER (PARTITION BY bucket, workspace_id ORDER BY board_order, created_at_ms, id) AS previous_created_at_ms,
+            ROW_NUMBER() OVER (PARTITION BY bucket, workspace_id ORDER BY created_at_ms DESC, board_order, id) - 1 AS newest
+          FROM hub_board_tasks WHERE status != 'done'
+        ), defaults AS (
+          SELECT bucket, workspace_id FROM positions
+          GROUP BY bucket, workspace_id
+          HAVING COUNT(CASE WHEN previous_created_at_ms > created_at_ms THEN 1 END) = 0
+        )
+        UPDATE hub_board_tasks SET board_order = positions.newest
+        FROM positions JOIN defaults USING (bucket)
+        WHERE positions.workspace_id IS defaults.workspace_id
+          AND hub_board_tasks.id = positions.id AND hub_board_tasks.board_order != positions.newest
+      `);
+      database.prepare("INSERT INTO hub_board_settings (key, value, updated_at_ms) VALUES (?, '1', ?)")
+        .run(marker, Date.now());
+    }
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function firstTaskOrder(database, bucket, workspaceId) {
+  return database.prepare(`
+    SELECT COALESCE(MIN(board_order) - 1, 0) AS position FROM hub_board_tasks
+    WHERE status != 'done' AND bucket = ? AND workspace_id IS ?
+  `).get(bucket, workspaceId).position;
+}
+
 function taskLocationRows(database, bucket, workspaceId = null) {
   return database.prepare(`
     SELECT id FROM hub_board_tasks
     WHERE status != 'done' AND bucket = ?
       AND ((? IS NULL AND workspace_id IS NULL) OR workspace_id = ?)
-    ORDER BY board_order, created_at_ms, id
+    ORDER BY board_order, created_at_ms DESC, id
   `).all(bucket, workspaceId, workspaceId);
 }
 
@@ -710,7 +773,7 @@ function createExtractedChecklistTask(database, {
   const id = String(idFactory());
   const presentation = taskPresentation(text);
   const taskNumber = allocateTaskNumber(database, taskPrefix, timestamp);
-  const boardOrder = taskLocationRows(database, "workspace", parentTask.workspace_id).length;
+  const boardOrder = firstTaskOrder(database, "workspace", parentTask.workspace_id);
   database.prepare(`
     INSERT INTO hub_board_tasks (
       id, raw_text, title, description, task_number, presentation_source,
@@ -814,12 +877,13 @@ function sourceTaskRow(database, { source, chatId, userId, messageId }) {
 }
 
 const COMPACT_TASK_COLUMNS = `
-  id, task_number, title, category, bucket, status, workflow_status, blocked_by_json,
+  id, task_number, title, category, bucket, status, workflow_status, manual_workflow_status, blocked_by_json,
   workspace_id, stream_id, source, source_key, source_json, placement_source,
   triage_status, triage_confidence, triage_reason, triage_error, created_at_ms,
   updated_at_ms, started_at_ms, completed_at_ms, row_revision, release_revision,
   start_request_id, start_stream_name, start_destination_stream_id, start_effect_state,
   start_effect_owner_id, board_order,
+  substr(description, 1, 320) AS description,
   CASE WHEN COALESCE(trim(title, ?), '') = '' THEN COALESCE(corrected_text, raw_text) END AS raw_text
 `;
 
@@ -828,9 +892,11 @@ function taskFromRow(row) {
   const presentation = String(row.title ?? "").trim()
     ? { title: row.title, description: row.description ?? "" }
     : taskPresentation(row.corrected_text ?? row.raw_text);
-  const workflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
+  const releaseWorkflowStatus = TASK_WORKFLOW_STATUSES.includes(row.workflow_status)
     ? row.workflow_status
     : (row.status === "done" ? "done" : (["starting", "started"].includes(row.status) ? "in_progress" : "new"));
+  const manualStatus = row.manual_workflow_status;
+  const workflowStatus = manualStatus ?? releaseWorkflowStatus;
   return {
     id: row.id,
     taskNumber: row.task_number ?? "",
@@ -842,6 +908,10 @@ function taskFromRow(row) {
     bucket: row.bucket,
     status: row.status,
     workflowStatus,
+    ...(manualStatus ? { releaseWorkflowStatus,
+      ...(releaseWorkflowStatus === "blocked" && row.blocked_by_json
+        ? { releaseBlockedBy: parseJson(row.blocked_by_json) } : {}),
+    } : {}),
     ...(workflowStatus === "blocked" && row.blocked_by_json ? { blockedBy: parseJson(row.blocked_by_json) } : {}),
     workspaceId: row.workspace_id ?? null,
     streamId: row.stream_id ?? null,
@@ -864,8 +934,22 @@ function taskFromRow(row) {
     startDestinationStreamId: row.start_destination_stream_id ?? null,
     startEffectState: row.start_effect_state ?? null,
     startEffectOwnerId: row.start_effect_owner_id ?? null,
+    ...(row.start_handoff_stream_id != null
+      ? { assignedStartPending: true, startHandoffStreamId: row.start_handoff_stream_id || null } : {}),
     boardOrder: Number(row.board_order) || 0,
   };
+}
+
+function assertNoActiveLifecycleTransition(database, taskId) {
+  const active = database.prepare(`
+    SELECT operation_id FROM hub_task_lifecycle_transitions
+    WHERE phase IN ('pending_git', 'cleanup') AND (
+      task_id = ? OR json_extract(evidence_json, '$.squashTransfer.source.taskId') = ?
+      OR json_extract(json_extract(evidence_json, '$.selectedComposition.absorptionInput.text'), '$.sourceTaskId') = ?
+      OR json_extract(json_extract(evidence_json, '$.nativeAbsorptionInput.text'), '$.sourceTaskId') = ?
+    )
+  `).get(taskId, taskId, taskId, taskId);
+  if (active) throw new Error(`Task lifecycle transition is already active: ${active.operation_id}`);
 }
 
 export class TaskBoardStore {
@@ -1502,7 +1586,7 @@ export class TaskBoardStore {
         const normalizedWorkspaceId = normalizedBucket === "workspace" ? String(workspaceId ?? "").trim() : null;
         if (normalizedBucket === "workspace" && !normalizedWorkspaceId) throw new Error("Выберите Workspace");
         const taskNumber = normalizedBucket === "workspace" ? allocateTaskNumber(database, taskPrefix, timestamp) : "";
-        const boardOrder = taskLocationRows(database, normalizedBucket, normalizedWorkspaceId).length;
+        const boardOrder = firstTaskOrder(database, normalizedBucket, normalizedWorkspaceId);
         database.prepare(`
           INSERT INTO hub_board_tasks (
             id, raw_text, title, description, task_number, bucket, workspace_id,
@@ -1720,8 +1804,7 @@ export class TaskBoardStore {
       const query = database.prepare(`
         SELECT ${compact ? COMPACT_TASK_COLUMNS : "*"} FROM hub_board_tasks
         ${includeDone ? "" : "WHERE status != 'done'"}
-        ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'started' THEN 1 ELSE 2 END,
-          bucket, workspace_id, board_order, created_at_ms, id
+        ORDER BY (status = 'done'), bucket, workspace_id, board_order, created_at_ms DESC, id
       `);
       const rows = compact ? query.all(TASK_TITLE_WHITESPACE) : query.all();
       const checklistProjections = taskChecklistProjectionMap(database, rows.map((row) => row.id));
@@ -1870,12 +1953,12 @@ export class TaskBoardStore {
 
   markTriageRunning(id) {
     return this.#withDatabase((database) => {
-      this.#taskRow(database, id);
-      database.prepare(`
+      const { changes } = database.prepare(`
         UPDATE hub_board_tasks
         SET triage_status = 'running', triage_error = NULL, updated_at_ms = ?
-        WHERE id = ?
+        WHERE id = ? AND status != 'done' AND triage_status IN ('pending', 'running')
       `).run(this.now(), String(id));
+      if (!changes) return null;
       return taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(String(id)));
     });
   }
@@ -1917,6 +2000,7 @@ export class TaskBoardStore {
   }
 
   applyTriage(id, {
+    expectedRawText,
     title,
     description,
     correctedText,
@@ -1938,13 +2022,22 @@ export class TaskBoardStore {
       database.exec("BEGIN IMMEDIATE");
       try {
         const current = this.#taskRow(database, taskId);
+        if (expectedRawText !== undefined && (current.triage_status !== "running"
+            || current.status === "done" || current.raw_text !== expectedRawText)) {
+          database.exec("ROLLBACK");
+          return null;
+        }
         const canAutoPlace = autoPlace
           && current.placement_source === "default"
           && current.bucket === "backlog"
           && current.status === "open";
+        const targetBucket = canAutoPlace ? normalizedBucket : current.bucket;
         const targetWorkspaceId = canAutoPlace && normalizedBucket === "workspace"
           ? String(workspaceId ?? "").trim() || null
           : current.workspace_id;
+        const boardOrder = targetBucket !== current.bucket || targetWorkspaceId !== current.workspace_id
+          ? firstTaskOrder(database, targetBucket, targetWorkspaceId)
+          : current.board_order;
         if (canAutoPlace && targetWorkspaceId !== current.workspace_id) {
           assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, targetWorkspaceId);
         }
@@ -1958,7 +2051,7 @@ export class TaskBoardStore {
             corrected_text = CASE WHEN presentation_source = 'manual' THEN corrected_text ELSE ? END,
             category = ?, triage_status = 'completed',
             triage_confidence = ?, triage_reason = ?, triage_error = NULL,
-            bucket = ?, workspace_id = ?, task_number = ?, placement_source = ?, updated_at_ms = ?
+            bucket = ?, workspace_id = ?, task_number = ?, placement_source = ?, board_order = ?, updated_at_ms = ?
           WHERE id = ?
         `).run(
           presentation.title,
@@ -1967,10 +2060,11 @@ export class TaskBoardStore {
           normalizedCategory,
           numericConfidence,
           String(reason ?? "").trim().slice(0, 1000),
-          canAutoPlace ? normalizedBucket : current.bucket,
+          targetBucket,
           targetWorkspaceId,
           taskNumber,
           canAutoPlace ? "ai" : current.placement_source,
+          boardOrder,
           this.now(),
           taskId,
         );
@@ -1984,14 +2078,15 @@ export class TaskBoardStore {
     });
   }
 
-  markTriageFailed(id, error) {
+  markTriageFailed(id, error, { expectedRawText } = {}) {
     return this.#withDatabase((database) => {
       this.#taskRow(database, id);
       database.prepare(`
         UPDATE hub_board_tasks
         SET triage_status = 'failed', triage_error = ?, updated_at_ms = ?
-        WHERE id = ?
-      `).run(String(error?.message ?? error ?? "Неизвестная ошибка").slice(0, 2000), this.now(), String(id));
+        WHERE id = ? AND (? IS NULL OR (triage_status = 'running' AND status != 'done' AND raw_text = ?))
+      `).run(String(error?.message ?? error ?? "Неизвестная ошибка").slice(0, 2000), this.now(), String(id),
+        expectedRawText ?? null, expectedRawText ?? null);
       return taskFromRow(database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(String(id)));
     });
   }
@@ -2017,28 +2112,32 @@ export class TaskBoardStore {
     if (normalizedBucket === "workspace" && !normalizedWorkspaceId) throw new Error("Выберите Workspace");
     return this.#withDatabase((database) => {
       const taskId = String(id ?? "").trim();
-      const current = this.#taskRow(database, taskId);
-      const oldBucket = current.bucket;
-      const oldWorkspaceId = current.workspace_id ?? null;
       database.exec("BEGIN IMMEDIATE");
       try {
+        const current = this.#taskRow(database, taskId);
+        const oldBucket = current.bucket;
+        const oldWorkspaceId = current.workspace_id ?? null;
+        const sameLocation = oldBucket === normalizedBucket && oldWorkspaceId === normalizedWorkspaceId;
         assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, normalizedWorkspaceId);
         const taskNumber = normalizedBucket === "workspace"
           ? taskNumberForRow(database, current, taskPrefix, this.now())
           : String(current.task_number ?? "");
         database.prepare(`
           UPDATE hub_board_tasks
-          SET bucket = ?, workspace_id = ?, stream_id = NULL,
+          SET bucket = ?, workspace_id = ?, stream_id = ?,
+            start_handoff_stream_id = CASE WHEN bucket = ?1 AND workspace_id IS ?2
+              THEN start_handoff_stream_id ELSE NULL END,
             task_number = ?, placement_source = 'manual', updated_at_ms = ?
           WHERE id = ?
-        `).run(normalizedBucket, normalizedWorkspaceId, taskNumber, this.now(), taskId);
+        `).run(normalizedBucket, normalizedWorkspaceId, sameLocation ? current.stream_id : null,
+          taskNumber, this.now(), taskId);
         const targetIds = taskLocationRows(database, normalizedBucket, normalizedWorkspaceId)
           .map((row) => row.id)
           .filter((candidateId) => candidateId !== taskId);
         const normalizedBeforeId = String(beforeId ?? "").trim();
         const targetIndex = normalizedBeforeId ? targetIds.indexOf(normalizedBeforeId) : -1;
         targetIds.splice(targetIndex < 0 ? targetIds.length : targetIndex, 0, taskId);
-        if (oldBucket !== normalizedBucket || oldWorkspaceId !== normalizedWorkspaceId) {
+        if (!sameLocation) {
           writeTaskOrder(
             database,
             oldBucket,
@@ -2170,15 +2269,22 @@ export class TaskBoardStore {
       database.exec("BEGIN IMMEDIATE");
       try {
       const current = this.#taskRow(database, taskId);
+      const handoff = current.start_handoff_stream_id != null;
+      if (handoff && (current.status === "done" || current.workflow_status === "done"
+          || current.workspace_id !== workspaceId || current.stream_id !== streamId)) {
+        throw new TaskLifecycleBeginRejectedError("Start must use the current Task assignment");
+      }
       if (expectedRevision != null && Number(expectedRevision) !== Number(current.row_revision)) {
-        throw new Error("Task launch revision conflict");
+        throw new TaskLifecycleBeginRejectedError("Task launch revision conflict");
       }
       const currentRequestId = String(current.start_request_id ?? "").trim();
       if (currentRequestId && currentRequestId !== normalizedRequestId && !reassign) {
-        throw new Error("Task launch is already pending; retry it with the original request_id");
+        throw new TaskLifecycleBeginRejectedError("Task launch is already pending; retry it with the original request_id");
       }
       if (reassign && current.status !== "started") throw new Error("Переназначить можно только запущенную Task");
-      if (!reassign && current.status === "started" && !currentRequestId) throw new Error("Task уже запущена");
+      if (!handoff && !reassign && current.status === "started" && !currentRequestId) {
+        throw new TaskLifecycleBeginRejectedError("Task уже запущена");
+      }
       if (reassign && String(current.stream_id ?? "") === String(streamId)) {
         throw new Error("Task уже назначена этому Stream");
       }
@@ -2201,7 +2307,8 @@ export class TaskBoardStore {
         assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, String(workspaceId));
         changed = database.prepare(`
           UPDATE hub_board_tasks
-          SET bucket = 'workspace', status = 'starting', workspace_id = ?, stream_id = ?,
+          SET bucket = 'workspace', status = CASE WHEN start_handoff_stream_id IS NOT NULL AND status = 'started'
+            THEN status ELSE 'starting' END, workspace_id = ?, stream_id = ?,
             placement_source = 'manual', start_request_id = ?, start_stream_name = ?,
             start_destination_stream_id = ?, start_effect_state = 'prepared', start_effect_owner_id = NULL,
             completed_at_ms = NULL, updated_at_ms = ?
@@ -2443,12 +2550,13 @@ export class TaskBoardStore {
         || String(current.start_effect_owner_id ?? "") !== String(attemptId ?? "").trim()
       ) throw new Error("Task launch rollback does not own effect admission");
       let changed;
-      if (reassign) {
+      if (reassign || current.start_handoff_stream_id != null) {
         changed = database.prepare(`
           UPDATE hub_board_tasks
-          SET start_request_id = NULL, start_stream_name = NULL, start_destination_stream_id = NULL,
+          SET status = CASE WHEN status = 'starting' THEN 'open' ELSE status END,
+            start_request_id = NULL, start_stream_name = NULL, start_destination_stream_id = NULL,
             start_effect_state = NULL, start_effect_owner_id = NULL, updated_at_ms = ?
-          WHERE id = ? AND status = 'started' AND start_request_id = ? AND row_revision = ?
+          WHERE id = ? AND status IN ('started', 'starting') AND start_request_id = ? AND row_revision = ?
         `).run(this.now(), taskId, normalizedRequestId, current.row_revision);
       } else {
         changed = database.prepare(`
@@ -2505,6 +2613,7 @@ export class TaskBoardStore {
           workflow_status = CASE WHEN workflow_status IN ('testing', 'awaiting_implementation', 'blocked') THEN workflow_status ELSE 'in_progress' END, placement_source = 'manual',
           started_at_ms = COALESCE(started_at_ms, ?),
           completed_at_ms = NULL, start_effect_state = 'completed', start_effect_owner_id = NULL,
+          start_handoff_stream_id = NULL,
           updated_at_ms = ?
         WHERE id = ? AND row_revision = ? AND start_request_id = ?
           AND status IN ('starting', 'started') AND workspace_id = ? AND start_destination_stream_id = ?
@@ -2546,6 +2655,210 @@ export class TaskBoardStore {
     });
   }
 
+  commitManualWorkflowStatus({ taskId, operationId, status, expectedRevision = null,
+    expectedWorkflowStatus = null, argumentsHash } = {}) {
+    const target = normalizedTaskWorkflowStatus(status);
+    if (!String(operationId ?? "").trim() || !/^[a-f0-9]{64}$/u.test(argumentsHash ?? "")) {
+      throw new TaskLifecycleBeginRejectedError("Manual status requires an exact operation identity");
+    }
+    return this.#withDatabase(database => {
+      try { database.exec("BEGIN IMMEDIATE"); }
+      catch (error) {
+        if ([5, 6].includes(Number(error.errcode) & 0xff)) {
+          throw new TaskLifecycleBeginRejectedError("SQLite was busy before the Task workflow started", {
+            cause: new TaskLifecycleBeginContentionError(error),
+          });
+        }
+        throw error;
+      }
+      try {
+        const previous = database.prepare(
+          "SELECT task_id, kind, result_json FROM hub_task_lifecycle_outcomes WHERE operation_id = ?",
+        ).get(operationId);
+        if (previous) {
+          const saved = JSON.parse(previous.result_json);
+          if (previous.task_id !== taskId || previous.kind !== "workflow" || saved.evidence?.outcome !== "manual_status"
+              || saved.evidence.argumentsHash !== argumentsHash || saved.task?.workflowStatus !== target) {
+            throw new TaskLifecycleBeginRejectedError("Task workflow operation identity differs");
+          }
+          database.exec("COMMIT");
+          return { task: saved.task, replayed: true };
+        }
+        assertNoPendingTaskInterruption(database, taskId);
+        const row = this.#taskRow(database, taskId);
+        const priorTask = this.#taskWithRelease(database, row);
+        try {
+          if (row.status === "done") throw new Error("Closed Tasks are an archive");
+          if (expectedRevision != null && priorTask.revision !== expectedRevision) throw new Error("Task revision changed");
+          if (expectedWorkflowStatus != null && priorTask.workflowStatus !== expectedWorkflowStatus) {
+            throw new Error("Task workflow status changed");
+          }
+          assertNoActiveLifecycleTransition(database, taskId);
+          if (database.prepare("SELECT 1 FROM hub_task_lifecycle_transitions WHERE operation_id = ?").get(operationId)) {
+            throw new Error("Task workflow operation identity differs");
+          }
+        } catch (error) {
+          throw new TaskLifecycleBeginRejectedError(error.message);
+        }
+        const now = this.now();
+        database.prepare(`
+          UPDATE hub_board_tasks SET manual_workflow_status = ?, updated_at_ms = ?, row_revision = row_revision + 1
+          WHERE id = ?
+        `).run(target, now, taskId);
+        const task = this.#taskWithRelease(database, this.#taskRow(database, taskId));
+        database.prepare(`
+          INSERT INTO hub_task_lifecycle_outcomes (operation_id, task_id, kind, result_json, completed_at_ms)
+          VALUES (?, ?, 'workflow', ?, ?)
+        `).run(operationId, taskId, JSON.stringify({
+          task, priorTask, evidence: { outcome: "manual_status", argumentsHash },
+        }), now);
+        database.exec("COMMIT");
+        return { task, replayed: false };
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  assignmentOutcome(operationId) {
+    return this.#withDatabase(database => {
+      const row = database.prepare(`
+        SELECT result_json FROM hub_task_assignment_outcomes WHERE operation_id = ?
+      `).get(operationId);
+      return row ? JSON.parse(row.result_json) : null;
+    });
+  }
+
+  reassignCard(id, {
+    workspaceId, streamId, newStream, operationId, expectedRevision, previousAvailable, argumentsHash = null,
+  }) {
+    const taskId = String(id);
+    return this.#withDatabase(database => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const prior = this.assignmentOutcome(operationId);
+        if (prior) {
+          if (prior.task.id !== taskId || prior.task.workspaceId !== workspaceId || prior.task.streamId !== streamId
+              || prior.argumentsHash !== argumentsHash) {
+            throw new TaskLifecycleBeginRejectedError("Task assignment request identity differs");
+          }
+          database.exec("COMMIT");
+          return { ...prior, replayed: true };
+        }
+        const current = this.#taskRow(database, taskId);
+        if (current.row_revision !== expectedRevision) {
+          throw new TaskLifecycleBeginRejectedError("Task revision changed before reassignment");
+        }
+        if (current.bucket !== "workspace" || current.workspace_id !== workspaceId) {
+          throw new Error("Сначала перенесите задачу в Workspace");
+        }
+        const timestamp = this.now();
+        if (newStream) insertCatalogStream(database, {
+          id: streamId, workspaceId, name: newStream.name, settings: newStream.settings,
+        }, timestamp);
+        const target = database.prepare("SELECT workspace_id, archived_at_ms FROM hub_streams WHERE id = ?").get(streamId);
+        if (target?.workspace_id !== workspaceId || target.archived_at_ms != null) {
+          throw new Error("Stream не найден в выбранном Workspace");
+        }
+        const changed = current.stream_id !== streamId;
+        // An admitted launch may still deliver after this reassignment. Its
+        // destination takes precedence over the holder before that admission.
+        const admittedStreamId = current.start_effect_state === "admitted" ? current.start_destination_stream_id : null;
+        // NULL means no pending start. An empty value means no previous holder.
+        const handoffStreamId = current.status !== "done" && current.workflow_status !== "done"
+          ? admittedStreamId ?? current.start_handoff_stream_id
+            ?? (["starting", "started"].includes(current.status) ? current.stream_id ?? "" : "")
+          : null;
+        if (changed) {
+          database.prepare(`
+            UPDATE hub_task_turn_bindings SET assignment_displaced = 1 WHERE task_id = ?
+          `).run(taskId);
+          database.prepare(`
+            UPDATE hub_board_tasks
+            SET stream_id = ?, status = CASE WHEN status = 'starting' THEN 'open' ELSE status END,
+              updated_at_ms = ?, start_request_id = NULL, start_stream_name = NULL,
+              start_destination_stream_id = NULL, start_effect_state = NULL, start_effect_owner_id = NULL,
+              start_handoff_stream_id = ?
+            WHERE id = ? AND row_revision = ?
+          `).run(streamId, timestamp, handoffStreamId, taskId, expectedRevision);
+        }
+        const result = {
+          requestId: operationId,
+          argumentsHash,
+          task: this.#taskWithRelease(database, this.#taskRow(database, taskId)),
+          previousStreamId: current.stream_id,
+          launchAllowed: changed && previousAvailable && current.status === "started"
+            && current.workflow_status !== "done" && !["prepared", "admitted", "cancelling"].includes(current.start_effect_state),
+        };
+        database.prepare(`
+          INSERT INTO hub_task_assignment_outcomes (operation_id, task_id, destination_stream_id, result_json)
+          VALUES (?, ?, ?, ?)
+        `).run(operationId, taskId, streamId, JSON.stringify(result));
+        database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  commitRetainedArchive(id, { operationId, expectedRevision, originalArguments, cleanupToken }) {
+    const taskId = String(id);
+    const evidence = { archive: true, retainedWithoutCleanup: true, originalArguments, remainingArtifacts: [] };
+    return this.#withDatabase((database) => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const prior = database.prepare(`
+          SELECT task_id, kind, result_json FROM hub_task_lifecycle_outcomes WHERE operation_id = ?
+        `).get(operationId);
+        if (prior) {
+          const envelope = JSON.parse(prior.result_json);
+          if (prior.task_id !== taskId || prior.kind !== "complete" || !envelope.evidence?.retainedWithoutCleanup
+              || JSON.stringify(envelope.evidence.originalArguments) !== JSON.stringify(originalArguments)) {
+            throw new Error("Original Task archive authority changed");
+          }
+          database.exec("COMMIT");
+          return envelope.result;
+        }
+        const current = this.#taskRow(database, taskId);
+        if (current.row_revision !== expectedRevision) {
+          throw new TaskLifecycleBeginRejectedError("Task changed before archive confirmation");
+        }
+        const cleanup = database.prepare(`
+          SELECT 1 FROM hub_task_lifecycle_transitions WHERE task_id = ? AND phase = 'cleanup'
+        `).get(taskId);
+        if (cleanup) throw new Error("Task cleanup is already in progress");
+        if (current.status !== "done") {
+          const timestamp = this.now();
+          database.prepare("UPDATE hub_task_turn_bindings SET assignment_displaced = 1 WHERE task_id = ?").run(taskId);
+          database.prepare(`
+            UPDATE hub_board_tasks
+            SET status = 'done', completed_at_ms = ?, updated_at_ms = ?,
+              start_request_id = NULL, start_stream_name = NULL, start_destination_stream_id = NULL,
+              start_effect_state = NULL, start_effect_owner_id = NULL, start_handoff_stream_id = NULL
+            WHERE id = ? AND row_revision = ?
+          `).run(timestamp, timestamp, taskId, expectedRevision);
+        }
+        const result = {
+          ...this.#taskWithRelease(database, this.#taskRow(database, taskId)),
+          archive: { remainingArtifacts: [], retainedWithoutCleanup: true }, cleanupToken,
+        };
+        database.prepare(`
+          INSERT INTO hub_task_lifecycle_outcomes
+            (operation_id, task_id, kind, result_json, completed_at_ms)
+          VALUES (?, ?, 'complete', ?, ?)
+        `).run(operationId, taskId, JSON.stringify({ result, evidence }), this.now());
+        database.exec("COMMIT");
+        return result;
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
   setWorkflowStatus(id, status) {
     const workflowStatus = normalizedTaskWorkflowStatus(status);
     const timestamp = this.now();
@@ -2563,7 +2876,7 @@ export class TaskBoardStore {
       }
       database.prepare(`
         UPDATE hub_board_tasks
-        SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?
+        SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?
         WHERE id = ?
       `).run(lifecycleStatus, workflowStatus, timestamp, taskId);
       return this.#taskWithRelease(
@@ -2576,6 +2889,7 @@ export class TaskBoardStore {
   claim(id, {
     workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
+    expectedRevision = null,
   } = {}) {
     const taskId = String(id ?? "").trim();
     const identity = [provider, threadId, turnId, operationId].map((value) => String(value ?? "").trim());
@@ -2645,6 +2959,17 @@ export class TaskBoardStore {
         database.exec("COMMIT");
         return result;
       }
+      if (expectedRevision != null && current.row_revision !== expectedRevision) {
+        throw new Error("Task changed before claim binding");
+      }
+      if (current.start_handoff_stream_id != null && current.stream_id !== streamId) {
+        throw new TaskLifecycleBeginRejectedError("Task ownership was transferred to another Stream");
+      }
+      const displaced = database.prepare(`
+        SELECT 1 FROM hub_task_turn_bindings WHERE provider = ? AND provider_thread_id = ? AND turn_id = ?
+          AND task_id = ? AND assignment_displaced = 1
+      `).get(...identity.slice(0, 3), taskId);
+      if (displaced) throw new Error("Task ownership was transferred from this turn");
       const active = database.prepare(`
         SELECT * FROM hub_task_turn_bindings
         WHERE provider = ? AND provider_thread_id = ? AND turn_id = ? AND terminal_at_ms IS NULL
@@ -2669,6 +2994,7 @@ export class TaskBoardStore {
       database.prepare(`
         UPDATE hub_board_tasks SET bucket = 'workspace', status = 'started', workflow_status = CASE WHEN workflow_status IN ('testing', 'awaiting_implementation', 'blocked') THEN workflow_status ELSE 'in_progress' END,
           workspace_id = ?, stream_id = ?, placement_source = 'manual',
+          start_handoff_stream_id = CASE WHEN start_request_id IS NULL THEN NULL ELSE start_handoff_stream_id END,
           started_at_ms = COALESCE(started_at_ms, ?), completed_at_ms = NULL, updated_at_ms = ?,
           row_revision = row_revision + ?
         WHERE id = ?
@@ -2686,22 +3012,24 @@ export class TaskBoardStore {
     });
   }
 
-  claimedTaskForTurn({ provider, threadId, turnId, operationId = null } = {}) {
+  claimedTaskForTurn({ provider, threadId, turnId, operationId = null, taskId = null } = {}) {
     const identity = [provider, threadId, turnId].map((value) => String(value ?? "").trim());
     const operation = String(operationId ?? "").trim();
+    const requestedTaskId = String(taskId ?? "").trim();
     if (identity.some((value) => !value)) return null;
     return this.#withDatabase((database) => {
       const row = database.prepare(`
-        SELECT task.*, binding.baseline_json, binding.requested_workflow_status,
+        SELECT task.*, binding.baseline_json, binding.requested_workflow_status, binding.assignment_displaced,
           binding.operation_id, binding.operation_kind
         FROM hub_task_turn_bindings binding
         JOIN hub_board_tasks task ON task.id = binding.task_id
         WHERE binding.provider = ? AND binding.provider_thread_id = ? AND binding.turn_id = ?
           AND (? = '' OR binding.operation_id = ?)
+          AND (? = '' OR binding.task_id = ?)
         ORDER BY (binding.terminal_at_ms IS NULL) DESC, binding.claimed_at_ms DESC,
           binding.operation_id DESC
         LIMIT 1
-      `).get(...identity, operation, operation);
+      `).get(...identity, operation, operation, requestedTaskId, requestedTaskId);
       if (!row) return null;
       let gitBaseline = null;
       try { gitBaseline = JSON.parse(String(row.baseline_json ?? "{}")); } catch { gitBaseline = null; }
@@ -2710,7 +3038,8 @@ export class TaskBoardStore {
         gitBaseline,
         operationId: row.operation_id,
         operationKind: row.operation_kind,
-        requestedWorkflowStatus: row.requested_workflow_status ?? null,
+        requestedWorkflowStatus: row.assignment_displaced ? null : row.requested_workflow_status ?? null,
+        assignmentDisplaced: Boolean(row.assignment_displaced),
       };
     });
   }
@@ -2772,7 +3101,7 @@ export class TaskBoardStore {
         }
         database.prepare(`
           UPDATE hub_board_tasks
-          SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?,
+          SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?,
             row_revision = row_revision + 1
           WHERE id = ?
         `).run(lifecycleStatus, workflowStatus, timestamp, taskId);
@@ -3159,15 +3488,7 @@ export class TaskBoardStore {
             throw new Error("Task squash transfer source, survivor or Integrate results changed");
           }
         }
-        const active = database.prepare(`
-          SELECT operation_id FROM hub_task_lifecycle_transitions
-          WHERE phase IN ('pending_git', 'cleanup') AND (
-            task_id = ? OR json_extract(evidence_json, '$.squashTransfer.source.taskId') = ?
-            OR json_extract(json_extract(evidence_json, '$.selectedComposition.absorptionInput.text'), '$.sourceTaskId') = ?
-            OR json_extract(json_extract(evidence_json, '$.nativeAbsorptionInput.text'), '$.sourceTaskId') = ?
-          )
-        `).get(taskId, taskId, taskId, taskId);
-        if (active) throw new Error(`Task lifecycle transition is already active: ${active.operation_id}`);
+        assertNoActiveLifecycleTransition(database, taskId);
         if (squashTransfer) {
           const sourceActive = database.prepare(`
             SELECT operation_id FROM hub_task_lifecycle_transitions
@@ -3683,7 +4004,7 @@ export class TaskBoardStore {
           : current.status;
         const changed = database.prepare(`
           UPDATE hub_board_tasks
-          SET status = ?, workflow_status = ?, completed_at_ms = NULL, updated_at_ms = ?, blocked_by_json = ?,
+          SET status = ?, workflow_status = ?, manual_workflow_status = NULL, completed_at_ms = NULL, updated_at_ms = ?, blocked_by_json = ?,
             row_revision = row_revision + 1
           WHERE id = ? AND row_revision = ?
         `).run(
@@ -3775,12 +4096,12 @@ export class TaskBoardStore {
         });
         const now = this.now();
         const survivorChanged = database.prepare(`
-          UPDATE hub_board_tasks SET workflow_status = 'testing', row_revision = row_revision + 1,
+          UPDATE hub_board_tasks SET workflow_status = 'testing', manual_workflow_status = NULL, row_revision = row_revision + 1,
             release_revision = release_revision + 1, updated_at_ms = ?
           WHERE id = ? AND row_revision = ? AND workflow_status = ?
         `).run(now, survivor.id, proof.survivor.revision, pendingCutover ? "in_progress" : "testing");
         const sourceChanged = database.prepare(`
-          UPDATE hub_board_tasks SET workflow_status = 'in_progress', completed_at_ms = NULL,
+          UPDATE hub_board_tasks SET workflow_status = 'in_progress', manual_workflow_status = NULL, completed_at_ms = NULL,
             row_revision = row_revision + 1, release_revision = release_revision + 1, updated_at_ms = ?
           WHERE id = ? AND row_revision = ? AND workflow_status = 'testing'
         `).run(now, source.id, proof.source.revision);
@@ -3853,15 +4174,17 @@ export class TaskBoardStore {
             tree: reference.resultCommit,
           });
         }
+        const priorBlockedBy = prior.releaseBlockedBy ?? prior.blockedBy;
         const restored = database.prepare(`
-          UPDATE hub_board_tasks SET status = ?, workflow_status = ?, completed_at_ms = ?, blocked_by_json = ?,
+          UPDATE hub_board_tasks SET status = ?, workflow_status = ?, manual_workflow_status = ?, completed_at_ms = ?, blocked_by_json = ?,
             updated_at_ms = ?, row_revision = row_revision + 1
           WHERE id = ? AND row_revision = ? AND workflow_status = ?
         `).run(
           prior.status,
-          prior.workflowStatus,
+          prior.releaseWorkflowStatus ?? prior.workflowStatus,
+          prior.releaseWorkflowStatus == null ? null : prior.workflowStatus,
           prior.completedAt ? Date.parse(prior.completedAt) : null,
-          prior.blockedBy ? JSON.stringify(prior.blockedBy) : null,
+          priorBlockedBy ? JSON.stringify(priorBlockedBy) : null,
           this.now(), outcome.task_id, committed.revision, committed.workflowStatus,
         );
         if (!Number(restored.changes)) throw new Error("Task workflow rollback CAS failed");
@@ -4026,7 +4349,7 @@ export class TaskBoardStore {
         String(summary ?? "").trim().slice(0, 2_000), String(status ?? "completed"),
         JSON.stringify(files), timestamp,
       );
-      this.#recordGitReference(database, resolvedTaskId, projectRoot, branch, resultSnapshot);
+      if (!binding.assignment_displaced) this.#recordGitReference(database, resolvedTaskId, projectRoot, branch, resultSnapshot);
       database.prepare(`
         UPDATE hub_board_tasks SET updated_at_ms = ? WHERE id = ?
       `).run(timestamp, resolvedTaskId);
@@ -4186,7 +4509,11 @@ export class TaskBoardStore {
   }
 
   releaseTasks(workspaceId) {
-    return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId));
+    return this.list({ includeDone: true }).filter((task) => task.workspaceId === String(workspaceId))
+      .map(({ releaseWorkflowStatus, releaseBlockedBy, ...task }) => ({
+        ...task, workflowStatus: releaseWorkflowStatus ?? task.workflowStatus,
+        ...(releaseBlockedBy ? { blockedBy: releaseBlockedBy } : {}),
+      }));
   }
 
   acceptedReleaseResults(workspaceId, projectRoot) {
@@ -4230,7 +4557,7 @@ export class TaskBoardStore {
             bucket, workspace_id, board_order, created_at_ms, id
         `).all(String(workspaceId), acceptingTaskId, acceptingTaskId);
         const tasks = rows.map((row) => ({
-          ...taskFromRow(row),
+          ...taskFromRow({ ...row, manual_workflow_status: null }),
           ...this.#releaseIdentityDetails(database, row.id),
         }));
         database.exec("COMMIT");

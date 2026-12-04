@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { TaskCleanupConfirmationRejectedError, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
+import { RETAINED_ARCHIVE_TOKEN_PREFIX, TaskCleanupConfirmationRejectedError, taskCleanupIsConfirmed } from "../domain/task-cleanup-confirmation.mjs";
 import { selectedCompositionFields, selectedAbsorptionHandoff, normalizedSelectedAbsorption,
   assertSelectedAbsorptionTasks, originalNativeAbsorption } from "../domain/task-selected-composition.mjs";
 import { realpathSync } from "node:fs";
@@ -90,7 +90,7 @@ function samePath(left, right) {
 }
 
 function confirmation(task, action, preview) {
-  const cleanupToken = createHash("sha256").update(JSON.stringify({
+  const digest = createHash("sha256").update(JSON.stringify({
     action,
     taskId: task.id,
     revision: task.revision,
@@ -113,12 +113,15 @@ function confirmation(task, action, preview) {
       publishedCleanupReferences: preview.publishedCleanupReferences ?? [] } : {}),
     deleting: preview.deleting ?? [],
     ...(preview.archive ? { archive: true, retainArtifacts: preview.retainArtifacts, remainingArtifacts: preview.remainingArtifacts } : {}),
+    ...(preview.retainedWithoutCleanup ? { retainedWithoutCleanup: true } : {}),
   })).digest("hex");
   return {
     confirmationRequired: true,
     action,
-    cleanupToken,
-    warning: action === "delete"
+    cleanupToken: preview.retainedWithoutCleanup ? RETAINED_ARCHIVE_TOKEN_PREFIX + digest : digest,
+    warning: preview.retainedWithoutCleanup
+      ? "Archive closes the card and preserves its Task Git artifacts and workflow status."
+      : action === "delete"
       ? "Delete permanently destroys the listed Task Git artifacts, including unpublished work."
       : "Complete closes the Task and removes only exact results already contained in published main.",
     task,
@@ -153,6 +156,11 @@ export class TaskLifecycleService {
     const task = this.taskBoard.task(taskId);
     if (!task) throw new Error("Task not found");
     return task;
+  }
+
+  #workflowTask(taskId) {
+    const task = this.#task(taskId);
+    return task.releaseWorkflowStatus == null ? task : { ...task, workflowStatus: task.releaseWorkflowStatus };
   }
 
   #projectRoot(task) {
@@ -216,6 +224,10 @@ export class TaskLifecycleService {
       ? this.taskGitWorkspaces.withOperationTrace({ operationId, taskId }, run) : run();
   }
 
+  async updateManualWorkflowStatus(options) {
+    return this.#mutation(() => this.taskBoard.commitManualWorkflowStatus(options), options.operationId);
+  }
+
   async updateWorkflowStatus(options = {}) {
     const operation = () => this.#updateWorkflowStatusTraced(options);
     return this.taskGitWorkspaces?.withOperationTrace
@@ -266,7 +278,7 @@ export class TaskLifecycleService {
   }
 
   async #updateWorkflowStatusTraced(options) {
-    const task = this.#task(options.taskId);
+    const task = this.#workflowTask(options.taskId);
     if (options.manualDelivery) {
       if (options.status !== "done") throw Error("Manual delivery proof applies only to workflow Done");
       return this.#updateWorkflowStatusLocked(options);
@@ -286,7 +298,7 @@ export class TaskLifecycleService {
       if (result !== needsAwaitOwnership) return result;
       // The Task may have entered Await while this invocation was queued.
       // Drop Task ownership before taking the Workspace lease in its usual order.
-      const current = this.#task(options.taskId);
+      const current = this.#workflowTask(options.taskId);
       workspace = current.workspaceId ? this.workspaceCatalog.workspace(current.workspaceId) : null;
       if (workspace?.settings?.releaseWorkflowEnabled !== true) {
         return this.#updateWorkflowStatusLocked(options);
@@ -936,7 +948,7 @@ export class TaskLifecycleService {
     if (handoff && (!releaseWorkflow || status !== "testing" || expectedRevision == null
         || expectedWorkflowStatus !== "in_progress")) throw new Error("Native absorption requires exact Integrate admission");
     const operation = (lease = {}) => {
-      const task = this.#task(taskId);
+      const task = this.#workflowTask(taskId);
       if (ordinaryTestWorkspaceId != null && (
         task.workspaceId !== ordinaryTestWorkspaceId
         || this.workspaceCatalog.workspace(task.workspaceId)?.settings?.releaseWorkflowEnabled !== true
@@ -980,7 +992,7 @@ export class TaskLifecycleService {
 
     initialNativeTestSource = null, initialNativeTestRecovery = false, nativeAwaitRecovery = null,
   } = {}, { releaseWorkflow = false, lease = {}, ordinaryTest = false } = {}) {
-      const task = this.#task(taskId);
+      const task = this.#workflowTask(taskId);
       if (task.status === "done") throw Error("Closed Tasks are an archive");
       this.taskBoard.assertTaskWorkOpen?.(taskId);
       const workflowStatus = String(status ?? "").trim();
@@ -1104,7 +1116,7 @@ export class TaskLifecycleService {
           // Only a rolled-back admission can use this fresh CAS observation.
           // A failed observation cannot replace the original persistence error.
           let current;
-          try { current = this.#task(task.id); } catch { throw error; }
+          try { current = this.#workflowTask(task.id); } catch { throw error; }
           if ((expectedRevision != null && current.revision !== Number(expectedRevision))
               || (expectedWorkflowStatus != null && current.workflowStatus !== String(expectedWorkflowStatus).trim())) {
             return this.#refuseWorkflowAdmission({ taskId: task.id, admissionReceipt, projectRoot,
@@ -1281,7 +1293,7 @@ export class TaskLifecycleService {
           throw new Error("Task Git workspace is unavailable; workflow status was not changed");
         }
         const validateOrdinaryTask = ordinaryTest ? () => {
-          if (!sameTaskWorkflowState(this.#task(task.id), task)) throw new Error("Task changed while Integrate was prepared");
+          if (!sameTaskWorkflowState(this.#workflowTask(task.id), task)) throw new Error("Task changed while Integrate was prepared");
         } : null;
         const testInput = {
           operationId,
@@ -2365,12 +2377,29 @@ export class TaskLifecycleService {
     });
   }
 
-  async #archiveTask({ taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments }) {
+  async #archiveTask({ taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts,
+    inventoryRetainedArtifacts, originalArguments }) {
     const outcome = this.taskBoard.lifecycleOutcome?.(operationId);
     if (outcome?.taskId === taskId && outcome.kind === "complete" && outcome.result?.evidence?.archive
         && JSON.stringify(outcome.result.evidence.originalArguments) === JSON.stringify(originalArguments)) {
-      return outcome.result.result.confirmationRequired ? outcome.result.result
+      return outcome.result.result.confirmationRequired || outcome.result.evidence.retainedWithoutCleanup ? outcome.result.result
         : { ...outcome.result.result, archive: { remainingArtifacts: outcome.result.evidence.remainingArtifacts }, cleanupToken: expectedCleanupToken };
+    }
+    if (retainArtifacts && !inventoryRetainedArtifacts && !this.taskBoard.lifecycleTransition?.(operationId)) {
+      const task = this.#task(taskId);
+      const plan = confirmation(task, "complete", {
+        archive: true, retainArtifacts: true, retainedWithoutCleanup: true, remainingArtifacts: [],
+      });
+      if (!confirmCleanup) return plan;
+      if (expectedCleanupToken === plan.cleanupToken) {
+        return this.#mutation(() => this.taskBoard.commitRetainedArchive({
+          id: task.id, operationId, expectedRevision: task.revision, originalArguments,
+          cleanupToken: plan.cleanupToken,
+        }), operationId);
+      }
+    }
+    if (String(expectedCleanupToken ?? "").startsWith(RETAINED_ARCHIVE_TOKEN_PREFIX)) {
+      throw new TaskCleanupConfirmationRejectedError(taskId, "complete");
     }
     return this.#withLock(taskId, async lease => {
       const task = this.#task(taskId);
@@ -2478,6 +2507,7 @@ export class TaskLifecycleService {
 
   async complete({
     taskId, operationId, confirmCleanup = false, expectedCleanupToken = null, retainArtifacts = false,
+    inventoryRetainedArtifacts = false,
     absorbedIntoTaskId = null, absorptionMode = null, completionMode = null, publishedDelivery = null, manualDelivery = null, retainedRepositories = [], originalArguments = null, completedOperationRequestId = null,
     abandonedRelease = null, assertReleaseInactive = null,
   } = {}) {
@@ -2497,7 +2527,7 @@ export class TaskLifecycleService {
       confirmCleanup, expectedCleanupToken, abandonedRelease, originalArguments, assertReleaseInactive });
     if (completionMode === "close") return this.#closeTask({ taskId, operationId, originalArguments });
     if (completionMode === "archive") return this.#archiveTask({
-      taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, originalArguments,
+      taskId, operationId, confirmCleanup, expectedCleanupToken, retainArtifacts, inventoryRetainedArtifacts, originalArguments,
     });
     if (completionMode === "manual_delivery") return this.#completeManualDelivery({ taskId, operationId,
       confirmCleanup, expectedCleanupToken, manualDelivery, originalArguments, retainedRepositories, completedOperationRequestId });

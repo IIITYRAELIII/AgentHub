@@ -317,20 +317,23 @@ export class CodexTaskSnapshotService {
     return { ...snapshot, completed: true, active: false, status: rolloutState.terminalStatus };
   }
 
-  async completedAnswer(run, completedTurnId, eventTurn = null) {
+  async completedAnswer(run, completedTurnId, eventTurn = null, {
+    measure = (_stage, operation) => operation(), onEmptyFinal,
+  } = {}) {
     const turnId = String(completedTurnId ?? "").trim();
     if (!turnId) return "";
     const eventStatus = String(eventTurn?.status ?? "").trim().toLowerCase();
     const interrupted = eventStatus && eventStatus !== "completed";
     let rolloutPath = "";
+    let triedProviderRollout = false;
     const rolloutAnswer = async ({ includeLatest = false } = {}) => {
       try {
-        rolloutPath ||= await this.#d.knownRolloutPath(run.threadId);
+        rolloutPath ||= await measure("codex-terminal-answer-path", () => this.#d.knownRolloutPath(run.threadId));
         if (!rolloutPath) return "";
         const activity = this.#d.readStoppedTurnRollout && run.turnId === turnId
           && normalizeProviderRunTerminalStatus(eventStatus) === "aborted"
           ? await this.#d.readStoppedTurnRollout(run, turnId, rolloutPath)
-          : await this.#d.readRolloutActivity(rolloutPath);
+          : await measure("codex-terminal-answer-rollout", () => this.#d.readRolloutActivity(rolloutPath));
         return String(
           activity?.finalMessages?.[turnId]
           || (includeLatest ? activity?.latestMessages?.[turnId] : "")
@@ -347,11 +350,19 @@ export class CodexTaskSnapshotService {
     if (eventStatus === "completed" && turnId
       && typeof this.#d.readCompletedTurnAnswer === "function") {
       try {
-        rolloutPath = await this.#d.knownRolloutPath(run.threadId);
+        const threadId = run.threadId;
+        rolloutPath = await measure("codex-terminal-answer-path", () => this.#d.knownRolloutPath(threadId));
+        let proof;
         const completed = rolloutPath
-          ? await this.#d.readCompletedTurnAnswer(rolloutPath, run.threadId, turnId)
+          ? await measure("codex-terminal-answer-tail", () => this.#d.readCompletedTurnAnswer(
+              rolloutPath, threadId, turnId, { onEmptyFinalProof: (value) => { proof = value; } },
+            ))
           : "";
         if (completed) return completed;
+        if (completed === null && !codexExplicitFinalTurnAnswer(eventTurn)) {
+          if (proof && run.threadId === threadId && run.turnId === turnId) onEmptyFinal?.(proof);
+          return "";
+        }
       } catch (error) {
         this.#d.logger?.warn?.(
           `Cannot read Codex completed rollout answer ${turnId}: ${error.message}`,
@@ -366,14 +377,24 @@ export class CodexTaskSnapshotService {
       try {
         answer = await rolloutAnswer({ includeLatest: interrupted });
         if (answer) return answer;
-        const result = await this.#d.readThread(run.threadId, {
+        const result = await measure("codex-terminal-answer-thread", () => this.#d.readThread(run.threadId, {
           fresh: true,
           priority: "interactive",
-        });
+        }));
         const completedTurn = (result.thread?.turns ?? [])
           .find((turn) => String(turn?.id ?? "") === turnId);
         answer = codexExplicitFinalTurnAnswer(completedTurn);
         if (answer) fallbackAnswer = answer;
+        if (!rolloutPath && !triedProviderRollout && eventStatus === "completed" && this.#d.readCompletedTurnAnswer
+          && result.thread?.id === run.threadId && result.thread.path && run.turnId === turnId) {
+          triedProviderRollout = true;
+          const { id: threadId, path } = result.thread;
+          const exact = await this.#d.readCompletedTurnAnswer(path, threadId, turnId);
+          if (exact) {
+            if (run.threadId === threadId && run.turnId === turnId) run.rolloutPath = path;
+            return exact;
+          }
+        }
       } catch (error) {
         this.#d.logger?.warn?.(
           `Cannot read completed Codex turn ${completedTurnId ?? "unknown"}: ${error.message}`,
@@ -427,15 +448,19 @@ export class CodexTaskSnapshotService {
       const groups = preserveRunActivityAnnotationTargets(run, snapshot.activityGroups, snapshot);
       const exactTurn = run.turnId === snapshot.turnId && (!snapshot.threadId || run.threadId === snapshot.threadId);
       const currentGroups = exactTurn
-        ? retainPartialAnswerGroups(run.activityGroups, groups, { preferRetained: observationChanged })
+        ? retainPartialAnswerGroups(run.activityGroups, groups, {
+          preferRetained: observationChanged,
+          retainCommentary: snapshot.active === true,
+        })
         : groups;
       run.activityGroups = currentGroups.map((group) => ({
         ...group,
-        activities: (group.activities ?? []).map((activity) => (
-          existingActivities.has(activity.id)
-            ? { ...activity, ...existingActivities.get(activity.id) }
-            : { ...activity }
-        )),
+        activities: (group.activities ?? []).map((activity) => {
+          const previous = existingActivities.get(activity.id);
+          if (!previous) return { ...activity };
+          const { sourceItemId, nativeOrder, exchangeAfterUser, ...details } = previous;
+          return { ...activity, ...details, ...(!nativeOrder && exchangeAfterUser ? { exchangeAfterUser } : {}) };
+        }),
       }));
       run.currentActivityGroupId = run.activityGroups.at(-1)?.id ?? null;
     }

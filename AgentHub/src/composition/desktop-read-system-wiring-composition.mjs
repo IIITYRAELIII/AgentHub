@@ -55,6 +55,7 @@ export function createDesktopReadSystemWiring({
 
   const read = createDesktopReadComposition({
     snapshot: {
+      backgroundVisibility: services.backgroundVisibility,
       clock: {
         nowMs: () => Date.now(),
         nowIso: () => new Date().toISOString(),
@@ -172,6 +173,7 @@ export function createDesktopReadSystemWiring({
       lastTaskMessage: services.lastTaskMessage,
     },
     history: {
+      backgroundVisibility: services.backgroundVisibility,
       selection: {
         activeProvider: state.activeProvider,
         threadId: state.threadId,
@@ -185,11 +187,14 @@ export function createDesktopReadSystemWiring({
       historyReader: {
         read: services.readCachedHistory,
         readTurn: services.readExactHistoryTurn,
+        waitForRecovery: services.waitForHistoryRecovery,
+        readCodexAnnotationSource: services.readCodexAnnotationSource,
         committedAnswer: services.committedAnswer,
         supersededAnswer: services.supersededAnswer,
         readVisualization: services.readVisualization,
         readPage: services.readHistoryPage,
         refresh: services.refreshHistory,
+        readAnnotationBatch: services.readHistoryAnnotationBatch,
       },
       runs: {
         forTask: services.runForTask,

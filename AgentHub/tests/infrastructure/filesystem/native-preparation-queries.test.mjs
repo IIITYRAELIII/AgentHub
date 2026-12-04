@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { assertNativeTaskHistories, nativeIntegrationRecordFile } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { assertNativeTaskHistories, nativeIntegrationRecordFile, readReviewedIntegrateMain } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { interstreamAuditContentHash } from "../../../src/domain/interstream-message.mjs";
 import { readNativeUpstreamAdoptions } from "../../../src/infrastructure/filesystem/native-upstream-adoption.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
@@ -15,6 +15,7 @@ import { assertInstalledLocalSourceBaseline } from "../../../src/infrastructure/
 import { LOCAL_SOURCE_BASELINE_PROVENANCE, localSourceSelectionHash } from "../../../src/domain/release-base-provenance.mjs";
 import { TaskIntegrationGitService } from "../../../src/infrastructure/filesystem/task-integration-git.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { projectTaskSource } from "../../../src/infrastructure/filesystem/task-source-projection.mjs";
 
 const exec = promisify(execFile);
 async function fixture(t, directory = null) {
@@ -236,6 +237,41 @@ test("three selected results share only immutable metadata reads inside each fre
   f.calls.length = 0;
   await assert.rejects(check(), /selected-2 changes release-owned package-version metadata/u);
   assert.equal(f.calls.filter(args => args.includes("ls-tree") && args.includes(published)).length, 1);
+});
+
+test("source-only histories reuse Git objects within one proof and verify changed input afresh", async t => {
+  const f = await fixture(t);
+  const manifest = JSON.stringify({ name: "agent-hub", version: "2.0.0" });
+  const lock = JSON.stringify({ name: "agent-hub", version: "2.0.0", packages: {
+    "": { name: "agent-hub", version: "2.0.0" },
+  } });
+  await f.save("AgentHub/package.json", manifest);
+  await f.save("AgentHub/package-lock.json", lock);
+  const agreed = await f.commit();
+  const projected = await projectTaskSource(f.git, agreed);
+  const tasks = [];
+  for (const id of ["one", "two", "three"]) {
+    await f.git(["checkout", "--detach", projected]);
+    await f.save(id + ".txt", id);
+    tasks.push({ taskId: id, baseCommit: agreed, resultCommit: await f.commit() });
+  }
+  const verify = git => assertNativeTaskHistories({ git, baseCommit: agreed, tasks });
+  const projectionWrites = () => f.calls.filter(args => args[0] === "mktree" || args[0] === "hash-object");
+  for (let run = 0; run < 2; run++) {
+    f.calls.length = 0;
+    await verify(f.git);
+    assert.equal(projectionWrites().length, 5);
+    const blobReads = f.calls.filter(args => args[0] === "cat-file" && args[1] === "blob").map(args => args[2]);
+    assert.equal(blobReads.length, 4);
+    assert.equal(new Set(blobReads).size, blobReads.length);
+  }
+  await assert.rejects(verify((args, options) => args[0] === "mktree"
+    ? Promise.reject(new Error("projection store unavailable")) : f.git(args, options)), /projection store unavailable/u);
+  await verify(f.git);
+
+  await f.save("AgentHub/package.json", manifest);
+  tasks[2] = { ...tasks[2], resultCommit: await f.commit() };
+  await assert.rejects(verify(f.git), /Source-only Task result restores release metadata/u);
 });
 
 for (const directory of ["CHANGELOG.md", "package.json", "package-lock.json"]) {
@@ -473,4 +509,75 @@ test("ordinary Await accepts the package version inherited by its exact committe
   writeOutcome(changedVersion);
   await assert.rejects(assertNativeTaskHistories({ ...history, tasks: [{ ...task, resultCommit: changedVersion }] }),
     /release-owned package-version/);
+});
+
+test("Accept checks inherited metadata against the reviewed main of the exact committed Integrate", async t => {
+  const f = await fixture(t);
+  const lock = "nested/package-lock.json";
+  const writeVersion = version => f.save(lock, JSON.stringify({ version, packages: { "": { version } } }));
+  await writeVersion("2.0.0");
+  const claimBase = await f.commit();
+  await writeVersion("2.1.0");
+  const compositionBase = await f.commit();
+  await writeVersion("2.2.0");
+  const reviewedMain = await f.commit();
+  await f.save("selected.txt", "tested change\n");
+  const resultCommit = await f.commit();
+  const tree = await f.git(["rev-parse", resultCommit + "^{tree}"]);
+  const dev = await f.git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit-tree", tree, "-p", reviewedMain, "-p", resultCommit, "-m", "Exact Integrate"]);
+  const dataDir = path.join(f.root, ".git", "receipt-data");
+  const databaseFile = path.join(dataDir, "journal.sqlite");
+  new TaskBoardStore({ databaseFile }).close();
+  const taskId = "reviewed-history", workspaceId = "workspace", branch = "selected";
+  const record = {
+    version: 1, kind: "native-task-integration-v1", phase: "prepared", operationId: "exact-integrate",
+    before: reviewedMain, target: dev, targetTree: tree, mainCommit: reviewedMain,
+    snapshot: { taskId, repositoryRoot: f.root, branch, baseCommit: claimBase, headCommit: resultCommit },
+    nativeHistoryAuthority: { claimBase, agreedMainBase: reviewedMain, baseline: null, adoptions: [] },
+  };
+  const writeReceipt = (extra = {}) => {
+    const db = new DatabaseSync(databaseFile);
+    try {
+      db.prepare(`INSERT OR REPLACE INTO hub_task_lifecycle_outcomes
+        (operation_id, task_id, kind, result_json, completed_at_ms) VALUES (?, ?, 'workflow', ?, ?)`)
+        .run(record.operationId, taskId, JSON.stringify({
+          task: { id: taskId, workspaceId, workflowStatus: "testing",
+            gitReferences: [{ projectRoot: f.root, branch, resultCommit }] },
+          evidence: { outcome: "integrated", resultCommit, devHeadCommit: dev,
+            response: { gitWorkspace: { branch, headCommit: resultCommit, baseCommit: claimBase },
+              gitIntegration: { integrated: true, devHeadCommit: dev } }, ...extra },
+        }), 1);
+    } finally { db.close(); }
+  };
+  const file = nativeIntegrationRecordFile(dataDir, taskId, f.root, record.operationId);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify(record));
+  writeReceipt();
+  const task = { taskId, baseCommit: claimBase, resultCommit, integrations: [{ commit: dev, parent: reviewedMain }] };
+  const input = { git: f.git, task, dataDir, projectRoot: f.root, workspaceId,
+    reviewedMain, compositionBase, prefixHead: reviewedMain };
+  const proof = await readReviewedIntegrateMain(input);
+  assert.equal(proof?.binding.operationId, record.operationId);
+  await proof.verify();
+  assert.deepEqual((await readReviewedIntegrateMain({ ...input, expected: proof.binding })).binding, proof.binding);
+  const history = { git: f.git, tasks: [task], historyAuthority: { agreedMainMetadataBase: reviewedMain, adoptions: [] } };
+  await assert.rejects(assertNativeTaskHistories({ ...history, baseCommit: compositionBase }), /outside the Task metadata history/u);
+  await assertNativeTaskHistories({ ...history, baseCommit: reviewedMain });
+
+  await writeVersion("2.0.0");
+  const revertedVersion = await f.commit();
+  await assert.rejects(assertNativeTaskHistories({ ...history, baseCommit: reviewedMain,
+    tasks: [{ ...task, resultCommit: revertedVersion }] }), /release-owned package-version/u);
+  assert.equal(await readReviewedIntegrateMain({ ...input, task: { ...task, integrations: [] } }), null);
+
+  await writeFile(file, JSON.stringify({ ...record, nativeHistoryAuthority: {
+    ...record.nativeHistoryAuthority, agreedMainBase: claimBase,
+  } }));
+  await assert.rejects(proof.verify(), /agreed main evidence changed/u);
+  assert.equal(await readReviewedIntegrateMain(input), null);
+  await writeFile(file, JSON.stringify(record));
+  writeReceipt({ arbitraryReceiptField: "changed bytes" });
+  await assert.rejects(proof.verify(), /agreed main evidence changed/u);
+  assert.equal(await readReviewedIntegrateMain({ ...input, expected: proof.binding }), null);
 });

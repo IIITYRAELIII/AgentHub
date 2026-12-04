@@ -4,7 +4,10 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { CommandTraceService } from "../../application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../infrastructure/persistence/command-trace-worker-store.mjs";
-import { LocalWindowControl } from "../../runtime/local-window-control.mjs";
+import { runtimeLayout } from "../../infrastructure/filesystem/runtime-layout.mjs";
+import { localWindowFrameParent } from "../../infrastructure/network/loopback-web-access.mjs";
+import { isLocalBranchLaunch, LocalWindowControl } from "../../runtime/local-window-control.mjs";
+import { browserEntry } from "./browser-entry.mjs";
 import { createManualLockRoutes } from "./manual-lock-api.mjs";
 
 const runtimeRoot = process.env.AGENT_HUB_RUNTIME_ROOT ?? "";
@@ -16,6 +19,9 @@ if (!path.isAbsolute(runtimeRoot) || !Number.isInteger(port) || port < 1 || port
 const host = "127.0.0.1";
 const authority = `${host}:${port}`;
 const origin = `http://${authority}`;
+const layout = runtimeLayout(runtimeRoot);
+const readLocalSecret = () => readFile(path.join(layout.root, "local-web.secret"), "utf8")
+  .then(value => value.trim(), () => "");
 const token = randomBytes(32).toString("hex");
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const commitPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -35,12 +41,12 @@ const trace = new CommandTraceService({ store: traceStore, logger: { warn() {} }
 const control = new LocalWindowControl({ runtimeRoot, trace });
 const handleManualLock = createManualLockRoutes({ runtimeRoot, origin, token });
 let active;
-let lastError = null;
+let commandError = null;
 
 function operationInfo(operation) {
   if (!operation) return null;
-  const { id, action, phase, release, commit, error } = operation;
-  return { id, action, phase, release, commit, error };
+  const { id, action, phase, release, commit, error, activeCount } = operation;
+  return { id, action, phase, release, commit, error, activeCount };
 }
 
 function json(response, code, value) {
@@ -57,10 +63,10 @@ async function readCommand(request) {
     chunks.push(chunk);
   }
   const { action, id, branch } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  if (!["restart-now", "stop-now", "launch-branch", "reconcile"].includes(action) || !idPattern.test(id ?? "")) {
+  if (!(isLocalBranchLaunch(action) || ["restart-now", "stop-now", "reconcile"].includes(action)) || !idPattern.test(id ?? "")) {
     throw new Error("Invalid command.");
   }
-  if (action !== "launch-branch") return { action, id };
+  if (!isLocalBranchLaunch(action)) return { action, id };
   if (typeof branch?.repository !== "string" || !path.isAbsolute(branch.repository)
       || typeof branch.ref !== "string" || !commitPattern.test(branch.commit ?? "")) {
     throw new Error("Select a branch and exact commit from the list.");
@@ -72,14 +78,20 @@ async function readCommand(request) {
 }
 
 async function perform(command) {
+  let originalAction;
   try {
     if (command.action === "reconcile") {
       const { operation } = await control.status();
-      if (operation?.id !== command.id || terminal.has(operation.phase)) throw new Error("The original command changed or already finished.");
+      const current = operation?.id === command.id;
+      const original = current ? operation : await control.readOriginal(command.id).catch(() => null);
+      if (original?.id === command.id) originalAction = original.action;
+      if (!current || !originalAction || terminal.has(operation.phase)) {
+        throw new Error("The original command changed or already finished.");
+      }
     }
     await control.request(command, ({ operation }) => { active = operationInfo(operation); });
   } catch (error) {
-    lastError = error.message;
+    commandError = { id: command.id, action: command.action, originalAction, message: error.message };
   } finally {
     active = null;
   }
@@ -87,10 +99,26 @@ async function perform(command) {
 
 const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, async (request, response) => {
   response.setHeader("Cache-Control", "no-store");
-  response.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  const policy = "default-src 'none'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors ";
+  response.setHeader("Content-Security-Policy", policy + "'none'");
+  response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
   if (request.headers.host !== authority) return response.writeHead(400).end();
+  if (request.method === "HEAD" && request.url === "/hub") {
+    return response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end();
+  }
+  if (request.method === "GET" && request.url === "/hub") {
+    return response.writeHead(303, { Location: await browserEntry(layout, origin, readLocalSecret) }).end();
+  }
   if (request.method === "GET" && request.url === "/open") return response.writeHead(303, { Location: "/" }).end();
+  if (request.method === "GET" && request.url.startsWith("/embed?")) {
+    const parentOrigin = localWindowFrameParent(new URL(request.url, origin), await readLocalSecret());
+    if (!parentOrigin) return response.writeHead(403).end();
+    const { type, body } = assets.get("/");
+    response.setHeader("Content-Security-Policy", policy + parentOrigin);
+    return response.writeHead(200, { "Content-Type": type })
+      .end(body.replace("<head>", '<head><meta name="panel-parent" content="' + parentOrigin + '">'));
+  }
   if (request.method === "GET" && assets.has(request.url)) {
     const { type, body } = assets.get(request.url);
     return response.writeHead(200, { "Content-Type": type }).end(body);
@@ -106,7 +134,7 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     catch { return json(response, 400, { error: "Invalid panel command." }); }
     if (active && active.id !== command.id) return json(response, 409, { error: "Another command is in progress." });
     if (!active) {
-      lastError = null;
+      commandError = null;
       active = { id: command.id, action: command.action, phase: "submitting" };
       void perform(command);
     }
@@ -116,7 +144,7 @@ const server = createServer({ requestTimeout: 5_000, headersTimeout: 5_000 }, as
     if (await handleManualLock(request, response)) return;
     if (request.method === "GET" && request.url === "/api/status") {
       const { state, release, commit, operation } = await control.status();
-      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, error: lastError });
+      return json(response, 200, { state, release, commit, operation: operationInfo(operation), active, commandError });
     }
     if (request.method === "GET" && request.url === "/api/branches") {
       return json(response, 200, await control.request({ action: "branches" }));

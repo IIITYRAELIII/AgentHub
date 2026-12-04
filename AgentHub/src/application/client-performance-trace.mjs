@@ -2,7 +2,8 @@ import { clientCommandAckTraceSpan } from "./client-command-trace.mjs";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 const TOKEN = /^[a-z][a-z0-9.-]{0,63}$/u;
-const STAGES = new Set(["ui-interaction", "ui-navigation", "ui-render", "ui-long-task", "ui-snapshot", "ui-control", "attachment-upload", "context-estimate-paint"]);
+const RENDER_SAMPLE_ID = /^ui-render-sample:[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/u;
+const STAGES = new Set(["ui-interaction", "ui-navigation", "ui-render", "ui-render-sample", "ui-long-task", "ui-snapshot", "ui-control", "attachment-upload", "context-estimate-paint"]);
 const LABELS = new Set(["action", "surface", "view", "trigger", "render", "decision",
   "beforeRun", "afterRun", "beforeProviderStart", "afterProviderStart", "providerLink",
   "clientAssetRevision"]);
@@ -10,10 +11,12 @@ const IDENTIFIERS = new Set(["documentInstanceId", "previousDocumentInstanceId",
   "requestTraceId", "turnId", "beforeTurnId", "afterTurnId", "threadId", "streamId",
   "finalTurnId", "finalRevision"]);
 const NUMBERS = new Set(["count", "longTaskCount", "maxLongTaskMs", "totalLongTaskMs", "droppedEvents", "droppedCount", "queueDepth",
-  "chunkIndex", "serverAuthMs", "serverBodyMs", "serverStorageMs", "serverOwnerMs",
+  "chunkIndex", "attachmentIndex", "queueAgeMs", "serverAuthMs", "serverBodyMs", "serverStorageMs", "serverOwnerMs",
   "browserBeforeRequestMs", "browserRequestToHeadersMs", "browserBodyTransferMs",
   "encodedBodyBytes", "decodedBodyBytes"]);
 const FAILURE_KINDS = new Set(["aborted", "timeout", "error", "hidden", "superseded"]);
+const RENDER_SAMPLE_COUNTS = new Set(["mountedMessageCount", "mountedLiveMessageCount", "mountedJournalRowCount",
+  "snapshotApplyCount", "messageProjectionCount", "streamTabRenderCount", "activityCardRenderCount"]);
 const READ_IDS = new Set(["streamId", "threadId", "turnId", "instanceId", "releaseId", "documentId"]);
 const READ_FLAGS = new Set(["viewport", "tabReady", "cardReady", "tabPresent", "cardPresent"]);
 const RAIL_FLAGS = new Set(["snapshotRunning", "snapshotUnknown", "snapshotUnread", "running",
@@ -33,6 +36,9 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
     if (!STAGES.has(event.stage) || !["started", "succeeded", "failed", "cancelled"].includes(event.outcome)) {
       throw new TypeError("Invalid client trace stage or outcome");
     }
+    if (event.stage === "ui-render-sample" && (typeof event.spanId !== "string" || !RENDER_SAMPLE_ID.test(event.spanId))) {
+      throw new TypeError("Invalid renderer sample identity");
+    }
     const at = event.observedAtMs;
     const duration = event.monotonicDurationMs;
     if (!Number.isSafeInteger(at) || at < now - 86_400_000 || at > now + 60_000
@@ -46,10 +52,26 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (IDENTIFIERS.has(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "provider" && ["codex", "claude"].includes(value)) metadata[key] = value;
       if (NUMBERS.has(key) && Number.isFinite(value) && value >= 0 && value <= 1_000_000_000) metadata[key] = value;
+      if (event.stage === "ui-render-sample" && action === "renderer-sample") {
+        if (RENDER_SAMPLE_COUNTS.has(key) && Number.isSafeInteger(value)
+          && value >= 0 && value <= 1_000_000_000) metadata[key] = value;
+        if ((key === "theme" || key === "background") && typeof value === "string"
+          && TOKEN.test(value)) metadata[key] = value;
+        if (key === "backgroundMotion" && ["on", "off"].includes(value)) metadata[key] = value;
+        if (key === "streamStatusEffect" && ["static", "dynamic"].includes(value)) metadata[key] = value;
+        if ((key === "reducedMotion" || key === "documentHidden") && typeof value === "boolean") metadata[key] = value;
+      }
       if (key === "operationSpanId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (["uploadId", "uploadAttemptId", "messageRequestId", "httpRequestId"].includes(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "uploadState" && ["absent", "expired", "cancelled"].includes(value)) metadata[key] = value;
       if (key === "terminalRevision" && Number.isSafeInteger(value) && value > 0) metadata[key] = value;
+      if (["terminal-citation-received", "terminal-citation-paint", "history-terminal-paint"].includes(action)) {
+        if (key === "source" && ["live-final", "snapshot-final"].includes(value)) metadata[key] = value;
+        if (key === "textRendered" && typeof value === "boolean") metadata[key] = value;
+        if (key === "citationCount" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
+        if (action === "history-terminal-paint" && key === "historyCitationReferenceCount"
+          && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
+      }
       if (key === "startedAtMs" && Number.isSafeInteger(value)
         && value >= now - 86_400_000 && value <= at) metadata[key] = value;
       if (key === "statusCode" && Number.isInteger(value) && value >= 0 && value <= 599) metadata[key] = value;
@@ -82,7 +104,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       }
       if (action === "http-history-resource"
         || (action === "http-control-resource"
-          && ["stream-selection", "stop-run", "deferred-input", "move-stream"].includes(event.metadata?.trigger))) {
+          && ["stream-selection", "stop-run", "deferred-input", "move-stream", "send-message"].includes(event.metadata?.trigger))) {
         if (key === "fetchCount" && Number.isInteger(value) && value >= 0 && value <= 2) metadata[key] = value;
         if (["fetchInvokedAtMs", "browserRequestStartedAtMs"].includes(key) && Number.isSafeInteger(value)
           && value >= now - 86_400_000 && value <= at) metadata[key] = value;
@@ -91,8 +113,13 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
         if ((["beforeUnread", "afterUnread"].includes(key) || READ_FLAGS.has(key))
           && typeof value === "boolean") metadata[key] = value;
       }
+      if (action === "queue-edit-draft-paint" || action === "queue-edit-retired-paint") {
+        if (key === "targetClientUserMessageId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
+        if (key === "retained" && typeof value === "boolean") metadata[key] = value;
+      }
     }
     return {
+      ...(event.stage === "ui-render-sample" ? { spanId: event.spanId } : {}),
       commandId: event.commandId, stage: event.stage, outcome: event.outcome,
       transport: "client", observedAtMs: at, monotonicDurationMs: duration, metadata,
     };

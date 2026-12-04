@@ -55,6 +55,24 @@ The private PKCE verifier and token never enter the page. Cancellation/replaceme
 are never persisted as a client draft, command receipt or shared snapshot. A failed
 request is displayed without reflecting response secrets. See ADR-HUB-254.
 
+## Stream preferences and feedback
+
+The shared settings panel holds the Stream appearance preferences, top tabs
+and right panel controls. Stream prompt templates and composer shortcuts share
+the same section. Moving the controls preserves their existing local and
+selection-state owners and the conditions for the width and right panel options.
+
+The feedback form shows the selected GitHub account and accepts files from the
+picker and clipboard into one removable list. It names storage.to and explains
+who can open the seven-day links before the explicit publish action.
+Publication sends the confirmed title, body and temporary links to the fixed
+Agent Hub repository. Before uploading files and again before the GitHub POST,
+the Hub checks issue access with the selected GitHub credential. Refused or
+unconfirmed requests keep the draft and attachments.
+An exact retry after an unknown outcome uses the original report ID and keeps
+the Issues link available. A verified issue link remains visible after success.
+See ADR-HUB-616.
+
 ## Inline Codex visualizations
 
 A standalone visualization reference in a completed Codex answer occupies its
@@ -99,11 +117,12 @@ receipts retain the item, even if its first readback fails. An unknown cancel
 result does not create that suppression. Existing snapshot generation fencing
 still rejects late responses.
 
-Desktop snapshots carry Task titles and revisioned deferred presentation, with
-full raw text and descriptions available through the existing addressed Task
-read. Full Task APIs retain their complete presentation. Until a matching full
-read succeeds, the Task editor cannot save an absent description. This projection
-does not truncate the canonical text or change the Desktop response size bound.
+Desktop snapshots carry the Task title, workflow status and at most 320
+characters of the description for the first visible frame. The addressed Task
+read provides revisioned details and the full description. Until that read
+matches, the Task editor cannot save the preview as a description. Updating the
+displayed workflow status refreshes the closed selector without emitting a user
+change event. Full Task APIs retain their complete presentation.
 See ADR-HUB-422-addressed-queue-receipts.
 
 A queued command is waiting even when its conflict kind is `message-intake`.
@@ -124,6 +143,13 @@ address before the next snapshot. An old durable replay or a Worker relay
 acknowledgement alone cannot provide this live queue projection. A later
 authoritative read and the existing provider/terminal reducer take precedence.
 
+A visible queued image shares one preview read across snapshots of the same
+original and attachment. A slow response can still display the image when it
+arrives. After a transient failure, a connected preview retries sequentially
+with backoff; this leaves the message, original attachment action, Task
+references and delivery state intact. A superseded source cannot render into a
+newer card.
+
 The Task card's operation action exposes explicit interruption of a bound
 claim/workflow attempt, including pending and UNKNOWN. It reaches the same
 authenticated owner while the original UI/control mutation waits. Requested
@@ -132,6 +158,13 @@ presented as undone. Already completed operations retain their completion.
 Refreshing the operation panel reads canonical disposition and does not replay
 the original action. Legacy rows without a Task binding require exact operator
 arguments through the supported owner, never guessed association by timestamp.
+
+"Убрать из чата" is available for outgoing conversation cards with a confirmed
+pre-admission refusal. An ambiguous command, a provider failure after acceptance,
+or a queued input does not qualify. The browser remembers the choice for the
+exact provider, Thread, Stream and original client message ID across refresh
+and reload. It leaves the receipt, queue, and history intact. A later exact
+provider acceptance is shown normally.
 
 ## Retained chat switching
 
@@ -155,6 +188,9 @@ by the tail when the queue is empty. Explicit message addresses, including repea
 journal arrows, take precedence. The first visible chat frame uses the resolved position.
 Queued layout work yields to navigation and user scroll intent. Only a previously
 pinned reader follows the new bottom. Opening or switching alone preserves the queue.
+In an open chat, updates to reasoning and answer text below the viewport keep
+the current reading position. When a live answer becomes durable, the same
+provider/Thread/turn and body offset locate the reader in its history card.
 
 The Server page exposes the private sync endpoint through its existing
 configuration save/cancel flow. Only HTTP(S) URLs without embedded credentials,
@@ -194,6 +230,18 @@ animation or an active claim in Stream history.
 
 ## Explicit Codex trace details
 
+Chat history, live snapshots and reasoning pages carry an ordered timeline
+of reasoning references and counts for consecutive actions. Comparable
+native positions retain the recorded start order. A reasoning or user
+follow-up boundary ends an action series. Each series has one "Вызовы
+инструментов (N)" disclosure at its original position. Reasoning renders
+independently. Action details are read for the exact Stream, provider, Thread,
+turn and series only when that series opens. Dots occupy only its action
+list until the addressed page arrives. See ADR-HUB-606.
+An archived disclosure and its action continuations use the displayed trace
+page's verified source prefix. Appending to the source keeps that prefix
+readable. Rewriting the prefix makes those detail requests fail.
+
 A shortened rollout preview exposes “All stages” only on explicit expansion.
 Detail pages do not replace canonical messages or turn identity. For new trace
 quotes, the existing version-1 source locator may carry an exact traceGroupId;
@@ -228,7 +276,12 @@ selection can survive replacement when the same canonical item owns the body
 and the selected UTF-16 range agrees. Reuse of the same DOM node by another
 item cannot supply the source surface. A missing render binding and a missing
 canonical projection produce distinct content-free trace decisions. Content,
-surface and selection hashes remain mandatory for source navigation.
+surface and selection hashes remain mandatory for source navigation. Use the
+original message in the current dialog. An exact alias must come from the
+addressed source proof before focusing the retained item. If the original is
+outside the loaded window, use the addressed history turn and verify its
+rendered range. An unavailable or incompatible surface produces a visible
+refusal. Source navigation does not insert a second message into the dialog.
 
 Large compaction snapshots and user-input records do not become agent trace
 items. Exact source reads validate their complete JSON structure with bounded
@@ -240,19 +293,25 @@ to truncate or infer an annotation source.
 
 ## Invariants
 
-- Collapsed long Inter-Stream reports activate only complete Task links in the
-  existing bounded preview. Other text stays literal, including link-shaped
-  code and truncated tokens. The full body renders on disclosure, and message
-  copy uses the original full text.
+- Inter-Stream user messages start collapsed in the chat and in the active or
+  retained turn timeline. The collapsed card shows its service heading and one
+  preview line next to "Показать ещё". Complete Task and local-file links render
+  with their labels and use the existing Task and file actions. File authority
+  remains with the same resource handler used by the full message. Other preview
+  text stays literal, including link-shaped code and truncated tokens. The full
+  body and attachments render on disclosure, while copy uses the original full text.
+  Ordinary user messages keep the existing height-based disclosure and
+  authorship still comes from the canonical projection (ADR-HUB-535).
 
-- Copying a selected ordered list inside one message preserves its visible
-  ordinals in plain text, including a non-one start, selected item values,
-  nesting and selected line breaks. Partial selection includes only the selected
-  item text and retains its source ordinal. Ctrl+C and the message selection
-  menu share this clipboard projection. Quote source offsets/hashes and the
-  whole-message Markdown copy remain unchanged. Editable controls, selections
-  outside messages and plain text without ordered items keep native copying;
-  this introduces no keyboard shortcut or general clipboard interception.
+- Copying selected whole items of an ordered list inside one message preserves
+  their source ordinals, including a non-one start, explicit item values and
+  nesting. A fragment inside an item includes only its selected content and has
+  no list marker in plain text or HTML. Partial edges of a multi-item selection
+  follow the same rule. Selected spaces and line breaks stay intact. Ctrl+C and
+  the message selection menu share the plain-text projection. Quote source
+  offsets/hashes and the whole-message Markdown copy remain unchanged. Editable
+  controls, selections outside messages and plain text without ordered items
+  keep native copying (ADR-HUB-621).
 
 A message, live-answer or queue update in one supplementary visible Stream
 refreshes that column without replacing the other current columns. Their scroll,
@@ -287,9 +346,18 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   The dialog's manual catalog refresh uses the provider owner and updates the
   picker only after a complete response; failure leaves existing choices intact.
 
+- DashBot text triage is background work. Its service Stream and Threads are
+  identified by their catalog binding or the Codex source marker. The bound
+  Stream appears in Other and opens its completed history on demand. A
+  background turn does not produce activity or recent cards, readiness effects,
+  unread badges or notifications. Intake acknowledgments and internal
+  diagnostics use their existing paths. See ADR-HUB-644.
+
 - Technical identifier presentation preserves complete Markdown links, including
   commit/runtime labels and punctuation inside their targets. Link-bearing lines
   remain in the message body rather than being split into technical rows.
+  Prose mentioning a commit and its SHA renders as ordinary Markdown in live
+  and stored messages, including lines introduced by "Коммит:".
 
 - An idle Stream header shows its saved model setting for the matching provider;
   an exact active user turn shows that turn's model. Legacy Threads without
@@ -409,6 +477,19 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   chat history opens in the same viewer using the browser's same-origin
   HttpOnly trusted-device session. The viewer needs neither a JavaScript
   credential nor a transfer ticket. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview.md).
+- An ordinary click on a Hub turn or message link in Markdown uses the same
+  addressed navigation owner as the Journal and Workspace search. The URL
+  retains the provider, Task Thread, turn Thread and turn ID, plus the role
+  and item ID for an exact message. Navigation opens in the current tab.
+  External links keep their browser behavior. The exact item, including one
+  in an earlier Thread, must match the addressed response before focus.
+- Supported document attachments and indicated local document links open in
+  the existing attachment viewer. The current viewer generation and deadline
+  own fetch, decode and display. Markdown uses the chat renderer. HTML and
+  DOCX enter the page as inert content, PDF uses the browser's PDF viewer
+  with a transient URL, and plain text is rendered as text. Closing restores
+  the chat and its focus. The original-file and download actions still use
+  their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique
@@ -417,19 +498,25 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   `:agent-annotation{index="N"}` and legacy `:codex-annotation{index="N"}`
   with the same index identity. Both names also accept square brackets.
   Mixed names and delimiters do not duplicate references to the same target.
-  New annotated submissions tell the provider to include
-  `batch="<clientUserMessageId>"` in the marker. In either delimiter form, an
-  explicit batch addresses only that exact annotated user command in the same
-  provider, Thread and turn, even when several commands share the same local
-  index. Codex and Claude live, replay, history, terminal and notification
+  Codex desktop admission supplies a complete reference marker for each
+  annotation on a UUID-addressed command. Its batch address is the command UUID
+  encoded as unpadded base64url with a leading `~`. The assistant parser decodes
+  only the canonical encoding to the full `clientUserMessageId` before
+  projection or persistence. Existing `batch="<clientUserMessageId>"` markers
+  remain readable. In either delimiter form, an explicit batch addresses only
+  that exact annotated user command in the same
+  provider and Thread, including a confirmed command from an earlier turn.
+  The command must precede the answer. When it is outside the history window,
+  a bounded indexed lookup verifies the earlier command and supplies only its
+  addressed annotation. Codex and Claude live, replay, history, terminal and notification
   projections share this parser. It consumes every complete
   marker outside Markdown code with a quoted index payload, including after
   ordinary prose, before validating the payload (ADR-0036);
   invalid payloads retain only a readable generic fallback and do not enter
   structured state. Partial markers remain hidden while streaming. The UI
   resolves each valid index to its captured annotated user entity by exact
-  client command, source occurrence or native item identity within the same
-  provider/Thread/turn. Native items and trace groups retain that target across
+  client command, source occurrence or native item identity. Only the explicit
+  batch form may cross a turn boundary. Native items and trace groups retain that target across
   steer, observation, terminal storage and reload; a new input does not retarget
   an existing item. Missing, foreign or ambiguous explicit targets fail closed.
   A native item-start capture takes precedence over a target inferred from
@@ -437,6 +524,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   retain it only for the same provider/Thread/turn and native item/group identity;
   a later completion after steer B cannot replace item A's captured target.
   Incoming reference positions and explicit empty lists remain authoritative.
+  A snapshot carrying the exact terminal body also carries its structured
+  references. A subsequent body-only projection preserves previously displayed
+  references only at the same terminal revision and exact body. A trace
+  selection uses the keyed history owner, even when the nested article carries
+  a distinct native message key for body citation or pins.
   Native commentary is projected from its original provider text; its hidden
   response body must not create a second detached citation.
   Legacy references without target metadata retain the nearest preceding
@@ -498,6 +590,13 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   original rendering. The addressed read
   neither refreshes the provider nor repairs retained history. See
   ADR-HUB-598.
+  On an exact item miss, a saved native Codex final may address the one
+  retained `turnId:rollout-agent:final` of that completed turn. The local
+  rollout must prove the session, exact native completion and matching
+  terminal body. The canonical retained body must match that proof. The
+  read returns it under the locator's original identity for the same
+  versioned content, surface and selected-range checks. A direct hit
+  takes precedence. See ADR-HUB-619.
   New agent body locators use version 2. Their canonical hash binds the
   message identity and body, independently of the adjacent reasoning and
   activity groups. The rendered surface and selected range hashes are still
@@ -601,10 +700,18 @@ generation fence. Pending sends, drafts, queue/live authority and exact read
 receipts are independent and are not evicted with history (ADR-HUB-343).
 
 Known phased Codex rollout items retain their native item identity and phase
-through observation and active-history projection. Commentary remains in its
-trace group and is displayed without a phase heading. A native partial answer
-occupies an individually labelled block in the same ordered trace, with the
-following tool steps attached to that block. The explicit streaming final keeps
+through observation and active-history projection. The root prompt stays in
+the conversation above a single themed turn card on desktop and mobile. The
+card is visible as soon as the stage is visible. During the turn, user
+follow-ups, visible reasoning and commentary, and intermediate answers appear
+once in the card's visible timeline. A known current action appears as one
+line at the bottom of the card. At terminal delivery the full timeline,
+including tool steps, is collapsed under "Выполненные действия" and can be reopened
+in retained history. The final body stays below the timeline and remains
+visible when it is closed. Exact provider item identities and observed
+preceding user items establish interleaving. Retained entries without that
+evidence keep their existing trace order and tool group.
+The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native
 items. Partial answers survive interrupted history and remain addressable by
 their original item identity. Only turn-level evidence controls occupancy,
@@ -623,6 +730,14 @@ The shared observation annotation-copy owner retains that native projection.
 Its legacy metadata-only, empty-answer and different-turn behavior remains
 available through the same constructor and publication entry points.
 This ephemeral revision is separate from durable terminal revision authority.
+
+A later snapshot that omits citation fields for the same native final item may
+keep the already received references when the Thread, turn, item, phase and body
+agree. The first terminal history render carries that proof from the exact live
+final or its bounded Codex rollout representation. Later body-only pages retain
+references only within the same canonical item and terminal revision. Explicit
+incoming references remain authoritative. Each card resolves its own batch
+identity and index, including repeated indices separated by unannotated turns.
 Native updates that precede the read also retain ownership of their item. The
 rollout reader carries the record position in its existing append-validated
 cache generation. An unchanged record or unrelated file growth cannot replace
@@ -1059,13 +1174,30 @@ provider, Thread or request identity.
 The snapshot exposes the latest final and chronological ready answers by
 `provider + threadId + turnId + revision`. Choosing a queued answer opens its exact
 card and sends `mark-task-read` for that entry. A direct answer button shows the first line of its answer as plain text, falling back to `Ответ готов` when no title is available. Inter-Stream entries retain `Межпоточный ответ`. The ready index carries a bounded title prefix for each direct answer revision. Existing index entries acquire their titles in background recovery after Ready. An explicit click on the tail button («Вниз» or «Ход идёт») opens
-the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. In manual mode scrolling preserves the cursor. In automatic mode (the default) the visible end of a rendered exact queued answer in an open chat acknowledges through that revision. Returning with queued answers restores the saved message and offset even when the reader left near the old tail. The server compares
+the tail and acknowledges the last queued answer observed at that click, including in an idle Thread. In manual mode scrolling preserves the cursor. In automatic mode (the default) the visible end of a rendered exact queued answer acknowledges through that revision only in the focused, visible document. The single-chat view acknowledges only the locally selected Stream. An explicitly opened multi-column view can acknowledge an answer in a visible column. When focus returns, the client checks the current viewport again. Returning with queued answers restores the saved message and offset even when the reader left near the old tail. The server compares
 the requested revision with the exact queue entry before advancing the account cursor;
 stale requests are rejected with the newer identity and retries are idempotent.
 The same canonical projection runs before snapshot versioning for both full
 snapshots and protocol 4 conversation deltas. Final revisions and read-cursor
 changes participate in collection hashes; unchanged snapshots reuse the existing
 revision cache without re-projecting conversations.
+An open browser client and the VS Code Hub panel announce newly observed ready
+answers from this projection, including the selected conversation and background
+updates. The initial snapshot establishes a silent baseline. Repeated snapshots
+of the same provider, Thread, turn and revision do not repeat the notice.
+Notification delivery leaves the read cursor unchanged. The browser requests
+system notification permission from its settings and plays the Hub chime when
+audio playback is allowed. VS Code displays the notice through the extension.
+Client preferences enable notifications, direct replies and questions by default.
+Interstream-only finals are opt-in. Pending question identities and exact finals
+are observed even while disabled, so changing preferences does not replay them.
+Ocean supplies a distinct sound for each event, including for profiles with a
+previously saved sound set. Volume controls sound independently of the system notification switch.
+While notifications are disabled, the settings card shows only its master
+switch. Re-enabling restores the controls with their saved values.
+See [ADR-HUB-634](../decisions/ADR-HUB-634-notification-settings.md). Volume zero mutes the browser
+notice and WAV while retaining visual delivery. The browser may use the system
+sound when positive-volume WAV playback is unavailable.
 For legacy snapshots without the ready-answer collection, acknowledgement is emitted only
 after `applyOpened` rendered a terminal card with the same exact identity and
 revision. Startup snapshot-before-history therefore cannot clear unread state.
@@ -1170,6 +1302,29 @@ coalesces timer/event refreshes; restart/page disposal invalidate old requests
 and late responses cannot replace a newer confirmed startup generation. A real
 replacement wait does not inherit the old process's stages. See ADR-0138.
 
+## Chat task lists and Dashboard order
+
+The chat rail projects the selected Workspace's Task order into two lists.
+With the Stream section expanded, its list contains Tasks bound to the selected
+Stream and the Workspace list contains the remaining Tasks. When the Stream
+section is collapsed, the Workspace list shows every eligible Task in that
+Workspace once, in the same order (ADR-HUB-615). Each header collapses its own
+section. The browser saves each section's collapsed state separately for each
+Workspace. All Streams of a Workspace use those preferences, including after
+a reload. Sections start expanded where no Workspace preference has been set.
+The separator divides the available space equally by default and stores the
+user's share by Workspace in browser storage. Switching Streams or collapsing
+a section preserves the share. Each list scrolls within its allocated space.
+
+New cards enter their Dashboard location at the top. All active Task views use
+the same persisted `boardOrder` within each location. A drop in a filtered
+list repositions the Task against an exact card in that order. Reordering
+within a location preserves Stream ownership. A move to another location
+retains the existing rules for placement and Stream reassignment. Existing
+lists that already depart from their old chronological order keep that
+order. Lists still in the old default switch to newest first on upgrade.
+Tasks with the same creation timestamp retain their prior relative order.
+
 ## Task operation result projection
 
 A durable Task admission is pending, not a successful status/update/cleanup.
@@ -1215,8 +1370,13 @@ from the canonical chat history. The page cursor includes older turns omitted
 to fit the transport budget. When newer requests would displace the known
 final, the first page can end at that exchange. Its actual bounds are returned,
 and the post-paint refresh loads newer turns. Selection, identity, exact final revision and
-freshness guards still apply. After the first paint, the existing refresh
-path retains the page's scroll and cursor. See ADR-HUB-536.
+freshness guards still apply. First and subsequent latest-page reads render
+already committed history while missing-turn recovery is pending.
+When recovery is deferred, older-page requests use the refreshed cursor;
+recovery can insert a missing turn before the provisional one. The existing
+post-paint refresh retains the reading position. After the durable recovery,
+only a fresh read matching the active Thread may replace that provisional page.
+See ADR-HUB-536 and ADR-HUB-619.
 The same rendered-final and durable read-cursor owner clears Ready on both
 tabs and activity cards. See ADR-HUB-427 and ADR-HUB-517.
 ## Task attachment and retired Spark actions (ADR-HUB-434)

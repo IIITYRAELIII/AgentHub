@@ -154,7 +154,7 @@ test("collapsed activity disclosure materializes only while it is open", async (
 test("long user messages expose a bounded preview without parsing the full body", async () => {
   const api = await messageViewApi();
   const text = `${"Большой межпоточный отчёт. ".repeat(220)}ФИНАЛ`;
-  const preview = api.deferredUserMessagePreview({ role: "user", text });
+  const { text: preview } = api.deferredUserMessagePreview({ role: "user", text });
 
   assert.ok(preview);
   assert.ok(preview.length <= 1_602);
@@ -162,7 +162,7 @@ test("long user messages expose a bounded preview without parsing the full body"
   assert.equal(preview.includes("ФИНАЛ"), false);
   assert.equal(api.deferredUserMessagePreview({ role: "agent", text }), null);
   assert.equal(api.deferredUserMessagePreview({ role: "user", text: "Короткий запрос" }), null);
-  const annotatedPreview = api.deferredUserMessagePreview({
+  const { text: annotatedPreview } = api.deferredUserMessagePreview({
     role: "user",
     text,
     responseAnnotations: [{ text: "цитата", annotation: "комментарий" }],
@@ -410,17 +410,15 @@ test("message disclosure switches between registered collapse and expand icons",
   );
 });
 
-test("technical runtime and commit identifiers are extracted from prose", async () => {
+test("runtime identifiers are extracted while commit references stay in prose", async () => {
   const api = await messageViewApi();
   const extracted = api.extractTechnicalTails(
     "Полный npm test прошёл. Коммит `6a863064` отправлен в main. Runtime 20260817174851-85853e88 развёрнут.",
   );
   assert.deepEqual(Array.from(extracted.rows, (row) => ({ ...row })), [
-    { label: "КОММИТ", value: "6a863064", note: "отправлен в main." },
     { label: "RUNTIME", value: "20260817174851-85853e88", note: "развёрнут." },
   ]);
-  assert.equal(extracted.text, "Полный npm test прошёл.");
-  assert.equal(extracted.text.includes("6a863064"), false);
+  assert.equal(extracted.text, "Полный npm test прошёл. Коммит `6a863064` отправлен в main.");
   assert.equal(extracted.text.includes("20260817174851-85853e88"), false);
 });
 
@@ -447,10 +445,8 @@ test("technical-tail presentation preserves whole commit links and adjacent pros
   ]) {
     const line = `${link}. Прямое обновление установлено.`;
     const result = api.messageTechnicalContent("agent", line + "\nКоммит 1234abcd отправлен.");
-    assert.equal(result.text, line);
-    assert.deepEqual(Array.from(result.rows, row => ({ ...row })), [
-      { label: "КОММИТ", value: "1234abcd", note: "отправлен." },
-    ]);
+    assert.equal(result.text, line + "\nКоммит 1234abcd отправлен.");
+    assert.deepEqual(Array.from(result.rows), []);
     assert.equal(api.inlineMarkdownTokens(result.text)[0].token, link);
   }
 });

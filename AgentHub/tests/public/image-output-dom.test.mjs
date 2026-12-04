@@ -6,6 +6,9 @@ import test from "node:test";
 
 import { DesktopAttachmentService } from "../../src/interfaces/desktop/desktop-attachment-service.mjs";
 import { MiniAppPublisher } from "../../src/interfaces/web/mini-app-publisher.mjs";
+import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 const TEST_THEME_CATALOG = JSON.stringify([{
@@ -130,6 +133,93 @@ async function openProductionAssets(page, {
     await page.waitForFunction(() => document.querySelector("[data-connection-label]")?.textContent !== "");
   }
 }
+
+test("the actual ImageGen thumbnail paint reaches SQLite under its exact root command", async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = process.platform === "win32"
+    ? await chromium.launch({ channel: "msedge", headless: true })
+    : await chromium.launch({ headless: true });
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-actual-thumbnail-"));
+  const databaseFile = path.join(directory, "trace.sqlite");
+  const store = new CommandTraceWorkerStore({ databaseFile });
+  const trace = new CommandTraceService({ store });
+  const image = Promise.withResolvers();
+  t.after(async () => {
+    image.resolve();
+    await browser.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.initialize();
+  const page = await browser.newPage();
+  let loaded = false;
+  await page.exposeFunction("recordFixtureTrace", async (body) => {
+    const spans = clientPerformanceTraceSpans(body);
+    await trace.recordMany(spans);
+    if (spans.some((span) => span.metadata.action === "imagegen-thumbnail-paint"
+      && span.outcome === "succeeded")) loaded = true;
+  });
+  await openProductionAssets(page, {
+    resource: async (url, route) => {
+      if (url.pathname !== "/generated.png") return false;
+      await image.promise;
+      await route.fulfill({ contentType: "image/png", body: ONE_PIXEL_PNG });
+      return true;
+    },
+  });
+  const render = (revision, report = true) => page.evaluate(({ terminalRevision, report }) => {
+    const taskId = "task-image-output";
+    const identity = { provider: "codex", threadId: "thread-image", turnId: "turn-image" };
+    if (report) window.AgentHubCommandTrace.bindReporter(window.recordFixtureTrace);
+    window.AgentHub.setWorkspaces([{ id: "workspace-1", name: "Workspace" }]);
+    window.AgentHub.setTasks([{ id: taskId, workspaceId: "workspace-1", streamId: "stream-1",
+      title: "Images", provider: "codex", status: "ready", selected: true }]);
+    window.AgentHub.setMessages(taskId, [
+      { ...identity, threadId: "foreign-thread", id: "foreign", role: "user", turnUserSlot: "root",
+        clientUserMessageId: "foreign-command", text: "Foreign" },
+      { ...identity, id: "root", role: "user", turnUserSlot: "root", clientUserMessageId: "image-command", text: "Request" },
+      { ...identity, id: "final", itemId: "final", role: "agent", text: "Final text", projectionState: "completed",
+        terminalRevision, attachments: terminalRevision > 1 ? [{
+          id: "codex-generated-image.png", type: "image/png", thumbnailUrl: "/generated.png",
+        }] : [] },
+    ]);
+  }, { terminalRevision: revision, report });
+  const painted = (spans) => spans.filter((span) =>
+    span.metadata.action === "imagegen-thumbnail-paint" && span.outcome === "succeeded");
+  await render(1);
+  await page.getByText("Final text", { exact: true }).waitFor();
+  await render(2);
+  assert.equal((await store.readCommandTimeline("image-command")).filter((span) =>
+    span.metadata.action === "imagegen-thumbnail-paint").length, 0);
+  const sourceReadyAt = Date.now();
+  await trace.record({ commandId: "image-command", stage: "codex-image-file-ready", outcome: "succeeded",
+    transport: "server-runtime", observedAtMs: sourceReadyAt,
+    metadata: { provider: "codex", threadId: "thread-image", turnId: "turn-image" } });
+  image.resolve();
+  await expectViewerTrace(() => loaded);
+  assert.equal(await page.locator('.msg-agent[data-turn-id="turn-image"]').count(), 1);
+  assert.ok(await page.locator(".msg-agent .attachment-image img").evaluate((img) => img.naturalWidth > 0));
+  await render(3);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.reload();
+  await render(3, false);
+  await page.waitForFunction(() => document.querySelector(".msg-agent .attachment-image img")?.naturalWidth > 0);
+  assert.equal(await page.locator('.msg-agent[data-turn-id="turn-image"]').count(), 1);
+  assert.equal(await page.locator(".msg-agent .attachment-image img").count(), 1);
+  await store.close();
+  const reopened = new CommandTraceWorkerStore({ databaseFile });
+  try {
+    const spans = await reopened.readCommandTimeline("image-command");
+    const frames = painted(spans);
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].metadata.terminalRevision, 2);
+    assert.equal(frames[0].metadata.turnId, "turn-image");
+    assert.equal(frames[0].metadata.threadId, "thread-image");
+    assert.ok(frames[0].observedAtMs >= sourceReadyAt);
+    const foreign = await reopened.readCommandTimeline("foreign-command");
+    assert.equal(painted(foreign).length, 0);
+  } finally { await reopened.close(); }
+});
 
 test("shipped Desktop DOM renders every durable ImageGen output and a missing placeholder", async () => {
   const { chromium } = await import("playwright");

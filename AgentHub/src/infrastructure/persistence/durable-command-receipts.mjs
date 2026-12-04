@@ -31,11 +31,21 @@ function defaultProcessAlive(pid) {
 }
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const pendingPhases = new Set(["prepared", "effect-started"]);
+
+export function canRetireInterruptedReceipt(record, policy, now, isProcessAlive) {
+  const { pid, token } = record.effectOwner ?? {};
+  // A stale timer alone cannot prove the process stopped its external effect.
+  return record.phase === "effect-started" && Number.isSafeInteger(pid) && pid > 0
+    && typeof token === "string" && token.length > 0
+    && policy.canRetireInterrupted?.(record.id, now) && !isProcessAlive(pid);
+}
 
 export class DurableCommandReceipts {
   #file;
   #maxItems;
   #maxPending;
+  #retainedAction;
   #records = new Map();
   #loaded = false;
   #inFlight = new Map();
@@ -52,6 +62,7 @@ export class DurableCommandReceipts {
     file,
     maxItems = 2_000,
     maxPending = 500,
+    retainedAction = null,
     isProcessAlive = defaultProcessAlive,
     effectWaitMs = 25,
     effectWaitTimeoutMs = 30_000,
@@ -63,6 +74,7 @@ export class DurableCommandReceipts {
     this.#file = path.resolve(file);
     this.#maxItems = Math.max(100, Math.trunc(maxItems) || 2_000);
     this.#maxPending = Math.max(10, Math.trunc(maxPending) || 500);
+    this.#retainedAction = retainedAction;
     this.#isProcessAlive = isProcessAlive;
     this.#effectWaitMs = Math.max(1, Math.trunc(effectWaitMs) || 25);
     this.#effectWaitTimeoutMs = Math.max(this.#effectWaitMs, Math.trunc(effectWaitTimeoutMs) || 30_000);
@@ -183,12 +195,12 @@ export class DurableCommandReceipts {
       .sort((left, right) => Number(left.updatedAtMs) - Number(right.updatedAtMs));
     // Never evict a prepared/effect-started receipt: dropping it could turn a
     // replay into a second external side effect. Terminal results are bounded.
-    const pending = ordered.filter((record) => ["prepared", "effect-started"].includes(record.phase));
-    const terminal = ordered.filter((record) => !["prepared", "effect-started"].includes(record.phase));
+    const pending = ordered.filter((record) => pendingPhases.has(record.phase));
+    const terminal = ordered.filter((record) => !pendingPhases.has(record.phase));
     // A pending receipt may resolve after the terminal capacity has filled.
     // Retain it rather than dropping a completed external effect; admission of
     // new effects is still bounded in #execute.
-    if (pending.length > this.#maxPending) {
+    if (pending.filter(({ action }) => !this.#isRetained(action)).length > this.#maxPending) {
       throw new Error("durable command receipt journal exceeds its bounded capacity");
     }
     const records = [...pending, ...terminal];
@@ -286,7 +298,8 @@ export class DurableCommandReceipts {
 
   async forget(id) {
     return this.#withLock(async () => {
-      if (!this.#records.delete(String(id ?? "").trim())) return false;
+      const key = String(id ?? "").trim();
+      if (this.#isRetained(this.#records.get(key)?.action) || !this.#records.delete(key)) return false;
       await this.#persist();
       return true;
     });
@@ -297,8 +310,8 @@ export class DurableCommandReceipts {
     if (!value) return 0;
     return this.#withLock(async () => {
       let removed = 0;
-      for (const id of this.#records.keys()) {
-        if (!id.startsWith(value)) continue;
+      for (const [id, record] of this.#records) {
+        if (!id.startsWith(value) || this.#isRetained(record.action)) continue;
         this.#records.delete(id);
         removed += 1;
       }
@@ -307,8 +320,42 @@ export class DurableCommandReceipts {
     });
   }
 
+  #isRetained(action) {
+    return this.#retainedAction !== null && action === this.#retainedAction.action;
+  }
+
+  #requireCapacity(retained, now) {
+    if (retained) {
+      const policy = this.#retainedAction;
+      let count = 0;
+      for (const [id, item] of this.#records) {
+        if (!this.#isRetained(item.action)) continue;
+        if (item.updatedAtMs < now - policy.retentionMs && (!pendingPhases.has(item.phase)
+          || canRetireInterruptedReceipt(item, policy, now, this.#isProcessAlive))) {
+          this.#records.delete(id);
+        } else {
+          count += 1;
+        }
+      }
+      if (count >= policy.maxItems) throw new Error("durable retained receipt capacity is exhausted");
+      return;
+    }
+    const ordinary = [...this.#records.values()].filter((item) => !this.#isRetained(item.action));
+    const pendingCount = ordinary.filter((item) => pendingPhases.has(item.phase)).length;
+    if (pendingCount >= this.#maxPending) {
+      throw new Error("durable command receipt capacity is exhausted by unresolved effects");
+    }
+    if (ordinary.length - pendingCount >= this.#maxItems) {
+      throw new Error("durable command receipt capacity is exhausted by unacknowledged results");
+    }
+  }
+
   async #execute({ commandId, requestFingerprint, action, effect, reconcile }, deadline, traceContext) {
     const decision = await this.#withLock(async () => {
+      const now = Date.now();
+      const retained = this.#isRetained(action);
+      const expiredResult = retained ? this.#retainedAction.expiredResult(commandId, now) : null;
+      if (expiredResult) return { kind: "result", result: expiredResult };
       let record = this.#records.get(commandId);
       if (record && record.fingerprint !== requestFingerprint) {
         throw new Error("durable command receipt fingerprint conflict");
@@ -323,28 +370,19 @@ export class DurableCommandReceipts {
           : { kind: "reconcile", record: { ...record } };
       }
       if (!record) {
-        const pendingCount = [...this.#records.values()]
-          .filter((item) => ["prepared", "effect-started"].includes(item.phase)).length;
-        if (pendingCount >= this.#maxPending) {
-          throw new Error("durable command receipt capacity is exhausted by unresolved effects");
-        }
-        const terminalCount = [...this.#records.values()]
-          .filter((item) => !["prepared", "effect-started"].includes(item.phase)).length;
-        if (terminalCount >= this.#maxItems) {
-          throw new Error("durable command receipt capacity is exhausted by unacknowledged results");
-        }
+        this.#requireCapacity(retained, now);
         record = {
           id: commandId,
           fingerprint: requestFingerprint,
           action: String(action ?? ""),
           phase: "prepared",
-          createdAtMs: Date.now(),
-          updatedAtMs: Date.now(),
+          createdAtMs: now,
+          updatedAtMs: now,
         };
         this.#records.set(commandId, record);
       }
       record.phase = "effect-started";
-      record.updatedAtMs = Date.now();
+      record.updatedAtMs = now;
       record.effectStartedAtMs = record.updatedAtMs;
       record.effectOwner = { token: randomUUID(), pid: process.pid };
       await this.#persist();

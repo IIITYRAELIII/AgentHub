@@ -2,6 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { stat } from "node:fs/promises";
 import { plainCodexAdmissionPath, readCodexArchiveAdmission } from "./codex-rollout-archive-admission.mjs";
 import { readCodexTracePage } from "./codex-trace-page.mjs";
+import { readCodexAnnotationSource } from "./codex-annotation-source.mjs";
 import { readCodexVisualization } from "./codex-visualization.mjs";
 import { recoverCodexRolloutSubagentsOnCurrentThread } from "./codex-rollout-subagent-recovery.mjs";
 
@@ -16,6 +17,7 @@ async function execute(message, scan, traceMetrics) {
   if (message.operation === "recover-subagents") {
     return recoverCodexRolloutSubagentsOnCurrentThread(message.rolloutPath, message.candidates);
   }
+  if (message.operation === "annotation-source") return readCodexAnnotationSource(message.rolloutPath, message.options);
   if (message.operation === "read") {
     if (!workerData?.admission) return readCodexRolloutActivityOnCurrentThread(message.rolloutPath, message.options);
     const rolloutPath = plainCodexAdmissionPath(message.rolloutPath);

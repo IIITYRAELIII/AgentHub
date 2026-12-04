@@ -926,16 +926,11 @@ test("desktop Stream settings are theme-independent and keep stable geometry", a
     compactStreamActivityValue,
     resolveStableStreamCardWidth,
     streamCardSettingsAvailable,
-    streamCardSettingsWrapperNeedsReplacement,
   } = await streamTabsApi();
   assert.equal(streamCardSettingsAvailable({ isWide: true, surface: "desktop" }), true);
   assert.equal(streamCardSettingsAvailable({ isWide: true, surface: "vscode" }), true);
   assert.equal(streamCardSettingsAvailable({ isWide: true, surface: "mobile" }), false);
   assert.equal(streamCardSettingsAvailable({ isWide: false, surface: "desktop" }), false);
-  const currentWrapper = {};
-  assert.equal(streamCardSettingsWrapperNeedsReplacement(currentWrapper, currentWrapper), false);
-  assert.equal(streamCardSettingsWrapperNeedsReplacement(currentWrapper, {}), true);
-  assert.equal(streamCardSettingsWrapperNeedsReplacement(currentWrapper, null), true);
   assert.equal(STREAM_CARD_MIN_WIDTH, 90);
   assert.equal(STREAM_CARD_MAX_WIDTH, 450);
   assert.equal(compactStreamActivityValue("3 мин 26 с"), "3 мин");
@@ -1021,14 +1016,9 @@ test("quick messages preserve structured mappings and scope order", async () => 
     },
   );
 });
-test("desktop Stream settings replace duplicate toolbar controls and keep titles left-aligned", async () => {
-  const app = await readFile(new URL("../../assets/web-app/app.js", import.meta.url), "utf8");
-  const controller = await readFile(new URL("../../assets/web-app/stream-tabs-controller.js", import.meta.url), "utf8");
+test("desktop Stream titles remain left-aligned", async () => {
   const dialogStyles = await readFile(new URL("../../assets/web-app/dialog-area.css", import.meta.url), "utf8");
 
-  assert.match(app, /hidden: window\.AgentHubStreamTabs\.streamCardSettingsAvailable/u);
-  assert.match(controller, /orderToggle\.hidden = true;/u);
-  assert.match(dialogStyles, /\.stream-order-toggle\[hidden\] \{[\s\S]*display: none !important;/u);
   assert.doesNotMatch(dialogStyles, /\.toolbar \.view-settings \{[\s\S]*display: none !important;/u);
   assert.match(dialogStyles, /\.stream-tabs-track \.stream-tab-title \{[\s\S]*text-align: left !important;/u);
   assert.match(
@@ -1578,7 +1568,10 @@ async function openPopulatedStreamSettings(page) {
       running: false, unread: true, selected: true, streamSettings: {},
     }]);
   });
-  await page.locator("[data-stream-card-settings-toggle]").click();
+  if (await page.locator('[data-mobile-dialogs-tab="more"]').isVisible()) {
+    await page.locator('[data-mobile-dialogs-tab="more"]').click();
+    await page.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+  } else await page.locator('[data-panel-open="settings"]').click();
 }
 
 test("stream effect buttons apply one mode and restore it after reload", async () => {
@@ -1588,7 +1581,7 @@ test("stream effect buttons apply one mode and restore it after reload", async (
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     await openStreamTabsDomFixture(page);
     await openPopulatedStreamSettings(page);
-    const menu = page.getByRole("dialog", { name: "Настройки потоков" });
+    const menu = page.getByRole("dialog", { name: "Настройки", exact: true });
     const effect = menu.getByRole("group", { name: "Эффект активности и готового ответа потока" });
     const still = effect.getByRole("button", { name: "Статичный", exact: true });
     const dynamic = effect.getByRole("button", { name: "Динамичный", exact: true });
@@ -1598,11 +1591,25 @@ test("stream effect buttons apply one mode and restore it after reload", async (
       assert.equal(await dynamic.getAttribute("aria-pressed"), String(mode === "dynamic"));
     };
     await assertMode("dynamic");
+    await menu.getByText("Верхняя панель", { exact: true }).click();
     const order = menu.getByRole("group", { name: "Порядок потоков" });
     const fixed = await order.getByRole("button", { name: "Фикс" }).boundingBox();
     const dynamicBox = await dynamic.boundingBox();
     assert.ok(Math.abs(dynamicBox.x - fixed.x) <= 1);
     assert.ok(Math.abs(dynamicBox.width - fixed.width) <= 1);
+    await page.evaluate(() => {
+      const stored = { streamOrderMode: "manual", streamCardWidthMode: "fixed", streamCardFixedWidth: 139,
+        streamCardGapEnabled: true, activityRecentMinutes: 420 };
+      window.AgentHub.setSelection(stored);
+      window.AgentHub.setSelection({ pinnedWorkspaceStreams: { "rail-workspace": ["rail-stream"] } });
+    });
+    const slider = menu.getByRole("slider", { name: "Ширина карточек потоков" });
+    await slider.waitFor();
+    assert.equal(await slider.inputValue(), "139");
+    assert.equal(await menu.getByRole("switch", { name: "Отступ между карточками потоков" }).isChecked(), true);
+    assert.equal(await order.getByRole("button", { name: "Фикс" }).getAttribute("aria-pressed"), "true");
+    await order.getByRole("button", { name: "Авто" }).click();
+    assert.equal(await page.locator("[data-stream-tabs]").getAttribute("data-order-mode"), "activity");
     const screenshotDir = process.env.HUB157_QA_SCREENSHOT_DIR;
     if (screenshotDir) await menu.screenshot({ path: path.join(screenshotDir, "effect-dynamic.png") });
     await still.click();
@@ -1622,38 +1629,58 @@ test("right panel visibility defaults on and its header switch preserves hidden 
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);
   try {
-    for (const width of [1440, 1024]) {
-      const page = await browser.newPage({ viewport: { width, height: 1000 } });
+    for (const width of [1440, 390]) {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
       await openStreamTabsDomFixture(page);
       await openPopulatedStreamSettings(page);
-      const group = page.getByRole("region", { name: "Правая панель", exact: true });
+      const panel = page.getByRole("dialog", { name: "Настройки", exact: true });
+      const disclosure = panel.getByText("Правая панель", { exact: true });
+      await disclosure.click();
+      const group = panel.locator("details").filter({ has: page.getByText("Правая панель", { exact: true }) });
       const toggle = group.getByRole("switch", { name: "Отображать правую панель", exact: true });
       const options = group.locator("[data-activity-rail-settings]");
       const recent = group.getByRole("spinbutton", { name: "Часы для недавних потоков" });
       const detailed = group.getByRole("switch", { name: "Подробные карточки потоков" });
-      assert.equal(await toggle.getAttribute("aria-checked"), "true");
-      assert.equal(await page.locator("[data-activity-rail]").isVisible(), true);
+      assert.equal(await toggle.isChecked(), true);
+      if (width >= 860) assert.equal(await page.locator("[data-activity-rail]").isVisible(), true);
       assert.equal(await options.isVisible(), true);
-      assert.equal(await page.locator("[data-settings-panel] [data-activity-rail-visibility-toggle]").count(), 0);
-      const headingBox = await group.getByRole("heading", { name: "Правая панель" }).boundingBox();
-      const toggleBox = await toggle.boundingBox();
-      assert.ok(toggleBox.x >= headingBox.x + headingBox.width);
-      assert.ok(Math.abs(toggleBox.y + toggleBox.height / 2 - headingBox.y - headingBox.height / 2) < 4);
-      assert.equal((await toggle.innerText()).trim(), "");
+      assert.equal(await panel.locator("[data-activity-rail-visibility-toggle]").count(), 1);
+      assert.equal(await page.locator("[data-stream-tabs] [data-stream-card-settings-toggle]").count(), 0);
+      assert.deepEqual(await panel.locator(".settings-section-title").allTextContents(),
+        ["Лимиты", "Интерфейс", "Потоки", "Обратная связь"]);
+      assert.equal(await group.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+      const top = panel.getByText("Верхняя панель", { exact: true });
+      await top.click();
+      const widthFixed = panel.getByRole("group", { name: "Режим ширины карточек потоков" })
+        .getByRole("button", { name: "Фикс" });
+      const slider = panel.getByRole("slider", { name: "Ширина карточек потоков" });
+      assert.equal(await slider.isVisible(), false);
+      await widthFixed.click();
+      await slider.fill("139");
+      assert.equal(await slider.inputValue(), "139");
+      const separate = group.getByRole("switch", { name: "Переносить задачи в отдельную колонку" });
+      const always = group.getByRole("switch", { name: "Задачи всегда в отдельной колонке" });
+      if (!(await separate.isChecked())) await separate.locator("..").click();
+      assert.equal(await always.isVisible(), true);
+      await always.press("Space");
+      await separate.press("Space");
+      assert.equal(await always.isVisible(), false);
+      await separate.press("Space");
+      assert.equal(await always.isChecked(), true);
       await recent.fill("7");
       await recent.press("Tab");
-      await detailed.click();
-      assert.equal(await detailed.getAttribute("aria-checked"), "true");
+      await detailed.locator("..").click();
+      assert.equal(await detailed.isChecked(), true);
       const screenshotDirectory = String(process.env.HUB157_QA_SCREENSHOT_DIR ?? "").trim();
       if (screenshotDirectory) {
         await group.screenshot({
           path: path.join(screenshotDirectory, `right-panel-on-${width}.png`),
         });
       }
-      await toggle.click();
-      assert.equal(await toggle.getAttribute("aria-checked"), "false");
+      await toggle.locator("..").click();
+      assert.equal(await toggle.isChecked(), false);
       assert.equal(await options.isVisible(), false);
       assert.equal(await page.locator("[data-activity-rail]").isVisible(), false);
       assert.equal(await toggle.isVisible(), true);
@@ -1662,22 +1689,24 @@ test("right panel visibility defaults on and its header switch preserves hidden 
           path: path.join(screenshotDirectory, `right-panel-off-${width}.png`),
         });
       }
-      await toggle.click();
+      await toggle.locator("..").click();
       assert.equal(await recent.inputValue(), "7");
-      assert.equal(await detailed.getAttribute("aria-checked"), "true");
-      await toggle.click();
+      assert.equal(await detailed.isChecked(), true);
+      await toggle.locator("..").click();
       await page.reload();
       await page.waitForFunction(() => typeof window.AgentHub === "object");
       await openPopulatedStreamSettings(page);
-      assert.equal(await toggle.getAttribute("aria-checked"), "false");
+      await disclosure.click();
+      assert.equal(await toggle.isChecked(), false);
       assert.equal(await options.isVisible(), false);
       assert.equal(await page.locator("[data-activity-rail]").isVisible(), false);
       await toggle.focus();
       await toggle.press("Space");
-      assert.equal(await toggle.getAttribute("aria-checked"), "true");
+      assert.equal(await toggle.isChecked(), true);
       assert.equal(await options.isVisible(), true);
-      assert.equal(await detailed.getAttribute("aria-checked"), "true");
-      assert.equal(await page.locator("[data-activity-rail]").isVisible(), true);
+      assert.equal(await detailed.isChecked(), true);
+      assert.equal(await always.isChecked(), true);
+      if (width >= 860) assert.equal(await page.locator("[data-activity-rail]").isVisible(), true);
       assert.deepEqual(errors, []);
       await page.close();
     }

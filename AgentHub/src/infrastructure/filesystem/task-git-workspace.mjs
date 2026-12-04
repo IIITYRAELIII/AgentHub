@@ -22,8 +22,8 @@ import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
-import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture } from "./native-release-merge.mjs";
-import { readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
+import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture, readRepeatedNativeTest } from "./native-release-merge.mjs";
+import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
 import { sharedReleaseLayout } from "./release-worktree.mjs";
 import { manualDeliveryReferenceSourceBinding } from "../../domain/task-checklist.mjs";
@@ -59,7 +59,9 @@ import {
 } from "../process/system-boot-identity.mjs";
 import {
   discardOwnedWindowsTaskProcessProof, fenceOwnedWindowsTaskLaunch, ownsWindowsTaskLaunchPermit,
+  NAMED_WINDOWS_TASK_JOB, ownsNamedWindowsTaskRetirement, retireNamedWindowsTaskJob,
   ownsWindowsTaskProcessProof, prepareOwnedWindowsTaskProcess, readOwnedWindowsTaskProcessProof, requestOwnedWindowsTaskProcessStop,
+  stopLegacyWindowsTaskJob,
 } from "../process/windows-task-process-owner.mjs";
 import { publicationStateRepositories, readPublicationState } from "../persistence/publication-state.mjs";
 import { verifyManualDevResolutionReview } from "../persistence/manual-dev-resolution-review.mjs";
@@ -67,6 +69,7 @@ import { parseGitHubRemote, sourceOnlyGitPublication } from "../persistence/gith
 import { readNativePublishedSelectedComposition, readOwnGitPublicationOrigin, readPublishedReleaseServiceGeneration, readAbandonedReleaseServiceGeneration, assertHistoricalReleaseInactive } from "../persistence/task-publication-history.mjs";
 import {
   normalizedTaskId,
+  repositoryGitGuardOwner,
   TASK_BRANCH_PREFIX,
   TaskGitHistoryRejectedError,
   taskBranchName,
@@ -93,6 +96,15 @@ const CLAIM_REPOSITORY_GUARD_NO_EFFECT_VERSION = "task-git-repository-guard-unde
 const commandGuardOwnership = Symbol("commandGuardOwnership");
 const nativeRepositoryGuards = new WeakSet();
 const CLAIM_REPOSITORY_GUARD_ERROR_PREFIX = "Task Git repository blocked: unresolved process-tree guard requires operator proof";
+const nativeGuardId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
+
+function nativeGuardRecoveryProofMatches(guard, proof) {
+  const { guardId } = guard;
+  if (proof?.kind === "windows-owned-job-retired") return ownsWindowsTaskProcessProof(guardId, proof.completion);
+  if (proof?.kind === "windows-owned-job-fenced-before-execution") return ownsWindowsTaskLaunchPermit(guardId, proof.permit);
+  return proof?.kind === "windows-owned-job-retired-without-result" && guard.jobProtocol === NAMED_WINDOWS_TASK_JOB
+    && ownsNamedWindowsTaskRetirement(guardId, proof.retirement);
+}
 
 async function writeSelectedRecord(pathname, value) {
   const temporary = `${pathname}.tmp-${randomUUID()}`;
@@ -1463,7 +1475,7 @@ export class TaskGitWorkspaceService {
     );
     await measureTaskOperationAwait("process-guard-mkdir-await",
       () => mkdir(path.dirname(file), { recursive: true }));
-    const nativeJob = native ? this.#nativeProcessJob(taskId, guardId) : null;
+    const nativeJob = native ? { ...this.#nativeProcessJob(taskId, guardId), protocol: NAMED_WINDOWS_TASK_JOB } : null;
     if (nativeJob) {
       await mkdir(path.dirname(nativeJob.recordBase), { recursive: true });
       await writeSelectedRecord(nativeJob.recordBase + ".permit", { version: 1, guardId });
@@ -1471,7 +1483,8 @@ export class TaskGitWorkspaceService {
     const execution = taskOperationExecution() ?? taskOperationTimingIdentity();
     const record = {
       version: nativeJob ? 2 : 1,
-      ...(nativeJob ? { operationId: execution?.operationId ?? null, operationTaskId: execution?.taskId || null } : {}),
+      ...(nativeJob ? { operationId: execution?.operationId ?? null, operationTaskId: execution?.taskId || null,
+        jobProtocol: nativeJob.protocol } : {}),
       taskId: normalizedTaskId(taskId),
       guardId,
       ownerId: String(lease.ownerId ?? "unknown"),
@@ -1797,7 +1810,7 @@ export class TaskGitWorkspaceService {
     };
   }
 
-  async #withDevLock(repoRoot, outerLease, operation, { timeoutMs } = {}) {
+  async #withDevLock(repoRoot, outerLease, operation, { timeoutMs, localWaitTimeoutMs } = {}) {
     const repoKey = taskRepositoryKey(repoRoot);
     if (outerLease?.repositoryLockKeys?.has?.(repoKey)) {
       await outerLease.assertOwned();
@@ -1810,7 +1823,7 @@ export class TaskGitWorkspaceService {
         : this.#guardedLease(`repository-${repoKey}`, devLease);
       if (!outerLease) lease.repositoryLockKeys = new Set([repoKey]);
       return operation(lease);
-    }, { timeoutMs, signal: taskOperationExecution()?.signal });
+    }, { timeoutMs, localWaitTimeoutMs, signal: taskOperationExecution()?.signal });
   }
 
   async assertNoProcessTreeGuardOwned(taskId, { lease } = {}) {
@@ -1895,12 +1908,48 @@ export class TaskGitWorkspaceService {
     return { guardId, recordBase: this.#processRecoveryFile(taskId, "native-" + guardId) };
   }
 
+  async #cancelledNativeRecoveryReceipts(taskId, operationId) {
+    const root = path.join(this.dataDir, "task-process-tree-recoveries");
+    const entries = await readdir(root, { withFileTypes: true })
+      .catch(error => { if (error.code === "ENOENT") return []; throw error; });
+    const receipts = [];
+    for (const entry of entries) {
+      const scope = entry.name;
+      if (!entry.isDirectory() || (scope !== taskId && !scope.startsWith("repository-"))) continue;
+      const dir = path.join(root, scope);
+      const files = await readdir(dir, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      for (const file of files) {
+        if (!file.isFile() || !/^[a-f0-9]{64}\.json$/u.test(file.name)) continue;
+        const receipt = await readFile(path.join(dir, file.name), "utf8").then(JSON.parse).catch(error => {
+          if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
+          throw error;
+        });
+        const guard = receipt?.guard;
+        if (receipt?.version !== 2 || guard?.version !== 2 || guard.operationId !== operationId
+          || (scope === taskId ? (guard.operationTaskId ?? taskId) !== taskId : guard.operationTaskId !== taskId)) continue;
+        if (guard.taskId !== scope || receipt.taskId !== scope || guard.guardId !== receipt.guardId
+          || typeof guard.guardId !== "string" || !nativeGuardId.test(guard.guardId)
+          || typeof guard.repositoryRoot !== "string" || !path.isAbsolute(guard.repositoryRoot)
+          || !samePath(guard.repositoryRoot, receipt.repositoryRoot)
+          || (scope !== taskId && !repositoryGitGuardOwner(scope, guard.repositoryRoot))
+          || file.name !== path.basename(this.#processRecoveryFile(scope, guard.guardId))
+          || !nativeGuardRecoveryProofMatches(guard, receipt.proof)) {
+          throw new Error("Task Git process-tree recovery evidence identity changed");
+        }
+        receipts.push({ recovered: true, reused: true, guard, proof: receipt.proof });
+      }
+    }
+    return receipts;
+  }
+
   async recoverCancelledProcessTreeGuardsOwned(taskId, { operationId, lease } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const directories = await readdir(path.join(this.dataDir, "task-process-tree-guards"), { withFileTypes: true })
       .catch(error => { if (error.code === "ENOENT") return []; throw error; });
     const id = normalizedTaskId(taskId);
-    const receipts = [];
     for (const directory of directories.filter(entry => entry.isDirectory())) {
       for (const file of await this.#processGuards(directory.name)) {
         const guard = await readFile(file, "utf8").then(JSON.parse).catch(error => {
@@ -1909,12 +1958,14 @@ export class TaskGitWorkspaceService {
         });
         if (guard?.version !== 2 || guard.operationId !== operationId || !guard.repositoryRoot
           || (directory.name !== id && guard.operationTaskId !== id)) continue;
-        receipts.push(await this.recoverProcessTreeGuard(taskId, {
+        await this.recoverProcessTreeGuard(taskId, {
           repositoryRoot: guard.repositoryRoot, guardId: guard.guardId, operationId,
           guardOwner: directory.name, lease,
-        }));
+        });
       }
     }
+    const receipts = await this.#cancelledNativeRecoveryReceipts(id, operationId);
+    await lease.assertOwned();
     return receipts;
   }
 
@@ -1940,34 +1991,56 @@ export class TaskGitWorkspaceService {
 
   async recoverProcessTreeGuard(taskId, {
     repositoryRoot: root, guardId, proof, operationId = null, guardOwner = normalizedTaskId(taskId), lease = null,
+    selection = null,
   } = {}) {
+    const repositoryOnly = taskId === null;
+    if (repositoryOnly && (!path.isAbsolute(root ?? "") || !/^[a-f0-9]{64}$/u.test(selection ?? ""))) {
+      throw new Error("Git recovery requires the exact repository and selected guard");
+    }
     const repositoryRoot = canonicalPath(root);
-    const scopeNeedsOperation = guardOwner !== normalizedTaskId(taskId);
-    if (scopeNeedsOperation && !operationId) throw new Error("Task Git recovery requires exact original operation");
-    const withScope = (devLease, operation) => {
-      if (!scopeNeedsOperation || guardOwner === "repository-" + taskRepositoryKey(repositoryRoot)) return operation(devLease);
-      const nativeRepository = /^repository-native-([a-f0-9]+)$/u.exec(guardOwner);
-      const scopeLock = guardOwner === "repository-native-object-store-sha1" ? path.join(this.dataDir, "native-git-objects")
-        : nativeRepository ? path.join(this.dataDir, "locks", "native-repository-" + nativeRepository[1]) : null;
-      if (!scopeLock) throw new Error("Task Git recovery has no exact guarded scope owner");
-      return withInterprocessLocks([scopeLock], owner => operation(combinedLease(devLease, owner)));
-    };
-    const recover = async (ownedLease) => this.#withDevLock(repositoryRoot, ownedLease, devLease =>
-      withScope(devLease, async (combined) => {
+    const task = repositoryOnly ? null : normalizedTaskId(taskId);
+    const shared = guardOwner !== task;
+    if (shared && !repositoryOnly && !operationId) throw new Error("Task Git recovery requires exact original operation");
+    const sharedOwner = shared ? repositoryGitGuardOwner(guardOwner, repositoryRoot) : null;
+    if (shared && !sharedOwner) throw new Error("Task Git recovery has no exact guarded scope owner");
+    const dev = sharedOwner?.startsWith("task-git-dev-");
+    const scopeLock = shared && !dev ? path.join(this.dataDir,
+      sharedOwner === "native-git-objects" ? "" : "locks", sharedOwner) : null;
+    const recoverUnderOwner = async (combined) => {
       await combined.assertOwned();
       const file = path.join(
         this.#processGuardDirectory(guardOwner),
         `${taskRepositoryKey(repositoryRoot)}.json`,
       );
       const recoveryFile = this.#processRecoveryFile(guardOwner, guardId);
-      const guard = await readFile(file, "utf8").then(JSON.parse, (error) => {
+      if (repositoryOnly) {
+        await assertPlainIsolationPath(path.dirname(file));
+        await assertPlainIsolationPath(path.dirname(recoveryFile));
+        const info = await lstat(file).catch(error => {
+          if (error?.code === "ENOENT") return null;
+          throw error;
+        });
+        if (info && (!info.isFile() || info.isSymbolicLink())) throw new Error("Selected Git guard is not a regular file");
+      }
+      const guardBytes = await readFile(file).catch(error => {
         if (error?.code === "ENOENT") return null;
         throw error;
       });
+      const changed = repositoryOnly && guardBytes && createHash("sha256").update(guardBytes).digest("hex") !== selection;
+      const guard = guardBytes && !changed ? JSON.parse(guardBytes) : null;
       const priorRecovery = await readFile(recoveryFile, "utf8").then(JSON.parse, (error) => {
         if (error?.code === "ENOENT") return null;
         throw error;
       });
+      const guardIdentity = value => value?.taskId === guardOwner
+        && samePath(value.repositoryRoot, repositoryRoot)
+        && (!shared || (value.operationTaskId ?? null) === task)
+        && typeof guardId === "string" && nativeGuardId.test(guardId)
+        && value.guardId === guardId && (repositoryOnly
+          ? (value.operationId ?? null) === operationId : !operationId || value.operationId === operationId);
+      const nativeGuardIdentity = value => value?.version === 2 && guardIdentity(value);
+      const repositoryGuardIdentity = value => (value?.version === 2 || (value?.version === 1 && operationId === null))
+        && guardIdentity(value);
       const exactPriorRecovery = () => {
         const guardCreatedAtMs = Date.parse(String(priorRecovery?.proof?.guardCreatedAt ?? ""));
         const storedGuardCreatedAtMs = Date.parse(String(priorRecovery?.guard?.createdAt ?? ""));
@@ -1980,7 +2053,8 @@ export class TaskGitWorkspaceService {
         );
         return priorRecovery?.version === 1
           && priorRecovery.guardId === String(guardId ?? "").trim()
-          && priorRecovery.taskId === normalizedTaskId(taskId)
+          && priorRecovery.taskId === (repositoryOnly ? guardOwner : task)
+          && (!repositoryOnly || (priorRecovery.selection === selection && repositoryGuardIdentity(priorRecovery.guard)))
           && samePath(priorRecovery.repositoryRoot, repositoryRoot)
           && exactGuard
           && priorRecovery.proof?.kind === "system-restart-after-guard"
@@ -2002,29 +2076,23 @@ export class TaskGitWorkspaceService {
           guard: recovery.guard,
           proof: recovery.proof,
       });
-      const nativeGuardIdentity = (value) => value?.version === 2
-        && value.taskId === guardOwner && samePath(value.repositoryRoot, repositoryRoot)
-        && (!scopeNeedsOperation || value.operationTaskId === normalizedTaskId(taskId))
-        && typeof guardId === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(guardId)
-        && value.guardId === guardId && (!operationId || value.operationId === operationId);
       const exactNativeRecovery = priorRecovery?.version === 2
         && nativeGuardIdentity(priorRecovery.guard)
+        && (!repositoryOnly || priorRecovery.selection === selection)
         && (!guard || JSON.stringify(guard) === JSON.stringify(priorRecovery.guard))
         && priorRecovery.taskId === guardOwner && priorRecovery.guardId === guardId
         && samePath(priorRecovery.repositoryRoot, repositoryRoot)
-        && (priorRecovery.proof?.kind === "windows-owned-job-retired"
-          ? ownsWindowsTaskProcessProof(guardId, priorRecovery.proof.completion)
-          : priorRecovery.proof?.kind === "windows-owned-job-fenced-before-execution"
-            && ownsWindowsTaskLaunchPermit(guardId, priorRecovery.proof.permit));
+        && nativeGuardRecoveryProofMatches(priorRecovery.guard, priorRecovery.proof);
       if (!guard) {
         if (!exactPriorRecovery() && !exactNativeRecovery) {
+          if (changed) throw new Error("Git recovery selection changed");
           throw new Error("Task Git process-tree recovery evidence does not match the recovery request");
         }
         return finish(priorRecovery, true);
       }
       if (
         !guard?.guardId
-        || (guard.version === 2 && !nativeGuardIdentity(guard))
+        || (repositoryOnly ? !repositoryGuardIdentity(guard) : guard.version === 2 && !nativeGuardIdentity(guard))
         || guard.guardId !== String(guardId ?? "").trim()
         || guard.taskId !== guardOwner
         || !samePath(guard.repositoryRoot, repositoryRoot)
@@ -2037,56 +2105,75 @@ export class TaskGitWorkspaceService {
         }
         await combined.assertOwned();
         await this.removeProcessGuard(file);
+        if (exactNativeRecovery) await discardOwnedWindowsTaskProcessProof(this.#nativeProcessJob(guardOwner, guardId));
         return finish(priorRecovery, true);
       }
-      if (nativeGuardIdentity(guard) && proof?.kind !== "system-restart-after-guard") {
-        const job = this.#nativeProcessJob(guardOwner, guardId);
-        const completion = await readOwnedWindowsTaskProcessProof(job);
+      const pendingRetirement = cause => Object.assign(new Error(
+        "Task Git guard retained: exact Windows Job retirement evidence is missing or incomplete", { cause }), {
+        code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING",
+      });
+      if (nativeGuardIdentity(guard) && (repositoryOnly || proof?.kind !== "system-restart-after-guard")) {
+        const job = { ...this.#nativeProcessJob(guardOwner, guardId), protocol: guard.jobProtocol };
+        let completion = await readOwnedWindowsTaskProcessProof(job);
         await combined.assertOwned();
         const permit = completion ? null : await fenceOwnedWindowsTaskLaunch(job);
-        if (!completion && !permit) throw Object.assign(new Error(
-          "Task Git guard retained: exact Windows Job retirement evidence is missing or incomplete"), {
-          code: "TASK_GIT_WINDOWS_JOB_RETIREMENT_PENDING",
-        });
-        const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
-          proof: { ...(completion ? { kind: "windows-owned-job-retired", completion }
-            : { kind: "windows-owned-job-fenced-before-execution", permit }), verifiedAt: new Date().toISOString() } };
-        await combined.assertOwned();
-        await writeSelectedRecord(recoveryFile, recovery);
-        await combined.assertOwned();
-        await this.removeProcessGuard(file);
-        await discardOwnedWindowsTaskProcessProof(job);
-        return finish(recovery, false);
+        if (!completion && !permit) completion = await stopLegacyWindowsTaskJob(job, () => combined.assertOwned());
+        const retirement = completion || permit ? null : await retireNamedWindowsTaskJob(job);
+        if (completion || permit || retirement) {
+          const recovery = { version: 2, taskId: guard.taskId, guardId, repositoryRoot, guard,
+            ...(repositoryOnly ? { selection } : {}),
+            proof: { ...(completion ? { kind: "windows-owned-job-retired", completion }
+              : permit ? { kind: "windows-owned-job-fenced-before-execution", permit }
+                : { kind: "windows-owned-job-retired-without-result", retirement }), verifiedAt: new Date().toISOString() } };
+          await combined.assertOwned();
+          await writeSelectedRecord(recoveryFile, recovery);
+          await combined.assertOwned();
+          await this.removeProcessGuard(file);
+          await discardOwnedWindowsTaskProcessProof(job);
+          return finish(recovery, false);
+        }
+        if (!repositoryOnly || guard.jobProtocol != null) throw pendingRetirement();
       }
-      if (proof?.kind !== "system-restart-after-guard" || proof?.confirmed !== true) {
+      if (!repositoryOnly && (proof?.kind !== "system-restart-after-guard" || proof?.confirmed !== true)) {
         throw new Error("Task Git guard recovery requires a trusted system restart after guard creation");
       }
-      const summary = String(proof?.summary ?? "").trim();
+      const summary = repositoryOnly ? "Windows boot postdates the selected repository Git guard"
+        : String(proof?.summary ?? "").trim();
       if (!summary || summary.length > 1_000 || summary.includes("\0")) {
         throw new Error("Task Git guard recovery requires bounded operator evidence");
       }
       const guardCreatedAtMs = Date.parse(String(guard.createdAt ?? ""));
-      const bootIdentity = await this.readSystemBootIdentity();
+      if (repositoryOnly && !Number.isFinite(guardCreatedAtMs)) throw pendingRetirement();
+      let bootIdentity;
+      try {
+        bootIdentity = await this.readSystemBootIdentity();
+      } catch (error) {
+        throw repositoryOnly ? pendingRetirement(error) : error;
+      }
       const bootTimeMs = Date.parse(String(bootIdentity?.bootTime ?? ""));
       if (!Number.isFinite(guardCreatedAtMs) || !Number.isFinite(bootTimeMs) || bootTimeMs <= guardCreatedAtMs) {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: system boot does not postdate the guarded process tree");
       }
       if (bootIdentity?.source !== "Win32_OperatingSystem.LastBootUpTime") {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: trusted Windows boot identity is unavailable");
       }
       const executablePath = String(bootIdentity?.executablePath ?? "").trim();
       if (!isTrustedWindowsPowerShellPath(executablePath)) {
+        if (repositoryOnly) throw pendingRetirement();
         throw new Error("Task Git guard recovery rejected: trusted Windows boot executable identity is unavailable");
       }
       await combined.assertOwned();
       const recovery = {
         version: 1,
-        taskId: normalizedTaskId(taskId),
+        taskId: repositoryOnly ? guardOwner : task,
         guardId: guard.guardId,
         repositoryRoot,
         guard,
+        ...(repositoryOnly ? { selection } : {}),
         proof: {
-          kind: proof.kind,
+          kind: "system-restart-after-guard",
           source: bootIdentity.source,
           executablePath,
           summary,
@@ -2096,23 +2183,19 @@ export class TaskGitWorkspaceService {
         },
       };
       await mkdir(path.dirname(recoveryFile), { recursive: true });
-      try {
-        await writeFile(recoveryFile, `${JSON.stringify(recovery, null, 2)}\n`, {
-          encoding: "utf8", flag: "wx", mode: 0o600,
-        });
-      } catch (error) {
-        if (error?.code !== "EEXIST") throw error;
-        if (!exactPriorRecovery()) {
-          throw new Error("Task Git process-tree recovery evidence identity changed");
-        }
-        await combined.assertOwned();
-        await this.removeProcessGuard(file);
-        return finish(priorRecovery, true);
-      }
+      await writeSelectedRecord(recoveryFile, recovery);
       await combined.assertOwned();
       await this.removeProcessGuard(file);
       return finish(recovery, false);
-    }));
+    };
+    const lockOptions = repositoryOnly ? { timeoutMs: 0, localWaitTimeoutMs: 0 } : {};
+    const withScope = (outer) => scopeLock ? withInterprocessLocks([scopeLock], owner =>
+      recoverUnderOwner(outer ? combinedLease(outer, owner) : owner), lockOptions)
+      : recoverUnderOwner(outer);
+    if (repositoryOnly) {
+      return dev ? this.#withDevLock(repositoryRoot, null, withScope, lockOptions) : withScope(null);
+    }
+    const recover = (ownedLease) => this.#withDevLock(repositoryRoot, ownedLease, withScope);
     return lease
       ? recover(lease)
       : this.withTaskRecoveryLock(taskId, recover);
@@ -3114,17 +3197,17 @@ export class TaskGitWorkspaceService {
 
   async synchronizeMainIntoDev({ projectRoot, publishedRevision = null,
     publishedSync = null, validatePublishedSync = null, manualSync = null, agreedMainSync = null,
-    nativeResolutionReview = null } = {}) {
+    nativeResolutionReview = null, completedCheckpoint = null } = {}) {
     const expectedMainCommit = agreedMainSync
       ? exactCommitId(agreedMainSync.expectedMainCommit, "agreed local main revision")
       : exactCommitId(publishedRevision, "published revision");
     if (agreedMainSync && (publishedRevision || publishedSync || validatePublishedSync || manualSync || nativeResolutionReview)) {
       throw new Error("Agreed local main synchronization cannot use delivery authority");
     }
+    if (completedCheckpoint && !agreedMainSync) throw new Error("Completed checkpoint requires its original agreed main synchronization");
     const repoRoot = await repositoryRoot(projectRoot);
     if (nativeResolutionReview && !manualSync) throw Error("Native compatibility review requires its original manual sync");
     const synchronize = releaseLease => this.#withClearDevLock(repoRoot, null, async (lease) => {
-      const currentLocalMain = await localMainCommit(repoRoot);
       if (agreedMainSync) {
         const { operationId, workspaceId } = agreedMainSync;
         const previousMainCommit = exactCommitId(agreedMainSync.previousMainCommit, "previous local main revision");
@@ -3135,10 +3218,14 @@ export class TaskGitWorkspaceService {
         if (previousMainCommit === expectedMainCommit) {
           throw new Error("Agreed local main synchronization requires the exact new main");
         }
+        if (completedCheckpoint) {
+          return this.#readCompletedAgreedMainCheckpoint({ repoRoot, agreedMainSync, completedCheckpoint, lease, releaseLease });
+        }
         await this.#runOwned(["merge-base", "--is-ancestor", previousMainCommit, expectedMainCommit], { cwd: repoRoot, lease });
         return this.#synchronizePublishedMainOwned({ repoRoot, expectedMainCommit, currentLocalMain: expectedMainCommit,
           publishedSync: agreedMainSync, previousMainCommit, lease });
       }
+      const currentLocalMain = await localMainCommit(repoRoot);
       if (manualSync) {
         if (publishedSync || validatePublishedSync) throw Error("Manual sync authority differs");
         await releaseLease.assertOwned();
@@ -3193,6 +3280,110 @@ export class TaskGitWorkspaceService {
     }, { publishedSyncRecovery: !!(publishedSync || manualSync || agreedMainSync) });
     return manualSync || agreedMainSync ? withInterprocessLocks([path.join(this.dataDir, "locks", `release-git-${taskRepositoryKey(repoRoot)}`)],
       synchronize, { signal: taskOperationExecution()?.signal }) : synchronize(null);
+  }
+
+  async #readCompletedAgreedMainCheckpoint({ repoRoot, agreedMainSync, completedCheckpoint, lease, releaseLease }) {
+    const { operationId, workspaceId, previousMainCommit, expectedMainCommit, expectedDevCommit } = agreedMainSync;
+    const { originalRepositoryRoot, journalSha256 } = completedCheckpoint;
+    const refuse = () => Object.assign(new Error("Completed checkpoint does not match the original main synchronization"), {
+      code: "PUBLISHED_DEV_SYNC_UNKNOWN",
+    });
+    if (!path.isAbsolute(originalRepositoryRoot ?? "") || samePath(originalRepositoryRoot, repoRoot)
+        || !/^[a-f0-9]{64}$/u.test(journalSha256 ?? "")) throw refuse();
+    const policy = "agreed-main-dev-sync-v1";
+    const key = createHash("sha256").update(JSON.stringify([policy, taskRepositoryKey(originalRepositoryRoot), operationId]))
+      .digest("hex").slice(0, 24);
+    const root = path.join(this.dataDir, "task-native-merges", key);
+    const file = path.join(root, "merge.json");
+    const readJournal = async () => {
+      await assertPlainIsolationPath(root);
+      const info = await lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
+      if (!info?.isFile() || info.isSymbolicLink()) throw refuse();
+      const bytes = await readFile(file);
+      if (createHash("sha256").update(bytes).digest("hex") !== journalSha256) throw refuse();
+      return JSON.parse(bytes);
+    };
+    const journal = await readJournal();
+    const { identity } = journal;
+    if (identity?.policy !== policy || identity.operationId !== operationId || identity.workspaceId !== workspaceId
+        || !samePath(identity.repositoryRoot, originalRepositoryRoot) || identity.devBranch !== this.devBranch
+        || identity.previousMainCommit !== previousMainCommit || identity.localMainCommit !== expectedMainCommit
+        || identity.publishedRevision !== expectedMainCommit || identity.devCommit !== expectedDevCommit) throw refuse();
+    const target = completedAgreedMainSyncTarget(journal, identity, this.devBranch);
+    const expectedCommon = path.join(repoRoot, ".git");
+    const inspectGitCustody = async (directory, pointer = null) => {
+      await assertPlainIsolationPath(directory);
+      const top = await lstat(directory, { bigint: true });
+      if (!top.isDirectory() || !top.ino) throw refuse();
+      const fingerprint = createHash("sha256");
+      const observe = (file, info) => {
+        fingerprint.update(JSON.stringify([file, String(info.dev), String(info.ino), String(info.nlink),
+          String(info.birthtimeNs), String(info.ctimeNs), String(info.size)]));
+      };
+      if (pointer) {
+        const info = await lstat(pointer, { bigint: true });
+        if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw refuse();
+        observe(pointer, info);
+      }
+      const visit = async (directory, info) => {
+        observe(directory, info);
+        for (const name of (await readdir(directory)).sort()) {
+          const file = path.join(directory, name);
+          const entry = await lstat(file, { bigint: true });
+          if (entry.isSymbolicLink() || entry.dev !== top.dev || !entry.ino) throw refuse();
+          if (entry.isDirectory()) await visit(file, entry);
+          else {
+            if (!entry.isFile() || entry.nlink !== 1n) throw refuse();
+            observe(file, entry);
+          }
+        }
+      };
+      await visit(directory, top);
+      return { physical: `${top.dev}:${top.ino}`, fingerprint: fingerprint.digest("hex") };
+    };
+    // The top-level common directory alone cannot identify shared refs or packs.
+    await inspectGitCustody(expectedCommon);
+    const devRoot = await worktreeForBranch(repoRoot, this.devBranch);
+    if (!devRoot || !pathInside(this.devWorktreesRoot, devRoot)) throw refuse();
+    const git = (args, options) => this.#runOwned([
+      "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args,
+    ], { ...options, cwd: devRoot, lease, guardRepositoryRoot: repoRoot,
+      env: Object.fromEntries(Object.keys(process.env).filter(key => /^GIT_/iu.test(key)).map(key => [key, undefined])) });
+    const unsafePaths = ["objects/info/alternates", "objects/info/http-alternates", "index.lock",
+      "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer"];
+    const inspect = async () => {
+      await assertPlainIsolationPath(devRoot);
+      const pointer = path.join(devRoot, ".git");
+      const custody = await inspectGitCustody(expectedCommon, pointer);
+      if (!/^.+:\d+:\d+$/u.test(identity.commonDirectory ?? "")
+          || identity.commonDirectory.endsWith(`:${custody.physical}`)) throw refuse();
+      const directories = await git(["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-toplevel",
+        ...unsafePaths.flatMap(name => ["--git-path", name])]);
+      const [common, linked, worktree, ...statePaths] = directories.split(/\r?\n/u);
+      if (statePaths.length !== unsafePaths.length || !samePath(common, expectedCommon)
+          || !samePath(path.dirname(linked), path.join(expectedCommon, "worktrees"))
+          || !samePath(worktree, devRoot)) throw refuse();
+      const states = await Promise.all(statePaths.map(gitPath => lstat(gitPath)
+        .catch(error => { if (error.code !== "ENOENT") throw error; })));
+      if (states.some(Boolean)) throw refuse();
+      const entries = await git(["ls-files", "-v", "-z"]);
+      if (entries.split("\0").some(entry => /^[a-zS] /u.test(entry))) throw refuse();
+      if (await git(["symbolic-ref", "-q", "HEAD"], { acceptableExitCodes: [1] }) !== `refs/heads/${this.devBranch}`
+          || await git(["rev-parse", "HEAD^{commit}"]) !== target.commit
+          || await git(["rev-parse", "refs/heads/main^{commit}"]) !== identity.publishedRevision
+          || await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree
+          || await git(["status", "--porcelain=v1", "--ignore-submodules=none", "--untracked-files=all"])) throw refuse();
+      if ((await inspectGitCustody(expectedCommon, pointer)).fingerprint !== custody.fingerprint) throw refuse();
+      return custody.fingerprint;
+    };
+    const physical = await inspect();
+    await readJournal();
+    if (await inspect() !== physical) throw refuse();
+    await releaseLease.assertOwned();
+    await lease.assertOwned();
+    return { status: "already_synchronized", integrated: true, repositoryRoot: repoRoot, projectRoot: devRoot,
+      branch: this.devBranch, devHeadBefore: identity.devCommit, mainCommit: identity.publishedRevision,
+      headCommit: target.commit, tree: target.tree, nativeRoot: path.join(root, "repository") };
   }
 
   async #synchronizePublishedMainOwned({ repoRoot, mathRoot = repoRoot, expectedMainCommit, currentLocalMain,
@@ -5180,6 +5371,24 @@ export class TaskGitWorkspaceService {
   }
 
   async #nativeHistoryAuthority(snapshot, dev, lease, expected = undefined, savedAbsorption = false, proof = null) {
+    const { repeatedTest: expectedTest, ...baseAuthority } = expected ?? {};
+    const authority = await this.#nativeHistoryBaseAuthority(snapshot, dev, lease,
+      expected === undefined ? undefined : baseAuthority, savedAbsorption, proof);
+    if (!authority.binding.agreedMainBase) {
+      if (expectedTest) throw new Error("Repeated Test requires the original agreed main authority");
+      return authority;
+    }
+    // Older journals had no repeat evidence. Reading one must never add a
+    // promise to its original invocation, even after a later Test succeeds.
+    if (expected !== undefined && !expectedTest) return authority;
+    const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: snapshot.repositoryRoot, lease });
+    const repeatedTest = await readRepeatedNativeTest({ git, dataDir: this.dataDir, snapshot, dev,
+      agreedMainBase: authority.binding.agreedMainBase, expected: expectedTest });
+    if (repeatedTest) authority.binding.repeatedTest = repeatedTest;
+    return authority;
+  }
+
+  async #nativeHistoryBaseAuthority(snapshot, dev, lease, expected, savedAbsorption, proof) {
     const tasks = [{ taskId: snapshot.taskId, baseCommit: snapshot.baseCommit, resultCommit: snapshot.headCommit }];
     const git = (args, options = {}) => this.#runOwned(args, { ...options, cwd: snapshot.repositoryRoot, lease });
     const adoptions = await readNativeUpstreamAdoptions({ git, tasks, repositoryRoot: snapshot.repositoryRoot,

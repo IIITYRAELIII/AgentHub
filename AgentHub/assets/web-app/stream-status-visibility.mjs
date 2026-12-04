@@ -81,6 +81,24 @@ function fitContour(card) {
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
     if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   }
+
+  const compositor = card.querySelector(":scope > .stream-run-compositor");
+  if (!compositor) return;
+  // The CSS ring follows the card border box. A separate painted tile or a
+  // bevel still needs the exact SVG path above.
+  const fitted = document.documentElement.dataset.theme === "nexus"
+    && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
+  if (fitted) {
+    const side = Math.max(frame.width, frame.height);
+    compositor.style.setProperty("--stream-run-left", `${frame.x}px`);
+    compositor.style.setProperty("--stream-run-top", `${frame.y}px`);
+    compositor.style.setProperty("--stream-run-width", `${frame.width}px`);
+    compositor.style.setProperty("--stream-run-height", `${frame.height}px`);
+    compositor.style.setProperty("--stream-run-side", `${side}px`);
+    compositor.style.setProperty("--stream-run-scale-x", frame.width / side);
+    compositor.style.setProperty("--stream-run-scale-y", frame.height / side);
+  }
+  compositor.toggleAttribute("data-fitted", fitted);
 }
 
 function forCards(root, visit) {
@@ -89,13 +107,36 @@ function forCards(root, visit) {
 }
 
 function start() {
+  const visible = new WeakSet();
+  const pending = new Set();
+  let frame = 0;
+  const schedule = card => {
+    if (!card.isConnected || !visible.has(card)) return;
+    pending.add(card);
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      for (const candidate of pending) {
+        if (candidate.isConnected && visible.has(candidate)) fitContour(candidate);
+      }
+      pending.clear();
+    });
+  };
   const size = new ResizeObserver(entries => {
-    for (const { target } of entries) fitContour(target);
+    for (const { target } of entries) schedule(target);
   });
   const visibility = new IntersectionObserver(entries => {
     for (const entry of entries) {
-      if (entry.isIntersecting) delete entry.target.dataset.streamOffscreen;
-      else entry.target.dataset.streamOffscreen = "";
+      const card = entry.target;
+      if (entry.isIntersecting) {
+        delete card.dataset.streamOffscreen;
+        visible.add(card);
+        schedule(card);
+      } else {
+        card.dataset.streamOffscreen = "";
+        visible.delete(card);
+        pending.delete(card);
+      }
     }
   }, { rootMargin: "120px" });
   const observe = card => {
@@ -103,6 +144,8 @@ function start() {
     visibility.observe(card);
   };
   const forget = card => {
+    visible.delete(card);
+    pending.delete(card);
     size.unobserve(card);
     visibility.unobserve(card);
   };
@@ -110,8 +153,8 @@ function start() {
   new MutationObserver(records => {
     for (const record of records) {
       if (record.type === "attributes") {
-        if (record.attributeName === "data-stream-card-width-mode") forCards(record.target, fitContour);
-        else fitContour(record.target);
+        if (record.attributeName === "data-stream-card-width-mode") forCards(record.target, schedule);
+        else schedule(record.target);
         continue;
       }
       for (const node of record.removedNodes) {
@@ -123,7 +166,7 @@ function start() {
     }
   }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-interstream-run", "data-stream-card-width-mode"] });
   // A theme switch can change just the corners without resizing the card.
-  new MutationObserver(() => forCards(document, fitContour)).observe(document.documentElement, {
+  new MutationObserver(() => forCards(document, schedule)).observe(document.documentElement, {
     attributes: true, attributeFilter: ["data-theme", "data-view", "data-surface"],
   });
 }

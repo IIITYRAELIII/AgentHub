@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
-import { launchBrowser, openFixture, snapshot } from './composer-production.fixture.mjs';
+import { launchBrowser, openFixture, snapshot, bridgeCalls } from './composer-production.fixture.mjs';
 
 async function choose(page, selector, value) {
   if (selector === '[data-task-board-scope-trigger]') {
@@ -15,6 +15,26 @@ async function choose(page, selector, value) {
   const menu = await button.getAttribute('aria-controls');
   await page.locator(`#${menu} [data-value="${value}"]`).click();
 }
+
+test("choosing Done on an open Dashboard card sends the explicit manual mode", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const data = snapshot();
+    data.boardTasks = [tasks[1]];
+    const diagnostics = await openFixture(page, { fixtureSnapshot: data });
+    await page.locator('[data-view-button="dashboard"]').click();
+    await page.locator('[data-task-board] [data-board-task-id="card-1"]').click();
+    await choose(page, '[data-task-card-status]', 'done');
+    await page.waitForFunction(() => window.__agentHubFixture.log.some(entry => entry.action === "board-task-status"));
+    const calls = await bridgeCalls(page, "board-task-status");
+    assert.equal(calls.length, 1);
+    const { id, status, statusMode, responseView } = calls[0].params;
+    assert.deepEqual({ id, status, statusMode, responseView },
+      { id: "card-1", status: "done", statusMode: "manual", responseView: "task-board" });
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
 
 const tasks = Array.from({ length: 35 }, (_, i) => ({
   id: `card-${i}`, taskNumber: `HUB-${i + 1}`, title: `Задача ${i + 1}`,
@@ -64,6 +84,68 @@ for (const width of [1600, 390]) test(`status filter shows one full-width column
   } finally {
     await browser.close();
   }
+});
+
+test("Task status label follows the card immediately and its first frame shows the compact description", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const data = snapshot();
+    const first = { ...tasks.find(task => task.bucket === "workspace"), workflowStatus: "testing" };
+    const target = { ...first, id: "awaited-card", taskNumber: "HUB-630", title: "Awaited card",
+      workflowStatus: "awaiting_implementation", revision: 24, detailsRevision: "24:5:3",
+      detailsDeferred: true, presentationDeferred: true, descriptionPreview: "First lines of the description" };
+    data.boardTasks = [first, target];
+    await openFixture(page, { fixtureSnapshot: data });
+    await page.evaluate(() => {
+      const bridge = window.__agentHubVscode;
+      const post = bridge.postMessage.bind(bridge);
+      window.__cardReads = [];
+      bridge.postMessage = message => {
+        if (message.action === "board-task-read") return window.__cardReads.push(message);
+        post(message);
+      };
+    });
+    await page.locator('[data-view-button="dashboard"]').click();
+    await page.locator(`[data-task-board] [data-board-task-id="${first.id}"]`).click();
+    const status = page.locator("[data-task-card-status]");
+    const menuButton = status.locator("..").getByRole("button");
+    await menuButton.click();
+    await page.keyboard.press("Escape");
+    await page.locator('[data-task-card-close]').click();
+    await page.evaluate(id => document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", {
+      detail: { taskId: id },
+    })), target.id);
+    const preview = page.locator("[data-task-preview-description]");
+    assert.equal(await status.inputValue(), "awaiting_implementation");
+    assert.equal(await menuButton.innerText(), "Awaiting implementation");
+    assert.equal(await preview.innerText(), target.descriptionPreview);
+    await page.waitForFunction(() => window.__cardReads.length === 1);
+    await menuButton.click();
+    await page.keyboard.press("Escape");
+    assert.equal(await menuButton.innerText(), "Awaiting implementation");
+    assert.deepEqual(await bridgeCalls(page, "board-task-status"), []);
+    await page.evaluate(value => {
+      const request = window.__cardReads[0];
+      window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id: request.id, ok: true, result: { task: value } },
+      }));
+    }, { ...target, presentationDeferred: false, detailsDeferred: false,
+      description: "Exact long description ".repeat(1600) });
+    await page.waitForFunction(() => document.querySelector("[data-task-preview-description]").textContent.startsWith("Exact long description"));
+    assert.equal(await menuButton.innerText(), "Awaiting implementation");
+    await page.locator("[data-task-card-edit-toggle]").click();
+    const editor = page.locator("[data-task-card-description]");
+    await editor.fill("Unsubmitted draft");
+    await page.evaluate(({ first, target, workspaces }) => window.AgentHubTaskBoard.setSnapshot({
+      tasks: [first, { ...target, revision: 25, detailsRevision: "25:6:3", workflowStatus: "done" }], workspaces,
+    }), { first, target, workspaces: data.workspaces });
+    assert.equal(await editor.inputValue(), "Unsubmitted draft");
+    assert.equal(await status.inputValue(), "done");
+    assert.equal(await menuButton.innerText(), "Done");
+    assert.deepEqual(await bridgeCalls(page, "board-task-status"), []);
+  } finally { await browser.close(); }
 });
 
 for (const width of [1600, 390]) test(`board filters and list work at ${width}px`, { timeout: 30_000 }, async () => {

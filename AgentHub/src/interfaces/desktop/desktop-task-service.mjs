@@ -111,13 +111,13 @@ export class DesktopTaskService {
     return owner ? this.#findCurrentStream(owner.streamId, entries) : null;
   }
 
-  async #resolveOpenEntry(params) {
+  async #resolveOpenEntry(params, { refreshRetained = true } = {}) {
     let entries = this.catalog();
     let entry = this.#find(params, entries) ?? this.#findHistoricalThread(params, entries);
     if (!entry) {
       entries = await this.refreshCatalog();
       entry = this.#find(params, entries) ?? this.#findHistoricalThread(params, entries);
-    } else {
+    } else if (refreshRetained) {
       void this.refreshCatalog().catch((error) => {
         this.warn(`Cannot refresh task catalog after Desktop task open: ${error.message}`);
       });
@@ -177,7 +177,7 @@ export class DesktopTaskService {
     if (!entry) {
       const entries = await measure("select-catalog-refresh", () => this.refreshCatalog());
       entry = lookup(entries);
-    } else {
+    } else if (!(params[SELECTION_WITHOUT_SNAPSHOT] && params.preferFastFocus === true)) {
       void measure("select-catalog-background-refresh", () => this.refreshCatalog()).catch((error) => {
         this.warn(`Cannot refresh task catalog after task selection: ${error.message}`);
       });
@@ -252,6 +252,7 @@ export class DesktopTaskService {
       refreshSource: false,
       maxResponseBytes: maxBytes,
     }, context);
+    this.#applyFocusedAttachmentMetadata(envelope, history);
     const result = { ...envelope, history };
     if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
       throw new Error("Ответ открытия истории превышает общий лимит транспорта");
@@ -259,7 +260,7 @@ export class DesktopTaskService {
     return result;
   }
 
-  async #openHistoryResponse(snapshot, historyParams, params, extra = {}) {
+  async #openHistoryResponse(snapshot, historyParams, params, extra = {}, context = null) {
     let envelope = { snapshot, ...extra };
     let maxBytes = historyResponseBudget(envelope, params);
     const deferSnapshot = () => {
@@ -272,7 +273,7 @@ export class DesktopTaskService {
     if (maxBytes < MIN_HISTORY_RESPONSE_BYTES) {
       throw new Error("Содержимое выбранного сообщения превышает общий лимит транспорта");
     }
-    const read = () => this.taskHistory({ ...historyParams, refreshSource: false, maxResponseBytes: maxBytes });
+    const read = () => this.taskHistory({ ...historyParams, refreshSource: false, maxResponseBytes: maxBytes }, context);
     let history;
     try {
       history = await read();
@@ -290,13 +291,24 @@ export class DesktopTaskService {
       deferSnapshot();
       history = await read();
     }
+    this.#applyFocusedAttachmentMetadata(envelope, history);
+    const result = { ...envelope, history };
+    if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
+      throw new Error("Ответ открытия истории превышает общий лимит транспорта");
+    }
+    return result;
+  }
+
+  #applyFocusedAttachmentMetadata(envelope, history) {
     const focused = envelope.focusedTurn?.messages?.[0];
     if (focused && envelope.focusedMessage?.attachmentNames?.length) {
-      const turn = history?.items?.find((item) => item.id === envelope.focusedTurn.turnId
+      const message = [history?.focusedItem, ...(history?.items ?? [])].filter((item) => item?.id === envelope.focusedTurn.turnId
         && item.provider === envelope.focusedTurn.provider
-        && item.threadId === envelope.focusedTurn.taskThreadId);
-      const message = turn?.messages?.find((item) => item.itemId === focused.itemId && item.role === focused.role);
-      if (message?.attachments?.some((item) => item.id)) {
+        && item.threadId === envelope.focusedTurn.taskThreadId)
+        .flatMap(item => item.messages ?? [])
+        .find(item => item.itemId === focused.itemId && item.role === focused.role
+          && item.attachments?.some(attachment => attachment.id));
+      if (message) {
         // The index lists file names only. Reuse the already projected exact
         // message and carry just the metadata needed to open the same file.
         focused.attachments = message.attachments.map(({ id, name, type, isImage, missing }) => ({
@@ -304,11 +316,6 @@ export class DesktopTaskService {
         }));
       }
     }
-    const result = { ...envelope, history };
-    if (Buffer.byteLength(JSON.stringify(result), "utf8") > responseBudget(params)) {
-      throw new Error("Ответ открытия истории превышает общий лимит транспорта");
-    }
-    return result;
   }
 
   async openTurn(params, context = null) {
@@ -318,7 +325,9 @@ export class DesktopTaskService {
     // entry, so resolve it through the same Stream history used by openTask.
     const timing = context?.historyTiming;
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
-    const entry = await measure("open-turn-binding", () => this.#resolveOpenEntry(params));
+    const entry = await measure("open-turn-binding", () => this.#resolveOpenEntry(params, {
+      refreshRetained: params.preferFastFocus !== true,
+    }));
     const taskThread = String(params.taskThreadId || reference.threadId || entry?.threadId || "").trim();
     const turnThread = String(params.turnThreadId ?? taskThread).trim();
     const turnId = String(params.turnId ?? "").trim();
@@ -334,12 +343,12 @@ export class DesktopTaskService {
     if (entry.streamId && !taskBelongsToStream) {
       throw new Error("Ход не относится к выбранному Stream");
     }
-    const indexedMessage = itemId ? this.searchMessage({
+    const indexedMessage = itemId ? await measure("open-turn-message-index", () => this.searchMessage({
       provider: targetProvider,
       threadId: taskThread,
       turnId,
       itemId,
-    }) : null;
+    })) : null;
     if (itemId && !indexedMessage) throw new Error("Сообщение не найдено в индексе");
     const requestedRole = String(params.role ?? "").trim();
     if (indexedMessage && (
@@ -367,11 +376,12 @@ export class DesktopTaskService {
         throw new Error("Ход не относится к выбранному потоку");
       }
     }
-    const selection = await measure("open-turn-selection", () => this.dispatchCommand(
+    const fastFocus = !queued && params.preferFastFocus === true;
+    const select = () => measure("open-turn-selection", () => this.dispatchCommand(
       "task.select",
       {
         ...params,
-        ...(queued ? { [SELECTION_WITHOUT_SNAPSHOT]: true } : {}),
+        ...(queued || fastFocus ? { [SELECTION_WITHOUT_SNAPSHOT]: true } : {}),
         streamId: entry.streamId,
         provider: entry.provider,
         threadId: entry.threadId,
@@ -403,7 +413,7 @@ export class DesktopTaskService {
       turnId,
       title: String(record?.title ?? ""),
       prompt: displayUserPrompt(interstream?.text ?? rawPrompt),
-      ...(interstream ? { promptAuthor: interstream.author } : {}),
+      ...(interstream ? { promptAuthor: interstream.author, promptOrigin: interstream.origin } : {}),
       answer: String(record?.body ?? record?.text ?? "").slice(
         0,
         Math.max(1_000, Math.min(Number(params.maxAnswerChars) || 200_000, 200_000)),
@@ -435,12 +445,26 @@ export class DesktopTaskService {
       streamId: entry.streamId,
       provider: targetProvider,
       threadId: taskThread,
-      ...(indexedMessage ? { focusTurnId: turnId } : {}),
-      limit: params.limit,
+      ...(indexedMessage || fastFocus || (record?.completedAt && taskThread === turnThread) ? { focusTurnId: turnId } : {}),
+      ...(fastFocus ? { coldHistory: true } : {}),
+      limit: fastFocus ? 1 : params.limit,
       maxAnswerChars: params.maxAnswerChars,
     };
     const extra = { focusedTurn, ...(indexedMessage ? { focusedMessage: indexedMessage } : {}) };
-    if (queued) return this.#openHistoryOnlyResponse(historyParams, params, extra, context);
-    return this.#openHistoryResponse(selection, historyParams, params, extra);
+    if (fastFocus) {
+      const [selection, response] = await Promise.allSettled([
+        select(),
+        measure("open-turn-history-response", () => this.#openHistoryOnlyResponse(
+          historyParams, params, { ...extra, historyContextDeferred: true }, { ...context, addressedFirstPaint: true },
+        )),
+      ]);
+      if (selection.status === "rejected") throw selection.reason;
+      if (response.status === "rejected") throw response.reason;
+      return response.value;
+    }
+    const selection = await select();
+    return measure("open-turn-history-response", () => queued
+      ? this.#openHistoryOnlyResponse(historyParams, params, extra, context)
+      : this.#openHistoryResponse(selection, historyParams, params, extra, context));
   }
 }

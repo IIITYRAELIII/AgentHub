@@ -125,8 +125,11 @@ html[data-theme="nexus"] .activity-stream-item:is([data-running], [data-current]
 html[data-theme="nexus"] .activity-run-frame {
   stroke: #15c8f5;
 }
+html[data-theme="nexus"] .activity-stream-item[data-running] {
+  --stream-run-color: #19e1fb;
+}
 html[data-theme="nexus"] .activity-stream-item[data-running] .stream-run-track {
-  stroke: #19e1fb;
+  stroke: var(--stream-run-color);
 }
 
 /* Small glints travel on traced edges, clipped to those same narrow paths.
@@ -230,9 +233,14 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
   }
 
   .msg-agent:not(.msg-live),
-  .chat-scroll > .msg-live {
+  .chat-scroll > :where(.live-turn-layout) > .msg-live {
     padding: 18px 22px;
     box-shadow: var(--card-shadow), -4px 0 22px rgba(0, 181, 232, 0.08);
+  }
+
+  .chat-log .msg-agent:has(> [data-turn-history]):not(.msg-live),
+  .chat-scroll > :where(.live-turn-layout) > .msg-live {
+    background-color: var(--bg);
   }
 
   .msg-user-bubble {
@@ -325,7 +333,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
     .task-workspace-name,
     .stream-tabs-track .stream-tab { font-size: 15px; }
     .task-search input { font-size: 14px; }
-    .chat-log .msg-stack.msg-stack-user {
+    .chat-log > .msg-stack.msg-stack-user {
       align-self: flex-end;
       max-width: calc(100% - 40px) !important;
       width: calc(100% - 40px) !important;
@@ -334,7 +342,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
       align-self: flex-start;
       width: calc(100% - 40px);
     }
-    .chat-scroll > .msg-live {
+    .chat-scroll > .live-turn-layout > .msg-live {
       margin-left: max(16px, calc((100% - var(--dialog-column-width)) / 2));
       width: calc(min(var(--dialog-column-width), 100% - 32px) - 40px);
     }
@@ -360,7 +368,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
 @media (max-width: 859px) {
   html:root[data-theme="nexus"][data-view="chat"][data-surface] {
     .msg-agent:not(.msg-live),
-    .chat-scroll > .msg-live { padding: 14px 16px; }
+    .chat-scroll > :where(.live-turn-layout) > .msg-live { padding: 14px 16px; }
     .composer { padding: 12px; }
   }
 }

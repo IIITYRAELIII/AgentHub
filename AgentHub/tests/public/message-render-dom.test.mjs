@@ -457,6 +457,7 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     await seedMessages(page, [message]);
     await page.evaluate(() => {
       window.__traceRequests = [];
+      window.__archiveActionRequests = [];
       window.__tracePaints = [];
       window.AgentHubCommandTrace.bindReporter(({ events }) => window.__tracePaints.push(...events));
       window.AgentHub.on("history:trace-page", ({ identity, tracePage, commandId, resolve }) => {
@@ -465,7 +466,12 @@ test("bounded trace archive loads only on demand and citations recover an evicte
         resolve({ turnId: tracePage.turnId, offset: tracePage.offset || 0,
           nextOffset: first ? 50 : null, sourceSize: 12345, generation: "generation", sourceHash: "hash",
           groups: [{ id: first ? "reasoning:first" : "reasoning:last",
-            reasoning: first ? "Ранний точный фрагмент" : "Последний этап", activities: [] }] });
+             reasoning: first ? "Ранний точный фрагмент" : "Последний этап", activityCount: 2 }] });
+      });
+      window.AgentHub.on("history:activity-page", ({ activityPage, resolve }) => {
+        window.__archiveActionRequests.push(activityPage);
+        resolve({ ...activityPage, generation: "action-list", nextOffset: activityPage.offset ? null : 1,
+          entries: [{ id: "action-" + activityPage.offset, label: "Действие " + activityPage.offset }] });
       });
     });
     const article = page.locator('[data-message-id="trace-source"]');
@@ -474,6 +480,17 @@ test("bounded trace archive loads only on demand and citations recover an evicte
     const archive = article.locator(".turn-trace-archive");
     await archive.locator("summary").click();
     await archive.getByText("Ранний точный фрагмент", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__archiveActionRequests), []);
+    await archive.locator("details.activity-feed > summary").click();
+    await archive.getByText("Действие 0", { exact: true }).waitFor();
+    await archive.getByRole("button", { name: "Ещё действия" }).click();
+    await archive.getByText("Действие 1", { exact: true }).waitFor();
+    const actionRequests = await page.evaluate(() => window.__archiveActionRequests);
+    const archiveSource = { sourceSize: 12345, generation: "generation", sourceHash: "hash" };
+    assert.deepEqual(actionRequests, [
+      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 0, archiveSource },
+      { turnId: "turn-trace", scope: "archive", groupId: "reasoning:first", offset: 1, generation: "action-list", archiveSource },
+    ]);
     await archive.getByRole("button", { name: "Далее", exact: true }).click();
     await archive.getByText("Последний этап", { exact: true }).waitFor();
     assert.equal(await archive.getByText("Ранний точный фрагмент", { exact: true }).count(), 0);
@@ -827,7 +844,7 @@ test("completed reasoning and tools exist only while their disclosure is open", 
     await trace.locator(":scope > summary").click();
     await trace.locator(".turn-trace-reasoning").waitFor();
     assert.equal(await trace.locator(".turn-trace-reasoning").textContent(), "Скрытое рассуждение");
-    assert.equal(await trace.locator(".activity-item").count(), 1);
+    await trace.locator(".activity-item").waitFor();
     assert.match(await trace.locator(".activity-item").textContent(), /Скрытый инструмент/u);
 
     await trace.locator(":scope > summary").click();

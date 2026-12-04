@@ -142,6 +142,7 @@ function codexRolloutSession(entry, transcriptPath = "") {
     createdAt: String(payload.timestamp ?? entry.timestamp ?? "").trim(),
     updatedAt: String(payload.timestamp ?? entry.timestamp ?? "").trim(),
     source: payload.source ?? "",
+    ...(typeof payload.thread_source === "string" ? { threadSource: payload.thread_source } : {}),
   };
 }
 

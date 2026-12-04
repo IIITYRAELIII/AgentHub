@@ -1,7 +1,7 @@
 // Numeric observations of already-owned workers. This module never creates,
 // refs, stops or messages a business worker, and owns no admission authority.
 export const RUNTIME_WORKER_MEMORY_OWNERS = Object.freeze(["usageSync", "runtimeState", "commandTrace", "rollout",
-  "journalPublication", "historicalBackfill", "claudeTranscript"]);
+  "journalPublication", "historicalBackfill", "claudeTranscript", "taskSyncHistory"]);
 const OWNERS = new Set(RUNTIME_WORKER_MEMORY_OWNERS);
 export const RUNTIME_WORKER_MEMORY_METRICS = Object.freeze(["activeWorkers", "trackedWorkers", "sampledWorkers",
   "pendingSamples", "unobservedWorkers", "failedSamples", "usedHeapBytes", "totalHeapBytes", "externalBytes",
