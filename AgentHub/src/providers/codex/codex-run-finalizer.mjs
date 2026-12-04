@@ -1,6 +1,6 @@
 import { emptyTokenUsage, formatTurnTokenUsage } from "../../domain/token-usage.mjs";
-import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
+import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import { normalizedCompletion, turnEndKey } from "../../application/turn-end-notifications.mjs";
 import { conciseTurnTitle } from "../../application/turn-title.mjs";
 import { codexTerminalTraceInput, measureCodexTerminalPhase } from "./codex-terminal-trace.mjs";

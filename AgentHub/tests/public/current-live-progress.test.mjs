@@ -136,7 +136,7 @@ for (const width of [1280, 390]) test(`same live progress returns after uncertai
     await live.waitFor({ state: "visible" });
     await action.waitFor({ state: "visible" });
     await toolSummary.waitFor({ state: "visible" });
-    assert.equal(await live.locator(".activity-item").count(), 0);
+    assert.equal(await live.locator("details[open] > summary, .activity-item").count(), 0);
     assert.equal((await bridgeCalls(page, "task-history")).filter(call => call.params.activityPage).length, readsBeforeReload);
     assert.equal(await live.count(), 1);
     assert.equal(await page.getByText("Previous final", { exact: true }).count(), 1);

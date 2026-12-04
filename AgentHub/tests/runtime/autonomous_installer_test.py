@@ -1876,12 +1876,17 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     with self.assertRaisesRegex(RuntimeError, pattern):
                         installer.autonomous_worker(request)
                     retire.assert_not_called()
+                    if legacy_force:
+                        self.assertEqual(stages, ["previous", "package-preflight", "package-preflight", "create"])
+                        self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
+                                            for call in launch.call_args_list))
+                        self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
+                        self.assertFalse((cache/"backup").exists())
+                        continue
                     self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
                                         for call in launch.call_args_list))
-                expected_stages = ["previous", "package-preflight"]
-                if eligible:
-                    expected_stages.extend(["package-preflight", "create" if legacy_force else "wait-probe"])
-                self.assertEqual(stages, expected_stages)
+                self.assertEqual(stages, ["previous", "package-preflight"]
+                                 + (["package-preflight", "wait-probe"] if eligible else []))
                 self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
                 self.assertFalse((cache/"backup").exists())
                 if not eligible:
