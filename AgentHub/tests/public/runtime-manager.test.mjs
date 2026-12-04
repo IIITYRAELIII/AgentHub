@@ -53,7 +53,7 @@ test("terminal rollback stays guarded through failed Ready, restore, and writer 
   await t.test("web local window", t => checkTerminalRollback(t, "src/composition/local-window-web/panel-server.mjs"));
 });
 
-test("a local-branch installer hands off the legacy panel after selecting the new pin", {
+test("the installer hands off an older browser panel after selecting the new pin", {
   skip: process.platform !== "win32",
 }, async t => {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-panel-handoff-"));
@@ -69,7 +69,8 @@ test("a local-branch installer hands off the legacy panel after selecting the ne
     const sources = ["codex-stop-hook-launcher.mjs", "AgentHub.RuntimeHost.exe",
       "AgentHub.RuntimeHost.source.sha256", "AgentHub.RuntimeHost.exe.sha256", "runtime-launch.sh",
       "src/composition/local-window-web/panel-server.mjs"];
-    if (releaseId === selected) sources.push(entry);
+    if (releaseId !== "older-install") sources.push(entry);
+    if (releaseId === selected) sources.push("src/domain/local-window-panel-package.mjs");
     const files = [];
     for (const relative of sources) {
       const target = path.join(root, relative);
@@ -84,6 +85,10 @@ test("a local-branch installer hands off the legacy panel after selecting the ne
   await installPreparedRuntime({ runtimeRoot, releaseId: previous });
   const originalPointer = await readPointer();
   assert.equal(originalPointer.localWindowRelease, previous);
+  await installPreparedRuntime({ runtimeRoot, releaseId: selected });
+  assert.equal((await readPointer()).localWindowRelease, previous);
+  await installPreparedRuntime({ runtimeRoot, releaseId: previous });
+  const beforeHandoff = await readPointer();
   let transfers = 0;
   const update = refuse => installPreparedRuntime({
     runtimeRoot, releaseId: selected,
@@ -103,7 +108,7 @@ test("a local-branch installer hands off the legacy panel after selecting the ne
     },
   });
   await assert.rejects(update(true), /Cannot prove old panel/u);
-  assert.deepEqual(await readPointer(), originalPointer);
+  assert.deepEqual(await readPointer(), beforeHandoff);
   await update(false);
   assert.equal((await readPointer()).localWindowRelease, selected);
   await update(false);

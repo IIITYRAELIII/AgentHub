@@ -4,20 +4,18 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { localWindowPanelLevel } from "../domain/local-window-panel-package.mjs";
 import { runtimeLayout, runtimeReleaseDirectory } from "../infrastructure/filesystem/runtime-layout.mjs";
 import {
   readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease, writeRuntimePointer,
 } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
+import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
 import { protectRuntimeConfig } from "../infrastructure/filesystem/runtime-security.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
 import { isLocalBranchLaunch } from "./local-window-control.mjs";
 
 const execute = promisify(execFile);
 const operationIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
-const panelEntry = "src/composition/local-window-web/panel-server.mjs";
-const browserEntry = "src/composition/local-window-web/browser-entry.mjs";
-const declares = (manifest, entry) => manifest.files.some(file => file.path === entry);
-
 async function startPanel(root) {
   const child = spawn(path.join(root, "AgentHub.RuntimeHost.exe"), ["--local-window-web"], {
     cwd: root, detached: true, windowsHide: true, stdio: "ignore",
@@ -48,8 +46,8 @@ export async function upgradePanelAfterLocalLaunch({
   const priorDirectory = runtimeReleaseDirectory(root, previous);
   const { manifest: selected, sha256: selectedHash } = await readRuntimeManifest(candidate);
   const { manifest: installed, sha256: priorHash } = await readRuntimeManifest(priorDirectory);
-  if (!declares(selected, panelEntry) || !declares(selected, browserEntry)
-      || !declares(installed, panelEntry) || declares(installed, browserEntry)) return false;
+  const priorLevel = localWindowPanelLevel(installed);
+  if (!priorLevel || localWindowPanelLevel(selected) <= priorLevel) return false;
 
   const stillSelected = async () => {
     const pointer = await readRuntimePointer(root);
@@ -74,6 +72,7 @@ export async function upgradePanelAfterLocalLaunch({
     withRuntimeInstallationLease(root, async lease => {
       const pointer = await stillSelected();
       if (!pointer || (await readOriginal())?.phase !== "ready") return false;
+      await verifyRuntimeManifest(candidate, releaseId);
       if ((await readRuntimeManifest(candidate)).sha256 !== selectedHash
           || (await readRuntimeManifest(priorDirectory)).sha256 !== priorHash) return false;
       await dispatch.assertOwned();
@@ -82,6 +81,7 @@ export async function upgradePanelAfterLocalLaunch({
         await writeRuntimePointer(root, { ...pointer, localWindowRelease: releaseId });
         await protectRuntimeConfig(currentFile);
         await retire({ root, candidate, operationId, releaseId, previous });
+        await openPanel(root);
       } catch (error) {
         await lease.assertOwned();
         await writeRuntimePointer(root, pointer);
@@ -89,7 +89,6 @@ export async function upgradePanelAfterLocalLaunch({
         await openPanel(root);
         throw error;
       }
-      await openPanel(root);
       return true;
     }));
 }
