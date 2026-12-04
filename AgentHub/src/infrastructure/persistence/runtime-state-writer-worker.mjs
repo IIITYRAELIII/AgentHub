@@ -2,6 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { runtimeNotificationSectionPattern } from "./runtime-notification-state-section.mjs";
 
 const RETRY_TIMEOUT_MS = 5_000;
 const mutations = new AsyncSqliteMutationQueue();
@@ -27,9 +28,20 @@ function inTransaction(operation) {
   }
 }
 
-async function saveState(content, timing) {
+function writeNotificationSection(key, section, now) {
+  // The key identifies the exact encoded bytes, even after reopening or a
+  // different writer's commit. Existence need not read the overflow pages.
+  if (key && database.prepare("SELECT 1 FROM runtime_state WHERE key = ?").get(key)) return false;
+  const removed = database.prepare("DELETE FROM runtime_state WHERE key GLOB ?").run(runtimeNotificationSectionPattern);
+  if (key) database.prepare("INSERT INTO runtime_state VALUES (?, ?, ?)").run(key, section, now);
+  return Boolean(key || removed.changes);
+}
+
+async function saveState({ content, notificationSection, notificationKey }, timing) {
   const now = new Date().toISOString();
+  let notificationSectionWritten = false;
   await mutations.run(() => inTransaction(() => {
+    notificationSectionWritten = writeNotificationSection(notificationKey, notificationSection, now);
     database.prepare(`
       INSERT INTO runtime_state (key, value_json, updated_at)
       VALUES ('main', ?, ?)
@@ -41,13 +53,16 @@ async function saveState(content, timing) {
     timeoutMs: RETRY_TIMEOUT_MS,
     ...(timing ? { onTiming: ({ queueWaitMs, persistenceMs, contentionWaitMs, attempts }) => {
       Object.assign(timing, { sqliteQueueMs: queueWaitMs, sqliteWorkMs: persistenceMs,
-        sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts });
+        sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts,
+        submittedCodeUnits: content.length + (notificationSection?.length ?? 0),
+        writtenCodeUnits: content.length + (notificationSectionWritten ? notificationSection?.length ?? 0 : 0),
+        notificationSectionWritten });
     } } : {}),
   });
 }
 
 async function handle(message, timing) {
-  if (message.type === "save-state") return saveState(message.payload.content, timing);
+  if (message.type === "save-state") return saveState(message.payload, timing);
   if (message.type === "close") {
     database.close();
     return null;

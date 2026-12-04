@@ -5,12 +5,15 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } fro
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { RuntimeReleaseRetention } from "../../../src/infrastructure/filesystem/runtime-release-retention.mjs";
 import { readRuntimePointer, writeRuntimePointer } from "../../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
-import { installPreparedRuntime, verifyInstalledRuntime } from "../../../src/runtime/runtime-manager.mjs";
+import { installPreparedRuntime, rollbackRuntime, verifyInstalledRuntime } from "../../../src/runtime/runtime-manager.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { RuntimeStateStore, runtimeDatabasePath } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { runtimeNotificationSectionKey } from "../../../src/infrastructure/persistence/runtime-notification-state-section.mjs";
 
 const hash = value => createHash("sha256").update(value).digest("hex");
 async function recipient(t) {
@@ -94,6 +97,50 @@ test("the web-only package removes only the owned desktop launcher at a successf
   await installPreparedRuntime({ runtimeRoot: f.runtimeRoot, ...target });
   await assert.rejects(lstat(control), { code: "ENOENT" });
   assert.equal((await readRuntimePointer(f.runtimeRoot)).localWindowRelease, target.releaseId);
+});
+
+test("the stopped installation and rollback owners restore notifications for the older reader", async t => {
+  if (process.platform !== "win32") return t.skip("Native Windows runtime installation");
+  const f = await recipient(t);
+  const { runtimeRoot } = f;
+  const older = await f.prepare(1);
+  const newer = await f.prepare(2, 0, {
+    "src/infrastructure/persistence/runtime-notification-state-section.mjs": "export {};\n",
+  });
+  const dataDir = path.join(runtimeRoot, "data");
+  await mkdir(dataDir, { recursive: true });
+  const lock = path.join(dataDir, "bot.lock");
+  const snapshot = { turnEndNotifications: { pending: [{ turnId: "pending" }],
+    completions: [{ turnId: "completed", finalAnswer: "Привет 🦊" }],
+    delivered: ["already-delivered"] } };
+  function readAsOldRuntime() {
+    const database = new DatabaseSync(runtimeDatabasePath(dataDir), { readOnly: true });
+    try { return JSON.parse(database.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'").get().value_json); }
+    finally { database.close(); }
+  }
+  async function saveWithNewRuntime() {
+    await installPreparedRuntime({ runtimeRoot, ...newer });
+    const store = new RuntimeStateStore({ dataDir });
+    try { await store.save(snapshot); }
+    finally { await store.close(); }
+    assert.ok(readAsOldRuntime().turnEndNotifications.completions.startsWith(`${runtimeNotificationSectionKey}/`));
+  }
+
+  await installPreparedRuntime({ runtimeRoot, ...older });
+  await saveWithNewRuntime();
+  await writeFile(lock, JSON.stringify({ pid: process.pid, releaseId: newer.releaseId }));
+  await assert.rejects(rollbackRuntime({ runtimeRoot }), /Stop the runtime/u);
+  assert.equal((await readRuntimePointer(runtimeRoot)).current, newer.releaseId);
+  assert.ok(readAsOldRuntime().turnEndNotifications.completions.startsWith(`${runtimeNotificationSectionKey}/`));
+  await rm(lock);
+
+  await rollbackRuntime({ runtimeRoot });
+  assert.equal((await readRuntimePointer(runtimeRoot)).current, older.releaseId);
+  assert.deepEqual(readAsOldRuntime(), snapshot);
+  await saveWithNewRuntime();
+  await installPreparedRuntime({ runtimeRoot, ...older });
+  assert.equal((await readRuntimePointer(runtimeRoot)).current, older.releaseId);
+  assert.deepEqual(readAsOldRuntime(), snapshot);
 });
 
 test("source-free recipient updates retire exact old versions through original bounded batches", async t => {
