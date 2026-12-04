@@ -1500,36 +1500,44 @@ export class JournalDatabase {
 
   async accountCatalog() {
     const database = await this.#open();
-    const sources = [];
-    if (tableExists(database, "rate_limit_snapshots")) {
-      sources.push(`
-        SELECT observed_ms, account_key, account_label, account_type, account_plan,
-          0 AS event_priority, id AS stable_order
-        FROM rate_limit_snapshots
-        WHERE account_key <> ''
+    const timeline = [];
+    const metadata = [];
+    for (const [table, orderColumn, priority] of [
+      ["rate_limit_snapshots", "id", 0],
+      ["rate_limit_account_events", "observed_ms", 1],
+    ]) {
+      if (!tableExists(database, table)) continue;
+      const columns = new Set(database.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+      // Older snapshots without account identity cannot contribute to the catalog.
+      if (!columns.has("account_key")) continue;
+      const fields = ["account_label", "account_type", "account_plan"]
+        .map((column) => columns.has(column) ? `entry.${column}` : `NULL AS ${column}`);
+      timeline.push(`
+        SELECT observed_ms, account_key, ${priority} AS event_priority, ${orderColumn} AS stable_order
+        FROM ${table} WHERE account_key <> ''
+      `);
+      metadata.push(`
+        SELECT entry.account_key, ${fields.join(", ")}
+        FROM winners CROSS JOIN ${table} AS entry
+          ON winners.event_priority = ${priority} AND entry.${orderColumn} = winners.stable_order
       `);
     }
-    if (tableExists(database, "rate_limit_account_events")) {
-      sources.push(`
-        SELECT observed_ms, account_key, account_label, account_type, account_plan,
-          1 AS event_priority, observed_ms AS stable_order
-        FROM rate_limit_account_events
-        WHERE account_key <> ''
-      `);
-    }
-    if (!sources.length) return [];
+    if (!timeline.length) return [];
+    // The existing observed index covers the snapshot ranking, including the rowid.
+    // Ranking without that index still needs only the account key and ordering fields.
     return database.prepare(`
-      WITH timeline AS (${sources.join(" UNION ALL ")}), ranked AS (
-        SELECT account_key, account_label, account_type, account_plan,
-          ROW_NUMBER() OVER (
+      WITH timeline AS (${timeline.join(" UNION ALL ")}), winners AS MATERIALIZED (
+        SELECT event_priority, stable_order
+        FROM (
+          SELECT event_priority, stable_order, ROW_NUMBER() OVER (
             PARTITION BY account_key
             ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC
           ) AS account_sequence
-        FROM timeline
+          FROM timeline
+        )
+        WHERE account_sequence = 1
       )
-      SELECT account_key, account_label, account_type, account_plan
-      FROM ranked
-      WHERE account_sequence = 1
+      ${metadata.join(" UNION ALL ")}
       ORDER BY account_label, account_key
     `).all().map((row) => ({
       key: String(row.account_key ?? "").trim(),

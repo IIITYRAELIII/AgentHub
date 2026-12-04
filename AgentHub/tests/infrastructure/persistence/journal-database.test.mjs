@@ -47,6 +47,102 @@ function accountPanel() {
   ].join("");
 }
 
+test("account catalog retains exact latest metadata across providers, ties and index changes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-accounts-"));
+  const file = path.join(root, "journal.sqlite");
+  const writer = new DatabaseSync(file);
+  const journal = new JournalDatabase(file, { readOnly: true });
+  try {
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE rate_limit_snapshots (
+        id INTEGER PRIMARY KEY, observed_ms INTEGER NOT NULL, provider TEXT NOT NULL,
+        account_key TEXT, account_label TEXT, account_type TEXT, account_plan TEXT
+      );
+      CREATE INDEX rate_limit_snapshots_observed_idx
+        ON rate_limit_snapshots (observed_ms, provider, account_key);
+      CREATE TABLE rate_limit_account_events (
+        observed_ms INTEGER PRIMARY KEY, account_key TEXT,
+        account_label TEXT, account_type TEXT, account_plan TEXT
+      ) WITHOUT ROWID;
+      INSERT INTO rate_limit_snapshots VALUES
+        (11, 40, 'codex', 'snapshot-tie', 'zeta', ' api-key ', ' api '),
+        (10, 40, 'claude', 'snapshot-tie', 'wrong tie', 'wrong', 'wrong'),
+        (14, 30, 'codex', 'snapshot-tie', 'wrong time', 'wrong', 'wrong'),
+        (1, 50, 'codex', 'shared', 'wrong provider', 'wrong', 'wrong'),
+        (3, 60, 'claude', 'shared', 'amber', 'oauth', 'max'),
+        (4, 30, 'codex', 'override', 'wrong source', 'wrong', 'wrong'),
+        (5, 65, 'claude', 'claude-only', 'amber', 'oauth', NULL),
+        (6, 90, 'codex', ' ', 'ignored', '', ''),
+        (7, 91, 'claude', '', 'ignored', '', ''),
+        (8, 92, 'claude', NULL, 'ignored', '', '');
+      INSERT INTO rate_limit_account_events VALUES
+        (20, 'override', 'wrong event time', 'wrong', 'wrong'),
+        (25, 'shared', 'wrong older event', 'wrong', 'wrong'),
+        (30, 'override', 'beta', 'manual', 'team'),
+        (70, ' event-only ', ' gamma ', NULL, NULL);
+    `);
+    // Ordering occurs on stored labels, before trimming the returned fields.
+    const expected = [
+      { key: "event-only", label: "gamma", type: "", planType: "" },
+      { key: "claude-only", label: "amber", type: "oauth", planType: "" },
+      { key: "shared", label: "amber", type: "oauth", planType: "max" },
+      { key: "override", label: "beta", type: "manual", planType: "team" },
+      { key: "snapshot-tie", label: "zeta", type: "api-key", planType: "api" },
+    ];
+    assert.deepEqual(await journal.accountCatalog(), expected);
+    writer.exec("DROP INDEX rate_limit_snapshots_observed_idx");
+    assert.deepEqual(await journal.accountCatalog(), expected);
+    writer.exec(`
+      INSERT INTO rate_limit_snapshots VALUES (15, 80, 'codex', 'override', 'beta', NULL, 'next');
+    `);
+    assert.deepEqual(await journal.accountCatalog(), expected.map((account) => account.key === "override"
+      ? { ...account, type: "", planType: "next" } : account));
+  } finally {
+    journal.close();
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("account catalog reads optional tables and pre-attribution snapshots without migrating", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-accounts-legacy-"));
+  const file = path.join(root, "journal.sqlite");
+  const writer = new DatabaseSync(file);
+  const journal = new JournalDatabase(file, { readOnly: true });
+  try {
+    assert.deepEqual(await journal.accountCatalog(), []);
+    writer.exec(`
+      CREATE TABLE rate_limit_snapshots (id INTEGER PRIMARY KEY, observed_ms INTEGER, provider TEXT);
+      INSERT INTO rate_limit_snapshots VALUES (1, 20, 'codex');
+      CREATE TABLE rate_limit_account_events (
+        observed_ms INTEGER PRIMARY KEY, account_key TEXT, account_label TEXT,
+        account_type TEXT, account_plan TEXT
+      ) WITHOUT ROWID;
+      INSERT INTO rate_limit_account_events VALUES (20, 'manual', 'Manual', '', 'team');
+    `);
+    assert.deepEqual(await journal.accountCatalog(), [
+      { key: "manual", label: "Manual", type: "", planType: "team" },
+    ]);
+    assert.deepEqual(writer.prepare("PRAGMA table_info(rate_limit_snapshots)").all().map(({ name }) => name), [
+      "id", "observed_ms", "provider",
+    ]);
+    writer.exec(`
+      DROP TABLE rate_limit_account_events;
+      ALTER TABLE rate_limit_snapshots ADD COLUMN account_key TEXT;
+      ALTER TABLE rate_limit_snapshots ADD COLUMN account_label TEXT;
+      UPDATE rate_limit_snapshots SET account_key = 'identified', account_label = 'Identified';
+    `);
+    assert.deepEqual(await journal.accountCatalog(), [
+      { key: "identified", label: "Identified", type: "", planType: "" },
+    ]);
+  } finally {
+    journal.close();
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("terminal readback keeps the exact projected row on legacy and upgraded journals", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "journal-readback-"));
   const file = path.join(root, "journal.sqlite");
