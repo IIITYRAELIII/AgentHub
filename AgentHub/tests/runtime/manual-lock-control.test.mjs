@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import os from "node:os";
@@ -22,6 +22,41 @@ import { LOCAL_WINDOW_ORIGIN } from "../../src/infrastructure/network/loopback-w
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 
 const execute = promisify(execFile);
+const longPanelError = "Состояние ходов или допуск к остановке не подтверждены. ".repeat(9).trim();
+
+async function assertPanelLayout(surface, wide) {
+  const [management, branch] = await surface.locator("main > section").all();
+  const [left, right] = await Promise.all([management.boundingBox(), branch.boundingBox()]);
+  assert.ok(Math.abs(left.width - right.width) < 1, JSON.stringify({ left, right }));
+  if (wide) {
+    assert.ok(left.x + left.width <= right.x && left.y === right.y, JSON.stringify({ left, right }));
+    assert.ok(Math.abs(left.height - right.height) < 1, JSON.stringify({ left, right }));
+  } else {
+    assert.ok(left.x === right.x && left.y + left.height <= right.y, JSON.stringify({ left, right }));
+  }
+  const horizontal = await surface.locator("body").evaluate(body => ({
+    width: body.clientWidth, scroll: body.scrollWidth,
+    controlsFit: [...body.querySelectorAll("button:not([hidden])")].every(button => {
+      const box = button.getBoundingClientRect();
+      return box.left >= 0 && box.right <= body.clientWidth;
+    }),
+  }));
+  assert.equal(horizontal.scroll, horizontal.width);
+  assert.equal(horizontal.controlsFit, true);
+}
+
+async function compactFrameHeight(frame) {
+  const deadline = Date.now() + 6_000;
+  let actual;
+  do {
+    actual = await frame.locator("body").evaluate(body => ({
+      viewport: window.innerHeight, content: Math.ceil(body.getBoundingClientRect().height),
+    }));
+    if (actual.content > 0 && actual.content === actual.viewport) return actual.viewport;
+    await delay(50);
+  } while (Date.now() < deadline);
+  assert.equal(actual.viewport, actual.content, "embedded viewport must fit the panel body");
+}
 
 async function writeStoppedLock(lockPath, operationId) {
   const { stdout } = await execute(process.execPath, ["-p", "process.pid"], { windowsHide: true });
@@ -196,19 +231,20 @@ test("the two control groups fit a narrow panel and keep commands and feedback i
   await management.getByText(status.commit, { exact: true }).waitFor();
   const picker = branch.getByRole("combobox", { name: "Ветка" });
   await picker.selectOption({ label: "dev" });
-  const wide = [await management.boundingBox(), await branch.boundingBox()];
-  assert.ok(wide[0].x + wide[0].width <= wide[1].x && wide[0].y === wide[1].y, JSON.stringify(wide));
+  await assertPanelLayout(page, true);
   const evidenceDir = process.env.AGENT_HUB_UI_EVIDENCE_DIR;
   if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-wide.png") });
+  status = { ...status, operation: { id: randomUUID(), action: "launch-branch-after-turns", phase: "failed", error: longPanelError } };
+  await branch.getByRole("alert").getByText(longPanelError, { exact: true }).waitFor();
+  await assertPanelLayout(page, true);
+  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-wide-error.png") });
 
   await page.setViewportSize({ width: 320, height: 830 });
-  const narrow = [await management.boundingBox(), await branch.boundingBox()];
-  assert.ok(narrow[0].x === narrow[1].x && narrow[0].y + narrow[0].height <= narrow[1].y, JSON.stringify(narrow));
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
-  for (const button of await page.getByRole("button").all()) {
-    const box = await button.boundingBox();
-    assert.ok(box.x >= 0 && box.x + box.width <= 320, JSON.stringify(box));
-  }
+  await assertPanelLayout(page, false);
+  if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-narrow-error.png"), fullPage: true });
+  status = { ...status, operation: null };
+  await branch.getByRole("alert").getByText(longPanelError, { exact: true }).waitFor({ state: "hidden" });
+  await assertPanelLayout(page, false);
   assert.equal(await page.getByRole("button").count(), 5);
   if (evidenceDir) await page.screenshot({ path: path.join(evidenceDir, "panel-narrow.png"), fullPage: true });
 
@@ -410,7 +446,7 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   await pipe.start();
   const running = JSON.stringify({ ready: true, pid: process.pid, releaseId, instanceToken: randomUUID() });
   await writeFile(lock, running);
-  const page = await browser.newPage();
+  const page = await browser.newPage({ viewport: { width: 1800, height: 900 } });
   await page.route(LOCAL_WINDOW_ORIGIN + "/**", async route => {
     const original = new URL(route.request().url());
     const headers = { ...route.request().headers() };
@@ -441,6 +477,36 @@ test("the independent browser entry opens the panel while stopped and the Hub pl
   await frame.getByRole("region", { name: "Запуск ветки" }).waitFor();
   assert.equal(await frame.locator("main > *").count(), 2);
   await frame.getByRole("button", { name: "Запустить ветку после ходов" }).waitFor();
+  const lastOperation = path.join(data, "local-window", "current.json");
+  await mkdir(path.dirname(lastOperation), { recursive: true });
+  const evidenceDir = process.env.AGENT_HUB_UI_EVIDENCE_DIR;
+  for (const { width, name, wide } of [{ width: 1800, name: "wide", wide: true }, { width: 390, name: "narrow", wide: false }]) {
+    await page.setViewportSize({ width, height: 900 });
+    const cleanHeight = await compactFrameHeight(frame);
+    await assertPanelLayout(frame, wide);
+    const alert = frame.getByRole("alert").getByText(longPanelError, { exact: true });
+    await writeFile(lastOperation, JSON.stringify({
+      id: randomUUID(), action: "launch-branch-after-turns", phase: "failed", error: longPanelError,
+    }));
+    await alert.waitFor();
+    const errorHeight = await compactFrameHeight(frame);
+    assert.ok(errorHeight > cleanHeight, JSON.stringify({ name, cleanHeight, errorHeight }));
+    await assertPanelLayout(frame, wide);
+    assert.equal(await frame.getByRole("button").count(), 5);
+    if (evidenceDir) await section.screenshot({ path: path.join(evidenceDir, `embed-${name}-error.png`) });
+    await unlink(lastOperation);
+    await alert.waitFor({ state: "hidden" });
+    assert.equal(await compactFrameHeight(frame), cleanHeight);
+    if (evidenceDir) await section.screenshot({ path: path.join(evidenceDir, `embed-${name}.png`) });
+    console.log("embedded panel %s: %d → %d → %d px", name, cleanHeight, errorHeight, cleanHeight);
+  }
+  const height = await section.locator("iframe").evaluate((element, origin) => {
+    const event = { data: { type: "agent-hub-panel-height", height: 1 } };
+    window.dispatchEvent(new MessageEvent("message", { ...event, origin, source: window }));
+    window.dispatchEvent(new MessageEvent("message", { ...event, origin: location.origin, source: element.contentWindow }));
+    return element.style.height;
+  }, LOCAL_WINDOW_ORIGIN);
+  assert.notEqual(height, "1px");
   await section.locator("summary").click();
   await section.locator("summary").click();
   await frame.getByRole("heading", { name: "Управление Agent Hub" }).waitFor();

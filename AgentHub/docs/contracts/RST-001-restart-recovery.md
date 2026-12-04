@@ -44,6 +44,9 @@ Existing installation ownership publishes the candidate.
 The standalone and embedded panel render the same two control groups: Hub
 management and branch launch. Feedback and reconciliation for those actions
 remain in the corresponding group. See ADR-HUB-643-two-control-groups.
+The desktop-width groups share the height of the taller group. Embedded sizing
+tracks content changes from the signed frame, and the narrow layout stacks the
+groups without hiding their controls.
 
 ## Manual lock recovery (ADR-HUB-599)
 

@@ -383,6 +383,12 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
   const frame = localWindowAction.querySelector("iframe");
   const panelOrigin = "http://127.0.0.1:47831";
   let loadingPanel;
+  window.addEventListener("message", event => {
+    if (event.origin !== panelOrigin || event.source !== frame.contentWindow
+        || event.data?.type !== "agent-hub-panel-height") return;
+    const { height } = event.data;
+    if (Number.isSafeInteger(height) && height > 0) frame.style.height = height + "px";
+  });
   localWindowAction.addEventListener("toggle", async () => {
     if (!localWindowAction.open) {
       if (loadingPanel) {
@@ -392,6 +398,7 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
       return;
     }
     if (!frame.hidden) return;
+    frame.style.removeProperty("height");
     const loading = new AbortController();
     loadingPanel = loading;
     const signal = AbortSignal.any([loading.signal, AbortSignal.timeout(12000)]);
