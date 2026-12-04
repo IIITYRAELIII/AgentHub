@@ -88,7 +88,10 @@ export function createDesktopApplicationRouter({
     handlers: {
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
-      "runtime-health": handlers.runtimeHealth,
+      "runtime-health": ({ includeInstallerWaitScope, ...params }, context) => handlers.runtimeHealth({
+        ...params,
+        ...(includeInstallerWaitScope === true && context?.source === "desktop-control" ? { includeInstallerWaitScope: true } : {}),
+      }),
       "manual-lock-inventory": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Lock inventory requires authenticated Desktop IPC");
         return handlers.manualLockInventory(params);

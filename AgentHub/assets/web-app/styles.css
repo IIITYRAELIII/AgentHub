@@ -15019,6 +15019,28 @@ html[data-view="server"] .server-view {
   min-width: 0;
 }
 
+.server-local-window {
+  margin-top: 12px;
+}
+
+.server-local-window > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.server-local-window > iframe {
+  display: block;
+  width: 100%;
+  height: clamp(24rem, 68vh, 48rem);
+  margin-top: 12px;
+  border: 0;
+  border-radius: 10px;
+}
+
+.server-local-window > iframe[hidden] {
+  display: none;
+}
+
 .server-config-actions {
   align-items: center;
   display: flex;

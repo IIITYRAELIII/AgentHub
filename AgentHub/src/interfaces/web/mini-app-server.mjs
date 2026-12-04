@@ -29,6 +29,7 @@ import { JournalDatabase } from "../../infrastructure/persistence/journal-databa
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
+import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -401,6 +402,7 @@ function responseHeaders(contentType, {
   telegramRuntime = true,
   styleNonce = "",
   externalImages = false,
+  localWindow = false,
 } = {}) {
   return {
     "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "no-store",
@@ -409,7 +411,7 @@ function responseHeaders(contentType, {
       "base-uri 'none'",
       "connect-src 'self'",
       "form-action 'none'",
-      "frame-src 'self' blob:",
+      `frame-src 'self' blob:${localWindow ? " " + LOCAL_WINDOW_ORIGIN : ""}`,
       "frame-ancestors 'none'",
       `img-src 'self' data: blob:${externalImages ? " http: https:" : ""}`,
       "object-src 'none'",
@@ -1324,7 +1326,7 @@ export class MiniAppServer {
       }
       return;
     }
-    if (url.pathname === "/api/local-window") {
+    if (url.pathname === "/api/local-window" || url.pathname === "/api/local-window/embed") {
       if (method !== "POST" || !loopbackRequest(request) || this.#requireTelegramAuth
           || request.headers["sec-fetch-site"] !== "same-origin"
           || !this.#localAccessSecret || !this.#openLocalWindow) {
@@ -1338,8 +1340,19 @@ export class MiniAppServer {
         return;
       }
       try {
+        let frameUrl;
+        if (url.pathname.endsWith("/embed")) {
+          const parentOrigin = request.headers.origin;
+          if (parentOrigin === URL.parse("http://" + request.headers.host)?.origin) {
+            frameUrl = localWindowFrameUrl(parentOrigin, await this.#refreshLocalAccessSecret());
+          }
+          if (!frameUrl) {
+            json(response, 403, { error: "Требуется локальная страница Hub." }, method);
+            return;
+          }
+        }
         await this.#openLocalWindow();
-        json(response, 202, { ok: true }, method);
+        json(response, 202, { ok: true, ...(frameUrl ? { frameUrl } : {}) }, method);
       } catch {
         json(response, 503, { error: "Не удалось открыть панель через RuntimeHost." }, method);
       }
@@ -1955,6 +1968,9 @@ export class MiniAppServer {
       const timing = readTiming("health");
       const read = () => this.#health.snapshot();
       const { capabilities, startup, ...summary } = timing ? timing.sync("http-health-read", read) : read();
+      const challenge = request.headers["x-agent-hub-entry-challenge"];
+      const entryProof = challenge && summary.ready && !this.#requireTelegramAuth && loopbackRequest(request)
+        ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
       json(response, 200, {
         ok: true,
         ...summary,
@@ -1965,7 +1981,7 @@ export class MiniAppServer {
             operations: startup.operations.map(({ error: _error, ...operation }) => operation),
           },
         } : {}),
-      }, method, { timing });
+      }, method, { timing, headers: entryProof ? { "X-Agent-Hub-Entry-Proof": entryProof } : {} });
       return;
     }
     if (url.pathname === "/api/mobile/update" || url.pathname === "/api/mobile/update.apk") {
@@ -2181,6 +2197,7 @@ export class MiniAppServer {
           telegramRuntime,
           styleNonce,
           externalImages: url.pathname === "/",
+          localWindow: url.pathname === "/" && !this.#requireTelegramAuth && loopbackRequest(request) && Boolean(this.#openLocalWindow),
           headers: frameHeaders,
         },
       );

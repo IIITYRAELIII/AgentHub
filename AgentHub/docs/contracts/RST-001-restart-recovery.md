@@ -5,8 +5,19 @@
 The Windows installation has an independent RuntimeHost entry for emergency
 control. The installed panel release remains pinned separately from the selected
 server release so a failed or older branch cannot remove access to the panel.
-The browser's Server tab opens the independent panel in a named browser tab.
-Starting its Windows owner from Hub requires an authenticated local session.
+An installed package can advance the pin to a verified newer panel capability.
+Branch launch transfers the panel after the exact launch receipt reaches Ready.
+The transfer leaves the Ready Hub and its turn admission unchanged.
+For a branch launch after turns, the panel uses the selected runtime's
+admission scope when a Windows alias and the physical installation path differ.
+The scope is read over authenticated Desktop IPC and must resolve to the same
+installation and data directory. Refusal diagnostics keep the original
+operation ID and bounded cause codes in the existing receipts and trace.
+The browser's Server tab embeds the independent panel in a collapsed section.
+An authenticated local session grants an expiring embed URL scoped to its exact
+parent origin. The local browser entry opens Hub only when the running local
+instance proves readiness, and otherwise opens the full independent panel
+without changing the Hub runtime. See ADR-HUB-643.
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.
@@ -30,12 +41,19 @@ does not validate the candidate for publication. A selected branch is recorded i
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
 
+The standalone and embedded panel render the same two control groups: Hub
+management and branch launch. Feedback and reconciliation for those actions
+remain in the corresponding group. See ADR-HUB-643-two-control-groups.
+The desktop-width groups share the height of the taller group. Embedded sizing
+tracks content changes from the signed frame, and the narrow layout stacks the
+groups without hiding their controls.
+
 ## Manual lock recovery (ADR-HUB-599)
 
-The local emergency panel reads lock evidence independently of the server.
+The authenticated local lock API reads evidence independently of the server.
 An unavailable Desktop IPC connection makes live state unknown. Durable task
 rows and on-disk lease observations remain available through their own readers.
-The panel uses its existing loopback Origin and session token, then uses
+The API uses the existing loopback Origin and session token, then uses
 authenticated Desktop IPC for actions that belong to a live Hub.
 
 Manual retirement of an interprocess lock requires the observed native file

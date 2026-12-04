@@ -557,7 +557,7 @@ export function createDesktopShellComposition({
 
   const desktopActions = desktopCommands.desktopSnapshotActions;
   const readInstallerOperation = () => installerCutoverOperation(maintenanceOperations, config.dataDir);
-  const runtimeHealth = () => {
+  const runtimeHealth = ({ includeInstallerWaitScope } = {}) => {
     const health = agentHubRuntimeHealth.snapshot();
     return {
       ...health,
@@ -568,6 +568,7 @@ export function createDesktopShellComposition({
         pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
         maintenanceCount: streamMaintenance.activeCount(),
       }),
+      ...(includeInstallerWaitScope ? { localBranchWaitDataDir: config.dataDir } : {}),
       ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
         ? { packageHandoff: { protocol: 1 } } : {}),
       process: {

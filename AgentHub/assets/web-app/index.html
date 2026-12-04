@@ -1785,10 +1785,11 @@
               <span class="server-state-dot" data-server-state-dot aria-hidden="true"></span>
             </header>
             <dl class="server-facts" data-server-facts></dl>
-            <div class="server-config-actions" data-local-window-action hidden>
-              <button type="button" class="chip-button ghost">Emergency Panel</button>
-              <span role="status" aria-live="polite"></span>
-            </div>
+            <details class="server-local-window" data-local-window-action hidden>
+              <summary>Управление Agent Hub</summary>
+              <p role="status" hidden></p>
+              <iframe title="Управление Agent Hub" sandbox="allow-scripts allow-same-origin" hidden></iframe>
+            </details>
           </section>
 
           <section class="server-card" aria-labelledby="server-config-title">

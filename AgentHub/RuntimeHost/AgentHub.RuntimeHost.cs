@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.ExceptionServices;
@@ -107,6 +108,14 @@ namespace AgentHub.RuntimeHost
         private static extern uint ResumeThread(IntPtr thread);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationProcess(IntPtr process, int informationClass, IntPtr value, uint size, out uint used);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CommandLineToArgvW(string commandLine, out int count);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
         [DllImport("advapi32.dll", SetLastError = true)]
@@ -519,6 +528,8 @@ namespace AgentHub.RuntimeHost
             {
                 if (args.Length == 1 && (args[0] == "--local-window-web" || args[0] == "--local-window"))
                     return OpenLocalWindowWeb(runtimeRoot);
+                if (args.Length == 1 && args[0] == "--open-local")
+                    return OpenLocalBrowser(runtimeRoot);
                 if (args.Length >= 4 && args[0] == "--local-window-worker")
                 {
                     runtimeRoot = Path.GetFullPath(args[1]);
@@ -666,6 +677,8 @@ namespace AgentHub.RuntimeHost
             }
             EnsureDirectoryWithoutReparsePoint(releaseRoot, "Agent Hub runtime release is missing or unsafe");
             MeasureStartup(runtimeRoot, "manifest-verify", "io", delegate { VerifyManifest(releaseRoot, current, runtimeRoot); });
+            if (!checkOnly && ManifestDeclares(releaseRoot, "src/composition/local-window-web/panel-server.mjs"))
+                InstallLocalBrowserShortcut(runtimeRoot);
 
             string packageEntry = Path.Combine(releaseRoot, "src", "runtime", "runtime-package-handoff.mjs");
             bool packageHandoffAvailable = MeasureStartup(runtimeRoot, "package-manifest", "io", delegate {
@@ -1278,6 +1291,54 @@ namespace AgentHub.RuntimeHost
                 throw new InvalidOperationException("Invalid local window operation or release");
         }
 
+        private static int OpenLocalBrowser(string root)
+        {
+            const string origin = "http://127.0.0.1:47831";
+            var elapsed = Stopwatch.StartNew();
+            bool started = false;
+            while (elapsed.ElapsedMilliseconds < 15000)
+            {
+                string entry = origin + "/hub";
+                if (!ProbeLocalBrowserEntry(entry, "HEAD", HttpStatusCode.NoContent, "X-Agent-Hub-Panel", "1"))
+                {
+                    entry = origin + "/open";
+                    if (!ProbeLocalBrowserEntry(entry, "GET", HttpStatusCode.SeeOther, "Location", "/"))
+                        entry = null;
+                }
+                if (entry != null)
+                {
+                    using (Process browser = Process.Start(new ProcessStartInfo(entry) { UseShellExecute = true })) { }
+                    return 0;
+                }
+                if (!started)
+                {
+                    StartLocalWindowWebAtStartup(root);
+                    started = true;
+                }
+                Thread.Sleep(150);
+            }
+            throw new InvalidOperationException("The local Agent Hub management panel did not respond");
+        }
+
+        private static bool ProbeLocalBrowserEntry(string url, string method, HttpStatusCode status, string header, string value)
+        {
+            try
+            {
+                var probe = (HttpWebRequest)WebRequest.Create(url);
+                probe.Method = method;
+                probe.Proxy = null;
+                probe.AllowAutoRedirect = false;
+                probe.Timeout = 500;
+                using (var response = (HttpWebResponse)probe.GetResponse())
+                    return response.StatusCode == status && response.Headers[header] == value;
+            }
+            catch (WebException error)
+            {
+                if (error.Response != null) error.Response.Dispose();
+                return false;
+            }
+        }
+
         private static void StartLocalWindowWebAtStartup(string root)
         {
             try
@@ -1309,14 +1370,160 @@ namespace AgentHub.RuntimeHost
                 CloseHandle(child.Process);
                 return 0;
             }
-            string gateName = AcceptanceObjectName(Path.GetDirectoryName(StableHostImage(root))) + ".local-window-web";
-            using (var gate = new Mutex(false, gateName))
+            using (var gate = LocalWindowPanelGate(root))
             {
                 bool held;
                 try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
                 if (!held) return 0;
                 try { return RunLocalWindowWeb(root); }
                 finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        private static Mutex LocalWindowPanelGate(string root)
+        {
+            return new Mutex(false, AcceptanceObjectName(Path.GetDirectoryName(StableHostImage(root))) + ".local-window-web");
+        }
+
+        private static string[] PanelProcessArguments(IntPtr process)
+        {
+            const int processCommandLine = 60;
+            uint size;
+            NtQueryInformationProcess(process, processCommandLine, IntPtr.Zero, 0, out size);
+            if (size == 0 || size > 131072) return null;
+            IntPtr body = Marshal.AllocHGlobal(checked((int)size));
+            try
+            {
+                uint used;
+                if (NtQueryInformationProcess(process, processCommandLine, body, size, out used) != 0) return null;
+                var text = Marshal.PtrToStringUni(Marshal.ReadIntPtr(body, IntPtr.Size),
+                    unchecked((ushort)Marshal.ReadInt16(body)) / 2);
+                int count;
+                IntPtr argv = CommandLineToArgvW(text, out count);
+                if (argv == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                try
+                {
+                    var arguments = new string[count];
+                    for (int i = 0; i < count; i++) arguments[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size));
+                    return arguments;
+                }
+                finally { LocalFree(argv); }
+            }
+            finally { Marshal.FreeHGlobal(body); }
+        }
+
+        private static long PanelProcessBirth(IntPtr process)
+        {
+            long born, exit, kernel, user;
+            if (!GetProcessTimes(process, out born, out exit, out kernel, out user))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return born;
+        }
+
+        private static void CheckPanelUpgrade(string root, string operation, string release, IntPtr panel)
+        {
+            var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+            if (RequiredString(pointer, "current") != release || RequiredString(pointer, "localWindowRelease") != release)
+                throw new InvalidOperationException("The selected Hub or panel pin changed during panel upgrade");
+            var receipt = ReadJsonObject(LocalWindowReceipt(root, operation, ".json"));
+            var instance = ReadSharedInstance(Path.Combine(root, "data", "bot.lock"));
+            string action = RequiredString(receipt, "action");
+            if (RequiredString(receipt, "id") != operation || (action != "launch-branch" && action != "launch-branch-after-turns")
+                || RequiredString(receipt, "phase") != "ready" || RequiredString(receipt, "release") != release
+                || RequiredString(instance, "releaseId") != release || RequiredString(instance, "localStartOperationId") != operation
+                || !Object.Equals(instance["ready"], true))
+                throw new InvalidOperationException("The original branch launch does not own the Ready Hub");
+            int currentNode = Convert.ToInt32(instance["pid"], CultureInfo.InvariantCulture);
+            int hostPid = Int32.Parse(File.ReadAllText(LocalWindowReceipt(root, operation, ".launched")), CultureInfo.InvariantCulture);
+            using (Process node = Process.GetProcessById(currentNode))
+            using (Process host = Process.GetProcessById(hostPid))
+            {
+                IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, hostPid));
+                try
+                {
+                    VerifyLocalWindowCohort(root, node, host, job);
+                    if (!OwnsLocalWindowLaunch(root, operation, release, instance, host) || node.HasExited || host.HasExited)
+                        throw new InvalidOperationException("The original branch launch lost its Ready process");
+                    bool inHubJob;
+                    if (panel != IntPtr.Zero && (!IsProcessInJob(panel, job, out inHubJob) || inHubJob))
+                        throw new InvalidOperationException("The old panel Node is not independent from the Ready Hub Job");
+                }
+                finally { if (job != IntPtr.Zero) CloseHandle(job); }
+            }
+        }
+
+        private static int UpgradeLocalWindowPanel(string root, string operation, string release, string previous)
+        {
+            CheckLocalWindowIdentity(operation, release);
+            CheckLocalWindowIdentity(operation, previous);
+            if (release == previous) throw new InvalidOperationException("Invalid independent panel upgrade");
+            Mutex packageGate = EnterPackageGate(root);
+            IntPtr owner = IntPtr.Zero, panel = IntPtr.Zero;
+            try
+            {
+                CheckPanelUpgrade(root, operation, release, IntPtr.Zero);
+                string stable = StableHostImage(root);
+                string entry = Path.Combine(root, "releases", previous, "src", "composition", "local-window-web", "panel-server.mjs");
+                foreach (Process node in Process.GetProcessesByName("node"))
+                using (node)
+                {
+                    IntPtr child = OpenProcess(0x1000 | 0x100000 | 1, false, (uint)node.Id);
+                    if (child == IntPtr.Zero) continue;
+                    try
+                    {
+                        var argv = PanelProcessArguments(child);
+                        if (argv == null || argv.Length < 2
+                            || !String.Equals(argv[1].Replace('/', '\\'), entry, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (panel != IntPtr.Zero) throw new InvalidOperationException("Independent panel owner is ambiguous");
+                        int parent = ProcessParentId(node.Id);
+                        owner = OpenProcess(0x1000 | 0x100000, false, (uint)parent);
+                        if (owner == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                        string image = ProcessImage(owner);
+                        var hostArgs = PanelProcessArguments(owner);
+                        if (hostArgs == null || hostArgs.Length != 2
+                            || (hostArgs[1] != "--local-window-web" && hostArgs[1] != "--local-window"))
+                            throw new InvalidOperationException("The old panel wrapper has a different launch mode");
+                        if (!String.Equals(image, stable, StringComparison.OrdinalIgnoreCase)
+                            && (!String.Equals(Path.GetDirectoryName(image), Path.GetDirectoryName(stable), StringComparison.OrdinalIgnoreCase)
+                                || !Regex.IsMatch(Path.GetFileName(image), @"^\.stable-runtime-replaced-[a-f0-9-]{36}\.exe$", RegexOptions.IgnoreCase)))
+                            throw new InvalidOperationException("The old panel wrapper image is outside the runtime installation");
+                        if (WaitForSingleObject(owner, 0) != 258 || WaitForSingleObject(child, 0) != 258
+                            || PanelProcessBirth(owner) > PanelProcessBirth(child) || ProcessParentId(node.Id) != parent)
+                            throw new InvalidOperationException("The old panel wrapper or Node process changed");
+                        if (ProcessLogonIdentity(owner) != ProcessLogonIdentity(GetCurrentProcess())
+                            || ProcessLogonIdentity(owner) != ProcessLogonIdentity(child))
+                            throw new InvalidOperationException("The old panel and current Hub belong to different Windows logons");
+                        bool ownerJob;
+                        if (!IsProcessInJob(owner, IntPtr.Zero, out ownerJob) || ownerJob)
+                            throw new InvalidOperationException("The old panel wrapper Job is not independent");
+                        panel = child;
+                        child = IntPtr.Zero;
+                    }
+                    finally { if (child != IntPtr.Zero) CloseHandle(child); }
+                }
+                if (panel == IntPtr.Zero)
+                {
+                    using (var gate = LocalWindowPanelGate(root))
+                    {
+                        bool acquired;
+                        try { acquired = gate.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
+                        if (!acquired) throw new InvalidOperationException("The current independent panel owner is unproved");
+                        gate.ReleaseMutex();
+                    }
+                    return 0;
+                }
+                CheckPanelUpgrade(root, operation, release, panel);
+                if (!TerminateProcess(panel, 0) && WaitForSingleObject(panel, 0) != 0)
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (WaitForSingleObject(panel, 5000) != 0 || WaitForSingleObject(owner, 5000) != 0)
+                    throw new InvalidOperationException("The original independent panel did not exit");
+                return 0;
+            }
+            finally
+            {
+                if (panel != IntPtr.Zero) CloseHandle(panel);
+                if (owner != IntPtr.Zero) CloseHandle(owner);
+                LeaveAcceptanceGate(ref packageGate);
             }
         }
 
@@ -1608,6 +1815,8 @@ namespace AgentHub.RuntimeHost
 
         private static int RunLocalWindowWorker(string root, string[] args)
         {
+            if (args.Length == 4 && args[0] == "--local-window-panel-upgrade")
+                return UpgradeLocalWindowPanel(root, args[1], args[2], args[3]);
             if (args.Length == 5 && args[0] == "--local-window-retire") return RetireFromLocalWindow(root, args);
             if (args.Length == 5 && args[0] == "--local-window-retire-launch") return RetireFromLocalWindow(root, args, true);
             if (args.Length == 3 && args[0] == "--local-window-launch") return LaunchFromLocalWindow(root, args[1], args[2]);
@@ -2654,7 +2863,21 @@ namespace AgentHub.RuntimeHost
             throw new FileNotFoundException("Node.js executable was not found");
         }
 
+        private static void InstallLocalBrowserShortcut(string runtimeRoot)
+        {
+            string shortcut = Path.Combine(runtimeRoot, "Agent Hub.lnk");
+            if (File.Exists(shortcut)) return;
+            try { WriteShortcut(runtimeRoot, shortcut, "--open-local"); }
+            catch (Exception error) { WriteFailure(runtimeRoot, error); }
+        }
+
         private static void InstallAutostart(string runtimeRoot)
+        {
+            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            WriteShortcut(runtimeRoot, Path.Combine(startup, AutostartShortcutName), String.Empty);
+        }
+
+        private static void WriteShortcut(string runtimeRoot, string shortcutPath, string arguments)
         {
             string executable = Assembly.GetExecutingAssembly().Location;
             if (!String.Equals(
@@ -2662,11 +2885,9 @@ namespace AgentHub.RuntimeHost
                 runtimeRoot,
                 StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException("RuntimeHost must be installed before enabling autostart");
+                throw new InvalidOperationException("RuntimeHost must be installed before creating a shortcut");
             }
 
-            string startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            string shortcutPath = Path.Combine(startup, AutostartShortcutName);
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null)
             {
@@ -2685,7 +2906,7 @@ namespace AgentHub.RuntimeHost
                     new object[] { shortcutPath });
                 Type shortcutType = shortcut.GetType();
                 shortcutType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { executable });
-                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { String.Empty });
+                shortcutType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { arguments });
                 shortcutType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { runtimeRoot });
                 shortcutType.InvokeMember("WindowStyle", BindingFlags.SetProperty, null, shortcut, new object[] { 7 });
                 shortcutType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "Agent Hub" });
@@ -2699,7 +2920,7 @@ namespace AgentHub.RuntimeHost
             }
             if (!File.Exists(shortcutPath))
             {
-                throw new InvalidOperationException("Agent Hub autostart shortcut was not created");
+                throw new InvalidOperationException("Agent Hub shortcut was not created");
             }
         }
 
