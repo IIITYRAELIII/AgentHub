@@ -601,6 +601,10 @@ export function createDesktopSnapshotFactory({
         }
         : {}),
       ...(responseItem?.phase ? { responsePhase: String(responseItem.phase) } : {}),
+      ...(run.provider === "codex" && run.turnId && run.responseItemId && responseItem?.turnId === run.turnId
+        && responseItem.status === "completed" && responseItem.textComplete !== false
+        && ["final", "final_answer", "finalAnswer"].includes(responseItem.phase)
+        && responseProjection.text.trim() ? { responseFinalItemCompleted: true } : {}),
       clientUserMessageId: run.clientUserMessageId ?? null,
       submittedAt: run.submittedAt ?? runUserMessages[0]?.submittedAt ?? runUserMessages[0]?.time ?? run.startedAt ?? null,
       responseItemId: run.responseItemId ?? null,

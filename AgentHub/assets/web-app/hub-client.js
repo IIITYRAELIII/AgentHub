@@ -134,6 +134,7 @@ let appliedSnapshotGeneration = 0;
 const responseSnapshotBaselines = new WeakMap();
 let observedServerIdentity = readStoredServerIdentity();
 let selectedTaskId = readSelectedTaskId();
+let selectedFinalPaint = null;
 let refreshTimer = null;
 let rateLimitRefreshTimer = null;
 let rateLimitRefreshRange = window.AgentHubStatisticsControls.storedLimitsRange(window.localStorage);
@@ -591,7 +592,9 @@ function readSelectedTaskId() {
 }
 
 function rememberSelectedTaskId(id) {
-  selectedTaskId = String(id ?? "").trim();
+  const nextId = String(id ?? "").trim();
+  if (selectedTaskId !== nextId) clearSelectedFinalPaint();
+  selectedTaskId = nextId;
   const page = historyPageByTask.get(selectedTaskId);
   if (page && sameIdentity(page.identity, taskIdentity(selectedTaskId))) {
     page.reusable = true;
@@ -1015,6 +1018,80 @@ function observeFirstResponsePaint(taskIdValue, live, started) {
     }, () => showing() && liveCardsByTask.get(taskIdValue)?.turnId === turnId,
     outcome => { if (outcome !== "succeeded") clear(); });
   if (!scheduled) clear();
+}
+
+function clearSelectedFinalPaint() {
+  selectedFinalPaint?.pause();
+  selectedFinalPaint = null;
+}
+
+function liveFinalIntersectsViewport(body, scroll) {
+  const outer = scroll.getBoundingClientRect();
+  const inner = body.getBoundingClientRect();
+  return Math.min(inner.bottom, outer.bottom, window.innerHeight) > Math.max(inner.top, outer.top, 0)
+    && Math.min(inner.right, outer.right, window.innerWidth) > Math.max(inner.left, outer.left, 0);
+}
+
+function observeCompletedLiveFinal(id, live, started, requestTraceId) {
+  const commandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
+  if (!live?.finalItemCompleted || !commandId || !live.itemId) {
+    clearSelectedFinalPaint();
+    return;
+  }
+  const { provider, threadId, turnId, itemId } = live;
+  const key = JSON.stringify([id, provider, threadId, turnId, itemId, commandId]);
+  if (selectedFinalPaint?.key === key) {
+    selectedFinalPaint.resume();
+    return;
+  }
+  clearSelectedFinalPaint();
+  let observer = null;
+  const pause = () => { observer?.disconnect(); observer = null; };
+  const paint = { key, pause, scheduled: false, done: false };
+  const current = () => {
+    const active = liveCardsByTask.get(id);
+    return selectedFinalPaint === paint && selectedTaskId === id && document.documentElement.dataset.view === "chat"
+      && active?.finalItemCompleted && active.provider === provider && active.threadId === threadId
+      && active.turnId === turnId && active.itemId === itemId
+      && liveUserMessagesByTask.get(id)?.clientUserMessageId === commandId;
+  };
+  const metadata = { provider, threadId, turnId, streamId: id, requestTraceId, clientAssetRevision, documentInstanceId };
+  paint.resume = () => {
+    if (document.hidden || !current()) { pause(); return; }
+    if (paint.done || paint.scheduled || observer) return;
+    const pane = document.querySelector("[data-chat-pane]");
+    if (pane?.dataset.streamChatTaskId !== id) return;
+    const scroll = pane.querySelector("[data-chat-scroll]");
+    const body = scroll?.querySelector("[data-chat-live] [data-live-body]");
+    if (!body) return;
+    paint.scheduled = commandTrace.afterPaint("ui-render", "terminal-live-final-paint", started, commandId,
+      metadata, () => {
+        if (!body.isConnected || pane.dataset.streamChatTaskId !== id) {
+          return { outcome: "cancelled" };
+        }
+        if (!liveFinalIntersectsViewport(body, scroll)) {
+          if (typeof IntersectionObserver === "function") {
+            const watch = new IntersectionObserver((entries) => {
+              if (observer !== watch
+                || !entries.some(entry => entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0)) return;
+              pause();
+              paint.resume();
+            }, { root: scroll });
+            observer = watch;
+            watch.observe(body);
+          }
+          return { outcome: "cancelled", metadata: { render: "offscreen" } };
+        }
+        return { outcome: "succeeded",
+          metadata: { count: body.querySelectorAll("button[data-response-citation-target]").length } };
+      }, current, (outcome) => {
+        paint.scheduled = false;
+        paint.done = outcome === "succeeded";
+      });
+  };
+  selectedFinalPaint = paint;
+  commandTrace.record("ui-control", "terminal-live-final-received", 0, commandId, metadata);
+  paint.resume();
 }
 
 function liveUserMessagesSignature(run) {
@@ -1649,6 +1726,7 @@ function clearDurablyCompletedLiveCard(taskIdValue) {
     },
   );
   if (!completedIdentity) return false;
+  if (taskIdValue === selectedTaskId) clearSelectedFinalPaint();
   liveCardsByTask.delete(taskIdValue);
   liveProbeByTask.delete(taskIdValue);
   liveUserMessagesByTask.delete(taskIdValue);
@@ -1861,6 +1939,7 @@ function updateLiveMessage(taskIdValue, selected) {
     activityTimeline: run.activityTimeline,
     activityGroups: run.activityGroups ?? [],
     responsePhase: phase,
+    finalItemCompleted: run.responseFinalItemCompleted === true,
     responseAnnotationReferences: references ?? (sameLiveFinal ? previousLive.responseAnnotationReferences : []),
     threadId: selected.threadId,
     turnId: run.turnId,
@@ -3515,6 +3594,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       const live = updateLiveMessage(stableTaskId, task);
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
+        observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot));
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
         if (live?.responseAnnotationReferences?.length && isFinalResponsePhase(live.responsePhase)) {
           observeTerminalCitationPaint(stableTaskId, live, task.run?.clientUserMessageId, liveStarted, "live-final",
@@ -4222,6 +4302,7 @@ function considerDisplayedFinal(id) {
 }
 
 document.querySelector("[data-chat-scroll]")?.addEventListener("scroll", () => {
+  selectedFinalPaint?.resume();
   if (focusedHistoryWindowByTask.get(selectedTaskId)?.priorityFinal) considerDisplayedFinal(selectedTaskId);
 }, { passive: true });
 
@@ -4235,6 +4316,7 @@ function cancelReadPaint(id, entry, render) {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") {
+    selectedFinalPaint?.pause();
     for (const [id, entry] of acknowledgedFinalByTask) if (entry.phase === "paint") cancelReadPaint(id, entry, "hidden");
     return;
   }
@@ -4244,6 +4326,12 @@ document.addEventListener("visibilitychange", () => {
     requestAnimationFrame(resume);
   }
   considerDisplayedFinal(selectedTaskId);
+  selectedFinalPaint?.resume();
+  const task = snapshotTask(lastSnapshot, selectedTaskId);
+  if (document.documentElement.dataset.view === "chat" && task
+    && projectedActiveUserRun(selectedTaskId, task) && !liveCardsByTask.get(selectedTaskId)?.finalItemCompleted) {
+    void refresh();
+  }
 });
 
 function dataUrlBody(dataUrl) {
