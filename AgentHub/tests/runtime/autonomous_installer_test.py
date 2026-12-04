@@ -1371,8 +1371,13 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
     def test_installer_negotiates_legacy_wait_or_force_before_native_retirement(self):
         run = subprocess.run
         native_refusals = ("native-cas-rejected", "native-ack-lost", "refusal-store-unavailable")
+        fence_changes = {
+            "changed-fence-bytes": "src/application/installer-cutover.mjs",
+            "changed-maintenance-counter": "src/application/stream-maintenance-registry.mjs",
+            "changed-maintenance-gate": "src/composition/provider-application-composition.mjs",
+        }
         for scenario in ("drained", "renamed-build", "wrong-original", "unknown", "still-open", "stale-revision",
-                         "create-lost-ack", "unproven-fence", "changed-fence-bytes", "malformed-health", "probe-timeout",
+                         "create-lost-ack", "unproven-fence", *fence_changes, "malformed-health", "probe-timeout",
                          "calendar-force", "missing-capability-force",
                          "foreign-no-capability", *native_refusals):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
@@ -1389,20 +1394,26 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                             encoding="utf-8")
                 old = root/"releases/legacy"
                 old.mkdir(parents=True)
-                fence_file = old/"src/fixture-admission-owner.mjs"
-                fence_file.parent.mkdir()
-                fence_file.write_bytes(b"fixture exact admission fence")
-                fence_path = fence_file.relative_to(old).as_posix()
-                fence_hash = installer.file_hash(fence_file)
-                fence_record = dict(path=fence_path, sha256=fence_hash, bytes=fence_file.stat().st_size)
-                if scenario == "changed-fence-bytes":
-                    fence_file.write_bytes(b"fixture changed safety owner")
+                fence_hashes = {}
+                fence_records = []
+                for relative in fence_changes.values():
+                    fence_file = old/relative
+                    fence_file.parent.mkdir(parents=True, exist_ok=True)
+                    fence_file.write_text("// fixture " + relative, encoding="utf-8")
+                    digest = installer.file_hash(fence_file)
+                    fence_hashes[relative] = digest
+                    fence_records.append(dict(path=relative, sha256=digest, bytes=fence_file.stat().st_size))
+                    if relative == fence_changes.get(scenario):
+                        fence_file.write_text("// unreviewed " + relative, encoding="utf-8")
+                        if scenario != "changed-fence-bytes":
+                            # A consistent manifest does not approve different owner bytes.
+                            fence_records[-1].update(sha256=installer.file_hash(fence_file), bytes=fence_file.stat().st_size)
                 manifest = old/"runtime-manifest.json"
                 installer._write_record(manifest, dict(
                     releaseVersion={"renamed-build": "2.1.25+build.29930000"}.get(scenario,
                         "2026.10.12.1" if calendar_force else "2.1.31+build.29931213"),
                     publicationRevision="0"*40,
-                    files=[] if scenario == "unproven-fence" else [fence_record]))
+                    files=[] if scenario == "unproven-fence" else fence_records))
                 previous = dict(releaseId="legacy", manifestSha256=installer.file_hash(manifest))
                 archive, request = Path(temp)/"package.zip", cache/"request.json"
                 archive.touch()
@@ -1504,7 +1515,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     return processes, (root, root)
 
                 with ExitStack() as mocks:
-                    mocks.enter_context(patch.dict(installer.LEGACY_WAIT_FENCE_FILES, {fence_path:fence_hash}, clear=True))
+                    mocks.enter_context(patch.dict(installer.LEGACY_WAIT_FENCE_FILES, fence_hashes, clear=True))
                     for name, result in (
                         ("extract_verified", dict(releaseId="target")),
                         ("verified_worker_scope", dict(pid=os.getpid())),
@@ -1529,7 +1540,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         with self.assertRaisesRegex(RuntimeError, {
                             "wrong-original": "identity/admission", "unknown": "activity is unknown",
                             "still-open": "identity/admission", "unproven-fence": "cannot confirm wait-current",
-                            "changed-fence-bytes": "cannot confirm wait-current",
+                            **dict.fromkeys(fence_changes, "cannot confirm wait-current"),
                             "malformed-health": "Invalid waiting Hub health", "probe-timeout": "health timed out",
                             "stale-revision": "wait-complete exited", "create-lost-ack": "create exited",
                             "foreign-no-capability": "not the selected native Hub",
@@ -1554,9 +1565,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     else:
                         self.assertEqual((receipt["status"], receipt["phase"]), ("failed", "installer-force-refused-before-stop"))
                         self.assertFalse(receipt["metadata"]["autonomousError"]["nativeStopAttempted"])
-                elif scenario in ("unproven-fence", "changed-fence-bytes", "malformed-health", "probe-timeout",
+                elif scenario in ("unproven-fence", *fence_changes, "malformed-health", "probe-timeout",
                                    "foreign-no-capability"):
                     self.assertIsNone(receipt)
+                    self.assertNotIn("create", calls)
                     result = installer._read_record(cache/"result.json")
                     self.assertEqual((result["status"], result["phase"], result["outcome"]),
                                      ("failed", "installer-refused-before-admission", "refused"))

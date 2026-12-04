@@ -2145,6 +2145,8 @@ LEGACY_WAIT_FENCE_FILES = {
     "src/application/deferred-input-store.mjs": "4e3c202f2b04bb495eced269967b92a73ae62e2d9f86a1b24898737c050be913",
     "src/application/installer-cutover.mjs": "4506bd1482db603e7a5de9e087fc83ec953d25943400cd6f0120c62b7831f8cf",
     "src/application/run-coordinator.mjs": "4f6cb9f8d9467561c65c4aaa7167b5e1d17475c19ccc275d9ad7dd48cf793259",
+    "src/application/stream-context-maintenance-service.mjs": "e9b2911f64b1ac6b6420401067b7f1982a7e3a13c7aa6cab558988ad296aedae",
+    "src/application/stream-maintenance-registry.mjs": "fbc75534370c134c3018d0dc9b07dced7a32bb1f7bfbe5f25fc563469775a4b5",
     "src/composition/agent-hub-composition.mjs": (
         "622a7ac3c0728f943243f07cdf226149920968270e77cec4cc719a45c30e3baa",
         "e503b0f8a0df1846a3ae55ca6f42964a8f7d049ac1be68f573c18115ddaf0c05",
@@ -2156,6 +2158,14 @@ LEGACY_WAIT_FENCE_FILES = {
         "cea6b46823308ea51cca1ef0fc58e2ef6e46d3039fe5066216e972cb708fe2c2",
     ),
     "src/composition/interaction-shell-phase-composition.mjs": "e5b74c0a5b4fbfb88c90dff652f69e32352917417f4e6f93e28cf1ab5cca5865",
+    "src/composition/provider-application-composition.mjs": (
+        "b0b93674c442177710b3e7b3a7dd492a4fd4422b1a76a69e1afa0786a02c6d0d",
+        "276af1c240e720da1e61e44c61e9235c9c264e2182512d84f2503511ffde4b31",
+    ),
+    "src/composition/runtime-data-composition.mjs": (
+        "7a074456b4dbd57da489878ae8e2f30afc8780dafd1d59c2442a73b53a322e86",
+        "d19b83d7bd6db5e57959864d1935d5328a2da79176b20c098cefa197b34878d6",
+    ),
     "src/domain/task-runs.mjs": "1bc4778a08c4dc7b8fa9864b7ff9ebcf34164714b00740924ae2a4f39d895f23",
     "src/infrastructure/persistence/maintenance-operation-store.mjs": "566a47a422e01e1dc0db4c6d0a603b4def64821116a85060e6a335f017f0b8c9",
     "src/infrastructure/persistence/runtime-state-store.mjs": "b7880dc659e19d3b644c4f39d773daf15ee1b9905e02f7d89b3bf00444a2e964",

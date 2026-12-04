@@ -9,8 +9,9 @@ the maintenance original is active.
 Negotiate protocol 2 when advertised. The historical manual 2.1.24 and
 published 2.1.31 share a legacy fence. Its compatibility identity is the
 verified installed code of the cutover adapter, desktop run wiring,
-admission coordinator, and maintenance/queue stores. The incoming installer
-binds the fingerprint to the verified prior manifest and installed files.
+admission coordinator, maintenance registry and its construction, and
+the provider wiring that blocks new automatic context maintenance.
+The installer binds the fingerprint to the verified prior manifest and installed files.
 Release names, version numbers and protocol 1 alone do not prove that a
 runtime fences admission. The authenticated Ready Node must report a
 well-formed unclaimed gate before registering a legacy wait. Continue
