@@ -13,7 +13,23 @@ needs the existing settled original, recovery protection and exact physical proo
 Installer storage still requires proof of worker retirement and custody. Cutover
 keeps its existing pre-admission check, and shutdown stops new effects and joins
 the outstanding file operation before releasing the lease or closing stores.
-After restart, the existing owner continues the same child.
+After restart, the existing owner continues the same child. A background
+partial pass with confirmed logical backup bytes schedules its next pass after
+one second, even when discovery of another owner is deferred by an ordinary
+turn. This delay requires that the latest durable outcome for an original in
+the pass is that productive partial. A later unknown, retained or completed
+outcome clears only that original's eligibility for the shorter delay. Each
+pass still releases the lease between invocations, and normal delays apply
+without eligible progress. Discovery cursors,
+pending-original rotation and per-entry admission stay in the same journal.
+
+The existing bounded trace records one scheduler span under the retention
+original and one owner span under each existing child. The scheduler records
+timer delay and observed wait, lease admission and release, and discovery,
+preview, bookkeeping and owner elapsed time. The owner records census,
+validation, checkpoint and native-delete durations. Checkpoint elapsed
+includes the backing writer queue when present, and lease admission includes
+initialization of the owning lease. The spans contain no paths or file bodies.
 
 The Windows/SQLite fixture holds an ordinary turn in the runtime run registry
 during automatic physical removal, compares the retained copies and update
