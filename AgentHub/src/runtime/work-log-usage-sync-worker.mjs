@@ -8,6 +8,7 @@ import {
   projectWorkLogAccountUsage,
   projectWorkLogUsage,
   sameProjectRoot,
+  syncedUsageRecords,
   taskThreadId,
   WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
   workLogAccountUsageWindow,
@@ -30,6 +31,7 @@ const mutationRequests = new Map();
 // retains only hashes/scalars, not HTML/facts/records; SQLite remains authority.
 // Restart, a failed rendering or any changed dependency requires reconstruction.
 let journalReuse = null;
+const preparedUsageFacts = new WeakMap();
 // Titles are derived metadata. Keep the journal write lock short even when a
 // whole task's history needs renaming, and yield between committed slices.
 const TASK_TITLE_WRITE_BATCH = 16;
@@ -309,9 +311,18 @@ async function projectJournal(payload, id) {
   const turns = Object.fromEntries(Object.entries(normalized.ledger.turns).filter(([, record]) => (
     !roots.some(Boolean) || roots.some((root) => sameProjectRoot(record.projectRoot, root))
   )));
-  const factsSnapshot = await measure("factsReadMs", () => store.projectionFacts());
+  const factsSnapshot = await measure("factsReadMs", () => store.projectionFacts({
+    excludedDeviceId: options.localDeviceId,
+  }));
   const syncedUsageFacts = factsSnapshot.facts;
-  options.syncedUsageEvents = syncedUsageFacts;
+  options.preparedSyncedUsageRecords = await measure("factsPrepareMs", () => {
+    let records = preparedUsageFacts.get(syncedUsageFacts);
+    if (!records) {
+      records = syncedUsageRecords(syncedUsageFacts);
+      if (factsSnapshot.cacheRetained) preparedUsageFacts.set(syncedUsageFacts, records);
+    }
+    return records;
+  });
   const lazyPayload = await measure("renderMs", () => full
     ? buildLazyJournalPayload(projectWorkLogUsage(`# Глобальный журнал работ\n${rateLimits ? `${rateLimits}\n` : ""}`, turns, options))
     : incrementalJournalProjection(current?.html ?? '', turns, accounting, input.dirtyDates, options));

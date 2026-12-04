@@ -8,6 +8,47 @@ import { DatabaseSync } from "node:sqlite";
 import { detectIdentityCollisions } from "../../../src/domain/usage-facts.mjs";
 import { WorkLogUsageSyncStore } from "../../../src/infrastructure/persistence/work-log-usage-sync-store.mjs";
 
+test("journal usage facts skip local turns without ignoring outside writes or ownership changes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-usage-projection-facts-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const store = new WorkLogUsageSyncStore({ databaseFile, deviceId: "device-local" });
+  const other = new WorkLogUsageSyncStore({ databaseFile, deviceId: "device-remote" });
+  const scope = { excludedDeviceId: "device-local" };
+  const fact = (deviceId, turnId) => ({
+    deviceId, provider: "codex", threadId: "thread", turnId,
+    completedAt: "2026-09-08T10:00:00.000Z", estimatedCredits: 1,
+  });
+  try {
+    await other.importSnapshot({ events: [fact("device-remote", "first")] });
+    const cold = await store.projectionFacts(scope);
+    assert.equal(cold.sourceRead, true);
+    assert.equal(cold.facts.length, 1);
+    await store.ensureTurnFact(fact("device-local", "second"));
+    const warm = await store.projectionFacts(scope);
+    assert.equal(warm.sourceRead, false);
+    assert.strictEqual(warm.facts, cold.facts);
+    assert.notEqual(warm.revision, cold.revision);
+
+    await other.importSnapshot({ events: [fact("device-remote", "third")] });
+    // A subsequent local write cannot approve an external revision.
+    await store.ensureTurnFact(fact("device-local", "fourth"));
+    const refreshed = await store.projectionFacts(scope);
+    assert.equal(refreshed.sourceRead, true);
+    assert.equal(refreshed.facts.length, 2);
+
+    // Identical usage observed locally can change the stored owner.
+    await store.ensureTurnFact(fact("device-local", "third"));
+    const adopted = await store.projectionFacts(scope);
+    assert.equal(adopted.sourceRead, true);
+    assert.equal(adopted.facts.length, 1);
+    assert.equal((await store.projectionFacts()).facts.length, 4);
+    assert.equal((await store.projectionFacts(scope)).sourceRead, true);
+  } finally {
+    await Promise.all([store.close(), other.close()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function observeJournalMaterialization(operation, { fail = null } = {}) {
   const prepare = DatabaseSync.prototype.prepare;
   const observations = [];
