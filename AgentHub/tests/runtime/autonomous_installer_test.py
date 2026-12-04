@@ -663,16 +663,33 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
         self.assertEqual(timings[-1]['outcome'],'failed')
 
     def test_retirement_keeps_only_the_proved_independent_panel(self):
-        root = Path(tempfile.gettempdir()).resolve()/"panel-retirement"
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
         host_image = root/"AgentHub.RuntimeHost.exe"
         node_image = root/"node.exe"
-        panel_entry = root/"releases"/"older-panel"/"src/composition/local-window-web/panel-server.mjs"
+        panel_release = root/"releases"/"older-panel"
+        panel_entry = panel_release/installer.PANEL_NODE_ENTRY
+        panel_entry.parent.mkdir(parents=True)
+        panel_entry.write_bytes(b"verified panel entry")
+        displaced = root/".stable-runtime-replaced-fcc410be-8293-41ad-96d2-dc79b328d678.exe"
+        displaced.write_bytes(b"verified displaced host")
+        tampered = root/".stable-runtime-replaced-8ac55584-d182-4df2-9e2d-0953b9b48958.exe"
+        tampered.write_bytes(b"wrong displaced host")
+        (panel_release/"runtime-manifest.json").write_text(json.dumps({
+            "releaseId": panel_release.name,
+            "files": [
+                {"path": host_image.name, "sha256": installer.file_hash(displaced)},
+                {"path": installer.PANEL_NODE_ENTRY.as_posix(), "sha256": installer.file_hash(panel_entry)},
+            ],
+        }), encoding="utf-8")
 
         def row(pid, parent, image, *arguments):
             return dict(ProcessId=pid, ParentProcessId=parent, ExecutablePath=str(image),
                         Created=str(pid*100), CommandLine=subprocess.list2cmdline([str(image), *map(str, arguments)]))
 
-        for scenario in ("panel", "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
+        for scenario in ("panel", "displaced-image", "displaced-enumerated", "tampered-image",
+                         "legacy-panel-switch", "second-hub", "extra-argument", "foreign-entry",
                          "missing-child", "lost-evidence", "unreadable-owner", "changed-birth", "wrong-parent",
                          "in-job", "separate-panel-job", "panel-in-hub-job", "unproved-hub-job",
                          "reused-selected-pid", "missing-panel-fresh", "missing-image-fresh",
@@ -684,7 +701,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 args = ["--local-window"] if scenario == "legacy-panel-switch" else ["--local-window-web"]
                 if scenario == "extra-argument":
                     args.append("--extra")
-                panel = row(103, 101, host_image, *args)
+                observed_image = displaced if scenario == "displaced-enumerated" else host_image
+                panel = row(103, 101, observed_image, *args)
                 entry = root.parent/"foreign"/panel_entry.relative_to(root) if scenario == "foreign-entry" else panel_entry
                 child = row(104, 103, node_image, entry)
                 descendant = row(105, 104, Path(sys.executable), "panel-child")
@@ -729,7 +747,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 def identity(pid):
                     observed = rows[pid]
                     created = "13" if scenario == "changed-birth" and pid == 104 else observed["Created"]
-                    return dict(created=created, image=observed["ExecutablePath"])
+                    image = observed["ExecutablePath"]
+                    if pid == 103 and scenario in ("displaced-image", "displaced-enumerated", "tampered-image"):
+                        image = str(tampered if scenario == "tampered-image" else displaced)
+                    return dict(created=created, image=image)
 
                 def terminate(handle, _code):
                     killed.append(handle)
@@ -756,7 +777,8 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             101 if scenario == "wrong-parent" and pid == 104 else rows[pid]["ParentProcessId"])), \
                         patch.object(installer, "outside_jobs", side_effect=outside):
                     before_effect = lambda: effects.append(True)
-                    if scenario in ("panel", "separate-panel-job", "legacy-panel-switch", "closed-panel-fresh", "closed-panel-stale-row"):
+                    if scenario in ("panel", "displaced-image", "displaced-enumerated", "separate-panel-job",
+                                    "legacy-panel-switch", "closed-panel-fresh", "closed-panel-stale-row"):
                         retired = installer.stop_selected(root, expected_host=expected, trace=traces.append,
                                                           before_effect=before_effect)
                         self.assertEqual([item["pid"] for item in retired], [102, 101])

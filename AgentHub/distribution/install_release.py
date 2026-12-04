@@ -1341,6 +1341,33 @@ def panel_outside_runtime_cohorts(root, child, rows):
     return all(parent in runtime_hosts for parent in runtime_nodes)
 
 
+def displaced_panel_image_matches(root, native_image, relative_entry):
+    # WMI can retain the stable path while the live panel maps the old image
+    # moved aside by package installation. Bind the image to the release
+    # from which the independent child is already running.
+    stable_image = root/"AgentHub.RuntimeHost.exe"
+    if native_image == stable_image or not installed_panel_host_image(root, native_image):
+        return False
+    release_root = root/"releases"/relative_entry.parts[0]
+    _plain_chain(release_root)
+    manifest_path = release_root/"runtime-manifest.json"
+    _plain(manifest_path)
+    manifest = json.loads(windows_filesystem_path(manifest_path).read_bytes())
+    if not isinstance(manifest, dict) or manifest.get("releaseId") != release_root.name:
+        return False
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return False
+    for name, actual in ((stable_image.name, native_image),
+                         (PANEL_NODE_ENTRY.as_posix(), release_root/PANEL_NODE_ENTRY)):
+        entries = [item for item in files if isinstance(item, dict) and item.get("path") == name]
+        _plain_chain(actual.parent)
+        _plain(actual)
+        if len(entries) != 1 or file_hash(actual) != entries[0].get("sha256"):
+            return False
+    return True
+
+
 def retain_independent_panel(root, host, rows):
     # RuntimeHost breaks away from the Hub before starting its panel child.
     host_pid = int(host["ProcessId"])
@@ -1369,8 +1396,14 @@ def retain_independent_panel(root, host, rows):
                 return None
             handles.append(handle)
             identity = process_identity(handle)
-            if (int(identity["created"])//10 != int(row["Created"])//10
-                    or Path(identity["image"]) != Path(row["ExecutablePath"]).resolve()):
+            if int(identity["created"])//10 != int(row["Created"])//10:
+                return None
+            image = Path(identity["image"])
+            enumerated = Path(row["ExecutablePath"]).resolve()
+            if row is host and image != root/"AgentHub.RuntimeHost.exe":
+                if not installed_panel_host_image(root, enumerated) or not displaced_panel_image_matches(root, image, relative):
+                    return None
+            elif image != enumerated:
                 return None
             identities.append(identity)
         if (process_parent(handles[1]) != host_pid or not outside_jobs(handles[0])
@@ -1611,8 +1644,9 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                     panels.add(pid)
                     continue
                 image = row.get("ExecutablePath")
-                if not image or Path(image).resolve() != root/"AgentHub.RuntimeHost.exe":
+                if not image or not installed_panel_host_image(root, image):
                     continue
+                stable_image = Path(image).resolve() == root/"AgentHub.RuntimeHost.exe"
                 try:
                     same_pid = expected_host is not None and pid == expected_host["pid"]
                     if same_pid and int(row["Created"])//10 != int(expected_host["created"])//10:
@@ -1640,7 +1674,9 @@ def stop_selected(root, *, inspect_only=False, trace=None, capture=None, scope=N
                         panel_proofs[pid] = proof
                     panels.add(pid)
                     continue
-                if expected_host is not None and not same_pid:
+                if not stable_image and not same_pid:
+                    continue
+                if not stable_image or (expected_host is not None and not same_pid):
                     raise RetirementScopeChanged("Selected native Host changed before retirement")
                 hosts.add(pid)
             if len(hosts) > 1:

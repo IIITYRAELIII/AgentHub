@@ -217,6 +217,9 @@ The committed page must stay available until recovery can supply a settled curso
 The cutover owner coordinates admission and proves the old process tree retired
 before backup. Check new input at the boundary, caller exit, descendants and PID
 reuse. Read back the new Ready state or the verified previous runtime.
+When WMI reports a stable image name for a surviving independent panel, check
+the displaced live image and panel entry against the exact installed release.
+Exercise both path reports and a replacement image with the wrong digest.
 
 ### R25. Immutable receipt rules are reused for mutable diagnostics
 Keep receipts immutable. Use the intended streaming reader for large pinned
