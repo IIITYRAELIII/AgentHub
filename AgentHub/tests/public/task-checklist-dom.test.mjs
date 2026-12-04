@@ -169,6 +169,51 @@ test("Task card loads history only when open and rejects late detail revisions a
   }
 });
 
+test("opening a release checklist builds only the Task chooser that is used", { timeout: 45_000 }, async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await openFixture(page);
+  const candidates = Array.from({ length: 600 }, (_, index) => task({
+    id: "candidate-" + index, taskNumber: "TASK-" + index, title: "Candidate " + index,
+  }));
+  const parent = task({
+    checklist: Array.from({ length: 50 }, (_, index) => ({
+      id: "item-" + index, text: "Linked checklist item " + index, position: index, completed: true,
+      linkedTaskId: candidates[index].id,
+    })),
+  });
+  const button = page.locator('[data-checklist-item-id="item-49"] .themed-select-button');
+  const metrics = await page.evaluate(async ({ parent, candidates, workspace }) => {
+    window.AgentHubTaskBoard.setSnapshot({
+      tasks: [parent, ...candidates], workspaces: [workspace], columnOrder: [],
+    });
+    const started = performance.now();
+    document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: parent.id } }));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return {
+      frameMs: Math.round(performance.now() - started),
+      nativeOptions: document.querySelectorAll(".task-checklist-link-select option").length,
+      themedOptions: document.querySelectorAll('[data-task-card-modal] .themed-select-option').length,
+    };
+  }, { parent, candidates, workspace });
+  t.diagnostic(JSON.stringify(metrics));
+  assert.equal(metrics.nativeOptions, 50, "closed choosers only need their placeholder");
+  assert.ok(metrics.themedOptions < 100);
+  await button.press("End");
+  const activeMenu = page.locator(".themed-select-menu:not([hidden])");
+  await assert.doesNotReject(() => activeMenu.locator('[data-value="candidate-599"]').waitFor());
+  assert.equal(await page.locator(".task-checklist-link-select option").count(), 650);
+  await page.waitForFunction(() => document.activeElement?.dataset.value === "candidate-599"
+    && document.activeElement?.closest(".themed-select-menu:not([hidden])"));
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await page.evaluate(() => {
+    const { type, operation, itemId, linkedTaskId } = window.__boardActions.at(-1);
+    return { type, operation, itemId, linkedTaskId };
+  }), { type: "checklist", operation: "link", itemId: "item-49", linkedTaskId: "candidate-599" });
+});
+
 test("Task checklist performs text mutations and ordering through DOM controls", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
@@ -499,6 +544,7 @@ test("checklist link chooser exposes only Tasks from the parent Workspace", asyn
       foreign,
     ]);
     const select = page.locator('[data-checklist-item-id="plain"] select');
+    await page.locator('[data-checklist-item-id="plain"] .themed-select-button').press("ArrowDown");
     assert.equal(await select.locator('option[value="local"]').count(), 1);
     assert.equal(await select.locator('option[value="foreign"]').count(), 0);
   } finally {

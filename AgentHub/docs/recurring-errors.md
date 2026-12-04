@@ -26,6 +26,12 @@ without replay or a fabricated provider result.
 Keep the Hub receipt, provider acceptance and display as separate facts. Reconcile
 a lost receipt by its original ID. Test acceptance before the intake acknowledgement,
 a late acknowledgement, a render failure and reload without a revived queue card.
+The first successful read after an ordinary send can still be idle. Give the
+selected unresolved command a bounded follow-up in the existing snapshot
+scheduler. Keep that deadline and owner after a transient snapshot read failure.
+Do not mark the turn running from intake. Test an early idle snapshot followed by
+a gateway failure and real acceptance, and an intentionally waiting command that
+keeps ordinary polling. Link the follow-up read and visible outcome to the original ID.
 
 ### R04. Context maintenance overtakes user input
 Coordinate maintenance and admission using the same Thread and exact user turn.
@@ -36,6 +42,12 @@ between stages. Verify that the original input is neither lost nor replayed.
 Preserve the chosen delivery mode and resolve the current turn at dispatch.
 Check a paused FIFO head, a steer behind a queued next turn, and a target change.
 Retain the original request ID when the new target is unavailable.
+On an exact queue-steer acceptance or definite refusal, update the original
+card immediately and reconcile the rest through the existing snapshot owner.
+Keep the ambiguous-result path fenced and test both settled outcomes with
+snapshot held. Preserve the original trace ID or link it to the shared read
+when the scheduler coalesces, replaces a stale reply or resets a delta baseline.
+A pending attempt must not look like provider acceptance.
 
 ### R07. Message identity or origin disappears
 Carry client, submission and provider item IDs through parsing, storage and
@@ -55,6 +67,11 @@ the existing owner. Keep commentary distinct from final and retain interrupted
 partial output. Verify phase, body and item ID after history handoff and reload.
 Exercise terminal before final body, reconnect and SQLite contention with recovery.
 Expect one derived record for the original turn.
+Release admission on the saved terminal outcome while optional attachment and
+journal work proceeds through its existing durable owner. Verify that late
+images are added once after restart and that a pending repair cannot delay the
+next dispatch. Measure visibility of the completed body and citations in the
+first eligible frame for that exact turn, including returning to a hidden chat.
 
 ### R31. A partial durable transition is treated as complete
 Track reservation, effect and remaining persistence or cleanup separately.
@@ -87,6 +104,9 @@ captions, through the final user-visible projection.
 Fix the owning cascade, sizing rule or token. Check computed geometry with
 contrasting themes, dense content and a small viewport. For animations, verify
 the loaded surface and its document policy across several frames.
+Compute geometry only for visible Stream cards. In a dense Workspace, check
+that changing width or theme cannot measure hidden contours and that the
+overflow remains usable. Re-enter a card and verify its current geometry.
 
 ### R33. A filter or limit excludes the requested data
 Apply scope for the current request at the query or projection owner. Verify an
@@ -169,6 +189,27 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+Paint the first committed history page without waiting for provider refresh.
+Seek a single turn for trace details; replaying the complete log blocks opening.
+For off-thread saves, retain ordered revisions, observe accepted commits and
+exercise rollback or reopen with a later write pending. For uploads, publish
+ready bytes before recursive cleanup and keep staging quota reserved until
+deletion succeeds. Test a retry and restart with the deletion refused.
+After a committed queue edit or withdrawal, update the exact card and draft
+without waiting for a full snapshot. Check a concurrent dispatch and reload.
+For opening a Task, trace the first preview, detail lookup, encoding and full
+frame separately. A slow async compression span includes scheduling and shared
+worker delays. Deliver loopback card details without waiting for gzip when the
+client accepts identity. Test forwarded fallback and gzip-only negotiation,
+with operation and archive reads retaining their existing encoding path.
+Explicit snapshot readbacks should request the compact, self-contained form
+and carry unresolved message IDs. The polling owner can reuse its versioned
+baseline. Validate both negotiation paths and the sync/async HTTP stages under
+held background compression.
+On a large Task checklist, give unopened link choosers only their placeholder.
+Build candidates for the selected chooser on open. Exercise a 50-row checklist
+in a dense Workspace, check both first paint and the native and visible option
+counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
 
@@ -222,6 +263,9 @@ progress plus serialization of the actual writes.
 Measure wall time by original ID and distinguish acquisition wait, Git child
 lifetime and nested owner I/O. Remove redundant work at the owning layer while
 retaining fresh checks between effects. Test exact output and lease loss.
+Check retained release content by changed path against the exact verified
+prefix. Measure Git calls and output bytes on the same pair; remove one
+retained change as a negative control so a faster verifier cannot skip proof.
 
 ## Git, release and installation
 

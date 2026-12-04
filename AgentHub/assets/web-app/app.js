@@ -1350,6 +1350,10 @@ function enhanceThemedSelect(select) {
     if (openThemedSelect && openThemedSelect !== state) {
       openThemedSelect.close();
     }
+    if (select.hasAttribute("data-deferred-select-options")) {
+      select.dispatchEvent(new Event("agenthub:themed-select-open"));
+      selectObserver.takeRecords();
+    }
     render();
     menu.hidden = false;
     if (supportsPopover) menu.showPopover();

@@ -364,6 +364,11 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
       ["open-turn", {}, null],
       ["open-turn", {}, "gzip", true],
       ["open-turn", {}, "gzip", false, "gzip, identity;q=0"],
+      ["board-task-read", { id: "fixture-task" }, null],
+      ["board-task-read", { id: "fixture-task" }, "gzip", true],
+      ["board-task-read", { id: "fixture-task" }, "gzip", false, "gzip, identity;q=0"],
+      ["board-task-read", { id: "fixture-task", operationRequestId: "op" }, "gzip"],
+      ["board-task-read", { id: "fixture-task", archivePreviewPage: { offset: 0 } }, "gzip"],
       ["runtime-health", {}, null],
       ["runtime-health", {}, "gzip", true],
       ["runtime-health", {}, "gzip", false, "gzip, identity;q=0"],
@@ -398,7 +403,7 @@ test("loopback chat reads avoid gzip while forwarded, archive and legacy reads c
   } finally { await server.close(); }
 });
 
-test("forwarded health and answer open use fast gzip with fallback while an exact quote waits", async () => {
+test("forwarded interactive reads use fast gzip with fallback while an exact quote waits", async (t) => {
   let compression = Promise.withResolvers();
   const nativeGzip = zlib.gzip;
   let releaseCompression;
@@ -446,8 +451,27 @@ test("forwarded health and answer open use fast gzip with fallback while an exac
     assert.equal(reply.headers.get("content-encoding"), "gzip");
     assert.deepEqual((await reply.json()).result, result);
 
-    for (const [action, params] of [["open-turn", { turnId: "exact-turn" }], ["runtime-health", {}]]) {
+    const legacyStarted = performance.now();
+    compression = Promise.withResolvers();
+    let legacyHeaders = false;
+    const legacySnapshot = forward("snapshot", {}).then(response => {
+      legacyHeaders = true;
+      return response;
+    });
+    assert.equal(await compression.promise, undefined);
+    await delay(800);
+    assert.equal(legacyHeaders, false);
+    releaseCompression();
+    const legacyReply = await legacySnapshot;
+    assert.equal(legacyReply.headers.get("content-encoding"), "gzip");
+    assert.deepEqual((await legacyReply.json()).result, result);
+    t.diagnostic(`Legacy snapshot waited ${Math.round(performance.now() - legacyStarted)} ms for gzip`);
+
+    for (const [action, params] of [["open-turn", { turnId: "exact-turn" }],
+      ["runtime-health", {}], ["board-task-read", { id: "fixture-task" }],
+      ["snapshot", { compactSnapshot: true, snapshotProtocol: 4 }]]) {
       compression = Promise.withResolvers();
+      const started = performance.now();
       const open = forward(action, params);
       assert.equal((await compression.promise)?.level, zlib.constants.Z_BEST_SPEED);
       const deadline = new AbortController();
@@ -457,6 +481,9 @@ test("forwarded health and answer open use fast gzip with fallback while an exac
         assert.equal(opened.status, 200);
         assert.equal(opened.headers.get("content-encoding"), null);
         assert.deepEqual((await opened.json()).result, result);
+        if (action === "board-task-read" || action === "snapshot") {
+          t.diagnostic(`${action} bytes received after ${Math.round(performance.now() - started)} ms while gzip was still outstanding`);
+        }
       } finally {
         deadline.abort();
         releaseCompression?.();
@@ -586,13 +613,14 @@ test("automatic browser retry after gateway 504 keeps one receipt but separates 
     const client = await readFile(new URL("../../../assets/web-app/hub-client.js", import.meta.url), "utf8");
     const lifecycle = await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8");
     const handlers = [
+      section(lifecycle, "const commandCapacityCode =", ";") + ";",
       section(lifecycle, "function markConnectionFailure(", "\nasync function settleOptionalRead("),
       section(lifecycle, "function markCommandRejected(", "\n}") + "\n}",
       section(client, "function recordHttpResource(", "\nfunction clientTraceSurface("),
       "httpControl",
     ];
     const httpControl = vm.runInNewContext(handlers.join("\n"), {
-      crypto, localSessionReady: Promise.resolve(), performance,
+      crypto, localSessionReady: Promise.resolve(), performance, URL, location: new URL(url),
       LONG_CONTROL_ACTIONS: new Set(), LONG_CONTROL_TIMEOUT_MS: 1000, DEFAULT_CONTROL_TIMEOUT_MS: 1000,
       HTTP_CONTROL_RETRY_DELAYS_MS: [0], window: { setTimeout, location: { origin: new URL(url).origin } },
       authorizationHeaders: () => ({ Authorization: "webview " + createLocalWebviewSession(secret).token }),
