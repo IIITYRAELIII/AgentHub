@@ -251,10 +251,11 @@ test("lost completed consumer reply recovers same SQLite original without anothe
   for (const file of before) assert.deepEqual(after.get(file.path), file);
   const final = JSON.parse(await readFile(path.join(f.root, "one/merge.json"), "utf8"));
   const row = f.store.getReadonly(final.objectStorage.operationId);
-  assert.equal(row.status, "succeeded"); assert.equal(row.revision, 2);
+  assert.equal(row.status, "succeeded"); assert.equal(row.revision, process.platform === "win32" ? 3 : 2);
 });
 
-for (const scenario of ["fresh checkout", "repacked pool", "foreign index", "late pack replacement", "lost cancellation write"]) {
+for (const scenario of ["fresh checkout", "torn plan staging", "unproved legacy checkout", "replaced checkout", "repacked pool",
+  "foreign index", "late pack replacement", "lost cancellation write"]) {
   test("linked native consumer SQLite cancellation: " + scenario, { skip: process.platform !== "win32" }, async t => {
     let repository, blocker, lockAttempts = 0;
     const f = await fixture(t, { async gitAt(cwd, args, options) {
@@ -279,8 +280,10 @@ for (const scenario of ["fresh checkout", "repacked pool", "foreign index", "lat
     const original = f.store.getReadonly(operationId);
     const importId = original.metadata.objectStorage.importOperationId;
     assert.equal(journal.provisioningObjects, true);
-    assert.equal(original.status, "requested");
-    assert.equal(original.revision, 1);
+    assert.equal(original.status, "running");
+    assert.equal(original.phase, "consumer-checkout-owned");
+    assert.equal(original.revision, 2);
+    assert.ok(original.metadata.checkoutCustody[".git"]);
     assert.equal(original.metadata.physicalGit, undefined);
     assert.equal(f.store.getReadonly(importId).status, "succeeded");
     const head = await gitAt(f.source, ["rev-parse", "HEAD"]);
@@ -291,6 +294,43 @@ for (const scenario of ["fresh checkout", "repacked pool", "foreign index", "lat
     t.diagnostic(JSON.stringify({ consumer: original.status, revision: original.revision,
       import: "succeeded", objectStorage: journal.objectStorage ?? null, linkedFiles: before.length }));
 
+    if (scenario === "unproved legacy checkout") {
+      const legacy = { ...original, status: "requested", phase: "requested", revision: 1,
+        metadata: { objectStorage: original.metadata.objectStorage } };
+      const fixtureDatabase = new DatabaseSync(path.join(f.dataDir, "runtime.sqlite"));
+      try {
+        fixtureDatabase.prepare("UPDATE maintenance_operations SET status = ?, revision = ?, operation_json = ? WHERE operation_id = ?")
+          .run("requested", 1, JSON.stringify(legacy), operationId);
+      } finally { fixtureDatabase.close(); }
+      await assert.rejects(compose(f, "one"), /missing original checkout custody/u);
+      assert.deepEqual(await objectFiles(path.join(repository, ".git", "objects")), before);
+      assert.equal((await lstat(path.join(repository, ".git"), { bigint: true })).ino, originalGit.ino);
+      assert.equal(f.store.getReadonly(operationId).revision, 1);
+      return;
+    }
+    if (scenario === "torn plan staging") {
+      await writeFile(path.join(path.dirname(repository), "consumer-plan-orphan.stage"), "");
+      await writeFile(path.join(path.dirname(repository), "consumer-cancel-" + operationId.split(":")[1] + ".json"), "");
+    }
+    if (scenario === "replaced checkout") {
+      const saved = path.join(f.root, "retained-original");
+      await rename(repository, saved);
+      for (const dir of [".git/refs/heads", ".git/refs/tags", ".git/objects/info", ".git/objects/pack"]) {
+        await mkdir(path.join(repository, dir), { recursive: true });
+      }
+      for (const entry of before) {
+        const relative = path.join(".git", "objects", entry.name);
+        await link(path.join(saved, relative), path.join(repository, relative));
+      }
+      for (const file of ["HEAD", "config"]) {
+        await writeFile(path.join(repository, ".git", file), await readFile(path.join(saved, ".git", file)));
+      }
+      await assert.rejects(compose(f, "one"), /original checkout directory was replaced/u);
+      assert.deepEqual(f.store.getReadonly(operationId), original);
+      assert.ok((await lstat(repository)).isDirectory());
+      assert.ok((await lstat(saved)).isDirectory());
+      return;
+    }
     if (scenario === "repacked pool") {
       // Keep an independent historical consumer after the original pool names go away.
       const peer = path.join(f.root, "peer");
@@ -308,7 +348,7 @@ for (const scenario of ["fresh checkout", "repacked pool", "foreign index", "lat
       await writeFile(index, "foreign index");
       await assert.rejects(compose(f, "one"), /checkout layout changed/u);
       assert.equal(await readFile(index, "utf8"), "foreign index");
-      assert.equal(f.store.getReadonly(operationId).revision, 1);
+      assert.equal(f.store.getReadonly(operationId).revision, 2);
       return;
     }
     if (scenario === "late pack replacement") {
@@ -364,6 +404,26 @@ for (const scenario of ["fresh checkout", "repacked pool", "foreign index", "lat
     assert.equal(await gitAt(f.source, ["show-ref"]), refs);
   });
 }
+
+test("an interrupted original checkout can be cancelled before any object links", {
+  skip: process.platform !== "win32",
+}, async t => {
+  let stopped = false;
+  const f = await fixture(t, { afterCheckpoint: async phase => {
+    if (phase === "consumer-checkout-owned" && !stopped) {
+      stopped = true;
+      throw Error("fixture checkout allocated");
+    }
+  } });
+  await assert.rejects(compose(f, "one"), /fixture checkout allocated/u);
+  const root = path.join(f.root, "one");
+  const journal = JSON.parse(await readFile(path.join(root, "merge.json"), "utf8"));
+  const id = "native-object-consumer:" + taskGitIdentityHash(journal.identity);
+  assert.deepEqual(await objectFiles(path.join(root, "repository", ".git", "objects")), []);
+  const result = await compose(f, "one");
+  assert.equal(result.tree, await gitAt(f.source, ["rev-parse", f.result + "^{tree}"]));
+  assert.equal(f.store.getReadonly(id).outcome, "cancelled-before-linked");
+});
 
 test("a brief SQLite contention retries even when the first link proof was slow", async t => {
   const f = await fixture(t);

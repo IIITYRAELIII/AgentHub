@@ -435,7 +435,8 @@ test("ordinary Integrate retries the exact SHA after cancelling its unfinished G
   const original = store.getReadonly(operation);
   const originalGit = await lstat(path.join(consumerRoot, ".git"), { bigint: true });
   assert.equal(saved.provisioningObjects, true);
-  assert.equal(original.status, "requested");
+  assert.equal(original.status, "running");
+  assert.equal(original.phase, "consumer-checkout-owned");
   const result = await integrate(retryOperationId);
   assert.equal(result.snapshot.headCommit, selected);
   assert.equal(result.integration.integrated, true);

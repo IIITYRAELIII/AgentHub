@@ -1919,6 +1919,7 @@ export async function mergeSelectedResults({
       assertCurrentInputs();
       state.objectStorage = await provisionNativeObjects({ repository, sourceRoot,
         inputs: [...new Set([baseCommit, ...tasks.map(task => task.resultCommit)])], identityHash,
+        ...(devStorage && { recordCheckoutCustody: true }),
         ...(originalProvisioning && { assertOriginalProvisioning: async () => {
           assertCurrentInputs();
           if (JSON.stringify(await readJson(stateFile)) !== originalProvisioning) {
