@@ -41,6 +41,8 @@ const MAX_CONTROL_RETRY_MS = 60_000;
 const DEFAULT_SNAPSHOT_REFRESH_MS = 2_000;
 const MAX_CONTROL_RESULT_BYTES = 1024 * 1024;
 const MAX_CONTROL_ERROR_CHARS = 4_096;
+const JOURNAL_RETRY_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
+const JOURNAL_RETRY_ARCHIVE_TTL_MS = 5 * 60_000;
 const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -154,6 +156,11 @@ function journalPayloadIdentity(payload) {
   return "";
 }
 
+function journalRetryArchiveKey(payload) {
+  if (!payload?.version || !payload.updatedAt || !Number.isSafeInteger(payload.revision) || payload.revision < 0) return "";
+  return JSON.stringify([payload.version, payload.updatedAt, payload.revision]);
+}
+
 export class MiniAppPublisher {
   #journalDatabase;
   #ownsJournalDatabase;
@@ -200,6 +207,8 @@ export class MiniAppPublisher {
   #snapshotPending = false;
   #published = false;
   #publishedJournalIdentity = "";
+  #journalRetryArchive = null;
+  #journalRetryArchiveTimer = null;
   #closed = false;
 
   constructor({
@@ -322,6 +331,24 @@ export class MiniAppPublisher {
     }, this.#retryMs);
     this.#retryTimer.unref?.();
     return true;
+  }
+
+  #clearJournalRetryArchive() {
+    clearTimeout(this.#journalRetryArchiveTimer);
+    this.#journalRetryArchiveTimer = null;
+    this.#journalRetryArchive = null;
+  }
+
+  #rememberJournalRetryArchive(key, prepared) {
+    const compressedBytes = prepared.measurements.compressedBytes;
+    if (this.#closed || !key || journalRetryArchiveKey(prepared) !== key
+        || compressedBytes > JOURNAL_RETRY_ARCHIVE_MAX_BYTES) return;
+    const { syncId, chunks, version, updatedAt } = prepared;
+    this.#journalRetryArchive = { key, compressedBytes, payload: { syncId, chunks, version, updatedAt },
+      expiresAt: performance.now() + JOURNAL_RETRY_ARCHIVE_TTL_MS };
+    // Chunks are views of one gzip buffer. The timer never extends on reuse.
+    this.#journalRetryArchiveTimer = setTimeout(() => this.#clearJournalRetryArchive(), JOURNAL_RETRY_ARCHIVE_TTL_MS);
+    this.#journalRetryArchiveTimer.unref?.();
   }
 
   #journalTrace(phase, attempt) {
@@ -827,6 +854,9 @@ export class MiniAppPublisher {
         ? await this.#journalDatabase.payload()
         : null;
       const indexIdentity = journalPayloadIdentity(index);
+      const archiveKey = journalRetryArchiveKey(index);
+      if (this.#journalRetryArchive && (this.#journalRetryArchive.key !== archiveKey
+          || this.#journalRetryArchive.expiresAt <= performance.now())) this.#clearJournalRetryArchive();
       if (indexIdentity && indexIdentity === this.#publishedJournalIdentity) return true;
       // File-backed production publication never hydrates or encodes full
       // journal fragments on the Hub loop. Injected in-memory sources retain
@@ -836,13 +866,19 @@ export class MiniAppPublisher {
         const commandId = `journal-publication:${createHash("sha256").update(indexIdentity).digest("hex")}`;
         attempt = { commandId, id: randomUUID() };
         const record = this.#journalTrace("prepare", attempt);
-        record("started");
-        try {
-          prepared = await this.#journalPublication.prepare();
-          record("succeeded", prepared.measurements);
-        } catch (error) {
-          record("failed");
-          throw error;
+        const archive = this.#journalRetryArchive;
+        if (archive) {
+          prepared = archive.payload;
+          record("skipped", { archiveReused: true, compressedBytes: archive.compressedBytes });
+        } else {
+          record("started");
+          try {
+            prepared = await this.#journalPublication.prepare();
+            record("succeeded", prepared.measurements);
+          } catch (error) {
+            record("failed");
+            throw error;
+          }
         }
       }
       const payload = prepared ?? await journalSyncPayload(this.#journalDatabase);
@@ -854,6 +890,7 @@ export class MiniAppPublisher {
         delivery("started");
       }
       const secret = await this.#secret();
+      if (prepared?.measurements) this.#rememberJournalRetryArchive(archiveKey, prepared);
       const { syncId, chunks } = prepared ?? await compressedJournalChunks(payload);
       chunkCount = chunks.length;
       for (const [index, body] of chunks.entries()) {
@@ -896,6 +933,7 @@ export class MiniAppPublisher {
         }
         chunksAcknowledged++;
       }
+      this.#clearJournalRetryArchive();
       if (!this.#published) {
         await this.#onPublished?.(this.#publicUrl);
         this.#published = true;
@@ -998,6 +1036,7 @@ export class MiniAppPublisher {
 
   async close() {
     this.#closed = true;
+    this.#clearJournalRetryArchive();
     this.#controlWakeChannel.close();
     this.#unsubscribeJournal?.();
     this.#unsubscribeJournal = null;

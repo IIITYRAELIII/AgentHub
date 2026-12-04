@@ -81,8 +81,13 @@ test("file-backed publisher never hydrates full journal in the main-thread adapt
   assert.equal(requests[0].headers["X-Agent-Hub-Sync-Id"], requests[1].headers["X-Agent-Hub-Sync-Id"]);
   assert.deepEqual(JSON.parse(gunzipSync(requests[1].body)), expected);
   const complete = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "succeeded");
-  assert.equal(complete.length, 2);
-  assert.equal(complete[0].commandId, complete[1].commandId);
+  const reused = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "skipped");
+  assert.equal(complete.length, 1);
+  assert.equal(reused.length, 1);
+  assert.equal(complete[0].commandId, reused[0].commandId);
+  assert.notEqual(complete[0].metadata.publicationAttemptId, reused[0].metadata.publicationAttemptId);
+  assert.equal(reused[0].metadata.archiveReused, true);
+  assert.equal(Object.hasOwn(reused[0].metadata, "encodedInputBytes"), false);
   assert.ok(complete.every((span) => span.metadata.workerThreadId > 0));
   assert.equal(JSON.stringify(traces).includes("Private final"), false);
 });
