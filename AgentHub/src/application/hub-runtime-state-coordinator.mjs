@@ -369,6 +369,9 @@ export async function restoreHubRuntimeSnapshot(saved, context) {
 export function createHubRuntimeSnapshot(context) {
   const selection = context.selectionStore.serialize();
   return {
+    // Keep the large completion history ahead of the fields that change on
+    // routine saves so those fields do not shift its bytes to other pages.
+    turnEndNotifications: context.turnEndNotifications.snapshot(),
     chatId: context.chatId,
     clientTaskSelections: typeof context.getClientTaskSelections === "function"
       ? context.getClientTaskSelections()
@@ -400,7 +403,6 @@ export function createHubRuntimeSnapshot(context) {
     codexTurnStarts: [...context.codexTurnStarts.entries()].slice(-500),
     codexHookReceipts: context.codexHookReceipts,
     codexTerminalAudit: context.codexTerminalAudit.snapshot(),
-    turnEndNotifications: context.turnEndNotifications.snapshot(),
     statusMediaFileIds: [...context.statusMediaFileIds.entries()].slice(-50),
     restartRequest: context.restartRequest,
   };

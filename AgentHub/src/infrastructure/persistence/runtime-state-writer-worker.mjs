@@ -4,6 +4,8 @@ import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
 const RETRY_TIMEOUT_MS = 5_000;
+const LARGE_SNAPSHOT_MIN_CODE_UNITS = 1_048_576;
+const SNAPSHOT_SIZE_INCREMENT_BYTES = 65_536;
 const mutations = new AsyncSqliteMutationQueue();
 const database = openRuntimeDatabase(workerData.dataDir);
 database.exec("PRAGMA busy_timeout = 0;");
@@ -17,6 +19,15 @@ const writeSnapshot = database.prepare(`
     updated_at = excluded.updated_at
 `);
 let committedSnapshot;
+
+function snapshotPadding(content) {
+  if (typeof content !== "string" || content.length < LARGE_SNAPSHOT_MIN_CODE_UNITS) return 0;
+  // Keep the SQLite record the same UTF-8 size across small changes so
+  // SQLite can retain identical overflow pages. Trailing spaces are valid
+  // JSON for both the current reader and the original installation.
+  const remainder = Buffer.byteLength(content) % SNAPSHOT_SIZE_INCREMENT_BYTES;
+  return remainder ? SNAPSHOT_SIZE_INCREMENT_BYTES - remainder : 0;
+}
 
 function inTransaction(operation) {
   let active = false;
@@ -38,14 +49,17 @@ function inTransaction(operation) {
 }
 
 async function saveState(content, timing) {
+  const matchesPrevious = committedSnapshot !== undefined && committedSnapshot.content === content;
+  const padding = matchesPrevious ? committedSnapshot.padding : snapshotPadding(content);
   const result = await mutations.run(() => inTransaction(() => {
     // Read under the writer lock so a save from another SQLite connection,
     // including an older runtime, invalidates the last successful commit.
     const dataVersion = readDataVersion.get().data_version;
-    if (committedSnapshot?.dataVersion === dataVersion && committedSnapshot.content === content) {
+    if (matchesPrevious && committedSnapshot.dataVersion === dataVersion) {
       return { dataVersion, written: false };
     }
-    writeSnapshot.run(content, new Date().toISOString());
+    const stored = padding ? content + " ".repeat(padding) : content;
+    writeSnapshot.run(stored, new Date().toISOString());
     return { dataVersion, written: true };
   }), {
     timeoutMs: RETRY_TIMEOUT_MS,
@@ -54,8 +68,11 @@ async function saveState(content, timing) {
         sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts });
     } } : {}),
   });
-  committedSnapshot = { content, dataVersion: result.dataVersion };
-  if (timing) timing.writtenCodeUnits = result.written ? content.length : 0;
+  committedSnapshot = { content, padding, dataVersion: result.dataVersion };
+  if (timing) {
+    timing.writtenCodeUnits = result.written ? content.length + padding : 0;
+    timing.sqlitePaddingCodeUnits = result.written ? padding : 0;
+  }
 }
 
 async function handle(message, timing) {

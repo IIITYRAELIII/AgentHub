@@ -442,6 +442,7 @@ test("runtime snapshot keeps task identity and provider preferences separate", (
     statusMediaFileIds: new Map(),
     restartRequest: null,
   });
+  assert.equal(Object.keys(snapshot)[0], "turnEndNotifications");
   assert.equal(snapshot.activeProvider, "codex");
   assert.equal(snapshot.threadIds.codex, "thread-1");
   assert.equal(snapshot.codexModel, "sol");
