@@ -141,6 +141,7 @@ let rateLimitRefreshRange = window.AgentHubStatisticsControls.storedLimitsRange(
 let rateLimitRefreshInFlight = false;
 let refreshFlight = null;
 let refreshRequested = false;
+const pendingQueueReadbackTraces = new Set();
 let connectionFailureCount = 0;
 let connectionFailureSince = 0;
 let connectionOfflineTimer = null;
@@ -2591,7 +2592,9 @@ async function control(action, params = {}, { signal } = {}) {
   if (action === "snapshot") {
     // Resolve the exact unresolved projections even after their receipt ages
     // out of the recent window. The canonical ledger owns their outcome.
-    params = { ...params, messageReceiptIds: [...new Set([
+    // A one-off action readback needs a self-contained snapshot. It can use
+    // the same compact wire representation as the poll without a delta baseline.
+    params = { ...window.AgentHubSnapshotTransport.requestParams(null), ...params, messageReceiptIds: [...new Set([
       ...(params.messageReceiptIds ?? []),
       ...[...outgoingByTask.values()].flatMap(messages => [...messages.values()]
         .filter(message => message.providerAccepted !== true
@@ -6306,8 +6309,12 @@ async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settl
     throw error;
   } finally {
     try {
-      if (settled) void refresh();
-      else applySnapshot(await control("snapshot", { clientTraceId }));
+      if (settled) {
+        pendingQueueReadbackTraces.add(clientTraceId);
+        void refresh();
+      } else {
+        applySnapshot(await control("snapshot", { clientTraceId }));
+      }
     } finally {
       queueActionsInFlight.delete(key);
       optimisticQueueSteerIds.delete(key);
@@ -7990,9 +7997,15 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
     signal?.throwIfAborted();
     const readStartedAt = performance.now();
     const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
+    const readbackTraces = [...pendingQueueReadbackTraces];
+    pendingQueueReadbackTraces.clear();
+    const [firstReadbackTrace, ...linkedReadbackTraces] = readbackTraces;
+    const requestTraceId = firstReadbackTrace || (startObservationId ? commandTrace.newId() : "");
+    if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
+    for (const traceId of linkedReadbackTraces) {
+      commandTrace.record("ui-control", "queue-steer-readback", 0, traceId, { requestTraceId });
+    }
     if (startObservationId) {
-      const requestTraceId = commandTrace.newId();
-      snapshotParams.clientTraceId = requestTraceId;
       commandTrace.record("ui-control", "message-start-refresh", 0, startObservationId, { requestTraceId });
     }
     let snapshotResult = await control(
@@ -8013,7 +8026,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
         if (!window.AgentHubSnapshotTransport.isBaselineError(error)) throw error;
         snapshotResult = await control(
           "snapshot",
-          window.AgentHubSnapshotTransport.requestParams(null),
+          { ...window.AgentHubSnapshotTransport.requestParams(null), ...(requestTraceId && { clientTraceId: requestTraceId }) },
           { signal },
         );
         if (refreshFlight !== flight) return;

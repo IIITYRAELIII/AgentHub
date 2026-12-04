@@ -19,7 +19,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
     turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
   } });
   await openFixture(page, { fixtureSnapshot: current });
-  await page.evaluate(({ steerAccepted, holdSteerSnapshot, steerError }) => {
+  await page.evaluate(({ steerAccepted, holdSteerSnapshot, steerError, current }) => {
     const bridge = window.__agentHubVscode;
     const post = bridge.postMessage;
     const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
@@ -28,13 +28,23 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
     let replyToSteer;
     let steerReplied = false;
     window.__queueControlCalls = [];
+    window.__steerSnapshot = null;
+    const pendingSnapshots = [];
+    window.__releaseQueueFixtureSnapshots = () => {
+      for (const message of pendingSnapshots.splice(0)) respond(message, current);
+    };
     bridge.postMessage = (message) => {
       if (message.action === "send-message") {
         window.__queueControlCalls.push(message);
         return;
       }
       if (message.action === "snapshot") {
-        if (steerReplied && !holdSteerSnapshot) respond(message, null, "Fixture snapshot read failed");
+        if (steerReplied) {
+          window.__steerSnapshot = message.params;
+          if (!holdSteerSnapshot) respond(message, null, "Fixture snapshot read failed");
+        } else {
+          pendingSnapshots.push(message);
+        }
         return;
       }
       if (message.action === "deferred-input") {
@@ -65,7 +75,7 @@ async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = f
         provider, threadId, streamId, clientUserMessageId, id,
         queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
     };
-  }, { steerAccepted, holdSteerSnapshot, steerError });
+  }, { steerAccepted, holdSteerSnapshot, steerError, current });
   await page.locator("[data-composer-input]").fill("Queue this before any refresh");
   await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
   await page.waitForFunction(() => window.__queueControlCalls.length === 1);
@@ -108,6 +118,14 @@ for (const steerAccepted of [true, false]) {
       assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);
       if (!steerAccepted) assert.equal(await row.locator("[data-action='queue-steer']").isEnabled(), true);
       assert.equal(await page.evaluate(() => window.__queueControlCalls.length), 2);
+      await page.evaluate(() => window.__releaseQueueFixtureSnapshots());
+      await page.waitForFunction(() => window.__steerSnapshot !== null);
+      const pair = await page.evaluate(() => ({
+        steer: window.__queueControlCalls[1].params.clientTraceId,
+        snapshot: window.__steerSnapshot.clientTraceId,
+      }));
+      assert.ok(pair.steer);
+      assert.equal(pair.snapshot, pair.steer);
     } finally {
       await browser.close();
     }
@@ -124,6 +142,13 @@ test("an ambiguous steer failure keeps the queue action fenced until readback", 
   await row.locator("[data-action='queue-steer']").click();
   await page.waitForFunction(() => window.__queueControlCalls.length === 2);
   await page.evaluate(() => window.__replyToSteer());
+  await page.waitForFunction(() => window.__steerSnapshot !== null);
+  const params = await page.evaluate(() => window.__steerSnapshot);
+  assert.equal(params.compactSnapshot, true);
+  assert.equal(params.snapshotProtocol, 4);
+  assert.equal(params.knownVersion, "");
+  const originalId = await page.evaluate(() => window.__queueControlCalls[0].params.clientUserMessageId);
+  assert.ok(params.messageReceiptIds.includes(originalId));
   await assert.rejects(() => row.locator("[data-action='queue-steer']").waitFor({ timeout: 1_000 }),
     { name: "TimeoutError" });
   assert.equal(await page.evaluate(() => window.__queueControlCalls.length), 2);

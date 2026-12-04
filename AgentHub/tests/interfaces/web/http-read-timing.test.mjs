@@ -451,8 +451,25 @@ test("forwarded interactive reads use fast gzip with fallback while an exact quo
     assert.equal(reply.headers.get("content-encoding"), "gzip");
     assert.deepEqual((await reply.json()).result, result);
 
+    const legacyStarted = performance.now();
+    compression = Promise.withResolvers();
+    let legacyHeaders = false;
+    const legacySnapshot = forward("snapshot", {}).then(response => {
+      legacyHeaders = true;
+      return response;
+    });
+    assert.equal(await compression.promise, undefined);
+    await delay(800);
+    assert.equal(legacyHeaders, false);
+    releaseCompression();
+    const legacyReply = await legacySnapshot;
+    assert.equal(legacyReply.headers.get("content-encoding"), "gzip");
+    assert.deepEqual((await legacyReply.json()).result, result);
+    t.diagnostic(`Legacy snapshot waited ${Math.round(performance.now() - legacyStarted)} ms for gzip`);
+
     for (const [action, params] of [["open-turn", { turnId: "exact-turn" }],
-      ["runtime-health", {}], ["board-task-read", { id: "fixture-task" }]]) {
+      ["runtime-health", {}], ["board-task-read", { id: "fixture-task" }],
+      ["snapshot", { compactSnapshot: true, snapshotProtocol: 4 }]]) {
       compression = Promise.withResolvers();
       const started = performance.now();
       const open = forward(action, params);
@@ -464,7 +481,9 @@ test("forwarded interactive reads use fast gzip with fallback while an exact quo
         assert.equal(opened.status, 200);
         assert.equal(opened.headers.get("content-encoding"), null);
         assert.deepEqual((await opened.json()).result, result);
-        if (action === "board-task-read") t.diagnostic(`Card bytes received after ${Math.round(performance.now() - started)} ms while gzip was still outstanding`);
+        if (action === "board-task-read" || action === "snapshot") {
+          t.diagnostic(`${action} bytes received after ${Math.round(performance.now() - started)} ms while gzip was still outstanding`);
+        }
       } finally {
         deadline.abort();
         releaseCompression?.();

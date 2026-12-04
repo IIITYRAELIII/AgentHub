@@ -45,7 +45,9 @@ Retain the original request ID when the new target is unavailable.
 On an exact queue-steer acceptance or definite refusal, update the original
 card immediately and reconcile the rest through the existing snapshot owner.
 Keep the ambiguous-result path fenced and test both settled outcomes with
-snapshot held. A pending attempt must not look like provider acceptance.
+snapshot held. Preserve the original trace ID or link it to the shared read
+when the scheduler coalesces requests. A pending attempt must not look like
+provider acceptance.
 
 ### R07. Message identity or origin disappears
 Carry client, submission and provider item IDs through parsing, storage and
@@ -200,6 +202,10 @@ frame separately. A slow async compression span includes scheduling and shared
 worker delays. Deliver loopback card details without waiting for gzip when the
 client accepts identity. Test forwarded fallback and gzip-only negotiation,
 with operation and archive reads retaining their existing encoding path.
+Explicit snapshot readbacks should request the compact, self-contained form
+and carry unresolved message IDs. The polling owner can reuse its versioned
+baseline. Validate both negotiation paths and the sync/async HTTP stages under
+held background compression.
 On a large Task checklist, give unopened link choosers only their placeholder.
 Build candidates for the selected chooser on open. Exercise a 50-row checklist
 in a dense Workspace, check both first paint and the native and visible option
