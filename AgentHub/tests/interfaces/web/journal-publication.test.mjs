@@ -63,12 +63,14 @@ test("file-backed publisher never hydrates full journal in the main-thread adapt
   const requests = [], traces = [];
   let fail = true;
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: journal, journalDatabaseFile: file, dataDirectory: root,
-    publicUrl: "https://hub.example.test", syncSecretFile: secretFile, retrySeconds: 60,
+    publicUrl: "https://hub.example.test", syncSecretFile: secretFile, retrySeconds: 0,
     recordCommandTrace: (span) => { traces.push(span); },
-    fetchImpl: async (_url, options) => {
+    fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 });
       requests.push({ body: Buffer.from(options.body), headers: options.headers });
-      return new Response(null, { status: fail ? 503 : 200 });
+      return Response.json({ ok: !fail, complete: !fail }, { status: fail ? 503 : 200 });
     },
   });
   cleanup.push(() => publisher.close());
@@ -81,8 +83,7 @@ test("file-backed publisher never hydrates full journal in the main-thread adapt
   assert.equal(requests[0].headers["X-Agent-Hub-Sync-Id"], requests[1].headers["X-Agent-Hub-Sync-Id"]);
   assert.deepEqual(JSON.parse(gunzipSync(requests[1].body)), expected);
   const complete = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "succeeded");
-  assert.equal(complete.length, 2);
-  assert.equal(complete[0].commandId, complete[1].commandId);
+  assert.equal(complete.length, 1, "retry reuses the already prepared bytes");
   assert.ok(complete.every((span) => span.metadata.workerThreadId > 0));
   assert.equal(JSON.stringify(traces).includes("Private final"), false);
 });
@@ -93,10 +94,11 @@ test("publisher shutdown drains an active worker preparation without late public
   const started = new Promise((resolve) => { markStarted = resolve; });
   let requests = 0;
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: journal, journalDatabaseFile: file, dataDirectory: root,
     publicUrl: "https://hub.example.test", syncSecretFile: secretFile,
-    recordCommandTrace: (span) => { if (span.outcome === "started") markStarted(); },
-    fetchImpl: async () => { requests += 1; return Response.json({ ok: true }); },
+    recordCommandTrace: (span) => { if (span.stage === "journal-publication-prepare" && span.outcome === "started") markStarted(); },
+    fetchImpl: async (url) => { if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 }); requests += 1; return Response.json({ ok: true, complete: true }); },
   });
   cleanup.push(() => publisher.close());
   const pending = publisher.sync();
@@ -111,10 +113,11 @@ test("read-only preparation fails without fallback or creating a missing SQLite 
   const missing = path.join(root, "missing", "journal.sqlite");
   let snapshots = 0, requests = 0;
   const publisher = new MiniAppPublisher({
+    backgroundSyncEnabled: true,
     journalDatabase: { payload: () => journal.payload(), snapshot: () => { snapshots += 1; } },
     journalDatabaseFile: missing, dataDirectory: root,
     publicUrl: "https://hub.example.test", syncSecretFile: secretFile, retrySeconds: 60,
-    fetchImpl: async () => { requests += 1; return Response.json({ ok: true }); },
+    fetchImpl: async (url) => { if (url.endsWith("/api/sync/status")) return new Response(null, { status: 404 }); requests += 1; return Response.json({ ok: true, complete: true }); },
   });
   cleanup.push(() => publisher.close());
   await assert.rejects(publisher.sync(), /preparation failed/u);

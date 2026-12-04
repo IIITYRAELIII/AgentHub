@@ -126,6 +126,7 @@ export class MiniAppLifecycleService {
         journalDatabaseFile: this.journalDatabaseFile,
         recordCommandTrace: this.recordCommandTrace,
         ...this.config.miniApp.worker,
+        backgroundSyncEnabled: this.config.journalSyncEnabled === true,
         controlHandler: this.controlHandler,
         snapshotUserIds: [...this.config.allowedUserIds],
         controlReceiptFile: path.join(this.config.dataDir, "mini-app-control-receipts.json"),

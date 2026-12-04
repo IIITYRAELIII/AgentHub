@@ -6,6 +6,7 @@ const MAX_SYNC_AGE_SECONDS = 300;
 const MAX_TELEGRAM_AUTH_AGE_SECONDS = 86_400;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_CHUNK_COUNT = 256;
+const BACKGROUND_SYNC_PROTOCOL = "agent-hub-background-sync-v1";
 const SYNC_ID_PATTERN = /^[a-z0-9_-]{8,100}$/iu;
 const MAX_CONTROL_REQUEST_BYTES = 64 * 1024;
 const MAX_CONTROL_RESULT_BYTES = 1024 * 1024;
@@ -24,6 +25,7 @@ const CONTROL_AVAILABLE_PREFIX = "control:available:";
 const CONTROL_EXPIRY_PREFIX = "control:expiry:";
 export const CONTROL_WAKE_PROTOCOL = "agent-hub-control-wake-v1";
 const CONTROL_WAKE_CAPABILITY_KEY = "control:wake-capability";
+const CONTROL_LIVE_SNAPSHOT_KEY = "control:live-snapshot-v1";
 const CONTROL_WAKE_REVISION_KEY = "control:wake-revision";
 const CONTROL_WAKE_SOCKET_TAG = "control-wake";
 const CONTROL_WAKE_FALLBACK_MS = 10_000;
@@ -48,6 +50,10 @@ const DASHBOARD_BOT_PRECEDING_COMMENT_MAX_AGE_MS = 60 * 1_000;
 const DASHBOARD_BOT_PRECEDING_COMMENT_MAX_CHARS = 160;
 const DASHBOARD_BOT_PRECEDING_COMMENT_MAX_MESSAGE_GAP = 4;
 const SYNC_STAGING_EXPIRY_MS = 30 * 60 * 1_000;
+// Renew only on a previously missing part. Even sustained progress cannot
+// retain a failed transfer beyond this bound (two 16 MiB flows at 1 KiB/s
+// consume less than ten hours of the shared byte lane).
+const BACKGROUND_SYNC_STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const STORAGE_DELETE_BATCH_SIZE = 128;
 const JOURNAL_PROJECTION_LAYOUT_VERSION = 3;
 const JOURNAL_PROJECTION_MANIFEST_KEY = "journal-projection-manifest";
@@ -816,6 +822,12 @@ export async function validateSyncChunkRequest(request, secret, { now = Date.now
   const encoding = String(request.headers.get("X-Agent-Hub-Encoding") ?? "");
   const version = String(request.headers.get("X-Agent-Hub-Journal-Version") ?? "");
   const updatedAt = String(request.headers.get("X-Agent-Hub-Journal-Updated-At") ?? "");
+  const kind = String(request.headers.get("X-Agent-Hub-Sync-Kind") ?? "");
+  const baseSyncId = request.headers.get("X-Agent-Hub-Sync-Base");
+  if (baseSyncId !== null && (kind !== "journal" || (baseSyncId && !SYNC_ID_PATTERN.test(baseSyncId)))) {
+    throw new Error("invalid sync base");
+  }
+  if (kind && !["journal", "snapshot"].includes(kind)) throw new Error("invalid sync kind");
   if (!Number.isSafeInteger(timestamp) || Math.abs(Math.trunc(now / 1_000) - timestamp) > MAX_SYNC_AGE_SECONDS) {
     throw new Error("expired sync request");
   }
@@ -836,11 +848,13 @@ export async function validateSyncChunkRequest(request, secret, { now = Date.now
     version,
     updatedAt,
     await sha256(body),
+    ...(kind ? [kind] : []),
+    ...(baseSyncId !== null ? [baseSyncId] : []),
   ].join("\n");
   if (!await verifyHmac(secret, signatureValue, receivedSignature)) {
     throw new Error("invalid sync signature");
   }
-  return { body, syncId, index, count, encoding, version, updatedAt };
+  return { body, syncId, index, count, encoding, version, updatedAt, kind, baseSyncId };
 }
 
 function json(payload, status = 200, headers = {}) {
@@ -1524,6 +1538,16 @@ async function deleteStorageKeys(storage, keys) {
   }
 }
 
+async function readStorageKeys(storage, keys) {
+  const values = new Map();
+  for (let offset = 0; offset < keys.length; offset += STORAGE_DELETE_BATCH_SIZE) {
+    for (const [key, value] of await storage.get(keys.slice(offset, offset + STORAGE_DELETE_BATCH_SIZE))) {
+      values.set(key, value);
+    }
+  }
+  return values;
+}
+
 async function putStorageEntries(storage, entries) {
   const uniqueEntries = [...new Map(entries.filter(([key]) => Boolean(key))).entries()];
   for (let offset = 0; offset < uniqueEntries.length; offset += STORAGE_DELETE_BATCH_SIZE) {
@@ -1845,6 +1869,7 @@ export class JournalStore extends DurableObject {
   #cachedPayload = null;
   #snapshotCache = new Map();
   #snapshotWaiters = new Map();
+  #liveSnapshotReads = new Map();
   #controlResultWaiters = new Map();
   #controlWaiters = new Set();
   #dashboardBotReceiptFlights = new Map();
@@ -2691,7 +2716,14 @@ export class JournalStore extends DurableObject {
 
   async #storedSnapshot(userId) {
     if (this.#snapshotCache.has(userId)) return this.#snapshotCache.get(userId);
-    const snapshot = await this.ctx.storage.get(clientSnapshotKey(userId));
+    let snapshot = await this.ctx.storage.get(clientSnapshotKey(userId));
+    if (snapshot?.backgroundSyncManifest) {
+      const parts = await readStorageKeys(this.ctx.storage, Array.from({ length: snapshot.count }, (_, index) => `${snapshot.prefix}${index}`));
+      if (parts.size !== snapshot.count) throw new Error("Snapshot publication is incomplete");
+      const body = new Blob(Array.from({ length: snapshot.count }, (_, index) => parts.get(`${snapshot.prefix}${index}`)))
+        .stream().pipeThrough(new DecompressionStream("gzip"));
+      snapshot = await new Response(body).json();
+    }
     if (snapshot) this.#snapshotCache.set(userId, snapshot);
     return snapshot ?? null;
   }
@@ -2708,6 +2740,117 @@ export class JournalStore extends DurableObject {
     return { ok: true, version: String(snapshot.version) };
   }
 
+  async #pushChunkedSnapshot(payload, syncId) {
+    const userId = String(payload?.userId ?? "").trim();
+    if (!userId || !payload.snapshot || String(payload.snapshot.version) !== String(payload.version)
+      || (this.env.ALLOWED_USER_IDS && !allowedUserIds(this.env.ALLOWED_USER_IDS).has(userId))) {
+      throw new Error("invalid client snapshot");
+    }
+    const key = clientSnapshotKey(userId);
+    const previous = await this.ctx.storage.get(key);
+    if (previous?.syncId === syncId) return;
+    const prefix = `${key}:parts:${syncId}:`;
+    const compressed = new Uint8Array(await new Response(new Blob([JSON.stringify(payload.snapshot)])
+      .stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+    const count = Math.ceil(compressed.length / (64 * 1024));
+    await putStorageEntries(this.ctx.storage, Array.from({ length: count }, (_, index) =>
+      [`${prefix}${index}`, compressed.slice(index * 64 * 1024, (index + 1) * 64 * 1024)]));
+    await this.ctx.storage.transaction(async (storage) => {
+      if (String((await storage.get(key))?.syncId ?? "") !== String(payload.baseSyncId ?? "")) {
+        throw new Error("background base conflict");
+      }
+      await storage.put(key, { backgroundSyncManifest: true, syncId, prefix, count, version: payload.version });
+    });
+    this.#snapshotCache.set(userId, payload.snapshot);
+    this.#wakeSnapshotWaiters(userId);
+    if (previous?.backgroundSyncManifest && previous.prefix !== prefix) await deleteStoragePrefix(this.ctx.storage, previous.prefix);
+  }
+
+  async #backgroundStatus({ kind = "journal", syncId = "", userId = "" }) {
+    if (!["journal", "snapshot"].includes(kind) || (syncId && !SYNC_ID_PATTERN.test(syncId))) {
+      return json({ error: "invalid background status" }, 400);
+    }
+    const current = kind === "journal"
+      ? await this.ctx.storage.get(JOURNAL_PROJECTION_MANIFEST_KEY)
+      : userId ? await this.ctx.storage.get(clientSnapshotKey(String(userId))) : null;
+    const staged = syncId ? await this.ctx.storage.get(`staging:${syncId}`) : null;
+    const received = [];
+    if (staged?.kind === kind && staged.expiresAt > Date.now()) {
+      const keys = Array.from({ length: staged.count }, (_, index) => `chunk:${syncId}:${index}`);
+      const parts = await readStorageKeys(this.ctx.storage, keys);
+      for (const [index, key] of keys.entries()) {
+        const bytes = parts.get(key);
+        if (bytes) received.push({ index, bytes: bytes.byteLength, sha256: await sha256(bytes) });
+      }
+    }
+    return json({ protocol: BACKGROUND_SYNC_PROTOCOL, currentSyncId: current?.syncId ?? "",
+      deltaReady: Boolean(current?.sourceCount), syncId: current?.syncId === syncId ? syncId : "",
+      version: current?.version ?? "", complete: Boolean(syncId && current?.syncId === syncId), received });
+  }
+
+  async #journalDeltaPayload(delta) {
+    const current = await this.ctx.storage.get(JOURNAL_PROJECTION_MANIFEST_KEY);
+    if (delta.journalDelta.protocol !== BACKGROUND_SYNC_PROTOCOL || !current?.sourceCount
+      || delta.journalDelta.baseSyncId !== current.syncId) {
+      throw new Error("background base conflict");
+    }
+    const prefix = journalProjectionPrefix(current.syncId, current.layoutVersion);
+    const keys = Array.from({ length: current.sourceCount }, (_, index) => `${prefix}source:${index}`);
+    const parts = await readStorageKeys(this.ctx.storage, keys);
+    if (parts.size !== keys.length) throw new Error("background base unavailable");
+    const baseline = await new Response(new Blob(keys.map((key) => parts.get(key)))
+      .stream().pipeThrough(new DecompressionStream("gzip"))).json();
+    const values = { days: baseline.days ?? {}, turns: baseline.turns ?? {},
+      turnEntries: Object.fromEntries((baseline.turnEntries ?? []).map((entry) => [entry.turnRef, entry])) };
+    for (const name of ["days", "turns", "turnEntries"]) {
+      const change = delta.journalDelta.changes?.[name];
+      if (!change || !isPlainObject(change.put) || !Array.isArray(change.remove)) throw new Error("invalid journal delta");
+      const next = new Map(Object.entries(values[name]));
+      for (const key of change.remove) next.delete(key);
+      for (const [key, value] of Object.entries(change.put)) next.set(key, value);
+      values[name] = Object.fromEntries(next);
+    }
+    const { journalDelta, ...header } = delta;
+    return { ...header, days: values.days, turns: values.turns,
+      turnEntries: Object.values(values.turnEntries).sort((a, b) => b.completedAtMs - a.completedAtMs || a.turnRef.localeCompare(b.turnRef)) };
+  }
+
+  async #loadLiveSnapshot(userId, source, knownVersion) {
+    const id = crypto.randomUUID();
+    const enqueue = await this.fetch(new Request("https://journal.internal/control/enqueue", {
+      method: "POST",
+      body: JSON.stringify({ id, userId, source, action: "snapshot",
+        params: { knownVersion, compactSnapshot: true, workerSnapshotTransfer: true } }),
+    }));
+    if (!enqueue.ok) throw Object.assign(new Error("Agent Hub snapshot request could not be queued"), { status: enqueue.status });
+    const answer = await this.fetch(new Request(
+      `https://journal.internal/control/status?id=${id}&userId=${encodeURIComponent(userId)}&waitMs=${MAX_CONTROL_WAIT_MS}`,
+    ));
+    const reply = await answer.json();
+    if (reply.status !== "completed") {
+      throw Object.assign(new Error("Agent Hub did not return a live snapshot"), { status: 503 });
+    }
+    const transferred = String(reply.result?.workerSnapshotVersion ?? "");
+    if (transferred) {
+      const current = await this.#storedSnapshot(userId);
+      if (String(current?.version ?? "") === transferred) return current;
+      throw Object.assign(new Error("Agent Hub snapshot changed during delivery"), { status: 409 });
+    }
+    if (!reply.result || typeof reply.result !== "object") {
+      throw Object.assign(new Error("Agent Hub returned an invalid snapshot"), { status: 503 });
+    }
+    return reply.result;
+  }
+
+  #liveSnapshot(userId, source, knownVersion) {
+    const key = JSON.stringify([userId, source, knownVersion]);
+    const pending = this.#liveSnapshotReads.get(key);
+    if (pending) return pending;
+    const read = this.#loadLiveSnapshot(userId, source, knownVersion).finally(() => this.#liveSnapshotReads.delete(key));
+    this.#liveSnapshotReads.set(key, read);
+    return read;
+  }
+
   async #readSnapshot(payload) {
     const token = String(payload?.token ?? "").trim();
     const userId = token
@@ -2715,6 +2858,9 @@ export class JournalStore extends DurableObject {
       : String(payload?.userId ?? "").trim();
     if (!userId) throw new Error("invalid snapshot user");
     const knownVersion = String(payload?.knownVersion ?? "").slice(0, 128);
+    if (await this.ctx.storage.get(CONTROL_LIVE_SNAPSHOT_KEY) === true) {
+      return payload?.head === true ? null : this.#liveSnapshot(userId, token ? "trusted-device" : "telegram-mini-app", knownVersion);
+    }
     const waitMs = Math.min(MAX_CONTROL_WAIT_MS, Math.max(0, Number(payload?.waitMs) || 0));
     const waiter = knownVersion && waitMs > 0 ? this.#snapshotWaiter(userId, waitMs) : null;
     try {
@@ -3656,7 +3802,7 @@ export class JournalStore extends DurableObject {
         { length: manifest.count },
         (_, chunkIndex) => `chunk:${manifest.syncId}:${chunkIndex}`,
       );
-      const chunks = await this.ctx.storage.get(chunkKeys);
+      const chunks = await readStorageKeys(this.ctx.storage, chunkKeys);
       this.#cachedPayload = await this.#payloadFromChunks(manifest, chunks);
       return this.#cachedPayload;
     }
@@ -3665,13 +3811,22 @@ export class JournalStore extends DurableObject {
     return this.#cachedPayload;
   }
 
-  async #publishJournalProjection(payload, syncId) {
+  async #publishJournalProjection(payload, syncId, { source = false, expectedBase = null } = {}) {
     const current = await this.ctx.storage.get(JOURNAL_PROJECTION_MANIFEST_KEY);
     if (Number(current?.layoutVersion) === JOURNAL_PROJECTION_LAYOUT_VERSION
       && String(current?.syncId ?? "") === syncId) return current;
     const prefix = journalProjectionPrefix(syncId);
     await deleteStoragePrefix(this.ctx.storage, prefix);
     const entries = await materializedJournalProjection(payload, syncId);
+    let sourceCount = 0;
+    if (source) {
+      const compressed = new Uint8Array(await new Response(new Blob([JSON.stringify(payload)])
+        .stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+      sourceCount = Math.ceil(compressed.length / (64 * 1024));
+      for (let index = 0; index < sourceCount; index++) {
+        entries.push([`${prefix}source:${index}`, compressed.slice(index * 64 * 1024, (index + 1) * 64 * 1024)]);
+      }
+    }
     await putStorageEntries(this.ctx.storage, entries);
     const manifest = {
       layoutVersion: JOURNAL_PROJECTION_LAYOUT_VERSION,
@@ -3680,8 +3835,12 @@ export class JournalStore extends DurableObject {
       updatedAt: String(payload?.updatedAt ?? ""),
       previousSyncId: String(current?.syncId ?? ""),
       previousLayoutVersion: Number(current?.layoutVersion) || 0,
+      ...(source ? { sourceCount } : {}),
     };
     await this.ctx.storage.transaction(async (storage) => {
+      if (expectedBase !== null && String((await storage.get(JOURNAL_PROJECTION_MANIFEST_KEY))?.syncId ?? "") !== expectedBase) {
+        throw new Error("background base conflict");
+      }
       await storage.put(JOURNAL_PROJECTION_MANIFEST_KEY, manifest);
       await storage.delete(["journal", "journal-manifest"]);
     });
@@ -4003,7 +4162,7 @@ export class JournalStore extends DurableObject {
       try {
         return json(await this.#readSnapshot(await request.json()));
       } catch (error) {
-        return json({ error: error.message }, /not published/iu.test(error.message) ? 503 : 401);
+        return json({ error: error.message }, error.status ?? (/not published/iu.test(error.message) ? 503 : 401));
       }
     }
     if (request.method === "POST" && url.pathname === "/device/pairing/create") {
@@ -4481,6 +4640,11 @@ export class JournalStore extends DurableObject {
       if (transport && transport !== CONTROL_WAKE_PROTOCOL) {
         return json({ error: "invalid control wake transport" }, 400);
       }
+      if (transport === CONTROL_WAKE_PROTOCOL) {
+        const previous = await this.ctx.storage.get(CONTROL_LIVE_SNAPSHOT_KEY) === true;
+        const live = payload?.liveSnapshotReads === true;
+        if (live !== previous) await this.ctx.storage.put(CONTROL_LIVE_SNAPSHOT_KEY, live);
+      }
       const migratedTransport = await this.ctx.storage.get(CONTROL_WAKE_CAPABILITY_KEY);
       if (waitMs > 0 && migratedTransport === CONTROL_WAKE_PROTOCOL) {
         return json({
@@ -4609,6 +4773,9 @@ export class JournalStore extends DurableObject {
       }
       return json({ ok: true });
     }
+    if (request.method === "POST" && url.pathname === "/sync-status") {
+      return this.#backgroundStatus(await request.json());
+    }
     if (request.method === "POST" && url.pathname === "/sync-chunk") {
       const now = Date.now();
       const nextExpiry = await this.#cleanupSyncStaging(now);
@@ -4619,19 +4786,43 @@ export class JournalStore extends DurableObject {
       const encoding = String(request.headers.get("X-Agent-Hub-Encoding") ?? "");
       const version = String(request.headers.get("X-Agent-Hub-Journal-Version") ?? "");
       const updatedAt = String(request.headers.get("X-Agent-Hub-Journal-Updated-At") ?? "");
+      const kind = String(request.headers.get("X-Agent-Hub-Sync-Kind") ?? "");
+      const declaredBase = request.headers.get("X-Agent-Hub-Sync-Base");
+      const published = kind === "journal" ? await this.ctx.storage.get(JOURNAL_PROJECTION_MANIFEST_KEY) : null;
+      if (published?.syncId === syncId) {
+        return published.version === version ? json({ ok: true, complete: true, syncId, version })
+          : json({ error: "sync metadata conflict" }, 409);
+      }
       const metadataKey = `staging:${syncId}`;
       const chunkKey = `chunk:${syncId}:${index}`;
       const existing = await this.ctx.storage.get(metadataKey);
+      const expectedJournalBase = kind === "journal"
+        ? declaredBase ?? existing?.expectedJournalBase ?? String(published?.syncId ?? "") : null;
+      if (kind === "journal" && expectedJournalBase !== String(published?.syncId ?? "")) {
+        return json({ error: "background base conflict" }, 409);
+      }
+      const receivedBody = await request.arrayBuffer();
+      const previousBody = await this.ctx.storage.get(chunkKey);
+      if (kind && previousBody && await sha256(previousBody) !== await sha256(receivedBody)) {
+        return json({ error: "sync part content conflict" }, 409);
+      }
       if (existing && (
         existing.count !== count
         || existing.encoding !== encoding
         || existing.version !== version
         || existing.updatedAt !== updatedAt
+        || String(existing.kind ?? "") !== kind
+        || (kind === "journal" && (existing.declaredBase ?? null) !== declaredBase)
+        || (kind === "journal" && existing.expectedJournalBase !== expectedJournalBase)
       )) {
         return json({ error: "sync metadata conflict" }, 409);
       }
       const createdAt = Number(existing?.createdAt ?? now);
-      const expiresAt = now + SYNC_STAGING_EXPIRY_MS;
+      const progressAt = kind && previousBody
+        ? Number(existing?.progressAt ?? createdAt) : now;
+      const expiresAt = kind
+        ? Math.min(progressAt + SYNC_STAGING_EXPIRY_MS, createdAt + BACKGROUND_SYNC_STAGING_MAX_AGE_MS)
+        : now + SYNC_STAGING_EXPIRY_MS;
       await this.ctx.storage.put({
         [metadataKey]: {
           syncId,
@@ -4639,14 +4830,16 @@ export class JournalStore extends DurableObject {
           encoding,
           version,
           updatedAt,
+          ...(kind ? { kind, progressAt } : {}),
+          ...(kind === "journal" ? { declaredBase, expectedJournalBase } : {}),
           createdAt: Number.isFinite(createdAt) ? createdAt : now,
           expiresAt,
         },
-        [chunkKey]: await request.arrayBuffer(),
+        [chunkKey]: receivedBody,
       });
       await this.#scheduleCleanupAlarm(expiresAt);
       const chunkKeys = Array.from({ length: count }, (_, chunkIndex) => `chunk:${syncId}:${chunkIndex}`);
-      const chunks = await this.ctx.storage.get(chunkKeys);
+      const chunks = await readStorageKeys(this.ctx.storage, chunkKeys);
       if (chunks.size !== count) return json({ ok: true, complete: false }, 202);
 
       const previous = await this.ctx.storage.get("journal-manifest");
@@ -4654,7 +4847,32 @@ export class JournalStore extends DurableObject {
       if (String(payload?.version ?? "") !== version || String(payload?.updatedAt ?? "") !== updatedAt) {
         return json({ error: "sync payload identity conflict" }, 409);
       }
-      await this.#publishJournalProjection(payload, syncId);
+      if (kind) {
+        const identityParts = declaredBase === null ? [] : [`${JSON.stringify(declaredBase)}
+`];
+        const compressed = await new Blob([...identityParts, ...chunkKeys.map((key) => chunks.get(key))]).arrayBuffer();
+        if (`sync-b1-${await sha256(compressed)}` !== syncId) return json({ error: "sync content identity conflict" }, 409);
+      }
+      if (kind === "snapshot") {
+        try { await this.#pushChunkedSnapshot(payload, syncId); }
+        catch (error) {
+          if (error.message === "background base conflict") return json({ error: error.message }, 409);
+          throw error;
+        }
+      }
+      else {
+        if (payload.journalDelta && (kind !== "journal" || payload.journalDelta.baseSyncId !== expectedJournalBase)) {
+          return json({ error: "background base conflict" }, 409);
+        }
+        try {
+          const completePayload = payload.journalDelta ? await this.#journalDeltaPayload(payload) : payload;
+          await this.#publishJournalProjection(completePayload, syncId, { source: kind === "journal", expectedBase: expectedJournalBase });
+        }
+        catch (error) {
+          if (error.message === "background base conflict") return json({ error: error.message }, 409);
+          throw error;
+        }
+      }
       await this.ctx.storage.delete(metadataKey);
       await deleteStorageKeys(this.ctx.storage, chunkKeys);
       if (previous?.syncId && previous.syncId !== syncId) {
@@ -4662,7 +4880,7 @@ export class JournalStore extends DurableObject {
           Array.from({ length: previous.count }, (_, chunkIndex) => `chunk:${previous.syncId}:${chunkIndex}`),
         );
       }
-      return json({ ok: true, complete: true });
+      return json({ ok: true, complete: true, ...(kind ? { syncId, version } : {}) });
     }
     if (request.method === "GET" && url.pathname === "/rate-limits") {
       let block = "";
@@ -5415,10 +5633,25 @@ export default {
         return json({ error: error.message }, 401);
       }
     }
-    if (url.pathname === "/api/sync/chunk") {
+    if (url.pathname === "/api/sync/status") {
+      if (request.method !== "POST") return json({ error: "Method Not Allowed" }, 405);
+      try {
+        const body = await validateControlServiceRequest(request, env.SYNC_SECRET);
+        const status = parseJson(body, "background status");
+        if (status.userId && !allowedUserIds(env.ALLOWED_USER_IDS).has(String(status.userId))) {
+          return json({ error: "user is not allowed" }, 403);
+        }
+        return store.fetch(new Request("https://journal.internal/sync-status", { method: "POST", body }));
+      } catch (error) { return json({ error: error.message }, 401); }
+    }
+    if (["/api/sync/chunk", "/api/snapshot/chunk"].includes(url.pathname)) {
       if (request.method !== "POST") return json({ error: "Method Not Allowed" }, 405);
       try {
         const chunk = await validateSyncChunkRequest(request, env.SYNC_SECRET);
+        if ((url.pathname === "/api/snapshot/chunk") !== (chunk.kind === "snapshot")) {
+          return json({ error: "sync route conflict" }, 400);
+        }
+        if (chunk.kind && chunk.body.byteLength > 64 * 1024) return json({ error: "sync payload is too large" }, 413);
         return store.fetch(new Request("https://journal.internal/sync-chunk", {
           method: "POST",
           headers: {
@@ -5429,6 +5662,8 @@ export default {
             "X-Agent-Hub-Encoding": chunk.encoding,
             "X-Agent-Hub-Journal-Version": chunk.version,
             "X-Agent-Hub-Journal-Updated-At": chunk.updatedAt,
+            ...(chunk.kind ? { "X-Agent-Hub-Sync-Kind": chunk.kind } : {}),
+            ...(chunk.baseSyncId !== null ? { "X-Agent-Hub-Sync-Base": chunk.baseSyncId } : {}),
           },
           body: chunk.body,
         }));
@@ -5535,7 +5770,7 @@ export default {
       const response = await store.fetch(new Request("https://journal.internal/snapshot/read", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...identity, knownVersion, waitMs }),
+        body: JSON.stringify({ ...identity, knownVersion, waitMs, head: request.method === "HEAD" }),
       }));
       return request.method === "HEAD"
         ? new Response(null, { status: response.status, headers: response.headers })
@@ -5726,7 +5961,8 @@ export default {
         return store.fetch(new Request("https://journal.internal/control/pull", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ limit, waitMs, ...(transport ? { transport } : {}) }),
+          body: JSON.stringify({ limit, waitMs, ...(transport ? { transport } : {}),
+            ...(payload?.liveSnapshotReads === true ? { liveSnapshotReads: true } : {}) }),
         }));
       } catch (error) {
         return json({ error: error.message }, 400);

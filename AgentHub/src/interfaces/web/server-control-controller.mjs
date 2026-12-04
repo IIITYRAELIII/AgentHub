@@ -13,6 +13,7 @@ import { updateServerConfiguration } from "./server-configuration.mjs";
 
 export class ServerControlController {
   #pendingConfiguration = {};
+  #configurationWrites = Promise.resolve();
   #settings = {};
   #settingsReads = new Map();
 
@@ -35,6 +36,7 @@ export class ServerControlController {
     readRootAgentsFile = readRootAgents,
     updateRootAgentsFile = updateRootAgents,
     persistConfiguration = updateServerConfiguration,
+    setJournalSyncEnabled = () => {},
     createPageSnapshot = serverPageSnapshot,
     providerLogin = null,
     githubAccount = null,
@@ -62,6 +64,7 @@ export class ServerControlController {
     this.readRootAgentsFile = readRootAgentsFile;
     this.updateRootAgentsFile = updateRootAgentsFile;
     this.persistConfiguration = persistConfiguration;
+    this.setJournalSyncEnabled = setJournalSyncEnabled;
     this.createPageSnapshot = createPageSnapshot;
     this.providerLogin = providerLogin;
     this.githubAccount = githubAccount;
@@ -214,14 +217,23 @@ export class ServerControlController {
   }
 
   async updateConfiguration(params) {
-    const changed = await this.persistConfiguration({
-      configPath: this.config.configPath,
-      changes: params?.changes,
+    const update = this.#configurationWrites.then(async () => {
+      const { journalSyncEnabled, ...pending } = await this.persistConfiguration({
+        configPath: this.config.configPath,
+        changes: params?.changes,
+      });
+      if (typeof journalSyncEnabled === "boolean") {
+        this.config.journalSyncEnabled = journalSyncEnabled;
+        this.setJournalSyncEnabled(journalSyncEnabled);
+      }
+      this.#pendingConfiguration = { ...this.#pendingConfiguration, ...pending };
+      return Object.keys(pending).length > 0;
     });
-    this.#pendingConfiguration = { ...this.#pendingConfiguration, ...changed };
+    this.#configurationWrites = update.catch(() => {});
+    const restartRequired = await update;
     return {
       accepted: true,
-      message: "Конфигурация сохранена. Перезапустите Hub для применения.",
+      message: restartRequired ? "Конфигурация сохранена. Перезапустите Hub для применения." : "Конфигурация сохранена.",
       snapshot: await this.desktopSnapshot(),
     };
   }

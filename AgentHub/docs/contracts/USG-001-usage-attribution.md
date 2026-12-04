@@ -20,6 +20,15 @@ Every admitted normalized endpoint reaches the effective sync store and its
 persisted reload intact. The shared setting validator owns URL admission;
 storage never silently truncates an accepted URL to a different endpoint.
 
+The private boolean `journalSyncEnabled` defaults to false for missing values,
+including upgraded installs with an explicit or migrated sync URL. Saving the
+switch changes scheduled Usage Sync and Mini App journal and desktop snapshot
+publication immediately. An explicit opt-in survives updates and restart.
+Switching off clears timers, cancels in-flight background transfer and fences
+further remote stages. Manual usage actions remain explicit. The setting does
+not change URLs, enrollment, cursors, local facts, local Web or Mini App control.
+See [ADR-HUB-663](../decisions/ADR-HUB-663-journal-sync-opt-in.md).
+
 
 Model and rationale: [USAGE_CORRELATION_MODEL.md](../architecture/USAGE_CORRELATION_MODEL.md).
 Decision: [ADR-0013](../decisions/ADR-0013-interval-account-attribution.md).

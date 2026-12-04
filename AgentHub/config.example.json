@@ -1,4 +1,5 @@
 {
+  "journalSyncEnabled": false,
   "usageSyncServerUrl": "",
   "components": {
     "telegram": true,

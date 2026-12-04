@@ -198,6 +198,11 @@ query or fragment are admitted. A pending edit does not change the effective
 running endpoint; ordinary restart applies the saved value. Private historical
 account policy is never part of the client configuration projection (ADR-0329).
 
+Beside that URL, the Server page exposes the independently saved "Синхронизация
+журнала" switch. Missing values display as off. Saving the switch applies to the
+running Hub without a restart; the URL retains its existing restart semantics.
+Both use the same draft, save and cancel controls (ADR-HUB-663).
+
 An external-file owner dialog projects only its exact current opening, including
 when the same file is reopened. It captures the path, API and operation revision
 before awaiting status/preparation/create/poll/revoke. A late response cannot

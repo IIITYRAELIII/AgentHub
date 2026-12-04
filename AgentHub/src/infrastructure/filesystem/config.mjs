@@ -760,6 +760,7 @@ export async function loadConfig({ configFile } = {}) {
 
   return {
     configPath,
+    journalSyncEnabled: raw.journalSyncEnabled === true,
     usageSyncServerUrl: Object.hasOwn(raw, "usageSyncServerUrl")
       ? normalizeUsageSyncServerUrl(raw.usageSyncServerUrl) : undefined,
     components,

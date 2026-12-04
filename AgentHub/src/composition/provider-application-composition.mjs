@@ -143,6 +143,7 @@ export async function createProviderApplicationComposition({
   const runtimeTimers = new RuntimeTimerCoordinator();
   const usageSyncAuto = new UsageSyncAutoService({
     timers: runtimeTimers,
+    backgroundSyncEnabled: config.journalSyncEnabled,
     remoteConfigStore: workLogUsageRemoteConfigStore,
     identityStore: workLogUsageIdentityStore,
     workLogUsageStore,
