@@ -227,6 +227,13 @@ The committed page must stay available until recovery can supply a settled curso
 When bounding retained turn activity, reuse the encoded sizes of unchanged
 entries. Check the exact UTF-8 cutoff and retained suffix with escaped text,
 updates in an older group, native group replacement and JSON reopen.
+Skip rewriting a byte-identical runtime snapshot only while its last commit is
+current. Check intervening writes through a separate SQLite connection. Keep
+completion records inline for older installers and verify the older package with
+its own installer and reader, including a save followed by reopening.
+Keep the stable completion bytes before frequently edited fields in a large
+runtime snapshot. Measure WAL growth with different UTF-8 sizes and check
+that a snapshot crossing a size boundary still reopens in the old reader.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired

@@ -402,8 +402,8 @@ export class TurnEndNotificationRegistry {
 
   snapshot() {
     return {
-      pending: [...this.#pendingByThread.values()].flat(),
       completions: [...this.#completions.values()],
+      pending: [...this.#pendingByThread.values()].flat(),
       delivered: [...this.#delivered],
     };
   }

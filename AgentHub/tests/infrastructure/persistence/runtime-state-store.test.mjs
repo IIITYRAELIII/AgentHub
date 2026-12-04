@@ -60,6 +60,82 @@ test("runtime state updates one durable SQLite row", async (context) => {
   await store.close();
 });
 
+test("runtime state skips an identical commit and honors another writer", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-repeat-"));
+  const store = new RuntimeStateStore({ dataDir });
+  const other = new RuntimeStateStore({ dataDir });
+  const database = new DatabaseSync(runtimeDatabasePath(dataDir));
+  context.after(async () => {
+    await Promise.all([store.close(), other.close()]);
+    database.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const snapshot = {
+    sequence: 1,
+    turnEndNotifications: { completions: [{ turnId: "one", finalAnswer: "Привет 🦊" }] },
+  };
+  const otherSnapshot = { ...snapshot, sequence: 2 };
+  await store.save(snapshot);
+  await other.save(otherSnapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), otherSnapshot);
+  await store.save(snapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), snapshot);
+
+  database.exec(`
+    CREATE TRIGGER reject_snapshot_update BEFORE UPDATE ON runtime_state
+    BEGIN SELECT RAISE(FAIL, 'test snapshot update'); END;
+  `);
+  await assert.rejects(store.save(otherSnapshot), /test snapshot update/u);
+  assert.deepEqual(readRawRuntimeState(dataDir), snapshot);
+  database.exec("DROP TRIGGER reject_snapshot_update");
+  await store.save(otherSnapshot);
+  assert.deepEqual(readRawRuntimeState(dataDir), otherSnapshot);
+  await store.save(snapshot);
+  let writtenCodeUnits;
+  const timing = {
+    sync: (_name, operation) => operation(),
+    writerPosted: () => value => { writtenCodeUnits = value.writtenCodeUnits; },
+  };
+  await store.save(structuredClone(snapshot), timing);
+  assert.equal(writtenCodeUnits, 0);
+  assert.deepEqual(await readRuntimeState(dataDir), snapshot);
+});
+
+test("large runtime snapshots retain completion pages when other fields change size", async (context) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-pages-"));
+  const databaseFile = runtimeDatabasePath(dataDir);
+  const store = new RuntimeStateStore({ dataDir });
+  const database = new DatabaseSync(databaseFile);
+  context.after(async () => {
+    await store.close();
+    database.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const history = { completions: [{ turnId: "one", finalAnswer: "я🦊".repeat(400_000) }] };
+  const first = { turnEndNotifications: history, draft: "short" };
+  await store.save(first);
+  const raw = database.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'");
+  const firstBytes = Buffer.byteLength(raw.get().value_json);
+  assert.deepEqual(JSON.parse(raw.get().value_json), first);
+  assert.equal(database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 0);
+
+  const second = { ...first, draft: "изменён 🦊" };
+  await store.save(second);
+  assert.notEqual(Buffer.byteLength(JSON.stringify(first)), Buffer.byteLength(JSON.stringify(second)));
+  assert.equal(Buffer.byteLength(raw.get().value_json), firstBytes);
+  assert.ok((await stat(`${databaseFile}-wal`)).size < firstBytes / 8);
+  assert.deepEqual(JSON.parse(raw.get().value_json), second);
+
+  const third = {
+    turnEndNotifications: { completions: [{ turnId: "two", finalAnswer: "я🦊".repeat(430_000) }] },
+    draft: second.draft,
+  };
+  await store.save(third);
+  assert.ok(Buffer.byteLength(raw.get().value_json) > firstBytes);
+  assert.deepEqual(await readRuntimeState(dataDir), third);
+  assert.deepEqual(JSON.parse(raw.get().value_json), third);
+});
+
 test("corrupt runtime SQLite is preserved and replaced with a writable store", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-corrupt-"));
   context.after(() => rm(dataDir, { recursive: true, force: true }));
