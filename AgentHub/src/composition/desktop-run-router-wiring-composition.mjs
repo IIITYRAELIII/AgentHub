@@ -254,6 +254,7 @@ export function createDesktopRunRouterWiring({
       refreshModelCatalog: desktop.refreshModelCatalog,
       runtimeHealth: desktop.runtimeHealth,
       claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
+      runtimeMaintenanceCheckpoint: desktop.runtimeMaintenanceCheckpoint,
       wakeRefusedInstallerWait: desktop.wakeRefusedInstallerWait,
       retryStartup: desktop.retryStartup,
       reconcileTerminalCommands: services.reconcileTerminalCommands,

@@ -110,6 +110,10 @@ export function createDesktopApplicationRouter({
         }
         return handlers.reconcileTerminalCommands();
       },
+      "runtime-maintenance-checkpoint": (params, context) => {
+        if (context?.source !== "desktop-control") throw new Error("Runtime checkpoint requires authenticated Desktop IPC");
+        return handlers.runtimeMaintenanceCheckpoint(params);
+      },
       "installer-wait-cutover": (params, context) => {
         if (context?.source !== "desktop-control") throw new Error("Installer wait requires authenticated Desktop IPC");
         return handlers.claimInstallerWaitCutover(params);

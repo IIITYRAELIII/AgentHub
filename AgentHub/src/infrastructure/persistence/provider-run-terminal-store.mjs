@@ -1,7 +1,7 @@
 import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
 import { validLocalExecutionRetirement } from "../../domain/task-runs.mjs";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
-import { openRuntimeDatabase } from "./runtime-state-store.mjs";
+import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
+import { openRuntimeDatabase, readRuntimeTable } from "./runtime-state-store.mjs";
 
 function identity(value) {
   const provider = String(value?.provider ?? "").trim().toLowerCase();
@@ -49,13 +49,14 @@ function terminalRow(row) {
 
 export class ProviderRunTerminalStore {
   #dataDir;
-  #mutations = new AsyncSqliteMutationQueue();
+  #mutations;
   #mutationTimeoutMs;
   #configured = false;
 
   constructor({ dataDir, mutationTimeoutMs = 5_000 }) {
     if (!dataDir) throw new Error("ProviderRunTerminalStore dataDir is required");
     this.#dataDir = dataDir;
+    this.#mutations = runtimeDatabaseMutations(this.#dataDir);
     this.#mutationTimeoutMs = Math.max(1, Number(mutationTimeoutMs) || 5_000);
   }
 
@@ -141,9 +142,7 @@ export class ProviderRunTerminalStore {
 
   getLocalExecutionRetirement(key) {
     if (!key?.runId) return null;
-    const database = this.#database();
-    try { return this.#localRetirement(database, key); }
-    finally { database.close(); }
+    return readRuntimeTable(this.#dataDir, "provider_run_local_retirements", database => this.#localRetirement(database, key));
   }
 
   correctFromExactTerminal(value, { priorStatus, priorCommittedAt } = {}) {
@@ -183,15 +182,10 @@ export class ProviderRunTerminalStore {
     if (!provider || !threadId || !turnId) {
       throw new Error("provider run terminal identity requires provider, threadId and turnId");
     }
-    const database = this.#database();
-    try {
-      return terminalRow(database.prepare(`
-        SELECT provider, thread_id, turn_id, status, committed_at
-        FROM provider_run_terminals
-        WHERE provider = ? AND thread_id = ? AND turn_id = ?
-      `).get(provider, threadId, turnId));
-    } finally {
-      database.close();
-    }
+    return readRuntimeTable(this.#dataDir, "provider_run_terminals", database => terminalRow(database.prepare(`
+      SELECT provider, thread_id, turn_id, status, committed_at
+      FROM provider_run_terminals
+      WHERE provider = ? AND thread_id = ? AND turn_id = ?
+    `).get(provider, threadId, turnId)));
   }
 }

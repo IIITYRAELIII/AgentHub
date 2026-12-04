@@ -182,12 +182,16 @@ export async function preparePackageRestart(input, { dataDir, environment = proc
 }
 
 export async function packageCheckpoint(store, operationId, phase, metadata = {}) {
-  return store.runRestartMutation(() => {
-    const current = store.getReadonly(operationId);
-    packageHandoffBinding(current);
-    if (terminal(current)) throw new Error("Package restart is already terminal");
-    return store.transition(operationId, { phase, metadata }, { expectedRevision: current.revision }).operation;
-  }, { requestId: operationId });
+  const current = store.getReadonly(operationId);
+  packageHandoffBinding(current);
+  if (terminal(current)) throw new Error("Package restart is already terminal");
+  const patch = { phase, metadata };
+  const expectedRevision = current.revision;
+  const result = await (store.checkpointTransition
+    ? store.checkpointTransition(operationId, patch, { expectedRevision })
+    : store.runRestartMutation(() => store.transition(operationId, patch, { expectedRevision }), { requestId: operationId }));
+  if (!result.applied) throw new Error("Package restart checkpoint changed");
+  return result.operation;
 }
 
 export { assertOldPackageCurrent };
@@ -259,7 +263,7 @@ export async function startPackageBootstrap(requestFile, { spawnImpl = spawn, re
   if (Object.keys(input).sort().join(",") !== keys.join(",") || input.schema !== 1
     || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.operationId ?? "")) throw new Error("Invalid package update request");
   const root = await realpath(input.runtimeRoot), payload = await realpath(path.join(input.packageRoot, "runtime"));
-  const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data") });
+  const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data"), externalRuntimeRoot: root });
   const existing = store.getReadonly(input.operationId);
   if (reconcileOnly && !existing) throw new Error("Incoming reconciliation requires the existing original");
   if (existing) {
@@ -347,17 +351,15 @@ export async function startPackageBootstrap(requestFile, { spawnImpl = spawn, re
   await execute(host.file, ["--check-package-bootstrap", root], { windowsHide: true, maxBuffer: 16384 });
   const oldManifest = await readFile(path.join(root, "releases", pointer.current, "runtime-manifest.json"));
   await verifyRuntimeManifest(path.join(root, "releases", pointer.current), pointer.current);
-  await store.runRestartMutation(() => {
-    if (store.getReadonly(input.operationId) || store.activeForReadonly({ kind: "restart", ...RUNTIME_RESTART_SCOPE })) {
-      throw new Error("Another original maintenance operation owns the runtime");
-    }
-    store.create({ operationId: input.operationId, kind: "restart", ...RUNTIME_RESTART_SCOPE,
-      status: "reconciling", phase: "package-bootstrap-intent", outcome: "unknown", blockers: ["manual-legacy-stop"],
-      metadata: { packageBootstrap: { schema: 1, inputFile: inputEvidence, inputSha256: inputEvidence.sha256,
-        packageRoot: path.resolve(input.packageRoot), target, host, old: { pid: instance.pid, releaseId: pointer.current,
-          currentSha256: packageDigest(pointerRaw), manifestSha256: packageDigest(oldManifest),
-          instanceSha256: packageDigest(instance.instanceToken) } } } });
-  }, { requestId: input.operationId });
+  if (store.getReadonly(input.operationId) || store.activeForReadonly({ kind: "restart", ...RUNTIME_RESTART_SCOPE })) {
+    throw new Error("Another original maintenance operation owns the runtime");
+  }
+  await store.checkpointCreate({ operationId: input.operationId, kind: "restart", ...RUNTIME_RESTART_SCOPE,
+    status: "reconciling", phase: "package-bootstrap-intent", outcome: "unknown", blockers: ["manual-legacy-stop"],
+    metadata: { packageBootstrap: { schema: 1, inputFile: inputEvidence, inputSha256: inputEvidence.sha256,
+      packageRoot: path.resolve(input.packageRoot), target, host, old: { pid: instance.pid, releaseId: pointer.current,
+        currentSha256: packageDigest(pointerRaw), manifestSha256: packageDigest(oldManifest),
+        instanceSha256: packageDigest(instance.instanceToken) } } } });
   const child = spawnImpl(host.file, ["--package-bootstrap", root, input.packageRoot, input.operationId], {
     cwd: input.packageRoot, detached: true, stdio: "ignore", windowsHide: true,
     env: { ...process.env, AGENT_HUB_PACKAGE_LAUNCHER_PID: "", AGENT_HUB_RESTART_OPERATION_ID: input.operationId },
@@ -394,13 +396,13 @@ async function admitIncomingPackageContinuation({ store, original, input, inputE
     runtimeManifest: target.runtimeManifest, target: { releaseId: target.releaseId,
       sourceCommit: target.sourceCommit, version: target.version, packageManifestSha256: target.packageManifestSha256 },
     stopPolicy: { schema: 1, gracefulMs: 120_000, forcedMs: 45_000 } };
-  await store.runRestartMutation(() => {
-    const current = store.getReadonly(original.operationId);
-    if (current.revision !== original.revision || current.metadata.packageIncoming || terminal(current)
-      || packageBindingDigest(packageHandoffBinding(current)) !== intent.bindingSha256) throw new Error("Original changed before incoming admission");
-    store.transition(original.operationId, { metadata: { packageIncoming: { intent, sha256: packageBindingDigest(intent) } } },
-      { expectedRevision: current.revision });
-  }, { requestId: original.operationId });
+  const current = store.getReadonly(original.operationId);
+  if (current.revision !== original.revision || current.metadata.packageIncoming || terminal(current)
+    || packageBindingDigest(packageHandoffBinding(current)) !== intent.bindingSha256) throw new Error("Original changed before incoming admission");
+  const admitted = await store.checkpointTransition(original.operationId,
+    { metadata: { packageIncoming: { intent, sha256: packageBindingDigest(intent) } } },
+    { expectedRevision: current.revision });
+  if (!admitted.applied) throw new Error("Original changed before incoming admission");
   const child = spawnImpl(host.file, ["--package-observe", binding.runtimeRoot, intent.packageRoot,
     original.operationId, String(binding.old.pid), String(binding.old.hostPid)], {
     cwd: path.dirname(host.file), detached: true, stdio: "ignore", windowsHide: true,
@@ -618,10 +620,11 @@ async function armPackageBootstrap(store, current, root, environment) {
   const binding = { operationId: current.operationId, ...captured, target: bootstrap.target,
     scratchRoot: path.dirname(bootstrap.packageRoot), hostCopy: bootstrap.host.file, legacyManualStop: true };
   const native = nativeContext(binding, environment);
-  await store.runRestartMutation(() => store.transition(current.operationId, {
+  const armed = await store.checkpointTransition(current.operationId, {
     phase: "package-manual-stop", metadata: { packageNative: native,
       packageHandoff: { schema: 1, binding, sha256: packageBindingDigest(binding) } },
-  }, { expectedRevision: current.revision }), { requestId: current.operationId });
+  }, { expectedRevision: current.revision });
+  if (!armed.applied) throw new Error("Original package bootstrap checkpoint changed");
   return { status: "awaiting-user-stop", operationId: current.operationId };
 }
 
@@ -789,9 +792,8 @@ export async function continuePackageRestart({ store, operationId, assertRetired
         error.recoveryError = recoveryError;
       }
     }
-    await store.runRestartMutation(() => {
-      const latest = store.getReadonly(operationId);
-      if (!terminal(latest)) store.transition(operationId, {
+    const latest = store.getReadonly(operationId);
+    if (!terminal(latest)) await store.checkpointTransition(operationId, {
         status: "reconciling", phase: "package-reconciling", outcome: "unknown",
         metadata: { packageFailurePhase: latest.metadata.packageFailurePhase ?? latest.phase,
           packageFailureCode: String(error?.code ?? "").slice(0, 100) || null,
@@ -801,7 +803,6 @@ export async function continuePackageRestart({ store, operationId, assertRetired
               fromRevision: latest.revision, reason: "inside-runtime" } } : {}),
           ...(error.recoveryError ? { packageRecoveryFailureMessage: String(error.recoveryError.message).slice(0, 1_000) } : {}) },
       }, { expectedRevision: latest.revision });
-    }, { requestId: operationId });
     throw error;
   }
 }
@@ -822,7 +823,7 @@ export async function packageHostMain(args, environment = process.env) {
   if (args.length === 3 && args[0] === "resume") return resumePackageBootstrap(args[1], args[2]);
   if (args.length === 3 && args[0] === "read") {
     const root = await realpath(args[1]);
-    const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data") });
+    const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data"), externalRuntimeRoot: root });
     const operation = store.getReadonly(args[2]);
     const binding = packageHandoffBinding(operation);
     if (root !== binding.runtimeRoot) throw new Error("Original package root mismatch");
@@ -838,7 +839,7 @@ export async function packageHostMain(args, environment = process.env) {
       throw error;
     });
     if (!exists) return { status: "no-original" };
-    const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data") });
+    const store = new MaintenanceOperationStore({ dataDir: path.join(root, "data"), externalRuntimeRoot: root });
     const current = store.activeForReadonly({ kind: "restart", ...RUNTIME_RESTART_SCOPE });
     if (current?.metadata?.packageBootstrap && !current.metadata.packageHandoff) {
       throw new Error("An unresolved package bootstrap original fences runtime admission");
@@ -867,7 +868,7 @@ export async function packageHostMain(args, environment = process.env) {
   }
   const [stage, root, operationId] = args;
   if (args.length !== 3 || !["arm", "continue", "force-stop", "retired", "recover-backup", "observe-arm", "observe", "observe-recover", "failed"].includes(stage)) throw new Error("Unknown package Host stage");
-  const store = new MaintenanceOperationStore({ dataDir: path.join(await realpath(root), "data") });
+  const store = new MaintenanceOperationStore({ dataDir: path.join(await realpath(root), "data"), externalRuntimeRoot: root });
   let current = store.getReadonly(operationId);
   if (stage === "arm" && current?.metadata?.packageBootstrap) return armPackageBootstrap(store, current, await realpath(root), environment);
   const binding = packageHandoffBinding(current);
@@ -883,15 +884,13 @@ export async function packageHostMain(args, environment = process.env) {
   if (stage === "failed") {
     if (terminal(current)) return { status: current.status };
     if (packageBindingDigest(admittedNative) !== packageBindingDigest(native)) throw new Error("Failed native owner changed");
-    return store.runRestartMutation(() => {
-      const latest = store.getReadonly(operationId);
-      if (terminal(latest)) return { status: latest.status };
-      return store.transition(operationId, { status: "reconciling", phase: "package-reconciling", outcome: "unknown",
-        metadata: { packageFailurePhase: latest.metadata.packageFailurePhase ?? latest.phase,
-          packageNativeFailure: { schema: 1, native, at: new Date().toISOString(), outcome: "retained_unknown",
-            message: String(environment.AGENT_HUB_PACKAGE_NATIVE_FAILURE ?? "").slice(0, 1_000) } } },
-      { expectedRevision: latest.revision }).operation;
-    }, { requestId: operationId });
+    const latest = store.getReadonly(operationId);
+    if (terminal(latest)) return { status: latest.status };
+    return (await store.checkpointTransition(operationId, { status: "reconciling", phase: "package-reconciling", outcome: "unknown",
+      metadata: { packageFailurePhase: latest.metadata.packageFailurePhase ?? latest.phase,
+        packageNativeFailure: { schema: 1, native, at: new Date().toISOString(), outcome: "retained_unknown",
+          message: String(environment.AGENT_HUB_PACKAGE_NATIVE_FAILURE ?? "").slice(0, 1_000) } } },
+    { expectedRevision: latest.revision })).operation;
   }
   if (stage === "recover-backup") {
     const owner = await import("./runtime-package-backup-recovery.mjs");

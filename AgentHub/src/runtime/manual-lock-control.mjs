@@ -10,6 +10,7 @@ import { inspectOperationalGitLocks } from "../infrastructure/filesystem/operati
 import { TaskGitWorkspaceService } from "../infrastructure/filesystem/task-git-workspace.mjs";
 import { DurableCommandReceipts, commandFingerprint } from "../infrastructure/persistence/durable-command-receipts.mjs";
 import { MaintenanceOperationStore } from "../infrastructure/persistence/maintenance-operation-store.mjs";
+import { externalRuntimeMaintenanceCheckpoint } from "../infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { TaskBoardStore } from "../infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../infrastructure/persistence/workspace-catalog-store.mjs";
 import { callDesktopControl } from "../infrastructure/process/desktop-control.mjs";
@@ -174,8 +175,10 @@ export class ManualLockControl {
     });
     if (action === "cancel-installer-wait") {
       if (!await physicalDirectory(this.dataDir)) throw new Error("Runtime data directory is unavailable");
-      return cancelInstallerWaitingAdmission({ store: this.maintenance, dataDir: this.dataDir }, {
-        requestId, operationId: original?.operationId, revision: original?.revision,
+      const request = { requestId, operationId: original?.operationId, revision: original?.revision };
+      return externalRuntimeMaintenanceCheckpoint(this.maintenance, this.root, { action, ...request }, {
+        control: this.desktop,
+        write: () => cancelInstallerWaitingAdmission({ store: this.maintenance, dataDir: this.dataDir }, request),
       });
     }
     const options = { runtimeRoot: this.root, commandId: requestId };

@@ -212,6 +212,10 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
+When off-thread snapshots and server receipts share runtime.sqlite, prove they
+wait for one file writer, while a warm committed read and unrelated preparation
+remain available. Exercise a separate live helper, its lost reply, old live
+protocol and stopped-runtime custody using the same operation revision.
 
 ### R19. Process replacement leaves descendants or admission active
 The cutover owner coordinates admission and proves the old process tree retired
@@ -241,6 +245,15 @@ nested-directory creation with retained history and queue.
 Place dependencies in the existing composition root according to when callers
 need them. Test the real startup entry point to Ready, including the changed
 callbacks and early restore paths.
+For installer checkpoints, call the started Desktop IPC with the live instance
+ID and a foreign ID. After package cutover, read the original durable Ready
+row and verify that the foreign ID could not change it.
+Hold the replacement event loop beyond the small instance-socket probe after
+verified Ready. The same signed owner must commit the original CAS. An offline
+fence must not acquire the authority of that verified Ready owner. Check lost
+checkpoint replies against the original row. If transport failed before
+commit, repeat only the same CAS against the same live Ready owner and
+revision, and verify that the applying row stops blocking turn admission.
 
 ### R37. A new module dependency creates an import cycle
 Wire runtime services at composition and keep shared validation with its lower

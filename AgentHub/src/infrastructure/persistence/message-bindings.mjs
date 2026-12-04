@@ -3,15 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
-
-const mutationQueues = new Map();
-function bindingMutations(dataDir) {
-  const key = path.resolve(dataDir);
-  let queue = mutationQueues.get(key);
-  if (!queue) mutationQueues.set(key, queue = new AsyncSqliteMutationQueue());
-  return queue;
-}
+import { runtimeDatabaseMutations as bindingMutations } from "./runtime-database-mutations.mjs";
 
 const initializedDirectories = new Set();
 function openInitializedBindingDatabase(dataDir) {

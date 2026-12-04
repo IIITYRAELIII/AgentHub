@@ -2307,6 +2307,7 @@ import fs from 'node:fs/promises';
 import {appendFileSync} from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
 const [pkg,root,id,action,input] = process.argv.slice(2);
 let packageBody=path.join(pkg,'runtime');
 if (!await fs.stat(packageBody).then(()=>true,error=>{if(error.code==='ENOENT') return false; throw error;})) {
@@ -2496,7 +2497,7 @@ if(action==='codex-preflight') {
   process.exit(0);
 }
 const {MaintenanceOperationStore} = await load('src/infrastructure/persistence/maintenance-operation-store.mjs');
-const store = new MaintenanceOperationStore({dataDir:path.join(root,'data')});
+const store = new MaintenanceOperationStore({dataDir:path.join(root,'data'),externalRuntimeRoot:root});
 // A live replacement shares SQLite with the installer. Contention must wait
 // for this SAME persistence call, never become a reason to reinstall/rollback.
 const mutate = async fn => store.runMaintenanceMutation(fn,{requestId:id,timeoutMs:Number.POSITIVE_INFINITY,
@@ -2504,7 +2505,72 @@ const mutate = async fn => store.runMaintenanceMutation(fn,{requestId:id,timeout
     appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
       JSON.stringify({operationId:id,stage:'owner-'+action+'-persistence',...timing})+'\n');
   }});
-let op = await mutate(()=>store.get(id)); const value = input ? JSON.parse(await fs.readFile(input,'utf8')) : {};
+let runtimeCheckpoint;
+try { ({externalRuntimeMaintenanceCheckpoint:runtimeCheckpoint} = await load('src/infrastructure/persistence/runtime-maintenance-checkpoint.mjs')); }
+catch(error) { if(error.code!=='ERR_MODULE_NOT_FOUND') throw error; }
+const checkpoint = (request,write,{runtimeRoot=root,readyOwner=null}={}) => runtimeCheckpoint
+  ? runtimeCheckpoint(store,runtimeRoot,request,{readyOwner,write:()=>mutate(write)})
+  : mutate(write);
+const createCheckpoint = record => checkpoint({action:'create',operationId:record.operationId,record},()=>store.create(record));
+const transitionCheckpoint = (operationId,changes,{expectedRevision,...options}) => checkpoint({
+  action:'transition',operationId,changes,revision:expectedRevision
+},()=>store.transition(operationId,changes,{expectedRevision}),options);
+let op = store.get(id); const value = input ? JSON.parse(await fs.readFile(input,'utf8')) : {};
+async function observeReadyPhase(phase,run) {
+  const started=performance.now();
+  let outcome='failed';
+  try {
+    const result=await run();
+    outcome=result?.readyCheckpointUnconfirmed?'unknown':'succeeded';
+    return result;
+  } finally {
+    try {
+      appendFileSync(path.join(path.dirname(process.argv[1]),'stop-timing.jsonl'),
+        JSON.stringify({operationId:id,stage:'owner-'+action+'-'+phase,elapsedMs:performance.now()-started,outcome})+'\n');
+    } catch { /* Diagnostic I/O cannot change the cutover outcome. */ }
+  }
+}
+async function captureReadyOwner(health,releaseId) {
+  const lock=JSON.parse(await fs.readFile(path.join(root,'data/bot.lock'),'utf8'));
+  if(lock.pid!==health.process.pid || (runtimeCheckpoint && (lock.ready!==true || lock.releaseId!==releaseId || !lock.instanceToken)))
+    throw Error('Ready instance lock differs from the verified runtime');
+  return lock;
+}
+async function finishReadyCheckpoint(changes,lock,runtimeRoot,evidenceKey) {
+  return observeReadyPhase('durable-checkpoint',async()=>{
+    const expected=changes.metadata[evidenceKey];
+    let uncertain=false;
+    for(;;) {
+      let saved, transportUnconfirmed=false;
+      try {
+        const changed=await transitionCheckpoint(id,changes,{expectedRevision:op.revision,readyOwner:lock,runtimeRoot});
+        if(changed.applied) return changed.operation;
+        if(!uncertain) throw Error('Original Ready checkpoint refused');
+        saved=changed.operation;
+      } catch(error) {
+        transportUnconfirmed=error.code==='HUB_READY_CHECKPOINT_UNCONFIRMED';
+        if(!uncertain && !transportUnconfirmed) throw error;
+        uncertain=true;
+      }
+      if(!saved) {
+        try { saved=store.getReadonly(id); }
+        catch { /* Unavailable readback does not prove the CAS failed. */ }
+      }
+      const found=saved?.metadata?.[evidenceKey];
+      if(saved?.revision===op.revision+1 && saved.status===changes.status && saved.outcome===changes.outcome
+         && saved.phase===changes.phase && found?.releaseId===expected.releaseId && found.pid===expected.pid
+         && found.hostPid===expected.hostPid) return saved;
+      if(!transportUnconfirmed || saved?.revision!==op.revision || saved.createdAt!==op.createdAt
+         || saved.status!==op.status || saved.phase!==op.phase) break;
+      const {processIsAlive}=await load('src/infrastructure/process/process-liveness.mjs');
+      if(!processIsAlive(lock.pid) || !processIsAlive(expected.hostPid)) break;
+      // Re-enter only this CAS at the original revision. Each dispatch checks
+      // the same readyOwner and proves its token on the live signed endpoint.
+      await wait(250);
+    }
+    return {operationId:id,state:'unknown',readyCheckpointUnconfirmed:true,effectsReplayed:false};
+  });
+}
 async function storageCheckpoint() {
   let storage;
   try { storage = await load('src/infrastructure/persistence/autonomous-installer-storage.mjs'); }
@@ -2559,12 +2625,12 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
      || !op.metadata?.autonomousInstaller || value.status!=='blocked'
      || !['pin-unavailable','no-eligible-trusted-codex','automatic-update-disabled'].includes(value.reason)
      || !isCodexPreflightRejectionMessage(value.rejection)) throw Error('Invalid Codex pre-stop refusal');
-  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'codex-preflight-refused',
+  const changed=await transitionCheckpoint(id,{status:'failed',outcome:'codex-preflight-refused',
     phase:'codex-preflight-blocked',metadata:{autonomousCodexPreflight:{status:value.status,reason:value.reason,rejection:value.rejection}}},
-    {expectedRevision:op.revision}));
+    {expectedRevision:op.revision});
   if(!changed.applied) throw Error('Codex pre-stop checkpoint changed'); op=changed.operation;
 } else if(action==='wait-failed') {
-  op=await mutate(()=>{
+  op=await (async()=>{
     let current=store.get(id);
     for(;;) {
       const binding=current?.metadata?.autonomousInstaller;
@@ -2578,13 +2644,13 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
           && !(current.phase==='installer-retiring' && (binding.waitAdmissionProtocol===2 || ownsLegacyWait)
             && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))
         throw Error('Not a pre-stop waiting original');
-      const changed=store.transition(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
+      const changed=await transitionCheckpoint(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
         metadata:{autonomousWaitError:value}},{expectedRevision:current.revision});
       if(changed.applied) return changed.operation;
       if(changed.reason!=='stale-revision') throw Error('Waiting refusal checkpoint changed');
       current=changed.operation;
     }
-  });
+  })();
 } else if(action==='wait-complete') {
   const binding=op?.metadata?.autonomousInstaller;
   const state=value.state;
@@ -2598,17 +2664,17 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     throw Error('Legacy waiting original or drain proof changed');
   if(process.platform==='win32' && (await fs.realpath(binding.runtimeRoot)).toLowerCase()!==root.toLowerCase())
     throw Error('Waiting admission root changed before stopping');
-  const changed=await mutate(()=>store.transition(id,{phase:'installer-stopping',metadata:{autonomousWait:value}},
-    {expectedRevision:state.revision}));
+  const changed=await transitionCheckpoint(id,{phase:'installer-stopping',metadata:{autonomousWait:value}},
+    {expectedRevision:state.revision});
   if(!changed.applied) throw Error('Waiting checkpoint changed'); op=changed.operation;
 } else if(action==='create') {
   if(value.physicalRuntimeRoot!==undefined && (value.mode!=='wait'
      || value.physicalRuntimeRoot!==root
      || (await fs.realpath(value.runtimeRoot)).toLowerCase()!==root.toLowerCase()))
     throw Error('Waiting admission root is outside the selected runtime');
-  if(!op) op=await mutate(()=>store.create({operationId:id,kind:'restart',streamId:'agent-hub-installer',
+  if(!op) op=await createCheckpoint({operationId:id,kind:'restart',streamId:'agent-hub-installer',
     threadId:value.mode && process.platform==='win32'?(value.physicalRuntimeRoot ? value.runtimeRoot : root).toLowerCase():root,
-    status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}}));
+    status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}});
 } else if(action==='force-begin-refused') {
   const {isDeepStrictEqual}=await import('node:util');
   const binding=op?.metadata?.autonomousInstaller;
@@ -2618,9 +2684,9 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
       && !(op.phase==='installer-retiring' && refusedNativeStop))
     || binding?.mode!=='force' || binding.workerPid!==process.ppid)
     throw Error('Force refusal does not own the original before native stop');
-  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'force-refused',
+  const changed=await transitionCheckpoint(id,{status:'failed',outcome:'force-refused',
     phase:'installer-force-refused-before-stop',metadata:{autonomousError:value.error}},
-    {expectedRevision:op.revision}));
+    {expectedRevision:op.revision});
   if(!changed.applied) throw Error('Force refusal checkpoint changed');
   op=changed.operation;
 } else if(['force-begin','native-stop-begin','apply-begin'].includes(action)) {
@@ -2635,7 +2701,7 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   if(op?.status!=='running' || (op.phase!==before && !provedStopped) || !binding
     || (action==='native-stop-begin' && (binding.nativeStopFence!==1 || binding.workerPid!==process.ppid)))
     throw Error('Installer effect checkpoint does not own this phase');
-  const changed=await mutate(()=>store.transition(id,{phase:after},{expectedRevision:op.revision}));
+  const changed=await transitionCheckpoint(id,{phase:after},{expectedRevision:op.revision});
   if(!changed.applied) throw Error('Installer effect checkpoint changed');
   op=changed.operation;
 } else if(action==='resume-prestop' || action==='resume-partialstop') {
@@ -2647,7 +2713,7 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     || health.process.releaseId!==value.previous.releaseId) throw Error('Old Ready identity changed');
   await assertReadyEndpoint(health,value.previous.releaseId,value.oldProcesses[0].pid,value.oldProcesses[0].created);
   const key=action==='resume-prestop'?'autonomousResume':'autonomousPartialResume';
-  const changed=await mutate(()=>store.transition(id,{phase:'installer-stopping',metadata:{[key]:{...value,workerPid:process.ppid}}},{expectedRevision:op.revision}));
+  const changed=await transitionCheckpoint(id,{phase:'installer-stopping',metadata:{[key]:{...value,workerPid:process.ppid}}},{expectedRevision:op.revision});
   if(!changed.applied) throw Error('Pre-stop continuation CAS refused'); op=changed.operation;
 } else if(action==='restore') {
   const {createHash}=await import('node:crypto');
@@ -2677,15 +2743,15 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   const {callDesktopControl}=await load('src/infrastructure/process/desktop-control.mjs');
   const runtimeRoot=value.launchRoot ?? root;
   if(path.relative(root,await fs.realpath(runtimeRoot))!=='') throw Error('Previous runtime address changed');
-  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:5000});
+  const health=await observeReadyPhase('health',()=>callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:5000}));
   if(!health.live || !health.ready || health.process.pid!==value.oldProcesses[1].pid
     || health.process.releaseId!==value.previous.releaseId) throw Error('Previous Ready identity changed');
-  await assertReadyEndpoint(health,value.previous.releaseId,value.oldProcesses[0].pid,value.oldProcesses[0].created);
-  const metadata={...await storageCheckpoint(),autonomousRecovery:{releaseId:value.previous.releaseId,pid:health.process.pid,
+  const lock=await captureReadyOwner(health,value.previous.releaseId);
+  await observeReadyPhase('native-proof',()=>assertReadyEndpoint(health,value.previous.releaseId,value.oldProcesses[0].pid,value.oldProcesses[0].created));
+  const metadata={...await observeReadyPhase('storage-proof',storageCheckpoint),autonomousRecovery:{releaseId:value.previous.releaseId,pid:health.process.pid,
       hostPid:value.oldProcesses[0].pid,preservedRunning:true}};
-  const changed=await mutate(()=>store.transition(id,{status:'failed',outcome:'rolled-back',phase:'previous-ready',metadata},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Previous Ready checkpoint refused'); op=changed.operation;
-  await storageWake();
+  op=await finishReadyCheckpoint({status:'failed',outcome:'rolled-back',phase:'previous-ready',metadata},lock,runtimeRoot,'autonomousRecovery');
+  if(!op.readyCheckpointUnconfirmed) await storageWake();
 } else if(action==='ready' || action==='recovered') {
   const {waitForRuntimeReplacement}=await load('src/runtime/publication-readiness.mjs');
   const {processIsAlive}=await load('src/infrastructure/process/process-liveness.mjs');
@@ -2694,7 +2760,7 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   if(path.relative(root,await fs.realpath(runtimeRoot))!=='') throw Error('Replacement runtime address changed');
   let startupFailed=false, signatureRejection=null;
   try {
-    await waitForRuntimeReplacement({runtimeRoot,expectedReleaseId:value.releaseId,timeoutMs:Number.POSITIVE_INFINITY,
+    await observeReadyPhase('observation',()=>waitForRuntimeReplacement({runtimeRoot,expectedReleaseId:value.releaseId,timeoutMs:Number.POSITIVE_INFINITY,
       probe:async(...args)=>{
         const health=await callDesktopControl(...args);
         const diagnostic=health.diagnostics?.codexExecutableUpdate?.recordedSignatureRejection;
@@ -2705,18 +2771,18 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
         startupFailed=health.capabilities?.some(item=>item.state==='failed' && (item.critical || item.name==='mini_app'))===true;
         return health;
       },
-      now:()=>processIsAlive(value.hostPid) && !startupFailed?Date.now():Number.POSITIVE_INFINITY});
+      now:()=>processIsAlive(value.hostPid) && !startupFailed?Date.now():Number.POSITIVE_INFINITY}));
   } catch(error) {
     if(signatureRejection) {
-      try { await mutate(()=>store.transition(id,{metadata:{autonomousCodexStartupRejection:signatureRejection}},
-        {expectedRevision:op.revision})); }
+      try { await transitionCheckpoint(id,{metadata:{autonomousCodexStartupRejection:signatureRejection}},
+        {expectedRevision:op.revision}); }
       catch { /* Preserve the actual readiness failure and rollback route. */ }
     }
     throw error;
   }
-  const health=await callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:10000});
-  await assertReadyEndpoint(health,value.releaseId,value.hostPid,value.hostCreated);
-  const lock=JSON.parse(await fs.readFile(path.join(root,'data/bot.lock'),'utf8'));
+  const health=await observeReadyPhase('health',()=>callDesktopControl('runtime-health',{}, {runtimeRoot,timeoutMs:10000}));
+  const lock=await captureReadyOwner(health,value.releaseId);
+  await observeReadyPhase('native-proof',()=>assertReadyEndpoint(health,value.releaseId,value.hostPid,value.hostCreated));
   const recovered=action==='recovered';
   const unresolved=recovered && value.retirementUnknown===true;
   let codexPreflight;
@@ -2727,24 +2793,25 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
        || isCodexBundleSignatureRejectionMessage(value.codexPreflight.rejection))
       codexPreflight={status:'eligible',rejection:value.codexPreflight.rejection};
   }
-  const metadata={...await storageCheckpoint(),...(signatureRejection?{autonomousCodexStartupRejection:signatureRejection}:{}),
+  const evidenceKey=recovered?'autonomousRecovery':'autonomousReady';
+  const metadata={...await observeReadyPhase('storage-proof',storageCheckpoint),...(signatureRejection?{autonomousCodexStartupRejection:signatureRejection}:{}),
     ...(codexPreflight?{autonomousCodexPreflight:codexPreflight}:{}),
-    [recovered?'autonomousRecovery':'autonomousReady']:{releaseId:value.releaseId,pid:lock.pid,hostPid:value.hostPid,
+    [evidenceKey]:{releaseId:value.releaseId,pid:lock.pid,hostPid:value.hostPid,
       ...(unresolved?{retirementUnknown:true}: {})}};
-  const changed=await mutate(()=>store.transition(id,{status:unresolved?'reconciling':recovered?'failed':'succeeded',outcome:unresolved?'unknown':recovered?'rolled-back':'succeeded',phase:recovered?'previous-ready':'ready',
-    metadata},{expectedRevision:op.revision}));
-  if(!changed.applied) throw Error('Original Ready checkpoint refused'); op=changed.operation;
-  await storageWake();
+  op=await finishReadyCheckpoint({status:unresolved?'reconciling':recovered?'failed':'succeeded',
+    outcome:unresolved?'unknown':recovered?'rolled-back':'succeeded',phase:recovered?'previous-ready':'ready',metadata},
+    lock,runtimeRoot,evidenceKey);
+  if(!op.readyCheckpointUnconfirmed) await storageWake();
 } else if(action==='unknown') {
   if(op && !['succeeded','failed'].includes(op.status)) {
     const {previousNodePid, ...diagnostic}=value;
     const previousReleaseId=op.metadata?.autonomousInstaller?.previous?.releaseId;
     const preApply=Number.isSafeInteger(previousNodePid) && previousNodePid>0 && previousReleaseId
       && ['installer-stopping','installer-retiring','installer-backed-up'].includes(op.phase);
-    const changed=await mutate(()=>store.transition(id,{status:'reconciling',outcome:'unknown',
+    const changed=await transitionCheckpoint(id,{status:'reconciling',outcome:'unknown',
       phase:'installer-recovery-required',metadata:{autonomousError:diagnostic,
         ...(preApply?{autonomousPreApplyFailure:{schema:1,previousNodePid,previousReleaseId}}:{})}},
-      {expectedRevision:op.revision}));
+      {expectedRevision:op.revision});
     if(!changed.applied) throw Error('Installer recovery checkpoint changed');
     op=changed.operation;
   }
@@ -3074,6 +3141,8 @@ def autonomous_worker(request_file):
         replacement_host = root_process_identity(host.pid, int(host._handle))
         ready=owner("ready",dict(releaseId=descriptor["releaseId"],hostPid=host.pid,hostCreated=replacement_host["created"],
                                 python=sys.executable,installer=str(Path(__file__).resolve()),codexPreflight=codex_preflight))
+        if ready.get("readyCheckpointUnconfirmed"):
+            _write_record(cache/"result.json",ready); stage("ready-checkpoint-unconfirmed"); return
         _write_record(cache/"result.json",ready); stage("ready")
         wake_admission(root)
     except BaseException as error:
@@ -3104,6 +3173,8 @@ def autonomous_worker(request_file):
                     if still_ready:
                         restored=owner("previous-ready",dict(previous=previous,oldProcesses=still_ready,
                             launchRoot=str(previous_launch_root or root),python=sys.executable,installer=str(Path(__file__).resolve())))
+                        if restored.get("readyCheckpointUnconfirmed"):
+                            _write_record(cache/"result.json",restored); stage("recovery-checkpoint-unconfirmed"); return
                         _write_record(cache/"result.json",restored); stage("previous-version-still-ready")
                         wake_admission(previous_launch_root or root)
                         return
@@ -3141,6 +3212,8 @@ def autonomous_worker(request_file):
                     hostCreated=process_identity(int(recovered_host._handle))["created"],python=sys.executable,
                     launchRoot=str(previous_launch_root),installer=str(Path(__file__).resolve()),
                     retirementUnknown=retirement_unknown,codexPreflight=codex_preflight))
+                if restored.get("readyCheckpointUnconfirmed"):
+                    _write_record(cache/"result.json",restored); stage("recovery-checkpoint-unconfirmed"); return
                 _write_record(cache/"result.json",restored)
                 stage("previous-version-ready")
                 wake_admission(previous_launch_root)

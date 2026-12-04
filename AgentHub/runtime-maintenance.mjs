@@ -1,15 +1,16 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { runtimeStatus, verifyInstalledRuntime, installPreparedRuntime } from "./src/runtime/runtime-manager.mjs";
 import { MaintenanceOperationStore } from "./src/infrastructure/persistence/maintenance-operation-store.mjs";
+import { externalRuntimeMaintenanceCheckpoint } from "./src/infrastructure/persistence/runtime-maintenance-checkpoint.mjs";
 import { rewriteTerminalOutboxPayloadPage } from "./src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { canonicalPath, loadProjects, samePath } from "./src/infrastructure/filesystem/config.mjs";
 import { installReadyPackage } from "./src/runtime/ready-package-installation.mjs";
 import { registerInstallerStorageEvidence, registerLegacyInstallerCustody } from "./src/infrastructure/persistence/autonomous-installer-storage.mjs";
 import { RuntimeUpdateBackupRetention } from "./src/infrastructure/persistence/runtime-update-backup-retention.mjs";
-import { withStorageRetentionLease } from "./src/composition/storage-retention-composition.mjs";
-import { StorageRetentionService } from "./src/application/storage-retention-service.mjs";
+import { runApprovedInstallerStorageCleanup, withStorageRetentionLease } from "./src/composition/storage-retention-composition.mjs";
 import { callDesktopControl } from "./src/infrastructure/process/desktop-control.mjs";
 import { TaskIntegrationGitService } from "./src/infrastructure/filesystem/task-integration-git.mjs";
 import { WorkspaceCatalogStore } from "./src/infrastructure/persistence/workspace-catalog-store.mjs";
@@ -80,7 +81,7 @@ export async function runtimeMaintenance(action, input) {
     return new MaintenanceOperationStore({ dataDir: path.join(input.runtimeRoot, "data") }).getReadonly(input.operationId);
   }
   if (action === "installer-storage-register") {
-    const store = new MaintenanceOperationStore({ dataDir: path.join(input.runtimeRoot, "data") });
+    const store = new MaintenanceOperationStore({ dataDir: path.join(input.runtimeRoot, "data"), externalRuntimeRoot: input.runtimeRoot });
     if (input.custody?.inspectOnly) return registerLegacyInstallerCustody({ ...input, ...input.custody, store });
     return withStorageRetentionLease(store.dataDir ?? path.join(input.runtimeRoot, "data"),
       () => input.custody ? registerLegacyInstallerCustody({ ...input, ...input.custody, store }) : registerInstallerStorageEvidence({ ...input, store }));
@@ -94,16 +95,15 @@ export async function runtimeMaintenance(action, input) {
     return { ...page, previews, status: owner.status() };
   }
   if (action === "installer-storage-cleanup") {
-    const dataDir = path.join(input.runtimeRoot, "data"), store = new MaintenanceOperationStore({ dataDir });
-    const owner = new RuntimeUpdateBackupRetention({ runtimeRoot: input.runtimeRoot, store });
-    const service = new StorageRetentionService({ store, owners: [owner],
-      readContext: async () => {
-        const health = await callDesktopControl("runtime-health", {}, { runtimeRoot: input.runtimeRoot, timeoutMs: 5000 });
-        const pointer = JSON.parse(await readFile(path.join(input.runtimeRoot, "current.json"), "utf8"));
-        return { ready: health.live === true && health.ready === true && health.process?.releaseId === pointer.current,
-          busy: health.diagnostics?.storageRetention?.busy !== false, releaseId: pointer.current, isolated: false };
-      }, withLease: fn => withStorageRetentionLease(dataDir, fn) });
-    return { result: await service.runApproved(input.approved), status: service.status() };
+    const { runtimeRoot, approved } = input;
+    if (!Array.isArray(approved)) throw new TypeError("Approved retention requires a bounded nonempty preview list");
+    const operationId = "installer-storage:" + createHash("sha256").update(JSON.stringify(approved)).digest("hex");
+    const store = new MaintenanceOperationStore({ dataDir: path.join(runtimeRoot, "data") });
+    return externalRuntimeMaintenanceCheckpoint(store, runtimeRoot, { action, operationId, approved }, {
+      requireLive: true, timeoutMs: 120_000,
+      write: () => runApprovedInstallerStorageCleanup({ runtimeRoot, store, approved,
+        readHealth: () => callDesktopControl("runtime-health", {}, { runtimeRoot, timeoutMs: 5_000 }) }),
+    });
   }
   throw new Error("Unsupported application maintenance action");
 }

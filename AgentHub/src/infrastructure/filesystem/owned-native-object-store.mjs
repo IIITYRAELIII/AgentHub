@@ -264,12 +264,11 @@ export class OwnedNativeObjectStore {
     });
   }
   async #patch(row, phase, metadata, succeeded = false, options) {
-    const result = await this.#mutation(async () => {
-      const nextMetadata = typeof metadata === "function" ? await metadata() : metadata;
-      return this.store.transition(row.operationId,
-        { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
-          phase, metadata: nextMetadata }, { expectedRevision: row.revision });
-    }, options);
+    let nextMetadata = metadata;
+    const prepare = typeof metadata === "function" ? async () => { nextMetadata = await metadata(); } : undefined;
+    const result = await this.#mutation(() => this.store.transition(row.operationId,
+      { status: succeeded ? "succeeded" : row.status === "reconciling" ? "reconciling" : "running",
+        phase, metadata: nextMetadata }, { expectedRevision: row.revision }), { ...options, prepare });
     if (!result.applied) throw fail("Original object-storage revision changed");
     await this.afterCheckpoint(phase, result.operation);
     return result.operation;
@@ -813,13 +812,15 @@ export class OwnedNativeObjectStore {
       if (retired.status === "partial" && !retired.files) throw fail("Consumer cancellation made no progress");
       allowPartial = true;
     }
-    const result = await this.#mutation(async () => {
-      await assertOriginalProvisioning();
-      await this.#guard();
-      if (!await absent(repository)) throw fail("Consumer cancellation path became occupied");
-      return this.store.transition(row.operationId, {
-        status: "failed", phase: consumerCancelled, outcome: "cancelled-before-linked",
-      }, { expectedRevision: row.revision });
+    const result = await this.#mutation(() => this.store.transition(row.operationId, {
+      status: "failed", phase: consumerCancelled, outcome: "cancelled-before-linked",
+    }, { expectedRevision: row.revision }), {
+      contentionStartsAtFirstFailure: true,
+      prepare: async () => {
+        await assertOriginalProvisioning();
+        await this.#guard();
+        if (!await absent(repository)) throw fail("Consumer cancellation path became occupied");
+      },
     });
     if (!result.applied) throw fail("Consumer cancellation revision changed");
     await this.afterCheckpoint(consumerCancelled, result.operation);
