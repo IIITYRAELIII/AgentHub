@@ -56,6 +56,7 @@ export function createDesktopShellComposition({
   } = catalog;
   const {
     taskRuns,
+    instanceGuard,
     taskSyncStore,
     messagePins,
     taskRunIsActive,
@@ -697,7 +698,7 @@ export function createDesktopShellComposition({
       }),
       runtimeHealth,
       runtimeMaintenanceCheckpoint: params => runRuntimeMaintenanceCheckpoint(maintenanceOperations, {
-        dataDir: config.dataDir, instanceId: agentHubRuntimeHealth.snapshot().process.instanceId,
+        dataDir: config.dataDir, instanceId: instanceGuard.instanceToken,
         cleanupInstallerStorage: approved => runApprovedInstallerStorageCleanup({
           runtimeRoot: path.dirname(config.dataDir), store: maintenanceOperations, approved, readHealth: runtimeHealth,
           isStopping: () => hostState.stopping,

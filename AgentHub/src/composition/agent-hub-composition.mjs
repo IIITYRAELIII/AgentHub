@@ -601,7 +601,7 @@ async function composeAfterInfrastructure() {
     },
     infrastructure: {
       trustedDeviceStore, workLogUsageStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, taskBoard, taskVoiceTranscriber,
-      hubMcpService,
+      hubMcpService, instanceGuard,
       githubAccount,
       taskReleasePlanner,
       taskLifecycle,

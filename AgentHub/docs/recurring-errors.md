@@ -245,6 +245,9 @@ nested-directory creation with retained history and queue.
 Place dependencies in the existing composition root according to when callers
 need them. Test the real startup entry point to Ready, including the changed
 callbacks and early restore paths.
+For installer checkpoints, call the started Desktop IPC with the live instance
+ID and a foreign ID. After package cutover, read the original durable Ready
+row and verify that the foreign ID could not change it.
 
 ### R37. A new module dependency creates an import cycle
 Wire runtime services at composition and keep shared validation with its lower
