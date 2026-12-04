@@ -518,6 +518,10 @@ test("usage sync SQLite store preserves schema 2 mixed facts", async () => {
       "limit_observation",
       "turn",
     ]);
+    const projection = await store.projectionFacts();
+    assert.deepEqual(projection.facts.map(fact => fact.type), ["turn", "auth_observation", "limit_observation"]);
+    assert.deepEqual(projection.facts, facts);
+    assert.equal(projection.cacheBytes, Buffer.byteLength(JSON.stringify(facts)));
     const snapshot = await store.usageSyncSnapshot();
     assert.equal(snapshot.events.length, 3);
     const exportedTurn = snapshot.events.find((fact) => fact.type === "turn");
