@@ -1144,11 +1144,15 @@ operation ID and arguments hash for the same page reads.
 
 `hub_task_complete_batch` closes the unique Task IDs in supplied order.
 Each item reports its own outcome and exact child receipt when one exists.
-New items use the ordinary direct Close owner. A historical item with an
-admitted archive or retain-artifacts preview continues with its original
-archive mode, preview, token, Task lease and CAS. Optional `manual_delivery`
-invokes the existing verified Done transition before closure, leaving each
-failed or unresolved item visible in the result.
+New batches bind direct Close in the original receipt at admission. For older
+unmarked batches, an exact admitted Close child can continue that item. An
+exact retain-artifacts preview under the same batch authorizes the archival
+path for the remaining items, including those without a preview yet. The
+archive keeps its preview, token, Task lease and CAS. Where neither mode is
+proved, the item reports UNKNOWN and the batch retains that ordered summary
+as UNKNOWN without admitting new work for that item. Optional
+`manual_delivery` invokes the existing verified Done transition before
+closure, leaving each failed or unresolved item visible in the result.
 A bounded batch preserves the full index of item outcomes in the outer receipt.
 
 Startup retains an interrupted aggregate as UNKNOWN when its summary was

@@ -30,6 +30,7 @@ const STREAM_HISTORY_CURSOR_VERSION = 1;
 const DEFAULT_HISTORY_ACTIVITY_LIMIT = 40;
 const DEFERRED_INPUT_STALLED_AFTER_MS = 60_000;
 const TASK_COMPLETE_BATCH = "hub_task_complete_batch";
+const BATCH_CLOSE_EXECUTION = "task-complete-batch-close-v1";
 const MAX_BATCH_COMPLETIONS = 50;
 const MANUAL_DELIVERY_SCHEMA = { type: "object", additionalProperties: false, required: ["revision", "releaseId", "manifestSha256"], properties: {
   revision: { type: "string", pattern: "^[a-f0-9]{40}$" }, releaseId: { type: "string" },
@@ -1031,7 +1032,7 @@ export class HubMcpService {
     return String(name).startsWith("hub_task_") && MUTATING_TOOLS.has(name);
   }
 
-  #taskOperationReadback(_actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
+  #taskOperationReadback(actor, { operation_request_id: operationId, expected_arguments_hash: expectedHash,
     original_arguments: originalArguments, task_id: taskId } = {}) {
     const id = requiredText(operationId, "original operation id", 200);
     const originalMatchesId = originalArguments == null || boundedMcpText(originalArguments.request_id, 200) === id;
@@ -1059,6 +1060,10 @@ export class HubMcpService {
     const execution = { state: terminal ? "terminal" : active ? "active" : row.status === "unknown" ? "unknown" : "unresolved",
       authority: active ? "local-invocation" : terminal || row.status === "unknown" ? "durable-receipt" : "not-observed-here" };
     const progress = this.taskGitWorkspaces?.readOperationProgress?.({ operationId: id, taskId: boundTask }) ?? null;
+    const batchSummary = row.toolName === TASK_COMPLETE_BATCH && row.status === "unknown"
+      && row.result?.resolutionDeferred === true && (expectedHash != null || originalArguments != null)
+      && row.workspaceId === actor.workspaceId && row.streamId === actor.streamId && row.provider === actor.provider
+      && (row.actorKind ?? "provider") === (actor.actorKind ?? "provider");
     return { taskOperation: {
       version: 1, requestId: id, toolName: row.toolName, argumentsHash: row.argumentsHash,
       workspaceId: row.workspaceId, streamId: row.streamId, provider: row.provider, threadId: row.threadId,
@@ -1071,7 +1076,7 @@ export class HubMcpService {
       createdAtMs: row.createdAtMs, completedAtMs: row.completedAtMs,
       elapsedMs: Math.max(0, (row.completedAtMs ?? Date.now()) - row.createdAtMs), error: row.error,
       ...(cancellation ? { cancellation: { phase: cancellation.phase, effects: cancellation.effects } } : {}),
-    }, result: row.status === "succeeded" ? row.result : null };
+    }, result: row.status === "succeeded" || batchSummary ? row.result : null };
   }
 
   #archivePreviewPage(actor, identity, { cleanupToken, previewSha256, offset } = {}) {
@@ -2458,21 +2463,52 @@ export class HubMcpService {
     } catch (error) {
       throw new TaskInputValidationError(error.message, { cause: error });
     }
+    const batchId = args.request_id;
+    const direct = context.admissionReceipt?.taskExecution?.protocol === BATCH_CLOSE_EXECUTION;
+    const hasLegacyPreview = !direct && taskIds.some(taskId => {
+      const request_id = this.#batchChildId(batchId, taskId, "preview");
+      return this.#batchChildMatches(context, "hub_task_complete", {
+        request_id, task_id: taskId, completion_mode: "archive", retain_artifacts: true,
+      }, this.workspaceCatalog.mcpOperation(request_id));
+    });
     const results = [];
     for (const taskId of taskIds) {
-      results.push(await this.#completeBatchTask(context, { batchId: args.request_id, taskId, manualDelivery: args.manual_delivery }));
+      results.push(await this.#completeBatchTask(context, { batchId, taskId,
+        manualDelivery: args.manual_delivery, direct, hasLegacyPreview }));
     }
-    return { results };
+    return results.some(item => item.stage === "completion_mode")
+      ? { resolutionDeferred: true, results } : { results };
   }
 
-  async #completeBatchTask(context, { batchId, taskId, manualDelivery }) {
-    const id = stage => `batch-${stage}-${createHash("sha256").update(JSON.stringify([batchId, taskId])).digest("hex")}`;
+  #batchChildId(batchId, taskId, stage) {
+    return `batch-${stage}-${createHash("sha256").update(JSON.stringify([batchId, taskId])).digest("hex")}`;
+  }
+
+  #batchChildMatches(context, toolName, args, row) {
+    return Boolean(row && row.workspaceId === context.workspaceId && row.streamId === context.streamId
+      && row.provider === context.provider && row.threadId === context.auditThreadId
+      && (row.actorKind ?? "provider") === (context.actorKind ?? "provider")
+      && row.toolName === toolName && row.argumentsHash === argumentsHash(args));
+  }
+
+  async #completeBatchTask(context, { batchId, taskId, manualDelivery, direct, hasLegacyPreview }) {
+    const id = stage => this.#batchChildId(batchId, taskId, stage);
     const previewId = id("preview"), archiveId = id("archive"), doneId = id("done");
     const archiveOriginal = this.workspaceCatalog.mcpOperation(archiveId);
-    const legacyArchive = archiveOriginal?.taskExecution?.arguments?.completion_mode === "archive"
-      || Boolean(this.workspaceCatalog.mcpOperation(previewId));
     const task = this.taskBoard.task(taskId, { required: false });
     if (!task) return { taskId, outcome: "not_found" };
+
+    const closeInput = { task_id: taskId, request_id: archiveId, completion_mode: "close" };
+    const admittedClose = this.#batchChildMatches(context, "hub_task_complete", closeInput, archiveOriginal);
+    if (!direct && !admittedClose && !hasLegacyPreview) {
+      const priorDone = this.workspaceCatalog.mcpOperation(doneId);
+      const doneInput = priorDone?.taskExecution?.arguments;
+      const doneReceipt = manualDelivery && doneInput?.task_id === taskId && doneInput?.request_id === doneId
+        && doneInput?.status === "done" && this.#batchChildMatches(context, "hub_task_status_update",
+          { ...doneInput, manual_delivery: manualDelivery }, priorDone) ? this.#batchChildSummary(priorDone, doneId) : null;
+      return { taskId, stage: "completion_mode", outcome: "unknown", workflowStatus: task.workflowStatus,
+        ...(doneReceipt ? { doneReceipt } : {}), error: "Original batch completion mode is unproved" };
+    }
 
     const archiveArgs = { task_id: taskId, completion_mode: "archive", retain_artifacts: true };
     const run = (toolName, input) => this.#completeBatchChild(context, toolName, input);
@@ -2494,8 +2530,8 @@ export class HubMcpService {
     }
     const completedWorkflow = doneReceipt ? { workflowStatus: "done", doneReceipt }
       : workflowStatus === "done" ? { workflowStatus } : {};
-    let archiveInput = { task_id: taskId, request_id: archiveId, completion_mode: "close" };
-    if (legacyArchive) {
+    let archiveInput = closeInput;
+    if (!direct && !admittedClose) {
       const preview = await run("hub_task_complete", { ...archiveArgs, request_id: previewId });
       if (preview.outcome !== "succeeded" || !preview.result?.cleanupToken) {
         return { taskId, stage: "preview", ...preview.summary, ...completedWorkflow,
@@ -2517,10 +2553,6 @@ export class HubMcpService {
     const requestId = args.request_id, childHash = argumentsHash(args);
     let operation = this.workspaceCatalog.mcpOperation(requestId);
     const previouslyUnknown = operation?.status === "unknown";
-    const matches = row => row.workspaceId === context.workspaceId && row.streamId === context.streamId
-      && row.provider === context.provider && row.threadId === context.auditThreadId
-      && (row.actorKind ?? "provider") === (context.actorKind ?? "provider")
-      && row.toolName === toolName && row.argumentsHash === childHash;
     let error;
     if (!operation) {
       try {
@@ -2531,7 +2563,9 @@ export class HubMcpService {
       }
       operation = this.workspaceCatalog.mcpOperation(requestId);
     }
-    if (operation && !matches(operation)) return { outcome: "failed", summary: { outcome: "failed", error: "Child receipt identity differs" } };
+    if (operation && !this.#batchChildMatches(context, toolName, args, operation)) {
+      return { outcome: "failed", summary: { outcome: "failed", error: "Child receipt identity differs" } };
+    }
     if (operation?.status === "unknown" && !this.#pendingMutations.has(requestId)) {
       try {
         if (args.completion_mode === "close" || (args.completion_mode === "archive" && args.confirm_cleanup === true)) {
@@ -2549,8 +2583,13 @@ export class HubMcpService {
     const outcome = operation?.status ?? "unknown";
     const message = String(operation?.error || error?.message || "").slice(0, 80);
     return { outcome, result: operation?.result, summary: { outcome,
-      receipt: { requestId, argumentsHash: childHash, status: operation?.status ?? "not_found" },
+      receipt: operation ? this.#batchChildSummary(operation, requestId)
+        : { requestId, argumentsHash: childHash, status: "not_found" },
       ...(message ? { error: message } : {}) } };
+  }
+
+  #batchChildSummary(receipt, requestId) {
+    return { requestId, argumentsHash: receipt.argumentsHash, status: receipt.status };
   }
 
   async #recoverBatchChildReceipt(context, args, operation) {
@@ -3177,7 +3216,8 @@ export class HubMcpService {
     }
     let admittedExecution;
     const started = await this.measureOperation("mcp:admission", () => {
-      admittedExecution = this.taskOperationInterruption && (context.actorKind === "authenticated-user"
+      admittedExecution = toolName === TASK_COMPLETE_BATCH ? { protocol: BATCH_CLOSE_EXECUTION }
+        : this.taskOperationInterruption && (context.actorKind === "authenticated-user"
         || (this.taskOperationCanSubmit(toolName) && !["hub_task_operation_cancel", "hub_task_operation_reconcile"].includes(toolName)))
         ? this.taskOperationInterruption.binding(args) : null;
       return this.workspaceCatalog.beginMcpOperation({
@@ -3333,6 +3373,10 @@ export class HubMcpService {
               previousReceipt: started },
           });
           return completed.result;
+        } else if (batchContinuation && result.resolutionDeferred === true) {
+          await this.workspaceCatalog.markMcpOperationUnknown(requestId,
+            new Error("Original batch completion mode is unproved"), { argumentsHash: started.argumentsHash, batchSummary: result });
+          return result;
         } else if (batchContinuation && started.status === "unknown") {
           const completed = await this.workspaceCatalog.completeUnknownMcpOperation(requestId, {
             workspaceId: context.workspaceId, toolName, result,

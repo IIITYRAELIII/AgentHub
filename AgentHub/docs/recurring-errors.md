@@ -60,6 +60,9 @@ Expect one derived record for the original turn.
 Track reservation, effect and remaining persistence or cleanup separately.
 Recover at the saved phase under the original ID. Interrupt each phase and
 verify that completed effects stay single and required input remains available.
+Bind a batch's completion mode at admission. After a restart between a
+verified Done and an archive preview, require original evidence before
+choosing a mode. Check both the retained task files and the ordered receipt.
 
 ## Projection, history and interface
 
