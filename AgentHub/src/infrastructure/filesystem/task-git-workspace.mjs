@@ -22,6 +22,7 @@ import { withPublicationLock } from "../process/publication-lock.mjs";
 import { taskWorkingTreeDiff } from "./task-git-diff.mjs";
 import * as legacySelectedV1 from "./legacy-selected-composition-materializer-v1.mjs";
 import { projectTaskSource, taskSourceProjection } from "./task-source-projection.mjs";
+import { effectiveRebasedTaskBase, runManagedTaskRebase, taskRebaseRefPrefix } from "./managed-task-rebase.mjs";
 import { mergeSelectedResults, prepareNativeGitObjects, assertNativeTaskHistories, assertNativePreparedComposition, assertNativeMergeGraph, assertNativeMergedResults, nativeMergeBaseFields, nativeIntegrationRecordFile, existingNativeMergeCapture, readRepeatedNativeTest } from "./native-release-merge.mjs";
 import { completedAgreedMainSyncTarget, readConfirmedManualDelivery, synchronizePublishedDev } from "./published-dev-sync.mjs";
 import { readManualTaskDelivery, readManualPublishedRepository } from "./manual-task-delivery.mjs";
@@ -730,6 +731,7 @@ export class TaskGitWorkspaceService {
     devBranch = TASK_DEV_BRANCH,
     prepareDependencies = prepareTaskWorktreeDependencies,
     readPublication = readPublicationState,
+    withPublication = withPublicationLock,
     runtimeRoot = null, readManualDelivery = readManualTaskDelivery,
     runCommand = runTaskGitCommand,
     readSystemBootIdentity = readTrustedSystemBootIdentity,
@@ -744,6 +746,7 @@ export class TaskGitWorkspaceService {
     this.devBranch = String(devBranch ?? TASK_DEV_BRANCH).trim() || TASK_DEV_BRANCH;
     this.prepareDependencies = prepareDependencies;
     this.readPublication = readPublication;
+    this.withPublication = withPublication;
     this.runtimeRoot = runtimeRoot;
     this.readManualDelivery = readManualDelivery;
     this.runCommand = runCommand;
@@ -3833,7 +3836,7 @@ export class TaskGitWorkspaceService {
         ? await gitMaybe(["rev-parse", "--verify", overrideWaitRef], { cwd: repoRoot })
         : null;
       if (!baseCommit) {
-        baseCommit = await withPublicationLock(async () => {
+        baseCommit = await this.withPublication(async () => {
           await ownedLease.assertOwned();
           const main = await localMainCommit(repoRoot);
           const publication = await this.readPublication();
@@ -4226,9 +4229,13 @@ export class TaskGitWorkspaceService {
       access(path.resolve(taskRoot, name)).then(() => true, () => false)));
     if (materialized.some(Boolean)) return null;
     await lease.assertOwned();
+    const rebased = await effectiveRebasedTaskBase(
+      (args, options) => this.#runOwned(args, { ...options, cwd: repoRoot, lease }),
+      taskRebaseRefPrefix(id, repoKey), headCommit, baseCommit);
     return { taskRoot, headCommit, workspace: {
-      taskId: id, repositoryRoot: repoRoot, projectRoot: scopedRoot, branch, baseRef, baseCommit,
-      gitBaseline: { repoRoot, tree: baseCommit },
+      taskId: id, repositoryRoot: repoRoot, projectRoot: scopedRoot, branch, baseRef, baseCommit: rebased?.base ?? baseCommit,
+      ...(rebased ? { rebaseBaseRef: rebased.ref } : {}),
+      gitBaseline: { repoRoot, tree: rebased?.base ?? baseCommit },
     } };
   }
 
@@ -4241,13 +4248,18 @@ export class TaskGitWorkspaceService {
     const capture = async (workspace, taskRoot, owner, observedHead) => {
       const headCommit = observedHead ?? await this.#runOwned(["rev-parse", "HEAD^{commit}"], { cwd: taskRoot, lease: owner });
       const git = (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease: owner });
-      const projected = await taskSourceProjection(git, { baseCommit: workspace.baseCommit, resultCommit: headCommit });
+      const rebased = observedHead ? null : await effectiveRebasedTaskBase(git,
+        taskRebaseRefPrefix(workspace.taskId, taskRepositoryKey(workspace.repositoryRoot)), headCommit, workspace.baseCommit);
+      const baseCommit = rebased?.base ?? workspace.baseCommit;
+      const projected = await taskSourceProjection(git, { baseCommit, resultCommit: headCommit });
       const diff = await git([
         "-c", "core.quotePath=false", "diff", "--name-status", "--find-renames",
-        projected?.base ?? workspace.baseCommit, headCommit, "--",
+        projected?.base ?? baseCommit, headCommit, "--",
       ]);
       return {
         ...workspace,
+        baseCommit,
+        ...(rebased ? { rebaseBaseRef: rebased.ref, gitBaseline: { repoRoot: workspace.repositoryRoot, tree: projected?.base ?? baseCommit } } : {}),
         headCommit,
         changedFiles: changedFilesFromNameStatus(diff, workspace.repositoryRoot),
         resultSnapshot: { repoRoot: workspace.repositoryRoot, tree: headCommit,
@@ -4269,6 +4281,45 @@ export class TaskGitWorkspaceService {
         { lease: ownedLease },
       );
       return capture(workspace, taskRoot, ownedLease);
+    });
+  }
+
+  async rebaseOnPublishedMain({ taskId, taskNumber, workspaceId, taskRevision, projectRoot,
+    operationRequestId, action = "start", assertCurrent }) {
+    return this.withTaskLock(taskId, async taskLease => {
+      const id = normalizedTaskId(taskId);
+      if (this.#claimNamespace(id)) throw new Error("Managed rebase requires the Task's registered common Git worktree");
+      const repository = await repositoryRoot(projectRoot);
+      const key = taskRepositoryKey(repository);
+      const branch = taskBranchName(id, repository, taskNumber);
+      const taskRoot = path.join(this.taskWorktreesRoot, id, key);
+      if (!samePath(await worktreeForBranch(repository, branch) ?? repository, taskRoot)) {
+        throw new Error("Managed Task worktree is unavailable");
+      }
+      await assertPlainIsolationPath(taskRoot);
+      const operationKey = createHash("sha256").update(operationRequestId).digest("hex").slice(0, 24);
+      const root = path.join(this.taskWorktreesRoot, id, "rebase", key, operationKey);
+      const lease = { ...taskLease, guardScope: "task" };
+      const env = Object.fromEntries(Object.keys(process.env).filter(key => /^GIT_/iu.test(key)).map(key => [key, undefined]));
+      const gitAt = cwd => (args, options) => this.#runOwned(["--no-replace-objects", "--no-lazy-fetch", ...args],
+        { ...options, cwd, lease, env, guardRepositoryRoot: repository });
+      const git = gitAt(repository);
+      const readPublishedMain = async () => {
+        const publication = await this.readPublication();
+        const entry = publicationStateRepositories(publication ?? {}).find(item => samePath(item.root, repository));
+        const main = await git(["rev-parse", "--verify", "refs/heads/main^{commit}"]);
+        if (!publication?.generation || entry?.revision !== main
+            || (entry.tree && entry.tree !== await git(["rev-parse", main + "^{tree}"]))) {
+          throw new Error("Task rebase requires main at the recorded published revision");
+        }
+        return { main, generation: publication.generation, entryHash: createHash("sha256").update(JSON.stringify(entry)).digest("hex") };
+      };
+      return runManagedTaskRebase({
+        git, gitTask: gitAt(taskRoot), gitConflict: gitAt, lease, root,
+        binding: { taskId: id, workspaceId, taskRevision, operationRequestId, repository, branch },
+        baseRef: this.#custodyBaseRef(id, key), prefix: taskRebaseRefPrefix(id, key),
+        action, readPublishedMain, assertCurrent, withPublication: this.withPublication,
+      });
     });
   }
 
@@ -4852,7 +4903,7 @@ export class TaskGitWorkspaceService {
     await requiredGuardLease(lease).assertOwned();
     await this.#assertNoProcessTreeGuard(snapshot.taskId);
     const git = (args, cwd = snapshot.projectRoot, options = {}) => this.#runOwned(args, { ...options, cwd, lease });
-    const baseRef = this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
+    const baseRef = snapshot.rebaseBaseRef ?? this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
     if (await cleanBranchHead((args, options) => git(args, snapshot.projectRoot, options), snapshot.branch) !== snapshot.headCommit
         || await git(["rev-parse", "--verify", `${baseRef}^{commit}`], snapshot.repositoryRoot) !== snapshot.baseCommit) {
       throw Object.assign(new Error("Native Integrate source changed before terminal persistence"), { code: "TASK_NATIVE_INTEGRATION_UNKNOWN" });
@@ -5617,7 +5668,7 @@ export class TaskGitWorkspaceService {
         }
         await this.#assertNoProcessTreeGuard(snapshot.taskId);
         const head = await cleanBranchHead((args, options) => git(args, snapshot.projectRoot, options), snapshot.branch);
-        const baseRef = this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
+        const baseRef = snapshot.rebaseBaseRef ?? this.#custodyBaseRef(snapshot.taskId, taskRepositoryKey(snapshot.repositoryRoot));
         if (head !== snapshot.headCommit
             || await git(["rev-parse", "--revs-only", "refs/heads/main^{commit}", `${baseRef}^{commit}`],
               snapshot.repositoryRoot) !== `${record.mainCommit}\n${snapshot.baseCommit}`) {
@@ -6098,10 +6149,13 @@ export class TaskGitWorkspaceService {
     });
     if (recordedCommit !== expectedCommit) return null;
     const git = (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease: params.lease });
-    const projected = await taskSourceProjection(git, { baseCommit: workspace.baseCommit, resultCommit: expectedCommit });
+    const rebased = await effectiveRebasedTaskBase(git,
+      taskRebaseRefPrefix(workspace.taskId, taskRepositoryKey(workspace.repositoryRoot)), expectedCommit, workspace.baseCommit);
+    const baseCommit = rebased?.base ?? workspace.baseCommit;
+    const projected = await taskSourceProjection(git, { baseCommit, resultCommit: expectedCommit });
     const diff = await git([
       "-c", "core.quotePath=false", "diff", "--name-status", "--find-renames",
-      projected?.base ?? workspace.baseCommit, expectedCommit, "--",
+      projected?.base ?? baseCommit, expectedCommit, "--",
     ]);
     const changedFiles = changedFilesFromNameStatus(diff, workspace.repositoryRoot);
     if (!changedFiles.length) return null;
@@ -6123,6 +6177,8 @@ export class TaskGitWorkspaceService {
       return {
         snapshot: {
           ...workspace,
+          baseCommit,
+          ...(rebased ? { rebaseBaseRef: rebased.ref, gitBaseline: { repoRoot: workspace.repositoryRoot, tree: projected?.base ?? baseCommit } } : {}),
           changedFiles,
           resultSnapshot: { repoRoot: workspace.repositoryRoot, tree: expectedCommit },
         },
@@ -6179,8 +6235,8 @@ export class TaskGitWorkspaceService {
       if (values.length > 1) throw new Error("Task repository path aliases have conflicting Git evidence");
       return values[0] ?? null;
     };
-    const baseCommit = await existingCommits(baseRefs);
-    if (!baseCommit) {
+    const claimBaseCommit = await existingCommits(baseRefs);
+    if (!claimBaseCommit) {
       await runGit(["rev-parse", "--verify", `${baseRefs[0]}^{commit}`], { cwd: repoRoot });
       throw new Error("Task base reference is unavailable");
     }
@@ -6188,6 +6244,10 @@ export class TaskGitWorkspaceService {
       || await runGit(["rev-parse", "--verify", `${branchRef}^{commit}`], { cwd: custody?.namespace.root ?? repoRoot }));
     const acceptedCommit = resultCommit === branchCommit && !custody ? branchCommit
       : await runGit(["rev-parse", "--verify", `${String(resultCommit)}^{commit}`], { cwd: repoRoot });
+    const rebased = await effectiveRebasedTaskBase(
+      (args, options) => runGit(["--no-replace-objects", ...args], { ...options, cwd: repoRoot }),
+      taskRebaseRefPrefix(id, taskRepositoryKey(repoRoot)), acceptedCommit, claimBaseCommit);
+    const baseCommit = rebased?.base ?? claimBaseCommit;
     if (custody && !acceptedReferenceOnly
         && await runGit(["rev-parse", `${this.#custodyResultRef(id, taskRepositoryKey(repoRoot))}^{commit}`], { cwd: repoRoot }) !== acceptedCommit) {
       throw new Error("Task result is not the current custody result authority");
@@ -8577,9 +8637,14 @@ export class TaskGitWorkspaceService {
         for (const registration of registrations) {
           const linked = registration.path;
           const accept = path.join(root, "accept", key);
+          const rebase = path.join(root, "rebase", key);
+          const isRebaseCopy = samePath(path.dirname(path.dirname(linked)), rebase)
+            && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked)))
+            && /^[a-f0-9]{16}$/u.test(path.basename(linked));
           if (!samePath(linked, directory)
               && !(samePath(path.dirname(path.dirname(linked)), accept)
-                && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked))) && path.basename(linked) === "repository")) continue;
+                && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked))) && path.basename(linked) === "repository")
+              && !isRebaseCopy) continue;
           await assertPlainIsolationPath(linked);
           await this.#runOwned(["worktree", "remove", "--force", "--force", "--", linked], {
             cwd: repository, lease: owner, timeoutMs: 120_000,
@@ -8593,6 +8658,9 @@ export class TaskGitWorkspaceService {
         }
         const refs = [taskBaseRef(id, key), taskResultRef(id, key), taskLegacyAdoptionRef(id, key),
           this.#releaseWaitRef(id, repository)];
+        const rebaseRefs = await this.#runOwned(["for-each-ref", "--format=%(refname)", taskRebaseRefPrefix(id, key)],
+          { cwd: repository, lease: owner });
+        refs.push(...rebaseRefs.split("\n").filter(Boolean));
         await this.#runOwned(["update-ref", "--stdin"], {
           cwd: repository, lease: owner, input: refs.map(ref => "delete " + ref + "\n").join(""),
         });

@@ -169,6 +169,26 @@ export class TaskLifecycleService {
     return workspace ? taskProjectRoot({ workspace, stream }) : null;
   }
 
+  rebaseOnMain({ taskId, taskRevision, operationRequestId, action }) {
+    const task = this.#task(taskId);
+    const projectRoot = this.#projectRoot(task);
+    if (task.completedAt || task.workflowStatus === "done" || !task.workspaceId || !projectRoot
+        || !["in_progress", "testing", "awaiting_implementation"].includes(task.workflowStatus)) {
+      throw new Error("Task rebase requires an active Task with a managed repository");
+    }
+    const assertCurrent = () => {
+      const current = this.#task(taskId);
+      if (current.revision !== taskRevision || current.workspaceId !== task.workspaceId
+          || current.streamId !== task.streamId || this.#projectRoot(current) !== projectRoot) {
+        throw new Error("Task revision or repository changed during rebase");
+      }
+    };
+    if (action === "start" || action === "continue") assertCurrent();
+    requiredMethod(this.taskGitWorkspaces, "rebaseOnPublishedMain");
+    return this.taskGitWorkspaces.rebaseOnPublishedMain({ taskId, taskRevision, operationRequestId, action,
+      workspaceId: task.workspaceId, taskNumber: task.taskNumber, projectRoot, assertCurrent });
+  }
+
   #withLock(taskId, operation, { git = true } = {}) {
     return git && this.taskGitWorkspaces?.withTaskLock
       ? this.taskGitWorkspaces.withTaskLock(taskId, operation)

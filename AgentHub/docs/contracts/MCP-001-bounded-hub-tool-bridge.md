@@ -60,6 +60,11 @@ identity is introduced. Desktop/UI callers distinguish these results from a
 completed Task and never resubmit mutations merely because readback is missing.
 See ADR-HUB-407.
 
+For an UNKNOWN managed rebase, exact receipt lookup or repetition may settle
+the original receipt only from its managed journal and committed Git refs. The
+original Task and arguments hash stay fixed. Readback does not replay the ref
+transaction or alter the Task workflow status.
+
 ## Workflow enum validation and original settlement
 
 The MCP status owner validates the workflow enum synchronously before calling

@@ -26,7 +26,7 @@ const WORKSPACE_READS = new Set([
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
   "developerRulesForStream", "thread", "activeThread", "threadsForStream", "resolveThread", "resolveThreads", "hierarchy",
   "backgroundVisibility",
-  "taskOperationExecutions", "meta", "threadNaming", "mutationDiagnostics", "close",
+  "taskOperationExecutions", "latestTaskRebaseOperation", "meta", "threadNaming", "mutationDiagnostics", "close",
 ]);
 
 const TASK_MUTATIONS = new Set([
