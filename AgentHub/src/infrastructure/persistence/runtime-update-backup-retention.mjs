@@ -80,6 +80,8 @@ export async function sealRuntimeUpdateBackup(snapshot) {
 // each admitted deletion and its recovery. There is no second backup registry.
 export class RuntimeUpdateBackupRetention {
   id = "runtime-update-backup";
+  // A chat turn does not use this owner's sealed backup or disposed installer copy.
+  backgroundWhileBusy = true;
   #bad = new Set();
   #runtimePin = null;
   #last = { limit: LIMIT, state: "not-run", limitMet: false };

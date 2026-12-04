@@ -197,8 +197,45 @@ test("terminal creator retry hint resets discovery through the same parent witho
   assert.equal(f.calls.length, 1);
 });
 
+test("busy passes reconcile a backup child behind other pending work without advancing that owner's cursor", async t => {
+  const f = await setup(t);
+  const backup = { ...f.owner, id: "fixture-backup", backgroundWhileBusy: true,
+    list: async () => ({ items: [{ id: "backup", cursor: "backup" }], done: true }),
+    prune: async () => ({ status: "partial" }) };
+  const git = { ...f.owner, id: "fixture-transport",
+    list: async () => ({ items: [{ id: "transport", cursor: "transport" }], done: false }),
+    prune: async () => ({ status: "unknown" }) };
+  const admit = (owner, id) => ({ ownerId: owner.id, candidate: { id, cursor: id }, binding: { id } });
+  await f.make({ owners: [backup, git] }).runApproved([admit(git, "transport"), admit(backup, "backup")]);
+  const parentBefore = f.store.getReadonly("storage-retention:v1");
+  const [gitPending, backupPending] = parentBefore.metadata.pending;
+  const gitBefore = f.store.getReadonly(gitPending.operationId);
+  let gitCalls = 0;
+  git.list = async () => { gitCalls++; return { items: [], done: true }; };
+  git.reconcile = async () => { gitCalls++; return { status: "already-removed" }; };
+  backup.list = async () => ({ items: [], done: true });
+  backup.reconcile = async ({ operationId }) => {
+    assert.equal(operationId, backupPending.operationId);
+    return { status: "already-removed" };
+  };
+  f.context.busy = true;
+  const service = f.make({ owners: [backup, git] });
+  await service.runOnce();
+  const after = f.store.getReadonly(parentBefore.operationId);
+  assert.equal(f.store.getReadonly(backupPending.operationId).status, "succeeded");
+  assert.deepEqual(f.store.getReadonly(gitPending.operationId), gitBefore);
+  assert.deepEqual(after.metadata.pending, [gitPending]);
+  assert.equal(after.metadata.ownerIndex, 1, "discovery advances only past the allowed backup owner");
+  assert.equal(after.metadata.cursor, null);
+  await service.runOnce();
+  assert.equal(f.store.getReadonly(after.operationId).revision, after.revision);
+  assert.equal(gitCalls, 0);
+  assert.equal(service.status().reason, "active-turns");
+});
+
 test("approved cleanup refuses stale previews and preserves readiness and budget checks", async t => {
   const f = await setup(t, { maxUnits: 1 });
+  f.owner.backgroundWhileBusy = true;
   const approval = { ownerId: f.owner.id, candidate: { id: "a", cursor: "a" }, binding: { id: "stale" } };
   const service = f.make();
   assert.throws(() => service.runApproved([]), /bounded nonempty/u);

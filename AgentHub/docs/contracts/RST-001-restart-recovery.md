@@ -854,8 +854,13 @@ Only the admitted backup tree may be traversed. Runtime data, WIP, packages,
 source checkouts and sibling scratch files are never cleanup candidates.
 
 Policy v4 adds the update-backup owner first while preserving the exact prior
-v1/v2/v3 owner identities and pending children. Existing readiness, busy, stopping,
-lease, timer and cooperative batch limits remain. One canonical retention child
+v1/v2/v3 owner identities and pending children. Ordinary active turns permit
+automatic work by the update-backup owner: its sealed copies and disposed
+installer artifacts have their own ownership checks. Other owners and explicit
+approved passes retain their busy gate. Readiness, stopping, lease, timer and
+cooperative batch limits still apply. The normal restart admission and shutdown
+drain continue to join or refuse an in-flight pass. See
+ADR-HUB-650-active-turn-backup-retention. One canonical retention child
 stores proof, cursor and per-entry intent before each native handle-bound delete.
 Ancestor identities are checked separately from that final-entry primitive.
 Unknown deletion is never repeated: same-child absence readback under unchanged
