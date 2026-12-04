@@ -3408,7 +3408,9 @@ export class HubMcpService {
         } finally { this.#pendingMutations.delete(requestId); }
       }
     };
-    const pending = toolName === "hub_task_claim" && this.taskGitWorkspaces?.withOperationTrace
+    const tracedTaskOperation = toolName === "hub_task_claim"
+      || toolName === "hub_task_operation_reconcile" && args.dependency_input_recovery != null;
+    const pending = tracedTaskOperation && this.taskGitWorkspaces?.withOperationTrace
       ? this.taskGitWorkspaces.withOperationTrace({ operationId: requestId, taskId: args.task_id }, execute)
       : execute();
     this.#pendingMutations.set(requestId, pending);
