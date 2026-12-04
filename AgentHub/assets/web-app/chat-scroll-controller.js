@@ -45,9 +45,11 @@
       this.nearTopPending = false;
       this.listeners = [];
       this.bind(scroll, "scroll", () => this.handleScroll(), { passive: true });
-      for (const type of ["wheel", "touchstart", "pointerdown"]) {
-        this.bind(scroll, type, event => this.noteUserIntent(type === "wheel" && event.deltaY < 0),
-          { passive: true });
+      this.bind(scroll, "wheel", (event) => this.noteUserIntent(event.deltaY < 0), { passive: true });
+      // Selecting or touching the source stops scroll correction without
+      // consuming the next explicit request for older messages.
+      for (const type of ["touchstart", "pointerdown"]) {
+        this.bind(scroll, type, () => this.interruptScroll(), { passive: true });
       }
       this.bind(scroll, "keydown", (event) => {
         if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) {
@@ -131,13 +133,17 @@
     noteUserIntent(towardOlder = false) {
       const resumeOlder = this.nearTopDeferred && towardOlder;
       this.nearTopDeferred = false;
+      this.interruptScroll();
+      if (resumeOlder) this.maybeLoadOlder();
+    }
+
+    interruptScroll() {
       this.holdReadingPosition = false;
       this.onUserIntent?.();
       this.animationGeneration += 1;
       if (this.animationFrame) this.cancelFrame(this.animationFrame);
       this.animationFrame = 0;
       this.pinned = false;
-      if (resumeOlder) this.maybeLoadOlder();
     }
 
     syncExactNavigation() {

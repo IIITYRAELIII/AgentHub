@@ -154,7 +154,9 @@ final and a browser frame with working cards are separate observations.
   chat render window to reveal that message and focus its annotation on the
   same click. Check two user commands with the same annotation index, the
   visible-target control and the deferred snapshot, including the exact
-  focus, no duplicate card and no extra history read.
+  focus, no duplicate card and no extra history read. Clicking the revealed
+  card must leave the next upward scroll able to load older messages even
+  when the viewport is already at its top edge.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish

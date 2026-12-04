@@ -1403,7 +1403,8 @@ test("one response citation click reveals its exact loaded annotation after a de
   const historyVersion = "loaded-annotation-reveal";
   const browser = await launchBrowser();
   try {
-    for (const snapshotDeferred of [false, true]) {
+    for (const olderInput of [null, "keyboard", "wheel-after-click"]) {
+      const snapshotDeferred = olderInput !== null;
       const page = await browser.newPage({ viewport: { width: 1700, height: 1000 }, reducedMotion: "reduce" });
       let releaseSnapshot;
       const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
@@ -1438,7 +1439,7 @@ test("one response citation click reveals its exact loaded annotation after a de
         });
 
         const url = new URL(page.url());
-        url.searchParams.set("citationFixture", snapshotDeferred ? "deferred" : "with-snapshot");
+        url.searchParams.set("citationFixture", olderInput ?? "with-snapshot");
         url.hash = "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
         await page.goto(url.href, { waitUntil: "domcontentloaded" });
         const citation = page.locator('[data-chat-log] [data-item-id="' + answerItem + '"] button[data-response-citation-target]');
@@ -1463,9 +1464,18 @@ test("one response citation click reveals its exact loaded annotation after a de
         assert.equal(await earlierUser.count(), snapshotDeferred ? 0 : 1);
         assert.equal(await page.locator(".msg-recovered-citation").count(), 0);
         assert.equal(historyRequests.length, requestsBeforeClick);
-        if (snapshotDeferred) {
-          await page.keyboard.press("ArrowUp");
+        if (olderInput) {
+          await page.waitForFunction(() => document.querySelector("[data-chat-scroll]")?.scrollTop <= 1,
+            undefined, { timeout: 1_500 });
+          if (olderInput === "wheel-after-click") {
+            await exactTarget.click();
+            assert.equal(await earlierUser.count(), 0);
+            await page.mouse.wheel(0, -600);
+          } else {
+            await page.keyboard.press("ArrowUp");
+          }
           await earlierUser.waitFor({ timeout: 2_500 });
+          assert.equal(historyRequests.length, requestsBeforeClick);
         }
         assert.deepEqual(errors, []);
       } finally {
