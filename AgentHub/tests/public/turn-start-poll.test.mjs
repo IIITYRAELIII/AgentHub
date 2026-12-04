@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot, submit } from "./composer-production.fixture.mjs";
 
-async function setup(page, { queued = false, start = true, holdFirst = null } = {}) {
+async function setup(page, { queued = false, start = true, holdFirst = null, failRead = 0 } = {}) {
   const idle = snapshot();
   for (const task of idle.tasks) task.lastAnswerAt = null;
   const assetOverrides = process.env.AGENT_HUB_TEST_CLIENT_ASSET
@@ -29,6 +29,9 @@ async function setup(page, { queued = false, start = true, holdFirst = null } = 
       return route.fallback();
     }
     reads.push({ at: performance.now(), traceId: request.params.clientTraceId });
+    if (reads.length === failRead) {
+      return route.fulfill({ status: 503, json: { ok: false, error: "fixture transient" } });
+    }
     const first = reads.length === 1;
     const awaiting = first || !start;
     const result = awaiting ? idle : {
@@ -71,6 +74,29 @@ test("the first idle snapshot after send keeps observing the exact turn until it
   assert.ok(gap < 1_800, "the next status request must leave the idle cadence");
   assert.equal(state.sends(), 1);
   const pair = { commandId: state.command(), requestTraceId: state.reads[1].traceId };
+  await page.waitForFunction(pair => window.__fixtureStartEvents.some(event => (
+    event.metadata?.action === "message-start-refresh" && event.commandId === pair.commandId
+    && event.metadata.requestTraceId === pair.requestTraceId
+  )), pair);
+  assert.deepEqual(state.diagnostics, []);
+});
+
+test("a transient gateway error preserves the same bounded start observation", { timeout: 25_000 }, async (t) => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const state = await setup(page, { failRead: 2 });
+  const stop = page.locator("[data-chat-stop]:visible");
+  await submit(page, { text: "Transient snapshot fixture" });
+  await state.firstRead;
+  assert.equal(await stop.isVisible(), false);
+  await stop.waitFor({ timeout: 8_000 });
+  const [first, failed, accepted] = state.reads;
+  const afterFailureMs = Math.round(accepted.at - failed.at);
+  t.diagnostic(JSON.stringify({ afterIdleMs: Math.round(failed.at - first.at), afterFailureMs }));
+  assert.ok(afterFailureMs < 1_800);
+  assert.equal(state.sends(), 1);
+  const pair = { commandId: state.command(), requestTraceId: accepted.traceId };
   await page.waitForFunction(pair => window.__fixtureStartEvents.some(event => (
     event.metadata?.action === "message-start-refresh" && event.commandId === pair.commandId
     && event.metadata.requestTraceId === pair.requestTraceId

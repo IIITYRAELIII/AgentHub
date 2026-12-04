@@ -28,9 +28,10 @@ a lost receipt by its original ID. Test acceptance before the intake acknowledge
 a late acknowledgement, a render failure and reload without a revived queue card.
 The first successful read after an ordinary send can still be idle. Give the
 selected unresolved command a bounded follow-up in the existing snapshot
-scheduler. Do not mark the turn running from intake. Test an early idle snapshot
-followed by real acceptance, and an intentionally waiting command that keeps
-ordinary polling. Link the follow-up read and visible outcome to the original ID.
+scheduler. Keep that deadline and owner after a transient snapshot read failure.
+Do not mark the turn running from intake. Test an early idle snapshot followed by
+a gateway failure and real acceptance, and an intentionally waiting command that
+keeps ordinary polling. Link the follow-up read and visible outcome to the original ID.
 
 ### R04. Context maintenance overtakes user input
 Coordinate maintenance and admission using the same Thread and exact user turn.

@@ -7930,11 +7930,14 @@ function selectedMessageAwaitingStart() {
 }
 
 function scheduleSnapshotRefresh(observeStart) {
-  if (observeStart && selectedMessageAwaitingStart()) {
+  const message = observeStart ? selectedMessageAwaitingStart() : null;
+  if (message) {
     refreshTimer = window.setTimeout(() => {
-      const message = selectedMessageAwaitingStart();
-      if (message) void refresh({ startObservationId: message.clientUserMessageId });
-      else scheduleSnapshotRefresh(false);
+      if (selectedMessageAwaitingStart() === message) {
+        void refresh({ startObservationId: message.clientUserMessageId });
+      } else {
+        scheduleSnapshotRefresh(false);
+      }
     }, MESSAGE_START_REFRESH_MS);
     return;
   }
@@ -7961,6 +7964,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
   const flight = { afterSend, finished, controller: vscode ? null : new AbortController() };
   refreshFlight = flight;
   const signal = flight.controller?.signal;
+  const observedMessage = startObservationId || afterSend ? selectedMessageAwaitingStart() : null;
   let observeStart = false;
   try {
     await composerRecoveryBarrier;
@@ -8031,6 +8035,10 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
     });
   } catch (error) {
     if (refreshFlight === flight) {
+      observeStart = Boolean(observedMessage && !signal?.aborted
+        && (!startObservationId || observedMessage.clientUserMessageId === startObservationId)
+        && selectedMessageAwaitingStart() === observedMessage
+        && (isConnectionFailure(error) || [502, 503, 504].includes(error?.statusCode)));
       recordTransientConnectionFailure();
       if (reportError) throw error;
     }
