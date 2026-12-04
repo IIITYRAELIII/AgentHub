@@ -49,6 +49,21 @@ explicit refused provisioning, not acceptance with a different storage policy.
 Unlinking/repacking the store cannot break a consumer: its own links retain data.
 Mutable dependency trees are not implicitly made hardlinks by this policy.
 
+On Windows an ordinary retry can cancel an unfinished consumer before dev
+promotion (HUB-665). The unchanged initial merge journal, exact succeeded
+import, pristine Git initialization, physical aliases to the owned pool and
+complete selected input closure allow the existing owner to seal a retirement
+plan. It persists the cancellation intent before the first native deletion.
+The same sealed native boundary checks the plan and owns partial or lost-effect
+readback. Unknown input, extra Git state, held entries or foreign files retain
+the checkout. The cancelled row stays terminal with its original identity.
+Ordinary preparation starts with a new consumer keyed to that cancellation,
+reuses the existing import and creates a new physical Git directory. No Git
+materialization or checkout retirement runs inside the SQLite callback.
+A committed linked checkpoint keeps its fast readback, and terminal workflow
+receipts keep their original outcomes. The linked checkpoint's two-second
+contention budget starts at its first SQLite busy error, after filesystem proof.
+
 ## Complete archive before retirement
 
 The new :repository resource is distinct from the legacy bundle candidate and
