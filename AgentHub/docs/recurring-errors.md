@@ -317,6 +317,12 @@ Bind the actual Workspace, Stream, Thread, turn and loaded version as applicable
 Use the exact contradictory readback to discard a stale hypothesis. Test a
 same-name neighbor and the original symptom on the affected object.
 
+An addressed citation can still fall back to a plain label when the focused
+history DTO loses the revision already stored on that exact completed turn.
+Compare SQLite, `focusedItem`, and the first visible frame on a direct link and
+reload. Check that the citation opens its source, unknown and mismatched
+revisions cannot select the focused item, and the read count stays the same.
+
 ### R24. Truncated output hides a verification gap
 Read in bounded parts with observable end markers. Record contiguous coverage
 and resume from the first unread part. Keep integrity checks distinct from
