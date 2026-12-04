@@ -180,6 +180,7 @@ export function createInteractionShellPhase({
     },
     runtime: {
       taskRuns: provider.taskRuns,
+      instanceGuard: infrastructure.instanceGuard,
       taskSyncStore,
       messagePins: provider.messagePins,
       taskRunIsActive,
