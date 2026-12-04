@@ -87,13 +87,15 @@ export async function sealRuntimeUpdateBackup(snapshot) {
 // each admitted deletion and its recovery. There is no second backup registry.
 export class RuntimeUpdateBackupRetention {
   id = "runtime-update-backup";
+  // A chat turn does not use this owner's sealed backup or disposed installer copy.
+  backgroundWhileBusy = true;
   #bad = new Set();
   #runtimePin = null;
   #last = { limit: LIMIT, state: "not-run", limitMet: false };
 
-  constructor({ runtimeRoot, store, isStopping = () => false,
+  constructor({ runtimeRoot, store, isStopping = () => false, readBusy = () => false,
     deleteEntry = deleteVerifiedWindowsEntry, beforeDelete = null, maxEntries = 16, trace = null } = {}) {
-    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, deleteEntry, beforeDelete, maxEntries, trace });
+    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, readBusy, deleteEntry, beforeDelete, maxEntries, trace });
   }
 
   status() { return structuredClone(this.#last); }
@@ -290,8 +292,8 @@ export class RuntimeUpdateBackupRetention {
     return { parents, entries };
   }
 
-  async preview({ candidate }) {
-    if (this.isStopping()) return { status: "retained", reason: "backup-owner-stopping" };
+  async preview({ candidate, approved }) {
+    if (this.#shouldPause(approved)) return { status: "retained", reason: "backup-owner-stopping" };
     const { candidates } = await this.#inventory(), entry = candidates.find(e => e.id === candidate.id);
     if (!entry) return { status: "retained", reason: "backup-protected-or-within-limit" };
     try {
@@ -311,12 +313,12 @@ export class RuntimeUpdateBackupRetention {
     }
   }
 
-  #save(operationId, progress) {
+  #save(operationId, progress, onTiming) {
     const expectedRevision = this.store.getReadonly(operationId).revision;
     return this.store.runMaintenanceMutation(() => {
       const result = this.store.transition(operationId, { metadata: { updateBackupPrune: progress } }, { expectedRevision });
       if (!result.applied) throw new Error("backup-retirement-cas");
-    }, { requestId: operationId });
+    }, { requestId: operationId, onTiming });
   }
 
   async #refreshCensus() {
@@ -327,7 +329,12 @@ export class RuntimeUpdateBackupRetention {
     }
   }
 
-  async #effect({ candidate, binding, operationId }, reconcile) {
+  #shouldPause(approved) {
+    return this.isStopping() || (approved === true && this.readBusy());
+  }
+
+  async #effect({ candidate, binding, operationId, approved }, reconcile, measure, onTiming) {
+    const checkpoint = progress => measure("checkpointMs", () => this.#save(operationId, progress, onTiming));
     const child = this.store.getReadonly(operationId);
     if (!child?.metadata?.admitted || child.metadata.owner !== this.id || child.metadata.candidate?.id !== candidate.id
       || digest(child.metadata.binding) !== digest(binding)) throw new Error("backup-retirement-original-required");
@@ -355,13 +362,13 @@ export class RuntimeUpdateBackupRetention {
         const logicalBytes = progress.proof.entries.reduce((n, e) => n + (e.directory ? 0 : Number(e.size)), 0);
         progress = completedProgress(binding, progress, logicalBytes);
         receipt = progress.receipt;
-        await this.#save(operationId, progress);
+        await checkpoint(progress);
       }
       if (receipt?.proofDigest !== binding.proofDigest || receipt.sourceId !== binding.sourceId
         || receipt.entries !== progress.next || progress.intent !== null) throw Error("backup-completion-receipt-changed");
       return { status: "already-removed", logicalBytes: 0 };
     }
-    const live = await this.#inventory();
+    const live = await measure("inventoryMs", () => this.#inventory());
     const record = live.entries.find(e => e.id === candidate.id);
     const original = record;
     if (!original || original.snapshotDigest !== binding.snapshotDigest
@@ -384,26 +391,27 @@ export class RuntimeUpdateBackupRetention {
     if (!progress) {
       // No owner proof means no per-entry effect could have been admitted.
       // Revalidate the original preview before creating that still-unused proof.
-      const proof = await this.#capture(original);
+      const proof = await measure("validationMs", () => this.#capture(original));
       if (digest(proof) !== binding.proofDigest) return { status: "unknown", reason: "backup-preview-changed" };
       progress = { proof, next: 0, intent: null, complete: false, logicalBytes: 0 };
-      await this.#save(operationId, progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
+      await checkpoint(progress); // Owner proof stays on SAME canonical child, not its 64KiB scheduler binding.
     }
     const { entries, parents } = progress.proof;
     if (!Number.isSafeInteger(progress.next) || progress.next < 0 || progress.next > entries.length
       || progress.intent && (progress.next === entries.length || progress.intent.next !== progress.next)) {
       return { status: "unknown", reason: "backup-entry-intent-changed" };
     }
-    const checkParents = async target => {
+    const checkParents = target => measure("validationMs", async () => {
       if (!await installerCustodyCurrent(original.evidence, this.runtimeRoot, this.store)) throw Error("backup-custody-current-changed");
       await assertDirectories(parents.filter(p => p.file !== target.file));
       for (const dir of entries.filter(e => e.directory && inside(e.file, target.file) && e.file !== target.file)) {
         if (!same(dir, await plainDirectory(dir.file))) throw new Error("backup-parent-changed");
       }
-    };
+    });
     const readEntry = async target => {
       await checkParents(target);
-      const info = await lstat(target.file, { bigint: true }).catch(error => { if (missing(error)) return null; throw error; });
+      const info = await measure("validationMs", () => lstat(target.file, { bigint: true })
+        .catch(error => { if (missing(error)) return null; throw error; }));
       if (!info) await checkParents(target);
       return info;
     };
@@ -416,8 +424,8 @@ export class RuntimeUpdateBackupRetention {
         return { status: "unknown", reason: "backup-final-cursor-unconfirmed" };
       }
       const logicalBytes = entries.reduce((n, e) => n + (e.directory ? 0 : Number(e.size)), 0);
-      await this.#save(operationId, completedProgress(binding, progress, logicalBytes));
-      await this.#refreshCensus();
+      await checkpoint(completedProgress(binding, progress, logicalBytes));
+      await measure("inventoryMs", () => this.#refreshCensus());
       return { status: "already-removed", logicalBytes: 0 };
     }
     let used = 0, bytes = 0;
@@ -426,7 +434,7 @@ export class RuntimeUpdateBackupRetention {
       progress = { ...progress, next: progress.next + 1, intent: null,
         logicalBytes: (progress.logicalBytes ?? 0) + removedBytes };
       if (progress.next === entries.length) progress = completedProgress(binding, progress);
-      await this.#save(operationId, progress);
+      await checkpoint(progress);
       bytes += removedBytes;
     };
     const observeIntent = async target => {
@@ -447,7 +455,7 @@ export class RuntimeUpdateBackupRetention {
     }
     let recoveredReply = false;
     while (progress.next < entries.length && used < this.maxEntries) {
-      if (this.isStopping()) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      if (this.#shouldPause(approved)) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       // Discovery can see the same original again in this lease. An executor
       // that has already joined on a fault cannot admit the next entry here.
       if (scopedBackupDeletionFaulted(operationId)) {
@@ -455,23 +463,24 @@ export class RuntimeUpdateBackupRetention {
       }
       const target = entries[progress.next];
       await checkParents(target);
-      const info = await lstat(target.file, { bigint: true });
+      const info = await measure("validationMs", () => lstat(target.file, { bigint: true }));
       if (info.isSymbolicLink() || !same(target, pin(info)) || info.nlink !== 1n
         || target.directory !== undefined && !info.isDirectory() || !target.directory && (!info.isFile() || String(info.size) !== target.size)) {
         throw new Error("backup-entry-changed");
       }
-      if (target.directory && (await readdir(target.file)).length) throw new Error("backup-directory-not-empty");
+      if (target.directory && (await measure("validationMs", () => readdir(target.file))).length) throw new Error("backup-directory-not-empty");
       progress.intent = { next: progress.next };
-      await this.#save(operationId, progress);
+      await checkpoint(progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
-      if (this.isStopping()) {
+      if (this.#shouldPause(approved)) {
         progress.intent = null;
-        await this.#save(operationId, progress);
+        await checkpoint(progress);
         return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       }
       try {
-        await this.deleteEntry(target.file, { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId });
+        await measure("nativeDeleteMs", () => this.deleteEntry(target.file,
+          { ...pin(info), size: target.size, directory: Boolean(target.directory) }, { operationId }));
       } catch (error) {
         acknowledgeScopedBackupDeletionFault(operationId, error);
         const unresolved = await observeIntent(target);
@@ -484,14 +493,28 @@ export class RuntimeUpdateBackupRetention {
     }
     if (progress.next < entries.length) return { status: "partial", logicalBytes: bytes,
       ...(recoveredReply ? { reason: "backup-delete-absence-confirmed" } : {}) };
-    await this.#refreshCensus();
+    await measure("inventoryMs", () => this.#refreshCensus());
     return { status: "removed", logicalBytes: bytes };
   }
 
   async #run(input, reconcile) {
     const started = performance.now();
+    const timing = { inventoryMs: 0, validationMs: 0, checkpointMs: 0, nativeDeleteMs: 0,
+      sqlitePersistenceMs: 0, sqliteQueueMs: 0 };
+    let sqliteBusyWaitMs = 0;
+    const onTiming = this.trace && (({ persistenceMs, queueWaitMs = 0, contentionWaitMs = 0 }) => {
+      timing.sqlitePersistenceMs += persistenceMs;
+      timing.sqliteQueueMs += queueWaitMs;
+      sqliteBusyWaitMs += contentionWaitMs;
+    });
+    const measure = async (phase, action) => {
+      if (!this.trace) return action();
+      const phaseStart = performance.now();
+      try { return await action(); }
+      finally { timing[phase] += performance.now() - phaseStart; }
+    };
     let result;
-    try { result = await this.#effect(input, reconcile); return result; }
+    try { result = await this.#effect(input, reconcile, measure, onTiming); return result; }
     catch (error) {
       result = { status: "unknown", reason: "backup-delete-unconfirmed",
         observation: sqliteContention(error) ? "checkpoint-busy" : "proof-unavailable" };
@@ -505,8 +528,9 @@ export class RuntimeUpdateBackupRetention {
       this.#last.elapsedMs = performance.now() - started;
       try {
         const logged = this.trace?.recordBestEffort({ commandId: input.operationId, stage: "storage-update-artifact-prune", transport: "server-runtime",
-          outcome: result?.status === "unknown" ? "unknown" : "succeeded", observedAtMs: Date.now(), monotonicDurationMs: this.#last.elapsedMs,
-           metadata: { logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
+          outcome: result?.status === "unknown" ? "unknown" : "succeeded", observedAtMs: Date.now(),
+          monotonicDurationMs: this.#last.elapsedMs, sqliteBusyWaitMs,
+          metadata: { ...timing, logicalBytes: Math.max(0, Number(result?.logicalBytes) || 0), partial: result?.status === "partial",
              ...(result?.observation ? { observation: result.observation } : {}),
             reconciliation: reconcile, artifactClass: input.binding?.evidenceDigest ? 0 : input.candidate.id.includes(":installer:") ? 1 : 2 } });
         logged?.catch?.(() => {});

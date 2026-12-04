@@ -9,8 +9,10 @@ import { DatabaseSync } from "node:sqlite";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { runtimeDatabasePath } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
+import { TaskRunRegistry } from "../../../src/domain/task-runs.mjs";
 import { createStorageRetentionComposition, withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { backupStoppedRuntime } from "../../../src/infrastructure/persistence/runtime-maintenance-backup.mjs";
+import { readInterprocessLockStatus } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 import { deleteVerifiedWindowsEntry } from "../../../src/infrastructure/persistence/windows-delete-verified-entry.mjs";
 import { trustedWindowsPowerShellPath } from "../../../src/infrastructure/process/system-boot-identity.mjs";
 import { acknowledgeScopedBackupDeletionFault, executeScopedBackupDeletion, withSealedRuntimeExecutor } from "../../../src/infrastructure/filesystem/sealed-runtime-executor.mjs";
@@ -44,7 +46,7 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
   const lease = { assertOwned: async () => {} };
   const emptyOwner = id => ({ id, list: async () => ({ items: [], done: true }), preview: async () => ({}),
     prune: () => assert.fail("unrelated retention"), reconcile: () => assert.fail("unrelated reconciliation") });
-  const composition = () => createStorageRetentionComposition({ config: { dataDir: data }, store,
+  const composition = (overrides = {}) => createStorageRetentionComposition({ config: { dataDir: data }, store,
     taskGitWorkspaces: {
       storageRetentionOwner: () => emptyOwner("native-merge-transport"),
       artifactRetentionOwner: () => emptyOwner("task-git-artifact"),
@@ -56,7 +58,7 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
     releaseOperations: {}, taskBoard: {}, timers: { schedule() {}, clear() {} },
     readReady: () => true, readBusy: () => false, isStopping: () => false,
     health: { setDiagnosticSource() {} },
-    environment: { LOCALAPPDATA: base, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_RELEASE_ID: "fixture-release" } });
+    environment: { LOCALAPPDATA: base, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_RELEASE_ID: "fixture-release" }, ...overrides });
   const make = async options => {
     const { RuntimeUpdateBackupRetention } = await import("../../../src/infrastructure/persistence/runtime-update-backup-retention.mjs");
     const owner = new RuntimeUpdateBackupRetention({ runtimeRoot: root, store, ...options });
@@ -124,6 +126,209 @@ test("ordinary after-ready storage owner automatically retires six confirmed upd
   assert.equal(await f.count(), 5);
   assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
   assert.equal(JSON.parse(await readFile(path.join(f.root, "config.json"), "utf8")).cursor, 17);
+});
+
+test("automatic backup retirement commits real deletion while an ordinary turn stays active", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t, { states: [null, "active", "unknown"] });
+  const taskRuns = new TaskRunRegistry();
+  const turn = taskRuns.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+  const spans = [];
+  const service = f.composition({
+    readBusy: () => taskRuns.size > 0,
+    trace: { recordBestEffort: span => spans.push(span) },
+  });
+  const originals = f.backups.map((_, i) => f.store.getReadonly(`update-${i}`));
+  const readRetainedFiles = () => Promise.all(originals.slice(1).map(original => {
+    const backup = original.metadata.packageBackup;
+    return Promise.all(backup.files.map(file => readFile(path.join(backup.directory, file.path))));
+  }));
+  const retainedBefore = await readRetainedFiles();
+  const result = await service.runOnce();
+  const child = f.store.latestStorageArtifactReadonly("runtime-update-backup", "update-0");
+  t.diagnostic(JSON.stringify({ turnId: turn.turnId, activeRuns: taskRuns.size,
+    state: result.state, reason: result.reason, childId: child?.operationId, outcome: child?.status,
+    spans: spans.filter(span => span.commandId === child?.operationId).map(span => span.stage) }));
+  assert.equal(child?.status, "succeeded");
+  assert.equal(await f.count(), 5);
+  await assert.rejects(lstat(f.backups[0]), { code: "ENOENT" });
+  assert.deepEqual(await readRetainedFiles(), retainedBefore);
+  assert.deepEqual(f.backups.map((_, i) => f.store.getReadonly(`update-${i}`)), originals);
+  assert.equal(taskRuns.forEvent({ provider: "codex", threadId: turn.threadId, turnId: turn.turnId }), turn);
+  const span = spans.find(span => span.commandId === child.operationId && span.stage === "storage-update-artifact-prune");
+  for (const field of ["inventoryMs", "validationMs", "checkpointMs", "nativeDeleteMs"]) {
+    assert.ok(span.metadata[field] > 0, field);
+  }
+  t.diagnostic(JSON.stringify({ operationId: child.operationId, ms: span.monotonicDurationMs, ...span.metadata }));
+  await service.runOnce();
+  assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
+});
+
+test("late UNKNOWN cancels the fast continuation earned by the same backup", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const runs = new TaskRunRegistry();
+  const timers = [];
+  const service = f.composition({ readBusy: () => runs.size > 0,
+    timers: { schedule: (_id, run, delay) => timers.push({ run, delay }), clear() {} } });
+  t.after(() => service.close());
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const { status, binding } = await owner.preview({ candidate });
+  assert.equal(status, "eligible");
+
+  owner.maxEntries = 1;
+  let nativeEffects = 0, faults = 0;
+  owner.deleteEntry = async (...args) => {
+    if (nativeEffects === 2) {
+      faults++;
+      throw Error("unconfirmed native effect");
+    }
+    await deleteVerifiedWindowsEntry(...args);
+    nativeEffects++;
+  };
+  await service.runApproved([{ ownerId: owner.id, candidate, binding }]);
+  const original = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(original.metadata.updateBackupPrune.next, 1);
+
+  runs.add({ id: "busy-run", provider: "codex", threadId: "busy-thread", turnId: "busy-turn" });
+  service.scheduleInitial();
+  timers[0].run();
+  await service.runOnce();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const child = f.store.getReadonly(original.operationId);
+  assert.equal(nativeEffects, 2);
+  assert.equal(faults, 1);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.lastObservation.status, "unknown");
+  assert.equal(child.metadata.updateBackupPrune.next, 2);
+  assert.deepEqual(child.metadata.updateBackupPrune.intent, { next: 2 });
+  const root = f.store.getReadonly("storage-retention:v1");
+  assert.deepEqual(root.metadata.pending.map(item => item.operationId), [child.operationId]);
+  assert.equal(service.status().reason, "active-turns");
+  t.diagnostic(JSON.stringify({ operationId: child.operationId, nativeEffects, faults,
+    observation: child.metadata.lastObservation.status, delays: timers.map(timer => timer.delay) }));
+  assert.deepEqual(timers.map(timer => timer.delay), [5000, 60_000]);
+});
+
+test("approved cleanup pauses between native entries when a turn starts and resumes the same child", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const taskRuns = new TaskRunRegistry();
+  const config = { readBusy: () => taskRuns.size > 0 };
+  const service = f.composition(config);
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const preview = await owner.preview({ candidate });
+  assert.equal(preview.status, "eligible");
+  const selected = [{ ownerId: owner.id, candidate, binding: preview.binding }];
+  const effects = [];
+  let turn;
+  const observeDelete = async (...args) => {
+    await deleteVerifiedWindowsEntry(...args);
+    effects.push(args[0]);
+    if (effects.length === 1) {
+      turn = taskRuns.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+    }
+  };
+  owner.deleteEntry = observeDelete;
+
+  await service.runApproved(selected);
+  const child = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  t.diagnostic(JSON.stringify({ operationId: child?.operationId, status: child?.status,
+    cursor: child?.metadata.updateBackupPrune?.next, effects: effects.length, activeRuns: taskRuns.size }));
+  assert.equal(effects.length, 1);
+  assert.equal(await f.count(), 6);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.updateBackupPrune.next, 1);
+  assert.equal(child.metadata.updateBackupPrune.intent, null);
+  const remaining = child.metadata.updateBackupPrune.proof.entries.length - 1;
+  assert.equal((await service.runApproved(selected)).state, "deferred");
+  assert.equal(f.store.getReadonly(child.operationId).revision, child.revision);
+
+  taskRuns.remove(turn);
+  const resumed = f.composition(config);
+  resumed.owners.find(candidate => candidate.id === owner.id).deleteEntry = observeDelete;
+  await resumed.runApproved(selected);
+  const completed = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(completed.operationId, child.operationId);
+  assert.equal(completed.status, "succeeded");
+  assert.equal(await f.count(), 5);
+  assert.equal(effects.length, remaining + 1);
+  assert.equal(new Set(effects).size, effects.length);
+});
+
+test("approved cleanup stops at the last guard when a turn starts before native dispatch", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const taskRuns = new TaskRunRegistry();
+  const service = f.composition({ readBusy: () => taskRuns.size > 0 });
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const { items: [candidate] } = await owner.list({ limit: 1 });
+  const { binding, status } = await owner.preview({ candidate });
+  assert.equal(status, "eligible");
+  owner.beforeDelete = async () => {
+    taskRuns.add({ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" });
+  };
+  let deleteCalls = 0;
+  owner.deleteEntry = (...args) => {
+    deleteCalls++;
+    return deleteVerifiedWindowsEntry(...args);
+  };
+  await service.runApproved([{ ownerId: owner.id, candidate, binding }]);
+  const child = f.store.latestStorageArtifactReadonly(owner.id, candidate.id);
+  assert.equal(deleteCalls, 0);
+  assert.equal(taskRuns.size, 1);
+  assert.equal(await f.count(), 6);
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.updateBackupPrune.next, 0);
+  assert.equal(child.metadata.updateBackupPrune.intent, null);
+});
+
+test("stop during automatic backup retirement joins native work and later resumes the same child", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const taskRuns = new TaskRunRegistry([{ id: "ordinary-run", provider: "codex", threadId: "ordinary-thread", turnId: "ordinary-turn" }]);
+  let stopping = false;
+  const config = { readBusy: () => taskRuns.size > 0, isStopping: () => stopping };
+  const service = f.composition(config);
+  const owner = service.owners.find(candidate => candidate.id === "runtime-update-backup");
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let effectCount = 0;
+  owner.deleteEntry = async (...args) => {
+    effectCount++;
+    await deleteVerifiedWindowsEntry(...args);
+    entered.resolve(args[0]);
+    await release.promise;
+  };
+  const flight = service.runOnce();
+  let closed;
+  try {
+    const deleted = await Promise.race([entered.promise, flight.then(result => assert.fail(JSON.stringify(result)))]);
+    await assert.rejects(lstat(deleted), { code: "ENOENT" });
+    const original = service.restartActivity();
+    assert.equal(original.phase, "prune");
+    assert.equal((await readInterprocessLockStatus(path.join(f.data, "storage-retention"))).status, "held");
+    assert.equal(service.restartActivity().retentionOperationId, original.retentionOperationId);
+    stopping = true;
+    let joined = false;
+    closed = service.close().then(() => { joined = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(joined, false);
+    assert.equal(effectCount, 1);
+  } finally {
+    release.resolve();
+    await (closed ?? flight);
+  }
+  assert.equal((await readInterprocessLockStatus(path.join(f.data, "storage-retention"))).status, "available");
+  assert.equal(effectCount, 1, "stop joins the admitted delete and prevents the next entry");
+  const child = f.store.latestStorageArtifactReadonly("runtime-update-backup", "update-0");
+  assert.equal(child.status, "reconciling");
+  assert.equal(child.metadata.updateBackupPrune.next, 1);
+  assert.equal((await service.runOnce()).state, "deferred");
+  stopping = false;
+  await f.composition(config).runOnce();
+  const completed = f.store.latestStorageArtifactReadonly("runtime-update-backup", "update-0");
+  assert.equal(completed.operationId, child.operationId);
+  assert.equal(completed.status, "succeeded");
+  assert.equal(await f.count(), 5);
+  assert.equal(taskRuns.size, 1);
 });
 
 test("active and UNKNOWN recovery backups consume protected slots and are never deleted or rewritten", async t => {
