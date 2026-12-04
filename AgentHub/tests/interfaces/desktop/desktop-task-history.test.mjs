@@ -1583,6 +1583,70 @@ test("desktop Stream history uses the SQLite page without reading every Thread",
   ]);
 });
 
+test("addressed history reuses the saved completion revision from the exact turn read", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-addressed-revision-"));
+  const store = new LocalTaskSyncStore({ filePath: path.join(directory, "history.json") });
+  t.after(async () => {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await store.load();
+  const binding = { provider: "codex", threadId: "thread-1", streamId: "stream-1" };
+  const reference = { index: 1, position: { start: 0, end: 8 }, target: { clientUserMessageId: "quote-command" } };
+  const turn = (id, day, completion = {}) => ({
+    id, status: "completed", completed: true, startedAt: `2026-09-${day}T01:00:00Z`,
+    prompt: `Question for ${id}`, answer: "Цитата 1",
+    messages: [{
+      itemId: `${id}-final`, role: "agent", phase: "final_answer", text: "Цитата 1",
+      responseAnnotationReferences: [reference],
+    }],
+    ...completion,
+  });
+  await store.recordHistory(binding, [
+    turn("stored", "01", { completedAtRevision: 7 }),
+    turn("unknown", "02"),
+    turn("recent", "03"),
+  ]);
+  const reads = [];
+  let canonicalRevision;
+  const factory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => binding.provider, threadId: () => binding.threadId, chatId: () => 42 },
+    catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+    runs: { forTask: () => null },
+    historyReader: {
+      readPage: (bindings, options) => {
+        reads.push("page");
+        return store.historyPage(bindings, options);
+      },
+      readTurn: identity => {
+        reads.push(`turn:${identity.provider}/${identity.threadId}/${identity.turnId}`);
+        const saved = store.historyTurn(identity);
+        assert.equal(saved.terminalRevision, undefined);
+        return canonicalRevision === undefined ? saved : { ...saved, terminalRevision: canonicalRevision };
+      },
+      read: () => assert.fail("addressed history must not read the full Thread"),
+      refresh: () => assert.fail("addressed history must not refresh the provider"),
+    },
+    responseBudget: { fit: payload => payload },
+  });
+  async function check(id, expectedRevision) {
+    reads.length = 0;
+    const result = await factory({ ...binding, limit: 1, refreshSource: false, focusTurnId: id });
+    assert.deepEqual(reads, ["page", `turn:codex/thread-1/${id}`]);
+    assert.deepEqual(result.items.map(item => item.id), ["recent"]);
+    assert.equal(result.focusedItem.id, id);
+    assert.equal(result.focusedItem.provider, binding.provider);
+    assert.equal(result.focusedItem.threadId, binding.threadId);
+    assert.equal(result.focusedItem.terminalRevision, expectedRevision);
+    assert.deepEqual(result.focusedItem.messages[0].responseAnnotationReferences, [reference]);
+  }
+  await check("unknown", null);
+  canonicalRevision = 9;
+  await check("stored", 9);
+  canonicalRevision = undefined;
+  await check("stored", 7);
+});
+
 test("desktop Stream history refreshes only its current Thread and exposes a failed refresh", async () => {
   const refreshes = [];
   let unavailable = true;
