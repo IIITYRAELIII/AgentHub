@@ -15,7 +15,7 @@ const TRACE_MEASUREMENTS = [
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs",
   "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataDeltaReads", "titleMetadataRows",
-  "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "accountCatalogReadMs", "renderMs",
+  "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "factsPrepareMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
   "revisionCheckMs", "workspaceBatchCount", "workspaceReferenceCount",
@@ -112,7 +112,7 @@ export class WorkLogUsageSyncWorkerStore {
           ...Object.fromEntries(TRACE_MEASUREMENTS
             .filter((key) => Number.isFinite(source?.[key]) && source[key] >= 0)
             .map((key) => [key, source[key]])),
-          ...Object.fromEntries(["conflict", "projectionDeferred", "projectionReused", "renderSkipped", "accountingBulkRead"]
+          ...Object.fromEntries(["conflict", "projectionDeferred", "projectionReused", "renderSkipped", "accountingBulkRead", "factsSourceRead"]
             .filter((key) => typeof value?.[key] === "boolean")
             .map((key) => [key, value[key]])),
         },

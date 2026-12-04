@@ -389,10 +389,16 @@ export class WorkLogUsageSyncStore {
     }
   }
 
-  #readAll(database) {
-    return database.prepare(`
-      SELECT * FROM usage_sync_events ORDER BY completed_ms, device_id, event_id
-    `).all().map(rowToEvent).filter(Boolean);
+  #readAll(database, excludedDeviceId = "") {
+    const rows = excludedDeviceId
+      ? database.prepare(`
+          SELECT * FROM usage_sync_events WHERE device_id < ? OR device_id > ?
+          ORDER BY completed_ms, device_id, event_id
+        `).all(excludedDeviceId, excludedDeviceId)
+      : database.prepare(`
+          SELECT * FROM usage_sync_events ORDER BY completed_ms, device_id, event_id
+        `).all();
+    return rows.map(rowToEvent).filter(Boolean);
   }
 
   #readAuthObservations(database) {
@@ -756,29 +762,34 @@ export class WorkLogUsageSyncStore {
     });
   }
 
-  projectionFacts() {
+  #projectionFactsRevision(database) {
+    return String(database.prepare("SELECT value FROM usage_sync_meta WHERE key = 'facts_revision'")
+      .get()?.value ?? "");
+  }
+
+  projectionFacts({ excludedDeviceId = "" } = {}) {
+    const excluded = String(excludedDeviceId ?? "").trim();
     return this.#enqueue((database) => {
       database.exec("BEGIN");
       try {
-        const revision = String(database.prepare(`
-          SELECT value FROM usage_sync_meta WHERE key = 'facts_revision'
-        `).get()?.value ?? "");
+        const revision = this.#projectionFactsRevision(database);
         const generation = this.#localStoreGeneration(database);
         if (revision && this.#projectionFactsCache?.revision === revision
-          && this.#projectionFactsCache?.generation === generation) {
+          && this.#projectionFactsCache?.generation === generation
+          && this.#projectionFactsCache.excluded === excluded) {
           database.exec("COMMIT");
           return { facts: this.#projectionFactsCache.facts, sourceRead: false,
             cacheBytes: this.#projectionFactsCache.cacheBytes, cacheRetained: true, revision, generation };
         }
         const facts = [
-          ...this.#readAll(database),
+          ...this.#readAll(database, excluded),
           ...this.#readAuthObservations(database),
           ...this.#readLimitObservations(database),
         ];
         const cacheBytes = Buffer.byteLength(JSON.stringify(facts));
         const cacheRetained = cacheBytes <= PROJECTION_FACT_CACHE_BYTE_LIMIT;
         database.exec("COMMIT");
-        this.#projectionFactsCache = cacheRetained ? { revision, generation, facts, cacheBytes } : null;
+        this.#projectionFactsCache = cacheRetained ? { revision, generation, excluded, facts, cacheBytes } : null;
         return { facts, sourceRead: true, cacheBytes, cacheRetained, revision, generation };
       } catch (error) {
         if (database.isTransaction) database.exec("ROLLBACK");
@@ -869,9 +880,33 @@ export class WorkLogUsageSyncStore {
       throw new Error("local usage turn fact identity is required");
     }
     return this.#enqueue((database) => {
-      const result = this.#upsert(database, [event], { authoritativeLocal: true });
+      const cache = this.#projectionFactsCache;
+      const result = cache?.excluded === event.deviceId
+        ? this.#upsertExcludedLocalTurnFact(database, event, cache)
+        : this.#upsert(database, [event], { authoritativeLocal: true });
       return { ensured: true, added: result.added, updated: result.updated, file: this.#databaseFile };
     });
+  }
+
+  #upsertExcludedLocalTurnFact(database, event, cache) {
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      // Other connections still use the global trigger revision. Advance the
+      // cached receipt only across this writer's own excluded change.
+      const oldDevice = database.prepare("SELECT device_id FROM usage_sync_events WHERE event_id = ?")
+        .get(event.eventId)?.device_id;
+      const retain = (oldDevice === undefined || oldDevice === event.deviceId)
+        && cache.revision === this.#projectionFactsRevision(database)
+        && cache.generation === this.#localStoreGeneration(database);
+      const result = this.#upsert(database, [event], { transaction: false, authoritativeLocal: true });
+      const revision = retain ? this.#projectionFactsRevision(database) : null;
+      database.exec("COMMIT");
+      this.#projectionFactsCache = revision ? { ...cache, revision } : null;
+      return result;
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   reconcileSnapshot(remoteSnapshot) {
