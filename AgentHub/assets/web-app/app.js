@@ -7667,6 +7667,8 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
   const value = markdownLinkValue(raw);
   const taskReferenceLink = TaskReferences.link(value);
   if (taskReferenceLink) return taskReferenceLink;
+  const streamLink = navigationTabs.chatStreamLink(value, window.location.href);
+  if (streamLink) return { href: streamLink, streamLink: true };
   const imageLink = projectedImageLink(value, fileContext.attachments);
   if (imageLink) return imageLink;
   if (/^https?:\/\//iu.test(value)) {
@@ -7723,10 +7725,11 @@ function appendMarkdownLinkToken(target, token, resolveLink) {
     target.append(document.createTextNode(token));
     return;
   }
+  const sameTab = targetLink.taskId || targetLink.streamLink;
   const link = el("a", {
     href: targetLink.href,
-    target: targetLink.taskId ? null : "_blank",
-    rel: targetLink.taskId ? null : "noopener noreferrer",
+    target: sameTab ? null : "_blank",
+    rel: sameTab ? null : "noopener noreferrer",
     text: parts[1],
     title: title?.[2].replace(/\\(["\\])/gu, "$1") || null,
   });
