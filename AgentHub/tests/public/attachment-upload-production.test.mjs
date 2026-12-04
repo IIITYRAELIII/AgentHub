@@ -11,13 +11,13 @@ async function attach(page, size = 2 * 1024 * 1024 + 7) {
 }
 async function persisted(page) { return page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), draftKey); }
 
-async function openLiveQueueFixture(page, { steerAccepted } = {}) {
+async function openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot = false } = {}) {
   const current = snapshot();
   Object.assign(current.tasks[0], { running: true, run: {
     turnId: "running-turn", operationKind: "user-turn", projectionState: "active",
   } });
   await openFixture(page, { fixtureSnapshot: current });
-  await page.evaluate((steerAccepted) => {
+  await page.evaluate(({ steerAccepted, holdSteerSnapshot }) => {
     const bridge = window.__agentHubVscode;
     const post = bridge.postMessage;
     const respond = (message, result, error) => queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", {
@@ -32,7 +32,7 @@ async function openLiveQueueFixture(page, { steerAccepted } = {}) {
         return;
       }
       if (message.action === "snapshot") {
-        if (steerReplied) respond(message, null, "Fixture snapshot read failed");
+        if (steerReplied && !holdSteerSnapshot) respond(message, null, "Fixture snapshot read failed");
         return;
       }
       if (message.action === "deferred-input") {
@@ -63,7 +63,7 @@ async function openLiveQueueFixture(page, { steerAccepted } = {}) {
         provider, threadId, streamId, clientUserMessageId, id,
         queueAdmission: { id, createdAt: new Date().toISOString(), queueOrder: 17 } });
     };
-  }, steerAccepted);
+  }, { steerAccepted, holdSteerSnapshot });
   await page.locator("[data-composer-input]").fill("Queue this before any refresh");
   await page.locator("[data-composer]").evaluate(form => form.requestSubmit());
   await page.waitForFunction(() => window.__queueControlCalls.length === 1);
@@ -91,18 +91,21 @@ test("an exact queue admission enables its controls before the next snapshot", {
 });
 
 for (const steerAccepted of [true, false]) {
-  test(`exact queue admission stays ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} when snapshot fails`, { timeout: 20_000 }, async () => {
+  test(`exact queue admission is ${steerAccepted ? "retired after steer ACK" : "queued after steer refusal"} while snapshot is held`, { timeout: 20_000 }, async () => {
     const browser = await launchBrowser();
     try {
       const page = await browser.newPage();
-      const row = await openLiveQueueFixture(page, { steerAccepted });
+      const row = await openLiveQueueFixture(page, { steerAccepted, holdSteerSnapshot: true });
       await row.locator("[data-action='queue-steer']").click();
       await page.waitForFunction(() => window.__queueControlCalls.length === 2);
       assert.equal(await page.locator(".queue-item").count(), 0);
       await page.evaluate(() => window.__replyToSteer());
-      await page.waitForFunction(() => window.__toastHistory.some(message => message.includes("Fixture snapshot read failed")));
+      const expected = steerAccepted ? "Сообщение добавлено в текущий ход" : "Fixture steer refused";
+      await page.waitForFunction(expected => window.__toastHistory.some(message => message.includes(expected)),
+        expected, { timeout: 2_500 });
       assert.equal(await page.locator(".queue-item").count(), steerAccepted ? 0 : 1);
       if (!steerAccepted) assert.equal(await row.locator("[data-action='queue-steer']").isEnabled(), true);
+      assert.equal(await page.evaluate(() => window.__queueControlCalls.length), 2);
     } finally {
       await browser.close();
     }

@@ -6283,15 +6283,22 @@ agentHub.on("queue:remove", ({ id, taskId: taskIdValue, clientTraceId = commandT
     queueActionsInFlight.delete(key);
   }
 }));
-async function runQueueAction(id, taskIdValue, clientTraceId, operation) {
+async function runQueueAction(id, taskIdValue, clientTraceId, operation, { settleBeforeReadback = false } = {}) {
   const key = String(id ?? "").trim();
   if (!key || queueActionsInFlight.has(key) || acknowledgedQueueRemovals.has(key)) return null;
   queueActionsInFlight.add(key);
+  let settled = false;
   try {
-    return await operation();
+    const result = await operation();
+    settled = settleBeforeReadback;
+    return result;
+  } catch (error) {
+    settled = settleBeforeReadback && messageSendDefinitelyRejected(error);
+    throw error;
   } finally {
     try {
-      applySnapshot(await control("snapshot", { clientTraceId }));
+      if (settled) void refresh();
+      else applySnapshot(await control("snapshot", { clientTraceId }));
     } finally {
       queueActionsInFlight.delete(key);
       optimisticQueueSteerIds.delete(key);
@@ -6318,6 +6325,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
       itemId: clientUserMessageId,
       turnUserSlot: "steer",
       ...deliveryPatch("steering"),
+      delivery: "Добавляется в ход…",
     });
   }
   renderTaskQueue(taskIdValue);
@@ -6355,7 +6363,7 @@ agentHub.on("queue:steer", ({ id, taskId: taskIdValue, clientTraceId = commandTr
   }
   renderTaskQueue(taskIdValue);
   agentHub.toast(result.message ?? "Сообщение добавлено в текущий ход");
-})));
+}, { settleBeforeReadback: true })));
 async function composerAttachmentFromQueue(attachment, clientTraceId) {
   const { blob, name, type } = await attachmentBlob(attachment, clientTraceId);
   return {

@@ -42,6 +42,10 @@ between stages. Verify that the original input is neither lost nor replayed.
 Preserve the chosen delivery mode and resolve the current turn at dispatch.
 Check a paused FIFO head, a steer behind a queued next turn, and a target change.
 Retain the original request ID when the new target is unavailable.
+On an exact queue-steer acceptance or definite refusal, update the original
+card immediately and reconcile the rest through the existing snapshot owner.
+Keep the ambiguous-result path fenced and test both settled outcomes with
+snapshot held. A pending attempt must not look like provider acceptance.
 
 ### R07. Message identity or origin disappears
 Carry client, submission and provider item IDs through parsing, storage and
