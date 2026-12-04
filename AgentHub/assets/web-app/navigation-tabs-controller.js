@@ -80,24 +80,41 @@
     return { provider, taskThreadId, turnThreadId, turnId, ...(itemId ? { role, itemId } : {}) };
   }
 
-  function chatTurnLink(href, base) {
+  function hubChatLinkHash(href, base) {
     const input = String(href ?? "");
-    if (input.startsWith("#/")) return parseChatTurnRoute(input);
-    if (!input.startsWith("/#/") && !/^https?:\/\//iu.test(input)) return null;
+    if (input.startsWith("#/")) return input;
+    if (!input.startsWith("/#/") && !/^https?:\/\//iu.test(input)) return "";
     try {
       const current = new URL(base);
       const url = new URL(input, current);
       const localHub = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
         && url.protocol === "http:" && url.port === "8787";
       if ((url.origin !== current.origin && !localHub)
-        || url.username || url.password || url.pathname !== "/" || url.search) return null;
-      return parseChatTurnRoute(url.hash);
+        || url.username || url.password || url.pathname !== "/" || url.search) return "";
+      return url.hash;
     } catch {
-      return null;
+      return "";
     }
   }
 
+  function chatStreamLink(href, base) {
+    const hash = hubChatLinkHash(href, base);
+    const match = /^#\/chat\/stream\/([^/]+)$/u.exec(hash);
+    if (!match) return "";
+    try {
+      const streamId = decodeURIComponent(match[1]);
+      return /^[^\u0000-\u001f]+$/u.test(streamId) ? resolvedChatRoute(null, { streamId }).hash : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function chatTurnLink(href, base) {
+    return parseChatTurnRoute(hubChatLinkHash(href, base));
+  }
+
   window.AgentHubNavigationTabs = Object.freeze({
+    chatStreamLink,
     chatTurnLink,
     chatTurnRoute,
     parseChatTurnRoute,
