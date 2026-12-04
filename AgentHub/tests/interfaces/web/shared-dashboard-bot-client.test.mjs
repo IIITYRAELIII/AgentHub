@@ -84,13 +84,19 @@ test("DashBot resumes three images from the same command and acknowledges intake
   const bodies = ids.map((_, i) => Buffer.concat([signature, Buffer.alloc((18 + i) * 16 * 1024, i + 1)]));
   const transports = ids.map((id, i) => attachmentChunkTransport(bodies[i], { id, name: `image-${i}.png`, contentType: "image/png" }));
   const store = new TaskBoardStore({ databaseFile: path.join(directory, "journal.sqlite") });
-  const workspaceCatalog = { hierarchy: () => [] };
+  const workspace = { id: "numbered-workspace", name: "Numbered Workspace", settings: { taskPrefix: "QA" } };
+  const workspaceCatalog = {
+    hierarchy: () => [workspace],
+    workspace: id => id === workspace.id ? workspace : null,
+  };
   const triage = Promise.withResolvers();
   const classifyCalls = [];
   const taskBoard = new TaskBoardService({ store, workspaceCatalog, classify: async input => {
     classifyCalls.push(input.commandId);
+    assert.deepEqual(input.workspaces, [{ id: workspace.id, name: workspace.name }]);
     await triage.promise;
-    return { title: "Синтетическая пачка", correctedText: "Синтетическая пачка", category: "task" };
+    return { title: "Синтетическая пачка", correctedText: "Синтетическая пачка", category: "task",
+      workspaceId: workspace.id, confidence: 1 };
   } });
   const controller = new DesktopTaskBoardController({
     taskBoard, workspaceCatalog, taskLauncher: {}, snapshot: () => ({}),
@@ -144,15 +150,17 @@ test("DashBot resumes three images from the same command and acknowledges intake
     firstAttemptMs = performance.now() - started;
     assert.equal(store.list().length, 0);
     assert.equal(results.length, 0);
+    const alreadyNumbered = await taskBoard.create({ text: "Existing Task", workspaceId: workspace.id });
+    assert.equal(alreadyNumbered.taskNumber, "QA-1");
     await assert.rejects(client.poll(), /HTTP 503/u);
     const bytesBeforeRetry = bytes;
     assert.equal(await client.poll(), 1);
-    const [task] = store.list();
+    const task = store.list().find(candidate => candidate.id !== alreadyNumbered.id);
     context.diagnostic(JSON.stringify({ commandId: command.id, polls, chunkRequests: chunkPulls.length, bytes,
       batchBytes: bodies.reduce((total, body) => total + body.length, 0), firstAttemptMs: Math.round(firstAttemptMs),
       totalMs: Math.round(performance.now() - started) }));
     assert.equal(bytes, bytesBeforeRetry, "a late ACK does not download the three verified images again");
-    assert.equal(store.list().length, 1);
+    assert.equal(store.list().length, 2);
     assert.deepEqual(results.map(result => [result.id, result.ok, result.result.taskId]), [
       [command.id, true, task.id], [command.id, true, task.id],
     ]);
@@ -162,10 +170,24 @@ test("DashBot resumes three images from the same command and acknowledges intake
     assert.equal(bytes, bodies.reduce((total, body) => total + body.length, 0));
     assert.deepEqual(await Promise.all(store.task(task.id).sourceDetails.attachments.map(file => readFile(file))), bodies);
     assert.ok(traces.some(span => span.commandId === command.id && span.stage === "dashboard-result" && span.outcome === "succeeded"));
+    assert.equal(task.bucket, "backlog");
+    assert.equal(task.taskNumber, "");
     assert.notEqual(taskBoard.task(task.id).triageStatus, "completed");
     triage.resolve();
     await taskBoard.waitForTriage();
+    const placed = taskBoard.task(task.id);
+    assert.equal(placed.bucket, "workspace");
+    assert.equal(placed.workspaceId, workspace.id);
+    assert.equal(placed.taskNumber, "QA-2");
+
+    assert.equal(await client.poll(), 1);
+    await taskBoard.waitForTriage();
+    assert.equal(results.at(-1).result.taskId, task.id);
+    assert.equal(store.list().length, 2);
     assert.deepEqual(classifyCalls, [command.id]);
+    assert.equal(taskBoard.task(task.id).taskNumber, "QA-2");
+    assert.equal(taskBoard.task(alreadyNumbered.id).taskNumber, "QA-1");
+    assert.equal((await taskBoard.create({ text: "Next Task", workspaceId: workspace.id })).taskNumber, "QA-3");
   } finally {
     triage.resolve();
     await taskBoard.waitForTriage();

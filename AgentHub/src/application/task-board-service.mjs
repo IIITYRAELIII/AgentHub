@@ -639,7 +639,9 @@ export class TaskBoardService {
         ...(task.sourceDetails?.dashboardCommandId ? { commandId: task.sourceDetails.dashboardCommandId } : {}),
       });
       const confidence = Math.max(0, Math.min(1, Number(result?.confidence) || 0));
-      const suggestedWorkspace = workspaces.find((workspace) => workspace.id === result?.workspaceId) ?? null;
+      const suggestedWorkspace = workspaces.some((workspace) => workspace.id === result?.workspaceId)
+        ? this.workspaceCatalog.workspace(result.workspaceId)
+        : null;
       const wantsNotes = result?.category === "note";
       const autoPlace = confidence >= this.autoPlaceConfidence && (wantsNotes || suggestedWorkspace);
       await this.store.applyTriage(id, {
