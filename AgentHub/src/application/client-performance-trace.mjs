@@ -22,6 +22,13 @@ const READ_FLAGS = new Set(["viewport", "tabReady", "cardReady", "tabPresent", "
 const RAIL_FLAGS = new Set(["snapshotRunning", "snapshotUnknown", "snapshotUnread", "running",
   "preparing", "activityUnknown", "unread", "openQuestion", "compacting"]);
 const READ_HTTP_DURATIONS = new Set(["sessionWaitMs", "fetchToRequestMs", "requestToHeadersMs"]);
+const CITATION_TRACE_COUNTS = {
+  "terminal-live-final-received": ["citationReferenceCount"],
+  "terminal-citation-received": ["citationCount", "citationReferenceCount", "citationSameTurnSourceCount"],
+  "history-retrieved": ["citationReferenceCount", "citationSameTurnSourceCount", "historyCitationReferenceCount"],
+  "terminal-citation-paint": ["citationCount", "citationFallbackCount"],
+  "history-terminal-paint": ["citationCount", "citationFallbackCount", "historyCitationReferenceCount"],
+};
 
 // Client diagnostics are measurements, never command or lifecycle authority.
 // Accept only content-free fields; no arbitrary metadata, error text or URLs.
@@ -47,6 +54,7 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
     }
     const metadata = {};
     const action = String(event.metadata?.action ?? "");
+    const citationCounts = Object.hasOwn(CITATION_TRACE_COUNTS, action) ? CITATION_TRACE_COUNTS[action] : null;
     for (const [key, value] of Object.entries(event.metadata ?? {})) {
       if (LABELS.has(key) && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;
       if (IDENTIFIERS.has(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
@@ -68,10 +76,10 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (["terminal-citation-received", "terminal-citation-paint", "history-terminal-paint"].includes(action)) {
         if (key === "source" && ["live-final", "snapshot-final"].includes(value)) metadata[key] = value;
         if (key === "textRendered" && typeof value === "boolean") metadata[key] = value;
-        if (key === "citationCount" && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
-        if (action === "history-terminal-paint" && key === "historyCitationReferenceCount"
-          && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
       }
+      if (citationCounts?.includes(key)
+        && Number.isSafeInteger(value) && value >= 0 && value <= 1_000) metadata[key] = value;
+      if (citationCounts && key === "citationItemId" && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "startedAtMs" && Number.isSafeInteger(value)
         && value >= now - 86_400_000 && value <= at) metadata[key] = value;
       if (key === "statusCode" && Number.isInteger(value) && value >= 0 && value <= 599) metadata[key] = value;

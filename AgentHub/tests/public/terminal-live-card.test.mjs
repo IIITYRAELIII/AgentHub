@@ -370,12 +370,40 @@ test("snapshot final paints the exact citation before history and keeps it after
       [user.clientUserMessageId, "succeeded", "terminal-citation-received"],
       [user.clientUserMessageId, "succeeded", "terminal-citation-paint"],
     ]);
+    assert.equal(spans[0].metadata.citationReferenceCount, 1);
     assert.equal(spans[1].metadata.citationCount, 1);
+    assert.equal(spans[1].metadata.citationFallbackCount, 0);
     console.log("snapshot citation trace", JSON.stringify(spans));
     const thinSnapshot = structuredClone(complete);
     thinSnapshot.version = "body-only-snapshot";
     delete thinSnapshot.tasks[0].lastAnswerReferences;
     await applyFixtureSnapshot(page, thinSnapshot);
+    await check();
+    const clearSnapshot = structuredClone(complete);
+    clearSnapshot.version = "explicitly-cleared-snapshot";
+    clearSnapshot.tasks[0].lastAnswerReferences = [];
+    await applyFixtureSnapshot(page, clearSnapshot);
+    await page.locator("[data-chat-log] button[data-response-citation-target]").waitFor({ state: "detached" });
+    const clearedReceipt = await page.waitForFunction(async () => {
+      await window.AgentHubCommandTrace.flush();
+      return window.__citationSpans.find(event => event.metadata?.action === "terminal-citation-received"
+        && event.metadata.source === "snapshot-final" && event.metadata.citationReferenceCount === 0);
+    });
+    assert.equal((await clearedReceipt.jsonValue()).commandId, user.clientUserMessageId);
+    const omittedAfterClear = structuredClone(thinSnapshot);
+    omittedAfterClear.version = "omitted-after-snapshot-clear";
+    delete omittedAfterClear.tasks[0].lastAnswerClientUserMessageId;
+    await applyFixtureSnapshot(page, omittedAfterClear);
+    await page.waitForFunction(async () => {
+      await window.AgentHubCommandTrace.flush();
+      const receipts = window.__citationSpans.filter(event => event.metadata?.action === "terminal-citation-received"
+        && event.metadata.source === "snapshot-final");
+      const clear = receipts.findIndex(event => event.metadata.citationReferenceCount === 0);
+      return clear >= 0 && receipts.slice(clear + 1).some(event =>
+        event.commandId === receipts[clear].commandId && !Object.hasOwn(event.metadata, "citationReferenceCount"));
+    });
+    const restoredSnapshot = { ...complete, version: "restored-snapshot-citation" };
+    await applyFixtureSnapshot(page, restoredSnapshot);
     await check();
     const thinHistory = structuredClone(durable);
     thinHistory.version = "body-only-history";

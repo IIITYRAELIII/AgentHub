@@ -185,6 +185,18 @@ final and a browser frame with working cards are separate observations.
   of references and rendered cards. A saved final alone does not establish
   what the missing intermediate browser frame contained. Retain the proven
   failure and its negative control separately from a suspected live cause.
+  When a turn contains a steer, the first descendant message body can belong
+  to the nested user message. Measure the final article's own body. Test the
+  same final with and without its exact steer packet: the incoming reference
+  count stays constant while the source and interactive card counts change.
+- **Evidence after reporter failure.** A positive citation count, an explicit
+  zero and a later omitted count are distinct observations. After a failed
+  report, preserve all observations for a known cited final in the existing
+  bounded retry queue, keyed by original command, provider, Thread, turn, item
+  and terminal revision. Ordinary uncited history stays outside this retry.
+  Fail the reporter and reload after the sequence, including a positive
+  report sent in an earlier batch. Verify that zero and omission survive, and
+  that another item and a new revision do not inherit retention.
 
 Extend this entry when a citation fix exposes another verified mechanism.
 Record the boundary, the failing sequence and a regression check that
