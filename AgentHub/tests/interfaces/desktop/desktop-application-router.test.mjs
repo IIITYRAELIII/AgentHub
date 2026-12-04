@@ -105,6 +105,20 @@ test("installer cutover and refusal wake can only reach their owner through Desk
   assert.deepEqual(calls, [["claim", "original-installer"], ["wake", "original-installer"]]);
 });
 
+test("runtime health only returns the wait scope on an explicit authenticated Desktop IPC request", async () => {
+  const control = router([], { overrides: {
+    runtimeHealth: ({ includeInstallerWaitScope }) => includeInstallerWaitScope ? { localBranchWaitDataDir: "private" } : {},
+  } });
+  for (const source of ["local-mini-app", "local-vscode-webview", "trusted-device", "telegram", undefined]) {
+    const reply = await control.handleDesktopControl({ action: "runtime-health",
+      params: { includeInstallerWaitScope: true, source: "desktop-control" }, context: { source } });
+    assert.deepEqual(reply, {});
+  }
+  const ipc = params => control.handleDesktopControl({ action: "runtime-health", params, context: { source: "desktop-control" } });
+  assert.deepEqual(await ipc({}), {});
+  assert.deepEqual(await ipc({ includeInstallerWaitScope: true }), { localBranchWaitDataDir: "private" });
+});
+
 test("manual lock inventory and Task actions require authenticated Desktop IPC", async () => {
   const calls = [];
   const control = router([], { overrides: {

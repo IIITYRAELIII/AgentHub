@@ -192,4 +192,14 @@ branchList.addEventListener("change", render);
 void refresh();
 void loadBranches();
 setInterval(refresh, 2500);
-if (parentOrigin) window.parent.postMessage("agent-hub-panel-ready", parentOrigin);
+if (parentOrigin) {
+  let lastHeight = 0;
+  const observer = new ResizeObserver(() => {
+    const height = Math.ceil(document.body.getBoundingClientRect().height);
+    if (!height || height === lastHeight) return;
+    lastHeight = height;
+    window.parent.postMessage({ type: "agent-hub-panel-height", height }, parentOrigin);
+  });
+  observer.observe(document.body);
+  window.parent.postMessage("agent-hub-panel-ready", parentOrigin);
+}

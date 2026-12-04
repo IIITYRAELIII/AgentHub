@@ -13,6 +13,7 @@ import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { installPreparedRuntime } from "./runtime-manager.mjs";
 import { listLocalBranches, prepareLocalBranch } from "./local-window-branches.mjs";
 import { LocalWindowBranchWait } from "./local-window-branch-wait.mjs";
+import { LocalWindowWaitRefusal } from "./local-window-branch-wait-observation.mjs";
 
 const execute = promisify(execFile);
 const idPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -200,7 +201,7 @@ export class LocalWindowControl {
         await writeTextAtomic(path.join(this.directory, "current.json"), JSON.stringify(original));
         this.trace?.recordBestEffort({ commandId: id, transport: "native-local-window",
           stage: "local-window-" + phase, outcome: phase === "failed" ? "failed" : phase === "unknown" ? "unknown" : "succeeded",
-          monotonicDurationMs: performance.now() - started });
+          monotonicDurationMs: performance.now() - started, metadata: fields.waitRefusal });
         onProgress({ operation: original });
       };
       let possibleLaunch = false;
@@ -228,7 +229,8 @@ export class LocalWindowControl {
           fresh = await this.observe();
           if (fresh.state !== "ready" || fresh.release !== before.release || fresh.pid !== before.pid
               || fresh.instanceToken !== before.instanceToken) {
-            throw new Error("Исходный экземпляр Hub изменился после ожидания ходов");
+            throw new LocalWindowWaitRefusal("before-retirement", "runtime-changed",
+              "Исходный экземпляр Hub изменился после ожидания ходов");
           }
         }
         if (fresh.pid || action === "stop-now" || waitsForTurns) {
@@ -267,9 +269,11 @@ export class LocalWindowControl {
         const refusal = possibleLaunch && await this.confirmedLaunchRefusal(original);
         const retirementPending = original.phase === "stopping"
           && ((waiting && retirementInvoked) || await readJson(path.join(this.directory, id + ".retire")).catch(() => true));
-        if (waiting && !retirementPending) await this.branchWait.settle(id, false);
+        const waitRefusal = error instanceof LocalWindowWaitRefusal ? error.diagnostic : undefined;
+        if (waiting && !retirementPending) await this.branchWait.settle(id, false, waitRefusal);
         await update((possibleLaunch && !refusal) || retirementPending ? "unknown" : "failed",
-          { error: refusal || error.message, ...(retirementPending ? { retirementPending: true } : {}) });
+          { error: refusal || error.message, ...(waitRefusal ? { waitRefusal } : {}),
+            ...(retirementPending ? { retirementPending: true } : {}) });
         return { ...await this.observe().catch(() => ({ state: "unknown" })), operation: original };
       }
     });

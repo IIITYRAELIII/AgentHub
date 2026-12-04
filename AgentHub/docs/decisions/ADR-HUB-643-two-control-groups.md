@@ -15,3 +15,7 @@ This supersedes the browser lock inventory in ADR-HUB-599. The existing
 authenticated lock API, exact owner checks and receipt readback remain
 available to local maintenance clients. The browser page no longer loads
 the lock inventory or renders its controls.
+The two columns stretch to the height of the taller group. A signed embedded
+panel reports its body height to the authorized parent when its content
+resizes. The parent accepts a height only from its panel iframe and exact
+loopback origin. Standalone and narrow layouts keep native page scrolling.
