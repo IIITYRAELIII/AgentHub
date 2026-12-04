@@ -1,6 +1,90 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { launchBrowser, openFixture, setSelectedTask } from "./composer-production.fixture.mjs";
+
+for (const surface of ["vscode", "web"]) {
+  test(`hiding the right panel gives its full width to chat on ${surface}`, async t => {
+    const browser = await launchBrowser();
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub:side-panel-widths:v1",
+      JSON.stringify({ task: 238, activity: 362 })));
+    const errors = await openFixture(page, { surface, localWeb: true, followSelection: true });
+    const rail = page.locator("[data-activity-rail]");
+    const html = page.locator("html");
+    const settings = page.locator("[data-settings-panel]");
+    const open = async () => {
+      await page.locator('[data-panel-open="settings"]:visible').first().click();
+      const summary = settings.getByText("Правая панель", { exact: true });
+      if (!await summary.evaluate(el => el.parentElement.open)) await summary.click();
+    };
+    const close = () => settings.locator("[data-panel-close]").click();
+    const toggle = attribute => settings.locator(`label:has([${attribute}]) .switch-track`).click();
+    const visibility = () => toggle("data-activity-rail-visibility-toggle");
+    const geometry = () => page.locator("body > .workspace").evaluate(workspace => {
+      const { right, left } = workspace.getBoundingClientRect();
+      const { right: chatRight } = workspace.querySelector("[data-chat]").getBoundingClientRect();
+      const style = getComputedStyle(workspace);
+      const tracks = style.gridTemplateColumns.split(" ").map(parseFloat);
+      return { rightGap: right - chatRight, left, right, firstTrack: tracks[0], thirdTrack: tracks[2] ?? 0,
+        savedRailWidth: style.getPropertyValue("--activity-rail-width").trim() };
+    });
+    async function checkHidden() {
+      assert.equal(await rail.isVisible(), false);
+      const { rightGap, thirdTrack } = await geometry();
+      assert.ok(Math.abs(rightGap) < 1, `space still reserved after hiding the rail: ${rightGap}px`);
+      assert.equal(thirdTrack, 0);
+    }
+
+    await open();
+    await visibility();
+    assert.equal(await html.getAttribute("data-activity-tasks-auto-separate"), "");
+    await close();
+    await checkHidden();
+    await open();
+    await visibility();
+    await toggle("data-activity-task-separate-toggle");
+    assert.equal(await html.getAttribute("data-activity-tasks-auto-separate"), null);
+    const normal = await geometry();
+    assert.equal(normal.thirdTrack, 362);
+    await visibility();
+    await close();
+    await checkHidden();
+    const hidden = await geometry();
+    assert.deepEqual([hidden.left, hidden.right], [normal.left, normal.right]);
+    assert.equal(hidden.firstTrack, normal.firstTrack);
+
+    await open();
+    await visibility();
+    await toggle("data-activity-task-separate-toggle");
+    await toggle("data-activity-task-always-separate-toggle");
+    await close();
+    await page.waitForFunction(() => document.documentElement.dataset.activityColumnCount === "2");
+    await page.locator("[data-activity-task-toggle]").click();
+    await page.waitForFunction(() => document.documentElement.dataset.activityColumnCount === "1");
+    const separate = await geometry();
+    assert.ok(separate.thirdTrack > 0);
+    await open();
+    await visibility();
+    await close();
+    await checkHidden();
+    await setSelectedTask(page, "stream-b");
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await checkHidden();
+    await page.reload();
+    await checkHidden();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await open();
+    await visibility();
+    await close();
+    assert.equal(await rail.isVisible(), true);
+    const restored = await geometry();
+    assert.ok(restored.thirdTrack > 0);
+    assert.equal(restored.savedRailWidth, normal.savedRailWidth);
+    assert.deepEqual(errors, []);
+  });
+}
 import vm from "node:vm";
 
 async function layoutApi() {

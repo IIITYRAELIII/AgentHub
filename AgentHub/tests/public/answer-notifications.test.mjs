@@ -2,6 +2,42 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
+test("browser denial explains how to restore permission without requesting again", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    window.permissionRequests = 0;
+    window.Notification = class {
+      static permission = "default";
+      static async requestPermission() {
+        window.permissionRequests++;
+        if (window.permissionRequests === 2) this.permission = "denied";
+        return this.permission;
+      }
+    };
+  });
+  const errors = await openFixture(page, { surface: "web", localWeb: true });
+  await page.locator('[data-panel-open="settings"]:visible').first().click();
+  const section = page.locator("[data-notice-section]");
+  const allow = section.getByRole("button", { name: "Разрешить", exact: true });
+  const denied = section.getByText(/Заблокировано браузером/);
+  await allow.click();
+  assert.equal(await allow.isEnabled(), true);
+  await allow.click();
+  await denied.waitFor({ state: "visible" });
+  assert.match(await denied.innerText(), /разрешениях сайта.*включи уведомления/iu);
+  assert.equal(await allow.isVisible(), false);
+  assert.equal(await section.locator('[data-notice-switch="system"]').isChecked(), true);
+  await page.evaluate(() => {
+    Notification.permission = "granted";
+    window.dispatchEvent(new Event("focus"));
+  });
+  await denied.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.permissionRequests), 2);
+  assert.deepEqual(errors, []);
+});
+
 test("ready answers notify and play once in the current chat and in the background", async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
