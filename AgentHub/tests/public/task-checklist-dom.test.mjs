@@ -205,6 +205,8 @@ test("opening a release checklist builds only the Task chooser that is used", { 
   const activeMenu = page.locator(".themed-select-menu:not([hidden])");
   await assert.doesNotReject(() => activeMenu.locator('[data-value="candidate-599"]').waitFor());
   assert.equal(await page.locator(".task-checklist-link-select option").count(), 650);
+  await page.waitForFunction(() => document.activeElement?.dataset.value === "candidate-599"
+    && document.activeElement?.closest(".themed-select-menu:not([hidden])"));
   await page.keyboard.press("Enter");
   assert.deepEqual(await page.evaluate(() => {
     const { type, operation, itemId, linkedTaskId } = window.__boardActions.at(-1);
