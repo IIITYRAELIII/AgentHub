@@ -692,7 +692,9 @@ test("retained delta requires the exact Git tree and still detects removal throu
 test("retained delta discounts proven retired insertions but refuses a lost live edit in the same file", async t => {
   const f = await fixture(t);
   const check = (args, options) => runTaskGitCommand(args, { ...options, cwd: f.primary });
-  const file = "reviewed.txt";
+  const file = "nested/reviewed.txt";
+  const other = "unrelated.txt";
+  await mkdir(path.join(f.primary, "nested"));
   const pad = label => Array.from({ length: 10 }, (_, index) => `${label} ${index}\n`).join("");
   const first = pad("early");
   const second = pad("middle");
@@ -704,24 +706,29 @@ test("retained delta discounts proven retired insertions but refuses a lost live
     .replace("live anchor\n", "live anchor\nlive selection\n");
   const accepted = base.replace("base conflict", "accepted resolution")
     .replace("live anchor\n", "live anchor\nlive selection\n");
-  const makeTree = async value => {
+  const makeTree = async (value, unrelated = "original\n") => {
     await writeFile(path.join(f.primary, file), value);
     await check(["add", "--", file]);
+    if (unrelated === null) await check(["update-index", "--force-remove", "--", other]);
+    else {
+      const blob = await check(["hash-object", "-w", "--stdin"], { input: unrelated });
+      await check(["update-index", "--add", "--cacheinfo", `100644,${blob},${other}`]);
+    }
     return check(["write-tree"]);
   };
   const makeCommit = (tree, ...parents) => check(["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "commit-tree", tree, ...parents.flatMap(parent => ["-p", parent]), "-m", "Retained composition"]);
   const baseCommit = await makeCommit(await makeTree(base), await check(["rev-parse", "HEAD"]));
   const resultCommit = await makeCommit(await makeTree(selected), baseCommit);
-  const prefixTree = await makeTree(accepted);
+  const prefixTree = await makeTree(accepted, "modified\n");
   const prefixHead = await makeCommit(prefixTree, baseCommit, resultCommit);
   const changed = accepted.replace("neighbor\n", "new neighbor\n");
-  const candidateTree = await makeTree(changed);
-  const incoming = await makeCommit(await makeTree(base.replace("neighbor\n", "new neighbor\n")), baseCommit);
+  const candidateTree = await makeTree(changed, "modified\n");
+  const incoming = await makeCommit(await makeTree(base.replace("neighbor\n", "new neighbor\n"), null), baseCommit);
   const candidateHead = await makeCommit(candidateTree, prefixHead, incoming);
-  const lostTree = await makeTree(changed.replace("live selection\n", ""));
+  const lostTree = await makeTree(changed.replace("live selection\n", ""), "modified\n");
   const lostHead = await makeCommit(lostTree, prefixHead, incoming);
-  const replacedTree = await makeTree(changed.replace("accepted resolution", "replaced old resolution"));
+  const replacedTree = await makeTree(changed.replace("accepted resolution", "replaced old resolution"), "modified\n");
   const replacedHead = await makeCommit(replacedTree, prefixHead, incoming);
   const input = { git: check, tasks: [{ taskId: "retained", baseCommit, resultCommit }],
     contentBase: baseCommit, paths: [file] };
@@ -730,6 +737,28 @@ test("retained delta discounts proven retired insertions but refuses a lost live
     { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] });
   await assertRetainedReleasePathDelta({ ...input, head: prefixHead, tree: prefixTree, prefix });
   await assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree, prefix });
+  for (const [label, invalid] of [
+    ["conflict at path", (status, tree) => [status, tree, file, "", ""]],
+    ["conflict above path", (status, tree) => [status, tree, "nested", "", ""]],
+    ["conflict below path", (status, tree) => [status, tree, file + "/child", "", ""]],
+    ["truncated record", (status, tree) => [status, tree, other, ""]],
+    ["conflict without paths", (status, tree) => [status, tree, "", ""]],
+    ["clean status with conflict paths", (_, tree) => ["1", tree, other, "", ""]],
+    ["Git error", () => { throw Object.assign(new Error("Git unavailable"), { exitCode: 128 }); }],
+  ]) {
+    let injected;
+    const invalidReplay = async (args, options) => {
+      const output = await check(args, options);
+      if (args[0] !== "merge-tree" || !args.includes("-Xtheirs") || !args.includes("--stdin")) return output;
+      const [status, tree, conflict] = String(output).split("\0");
+      injected = { status, conflict };
+      return Buffer.from(invalid(status, tree).join("\0"));
+    };
+    await assert.rejects(assertRetainedReleasePathDelta({ ...input, git: invalidReplay,
+      head: candidateHead, tree: candidateTree, prefix }),
+    { code: "RELEASE_SELECTED_CONTENT_MISSING", missingPaths: [file] }, label);
+    assert.deepEqual(injected, { status: "0", conflict: other }, label);
+  }
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: candidateHead, tree: candidateTree,
     prefix: { ...prefix, tree: candidateTree } }), /Confirmed retained prefix tree changed/u);
   await assert.rejects(assertRetainedReleasePathDelta({ ...input, head: lostHead, tree: lostTree, prefix }),

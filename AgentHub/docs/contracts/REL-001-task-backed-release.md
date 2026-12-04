@@ -464,6 +464,10 @@ manifest. The owner checks the current canonical selection and reads current
 Git and Task authority before promotion and CAS. The confirmed tree proves the
 retained paths across disjoint appends. An overlap, historical metadata or an
 unconfirmed prefix invokes the applicable native content or history proof.
+The retained insertion proof reads both incoming replay sides once. It uses
+an entry only if both complete Git records show that the path, its ancestors
+and descendants are free of unresolved conflicts. A conflict at an unrelated
+path does not change this entry's proof.
 The ordinary confirmed path requires neither the primary working state nor the
 installed product. Exact upstream adoption and release publication keep their
 origin/publication checks. Legacy and multi-repository preparations still use

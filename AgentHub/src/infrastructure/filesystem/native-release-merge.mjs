@@ -918,11 +918,31 @@ async function retainsConfirmedPrefixLines(git, { prefixBlob, candidateBlob, inc
   return true;
 }
 
+async function retainedIncomingTrees(git, prefix, candidate) {
+  const [before, incoming, extra] = String(await git(["show", "-s", "--format=%P", candidate])).split(" ");
+  if (before !== prefix || ![before, incoming].every(oid => /^[a-f0-9]{40}$/u.test(oid ?? ""))
+      || extra !== undefined) return null;
+  const trees = [];
+  for (const side of ["-Xours", "-Xtheirs"]) {
+    // The stdin protocol reports clean/conflicted per record, including the
+    // terminating empty conflict list. A Git process error proves no path.
+    const raw = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", side, "--stdin"],
+      { input: `${before} ${incoming}\n`, rawOutput: true });
+    if (!raw || !Buffer.from(String(raw)).equals(Buffer.from(raw))) return null;
+    const [status, tree, ...conflicts] = String(raw).split("\0");
+    if (conflicts.pop() !== "" || conflicts.pop() !== "" || !/^[a-f0-9]{40}$/u.test(tree ?? "")
+        || status !== (conflicts.length ? "0" : "1")
+        || conflicts.some(file => file.split("/").some(part => !part || part === "." || part === ".."))) return null;
+    trees.push({ tree, conflicts });
+  }
+  return trees;
+}
+
 // The confirmed prefix can already carry a resolution that retired an old
 // insertion. Replaying a historical Task can try to add it back. Transport
 // only that insertion debt from the exact prefix and check that the new
 // replay adds nothing beyond it. Any unproved difference remains missing.
-async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) {
+async function retainedLegacyInsertions(git, { prefixReplay, replay, missing, readIncomingTrees }) {
   if (prefixReplay.replayBase !== replay.replayBase || prefixReplay.replayInput !== replay.replayInput) return missing;
   const paths = missing.filter(file => replay.conflicts.has(file) && !file.includes("\uFFFD"));
   if (!paths.length) return missing;
@@ -937,19 +957,17 @@ async function retainedLegacyInsertions(git, { prefixReplay, replay, missing }) 
   if (!oldReplay || !newReplay) return missing;
   const oldHead = prefixReplay.replayBefore;
   const newHead = replay.replayBefore;
-  const [before, incoming, extra] = String(await git(["show", "-s", "--format=%P", newHead])).split(" ");
-  if (before !== oldHead || !/^[a-f0-9]{40}$/u.test(incoming ?? "") || extra !== undefined) return missing;
-  const incomingTrees = [];
-  for (const side of ["-Xours", "-Xtheirs"]) {
-    const result = await maybe(git, ["merge-tree", "--write-tree", "--name-only", "-z", side, before, incoming]);
-    if (!/^[a-f0-9]{40}\0$/u.test(result ?? "")) return missing;
-    incomingTrees.push(result.slice(0, 40));
-  }
+  const incoming = await readIncomingTrees();
+  if (!incoming) return missing;
+  const incomingTrees = incoming.map(side => side.tree);
+  const incomingConflicts = incoming.flatMap(side => side.conflicts);
   const merge = (ours, base, theirs) => maybe(git, ["merge-file", "--object-id", ours, base, theirs]);
   const additionsOnly = async (before, after) => before !== after && /^[1-9][0-9]*\t0\t/u.test(
     String(await git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", before, after])));
   const proven = new Set();
   for (const file of paths) {
+    if (incomingConflicts.some(conflict => conflict === file || conflict.startsWith(file + "/")
+        || file.startsWith(conflict + "/"))) continue;
     const entries = [];
     for (const ref of [replay.replayBase, replay.replayInput, oldHead, newHead, oldReplay, newReplay, ...incomingTrees]) {
       entries.push(await metadataEntry(git, ref, file));
@@ -1068,6 +1086,7 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
       virtualReplay ? null : replayBase);
     return { task, replayBase, replayBefore, replayInput, projection };
   };
+  let incomingTrees;
   let index = -1;
   for await (const { task, replayBase, replayBefore, replayInput, projection, replayTree, conflicts, changedPaths } of
     selectedContentReplays(git, tasks, prepareReplay, { batched: retainedTasksContained, virtualReplay, tree, scopedPaths })) {
@@ -1116,7 +1135,8 @@ async function assertSelectedContent({ git, baseCommit, tasks, head, tree, resol
     if (missing.length && confirmedPrefix && missing.some(file => conflicts.has(file))) {
       await confirmedPrefix.verify();
       missing = await retainedLegacyInsertions(git, { prefixReplay: await prepareReplay(task, confirmedPrefix.head),
-        replay: { replayBase, replayBefore, replayInput, conflicts }, missing });
+        replay: { replayBase, replayBefore, replayInput, conflicts }, missing,
+        readIncomingTrees: () => incomingTrees ??= retainedIncomingTrees(git, confirmedPrefix.head, head) });
     }
     if (missing.length && retainedContent) missing = await retainedContent(task, missing);
     if (missing.length) throw failure(`Selected Task ${task.taskId} changes are missing from the candidate`,
