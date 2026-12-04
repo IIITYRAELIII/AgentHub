@@ -418,6 +418,35 @@ def original_status(operation_id: str, original) -> dict:
     return result
 
 
+def autonomous_cache(scratch, root, operation_id):
+    identity = str(root) + "\0" + operation_id
+    return scratch/("agenthub-autonomous-" + hashlib.sha256(identity.encode()).hexdigest()[:32])
+
+
+def retained_pre_admission_status(scratch, selection):
+    """Read the retained worker disposition only when there is no SQLite original."""
+    root = Path(selection["runtimeRoot"])
+    cache = autonomous_cache(scratch, root, selection["operationId"])
+    request_file = cache/"request.json"
+    try:
+        _plain_chain(cache)
+        request, request_hash = _read_record(request_file, with_digest=True)
+        if any(request.get(key) != value for key, value in selection.items()):
+            return None
+        result = _read_record(cache/"result.json")
+        if (result.get("operationId") == request["operationId"]
+                and result.get("status") == "failed"
+                and result.get("phase") == "installer-refused-before-admission"
+                and result.get("outcome") == "refused"
+                and result.get("effectsAdmitted") is False
+                and result.get("effectsReplayed") is False
+                and result.get("requestSha256") == request_hash):
+            return result
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def reconcile_incoming_owner(runtime: Path, original: dict, cache: Path, installer: Path) -> None:
     """Resume only incoming-owner admission, never old lifecycle dispatch."""
     if (original.get("status") not in {"requested", "blocked", "running"}
@@ -512,7 +541,7 @@ def ready_rollback_command(node, package, root, release_id):
             node_path(package),str(root)]
 
 
-def _read_record(path: Path, *, allow_null=False) -> dict | None:
+def _read_record(path: Path, *, allow_null=False, with_digest=False) -> dict | None | tuple:
     before = _plain(path)
     if before.st_size > MAX_METADATA_BYTES:
         raise ValueError("Oversized update preparation record")
@@ -523,7 +552,7 @@ def _read_record(path: Path, *, allow_null=False) -> dict | None:
     result = json.loads(body.decode("utf-8"))
     if not isinstance(result, dict) and not (allow_null and result is None):
         raise ValueError("Invalid update preparation record")
-    return result
+    return (result, hashlib.sha256(body).hexdigest()) if with_digest else result
 
 
 def _write_record(path: Path, value: dict | None):
@@ -2108,26 +2137,85 @@ def choose_install_mode(value, chooser=None):
     return selected[0]
 
 
+# Fingerprint the installed bootstrap, admission fence, and SQLite/queue
+# owners. The two verified bootstrap variants wire the same fence.
+LEGACY_WAIT_FENCE_FILES = {
+    "agent-hub-main.mjs": "169bcf0cc8e2220e02951a4530e6fd5c8b873292fff738a42232012c6cd1b109",
+    "agent-hub-server.mjs": "e7a05b8912b1753a181e11ea75e7efe65d6d958e3aa728113266a4a42bed5b54",
+    "src/application/deferred-input-store.mjs": "4e3c202f2b04bb495eced269967b92a73ae62e2d9f86a1b24898737c050be913",
+    "src/application/installer-cutover.mjs": "4506bd1482db603e7a5de9e087fc83ec953d25943400cd6f0120c62b7831f8cf",
+    "src/application/run-coordinator.mjs": "4f6cb9f8d9467561c65c4aaa7167b5e1d17475c19ccc275d9ad7dd48cf793259",
+    "src/composition/agent-hub-composition.mjs": (
+        "622a7ac3c0728f943243f07cdf226149920968270e77cec4cc719a45c30e3baa",
+        "e503b0f8a0df1846a3ae55ca6f42964a8f7d049ac1be68f573c18115ddaf0c05",
+    ),
+    "src/composition/desktop-shell-composition.mjs": "2c07e8e71385d6020f4bbef011f9f2252f0b8f0e2f02333b36a51b4fb04b5e09",
+    "src/composition/desktop-run-router-wiring-composition.mjs": "0007a0ff247d2d7ab3b0b63678ff5fc9f38788070585b745b42482d6016817c6",
+    "src/composition/execution-bootstrap-phase-composition.mjs": (
+        "7e33530963b18037d50e421e97a0044d81295ec732318470f692190263bde615",
+        "cea6b46823308ea51cca1ef0fc58e2ef6e46d3039fe5066216e972cb708fe2c2",
+    ),
+    "src/composition/interaction-shell-phase-composition.mjs": "e5b74c0a5b4fbfb88c90dff652f69e32352917417f4e6f93e28cf1ab5cca5865",
+    "src/domain/task-runs.mjs": "1bc4778a08c4dc7b8fa9864b7ff9ebcf34164714b00740924ae2a4f39d895f23",
+    "src/infrastructure/persistence/maintenance-operation-store.mjs": "566a47a422e01e1dc0db4c6d0a603b4def64821116a85060e6a335f017f0b8c9",
+    "src/infrastructure/persistence/runtime-state-store.mjs": "b7880dc659e19d3b644c4f39d773daf15ee1b9905e02f7d89b3bf00444a2e964",
+}
+
+
+def verified_legacy_wait_fence(release_root, manifest):
+    records = manifest.get("files")
+    if not isinstance(records, list):
+        return False
+    verified = set()
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("path"), str):
+            return False
+        relative = record["path"]
+        if relative not in LEGACY_WAIT_FENCE_FILES:
+            continue
+        approved = LEGACY_WAIT_FENCE_FILES[relative]
+        expected = record.get("sha256")
+        target = release_root/relative
+        if relative in verified or expected not in (approved if isinstance(approved, tuple) else (approved,)):
+            return False
+        _plain_chain(target.parent)
+        if _plain(target).st_size != record.get("bytes") or file_hash(target) != expected:
+            return False
+        verified.add(relative)
+    return verified == LEGACY_WAIT_FENCE_FILES.keys()
+
+
 def select_wait_admission_protocol(health, root, previous):
     state = health.get("installerCutover")
     if health.get("live") is True and health.get("ready") is True and "installerCutover" not in health:
         return None
-    if (health.get("live") is True and health.get("ready") is True
-            and isinstance(state, dict) and type(state.get("protocol")) is int and state["protocol"] == 1):
+    ready_protocol_one = (health.get("live") is True and health.get("ready") is True
+                          and isinstance(state, dict) and type(state.get("protocol")) is int and state["protocol"] == 1)
+    if ready_protocol_one:
         if type(state.get("waitAdmissionProtocol")) is int and state["waitAdmissionProtocol"] == 2:
             return 2
-        # Only the published predecessor verified to fence journal admission
-        # can use the omitted-field handshake. A malformed v2 is not v1.
+    release_root = root/"releases"/previous["releaseId"]
+    _plain_chain(release_root)
+    manifest_path = release_root/"runtime-manifest.json"
+    _plain(manifest_path)
+    raw_manifest = windows_filesystem_path(manifest_path).read_bytes()
+    if hashlib.sha256(raw_manifest).hexdigest() != previous["manifestSha256"]:
+        raise RuntimeError("Previous installation changed before wait admission")
+    manifest = json.loads(raw_manifest)
+    if ready_protocol_one:
+        # A malformed v2 response cannot opt in to the legacy handshake.
         if ("waitAdmissionProtocol" not in state and state.get("admissionClosed") is False
-                and "operationId" in state and state["operationId"] is None):
-            manifest = (root/"releases"/previous["releaseId"]/"runtime-manifest.json").read_bytes()
-            if hashlib.sha256(manifest).hexdigest() != previous["manifestSha256"]:
-                raise RuntimeError("Previous installation changed before wait admission")
-            source = json.loads(manifest)
-            if (source.get("releaseVersion") == "2.1.31+build.29931213"
-                    and source.get("publicationRevision") == "8bd28c9a278b9541faa8e339d59f34811aa17395"):
-                return 1
-    raise RuntimeError("This Hub cannot confirm wait-current mode; choose --mode force explicitly")
+                and all(key in state and state[key] is None for key in ("operationId", "revision", "mode"))
+                and all(type(state.get(key)) is int and state[key] >= 0 for key in ("activeCount", "unknownCount"))
+                and type(state.get("pendingAdmission")) is bool
+                and verified_legacy_wait_fence(release_root, manifest)):
+            return 1
+    version = manifest.get("releaseVersion") or manifest.get("version") or "unconfirmed"
+    protocol = state.get("protocol") if isinstance(state, dict) else None
+    if type(protocol) is not int:
+        protocol = "unconfirmed"
+    raise RuntimeError(f"This Hub cannot confirm wait-current mode (installed {version!s:.80}, "
+                       f"cutover protocol {protocol}); choose --mode force explicitly to interrupt active work")
 
 
 def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep, claim=None):
@@ -2655,7 +2743,8 @@ def continuation_cache(scratch, root, operation_id, installer_sha256):
 
 
 def autonomous_worker(request_file):
-    request = _read_record(request_file); cache = request_file.parent
+    request, request_hash = _read_record(request_file, with_digest=True)
+    cache = request_file.parent
     _, _, k = native_api()
     root = Path(request["runtimeRoot"]); _plain_chain(root)
     if _directory_identity(root) != request["runtimeIdentity"]: raise RuntimeError("Selected runtime root changed")
@@ -2665,6 +2754,7 @@ def autonomous_worker(request_file):
             raise RetirementScopeChanged("Selected runtime changed before retirement")
     lock = ExitStack()
     admitted = False; previous = None; install_started = False; descriptor = None
+    pre_admission = False
     waiting = False
     wait_admission_protocol = None
     legacy_create_unconfirmed = False
@@ -2738,6 +2828,7 @@ def autonomous_worker(request_file):
         old = read_update_original(root,request["operationId"])
         if old is not None and not (request.get("resume") or request.get("resumePartial")):
             stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
+        pre_admission = old is None and not (request.get("resume") or request.get("resumePartial"))
         stage("verifying-package")
         archive = Path(request["archive"]) if request.get("archive") else None
         checksum = request.get("sha256")
@@ -2761,6 +2852,7 @@ def autonomous_worker(request_file):
         _write_record(cache/"previous.json",previous)
         old = read_update_original(root,request["operationId"])
         if old is not None and not request.get("resumePartial") and not request.get("resume"):
+            pre_admission = False
             stage("existing-original-read-only"); _write_record(cache/"result.json",original_status(request["operationId"],old)); return
         stage("checking-package-before-stop")
         verified_package = owner("package-preflight",previous)
@@ -2782,20 +2874,26 @@ def autonomous_worker(request_file):
             if verified_package.get("previousCalendarVersion"):
                 force_reason = "calendar-runtime-predates-wait"
             else:
-                while True:
+                for attempt in range(2):
                     support = owner("wait-probe",dict(launchRoot=str(admission_root)))
+                    if not isinstance(support, dict):
+                        raise RuntimeError("Invalid waiting Hub health; no stop authorized")
                     if support.get("observation") != "timeout":
                         break
                     if ready_process_proof(root,previous,with_roots=True) != (previous_processes,(previous_launch_root,admission_root)):
                         raise RuntimeError("Waiting Hub changed during IPC timeout")
                     recheck_job_scope()
+                    if attempt:
+                        raise RuntimeError("Cannot confirm wait-current mode: the selected Hub health timed out; no stop authorized")
                     stop_trace(dict(stage="wait-ipc-retry",action="initial-probe"))
                     time.sleep(1)
-                wait_admission_protocol = select_wait_admission_protocol(support, root, previous)
                 wait_process = support.get("process")
-                if (not isinstance(wait_process, dict) or wait_process.get("pid") != previous_processes[1]["pid"]
-                        or wait_process.get("releaseId") != previous["releaseId"] or not wait_process.get("instanceId")):
+                if (not isinstance(wait_process, dict) or type(wait_process.get("pid")) is not int
+                        or wait_process["pid"] != previous_processes[1]["pid"]
+                        or wait_process.get("releaseId") != previous["releaseId"]
+                        or not isinstance(wait_process.get("instanceId"), str) or not wait_process["instanceId"].strip()):
                     raise RuntimeError("Waiting endpoint is not the selected native Hub")
+                wait_admission_protocol = select_wait_admission_protocol(support, root, previous)
                 if wait_admission_protocol is None:
                     force_reason = "authenticated-runtime-has-no-wait"
             if force_reason:
@@ -2817,7 +2915,7 @@ def autonomous_worker(request_file):
                        installerSha256=request["installerSha256"],workerPid=os.getpid(),
                        packageManifestSha256=file_hash(package/"package-manifest.json"),
                        storageScope=dict(cache=_directory_identity(cache),worker=worker_proof,
-                                         requestSha256=file_hash(request_file)))
+                                          requestSha256=request_hash))
         if admission_root != root:
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
         if wait_admission_protocol is not None:
@@ -2842,6 +2940,7 @@ def autonomous_worker(request_file):
             # The legacy runtime closes admission as soon as create commits.
             legacy_create_unconfirmed = wait_admission_protocol == 1
             waiting = legacy_create_unconfirmed
+            pre_admission = False  # A lost create reply is not a pre-admission refusal.
             op = owner("create",binding)
             if op["metadata"].get("autonomousInstaller") != binding: raise RuntimeError("Original installer binding differs")
             legacy_create_unconfirmed = False
@@ -3010,7 +3109,12 @@ def autonomous_worker(request_file):
                 owner("unknown",diagnostic)
                 wake_admission(previous_launch_root or root)
             except BaseException as checkpoint_error: stage("checkpoint-error "+str(checkpoint_error))
-        _write_record(cache/"failure.json",dict(code=type(error).__name__,diagnostic=str(error)[:1000],effectsAdmitted=admitted))
+        diagnostic = dict(code=type(error).__name__,diagnostic=str(error)[:1000],effectsAdmitted=admitted)
+        if pre_admission and isinstance(error, (OSError, ValueError, RuntimeError, subprocess.SubprocessError)):
+            _write_record(cache/"result.json", dict(operationId=request["operationId"],status="failed",
+                phase="installer-refused-before-admission",outcome="refused",effectsReplayed=False,
+                requestSha256=request_hash,**diagnostic))
+        _write_record(cache/"failure.json",diagnostic)
         raise
     finally:
         try:
@@ -3061,8 +3165,21 @@ def autonomous_main():
     if args.rollback or args.project_root: parser.error("Use --offline for rollback or initial project configuration")
     if os.name!="nt": raise RuntimeError("This installer requires Windows")
     root=args.runtime_root.resolve(strict=True); _plain_chain(root)
-    if args.update_status and args.operation_id:
-        print(json.dumps(original_status(args.operation_id,read_update_original(root,args.operation_id)))); return
+    if args.update_status:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.operation_id or ""):
+            parser.error("--update-status requires an exact operation ID")
+        original = read_update_original(root,args.operation_id)
+        result = original_status(args.operation_id,original)
+        if original is None:
+            selection = dict(operationId=args.operation_id,runtimeRoot=str(root),runtimeIdentity=_directory_identity(root),
+                             release=args.release,archive=str(args.archive.resolve()) if args.archive else None)
+            if args.sha256:
+                selection["sha256"] = args.sha256
+            retained = retained_pre_admission_status(args.scratch_root.resolve(),selection)
+            if retained:
+                original = read_update_original(root,args.operation_id)
+                result = original_status(args.operation_id,original) if original is not None else retained
+        print(json.dumps(result)); return
     mode = choose_install_mode(args.mode)
     if (args.resume_prestop or args.resume_partialstop) and mode != "force":
         parser.error("Historical stop continuation requires explicit --mode force")
@@ -3077,7 +3194,7 @@ def autonomous_main():
     if (args.resume_prestop or args.resume_partialstop) and (not args.operation_id or not args.archive or args.update_status
             or (args.resume_prestop and args.resume_partialstop)):
         parser.error("Continuation requires one mode, exact original and archive input")
-    if (original is not None and not (args.resume_prestop or args.resume_partialstop)) or args.update_status:
+    if original is not None and not (args.resume_prestop or args.resume_partialstop):
         print(json.dumps(original_status(op,original))); return
     try:
         scratch = args.scratch_root.resolve()
@@ -3089,7 +3206,7 @@ def autonomous_main():
         report_worker_dispatch_failure(selection, dict(
             stage="prepare-scratch", windowsBuild=sys.getwindowsversion().build,
             workerIdentityVerified=False, resumeAttempted=False, winerror=getattr(error, "winerror", None)), False)
-    cache=scratch/('agenthub-autonomous-'+hashlib.sha256((str(root)+'\0'+op).encode()).hexdigest()[:32])
+    cache=autonomous_cache(scratch,root,op)
     if args.resume_prestop or args.resume_partialstop:
         completed_key = "autonomousPartialResume" if args.resume_partialstop else "autonomousResume"
         completed = original.get("metadata",{}).get(completed_key) if original else None
