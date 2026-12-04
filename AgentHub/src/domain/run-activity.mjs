@@ -4,6 +4,9 @@ import { boundedTraceId } from "./codex-trace-budget.mjs";
 import { assistantTraceAnnotationPresentation, normalizedResponseAnnotationTarget, preferredResponseAnnotationTarget, responseAnnotationTargetForMessages } from "./codex-response-annotation.mjs";
 
 const MAX_RUN_ACTIVITY_BYTES = 2_500_000;
+// This module replaces its normalized entries and owns mutations to its
+// groups. Legacy and provider-supplied records are measured as they arrive.
+const runActivityEntrySizes = new WeakMap();
 
 export function normalizedNativeTraceOrder(value) {
   const { sequence, index } = value ?? {};
@@ -30,12 +33,46 @@ function normalizedRunActivity(activity, fallbackId) {
   };
 }
 
-function trimRunActivityCollection(run, key) {
-  let bytes = Buffer.byteLength(JSON.stringify(run[key]), "utf8");
-  while (bytes > MAX_RUN_ACTIVITY_BYTES && run[key].length > 1) {
-    run[key].shift();
-    bytes = Buffer.byteLength(JSON.stringify(run[key]), "utf8");
+function trackRunActivityEntry(entry) {
+  runActivityEntrySizes.set(entry, null);
+  return entry;
+}
+
+function activityEntryBytes(entry) {
+  const cached = runActivityEntrySizes.get(entry);
+  if (typeof cached === "number") return cached;
+  const bytes = Buffer.byteLength(JSON.stringify([entry])) - 2;
+  if (cached === null) runActivityEntrySizes.set(entry, bytes);
+  return bytes;
+}
+
+function activityGroupBytes(group) {
+  const cached = runActivityEntrySizes.get(group);
+  if (cached === undefined) return activityEntryBytes(group);
+  if (cached !== null) return cached;
+  const { activities } = group;
+  let bytes = Buffer.byteLength(JSON.stringify({ ...group, activities: [] }));
+  bytes += Math.max(0, activities.length - 1);
+  for (const activity of activities) bytes += activityEntryBytes(activity);
+  runActivityEntrySizes.set(group, bytes);
+  return bytes;
+}
+
+function trimRunActivityCollection(entries, entryBytes) {
+  let kept = entries.length;
+  let bytes = 2;
+  while (kept > 0) {
+    const nextBytes = bytes + entryBytes(entries[kept - 1]) + (kept < entries.length ? 1 : 0);
+    if (nextBytes > MAX_RUN_ACTIVITY_BYTES && kept < entries.length) break;
+    bytes = nextBytes;
+    kept -= 1;
   }
+  if (kept > 0) entries.splice(0, kept);
+}
+
+function trimUpdatedRunActivityGroups(groups, group) {
+  if (runActivityEntrySizes.has(group)) runActivityEntrySizes.set(group, null);
+  trimRunActivityCollection(groups, activityGroupBytes);
 }
 
 function runActivityGroups(run) {
@@ -48,11 +85,11 @@ function currentRunActivityGroup(run) {
   const currentId = String(run.currentActivityGroupId ?? "").trim();
   let group = currentId ? groups.find((entry) => entry.id === currentId) : null;
   if (!group) {
-    group = {
+    group = trackRunActivityEntry({
       id: `activity:${String(run.turnId ?? run.id ?? "current")}`,
       reasoning: "",
       activities: [],
-    };
+    });
     groups.push(group);
     run.currentActivityGroupId = group.id;
   }
@@ -74,7 +111,7 @@ export function upsertRunReasoningBlock(run, {
   const groups = runActivityGroups(run);
   let group = groups.find((entry) => entry.id === groupId);
   if (!group) {
-    group = { id: groupId, reasoning: "", activities: [] };
+    group = trackRunActivityEntry({ id: groupId, reasoning: "", activities: [] });
     const target = normalizedResponseAnnotationTarget(responseAnnotationTarget)
       ?? responseAnnotationTargetForMessages(run.userMessages);
     if (target) group.responseAnnotationTarget = target;
@@ -90,7 +127,7 @@ export function upsertRunReasoningBlock(run, {
   const nativeItemId = normalizedResponseAnnotationItemId(sourceItemId);
   if (nativeItemId) group.sourceItemId = nativeItemId;
   if (phase !== "partial_answer" || groups.at(-1) === group) run.currentActivityGroupId = groupId;
-  trimRunActivityCollection(run, "activityGroups");
+  trimUpdatedRunActivityGroups(groups, group);
   return group;
 }
 
@@ -207,7 +244,7 @@ export function retainPartialAnswerGroups(previous, groups, { preferRetained = f
 export function replaceRunActivityGroups(run, groups) {
   if (!run) return [];
   const projected = preserveRunActivityAnnotationTargets(run, groups);
-  run.activityGroups = retainPartialAnswerGroups(run.activityGroups, projected).map((group, index) => ({
+  run.activityGroups = retainPartialAnswerGroups(run.activityGroups, projected).map((group, index) => trackRunActivityEntry({
     id: String(group?.id ?? `group:${index}`),
     ...(normalizedResponseAnnotationTarget(group?.responseAnnotationTarget)
       ? { responseAnnotationTarget: normalizedResponseAnnotationTarget(group.responseAnnotationTarget) } : {}),
@@ -219,11 +256,11 @@ export function replaceRunActivityGroups(run, groups) {
     reasoning: String(group?.reasoning ?? ""),
     ...(group?.phase === "commentary" || group?.phase === "partial_answer" ? { phase: group.phase } : {}),
     activities: (Array.isArray(group?.activities) ? group.activities : []).map((activity, activityIndex) => (
-      normalizedRunActivity(activity, `group:${index}:activity:${activityIndex}`)
+      trackRunActivityEntry(normalizedRunActivity(activity, `group:${index}:activity:${activityIndex}`))
     )),
   }));
   run.currentActivityGroupId = run.activityGroups.at(-1)?.id ?? null;
-  trimRunActivityCollection(run, "activityGroups");
+  trimRunActivityCollection(run.activityGroups, activityGroupBytes);
   return run.activityGroups;
 }
 
@@ -236,17 +273,17 @@ export function appendRunActivity(run, activity = {}) {
   );
   const { id } = normalized;
   const existing = run.activities.findIndex((entry) => entry.id === id);
-  if (existing >= 0) run.activities[existing] = { ...run.activities[existing], ...normalized };
-  else run.activities.push(normalized);
-  trimRunActivityCollection(run, "activities");
+  if (existing >= 0) run.activities[existing] = trackRunActivityEntry({ ...run.activities[existing], ...normalized });
+  else run.activities.push(trackRunActivityEntry(normalized));
+  trimRunActivityCollection(run.activities, activityEntryBytes);
   if (run.provider === "codex") {
     const groups = runActivityGroups(run);
     let group = groups.find((entry) => entry.activities.some((item) => item.id === id));
     if (!group) group = currentRunActivityGroup(run);
     const groupActivity = group.activities.findIndex((entry) => entry.id === id);
-    if (groupActivity >= 0) group.activities[groupActivity] = { ...group.activities[groupActivity], ...normalized };
-    else group.activities.push({ ...normalized });
-    trimRunActivityCollection(run, "activityGroups");
+    if (groupActivity >= 0) group.activities[groupActivity] = trackRunActivityEntry({ ...group.activities[groupActivity], ...normalized });
+    else group.activities.push(trackRunActivityEntry({ ...normalized }));
+    trimUpdatedRunActivityGroups(groups, group);
   }
 }
 

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   appendRunActivity,
   codexItemActivity,
+  replaceRunActivityGroups,
   turnActivityPreview,
   turnActivitySeries,
   upsertRunReasoningBlock,
@@ -111,6 +112,56 @@ test("run activities preserve more than one hundred calls and update by stable i
     status: "completed",
     time: run.activities.at(-1).time,
   });
+});
+
+test("the activity budget keeps the exact UTF-8 suffix for a flat run after reopen", () => {
+  const maxBytes = 2_500_000;
+  const run = { provider: "claude" };
+  const time = "2026-12-04T00:00:00.000Z";
+  const escapedMultibyte = "🦊я\"\\\n".repeat(180_000);
+  const first = { id: "first", time, detail: escapedMultibyte };
+  const second = { id: "second", time, detail: "" };
+  appendRunActivity(run, first);
+  appendRunActivity(run, second);
+  const pad = maxBytes - Buffer.byteLength(JSON.stringify(run.activities));
+  assert.ok(pad > 0);
+  second.detail = "a".repeat(pad);
+  appendRunActivity(run, second);
+  assert.equal(Buffer.byteLength(JSON.stringify(run.activities)), maxBytes);
+  assert.deepEqual(run.activities.map(activity => activity.id), ["first", "second"]);
+
+  const reloaded = JSON.parse(JSON.stringify(run));
+  for (const target of [run, reloaded]) {
+    appendRunActivity(target, { ...second, detail: second.detail + "b" });
+    assert.deepEqual(target.activities.map(activity => activity.id), ["second"]);
+    assert.equal(target.activities[0].detail.length, pad + 1);
+    appendRunActivity(target, { id: "oversized", time, detail: "界".repeat(900_000) });
+    assert.equal(target.activities.length, 1);
+    assert.equal(target.activities[0].id, "oversized");
+    assert.ok(Buffer.byteLength(JSON.stringify(target.activities)) > maxBytes);
+  }
+  assert.deepEqual(reloaded, run);
+});
+
+test("Codex group accounting stays exact across native replacement and a tool update", () => {
+  const run = { provider: "codex", threadId: "thread", turnId: "turn" };
+  const detail = "🦊".repeat(287_500);
+  const time = "2026-12-04T00:00:00.000Z";
+  const groups = ["older", "newer"].map(id => ({
+    id: `reasoning:${id}`, reasoning: id, activities: [{ id, detail, time }],
+  }));
+  replaceRunActivityGroups(run, groups);
+  assert.deepEqual(run.activityGroups.map(group => group.id), ["reasoning:older", "reasoning:newer"]);
+  const reopened = JSON.parse(JSON.stringify(run));
+  for (const target of [run, reopened]) {
+    appendRunActivity(target, { id: "newer", detail: detail + "я".repeat(110_000), status: "completed", time });
+    assert.deepEqual(target.activityGroups.map(group => group.id), ["reasoning:newer"]);
+    assert.equal(target.activityGroups[0].activities[0].status, "completed");
+    upsertRunReasoningBlock(target, { id: "newer", text: "Updated" });
+    assert.equal(target.activityGroups[0].reasoning, "Updated");
+    assert.ok(Buffer.byteLength(JSON.stringify(target.activityGroups)) < 2_500_000);
+  }
+  assert.deepEqual(reopened, run);
 });
 
 test("Codex item activity projects commands, tools and compaction", () => {
