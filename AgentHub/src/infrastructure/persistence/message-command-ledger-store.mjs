@@ -1631,18 +1631,19 @@ export class MessageCommandLedgerStore {
 
   projectReceipts(receipts) {
     if (!receipts.length) return [];
-    const ids = [...new Set(receipts.map(clientMessageId))];
-    const placeholders = ids.map(() => "?").join(", ");
+    const positions = receipts.map((_, index) => `(${index}, ?)`).join(", ");
+    // Let SQLite match each bound ID exactly as get() does. Decoding the stored
+    // TEXT key in JS cannot round-trip every accepted JSON string.
     const rows = this.#database.prepare(`
-      SELECT ${COMMAND_RECORD_COLUMNS}, CAST(client_user_message_id AS BLOB) AS projection_id_bytes
-      FROM message_commands WHERE client_user_message_id IN (${placeholders})
-    `).all(...ids);
-    // The SQLite TEXT accessor truncates embedded NULs. Use the full key for row association.
-    const byId = new Map(rows.map(row => [Buffer.from(row.projection_id_bytes).toString("utf8"), row]));
-    return receipts.map(receipt => {
-      const row = byId.get(clientMessageId(receipt));
-      return row ? projectedReceipt(recordFromRow(row)) ?? receipt : receipt;
-    });
+      WITH requested(receipt_position, requested_id) AS (VALUES ${positions})
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM requested
+      JOIN message_commands ON client_user_message_id = requested_id
+    `).all(...receipts.map(clientMessageId));
+    const result = receipts.slice();
+    for (const row of rows) {
+      result[row.receipt_position] = projectedReceipt(recordFromRow(row)) ?? receipts[row.receipt_position];
+    }
+    return result;
   }
 
   records() {

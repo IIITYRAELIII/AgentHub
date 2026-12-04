@@ -235,6 +235,26 @@ test("snapshot receipt delta preserves recent order, exact older receipts and ex
     [["newest", true], ["older", true]]);
 });
 
+test("recent snapshot uses the durable cancellation for JSON IDs with an unpaired surrogate", async t => {
+  const f = await composedBoardFixture(t);
+  const ids = ["astral-\u{1f642}", "unpaired-high-\ud800", "unpaired-low-\udfff"];
+  const writer = new MessageCommandLedgerStore({ dataDir: f.root });
+  try {
+    for (const [index, clientUserMessageId] of ids.entries()) {
+      const item = { id: "item-" + index, provider: "codex", threadId: "thread-a", streamId: "stream-a",
+        projectRoot: f.root, clientUserMessageId, input: "fixture" };
+      f.receipts.reserve(item, "fingerprint-" + index, { id: item.id, streamId: item.streamId, queued: true,
+        deferred: true, accepted: true });
+      await f.runtimeStateStore.saveDeferredIntake({ item, destination: "queued", receipt: f.receipts.get(item) });
+      writer.cancelQueuedInput(item);
+      assert.equal(writer.projectReceipt(f.receipts.get(item)).result.cancelled, true);
+    }
+  } finally { writer.close(); }
+  const snapshot = await f.snapshot({ snapshotProtocol: 4, compactSnapshot: true });
+  const receipts = snapshot.collectionDeltas.messageReceipts.reset;
+  assert.deepEqual(receipts.map(receipt => [receipt.queued, receipt.cancelled]), ids.map(() => [false, true]));
+});
+
 test("Android bridge HTTP reconnect removes the exact delivered steer card", { timeout: 45_000 }, async t => {
   const { launchBrowser, openFixture, snapshot, submit } = await import("../public/composer-production.fixture.mjs");
   const f = await composedBoardFixture(t);
