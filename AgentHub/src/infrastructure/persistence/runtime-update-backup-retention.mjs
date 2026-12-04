@@ -87,13 +87,15 @@ export async function sealRuntimeUpdateBackup(snapshot) {
 // each admitted deletion and its recovery. There is no second backup registry.
 export class RuntimeUpdateBackupRetention {
   id = "runtime-update-backup";
+  // A chat turn does not use this owner's sealed backup or disposed installer copy.
+  backgroundWhileBusy = true;
   #bad = new Set();
   #runtimePin = null;
   #last = { limit: LIMIT, state: "not-run", limitMet: false };
 
-  constructor({ runtimeRoot, store, isStopping = () => false,
+  constructor({ runtimeRoot, store, isStopping = () => false, readBusy = () => false,
     deleteEntry = deleteVerifiedWindowsEntry, beforeDelete = null, maxEntries = 16, trace = null } = {}) {
-    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, deleteEntry, beforeDelete, maxEntries, trace });
+    Object.assign(this, { runtimeRoot: path.resolve(runtimeRoot), store, isStopping, readBusy, deleteEntry, beforeDelete, maxEntries, trace });
   }
 
   status() { return structuredClone(this.#last); }
@@ -290,8 +292,8 @@ export class RuntimeUpdateBackupRetention {
     return { parents, entries };
   }
 
-  async preview({ candidate }) {
-    if (this.isStopping()) return { status: "retained", reason: "backup-owner-stopping" };
+  async preview({ candidate, approved }) {
+    if (this.#shouldPause(approved)) return { status: "retained", reason: "backup-owner-stopping" };
     const { candidates } = await this.#inventory(), entry = candidates.find(e => e.id === candidate.id);
     if (!entry) return { status: "retained", reason: "backup-protected-or-within-limit" };
     try {
@@ -327,7 +329,11 @@ export class RuntimeUpdateBackupRetention {
     }
   }
 
-  async #effect({ candidate, binding, operationId }, reconcile) {
+  #shouldPause(approved) {
+    return this.isStopping() || (approved === true && this.readBusy());
+  }
+
+  async #effect({ candidate, binding, operationId, approved }, reconcile) {
     const child = this.store.getReadonly(operationId);
     if (!child?.metadata?.admitted || child.metadata.owner !== this.id || child.metadata.candidate?.id !== candidate.id
       || digest(child.metadata.binding) !== digest(binding)) throw new Error("backup-retirement-original-required");
@@ -447,7 +453,7 @@ export class RuntimeUpdateBackupRetention {
     }
     let recoveredReply = false;
     while (progress.next < entries.length && used < this.maxEntries) {
-      if (this.isStopping()) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
+      if (this.#shouldPause(approved)) return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
       // Discovery can see the same original again in this lease. An executor
       // that has already joined on a fault cannot admit the next entry here.
       if (scopedBackupDeletionFaulted(operationId)) {
@@ -465,7 +471,7 @@ export class RuntimeUpdateBackupRetention {
       await this.#save(operationId, progress);
       await this.beforeDelete?.(target);
       await checkParents(target);
-      if (this.isStopping()) {
+      if (this.#shouldPause(approved)) {
         progress.intent = null;
         await this.#save(operationId, progress);
         return { status: "partial", logicalBytes: bytes, reason: "backup-owner-stopping" };
