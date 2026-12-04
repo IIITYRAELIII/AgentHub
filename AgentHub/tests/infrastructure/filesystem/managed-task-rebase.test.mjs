@@ -165,6 +165,12 @@ test("published selection plus three own changes rebase on the canonical project
   assert.deepEqual((await sql.hub.call("hub_task_operation_get", readArgs)).result.taskRebase, result);
   assert.equal(await git(root, "show", "dev:CHANGELOG.md"), "# 2.3.0");
   assert.equal(await git(root, "show", "dev:three.txt"), "three");
+  const repeated = await sql.hub.call("hub_task_status_update", {
+    context_token: sql.token, task_id: taskId, request_id: "ordinary-integrate-rebased-task-again",
+    status: "testing", expected_task_revision: sql.board.task(taskId).revision, expected_workflow_status: "testing",
+  });
+  assert.equal(repeated.gitWorkspace.baseCommit, main);
+  assert.equal(repeated.gitWorkspace.headCommit, result.headCommit);
 });
 
 test("conflict, cancellation, continuation and stale authority keep the source fenced", { timeout: 180_000 }, async t => {

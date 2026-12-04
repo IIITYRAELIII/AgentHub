@@ -6149,10 +6149,13 @@ export class TaskGitWorkspaceService {
     });
     if (recordedCommit !== expectedCommit) return null;
     const git = (args, options) => this.#runOwned(args, { ...options, cwd: taskRoot, lease: params.lease });
-    const projected = await taskSourceProjection(git, { baseCommit: workspace.baseCommit, resultCommit: expectedCommit });
+    const rebased = await effectiveRebasedTaskBase(git,
+      taskRebaseRefPrefix(workspace.taskId, taskRepositoryKey(workspace.repositoryRoot)), expectedCommit, workspace.baseCommit);
+    const baseCommit = rebased?.base ?? workspace.baseCommit;
+    const projected = await taskSourceProjection(git, { baseCommit, resultCommit: expectedCommit });
     const diff = await git([
       "-c", "core.quotePath=false", "diff", "--name-status", "--find-renames",
-      projected?.base ?? workspace.baseCommit, expectedCommit, "--",
+      projected?.base ?? baseCommit, expectedCommit, "--",
     ]);
     const changedFiles = changedFilesFromNameStatus(diff, workspace.repositoryRoot);
     if (!changedFiles.length) return null;
@@ -6174,6 +6177,8 @@ export class TaskGitWorkspaceService {
       return {
         snapshot: {
           ...workspace,
+          baseCommit,
+          ...(rebased ? { rebaseBaseRef: rebased.ref, gitBaseline: { repoRoot: workspace.repositoryRoot, tree: projected?.base ?? baseCommit } } : {}),
           changedFiles,
           resultSnapshot: { repoRoot: workspace.repositoryRoot, tree: expectedCommit },
         },
