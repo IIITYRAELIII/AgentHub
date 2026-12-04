@@ -236,13 +236,17 @@ export function createProviderCatalogComposition({
     return binding && visibleStreamIds.has(binding.streamId) && !background?.(binding)
       ? [{ ...entry, ...binding }] : [];
   });
+  function measureCatalog(context, stage, operation) {
+    return commandTrace?.measureBestEffort
+      ? commandTrace.measureBestEffort({ commandId: context.traceCommandId, stage, transport: "server-runtime" }, operation)
+      : operation();
+  }
   const providerTaskCatalogBuilder = new ProviderTaskCatalogBuilder({
-    durableEntries: async () => currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(
-      [
+    durableEntries: (context) => measureCatalog(context, "task-catalog-durable-bindings", async () =>
+      currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries([
         ...catalogEntriesWithoutLiveActivity(taskSyncStore.catalog()),
         ...currentWorkspaceThreadEntries(workspaceCatalogStore),
-      ],
-    )),
+      ]))),
     sources: agentProviders.catalogSources(),
     managedRuns: () => {
       const background = workspaceCatalogStore.backgroundVisibility?.().thread;
@@ -253,7 +257,8 @@ export function createProviderCatalogComposition({
     },
     merge: mergeTaskCatalog,
     finalize: async (entries, context) => finalizeTaskCatalog(
-      currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(entries)),
+      await measureCatalog(context, "task-catalog-merged-bindings", async () =>
+        currentStreamEntries(await workspaceCatalogStore.assignCatalogEntries(entries))),
       context,
     ),
     onSourceError: ({ name, reason }) => {
@@ -263,7 +268,7 @@ export function createProviderCatalogComposition({
   const taskCatalogService = new TaskCatalogService({
     initialEntries: currentStreamEntries([...initialEntries, ...currentWorkspaceEntries]),
     cacheMs: taskCatalogCacheMs,
-    build: (context) => providerTaskCatalogBuilder.build(context),
+    build: (context) => measureCatalog(context, "task-catalog-build", () => providerTaskCatalogBuilder.build(context)),
     onPublished: reconcileTaskCatalogTitles,
     commandTrace,
   });

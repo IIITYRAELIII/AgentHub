@@ -1629,6 +1629,23 @@ export class MessageCommandLedgerStore {
     return record ? projectedReceipt(record) ?? receipt : receipt;
   }
 
+  projectReceipts(receipts) {
+    if (!receipts.length) return [];
+    const positions = receipts.map((_, index) => `(${index}, ?)`).join(", ");
+    // Let SQLite match each bound ID exactly as get() does. Decoding the stored
+    // TEXT key in JS cannot round-trip every accepted JSON string.
+    const rows = this.#database.prepare(`
+      WITH requested(receipt_position, requested_id) AS (VALUES ${positions})
+      SELECT ${COMMAND_RECORD_COLUMNS} FROM requested
+      JOIN message_commands ON client_user_message_id = requested_id
+    `).all(...receipts.map(clientMessageId));
+    const result = receipts.slice();
+    for (const row of rows) {
+      result[row.receipt_position] = projectedReceipt(recordFromRow(row)) ?? receipts[row.receipt_position];
+    }
+    return result;
+  }
+
   records() {
     return this.#database.prepare(`
       SELECT ${COMMAND_RECORD_COLUMNS} FROM message_commands ORDER BY accepted_at_ms, client_user_message_id

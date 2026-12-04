@@ -26,6 +26,21 @@ const INSTALLER_EVIDENCE_SCOPE = `kind='storage-retention' AND stream_id='agent-
 const LEGACY_RESTART_MIGRATION_KEY = "maintenance-operations:legacy-restart:v1";
 const ACTIVE_OPERATION_ORDER = `updated_at DESC, revision DESC, operation_id ASC`;
 const ACTIVE_OPERATION_STATUS = `status NOT IN ('succeeded', 'failed')`;
+// A negative scan rules out the retirement markers. An escaped key/value or
+// a possible marker anywhere in the row still requires canonical decoding.
+const POSSIBLE_BACKUP_RETIREMENT = /\\u[0-9a-fA-F]{4}|"removed"|"already-removed"|"complete"[ \t\r\n]*:[ \t\r\n]*true/u;
+const JSON_UNICODE_ESCAPE = /\\u[0-9a-fA-F]{4}/u;
+
+function latestStorageArtifactRow(database, owner, candidateId) {
+  // Observation of a cold legacy database must not initialize optional state.
+  if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_operations'").get()) return null;
+  const thread = `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`;
+  // Select the newest exact identity before testing that receipt's metadata.
+  return database.prepare(`SELECT operation_json FROM maintenance_operations
+    WHERE operation_id = (SELECT operation_id FROM maintenance_operations
+      WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
+      ORDER BY created_at DESC, operation_id DESC LIMIT 1)`).get(thread);
+}
 
 function operationFromRow(row, matchesMetadata) {
   if (!row?.operation_json) return null;
@@ -227,18 +242,21 @@ export class MaintenanceOperationStore {
   }
 
   latestStorageArtifactReadonly(owner, candidateId, { matchesMetadata } = {}) {
-    const thread = `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`;
     const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
     try {
-      // A cold legacy Task has no archive owner before maintenance first
-      // initializes. Observation must not migrate/create that optional state.
-      if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_operations'").get()) return null;
-      // Sort only identities. A metadata filter may reject the newest receipt
-      // before restoration clones it, but must never select an older receipt.
-      return operationFromRow(database.prepare(`SELECT operation_json FROM maintenance_operations
-        WHERE operation_id = (SELECT operation_id FROM maintenance_operations
-          WHERE kind='storage-retention' AND stream_id='agent-hub-runtime' AND thread_id=?
-          ORDER BY created_at DESC, operation_id DESC LIMIT 1)`).get(thread), matchesMetadata);
+      return operationFromRow(latestStorageArtifactRow(database, owner, candidateId), matchesMetadata);
+    } finally { database.close(); }
+  }
+
+  isLatestUpdateBackupRetiredReadonly(candidateId, snapshotDigest) {
+    const database = new DatabaseSync(runtimeDatabasePath(this.dataDir), { readOnly: true });
+    try {
+      const row = latestStorageArtifactRow(database, "runtime-update-backup", candidateId);
+      if (!row?.operation_json || !POSSIBLE_BACKUP_RETIREMENT.test(row.operation_json)) return false;
+      if (!row.operation_json.includes(JSON.stringify(snapshotDigest)) && !JSON_UNICODE_ESCAPE.test(row.operation_json)) return false;
+      return operationFromRow(row, metadata => metadata?.binding?.snapshotDigest === snapshotDigest
+        && (metadata?.updateBackupPrune?.complete === true
+          || ["removed", "already-removed"].includes(metadata?.result?.status))) !== null;
     } finally { database.close(); }
   }
 

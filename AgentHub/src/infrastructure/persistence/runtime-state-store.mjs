@@ -502,6 +502,10 @@ export class RuntimeStateStore {
     return this.#messageCommands.projectReceipt(receipt);
   }
 
+  projectMessageReceipts(receipts) {
+    return this.#messageCommands.projectReceipts(receipts);
+  }
+
   configureMessageCommandExpiry(options) {
     this.#messageCommandExpiry = options;
   }

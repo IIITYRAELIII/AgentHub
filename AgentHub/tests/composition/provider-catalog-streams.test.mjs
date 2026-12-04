@@ -11,11 +11,13 @@ import {
 } from "../../src/composition/provider-catalog-composition.mjs";
 import { createTaskCatalogFinalizationComposition } from "../../src/composition/task-catalog-finalization-composition.mjs";
 import { TaskRunRegistry } from "../../src/domain/task-runs.mjs";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { ensureDashBotStream } from "../../src/providers/codex/codex-spark-task-classifier.mjs";
 import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 
-async function startupCatalog(t, discover) {
+async function startupCatalog(t, discover, { cacheMs = 0, commandTrace = null } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-cold-catalog-"));
   const store = new WorkspaceCatalogStore({ databaseFile: path.join(directory, "journal.sqlite") });
   t.after(async () => {
@@ -70,7 +72,8 @@ async function startupCatalog(t, discover) {
     taskSyncStore,
     workspaceCatalogStore,
     taskRuns,
-    taskCatalogCacheMs: 0,
+    taskCatalogCacheMs: cacheMs,
+    commandTrace,
     runProject: () => ({ name: "Test" }),
     finalizeTaskCatalog: finalize,
     findProject: () => ({ name: "Test", path: directory }),
@@ -148,6 +151,46 @@ test("failed discovery keeps historical activity unknown while exact parallel ma
   assert.deepEqual(entries.filter((entry) => entry.running).map((entry) => entry.threadId).sort(), ["thread-0-0", "thread-0-8"]);
   assert.ok(entries.filter((entry) => entry.provider === "codex" && !entry.running).every((entry) => entry.activityUnknown));
   assert.equal(state.taskRuns.values().length, 2);
+});
+
+test("a bound DashBot survives both catalog passes and ordinary reads reuse the published revision", async (t) => {
+  const spans = [];
+  const trace = new CommandTraceService({ store: { appendBestEffort: span => spans.push(span) } });
+  let discoveries = 0;
+  const state = await startupCatalog(t, () => { discoveries++; return []; }, { cacheMs: 30_000, commandTrace: trace });
+  const { store, taskCatalogService, taskRuns, rows } = state;
+  const identity = { provider: "codex", threadId: "quiet-dashbot" };
+  const projectRoot = rows[0].projectRoot;
+  const stream = ensureDashBotStream(store, { projectRoot });
+  store.bindThread({ ...identity, streamId: stream.id, projectRoot, source: "created" });
+  rows.push({ ...identity, projectRoot, title: "Hidden title", running: true, turnId: "hidden-turn" });
+  const run = { ...rows[0], id: "ordinary", turnId: "active-turn", status: "running" };
+  taskRuns.add(run);
+  const entries = await taskCatalogService.refresh();
+  const quiet = entries.find(entry => entry.threadId === identity.threadId);
+  assert.equal(quiet.provider, identity.provider);
+  assert.equal(quiet.streamId, stream.id);
+  assert.equal(quiet.projectRoot, projectRoot);
+  assert.equal(quiet.running, false);
+  assert.equal(quiet.title, "");
+  assert.equal(quiet.turnId ?? null, null);
+  assert.deepEqual(entries.filter(entry => entry.running).map(entry => entry.turnId), [run.turnId]);
+  assert.equal(await taskCatalogService.refresh(), entries);
+  assert.equal(discoveries, 1);
+  const published = spans.find(span => span.stage === "task-catalog-published");
+  for (const stage of ["task-catalog-build", "task-catalog-durable-bindings", "task-catalog-merged-bindings"]) {
+    assert.ok(spans.some(span => span.stage === stage && span.commandId === published.commandId
+      && span.outcome === "succeeded"));
+  }
+  // A real binding failure stays visible and leaves the published catalog usable.
+  rows.push({ threadId: "malformed" });
+  await assert.rejects(taskCatalogService.refresh({ force: true }), /invalid provider/);
+  const failed = spans.filter(span => span.outcome === "failed");
+  assert.deepEqual(failed.map(span => span.stage), ["task-catalog-durable-bindings", "task-catalog-build"]);
+  assert.equal(failed[0].commandId, failed[1].commandId);
+  assert.notEqual(failed[0].commandId, published.commandId);
+  assert.equal(taskCatalogService.revision, 1);
+  assert.equal(entries.find(entry => entry.threadId === identity.threadId), quiet);
 });
 
 test("catalog exposes one current provider Thread per Stream", () => {

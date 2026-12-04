@@ -82,7 +82,7 @@ test("backup inventory lets a foreground callback run between indexed pages", as
       return page;
     },
     listInstallerStorageEvidenceReadonly: f.store.listInstallerStorageEvidenceReadonly.bind(f.store),
-    latestStorageArtifactReadonly: f.store.latestStorageArtifactReadonly.bind(f.store),
+    isLatestUpdateBackupRetiredReadonly: f.store.isLatestUpdateBackupRetiredReadonly.bind(f.store),
   };
   const { owner } = await f.make({ store });
   const page = await owner.list({ limit: 8 });

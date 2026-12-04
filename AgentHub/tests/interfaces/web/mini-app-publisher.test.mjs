@@ -12,6 +12,7 @@ import {
   signMiniAppControlRequest,
   signMiniAppSyncChunk,
 } from "../../../src/interfaces/web/mini-app-publisher.mjs";
+import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { REMOTE_CONTROL_WAKE_PROTOCOL } from "../../../src/interfaces/web/remote-control-wake-channel.mjs";
 
@@ -239,6 +240,97 @@ test("Mini App publisher retries the same journal after an interrupted upload", 
     await publisher.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+async function workerJournalRetryFixture(t, fetchImpl, createIndex = journal => journal) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-worker-retry-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const secretFile = path.join(root, "sync.secret");
+  const secret = "s".repeat(64);
+  await writeFile(secretFile, secret);
+  const rows = [];
+  let published = 0;
+  const publisher = new MiniAppPublisher({
+    journalDatabase: createIndex(journal), journalDatabaseFile: databaseFile, dataDirectory: root,
+    publicUrl: "https://fixture.invalid", syncSecretFile: secretFile, retrySeconds: 0, backgroundSyncEnabled: true,
+    fetchImpl: (url, options) => url.endsWith("/api/sync/status")
+      ? Promise.resolve(new Response(null, { status: 404 })) : fetchImpl(url, options),
+    recordCommandTrace: span => rows.push(span), onPublished: () => { published++; },
+  });
+  t.after(async () => { await publisher.close(); journal.close(); await rm(root, { recursive: true, force: true }); });
+  return { journal, publisher, rows, secret, published: () => published };
+}
+
+test("Mini App journal retries one archive across timeout and preserves all delivery ACKs", async t => {
+  const requests = [];
+  let failed = false;
+  const f = await workerJournalRetryFixture(t, async (_url, { body, headers }) => {
+    const index = Number(headers["X-Agent-Hub-Chunk-Index"]);
+    const syncId = headers["X-Agent-Hub-Sync-Id"];
+    requests.push({ index, syncId, hash: createHash("sha256").update(body).digest("hex") });
+    assert.equal(headers["X-Agent-Hub-Signature"], signMiniAppSyncChunk({
+      body, secret: f.secret, syncId, index, count: Number(headers["X-Agent-Hub-Chunk-Count"]),
+      encoding: "gzip", version: headers["X-Agent-Hub-Journal-Version"], updatedAt: headers["X-Agent-Hub-Journal-Updated-At"],
+      timestamp: Number(headers["X-Agent-Hub-Timestamp"]),
+    }).signature);
+    if (!failed && index === 1) {
+      failed = true;
+      throw new DOMException("delivery timed out", "TimeoutError");
+    }
+    return Response.json({ ok: true, complete: index === Number(headers["X-Agent-Hub-Chunk-Count"]) - 1 });
+  });
+  // Deterministic incompressible bytes ensure a second HTTP chunk.
+  const block = Buffer.alloc(1_200_000);
+  let seed = 1;
+  for (let i = 0; i < block.length; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    block[i] = seed;
+  }
+  await f.journal.replaceProjection({ html: "index", days: { day: block.toString("base64") } });
+
+  await assert.rejects(f.publisher.sync(), { name: "TimeoutError" });
+  assert.equal(f.published(), 0);
+  assert.equal(await f.publisher.sync(), true);
+  assert.equal(f.published(), 1);
+  assert.deepEqual(requests.slice(0, 2), requests.slice(2, 4));
+  assert.equal(new Set(requests.map(request => request.syncId)).size, 1);
+  assert.deepEqual(f.rows.filter(row => row.stage === "journal-publication-prepare").map(row => row.outcome),
+    ["started", "succeeded", "skipped"]);
+  const delivery = f.rows.filter(row => row.stage === "journal-publication-delivery" && row.outcome !== "started");
+  assert.equal(delivery[0].metadata.chunksAcknowledged, 1);
+  assert.equal(delivery[0].metadata.failureKind, "timeout");
+  assert.equal(delivery[1].metadata.chunksAcknowledged, delivery[1].metadata.chunkCount);
+  const count = requests.length;
+  assert.equal(await f.publisher.sync(), true);
+  assert.equal(requests.length, count);
+});
+
+test("Mini App journal drops the retry archive when source revision changes or the archive expires", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const syncIds = [];
+  const f = await workerJournalRetryFixture(t, async (_url, { headers }) => {
+    syncIds.push(headers["X-Agent-Hub-Sync-Id"]);
+    return new Response(null, { status: 503 });
+  });
+  const meta = { version: "same-version", updatedAt: "2026-08-14T12:00:00.000Z" };
+  await f.journal.replaceProjection({ html: "first" }, meta);
+  await assert.rejects(f.publisher.sync(), /HTTP 503/u);
+  await f.journal.replaceProjection({ html: "second" }, meta);
+  await assert.rejects(f.publisher.sync(), /HTTP 503/u);
+  t.mock.timers.tick(4 * 60_000);
+  await assert.rejects(f.publisher.sync(), /HTTP 503/u);
+  t.mock.timers.tick(60_000);
+  await assert.rejects(f.publisher.sync(), /HTTP 503/u);
+  assert.notEqual(syncIds[0], syncIds[1]);
+  assert.deepEqual(syncIds.slice(1), Array(3).fill(syncIds[1]));
+  assert.deepEqual(f.rows.filter(row => row.stage === "journal-publication-prepare" && row.outcome !== "started")
+    .map(row => row.outcome), ["succeeded", "succeeded", "skipped", "succeeded"]);
+  await f.publisher.close();
+  assert.equal(await f.publisher.sync(), false);
+  t.mock.timers.reset();
 });
 
 test("Mini App publisher splits a large compressed journal without losing data", async () => {

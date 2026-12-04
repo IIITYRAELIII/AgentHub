@@ -233,7 +233,11 @@ export class RuntimeHealth {
     const workerMemory = runtimeWorkerMemorySnapshot();
     if (this.#diagnosticSources.size || Object.keys(workerMemory).length) {
       const memory = process.memoryUsage();
+      const cpu = process.cpuUsage();
+      const mainCpu = process.threadCpuUsage?.();
       diagnostics.process = {
+        cpuUserUs: cpu.user, cpuSystemUs: cpu.system,
+        ...(mainCpu ? { mainCpuUserUs: mainCpu.user, mainCpuSystemUs: mainCpu.system } : {}),
         rssBytes: memory.rss,
         heapUsedBytes: memory.heapUsed,
         heapTotalBytes: memory.heapTotal,

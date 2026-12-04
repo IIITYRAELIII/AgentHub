@@ -156,14 +156,24 @@ export class RuntimeUpdateBackupRetention {
     const evidenceRows = this.store.listInstallerStorageEvidenceReadonly
       ? await discoverStorageRows((options) => this.store.listInstallerStorageEvidenceReadonly(options)) : [];
     const entries = [], migrations = []; let unverified = 0;
+    const evidenceBySource = new Map();
+    for (const row of evidenceRows) {
+      const sourceId = row.metadata?.installerStorageEvidence?.sourceId;
+      if (row.metadata?.owner !== this.id || typeof sourceId !== "string") continue;
+      const related = evidenceBySource.get(sourceId);
+      if (related) related.push(row);
+      else evidenceBySource.set(sourceId, [row]);
+    }
     const expanded = [];
     for (const operation of rows) {
-      const imported = evidenceRows.filter(row => row.metadata?.owner === this.id
-        && (row.phase === "provenance" || row.metadata.admitted === true
-          && installerStorageDigest(row.metadata.installerStorageEvidence?.evidence) === row.metadata.binding?.evidenceDigest)
-        && row?.metadata?.installerStorageEvidence?.sourceId === operation.operationId
-        && row.metadata.installerStorageEvidence.sourceSha256 === installerStorageDigest(operation));
-      const proofs = [operation.metadata?.autonomousStorage, ...imported.map(row => row.metadata.installerStorageEvidence.evidence)].filter(Boolean);
+      const imported = evidenceBySource.get(operation.operationId)?.filter(row => row.phase === "provenance"
+        || row.metadata.admitted === true
+          && installerStorageDigest(row.metadata.installerStorageEvidence?.evidence) === row.metadata.binding?.evidenceDigest) ?? [];
+      const sourceSha256 = imported.length ? installerStorageDigest(operation) : null;
+      const proofs = [operation.metadata?.autonomousStorage, ...imported
+        .map(row => row.metadata.installerStorageEvidence)
+        .filter(record => record.sourceSha256 === sourceSha256)
+        .map(record => record.evidence)].filter(Boolean);
       const seen = new Set();
       if (operation.metadata?.autonomousInstaller) {
         for (const evidence of proofs) {
@@ -188,12 +198,8 @@ export class RuntimeUpdateBackupRetention {
       let entry;
       try { entry = this.#original(operation, evidence, artifact); }
       catch { unverified++; continue; }
-      const matchesMetadata = metadata => metadata?.binding?.snapshotDigest === entry.snapshotDigest
-        && (metadata?.updateBackupPrune?.complete === true
-          || ["removed", "already-removed"].includes(metadata?.result?.status));
-      const child = this.store.latestStorageArtifactReadonly(this.id, entry.id, { matchesMetadata });
+      const retired = this.store.isLatestUpdateBackupRetiredReadonly(entry.id, entry.snapshotDigest);
       const exists = await lstat(entry.snapshot.directory, { bigint: true }).catch(error => { if (missing(error)) return null; throw error; });
-      const retired = matchesMetadata(child?.metadata);
       if (retired && (!exists || entry.snapshot.keepRoot && (await Promise.all(entry.snapshot.files.map(file =>
         lstat(path.join(entry.snapshot.directory, file.path)).then(() => false, error => { if (missing(error)) return true; throw error; })))).every(Boolean))) continue;
       entry.missing = !exists;

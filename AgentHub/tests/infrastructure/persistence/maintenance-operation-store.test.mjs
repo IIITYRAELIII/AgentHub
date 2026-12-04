@@ -17,6 +17,7 @@ test("cold legacy archive lookup observes absent optional maintenance schema wit
   database.close();
   const before = await readFile(file), store = new MaintenanceOperationStore({ dataDir: directory });
   assert.equal(store.latestStorageArtifactReadonly("native-merge-transport", "legacy:repository"), null);
+  assert.equal(store.isLatestUpdateBackupRetiredReadonly("legacy:backup", "digest"), false);
   assert.deepEqual(await readFile(file), before);
   const verify = new DatabaseSync(file, { readOnly: true });
   try { assert.equal(verify.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='maintenance_operations'").get().n, 0); }
@@ -53,6 +54,64 @@ test("receipt metadata filtering only examines the newest exact child", async t 
     assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
     write.run("{", latest.operationId);
     assert.equal(store.latestStorageArtifactReadonly(owner, candidateId, options), null);
+  } finally { writer.close(); }
+});
+
+test("backup census rejects nonmatching inline receipts before decoding and preserves exact retirement", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-backup-receipt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "runtime.sqlite");
+  const store = new MaintenanceOperationStore({ dataDir: directory });
+  const owner = "runtime-update-backup", candidateId = "backup", snapshotDigest = "d".repeat(64);
+  const scope = { kind: "storage-retention", streamId: "agent-hub-runtime",
+    threadId: `${owner}:${createHash("sha256").update(candidateId).digest("hex")}`,
+    createdAt: "2026-12-01T10:00:00.000Z" };
+  const binding = { snapshotDigest };
+  const complete = { binding, updateBackupPrune: { complete: true } };
+  store.create({ ...scope, operationId: "receipt-a", metadata: complete });
+  const latest = store.create({ ...scope, operationId: "receipt-b", status: "reconciling", outcome: "unknown",
+    metadata: { binding, updateBackupPrune: { complete: false, proof: { entries: ["x".repeat(256 * 1024)] } },
+      result: { status: "unknown" } } });
+  store.create({ ...scope, operationId: "receipt-z", streamId: "foreign", metadata: complete });
+  const read = () => store.isLatestUpdateBackupRetiredReadonly(candidateId, snapshotDigest);
+  const parse = JSON.parse, decoded = [];
+  JSON.parse = (...args) => { decoded.push(Buffer.byteLength(args[0])); return parse(...args); };
+  try { assert.equal(read(), false); } finally { JSON.parse = parse; }
+  assert.deepEqual(decoded, []);
+  assert.deepEqual(store.getReadonly(latest.operationId), latest);
+
+  const writer = new DatabaseSync(file);
+  try {
+    const write = writer.prepare("UPDATE maintenance_operations SET operation_json=? WHERE operation_id=?");
+    const put = (metadata, changes = {}) => write.run(JSON.stringify({ ...latest, metadata, ...changes }), latest.operationId);
+    writer.exec("BEGIN IMMEDIATE");
+    put(complete);
+    assert.equal(read(), false);
+    writer.exec("COMMIT");
+    assert.equal(read(), true);
+    JSON.parse = (...args) => { decoded.push(Buffer.byteLength(args[0])); return parse(...args); };
+    try { assert.equal(store.isLatestUpdateBackupRetiredReadonly(candidateId, "f".repeat(64)), false); }
+    finally { JSON.parse = parse; }
+    assert.deepEqual(decoded, []);
+    for (const status of ["removed", "already-removed", "unknown", "retained"]) {
+      put({ binding, result: { status } });
+      assert.equal(read(), status === "removed" || status === "already-removed", status);
+    }
+    put({ binding, updateBackupPrune: { complete: 1 } });
+    assert.equal(read(), false);
+    put(complete, { revision: 0 });
+    assert.equal(read(), false);
+    write.run("{", latest.operationId);
+    assert.equal(read(), false);
+    write.run(JSON.stringify({ ...latest, metadata: { binding } }).replace(/}$/, `,"metadata":${JSON.stringify(complete)}}`),
+      latest.operationId);
+    assert.equal(read(), true, "legacy JSON uses the last occurrence of a duplicate field");
+    write.run(JSON.stringify({ ...latest, metadata: complete }, null, 2).replace('"complete"', '"compl\\u0065te"'),
+      latest.operationId);
+    assert.equal(read(), true, "escaped keys are decoded by the existing reader");
+    write.run(JSON.stringify({ ...latest, metadata: { binding, result: { status: "removed" } } })
+      .replace('"removed"', '"remov\\u0065d"'), latest.operationId);
+    assert.equal(read(), true, "escaped status is decoded by the existing reader");
   } finally { writer.close(); }
 });
 

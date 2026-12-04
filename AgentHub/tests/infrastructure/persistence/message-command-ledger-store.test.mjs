@@ -20,6 +20,35 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("batch receipt projection preserves order, runtime fallback and canonical updates", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-batch-receipts-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  const external = new MessageCommandLedgerStore({ dataDir });
+  t.after(async () => { external.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const first = accept(store, "one");
+  const second = accept(store, "two");
+  const runtimeOnly = messageCommandFixture({ clientUserMessageId: "runtime-only" }).receipt;
+  const inputs = [second.receipt, runtimeOnly, first.receipt, second.receipt];
+
+  assert.deepEqual(store.projectReceipts([]), []);
+  const before = store.projectReceipts(inputs);
+  assert.deepEqual(before, inputs.map(receipt => store.projectReceipt(receipt)));
+  assert.equal(before[1], runtimeOnly);
+  assert.notEqual(before[0].result, before[3].result);
+
+  external.cancelQueuedInput(second.item);
+  const after = store.projectReceipts(inputs);
+  assert.deepEqual(after, inputs.map(receipt => store.projectReceipt(receipt)));
+  assert.equal(after[0].result.cancelled, true);
+  assert.equal(after[3].result.cancelled, true);
+  assert.deepEqual(after.slice(1, 3), before.slice(1, 3));
+
+  const exactInputs = [accept(store, "shared\0one").receipt, accept(store, "shared\0two").receipt];
+  const exact = store.projectReceipts(exactInputs);
+  assert.deepEqual(exact, exactInputs.map(receipt => store.projectReceipt(receipt)));
+  assert.deepEqual(exact.map(receipt => receipt.fingerprint), exactInputs.map(receipt => receipt.fingerprint));
+});
+
 test("a reopened SQLite ledger reserves dispatch using the full stored occupancy key", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-occupancy-key-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));

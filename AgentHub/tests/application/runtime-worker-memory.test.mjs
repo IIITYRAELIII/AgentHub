@@ -71,6 +71,33 @@ test("worker memory failures and missing native fields remain explicitly unknown
   worker.emit("exit", 0);
 });
 
+test("a held or failed worker CPU read leaves heap sampling and replacement independent", async () => {
+  const observer = createRuntimeWorkerMemoryObserver();
+  const cpu = Promise.withResolvers();
+  let heap = 100, reads = 0;
+  const worker = fakeWorker(8, () => ({ ...values, used_heap_size: ++heap }));
+  worker.cpuUsage = () => { reads++; return cpu.promise; };
+  observer.register("runtimeState", worker);
+  const first = observer.schedule();
+  await new Promise(resolve => setImmediate(resolve));
+  await observer.schedule();
+  const observed = observer.snapshot().runtimeState.workers[0];
+  assert.equal(observed.usedHeapBytes, 102);
+  assert.equal(observed.cpuSampleAtMs, undefined);
+  assert.equal(reads, 1);
+  worker.emit("exit", 0);
+  const next = fakeWorker(8, () => values);
+  next.cpuUsage = () => Promise.reject(new Error("unavailable"));
+  observer.register("runtimeState", next);
+  cpu.resolve({ user: 99, system: 11 });
+  await first;
+  await observer.sample();
+  const replacement = observer.snapshot().runtimeState.workers[0];
+  assert.equal(replacement.generation, 2);
+  assert.equal(replacement.usedHeapBytes, 101);
+  assert.equal(replacement.cpuUserUs, undefined);
+});
+
 test("worker memory observation bound never restricts actual worker admission or guesses omitted heaps", async () => {
   const observer = createRuntimeWorkerMemoryObserver();
   const workers = Array.from({ length: 18 }, (_, index) => fakeWorker(index + 1, () => values));
@@ -120,6 +147,11 @@ test("supported native worker statistics observe an existing benign worker witho
     assert.ok(result.usedHeapBytes > 0);
     assert.ok(result.totalHeapBytes >= result.usedHeapBytes);
     assert.ok(result.externalBytes >= 256 * 1024);
+    if (typeof worker.cpuUsage === "function") {
+      assert.ok(result.workers[0].cpuUserUs >= 0);
+      assert.ok(result.workers[0].cpuSystemUs >= 0);
+      assert.ok(result.workers[0].cpuSampleAtMs > 0);
+    }
     assert.equal("rssBytes" in result, false);
   } finally { worker.postMessage("close-own-fixture"); await exited; }
 });
@@ -131,7 +163,8 @@ test("existing trace persists bounded worker numeric frames without replacing it
   await trace.initialize();
   try {
     const privateView = { activeWorkers: 1, sampledWorkers: 0, usedHeapBytes: null,
-      failedSamples: 1, private: 123, workers: [{ path: "SECRET" }] };
+      failedSamples: 1, private: 123, workers: [{ path: "SECRET", threadId: 7, generation: 2,
+        cpuUserUs: 15000, cpuSystemUs: 1000, cpuSampleAtMs: 42 }] };
     const sampler = createRuntimePerformanceSampler({ trace: trace.service, instanceId: "worker-memory",
       cpuSample: { start() {}, stop() {} },
       readHealth: () => ({ diagnostics: {
@@ -152,6 +185,9 @@ test("existing trace persists bounded worker numeric frames without replacing it
     assert.equal(Object.keys(frames[0].metrics).length, 64);
     assert.deepEqual(frames[1].metrics, { "workers.usageSync.activeWorkers": 1,
       "workers.usageSync.sampledWorkers": 0, "workers.usageSync.failedSamples": 1 });
+    assert.equal(frames[1].owner, "usageSync");
+    assert.deepEqual(frames[1].workerCpu, [{ threadId: 7, generation: 2,
+      cpuUserUs: 15000, cpuSystemUs: 1000, cpuSampleAtMs: 42 }]);
     assert.doesNotMatch(JSON.stringify(frames), /SECRET|private|usedHeapBytes/);
   } finally {
     assert.equal(path.dirname(root), os.tmpdir());

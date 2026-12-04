@@ -39,8 +39,12 @@ export function createRuntimePerformanceSampler({ trace, readHealth, instanceId,
           const value = view[key];
           if (typeof value === "number" && Number.isFinite(value)) workerMetrics[`workers.${owner}.${key}`] = value;
         }
+        const workerCpu = (view.workers ?? []).filter(worker => Number.isSafeInteger(worker.cpuSampleAtMs))
+          .map(({ threadId, generation, cpuSampleAtMs, cpuUserUs, cpuSystemUs }) =>
+            ({ threadId, generation, cpuSampleAtMs, cpuUserUs, cpuSystemUs }));
         trace.recordBestEffort({ commandId: `runtime:${instanceId}`, stage: "runtime-health",
-          transport: "runtime", outcome: "succeeded", metadata: { metrics: workerMetrics, sampleIntervalMs: intervalMs } });
+          transport: "runtime", outcome: "succeeded", metadata: { metrics: workerMetrics, sampleIntervalMs: intervalMs,
+            ...(workerCpu.length ? { owner, workerCpu } : {}) } });
       }
     } catch { /* Diagnostics cannot fail application work. */ }
     finally { void scheduleRuntimeWorkerMemory()?.catch(() => {}); }
