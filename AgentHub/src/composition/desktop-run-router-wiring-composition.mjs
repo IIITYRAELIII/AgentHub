@@ -303,6 +303,7 @@ export function createDesktopRunRouterWiring({
       boardTaskUpdate: (params, context) => taskBoardController.update(params, { ...context, taskOperationReceipt: true }),
       boardTaskRead: (params, context) => taskBoardController.read(params, context),
       boardTaskOperationCancel: (params) => taskBoardController.cancelOperation(params),
+      boardTaskRebase: (params, context) => taskBoardController.rebase(params, context),
       cancelDesktopPreparedStart: params => services.hubMcpService.cancelDesktopPreparedStart(params),
       cancelDesktopDependencyWait: params => services.taskLifecycle.cancelDependencyWait(params),
       manualLockInventory: () => manualLockInventory({

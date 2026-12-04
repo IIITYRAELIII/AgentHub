@@ -57,7 +57,7 @@ export class DesktopTaskBoardController {
     if (!operation && !task) task = readCard();
     const readOperations = () => id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [];
     const taskOperations = timing ? timing.sync("task-card-operation-read", readOperations) : readOperations();
-    return { task, taskOperations,
+    return { task, taskOperations, taskRebase: task && id ? this.hubMcpService?.latestTaskRebase?.(id) ?? null : null,
       ...(operation ? { operation } : {}) };
   }
 
@@ -237,6 +237,11 @@ export class DesktopTaskBoardController {
       cancellationRequestId: params.requestId, expectedArgumentsHash: params.argumentsHash,
       expectedTaskRevision: params.expectedRevision });
     return { ...this.read({ id: task.id }), cancellation };
+  }
+
+  rebase(params, context) {
+    if (!this.hubMcpService) throw new Error("Перебазирование задачи недоступно");
+    return this.hubMcpService.rebaseDesktopTask(params, context);
   }
 
   moveColumn(params) {

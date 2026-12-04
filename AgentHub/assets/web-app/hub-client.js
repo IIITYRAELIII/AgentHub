@@ -2601,7 +2601,7 @@ async function control(action, params = {}, { signal } = {}) {
   const commandId = params.clientTraceId
     || (action !== "deferred-input" && params.clientUserMessageId)
     || commandTrace.currentId() || commandTrace.newId();
-  const taskOperationId = ["board-task-create", "board-task-update", "board-task-status", "board-task-complete", "board-task-remove"].includes(action)
+  const taskOperationId = ["board-task-create", "board-task-update", "board-task-status", "board-task-complete", "board-task-remove", "board-task-rebase"].includes(action)
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();
   const tracedParams = { ...params, ...(taskOperationId ? { operationId: taskOperationId } : {}), clientTraceId: commandId, clientTiming: params.clientTiming ?? {
@@ -5749,6 +5749,16 @@ document.addEventListener("agenthub:board-action", (event) => {
     void control("board-task-read", { id: detail.id }).then(result =>
       window.AgentHubTaskBoard.showOperations({ id: detail.id, result }),
       error => agentHub.toast(String(error?.message ?? error)));
+    return;
+  }
+  if (detail.type === "rebase") {
+    const { type, ...params } = detail;
+    void control("board-task-rebase", params).then(
+      () => undefined, error => agentHub.toast(String(error?.message ?? error)),
+    ).then(() => control("board-task-read", { id: detail.id })).then(
+      result => window.AgentHubTaskBoard.showOperations({ id: detail.id, result }),
+      error => agentHub.toast(String(error?.message ?? error)),
+    );
     return;
   }
   if (detail.type === "operation-cancel") {

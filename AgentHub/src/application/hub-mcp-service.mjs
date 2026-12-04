@@ -39,7 +39,7 @@ const MUTATING_TOOLS = new Set([
   "hub_task_create", "hub_task_update", "hub_task_checklist_update", "hub_task_move", "hub_task_start", "hub_task_reassign", "hub_task_launch_cancel", "hub_task_claim", "hub_task_status_update", "hub_task_operation_cancel", "hub_task_legacy_git_adopt", "hub_task_complete", "hub_task_delete",
   "hub_task_attachment_add", "hub_workspace_rules_update", "hub_stream_rules_update",
   "hub_stream_message_send",
-  "hub_task_operation_reconcile",
+  "hub_task_operation_reconcile", "hub_task_rebase",
   TASK_COMPLETE_BATCH,
 ]);
 
@@ -804,6 +804,13 @@ export class HubMcpService {
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
         dependency_override_reason: { type: "string", maxLength: 2000, description: "Only for an explicit user instruction to bypass a prerequisite release wait, e.g. Task consolidation. Persist that instruction here; ordinary start is not an override." },
       }, ["task_id"]),
+      tool("hub_task_rebase", "Rebase a managed Task onto the source projection of published main. Read the result receipt. If conflict, stage the listed files in the issued checkout, then continue or cancel using the original receipt ID and argument hash. No workflow status or release effect.", {
+        task_id: { type: "string" },
+        expected_task_revision: { type: "integer", minimum: 1 },
+        action: { type: "string", enum: ["start", "read", "continue", "cancel"] },
+        operation_request_id: { type: "string", description: "Original rebase request ID for read, continue or cancel." },
+        expected_arguments_hash: { type: "string", description: "Original rebase arguments hash for read, continue or cancel." },
+      }, ["task_id", "expected_task_revision", "action"]),
       tool("hub_task_status_update", "Change Task workflow status. Use status_mode=manual only for an explicit user instruction to set the status without Git or release effects. With the mode omitted, Integrate, Accept and verified Done use their existing Git and release evidence.", {
         task_id: { type: "string" },
         status_mode: { type: "string", enum: ["manual"], description: "Explicit user-selected workflow status. Cannot be combined with integration or delivery evidence." },
@@ -1101,6 +1108,52 @@ export class HubMcpService {
     return this.#taskOperationReadback({ actorKind: "authenticated-user" }, {
       operation_request_id: operationId, expected_arguments_hash: expectedHash, task_id: task.id,
     });
+  }
+
+  rebaseDesktopTask(params, context) {
+    const task = this.#taskById(params.id);
+    const operationId = params.operationId ?? context.commandId;
+    const args = { task_id: task.id, request_id: operationId, expected_task_revision: params.expectedRevision,
+      action: params.action, ...(params.operationRequestId ? { operation_request_id: params.operationRequestId,
+        expected_arguments_hash: params.argumentsHash } : {}) };
+    return this.runDesktopTaskOperation(task, operationId, null, () => this.#rebaseTask(args),
+      { receiptOnly: true, toolName: "hub_task_rebase", parameters: args });
+  }
+
+  latestTaskRebase(taskId) {
+    const row = this.workspaceCatalog.latestTaskRebaseOperation?.(taskId);
+    if (!row) return null;
+    if (row.result?.taskRebase) return row.result.taskRebase;
+    const args = row.taskExecution?.arguments;
+    if (args?.action !== "start") return null;
+    return { operationRequestId: row.requestId, argumentsHash: row.argumentsHash, taskRevision: args.expected_task_revision,
+      status: this.#pendingMutations.has(row.requestId) ? "running" : "pending" };
+  }
+
+  async #rebaseTask(args) {
+    const task = this.#taskById(args.task_id);
+    const { action, expected_task_revision: revision } = args;
+    if (!["start", "read", "continue", "cancel"].includes(action) || !Number.isSafeInteger(revision) || revision < 1) {
+      throw new TaskInputValidationError("Managed rebase requires an action and exact Task revision");
+    }
+    const originalId = requiredText(action === "start" ? args.request_id : args.operation_request_id,
+      "original rebase operation id", 200);
+    const original = this.workspaceCatalog.mcpOperation(originalId);
+    const originalArgs = original?.taskExecution?.arguments;
+    if (original?.toolName !== "hub_task_rebase" || originalArgs?.action !== "start"
+        || originalArgs.task_id !== task.id || original.taskExecution.taskWorkspaceId !== task.workspaceId
+        || originalArgs.expected_task_revision !== revision
+        || (action === "start" ? args.operation_request_id != null || args.expected_arguments_hash != null
+          : args.expected_arguments_hash !== original.argumentsHash || originalId === args.request_id)) {
+      throw new TaskInputValidationError("Managed rebase original receipt does not match");
+    }
+    if (action !== "start" && this.#pendingMutations.has(originalId)) throw new TaskInputValidationError("Original rebase is still running");
+    if (["start", "continue"].includes(action) && task.revision !== revision) {
+      throw new TaskInputValidationError("Task revision changed during rebase");
+    }
+    const result = await this.taskLifecycle.rebaseOnMain({ taskId: task.id, taskRevision: revision,
+      operationRequestId: originalId, action });
+    return { id: task.id, taskRebase: { ...result, argumentsHash: original.argumentsHash, taskRevision: revision } };
   }
 
   listTaskOperations(taskId) {
@@ -1471,6 +1524,8 @@ export class HubMcpService {
         return this.#cancelTaskLaunch(context, args);
       case "hub_task_claim":
         return this.#claimTask(context, args);
+      case "hub_task_rebase":
+        return this.#rebaseTask(args);
       case "hub_task_status_update":
         return args.status_mode === undefined
           ? this.#updateTaskWorkflowStatus(context, args) : this.#updateManualTaskStatus(context, args);
@@ -3411,7 +3466,7 @@ export class HubMcpService {
         } finally { this.#pendingMutations.delete(requestId); }
       }
     };
-    const tracedTaskOperation = toolName === "hub_task_claim"
+    const tracedTaskOperation = toolName === "hub_task_claim" || toolName === "hub_task_rebase"
       || toolName === "hub_task_operation_reconcile" && args.dependency_input_recovery != null;
     const pending = tracedTaskOperation && this.taskGitWorkspaces?.withOperationTrace
       ? this.taskGitWorkspaces.withOperationTrace({ operationId: requestId, taskId: args.task_id }, execute)
