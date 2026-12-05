@@ -2,7 +2,7 @@ import { observeRuntimeWorkerMemory } from "../../application/runtime-worker-mem
 import { Worker } from "node:worker_threads";
 
 const workerUrl = new URL("./codex-rollout-activity-worker.mjs", import.meta.url);
-const plainStreamReads = new Map(["activity", "history", "admission"].map(kind => [
+const plainStreamReads = new Map(["activity", "history", "admission", "subagentRecovery"].map(kind => [
   kind, { replies: 0, failures: 0, streamBytes: 0 },
 ]));
 
@@ -11,7 +11,7 @@ export function codexRolloutReadDiagnostics() {
 }
 
 const activityScans = new Map();
-const activityCallers = new Set(["catalog", "taskSnapshot", "terminalAttachment"]);
+const activityCallers = new Set(["catalog", "taskSnapshot", "terminalAttachment", "terminalAudit", "lifecycle"]);
 
 export function codexRolloutActivityScanDiagnostics() {
   return Object.fromEntries([...activityScans].map(([key, totals]) => [key, { ...totals }]));

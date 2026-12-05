@@ -853,7 +853,12 @@ export async function readCodexRolloutTail(transcriptPath, {
   }
 }
 
-export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
+export function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, options) {
+  return findCodexTurnsStartOffsetFromTail(transcriptPath, [turnId], options);
+}
+
+// Return the earliest of the requested turns' latest starts, or zero if any is missing.
+export async function findCodexTurnsStartOffsetFromTail(transcriptPath, turnIds, {
   openImpl = open,
   handle: openHandle = null,
   endOffset,
@@ -862,8 +867,8 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
   onRead,
   chunkBytes = DEFAULT_TURN_START_SEARCH_BYTES,
 } = {}) {
-  const requestedTurnId = String(turnId ?? "").trim();
-  if (!requestedTurnId) throw new Error("Codex turn id is required");
+  const remaining = new Set(turnIds.map(id => String(id ?? "").trim()));
+  if (!remaining.size || remaining.has("")) throw new Error("Codex turn id is required");
   const handle = openHandle ?? await openImpl(transcriptPath, "r");
   try {
     const info = await handle.stat();
@@ -932,7 +937,8 @@ export async function findCodexTurnStartOffsetFromTail(transcriptPath, turnId, {
             const entry = JSON.parse(line.toString("utf8"));
             if (entry?.type === "event_msg"
               && entry.payload?.type === "task_started"
-              && String(entry.payload?.turn_id ?? "").trim() === requestedTurnId) {
+              && remaining.delete(String(entry.payload?.turn_id ?? "").trim())
+              && !remaining.size) {
               return start + lineStart;
             }
           } catch {
@@ -979,7 +985,7 @@ export async function readCodexRecentTerminalTurns(transcriptPath, {
   );
 }
 
-async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, { signal } = {}) {
+async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, { signal, onRead } = {}) {
   let pendingParts = [];
   let pendingLength = 0;
   let bytesRead = 0;
@@ -994,6 +1000,7 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
   };
 
   for await (const chunk of input) {
+    onRead?.(Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk));
     if (signal) await setImmediate(undefined, { signal });
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytesRead += buffer.length;
@@ -1772,6 +1779,19 @@ export async function findCodexRolloutPath(threadId, startedAt, {
   return index.get(normalizedThreadId.toLowerCase()) ?? "";
 }
 
+const exactTurnReads = { requests: 0, forwardPasses: 0, reverseBytes: 0, forwardBytes: 0 };
+export function codexExactTurnReadDiagnostics() {
+  return { ...exactTurnReads };
+}
+
+function countExactForwardBytes(bytes) {
+  exactTurnReads.forwardBytes += bytes;
+}
+
+function countExactReverseBytes(bytes) {
+  exactTurnReads.reverseBytes += bytes;
+}
+
 async function scanCodexTurnJsonlFromOffset(
   transcriptPath,
   accumulator,
@@ -1781,7 +1801,7 @@ async function scanCodexTurnJsonlFromOffset(
   const input = createReadStreamImpl(transcriptPath, { start, signal });
   const { bytesRead, pending } = await scanJsonlChunks(input, (entry) => {
     accumulator.accept(entry);
-  }, Number.POSITIVE_INFINITY, { signal });
+  }, Number.POSITIVE_INFINITY, { signal, onRead: countExactForwardBytes });
   if (pending.length) {
     try {
       accumulator.accept(JSON.parse(pending.toString("utf8").replace(/\r$/u, "")));
@@ -1802,9 +1822,10 @@ export async function scanCodexTurnJsonlIncrementally(transcriptPath, turnId, {
 } = {}) {
   signal?.throwIfAborted();
   const accumulator = createTurnAccumulator(turnId);
+  exactTurnReads.requests++;
   let position;
   try {
-    position = await findTurnStartImpl(transcriptPath, turnId);
+    position = await findTurnStartImpl(transcriptPath, turnId, { onRead: countExactReverseBytes });
   } catch {
     position = 0;
   }
@@ -1813,6 +1834,7 @@ export async function scanCodexTurnJsonlIncrementally(transcriptPath, turnId, {
   for (let attempt = 0; attempt < Math.max(1, attempts); attempt += 1) {
     signal?.throwIfAborted();
     try {
+      exactTurnReads.forwardPasses++;
       position = await scanCodexTurnJsonlFromOffset(
         transcriptPath,
         accumulator,

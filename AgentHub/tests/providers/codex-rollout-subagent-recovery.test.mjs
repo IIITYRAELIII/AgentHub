@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { readCodexRolloutActivityOnCurrentThread } from "../../src/providers/codex/codex-rollout-activity.mjs";
-import { recoverCodexRolloutSubagents } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
+import { codexRolloutReadDiagnostics, recoverCodexRolloutSubagents } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 
 test("archive recovery uses byte occurrence evidence beyond the live tail and protects client identity", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-subagent-recovery-"));
@@ -26,7 +26,11 @@ test("archive recovery uses byte occurrence evidence beyond the live tail and pr
     await appendFile(file, JSON.stringify({ type: "response_item", payload: { type: "tool_output", text: "x".repeat(17 * 1024 * 1024) } }) + "\n");
     await appendFile(file, JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: "new-turn" } }) + "\n");
     const candidates = [{ turnId: "old-turn", sourceOccurrenceId: occurrence }];
-    const recovered = await recoverCodexRolloutSubagents(file, candidates);
+    const before = codexRolloutReadDiagnostics().subagentRecovery;
+    const recovered = await recoverCodexRolloutSubagents(file, [...candidates, { turnId: "new-turn" }]);
+    const after = codexRolloutReadDiagnostics().subagentRecovery;
+    assert.equal(after.replies - before.replies, 1);
+    assert.ok(after.streamBytes - before.streamBytes >= 34 * 1024 * 1024);
     assert.equal(recovered.length, 1);
     assert.equal(recovered[0].role, "agent");
     assert.equal(recovered[0].agentThreadId, "child");

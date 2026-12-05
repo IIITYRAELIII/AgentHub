@@ -99,6 +99,22 @@ test("foreground and background attachment resolution attribute their reads to t
   }
 });
 
+test("terminal audit checks the active turn and attributes its activity read", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-audit-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { terminalAudit } = createCodexObservabilityComposition({
+    config: { codexRolloutContext: { scanIntervalSeconds: 1 } },
+  });
+  const file = path.join(root, "active.jsonl");
+  await writeFile(file, JSON.stringify({ timestamp: new Date().toISOString(),
+    type: "event_msg", payload: { type: "task_started", turn_id: turnId } }) + "\n");
+  const before = codexRolloutActivityScanDiagnostics();
+  assert.equal(await terminalAudit.isTurnActive({ path: file }, turnId), true);
+  const after = codexRolloutActivityScanDiagnostics();
+  assert.ok(Object.entries(after).some(([key, value]) => key.startsWith("terminalAudit.")
+    && value.streamBytes > (before[key]?.streamBytes ?? 0)));
+});
+
 test("activity scan diagnostics attribute coalesced reads and separate prefix, tail and cache", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "rollout-scan-metrics-"));
   t.after(() => rm(root, { recursive: true, force: true }));

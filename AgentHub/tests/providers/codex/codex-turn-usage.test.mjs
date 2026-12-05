@@ -5,12 +5,14 @@ import test from "node:test";
 
 
 import {
+  codexExactTurnReadDiagnostics,
   codexRecentTerminalTurnsFromJsonl,
   codexSubagentSpawnFromJsonl,
   codexTurnUsageFromJsonl,
   discoverCodexRollouts,
   discoverCodexSubagentRollouts,
   findCodexTurnStartOffsetFromTail,
+  findCodexTurnsStartOffsetFromTail,
   findCodexRolloutPath,
   readCodexRolloutSession,
   readCodexRolloutTail,
@@ -1872,17 +1874,46 @@ test("cold exact-turn lookup searches backward and scans forward from task start
   assert.equal(reads.reduce((total, read) => total + read.length, 0) < source.length, true);
 
   const starts = [];
+  const before = codexExactTurnReadDiagnostics();
+  reads.length = 0;
   const result = await scanCodexTurnJsonlIncrementally("large-rollout.jsonl", "turn-latest", {
     attempts: 1,
-    findTurnStartImpl: async () => start,
+    findTurnStartImpl: (file, id, options) => findCodexTurnStartOffsetFromTail(file, id, {
+      ...options, openImpl, chunkBytes: 512,
+    }),
     createReadStreamImpl: (_file, options) => {
       starts.push(options.start);
       return Readable.from([source.subarray(options.start)]);
     },
   });
   assert.deepEqual(starts, [start]);
+  const after = codexExactTurnReadDiagnostics();
+  assert.equal(after.requests - before.requests, 1);
+  assert.equal(after.forwardPasses - before.forwardPasses, 1);
+  assert.equal(after.reverseBytes - before.reverseBytes, reads.reduce((n, read) => n + read.length, 0));
+  assert.equal(after.forwardBytes - before.forwardBytes, source.length - start);
   assert.equal(result.status, "completed");
   assert.equal(result.usage.inputTokens, 70);
+});
+
+test("grouped backward lookup finds the latest start of each turn in one pass", async () => {
+  const started = id => JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: id } }) + "\n";
+  const prefix = started("old") + started("first") + started("other");
+  const source = Buffer.from(prefix + started("first") + started("second") + "{}\n".repeat(500));
+  const handle = {
+    stat: async () => ({ size: source.length }),
+    read: async (buffer, offset, length, position) => ({
+      bytesRead: source.copy(buffer, offset, position, position + length),
+    }),
+  };
+  let bytes = 0;
+  const options = { handle, chunkBytes: 47, onRead: n => { bytes += n; } };
+  const ids = ["second", "first", " first "];
+  assert.equal(await findCodexTurnsStartOffsetFromTail("fixture", ids, options), Buffer.byteLength(prefix));
+  assert.ok(bytes <= source.length);
+  bytes = 0;
+  assert.equal(await findCodexTurnsStartOffsetFromTail("fixture", ["missing", "second"], options), 0);
+  assert.equal(bytes, source.length);
 });
 
 test("backward lookup crosses a long record and respects escaped starts and byte boundaries", async () => {
