@@ -51,6 +51,11 @@ async function respond(message) {
     kind: workerData?.admission ? "admission" : message.options?.fullHistory ? "history" : "activity",
     streamBytes: 0,
   } : null;
+  if (readMetrics?.kind === "activity") {
+    readMetrics.caller = message.options?.readCaller;
+    readMetrics.forced = message.options?.reparseTail === true;
+    readMetrics.scan = "withoutStream";
+  }
   const timing = () => {
     if (!Number.isFinite(message.sentAt)) return null;
     const finishedAt = performance.timeOrigin + performance.now();
