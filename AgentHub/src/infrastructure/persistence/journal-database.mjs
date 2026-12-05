@@ -333,7 +333,8 @@ function projectionVersion(payload) {
   }));
 }
 
-function upsertVirtualEntries(database, entries) {
+function upsertVirtualEntries(database, entries, { replaceAll = false } = {}) {
+  const retained = replaceAll ? [] : null;
   const insertTurnIndex = database.prepare(`
     INSERT INTO journal_turn_index
       (turn_ref, date, day_ms, workspace_id, stream_id, provider, thread_id, turn_id,
@@ -349,6 +350,9 @@ function upsertVirtualEntries(database, entries) {
       turn_id = excluded.turn_id,
       completed_at_ms = excluded.completed_at_ms,
       html = excluded.html
+    WHERE (date, day_ms, workspace_id, stream_id, provider, thread_id, turn_id, completed_at_ms, html)
+       IS NOT (excluded.date, excluded.day_ms, excluded.workspace_id, excluded.stream_id, excluded.provider,
+               excluded.thread_id, excluded.turn_id, excluded.completed_at_ms, excluded.html)
   `);
   for (const entry of Array.isArray(entries) ? entries : []) {
     const turnRef = String(entry?.turnRef ?? "").trim().slice(0, 1024);
@@ -358,6 +362,7 @@ function upsertVirtualEntries(database, entries) {
     const threadId = String(entry?.threadId ?? "").trim().slice(0, 256);
     const turnId = String(entry?.turnId ?? "").trim().slice(0, 256);
     if (!turnRef || !workspaceId || !streamId || !provider || !threadId || !turnId) continue;
+    retained?.push(turnRef);
     insertTurnIndex.run(
       turnRef,
       String(entry.date ?? "").trim().slice(0, 10),
@@ -370,6 +375,10 @@ function upsertVirtualEntries(database, entries) {
       Math.max(0, Number(entry.completedAtMs) || 0),
       String(entry.html ?? ""),
     );
+  }
+  if (retained) {
+    database.prepare("DELETE FROM journal_turn_index WHERE turn_ref NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(retained));
   }
 }
 
@@ -458,12 +467,15 @@ function writeProjection(database, payload, {
     database.prepare(`DELETE FROM journal_days WHERE date NOT IN (${keep})`).run(...preserved);
     const dropTurn = database.prepare("DELETE FROM journal_turns WHERE id = ?");
     for (const id of Object.keys(turns)) dropTurn.run(id);
+  } else if (virtualComplete) {
+    database.prepare("DELETE FROM journal_days WHERE date NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(Object.keys(days)));
+    database.prepare("DELETE FROM journal_turns WHERE id NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(Object.keys(turns)));
   } else {
     database.exec("DELETE FROM journal_days; DELETE FROM journal_turns;");
   }
-  if (virtualComplete) {
-    database.exec("DELETE FROM journal_turn_index;");
-  } else if (virtualDates.length) {
+  if (!virtualComplete && virtualDates.length) {
     const placeholders = virtualDates.map(() => "?").join(", ");
     // Removed or moved turns must not retain stale lazy bodies after a partial
     // day replacement. Other dates' bodies remain byte-for-byte unchanged.
@@ -474,12 +486,16 @@ function writeProjection(database, payload, {
       .run(...virtualDates);
   }
   const insertDay = database.prepare(
-    "INSERT INTO journal_days (date, html) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET html = excluded.html",
+    `INSERT INTO journal_days (date, html) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET html = excluded.html
+     WHERE html IS NOT excluded.html`,
   );
   for (const [date, dayHtml] of Object.entries(days)) insertDay.run(date, dayHtml);
-  const insertTurn = database.prepare("INSERT INTO journal_turns (id, html) VALUES (?, ?)");
+  const insertTurn = database.prepare(
+    `INSERT INTO journal_turns (id, html) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET html = excluded.html
+     WHERE html IS NOT excluded.html`,
+  );
   for (const [id, turnHtml] of Object.entries(turns)) insertTurn.run(id, turnHtml);
-  upsertVirtualEntries(database, entries);
+  upsertVirtualEntries(database, entries, { replaceAll: virtualComplete });
   const resolvedVersion = String(version || projectionVersion(payload));
   database.prepare(`
     INSERT INTO journal_meta (id, schema_version, source_version, updated_at, html, summary_json)

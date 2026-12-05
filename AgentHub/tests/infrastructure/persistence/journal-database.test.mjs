@@ -12,6 +12,39 @@ import {
   replaceJournalProjectionFromMarkdown,
 } from "../../../src/application/journal-projection-service.mjs";
 
+test("full replacement prunes absent or invalid entries and only writes changed fragments", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-journal-prune-"));
+  const file = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(file);
+  t.after(async () => { journal.close(); await rm(root, { recursive: true, force: true }); });
+  const entry = id => ({ turnRef: id, workspaceId: "w", streamId: "s", provider: "codex",
+    threadId: "thread", turnId: id, date: "01.01.2026", html: id });
+  const payload = { html: "index", days: { kept: "d", removed: "old" }, turns: { kept: "t", removed: "old" },
+    entries: ["kept", "removed", "invalid"].map(entry) };
+  await journal.replaceProjection(payload);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE changes_seen (table_name TEXT, action TEXT)");
+    for (const table of ["journal_days", "journal_turns", "journal_turn_index"]) {
+      for (const action of ["insert", "update", "delete"]) {
+        db.exec(`CREATE TRIGGER count_${table}_${action} AFTER ${action} ON ${table}
+          BEGIN INSERT INTO changes_seen VALUES ('${table}', '${action}'); END`);
+      }
+    }
+    await journal.replaceProjection({ ...payload, days: { kept: "d" }, turns: { kept: "corrected" },
+      entries: [entry("kept"), { ...entry("invalid"), threadId: "" }] });
+    assert.deepEqual(db.prepare("SELECT turn_ref FROM journal_turn_index").all().map(r => r.turn_ref), ["kept"]);
+    assert.equal(await journal.fragment("turn", "kept"), "corrected");
+    assert.equal(await journal.fragment("day", "removed"), null);
+    assert.equal(await journal.fragment("turn", "removed"), null);
+    const counts = db.prepare("SELECT table_name, action, count(*) AS n FROM changes_seen GROUP BY 1, 2 ORDER BY 1, 2").all();
+    assert.deepEqual(counts.map(row => Object.values(row)), [
+      ["journal_days", "delete", 1], ["journal_turn_index", "delete", 2],
+      ["journal_turns", "delete", 1], ["journal_turns", "update", 1],
+    ]);
+  } finally { db.close(); }
+});
+
 function turn(id, text) {
   const reference = Buffer.from(JSON.stringify(["codex", "thread-1", id]), "utf8")
     .toString("base64url");

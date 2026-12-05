@@ -1683,7 +1683,7 @@ async function scanRolloutActivity(
     throw error;
   }
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
-  const wantsTail = includeHistoricalImages === false && !fullHistory && Boolean(requestedTerminalTurnId);
+  const wantsTail = includeHistoricalImages === false && !fullHistory;
   let prior = imageReplay ? imageReplay.prior : fullHistory ? null : cachedActivity(normalized, shouldPinCache());
   let sourceGeneration;
   let extendsPrior;

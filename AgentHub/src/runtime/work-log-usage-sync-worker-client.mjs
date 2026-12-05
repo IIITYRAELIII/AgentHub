@@ -18,7 +18,7 @@ const TRACE_MEASUREMENTS = [
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "factsPrepareMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
-  "revisionCheckMs", "workspaceBatchCount", "workspaceReferenceCount",
+  "revisionCheckMs", "renderedDayCount", "workspaceBatchCount", "workspaceReferenceCount",
   "accountingPointReads",
   "sourceRecords", "eligibleRecords", "targetLookups", "recordBytes",
 ];
