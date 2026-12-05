@@ -22,6 +22,10 @@ const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 const safeRelative = name => typeof name === "string" && name && !path.isAbsolute(name)
   && name.split(/[/\\]/u).every(part => part && part !== "." && part !== ".." && !part.includes(":"));
 
+// Manifest entries pass safeRelative before insertion. No drive, empty, dot
+// or parent component remains to resolve against the process working directory.
+const manifestPathKey = name => process.platform === "win32" ? name.replaceAll("/", "\\").toLowerCase() : name;
+
 function completedProgress(binding, progress, logicalBytes = progress.logicalBytes ?? 0) {
   const { proof, ...checkpoint } = progress;
   return { ...checkpoint, complete: true, receipt: { sourceId: binding.sourceId, proofDigest: binding.proofDigest,
@@ -131,13 +135,15 @@ export class RuntimeUpdateBackupRetention {
     const names = new Map();
     for (const file of snapshot.retentionFiles ?? snapshot.files) {
       if (!safeRelative(file.path) || !Number.isSafeInteger(file.bytes) || file.bytes < 0
-        || !/^[a-f0-9]{64}$/u.test(file.sha256 ?? "") || names.has(normalize(file.path))) {
+        || !/^[a-f0-9]{64}$/u.test(file.sha256 ?? "")) {
         throw new Error("backup-manifest-unproven");
       }
-      names.set(normalize(file.path), file);
+      const key = manifestPathKey(file.path);
+      if (names.has(key)) throw new Error("backup-manifest-unproven");
+      names.set(key, file);
     }
     if (snapshot.files.some(file => {
-      const saved = names.get(normalize(file.path));
+      const saved = names.get(manifestPathKey(file.path));
       return !saved || saved.path !== file.path || saved.bytes !== file.bytes || saved.sha256 !== file.sha256;
     })) {
       throw new Error("backup-payload-manifest-changed");
