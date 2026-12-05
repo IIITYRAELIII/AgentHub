@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { constants, zstdCompressSync } from "node:zlib";
+import { createCodexObservabilityComposition } from "../../../src/composition/codex-observability-composition.mjs";
 import {
+  codexRolloutActivityScanDiagnostics,
   codexRolloutReadDiagnostics,
   readCodexRolloutActivityInWorker,
 } from "../../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
@@ -13,10 +15,69 @@ import {
   readCodexAdmissionActivity,
   parseCodexRolloutActivity,
   readCodexRolloutActivity,
+  readCodexTerminalAttachmentActivity,
 } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 
 const turnId = "long-turn";
 const analysisText = "x".repeat(1_000);
+
+test("foreground and background attachment resolution attribute their reads to the terminal owner", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-terminal-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { resolveTerminalAttachments } = createCodexObservabilityComposition({
+    config: { codexRolloutContext: { scanIntervalSeconds: 1 } },
+  });
+  const body = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: turnId },
+  }) + "\n";
+  for (const foreground of [true, false]) {
+    const rolloutPath = path.join(root, foreground ? "foreground.jsonl" : "background.jsonl");
+    await writeFile(rolloutPath, body);
+    const before = codexRolloutActivityScanDiagnostics();
+    let settled = false;
+    const attachments = await resolveTerminalAttachments({ rolloutPath, historicalRecovery: true }, turnId, {
+      foreground, verifySnapshotCompleteness: true, onSettled: () => { settled = true; },
+    });
+    assert.deepEqual(attachments, []);
+    assert.equal(settled, true);
+    const after = codexRolloutActivityScanDiagnostics();
+    const key = "terminalAttachment.whole";
+    assert.equal((after[key]?.streamBytes ?? 0) - (before[key]?.streamBytes ?? 0), Buffer.byteLength(body));
+    assert.deepEqual(after["other.whole"], before["other.whole"]);
+  }
+});
+
+test("activity scan diagnostics attribute coalesced reads and separate prefix, tail and cache", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-scan-metrics-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "private-fixture.jsonl");
+  const body = lines(0, 3);
+  const delta = lines(3, 4);
+  await writeFile(file, body);
+  const options = { tailBytes: 512 };
+  const before = codexRolloutActivityScanDiagnostics();
+  await Promise.all([
+    readCodexRolloutActivity(file, { ...options, readCaller: "catalog" }),
+    readCodexRolloutActivity(file, { ...options, readCaller: "taskSnapshot" }),
+  ]);
+  await readCodexRolloutActivity(file, { ...options, readCaller: "taskSnapshot" });
+  await readCodexTerminalAttachmentActivity(file, { ...options, reparseTail: true });
+  await appendFile(file, delta);
+  await readCodexRolloutActivity(file, { ...options, readCaller: "private-fixture" });
+  const after = codexRolloutActivityScanDiagnostics();
+  function assertBucket(key, bytes, forced = 0) {
+    assert.equal(after[key].replies - (before[key]?.replies ?? 0), 1);
+    assert.equal(after[key].streamBytes - (before[key]?.streamBytes ?? 0), bytes);
+    assert.equal(after[key].forcedReplies - (before[key]?.forcedReplies ?? 0), forced);
+  }
+  assertBucket("catalog.imagePrefix", Buffer.byteLength(body));
+  assertBucket("taskSnapshot.withoutStream", 0);
+  assertBucket("terminalAttachment.tail", 512, 1);
+  assertBucket("other.append", Buffer.byteLength(delta));
+  assert.ok(!JSON.stringify(after).includes("private-fixture"));
+});
 
 test("rollout diagnostics count plain stream bytes for cold, cached and incremental reads", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "rollout-read-metrics-"));

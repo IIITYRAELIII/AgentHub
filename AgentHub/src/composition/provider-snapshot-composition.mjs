@@ -112,7 +112,9 @@ export function createProviderSnapshotComposition({
     readStoppedTurnRollout,
     knownRolloutPath: knownCodexRolloutPath,
     readCompletedTurnAnswer: readCodexCompletedTurnAnswer,
-    readRolloutActivity: readCodexRolloutActivity,
+    readRolloutActivity: (rolloutPath, options) => readCodexRolloutActivity(rolloutPath, {
+      ...options, readCaller: "taskSnapshot",
+    }),
     rolloutTurnState: codexRolloutTurnState,
     capturedOwner: capturedCodexExecutionOwner,
     runtimeActive: codexObservedRuntimeActive,

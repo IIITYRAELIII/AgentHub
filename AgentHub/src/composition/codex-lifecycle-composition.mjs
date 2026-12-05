@@ -4,7 +4,11 @@ import { CodexExecutableUpdateService } from "../infrastructure/process/codex-ex
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
-import { codexRolloutReadDiagnostics, warmCodexAdmissionWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import {
+  codexRolloutActivityScanDiagnostics,
+  codexRolloutReadDiagnostics,
+  warmCodexAdmissionWorker,
+} from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { agentHubRuntimeHealth } from "../application/runtime-health.mjs";
 import { runCodexAppServerCompatibilityCanary } from "./codex-app-server-canary.mjs";
 import { observeAgentHubProviderInitialized, observeAgentHubProviderInitializing,
@@ -71,6 +75,7 @@ export function createCodexLifecycleComposition({
   }));
   agentHubRuntimeHealth.setDiagnosticSource("codexExecutableUpdate", () => executableUpdates.diagnostics());
   agentHubRuntimeHealth.setDiagnosticSource("codexRolloutPlainReads", codexRolloutReadDiagnostics);
+  agentHubRuntimeHealth.setDiagnosticSource("codexRolloutActivityScans", codexRolloutActivityScanDiagnostics);
 
   async function start() {
     executableUpdates.startBackgroundChecks({

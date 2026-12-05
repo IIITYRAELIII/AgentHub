@@ -1826,6 +1826,12 @@ export async function readCodexRolloutActivityOnCurrentThread(
   const inputStart = appendOnly
     ? cached.size
     : scanGeneratedImagesBeforeTail || scanExactTerminalBeforeTail ? 0 : observationStart;
+  if (readMetrics?.kind === "activity") {
+    if (appendOnly) readMetrics.scan = "append";
+    else if (scanExactTerminalBeforeTail) readMetrics.scan = scanGeneratedImagesBeforeTail ? "imageAndTerminalPrefix" : "terminalPrefix";
+    else if (scanGeneratedImagesBeforeTail) readMetrics.scan = requestedTerminalTurnId ? "exactImagePrefix" : "imagePrefix";
+    else readMetrics.scan = inputStart ? "tail" : "whole";
+  }
   const input = createReadStream(normalized, {
     ...(inputStart > 0 ? { start: inputStart } : {}),
     end: Math.max(0, info.size - 1),
@@ -2155,7 +2161,7 @@ export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineA
 }
 
 export function readCodexTerminalAttachmentActivity(rolloutPath, options, onTiming) {
-  return readCodexTerminalRolloutInWorker(rolloutPath, options, onTiming);
+  return readCodexTerminalRolloutInWorker(rolloutPath, { ...options, readCaller: "terminalAttachment" }, onTiming);
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {
@@ -2203,6 +2209,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
   const pinCacheState = { requested: pinCache === true };
   const initiallyPinned = pinCacheState.requested;
   const operation = readCodexRolloutActivityInWorker(normalized, {
+    readCaller: options.readCaller,
     nowMs,
     freshnessMs,
     tailBytes,

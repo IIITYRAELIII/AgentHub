@@ -151,7 +151,9 @@ export function createCodexObservabilityComposition({
 
   const resolveTerminalAttachments = createCodexTerminalAttachmentResolver({
     knownRolloutPath,
-    readRolloutActivity: readCodexRolloutActivity,
+    readRolloutActivity: (rolloutPath, options) => readCodexRolloutActivity(rolloutPath, {
+      ...options, readCaller: "terminalAttachment",
+    }),
     readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
     importAttachments: importCodexAssistantAttachments,
   });
