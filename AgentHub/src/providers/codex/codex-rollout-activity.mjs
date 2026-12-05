@@ -1695,21 +1695,27 @@ async function scanRolloutActivity(
       if (!sameGeneration || (stale && !sameStat && !extendsPrior)) {
         prior = null;
       } else if (sameStat || (extendsPrior && (mightAppend || stale))) {
-        const images = await restoreDeferredImages(normalized, prior, info, readMetrics);
+        const replay = await restoreDeferredImages(normalized, prior, info, readMetrics);
         const after = await stat(normalized);
-        if (sameRolloutFile(info, after) && info.size === after.size
-          && info.mtimeMs === after.mtimeMs && info.ctimeMs === after.ctimeMs
-          && images.suffix === prior.suffix && images.sourceObservationGeneration === prior.sourceObservationGeneration) {
-          prior = { ...prior, generatedImageSources: images.generatedImageSources,
-            pendingGeneratedImageCalls: images.pendingGeneratedImageCalls,
-            pendingViewImageCalls: images.pendingViewImageCalls };
+        const sameCheckpoint = sameRolloutFile(info, after) && replay.suffix === prior.suffix
+          && replay.sourceObservationGeneration === prior.sourceObservationGeneration;
+        if (sameCheckpoint && info.size === after.size
+          && info.mtimeMs === after.mtimeMs && info.ctimeMs === after.ctimeMs) {
+          prior = { ...prior, generatedImageSources: replay.generatedImageSources,
+            pendingGeneratedImageCalls: replay.pendingGeneratedImageCalls,
+            pendingViewImageCalls: replay.pendingViewImageCalls };
           delete prior.deferredImageScan;
           cacheActivity(normalized, prior, shouldPinCache());
         } else {
-          prior = null;
+          // The replay covered the original tail and all subsequent checkpoints.
+          // Resume its lifecycle and images together if the visible file extends
+          // its EOF. A cold scan at the new tail could miss a known terminal.
+          sourceGeneration = await rolloutObservationGeneration(normalized, after);
+          extendsPrior = sameCheckpoint && after.size > info.size
+            && sourceGeneration === replay.sourceObservationGeneration
+            && await rolloutSuffix(normalized, replay.size) === replay.suffix;
+          prior = extendsPrior ? replay : null;
           info = after;
-          sourceGeneration = undefined;
-          extendsPrior = false;
         }
       }
     }

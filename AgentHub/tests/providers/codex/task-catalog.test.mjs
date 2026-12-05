@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, openSync, utimesSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, utimesSync, writeSync } from "node:fs";
 import { appendFile, mkdtemp, rename, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1151,14 +1151,31 @@ test("an exact task snapshot reads the large rollout tail and leaves full image 
     assert.equal(narrow.terminalStatusesByTurnId.live, "completed");
     assert.equal(metrics.streamBytes, Buffer.byteLength(addition));
   }
-  const direct = await readCodexRolloutActivityOnCurrentThread(file, options);
+  // Grow the file while the first full read restores the old images. The
+  // completed event is outside the current tail and the new start is at EOF.
+  let grew = false;
+  const metrics = { kind: "activity", streamBytes: 0, set scan(_mode) {
+    if (grew) return;
+    grew = true;
+    appendFileSync(file, event("task_started", "next"));
+  } };
+  const direct = await readCodexRolloutActivityOnCurrentThread(file, options, metrics);
+  assert.equal(grew, true);
+  assert.deepEqual(direct.activeTurnIds, ["next"]);
   assert.equal(direct.terminalStatusesByTurnId.live, "completed");
   assert.deepEqual(direct.generatedImageSources.old, [...rich.generatedImageSources.old,
     { type: "generated-path", value: "C:/generated/new.png" }]);
+  assert.ok(metrics.streamBytes < 258 * 1024 * 1024, `read ${metrics.streamBytes} bytes`);
+  const repeated = { kind: "activity", streamBytes: 0 };
+  const cached = await readCodexRolloutActivityOnCurrentThread(file, options, repeated);
+  assert.equal(cached.terminalStatusesByTurnId.live, "completed");
+  assert.deepEqual(cached.activeTurnIds, direct.activeTurnIds);
+  assert.deepEqual(cached.generatedImageSources, direct.generatedImageSources);
+  assert.equal(repeated.streamBytes, 0);
 });
 
 
-test("a full read restarts from the visible version after a same-size rewrite during image recovery", async (t) => {
+async function checkRewriteDuringImageRecovery(t, grow) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-rewrite-images-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, "rollout.jsonl");
@@ -1186,6 +1203,7 @@ test("a full read restarts from the visible version after a same-size rewrite du
     } finally {
       closeSync(handle);
     }
+    if (grow) appendFileSync(file, " ".repeat(4096) + "\n");
     const modified = new Date(Date.now() + 10000);
     utimesSync(file, modified, modified);
   } };
@@ -1193,6 +1211,17 @@ test("a full read restarts from the visible version after a same-size rewrite du
   assert.equal(rewritten, true);
   assert.equal(full.terminalStatusesByTurnId.live, "aborted");
   assert.deepEqual(full.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/new.png" }]);
+  const cached = await readCodexRolloutActivityOnCurrentThread(file, options);
+  assert.equal(cached.terminalStatusesByTurnId.live, "aborted");
+  assert.deepEqual(cached.generatedImageSources, full.generatedImageSources);
+}
+
+test("a full read restarts from the visible version after a same-size rewrite during image recovery", (t) => {
+  return checkRewriteDuringImageRecovery(t, false);
+});
+
+test("a rewrite followed by growth during image recovery projects the rewritten lifecycle", (t) => {
+  return checkRewriteDuringImageRecovery(t, true);
 });
 
 test("terminal rollout tail recovery and reparse retain the same generated image", async () => {
