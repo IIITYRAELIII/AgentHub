@@ -764,7 +764,7 @@ export class JournalDatabase {
   // content is read for dirty dates and accounting cache misses, never on each
   // warm projection for all retained records.
   async projectionInput({
-    full = false, scope = null, selectRecord = () => true,
+    full = false, scope = null, accountingScope = scope, deferFullTurns = false, selectRecord = () => true,
     accountingProjector = record => record,
   } = {}) {
     const database = await this.#open();
@@ -789,9 +789,9 @@ export class JournalDatabase {
         } catch { /* Invalid source bytes remain available for repair. */ }
       };
       const accounting = {};
-      if (this.#projectionAccountingScope !== scope) {
+      if (this.#projectionAccountingScope !== accountingScope) {
         this.#projectionAccounting.clear();
-        this.#projectionAccountingScope = scope;
+        this.#projectionAccountingScope = accountingScope;
       }
       const retained = new Set();
       const readRecord = database.prepare(`SELECT record_json FROM journal_records
@@ -842,7 +842,8 @@ export class JournalDatabase {
         if (source?.openDate) dirtyDates.add(source.openDate);
         if (openDate) dirtyDates.add(openDate);
       }
-      if (full && !accountingBulkRead) {
+      const fullTurnsDeferred = full && !accountingBulkRead && deferFullTurns;
+      if (full && !accountingBulkRead && !fullTurnsDeferred) {
         for (const row of database.prepare("SELECT * FROM journal_records ORDER BY provider, thread_id, turn_id").iterate()) insert(row, turns);
       } else if (!full) {
         const readDay = database.prepare(`SELECT * FROM journal_records
@@ -853,7 +854,7 @@ export class JournalDatabase {
         }
       }
       database.exec("COMMIT");
-      return { revision, dirtyDates: [...dirtyDates], turns, accounting, accountingRecordsRead,
+      return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
         accountingPointReads, accountingBulkRead, source, current, full, openDate };
     } catch (error) {
       database.exec("ROLLBACK");
