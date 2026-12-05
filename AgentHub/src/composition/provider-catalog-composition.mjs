@@ -126,7 +126,9 @@ export function createProviderCatalogComposition({
     readTitleHistories: readCodexThreadTitleHistories,
     findProject,
     rememberRolloutPath: rememberCodexRolloutPath,
-    readActivity: rolloutPath => readCodexRolloutActivity(rolloutPath, { readCaller: "catalog" }),
+    readActivity: rolloutPath => readCodexRolloutActivity(rolloutPath, {
+      readCaller: "catalog", includeHistoricalImages: false,
+    }),
     runForTask: (reference) => taskRuns.forTask(reference),
     readTerminalStatuses: readCodexTerminalStatuses,
     selectActiveTurnId: selectExactActiveCodexTurnId,

@@ -7,6 +7,25 @@ import { JournalDatabase } from '../../src/infrastructure/persistence/journal-da
 import { WorkLogUsageSyncWorkerStore } from '../../src/runtime/work-log-usage-sync-worker-client.mjs';
 import { projectWorkLogUsage, normalizePersistedWorkLog } from '../../src/application/work-log-usage-projection.mjs';
 import { buildLazyJournalPayload } from '../../src/application/journal-projection-data.mjs';
+import { renderJournalAtRevision } from '../../src/application/incremental-journal-projection.mjs';
+
+test('full and incremental journal renders stop between days when another writer advances the revision', async () => {
+  const turns = {};
+  for (let day = 1; day <= 3; day++) {
+    turns[`codex\0thread\0t${day}`] = { provider: 'codex', threadId: 'thread', turnId: `t${day}`,
+      projectRoot: '/test', completedAt: `2026-09-0${day}T12:00:00Z`, body: 'answer' };
+  }
+  for (const full of [true, false]) {
+    let revisionChecks = 0;
+    const options = { full, currentHtml: '', turns, accounting: {}, dirtyDates: [],
+      options: {}, expectedRevision: 4 };
+    const stale = await renderJournalAtRevision({ ...options, currentRevision: () => ++revisionChecks < 2 ? 4 : 5 });
+    assert.deepEqual(stale, { conflict: true, revision: 5, renderedDayCount: 1 });
+    const stable = await renderJournalAtRevision({ ...options, currentRevision: () => 4 });
+    assert.equal(stable.renderedDayCount, 3);
+    assert.ok(stable.payload.html);
+  }
+});
 
 test('incremental days match full projection after correction, move, delete, restart and conflict', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(),'ah-incremental-'));

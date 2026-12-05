@@ -2953,7 +2953,14 @@ function projectDaySection(
   ].join("\n");
 }
 
-export function projectWorkLogUsage(workLogText, turns = {}, {
+export function projectWorkLogUsage(workLogText, turns, options) {
+  const days = projectWorkLogUsageByDay(workLogText, turns, options);
+  let step = days.next();
+  while (!step.done) step = days.next();
+  return step.value;
+}
+
+export function* projectWorkLogUsageByDay(workLogText, turns = {}, {
   includeAccountPanel = true,
   preferredOpenDate = null,
   includeClaudeUsage = true,
@@ -3013,6 +3020,7 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
       isBackgroundThread,
     );
     projected.push(replacement);
+    yield index + 1;
   }
   return insertAccountUsagePanel(projected.join(""), accountPanel);
 }

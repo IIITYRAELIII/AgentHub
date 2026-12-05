@@ -1174,6 +1174,27 @@ test("an exact task snapshot reads the large rollout tail and leaves full image 
   assert.equal(repeated.streamBytes, 0);
 });
 
+test("catalog activity reads only the tail and a later rich reader recovers older images", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-images-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  await writeFile(file, JSON.stringify({ type: "event_msg", payload: {
+    type: "image_generation_end", turn_id: "old", saved_path: "C:/generated/old.png",
+  } }) + "\n");
+  await truncate(file, 257 * 1024 * 1024);
+  await appendFile(file, "\n" + JSON.stringify({ type: "event_msg", timestamp: new Date().toISOString(),
+    payload: { type: "task_started", turn_id: "live" } }) + "\n");
+  const options = { freshnessMs: Infinity, tailBytes: 512 };
+  const metrics = { kind: "activity", streamBytes: 0 };
+  const catalog = await readCodexRolloutActivityOnCurrentThread(file,
+    { ...options, readCaller: "catalog", includeHistoricalImages: false }, metrics);
+  assert.equal(metrics.streamBytes, 513);
+  assert.deepEqual(catalog.activeTurnIds, ["live"]);
+  const rich = await readCodexRolloutActivityOnCurrentThread(file, options);
+  assert.deepEqual(rich.activeTurnIds, catalog.activeTurnIds);
+  assert.deepEqual(rich.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/old.png" }]);
+});
+
 
 async function checkRewriteDuringImageRecovery(t, { grow = false, afterRead = false, continuous = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-rewrite-images-"));

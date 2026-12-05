@@ -6,14 +6,12 @@ import {
   normalizePersistedWorkLog,
   normalizeProjectRoot,
   projectWorkLogAccountUsage,
-  projectWorkLogUsage,
   sameProjectRoot,
   taskThreadId,
   WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
   workLogAccountUsageWindow,
 } from "../application/work-log-usage-projection.mjs";
-import { buildLazyJournalPayload } from "../application/journal-projection-data.mjs";
-import { incrementalJournalProjection, accountingRecord } from "../application/incremental-journal-projection.mjs";
+import { renderJournalAtRevision, accountingRecord } from "../application/incremental-journal-projection.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { JournalDatabase } from "../infrastructure/persistence/journal-database.mjs";
 import { AsyncSqliteMutationQueue } from "../infrastructure/persistence/async-sqlite-mutation-queue.mjs";
@@ -214,11 +212,12 @@ async function projectJournal(payload, id) {
   // already known to fail the final CAS: avoid reading all usage facts and
   // rendering a journal which cannot be committed. The caller retains its
   // existing bounded retry; the consuming transaction still checks again.
-  if (await measure("revisionCheckMs", () => journal.currentRevision()) !== expectedRevision) {
+  const observedRevision = await measure("revisionCheckMs", () => journal.currentRevision());
+  if (observedRevision !== expectedRevision) {
     journalReuse = null;
     return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
       reason: "stale-journal-revision", renderSkipped: true,
-      revision: input.revision, expectedRevision, recordCount: 0,
+      revision: observedRevision, expectedRevision, recordCount: 0,
       accountingRecordsRead: input.accountingRecordsRead, factsSourceRead: false,
       accountingPointReads: input.accountingPointReads, accountingBulkRead: input.accountingBulkRead,
       factsReadMs: 0, renderMs: 0, ...phases,
@@ -238,9 +237,6 @@ async function projectJournal(payload, id) {
     full = true;
     input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
   }
-  const rateLimits = String(current?.html ?? "").match(
-    /<div\b[^>]*data-work-log-rate-limits\b[^>]*>[\s\S]*?<\/div>/iu,
-  )?.[0] ?? "";
   const factsIdentity = await measure("factsRevisionReadMs", () => store.projectionFactsIdentity());
   const accountCatalog = await measure("accountCatalogReadMs", () => journal.accountCatalog());
   const now = payload.now === undefined ? Date.now() : Number(payload.now);
@@ -312,9 +308,20 @@ async function projectJournal(payload, id) {
   const factsSnapshot = await measure("factsReadMs", () => store.projectionFacts());
   const syncedUsageFacts = factsSnapshot.facts;
   options.syncedUsageEvents = syncedUsageFacts;
-  const lazyPayload = await measure("renderMs", () => full
-    ? buildLazyJournalPayload(projectWorkLogUsage(`# Глобальный журнал работ\n${rateLimits ? `${rateLimits}\n` : ""}`, turns, options))
-    : incrementalJournalProjection(current?.html ?? '', turns, accounting, input.dirtyDates, options));
+  const rendered = await measure("renderMs", () => renderJournalAtRevision({
+    full, currentHtml: current?.html ?? "", turns, accounting, dirtyDates: input.dirtyDates,
+    options, expectedRevision, currentRevision: () => journal.currentRevision(),
+  }));
+  phases.renderedDayCount = rendered.renderedDayCount;
+  if (rendered.conflict) {
+    return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
+      reason: "stale-journal-revision", revision: rendered.revision, expectedRevision,
+      recordCount: Object.keys(turns).length, projectionMode: full ? "full" : "days",
+      accountingRecordsRead: input.accountingRecordsRead, accountingPointReads: input.accountingPointReads,
+      accountingBulkRead: input.accountingBulkRead, factsSourceRead: factsSnapshot.sourceRead,
+      ...phases, durationMs: performance.now() - startedAt, workerThreadId: threadId };
+  }
+  const lazyPayload = rendered.payload;
   // Include changed lazy bodies and the source revision, not only the compact
   // index: an answer correction can leave every day heading unchanged.
   const version = `sha256:${crypto.createHash("sha256")

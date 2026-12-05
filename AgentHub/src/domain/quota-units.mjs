@@ -107,12 +107,12 @@ export function turnQuotaBreakdown(usage, {
   };
 }
 
+const quotaUnitFormatter = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+
 export function formatQuotaUnits(value) {
   const amount = Number(value);
   if (!Number.isFinite(amount) || amount < 0) return "— QU";
   const scale = amount >= 1_000_000 ? [1_000_000, "MQU"]
     : amount >= 1_000 ? [1_000, "kQU"] : [1, "QU"];
-  return `${(amount / scale[0]).toLocaleString("ru-RU", {
-    maximumFractionDigits: 1,
-  })} ${scale[1]}`;
+  return `${quotaUnitFormatter.format(amount / scale[0])} ${scale[1]}`;
 }
