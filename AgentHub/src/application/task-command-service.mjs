@@ -262,6 +262,7 @@ export class TaskCommandService {
       stream = await this.#mutateWorkspace(() => this.workspaceCatalog.createStream({
         workspaceId: workspace.id,
         name: params.streamName,
+        ...(provider === "opencode" ? { settings: { ...streamSettings, provider } } : {}),
       }), `desktop-stream-create:${workspace.id}`);
     }
     const workingDirectory = [

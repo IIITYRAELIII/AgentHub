@@ -127,6 +127,40 @@ test("recovery repeats a concurrent preflight on the new server before reserving
   ].sort());
 });
 
+test("a failed catalog read from a replaced generation repeats only preflight", async () => {
+  const thread = "ses_updated_catalog";
+  const readingOldModel = Promise.withResolvers();
+  const oldModel = Promise.withResolvers();
+  const posts = [];
+  const connection = id => ({
+    id, lifetime: new AbortController().signal,
+    async request(route, { body } = {}) {
+      if (route === "/event") return emptyFeed();
+      if (route.endsWith("?limit=1")) return [];
+      posts.push({ id, model: body.model });
+      return Response.json(assistant(thread, body.messageID, "updated catalog"));
+    },
+  });
+  const previous = connection("previous"), replacement = connection("replacement");
+  let current = previous;
+  const provider = providerFor({
+    connect: () => current,
+    ownsConnection: candidate => current === candidate,
+  }, { resolveModel(candidate) {
+    if (candidate === previous) {
+      readingOldModel.resolve();
+      return oldModel.promise;
+    }
+    return { providerID: "anthropic", modelID: "claude-new", label: "New Claude" };
+  } });
+  const launch = provider.launchTurn(run("catalog", thread), "one");
+  await readingOldModel.promise;
+  current = replacement;
+  oldModel.reject(new Error("Old catalog server went away"));
+  await launch;
+  assert.deepEqual(posts, [{ id: "replacement", model: { providerID: "anthropic", modelID: "claude-new" } }]);
+});
+
 test("shutdown during the reserved turn's save prevents dispatch", async () => {
   const saveStarted = Promise.withResolvers();
   const releaseSave = Promise.withResolvers();

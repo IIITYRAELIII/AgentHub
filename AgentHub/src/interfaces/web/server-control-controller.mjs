@@ -40,6 +40,7 @@ export class ServerControlController {
     createPageSnapshot = serverPageSnapshot,
     providerLogin = null,
     githubAccount = null,
+    openCodeCredentials = null,
   } = {}) {
     if (!config) throw new TypeError("config is required");
     if (typeof desktopSnapshot !== "function") throw new TypeError("desktopSnapshot is required");
@@ -68,6 +69,7 @@ export class ServerControlController {
     this.createPageSnapshot = createPageSnapshot;
     this.providerLogin = providerLogin;
     this.githubAccount = githubAccount;
+    this.openCodeCredentials = openCodeCredentials;
   }
 
   async snapshot({ activeCount = this.activeCount(), restart = null } = {}) {

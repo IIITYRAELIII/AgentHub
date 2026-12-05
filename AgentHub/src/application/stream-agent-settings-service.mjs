@@ -22,6 +22,7 @@ export function createStreamAgentSettingsService({
     if (!id) return null;
     const stream = workspaceCatalog.stream(id);
     if (!stream) return null;
+    if (selectionStore.activeProvider === "opencode") return stream;
     const next = { ...(stream.settings ?? {}), ...currentAgentSettings(selectionStore.activeProvider) };
     if (AGENT_SETTING_KEYS.every((key) => stream.settings?.[key] === next[key])) return stream;
     return workspaceCatalog.updateStreamSettings(id, next);
@@ -33,6 +34,7 @@ export function createStreamAgentSettingsService({
     const stream = workspaceCatalog.stream(id);
     if (!stream) return null;
     const settings = stream.settings ?? {};
+    if (selectionStore.activeProvider === "opencode") return null;
     const codex = selectionStore.activeProvider === "codex";
     const restore = (stored, fallback, set) => {
       for (const candidate of [stored, fallback]) {
