@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { CodexPlaywrightSessions } from "../../../src/providers/codex/codex-playwright-sessions.mjs";
 
@@ -19,9 +19,9 @@ async function fixture(t, { open = ["chrome"], probe = () => ok("tabs"), action 
   const sessions = new CodexPlaywrightSessions({
     dataDir,
     listOpenChannels: () => open,
-    startClient: async (args) => {
+    startClient: async (args, _signal, options) => {
       const client = {
-        args, requests: [], closed: 0,
+        args, cwd: options?.cwd, requests: [], closed: 0,
         async listTools() {
           return { tools: [{ name: "browser_tabs" }, { name: "browser_navigate" }, { name: "browser_run_code_unsafe" }] };
         },
@@ -40,10 +40,12 @@ async function fixture(t, { open = ["chrome"], probe = () => ok("tabs"), action 
     await rm(dataDir, { recursive: true });
   });
   const state = async (caller, expected) => {
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
       const current = await sessions.manage(caller, { action: "status" });
       if (current.state === expected) return current;
-      await setImmediate();
+      if (current.state === "failed") throw new Error(current.error);
+      await delay(5);
     }
     throw new Error("Browser did not reach " + expected);
   };
@@ -61,6 +63,11 @@ test("same Stream reuses its connection across Threads, concurrent Streams own d
   assert.equal(readyB.route, "extension");
   assert.equal(clients.length, 2);
   assert.ok(clients.every(client => client.args.includes("--extension")));
+  assert.notEqual(clients[0].cwd, clients[1].cwd);
+  for (const client of clients) {
+    assert.ok(path.isAbsolute(client.cwd));
+    assert.ok(client.args.includes("--output-dir=" + client.cwd));
+  }
   const rotated = { ...a, threadId: "new-thread", streamName: "Renamed A" };
   assert.equal((await sessions.manage(rotated, { action: "connect" })).group, readyA.group);
   const tools = await sessions.manage(rotated, { action: "tools" });
@@ -91,6 +98,38 @@ test("missing extension uses installed Edge in a separate isolated session", asy
   assert.ok(clients[1].args.includes("--isolated"));
   assert.ok(clients[1].args.includes("--browser=msedge"));
   assert.ok(!clients[1].args.some(arg => arg.startsWith("--session-name")));
+});
+
+for (const browser of ["chrome", "msedge"]) {
+  test(`pinned ${browser} executable-not-found falls back without requesting approval again`, async t => {
+    const { sessions, clients, state } = await fixture(t, {
+      open: [browser],
+      probe: client => client.args.includes("--extension")
+        ? fail(`"${browser}" executable not found. Make sure it is installed at a standard location.`)
+        : ok("Separate Edge"),
+    });
+    await sessions.manage(a, { action: "connect", browser });
+    assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "msedge", group: null });
+    assert.equal(clients.length, 2);
+    assert.equal(clients[0].closed, 1);
+    assert.ok(clients[0].args.includes(`--browser=${browser}`));
+    assert.ok(clients[0].args.includes("--extension"));
+    assert.ok(clients[1].args.includes("--isolated"));
+    assert.equal(clients[0].cwd, clients[1].cwd);
+  });
+}
+
+test("unavailable standalone Edge advances to installed standalone Chrome", async t => {
+  const { sessions, clients, state } = await fixture(t, {
+    probe: client => client.args.includes("--browser=msedge")
+      ? fail("Chromium distribution 'msedge' is not found at the standard location")
+      : ok("Separate Chrome"),
+  });
+  await sessions.manage(a, { action: "connect", browser: "separate" });
+  assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "chrome", group: null });
+  assert.equal(clients.length, 2);
+  assert.equal(clients[0].closed, 1);
+  assert.ok(clients.every(client => client.args.includes("--isolated")));
 });
 
 test("a pending consent cannot navigate or silently open a second browser", async t => {

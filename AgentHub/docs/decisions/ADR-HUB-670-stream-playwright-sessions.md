@@ -15,7 +15,8 @@ install the extension, approve the connection or manipulate native groups.
 Only tab-scoped browser tools are forwarded. Separate installed Edge or Chrome
 uses an isolated profile with no native grouping. The Hub closes its dedicated
 clients when its MCP listener shuts down. User-owned browser processes remain
-owned by their browser.
+owned by their browser. The Stream owns both the MCP working directory and
+the generated artifact directory, including explicitly named captures.
 
 ## Evidence
 

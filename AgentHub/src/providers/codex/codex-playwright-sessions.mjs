@@ -36,7 +36,7 @@ function browserEnvironment() {
   return Object.fromEntries(allowed.flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
 }
 
-export async function startOfficialPlaywrightClient(args, signal, environment = {}) {
+export async function startOfficialPlaywrightClient(args, signal, { cwd, environment = {} }) {
   const [{ Client }, { StdioClientTransport }] = await Promise.all([
     import("@modelcontextprotocol/sdk/client/index.js"),
     import("@modelcontextprotocol/sdk/client/stdio.js"),
@@ -46,6 +46,7 @@ export async function startOfficialPlaywrightClient(args, signal, environment = 
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [entry, ...args],
+    cwd,
     env: { ...browserEnvironment(), ...environment },
     stderr: "ignore",
   });
@@ -60,14 +61,18 @@ export async function startOfficialPlaywrightClient(args, signal, environment = 
   }
 }
 
-function unavailableExtension(result) {
+function hasBrowserError(result, diagnostic) {
   return result.isError === true && result.content.some(({ type, text }) =>
-    type === "text" && /Playwright Extension not found in |(?:Chrome|Edge|chromium) executable not found/iu.test(text));
+    type === "text" && text.includes(diagnostic));
+}
+
+function unavailableExtension(result, browser) {
+  return hasBrowserError(result, "Playwright Extension not found in ")
+    || hasBrowserError(result, `"${browser}" executable not found.`);
 }
 
 function unavailableBrowser(result, browser) {
-  return result.isError === true && result.content.some(({ type, text }) =>
-    type === "text" && text.includes("'" + browser + "' is not found"));
+  return hasBrowserError(result, `Chromium distribution '${browser}' is not found`);
 }
 
 function status(session) {
@@ -188,7 +193,7 @@ export class CodexPlaywrightSessions {
         "--timeout-navigation=30000",
         ...(route === "extension" ? ["--extension", "--session-name=" + session.group] : ["--isolated"]),
       ];
-      const client = await this.startClient(args, signal);
+      const client = await this.startClient(args, signal, { cwd: session.output });
       session.client = client;
       signal.throwIfAborted();
       client.onclose = () => {
@@ -208,7 +213,7 @@ export class CodexPlaywrightSessions {
         session.state = "ready";
         return;
       }
-      if (route === "extension" ? unavailableExtension(result) : unavailableBrowser(result, browser)) {
+      if (route === "extension" ? unavailableExtension(result, browser) : unavailableBrowser(result, browser)) {
         await closeClient(session);
         continue;
       }

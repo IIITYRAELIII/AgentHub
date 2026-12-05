@@ -39,7 +39,9 @@ The authenticated caller's Stream owns the lifetime of one official Playwright
 MCP client. Later turns and Thread rotation in that Stream reuse that client.
 Concurrent Streams use distinct clients and serialize operations only within
 their own session. Tool requests cannot address another Stream or change the
-Playwright executable, debugger endpoint or browser profile path.
+Playwright executable, debugger endpoint or browser profile path. The CLI's
+working directory and output directory are both owned by that Stream, so named
+snapshots and screenshots cannot fall back to the shared runtime directory.
 
 Chrome and Edge attachment uses the official extension's approval and tab
 selection. The extension owns the native group and its tabs. Hub never
