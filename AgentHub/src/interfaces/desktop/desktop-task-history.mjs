@@ -1155,15 +1155,24 @@ export function createDesktopTaskHistoryFactory({
       const syntheticItemId = `${completedTurnId}:agent:final`;
       const priorFinal = priorAgents.find(message => message.itemId === syntheticItemId)
         ?? priorAgents.findLast(message => ["final", "final_answer", "finalAnswer"].includes(message.phase));
+      const projectedReferences = Array.isArray(priorFinal?.responseAnnotationReferences)
+        ? priorFinal.responseAnnotationReferences : null;
+      const missingCitationPackets = projectedReferences?.some(reference => {
+        const target = reference?.target;
+        return target?.explicitBatch && !target.unresolved && target.clientUserMessageId
+          && !priorTurn.messages.some(message => message?.role === "user"
+            && message.clientUserMessageId === target.clientUserMessageId);
+      });
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
-          && !Array.isArray(priorFinal.responseAnnotationReferences)));
+          && (projectedReferences === null || missingCitationPackets)));
       const terminal = needsTerminalProjection ? committedOpening ? completed
         : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
       const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
         && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
         && terminal.text === completed.text;
-      const hasCitationProjection = exactTerminal && Array.isArray(terminal.responseAnnotationReferences)
+      const citationReferences = projectedReferences ?? terminal?.responseAnnotationReferences;
+      const hasCitationProjection = exactTerminal && Array.isArray(citationReferences)
         && (!priorFinal || priorFinal.itemId === syntheticItemId
           || (terminal.responseItemId && priorFinal.itemId === terminal.responseItemId));
       historyMerger.mergeCompleted(history, {
@@ -1173,7 +1182,7 @@ export function createDesktopTaskHistoryFactory({
         status: completed.status,
         terminalRevision: completed.terminalRevision,
         ...(hasCitationProjection ? {
-          responseAnnotationReferences: terminal.responseAnnotationReferences,
+          responseAnnotationReferences: citationReferences,
           clientUserMessageId: terminal.clientUserMessageId,
           userMessages: terminal.userMessages,
         } : {}),

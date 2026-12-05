@@ -194,16 +194,16 @@ export class TaskReadStateStore {
     const completion = payload.completion ?? {};
     const history = payload.history ?? {};
     const text = String(message.text).trim();
-    const sameBodyReferences = (candidate, body) => (
-      Array.isArray(candidate) && typeof body === "string" && body.trim() === text ? candidate : undefined
-    );
+    const sameBody = body => typeof body === "string" && body.trim() === text;
+    const sameBodyReferences = (candidate, body) => Array.isArray(candidate) && sameBody(body) ? candidate : undefined;
     const references = sameBodyReferences(completion.responseAnnotationReferences, completion.finalAnswer)
       ?? sameBodyReferences(history.responseAnnotationReferences, history.responseText);
     return { ...message, ...(fields.interstream ? { interstreamOnly: true } : {}), provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
       taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
       prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
       messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt,
-      ...(references ? { responseAnnotationReferences: references, responseItemId: history.responseItemId } : {}) };
+      ...(references ? { responseAnnotationReferences: references } : {}),
+      ...(history.responseItemId && sameBody(history.responseText) ? { responseItemId: history.responseItemId } : {}) };
   }
 
   readyAnswers(provider, threadId, cursor) {

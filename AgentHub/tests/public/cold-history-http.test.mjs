@@ -41,7 +41,12 @@ test("cold HTTP paints the complete final when newer requests alone exceed the t
 test("scrollback reaches the intervening annotated turn after a disjoint post-paint refresh",
   { timeout: 45_000 }, () => verifyColdHistory("annotated"));
 
-test("the first history response shows committed citations before the indexed turn exists", { timeout: 30_000 }, async () => {
+test("the first history response shows committed citations before the indexed turn exists",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(false));
+test("the first history response restores the missing packet for a projected citation",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(true));
+
+async function verifyFirstCommittedCitation(projectedFinal) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
   const state = snapshot();
   const task = state.tasks[1];
@@ -50,6 +55,11 @@ test("the first history response shows committed citations before the indexed tu
   const text = "Result Цитата 1";
   const reference = { index: 1, position: { start: 7, end: text.length },
     target: { explicitBatch: true, batchScoped: true, clientUserMessageId } };
+  const itemId = projectedFinal ? "native-final" : "committed-citation:agent:final";
+  const previousHistory = projectedFinal ? [{
+    id: identity.turnId, active: true, terminalRevision: 1,
+    messages: [{ role: "agent", itemId, phase: "final", text, responseAnnotationReferences: [reference] }],
+  }] : [];
   const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
   const terminalStore = new ProviderTurnTerminalStore({ dataDir });
   const reader = new TaskReadStateStore({ dataDir });
@@ -66,8 +76,8 @@ test("the first history response shows committed citations before the indexed tu
     await terminalStore.commit({ ...identity, status: "completed", finalAnswer: text,
       lastMessage: { text, updatedAt: completedAt },
       payload: {
-        completion: { finalAnswer: text, completedAt, responseAnnotationReferences: [reference] },
-        history: { responseText: text, clientUserMessageId, userMessages: [user] },
+        completion: { finalAnswer: text, completedAt, responseAnnotationReferences: projectedFinal ? [] : [reference] },
+        history: { responseText: text, responseItemId: itemId, clientUserMessageId, userMessages: [user] },
       } });
     const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
@@ -75,7 +85,8 @@ test("the first history response shows committed citations before the indexed tu
       catalog: { entries: () => state.tasks },
       latestMessage: binding => binding.threadId === identity.threadId ? row : null,
       historyReader: {
-        read: async binding => ({ history: binding.threadId === identity.threadId ? [] : [turn("startup")] }),
+        read: async binding => ({ history: binding.threadId === identity.threadId
+          ? structuredClone(previousHistory) : [turn("startup")] }),
         committedAnswer: (key) => { committedReads += 1; return reader.committedAnswer(key); },
       },
       receipts: {
@@ -122,7 +133,7 @@ test("the first history response shows committed citations before the indexed tu
     await final.waitFor();
     const [item] = firstHistory.items;
     const displayed = item.messages.find(message => message.role === "agent");
-    assert.equal(displayed.itemId, "committed-citation:agent:final");
+    assert.equal(displayed.itemId, itemId);
     assert.deepEqual(displayed.responseAnnotationReferences, [reference]);
     assert.deepEqual(item.messages.find(message => message.role === "user").responseAnnotations,
       [{ text: "Exact source", annotation: "Comment" }]);
@@ -139,7 +150,7 @@ test("the first history response shows committed citations before the indexed tu
     await reader.close();
     await rm(dataDir, { recursive: true, force: true });
   }
-});
+}
 
 test("exact quote HTTP timings survive a full browser resource buffer and join the Hub receipt", { timeout: 30_000 }, async () => {
   const state = snapshot();

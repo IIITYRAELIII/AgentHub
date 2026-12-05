@@ -147,6 +147,9 @@ final and a browser frame with working cards are separate observations.
   already projected array, including an empty one, wins even on a provisional
   row. Position missing packets using exact neighboring command IDs in the
   committed order, preserving the order of messages already in the page.
+  If a provisional final already lists references, an exact read may supply
+  their missing user packets. Keep the projected references and skip the
+  read when they are empty or all addressed packets are already present.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact
