@@ -20,6 +20,33 @@ function accept(store, sequence) {
   return { ...command, accepted: store.accept({ ...command, destination: "queued" }) };
 }
 
+test("addressed and batch receipts skip dispatch payloads and retain legacy item fallbacks", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-receipt-columns-"));
+  const store = new MessageCommandLedgerStore({ dataDir });
+  const writer = new DatabaseSync(messageCommandLedgerPath(dataDir));
+  t.after(async () => { writer.close(); store.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const { item, receipt } = accept(store, "legacy");
+  const dispatch = JSON.stringify({ history: "x".repeat(512 * 1024) });
+  writer.prepare(`UPDATE message_commands SET dispatch_run_json = ?, receipt_json = NULL,
+    item_json = ? WHERE client_user_message_id = ?`).run(
+    dispatch, JSON.stringify({ ...item, paused: true }), receipt.clientUserMessageId,
+  );
+  // Count decoded bytes for the large field on the receipt paths only.
+  const parse = JSON.parse;
+  let dispatchBytes = 0;
+  t.mock.method(JSON, "parse", (value, ...args) => {
+    if (value === dispatch) dispatchBytes += Buffer.byteLength(value);
+    return parse(value, ...args);
+  });
+  const single = store.projectReceipt(receipt);
+  assert.deepEqual(store.projectReceipts([receipt]), [single]);
+  assert.equal(single.threadId, item.threadId);
+  assert.equal(single.createdAt, item.createdAt);
+  assert.equal(single.result.paused, true);
+  assert.equal(dispatchBytes, 0);
+  assert.deepEqual(store.get(receipt.clientUserMessageId).dispatchRun, parse(dispatch));
+});
+
 test("batch receipt projection preserves order, runtime fallback and canonical updates", async (t) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-batch-receipts-"));
   const store = new MessageCommandLedgerStore({ dataDir });
