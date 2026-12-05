@@ -1,6 +1,39 @@
+import { createHash } from 'node:crypto';
 import { projectWorkLogUsageByDay, projectWorkLogAccountUsage, normalizedLedger } from './work-log-usage-projection.mjs';
 import { buildLazyJournalPayload, extractRateLimitsHtml, extractAccountPanelHtml } from './journal-projection-data.mjs';
 import { virtualJournalDaySections } from '../domain/journal-virtual-projection.mjs';
+
+export function journalProjectionVersion(revision, payload) {
+  // Preserve the persisted digest of JSON.stringify([revision, payload]) while
+  // encoding the large fragment collections one day, turn or index row at a time.
+  const hash = createHash('sha256');
+  hash.update(`[${JSON.stringify(revision)},{`);
+  let separator = '';
+  for (const [key, value] of Object.entries(payload)) {
+    hash.update(separator + JSON.stringify(key) + ':');
+    separator = ',';
+    if (key === 'days' || key === 'turns') {
+      hash.update('{');
+      let memberSeparator = '';
+      for (const id of Object.keys(value)) {
+        hash.update(memberSeparator + JSON.stringify(id) + ':');
+        hash.update(JSON.stringify(value[id]));
+        memberSeparator = ',';
+      }
+      hash.update('}');
+    } else if (key === 'entries') {
+      hash.update('[');
+      for (let i = 0; i < value.length; i++) {
+        if (i) hash.update(',');
+        hash.update(JSON.stringify(value[i]));
+      }
+      hash.update(']');
+    } else {
+      hash.update(JSON.stringify(value));
+    }
+  }
+  return 'sha256:' + hash.update('}]').digest('hex');
+}
 
 // Only day fragments are incremental. The existing account owner still computes
 // its rolling windows from scalar inputs; no second pricing/attribution owner.

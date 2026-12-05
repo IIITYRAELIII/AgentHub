@@ -381,6 +381,7 @@ export async function createClientRuntimeComposition({
       attachSelectedThread: api.attachCodexThread,
     },
     controllerDependencies: {
+      hasCommittedTerminal: identity => terminalCommits.hasCommittedTerminal(identity),
       readCodexRolloutActivity,
       readCodexTurnUsage,
       findProject,

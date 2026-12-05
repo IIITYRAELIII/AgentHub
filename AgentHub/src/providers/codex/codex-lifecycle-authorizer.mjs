@@ -1,11 +1,14 @@
 import { DurableCommandRetryableError } from "../../infrastructure/persistence/durable-command-receipts.mjs";
 
+export const supersededCodexStart = Symbol("superseded Codex turn start");
+
 export async function authorizeCodexLifecycle(request, {
   identify,
   ensureTransport,
   readThread,
   readActivity,
   readUsage,
+  hasCommittedTerminal,
   findProject,
   now = () => new Date(),
 }) {
@@ -23,6 +26,15 @@ export async function authorizeCodexLifecycle(request, {
   const rolloutPath = String(threadResult.thread?.path ?? "").trim();
   const project = findProject(threadResult.thread?.cwd);
   if (!rolloutPath || !project) throw new Error("Cannot verify the lifecycle turn against a configured Codex rollout");
+  if (request.command === "turn-start" && hasCommittedTerminal) {
+    let committed;
+    try {
+      committed = await hasCommittedTerminal({ ...identity, turnId });
+    } catch (error) {
+      throw new DurableCommandRetryableError(`Cannot check the committed Codex turn: ${error.message}`);
+    }
+    if (committed) return { ...request, [supersededCodexStart]: true };
+  }
   const usage = await readUsage(rolloutPath, turnId, { attempts: 1, readCaller: "lifecycle" });
   if (request.command === "turn-start") {
     const activity = await readActivity(rolloutPath, { includeHistoricalImages: false, readCaller: "lifecycle" });
