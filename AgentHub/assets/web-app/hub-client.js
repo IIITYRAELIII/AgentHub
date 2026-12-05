@@ -160,6 +160,7 @@ let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
 let coldSelectionRead = null;
+let resumeAddressedPaint = null;
 let resumeAddressedContext = null;
 let selectionTail = Promise.resolve();
 let initialRouteOpening = true;
@@ -766,6 +767,7 @@ function invalidateHistoryRequests(id) {
 
 function beginNavigation(identity = null) {
   const generation = navigationIntents.begin();
+  resumeAddressedPaint = null;
   resumeAddressedContext = null;
   if (coldSelectionRead) {
     const { id, controller } = coldSelectionRead;
@@ -3762,6 +3764,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     selectedDraft?.streamSettings,
   ));
   applySnapshotConnection(snapshot);
+  resumeAddressedPaint?.();
   considerDisplayedFinal(selectedTaskId);
 }
 
@@ -7793,13 +7796,28 @@ function knownAddressedThread(params) {
     && task.threadId === params.taskThreadId && (!params.streamId || task.streamId === params.streamId)) === true;
 }
 
-function finishAddressedNavigation(opened, params, started) {
+function finishAddressedNavigation(opened, params, started, exactNavigation = null) {
   if (opened.missingTurn) return;
   const history = opened.history;
   const id = taskId(history.provider, history.threadId, history.streamId);
   const navigation = { generation: navigationIntents.capture(), hash: location.hash };
   const isCurrent = () => currentNavigation(navigation) && location.hash === navigation.hash
     && selectedTaskId === id;
+  if (exactNavigation && !snapshotTask(lastSnapshot, id)) {
+    // A deferred catalog leaves the addressed messages in memory without a
+    // chat surface. Replay the exact render when that surface first exists.
+    resumeAddressedPaint = () => {
+      if (!isCurrent()) {
+        resumeAddressedPaint = null;
+        return;
+      }
+      if (!snapshotTask(lastSnapshot, id)) return;
+      resumeAddressedPaint = null;
+      renderTaskMessages(id, { exactNavigation });
+      finishAddressedNavigation(opened, params, started);
+    };
+    return;
+  }
   let contextStarted = false;
   const settleContext = () => {
     if (!opened.historyContextDeferred || contextStarted || !isCurrent()) return;
@@ -7850,8 +7868,10 @@ function presentOpenedTurn(opened, priorityFinal = null) {
   const turn = opened.focusedTurn;
   const turnTarget = priorityFinal ?? { provider: turn.provider, threadId: focusedTurnTaskThreadId(turn), turnId: turn.turnId };
   agentHub.showSelectedTask();
-  applyOpened(opened, { exactNavigation: { streamId: opened.history.streamId, turnId: turn.turnId,
-    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) } });
+  const exactNavigation = { streamId: opened.history.streamId, turnId: turn.turnId,
+    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) };
+  applyOpened(opened, { exactNavigation });
+  return exactNavigation;
 }
 
 function openJournalTurn(params, { updateRoute = true } = {}) {
@@ -7871,11 +7891,10 @@ function openJournalTurn(params, { updateRoute = true } = {}) {
       if (navigation) {
         agentHub.showSelectedTask();
         applyOpened(opened, { exactNavigation: navigation });
-      } else {
-        presentOpenedTurn(opened);
       }
+      const exactNavigation = navigation ?? presentOpenedTurn(opened);
       if (updateRoute) replaceRoute(window.AgentHubNavigationTabs.chatTurnRoute(params));
-      finishAddressedNavigation(opened, request, started);
+      finishAddressedNavigation(opened, request, started, exactNavigation);
     },
   );
 }
