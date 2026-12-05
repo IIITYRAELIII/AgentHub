@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { constants, zstdCompressSync } from "node:zlib";
+import { createCodexObservabilityComposition } from "../../../src/composition/codex-observability-composition.mjs";
 import {
   codexRolloutActivityScanDiagnostics,
   codexRolloutReadDiagnostics,
@@ -19,6 +20,34 @@ import {
 
 const turnId = "long-turn";
 const analysisText = "x".repeat(1_000);
+
+test("foreground and background attachment resolution attribute their reads to the terminal owner", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-terminal-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { resolveTerminalAttachments } = createCodexObservabilityComposition({
+    config: { codexRolloutContext: { scanIntervalSeconds: 1 } },
+  });
+  const body = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: turnId },
+  }) + "\n";
+  for (const foreground of [true, false]) {
+    const rolloutPath = path.join(root, foreground ? "foreground.jsonl" : "background.jsonl");
+    await writeFile(rolloutPath, body);
+    const before = codexRolloutActivityScanDiagnostics();
+    let settled = false;
+    const attachments = await resolveTerminalAttachments({ rolloutPath, historicalRecovery: true }, turnId, {
+      foreground, verifySnapshotCompleteness: true, onSettled: () => { settled = true; },
+    });
+    assert.deepEqual(attachments, []);
+    assert.equal(settled, true);
+    const after = codexRolloutActivityScanDiagnostics();
+    const key = "terminalAttachment.whole";
+    assert.equal((after[key]?.streamBytes ?? 0) - (before[key]?.streamBytes ?? 0), Buffer.byteLength(body));
+    assert.deepEqual(after["other.whole"], before["other.whole"]);
+  }
+});
 
 test("activity scan diagnostics attribute coalesced reads and separate prefix, tail and cache", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "rollout-scan-metrics-"));
