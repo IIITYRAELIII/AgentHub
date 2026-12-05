@@ -172,7 +172,7 @@ export class CodexTaskSnapshotService {
           {
             ...(exact ? { freshnessMs: Number.POSITIVE_INFINITY } : {}),
             pinCache: true,
-            ...(exact ? { exactTerminalTurnId: run.turnId } : {}),
+            ...(exact ? { exactTerminalTurnId: run.turnId, includeHistoricalImages: false } : {}),
           },
         );
         const state = await this.#hydrateSubagentMessages(d.rolloutTurnState(activity, run.turnId, {
@@ -221,7 +221,7 @@ export class CodexTaskSnapshotService {
       {
         ...(exact ? { freshnessMs: Number.POSITIVE_INFINITY } : {}),
         pinCache: run.observer === true,
-        ...(exact ? { exactTerminalTurnId: run.turnId } : {}),
+        ...(exact ? { exactTerminalTurnId: run.turnId, includeHistoricalImages: false } : {}),
       },
     );
     const turn = turns.length ? d.selectTurn(turns, {

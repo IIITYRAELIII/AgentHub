@@ -1576,7 +1576,20 @@ export async function readCodexCompletedTurnAnswer(rolloutPath, threadId, turnId
   }
 }
 
-export async function readCodexRolloutActivityOnCurrentThread(
+function sameRolloutFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
+}
+
+function exactTerminalKnown(cached, turnId) {
+  return !turnId || (cached?.terminalStatusesByTurnId ?? []).some(([id]) => id === turnId)
+    || (cached?.scannedTerminalTurnIds ?? []).includes(turnId);
+}
+
+export function readCodexRolloutActivityOnCurrentThread(rolloutPath, options, readMetrics) {
+  return scanRolloutActivity(rolloutPath, options, readMetrics);
+}
+
+async function scanRolloutActivity(
   rolloutPath,
   {
     nowMs = Date.now(),
@@ -1589,8 +1602,10 @@ export async function readCodexRolloutActivityOnCurrentThread(
     pinCacheState = null,
     exactTerminalTurnId = "",
     activityOnly = false,
+    includeHistoricalImages = true,
   } = {},
   readMetrics = null,
+  imageReplayInfo = null,
 ) {
   const normalized = String(rolloutPath ?? "").trim();
   const requestedTerminalTurnId = String(exactTerminalTurnId ?? "").trim();
@@ -1619,7 +1634,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
   }
   let info;
   try {
-    info = await stat(normalized);
+    info = imageReplayInfo ?? await stat(normalized);
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
@@ -1647,10 +1662,53 @@ export async function readCodexRolloutActivityOnCurrentThread(
     throw error;
   }
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
+  const wantsTail = includeHistoricalImages === false && !fullHistory && Boolean(requestedTerminalTurnId);
+  let prior = imageReplayInfo || fullHistory ? null : cachedActivity(normalized, shouldPinCache());
+  let sourceGeneration;
+  let extendsPrior;
+  const deferred = prior?.deferredImageScan;
+  if (deferred && !sameRolloutFile(deferred, info)) prior = null;
+  if (prior && deferred) {
+    const sameStat = prior.size === info.size && prior.mtimeMs === info.mtimeMs;
+    const stale = nowMs - info.mtimeMs > freshnessMs;
+    const needsImages = !wantsTail || info.size <= CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES
+      || deferred.tailBytes !== tailBytes || deferred.maximumLineBytes !== maximumLineBytes;
+    const mightAppend = !reparseTail && info.size > prior.size && exactTerminalKnown(prior, requestedTerminalTurnId);
+    if (needsImages || mightAppend) {
+      sourceGeneration = await rolloutObservationGeneration(normalized, info);
+      const sameGeneration = prior.sourceObservationGeneration === sourceGeneration;
+      extendsPrior = sameGeneration && info.size > prior.size && prior.suffix === await rolloutSuffix(normalized, prior.size);
+      if (!sameGeneration || (stale && !sameStat && !extendsPrior)) {
+        prior = null;
+      } else if (sameStat || (extendsPrior && (mightAppend || stale))) {
+        // Reconstruct the omitted images at the original EOF before consuming
+        // new bytes. Keep lifecycle, message identities and incomplete-line state.
+        const images = await scanRolloutActivity(normalized, {
+          tailBytes: deferred.tailBytes, maximumLineBytes: deferred.maximumLineBytes,
+          exactTerminalTurnId: deferred.exactTerminalTurnId, freshnessMs: Infinity,
+        }, readMetrics, { ...info, size: prior.size, mtimeMs: prior.mtimeMs });
+        const after = await stat(normalized);
+        if (sameRolloutFile(deferred, after) && after.size >= prior.size
+          && images.suffix === prior.suffix && images.sourceObservationGeneration === prior.sourceObservationGeneration) {
+          prior = { ...prior, generatedImageSources: images.generatedImageSources,
+            pendingGeneratedImageCalls: images.pendingGeneratedImageCalls,
+            pendingViewImageCalls: images.pendingViewImageCalls };
+          delete prior.deferredImageScan;
+          cacheActivity(normalized, prior, shouldPinCache());
+        } else {
+          prior = null;
+          info = after;
+          sourceGeneration = undefined;
+          extendsPrior = false;
+        }
+      }
+    }
+  }
+  const snapshotTail = wantsTail && info.size > CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES;
   // An empty rollout can be the gap before Codex writes the new history.
   const sourceAvailability = info.size === 0 ? { sourceUnavailable: true } : null;
   if (!fullHistory && nowMs - info.mtimeMs > freshnessMs) {
-    const cached = cachedActivity(normalized, shouldPinCache());
+    const cached = prior;
     return ({
       running: false,
       activeTurnIds: [],
@@ -1689,11 +1747,9 @@ export async function readCodexRolloutActivityOnCurrentThread(
   }
   // A complete history read cannot use, overwrite or evict a live activity entry.
   const identityCached = fullHistory
-    ? codexHistoryActivityCache.get(normalized) : cachedActivity(normalized, shouldPinCache());
+    ? codexHistoryActivityCache.get(normalized) : prior;
   const cached = reparseTail ? null : identityCached;
-  const cachedExactTerminalKnown = !requestedTerminalTurnId
-    || (cached?.terminalStatusesByTurnId ?? []).some(([turnId]) => turnId === requestedTerminalTurnId)
-    || (cached?.scannedTerminalTurnIds ?? []).includes(requestedTerminalTurnId);
+  const cachedExactTerminalKnown = exactTerminalKnown(cached, requestedTerminalTurnId);
   if (cached?.size === info.size && cached?.mtimeMs === info.mtimeMs
     && cachedExactTerminalKnown) {
     const activity = codexActivity(
@@ -1743,8 +1799,8 @@ export async function readCodexRolloutActivityOnCurrentThread(
     });
   }
 
-  const sourceObservationGeneration = await rolloutObservationGeneration(normalized, info);
-  const sourceExtendsCached = Boolean(
+  const sourceObservationGeneration = sourceGeneration ?? await rolloutObservationGeneration(normalized, info);
+  const sourceExtendsCached = extendsPrior ?? Boolean(
     identityCached
       && info.size > identityCached.size
       && identityCached.suffix === await rolloutSuffix(normalized, identityCached.size)
@@ -1816,17 +1872,19 @@ export async function readCodexRolloutActivityOnCurrentThread(
   // Cold history projection remains bounded to the configured raw tail. On the
   // first read of a source, older bytes are streamed only for generated-image
   // ownership/path metadata; oversized base64 payloads are sampled, not kept.
-  const scanGeneratedImagesBeforeTail = !activityOnly && !appendOnly
+  const needImagePrefix = !activityOnly && !appendOnly
     && !generatedImageCacheReusable
     && observationStart > 0;
+  const scanGeneratedImagesBeforeTail = needImagePrefix && !snapshotTail;
   const scanExactTerminalBeforeTail = !appendOnly
     && Boolean(requestedTerminalTurnId)
     && observationStart > 0
     && info.size <= CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES;
   const inputStart = appendOnly
     ? cached.size
-    : scanGeneratedImagesBeforeTail || scanExactTerminalBeforeTail ? 0 : observationStart;
-  if (readMetrics?.kind === "activity") {
+    : scanGeneratedImagesBeforeTail || scanExactTerminalBeforeTail ? 0
+      : snapshotTail ? Math.max(0, observationStart - 1) : observationStart;
+  if (readMetrics?.kind === "activity" && !readMetrics.streamBytes) {
     if (appendOnly) readMetrics.scan = "append";
     else if (scanExactTerminalBeforeTail) readMetrics.scan = scanGeneratedImagesBeforeTail ? "imageAndTerminalPrefix" : "terminalPrefix";
     else if (scanGeneratedImagesBeforeTail) readMetrics.scan = requestedTerminalTurnId ? "exactImagePrefix" : "imagePrefix";
@@ -2060,6 +2118,9 @@ export async function readCodexRolloutActivityOnCurrentThread(
   const cacheEntry = {
     size: info.size,
     mtimeMs: info.mtimeMs,
+    ...(snapshotTail && (needImagePrefix || generatedImageCacheReusable && prior?.deferredImageScan)
+      ? { deferredImageScan: { tailBytes, maximumLineBytes, exactTerminalTurnId: requestedTerminalTurnId,
+        dev: info.dev, ino: info.ino, birthtimeMs: info.birthtimeMs } } : {}),
     agentMessageGeneration,
     activeTurnIds: [...activeTurnIds],
     lastSeenAtByTurnId: [...lastSeenAtByTurnId],
@@ -2104,6 +2165,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     discardUntilNewline,
     suffix: await rolloutSuffix(normalized, info.size),
   };
+  if (imageReplayInfo) return cacheEntry;
   if (fullHistory) {
     cacheEntry.cacheBytes = Buffer.byteLength(JSON.stringify(cacheEntry));
     retainCachedActivity(codexHistoryActivityCache, normalized, cacheEntry, 1, CODEX_ACTIVITY_CACHE_BYTE_LIMIT);
@@ -2162,6 +2224,7 @@ function codexActivityReadKey(rolloutPath, {
   reparseTail,
   fullHistory,
   exactTerminalTurnId,
+  includeHistoricalImages,
 }) {
   return [
     codexActivityReadPathKey(rolloutPath),
@@ -2170,6 +2233,7 @@ function codexActivityReadKey(rolloutPath, {
     `line:${String(maximumLineBytes)}`,
     `reparse:${reparseTail === true}`,
     `full:${fullHistory === true}`,
+    `images:${includeHistoricalImages}`,
     `terminal:${String(exactTerminalTurnId ?? "").trim()}`,
   ].join("\u0000");
 }
@@ -2195,6 +2259,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     reparseTail = false,
     fullHistory = false,
     exactTerminalTurnId = "",
+    includeHistoricalImages = true,
   } = options;
   if (!normalized) {
     return readCodexRolloutActivityOnCurrentThread(normalized, {
@@ -2206,6 +2271,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
       reparseTail,
       fullHistory,
       exactTerminalTurnId,
+      includeHistoricalImages,
     });
   }
   const key = codexActivityReadKey(normalized, {
@@ -2215,6 +2281,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     reparseTail,
     fullHistory,
     exactTerminalTurnId,
+    includeHistoricalImages,
   });
   const active = codexActivityReadsInFlight.get(key);
   if (active) {
@@ -2236,6 +2303,7 @@ export function readCodexRolloutActivity(rolloutPath, options = {}) {
     reparseTail,
     fullHistory,
     exactTerminalTurnId,
+    includeHistoricalImages,
   }).then(async (activity) => {
     if (pinCacheState.requested && !initiallyPinned) {
       await pinCodexRolloutActivityCacheInWorker(normalized);
