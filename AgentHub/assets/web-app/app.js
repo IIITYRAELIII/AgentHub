@@ -9346,7 +9346,7 @@ document.addEventListener("click", (event) => {
     }
   }
   const messageBody = ordinaryClick && link.closest("[data-chat-pane] .msg-body");
-  if (messageBody || (ordinaryClick && link.closest("[data-chat-pane] .turn-trace-reasoning"))) {
+  if (messageBody || (ordinaryClick && localPath && link.closest("[data-chat-pane] .turn-trace-reasoning"))) {
     const preview = resourceInteractions.imageLinkPreview({
       href: link.href,
       localPath,

@@ -386,11 +386,15 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
 test("real Edge opens linked PNGs in live and retained commentary", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-commentary-image-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await writeFile(path.join(root, "new.png"), Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64"));
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64");
+  await writeFile(path.join(root, "new.png"), png);
   await writeFile(path.join(root, "notes.md"), "# Fixture notes");
+  const externalPng = "https://image-review.invalid/remote.png";
   const commentary = (id, label) => ({
-    id, phase: "commentary", reasoning: `[${label}](new.png) · [Notes](notes.md)`, activities: [],
+    id, phase: "commentary",
+    reasoning: `[${label}](new.png) · [Notes](notes.md) · [External PNG](${externalPng})`,
+    activities: [],
   });
   const initial = snapshot();
   Object.assign(initial.tasks[0], {
@@ -425,6 +429,7 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
     const { url } = await server.start();
     browser = await launchBrowser();
     const context = await browser.newContext();
+    await context.route(externalPng, route => route.fulfill({ contentType: "image/png", body: png }));
     const session = await context.request.post(`${url}api/local-session`, {
       headers: { Authorization: `local ${secret}` }, data: {},
     });
@@ -467,6 +472,13 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
       assert.equal(await viewer.isVisible(), false);
       await page.keyboard.press("Escape");
       await menu.waitFor({ state: "hidden" });
+      const [popup] = await Promise.all([
+        page.waitForEvent("popup", { timeout: 3000 }),
+        scope.getByRole("link", { name: "External PNG", exact: true }).click(),
+      ]);
+      await popup.waitForURL(externalPng);
+      assert.equal(await viewer.isVisible(), false);
+      await popup.close();
     }
     assert.deepEqual(errors, []);
   } finally {
