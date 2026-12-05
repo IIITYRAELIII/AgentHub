@@ -173,6 +173,13 @@ final and a browser frame with working cards are separate observations.
   focus, no duplicate card and no extra history read. Clicking the revealed
   card must leave the next upward scroll able to load older messages even
   when the viewport is already at its top edge.
+- **Addressed history before the catalog.** A cold link can return the exact
+  completed turn and its citation with a deferred snapshot. No chat surface
+  exists yet, and the first catalog can add a row that pushes the target out
+  of the render window. Carry the current exact navigation to the first
+  matching catalog paint and compute the window from the reconciled messages.
+  Hold the catalog in a clean browser, then check the first focus, one-click
+  source reveal, reload and pagination without another addressed read.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish
