@@ -1826,6 +1826,7 @@ async function readHistoricalExactTurn(filePath, turnId, options) {
     }
     const hit = source.results.get(id);
     if (hit) {
+      if (historicalSourceVersion(await stat(filePath, { bigint: true })) !== version) return null;
       options.signal?.throwIfAborted();
       countExactRead(options.readCaller, "requests");
       countExactRead(options.readCaller, "cachedResults");

@@ -1953,6 +1953,39 @@ test("stable large exact reads reuse start positions and complete results only f
   assert.equal((await read("a")).finalAnswer, "replacement");
 });
 
+test("an exact result cache hit rechecks the named file after observing the open descriptor", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "exact-turn-replacement-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "history.jsonl");
+  const replacement = path.join(root, "replacement.jsonl");
+  const rows = answer => [
+    { type: "event_msg", payload: { type: "task_started", turn_id: "a" } },
+    response("a"), token(20, 8, 2, 0),
+    { type: "event_msg", payload: { type: "task_complete", turn_id: "a", last_agent_message: answer } },
+  ].map(line).join("\n") + "\n";
+  await writeFile(file, rows("old") + (JSON.stringify({ padding: "x".repeat(65536) }) + "\n").repeat(256));
+  await writeFile(replacement, rows("new"));
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  const read = () => readCodexTurnUsage(file, "a", { attempts: 1 });
+  assert.equal((await read()).finalAnswer, "old");
+  const handle = await open(file, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const original = prototype.stat;
+  t.mock.method(prototype, "stat", async function (options) {
+    const info = await original.call(this, options);
+    await rename(file, path.join(root, "previous.jsonl"));
+    await rename(replacement, file);
+    return info;
+  }, { times: 1 });
+  const before = codexExactTurnReadDiagnostics();
+  assert.equal((await read()).finalAnswer, "new");
+  const after = codexExactTurnReadDiagnostics();
+  assert.equal(after.cachedResults, before.cachedResults);
+  assert.ok(after.forwardBytes > before.forwardBytes);
+  assert.equal((await read()).finalAnswer, "new");
+});
+
 test("grouped backward lookup finds the latest start of each turn in one pass", async () => {
   const started = id => JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: id } }) + "\n";
   const prefix = started("old") + started("first") + started("other");
