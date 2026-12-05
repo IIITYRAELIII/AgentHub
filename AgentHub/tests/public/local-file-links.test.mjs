@@ -383,6 +383,110 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   }
 });
 
+test("real Edge opens linked PNGs in live and retained commentary", { timeout: 30_000 }, async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-commentary-image-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64");
+  await writeFile(path.join(root, "new.png"), png);
+  await writeFile(path.join(root, "notes.md"), "# Fixture notes");
+  const externalPng = "https://image-review.invalid/remote.png";
+  const commentary = (id, label) => ({
+    id, phase: "commentary",
+    reasoning: `[${label}](new.png) · [Notes](notes.md) · [External PNG](${externalPng})`,
+    activities: [],
+  });
+  const initial = snapshot();
+  Object.assign(initial.tasks[0], {
+    projectRoot: root, sessionCwd: root, running: true,
+    run: {
+      turnId: "live-turn", clientUserMessageId: "live-input", prompt: "Show the new image",
+      startedAt: "2026-09-04T08:00:01.000Z", operationKind: "user-turn", projectionState: "active",
+      providerStart: { state: "observed", turnId: "live-turn" }, stage: "working",
+      activityGroups: [commentary("live-commentary", "Live PNG")],
+    },
+  });
+  const history = {
+    provider: "codex", threadId: "thread-a", streamId: "stream-a",
+    items: [{
+      id: "retained-turn", completed: true, status: "completed", terminalRevision: 1,
+      answer: "Retained answer", activityGroups: [commentary("retained-commentary", "Retained PNG")],
+    }],
+    start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "commentary-images",
+  };
+  const secret = "c".repeat(43);
+  const server = new MiniAppServer({
+    port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
+    controlHandler: async ({ action }) => {
+      if (action === "task-history") return history;
+      if (action === "open-task") return { history, snapshot: initial };
+      if (action === "runtime-health") return { ok: true, ready: true };
+      return initial;
+    },
+  });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext();
+    await context.route(externalPng, route => route.fulfill({ contentType: "image/png", body: png }));
+    const session = await context.request.post(`${url}api/local-session`, {
+      headers: { Authorization: `local ${secret}` }, data: {},
+    });
+    assert.equal(session.status(), 200);
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url);
+    await page.locator('[data-stream-task-id="stream-a"]').first().waitFor();
+    await page.evaluate(() => window.AgentHub.selectTask("stream-a"));
+    const chat = page.locator("[data-chat-pane]");
+    const viewer = page.locator("[data-attachment-viewer]");
+    const image = viewer.locator("img");
+    const menu = page.locator('[data-resource-action="save"]');
+    const retained = chat.locator("[data-chat-log] details.turn-trace");
+    await retained.locator("summary").click();
+    for (const [scope, label] of [[retained, "Retained PNG"], [chat.locator("[data-chat-live]"), "Live PNG"]]) {
+      const link = scope.getByRole("link", { name: label, exact: true });
+      await link.click();
+      await viewer.waitFor({ state: "visible", timeout: 3000 }).catch(async error => {
+        throw new Error(`${label}: image viewer stayed closed (file menu visible: ${await menu.isVisible()})`, { cause: error });
+      });
+      await image.waitFor();
+      assert.equal(await image.evaluate(node => node.naturalWidth), 1);
+      assert.equal(await menu.isVisible(), false);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, `${label.replace(" ", "-")}.png`) });
+      }
+      await page.keyboard.press("Escape");
+      await viewer.waitFor({ state: "hidden" });
+      await link.click({ button: "right" });
+      await menu.waitFor();
+      assert.equal(await viewer.isVisible(), false);
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+      await scope.getByRole("link", { name: "Notes", exact: true }).click();
+      await menu.waitFor();
+      assert.equal(await viewer.isVisible(), false);
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+      const [popup] = await Promise.all([
+        page.waitForEvent("popup", { timeout: 3000 }),
+        scope.getByRole("link", { name: "External PNG", exact: true }).click(),
+      ]);
+      await popup.waitForURL(externalPng);
+      assert.equal(await viewer.isVisible(), false);
+      await popup.close();
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+});
+
 test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-preview-"));
   const nativeBridge = new AgentHubBridge({ runtimeRoot: root });
