@@ -118,7 +118,7 @@ export class TaskNavigationService {
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
     const project = this.findProject(binding.projectRoot);
     if (!project) throw new Error("проект привязанного сообщения больше не разрешён");
-    if (binding.provider !== "codex" && binding.provider !== "claude") {
+    if (!["codex", "claude", "opencode"].includes(binding.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");
     }
     const alreadyActive = this.samePath(project.path, this.activeProjectRoot())
@@ -138,7 +138,7 @@ export class TaskNavigationService {
       activeProvider: binding.provider,
       threadId: binding.threadId,
       activeThreadTitle: binding.taskTitle?.trim()
-        || `${binding.provider === "codex" ? "Codex" : "Claude"} · ${binding.threadId.slice(0, 8)}`,
+        || `${({ codex: "Codex", claude: "Claude", opencode: "OpenCode" })[binding.provider]} · ${binding.threadId.slice(0, 8)}`,
     });
     const streamSettings = this.applyStreamAgentSettings?.(binding.streamId ?? null);
     if (this.isCodex()) {

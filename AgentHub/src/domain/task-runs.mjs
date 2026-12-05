@@ -2,6 +2,7 @@ import path from "node:path";
 import { normalizedCodexResponseAnnotationReferences } from "./codex-response-annotation.mjs";
 import { normalizeTaskExecutionOwner, TASK_EXECUTION_OWNERS } from "./task-execution-owner.mjs";
 import { normalizeProviderRunTerminalStatus } from "./provider-run-terminal.mjs";
+import { AGENT_PROVIDER_IDS } from "./workspace-stream-identity.mjs";
 
 function normalizedProjectRoot(projectRoot) {
   const resolved = path.resolve(String(projectRoot ?? ""));
@@ -72,7 +73,8 @@ export function createManagedTaskRun(value) {
 }
 
 function providerLabel(provider) {
-  return String(provider ?? "").trim().toLowerCase() === "claude" ? "Claude" : "Codex";
+  const id = String(provider ?? "").trim().toLowerCase();
+  return id === "opencode" ? "OpenCode" : id === "claude" ? "Claude" : "Codex";
 }
 
 function eventTimestamp(value = Date.now()) {
@@ -512,7 +514,7 @@ export function validLocalExecutionRetirement(record) {
   const key = record?.identity;
   const proof = record?.proof;
   if (proof?.kind === "previous-hub-local-execution") {
-    return Boolean(["codex", "claude"].includes(key?.provider)
+    return Boolean(AGENT_PROVIDER_IDS.includes(key?.provider)
       && typeof key.runId === "string" && key.runId.length > 0
       && key.runId.length <= 512
       && ["threadId", "turnId", "commandId", "streamId"].every(name => (
@@ -541,7 +543,7 @@ export function validLocalExecutionRetirement(record) {
 // observer, an unacknowledged launch and a legacy Hub run are all records of a
 // previous process, never a current in-memory admission owner.
 export function persistedLocalExecutionIdentity(run) {
-  if (!run || !["codex", "claude"].includes(run.provider)
+  if (!run || !AGENT_PROVIDER_IDS.includes(run.provider)
     || !["running", "finishing"].includes(run.status)
     || typeof run.id !== "string" || !run.id || run.id.length > 512) return null;
   const retirement = run.localExecutionRetirement;

@@ -621,7 +621,7 @@ export class TaskViewController {
       provider: binding.provider,
       threadId: binding.threadId,
     });
-    if (cachedOnly || detachedThread?.detachedAtMs != null) {
+    if (cachedOnly || binding.provider === "opencode" || detachedThread?.detachedAtMs != null) {
       return {
         sourceFresh: false,
         history: withoutCodexInspectionAttachments(d.taskSyncStore.history(task, {

@@ -8,6 +8,7 @@ export function createDesktopTaskCreationPreparation({
   agentPreferences,
   hostState,
   saveState,
+  openCodeWorkingDirectory = "",
 }) {
   return async function prepareTaskCreation({
     provider: targetProvider,
@@ -22,8 +23,8 @@ export function createDesktopTaskCreationPreparation({
     taskId = null,
     taskNumber = null,
   } = {}) {
-    const normalizedProvider = targetProvider === "claude" ? "claude" : "codex";
-    const requestedDirectory = [workingDirectory, project, selectedProjectRoot()]
+    const normalizedProvider = ["claude", "opencode"].includes(targetProvider) ? targetProvider : "codex";
+    const requestedDirectory = [workingDirectory, normalizedProvider === "opencode" ? openCodeWorkingDirectory : "", project, selectedProjectRoot()]
       .map((value) => String(value ?? "").trim())
       .find(Boolean) ?? "";
     const selectedProject = await configuredProjectForTaskWorkingDirectory({
@@ -43,19 +44,19 @@ export function createDesktopTaskCreationPreparation({
       streamId,
       activeThreadTitle: String(title ?? "").trim(),
     });
-    if (model) {
+    if (model && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexModel(model);
       else agentPreferences.setClaudeModel(model);
     }
-    if (reasoning) {
+    if (reasoning && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexReasoning(reasoning);
       else agentPreferences.setClaudeReasoning(reasoning);
     }
-    if (mode) {
+    if (mode && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexMode(mode);
       else agentPreferences.setClaudeMode(mode);
     }
-    if (typeof targetAutoApprove === "boolean") hostState.setAutoApprove(targetAutoApprove);
+    if (normalizedProvider !== "opencode" && typeof targetAutoApprove === "boolean") hostState.setAutoApprove(targetAutoApprove);
     await saveState();
   };
 }

@@ -202,6 +202,7 @@ export function createDesktopCommandWiring({
       activeProvider: state.activeProvider,
       switchProvider,
       prepareTaskCreation: services.prepareTaskCreation,
+      providerAvailable: services.providerAvailable,
     },
     restart: {
       operationStore: services.maintenanceOperations,

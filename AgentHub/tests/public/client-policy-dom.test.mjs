@@ -149,35 +149,39 @@ test("complete Web client reloads its document after the published runtime ident
   }
 });
 
-test("a newly created Workspace selects its exact chat and route from the creation result", { timeout: 30_000 }, async () => {
-  const browser = await launchBrowser();
-  let page;
-  try {
-    page = await browser.newPage();
-    const errors = await openClientEventFixture(page);
-    await page.evaluate(async () => {
-      const post = window.__fixtureBridge.postMessage.bind(window.__fixtureBridge);
-      window.__fixtureBridge.postMessage = message => {
-        if (message.action !== "new-task") return post(message);
-        window.__newTaskParams = message.params;
-        const value = structuredClone(window.__agentHubFixture.snapshot);
-        value.version = "created-workspace";
-        value.tasks.forEach(task => { task.selected = false; });
-        value.tasks.push({ ...value.tasks[0], provider: "claude", threadId: "created-thread", streamId: "created-stream",
-          workspaceId: "created-workspace", workspaceName: "New Workspace", streamName: "Created Stream", streamDisplayName: "Created Stream", selected: true });
-        value.workspaces.push({ id: "created-workspace", name: "New Workspace", streams: [
-          { id: "created-stream", name: "Created Stream", displayName: "Created Stream", ordinal: 1, threads: [{ id: "created-thread" }] }] });
-        value.selected = { provider: "claude", threadId: "created-thread", streamId: "created-stream" };
-        window.__agentHubFixture.snapshot = value;
-        return window.postMessage({ type: "agenthub:control-result", id: message.id, ok: true, result: value }, "*");
-      };
-      await window.__dispatchClientFixture("task:new", { title: "New Workspace", provider: "claude" });
-    });
-    await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "created-stream");
-    assert.equal((await page.evaluate(() => window.__newTaskParams)).workspaceName, "New Workspace");
-    assert.equal((await page.evaluate(() => window.__newTaskParams)).provider, "claude");
-    assert.equal(new URL(page.url()).hash, "#/chat/stream/created-stream");
-    assert.equal(await page.locator("[data-composer-input]").isVisible(), true);
-    assert.deepEqual(errors, []);
-  } finally { await page?.unrouteAll({ behavior: "wait" }); await browser.close(); }
-});
+for (const [provider, label] of [["claude", "Claude"], ["opencode", "OpenCode"]]) {
+  test(`a new ${label} Workspace selects its exact chat and route`, { timeout: 30_000 }, async () => {
+    const browser = await launchBrowser();
+    let page;
+    try {
+      page = await browser.newPage();
+      const value = snapshot();
+      if (provider === "opencode") value.settings.openCodeEnabled = true;
+      const errors = await openClientEventFixture(page, { fixtureSnapshot: value });
+      await page.evaluate(async provider => {
+        const post = window.__fixtureBridge.postMessage.bind(window.__fixtureBridge);
+        window.__fixtureBridge.postMessage = message => {
+          if (message.action !== "new-task") return post(message);
+          window.__newTaskParams = message.params;
+          const value = structuredClone(window.__agentHubFixture.snapshot);
+          value.version = "created-workspace";
+          value.tasks.forEach(task => { task.selected = false; });
+          value.tasks.push({ ...value.tasks[0], provider, threadId: "created-thread", streamId: "created-stream",
+            workspaceId: "created-workspace", workspaceName: "New Workspace", streamName: "Created Stream", streamDisplayName: "Created Stream", selected: true });
+          value.workspaces.push({ id: "created-workspace", name: "New Workspace", streams: [
+            { id: "created-stream", name: "Created Stream", displayName: "Created Stream", ordinal: 1, threads: [{ id: "created-thread" }] }] });
+          value.selected = { provider, threadId: "created-thread", streamId: "created-stream" };
+          window.__agentHubFixture.snapshot = value;
+          return window.postMessage({ type: "agenthub:control-result", id: message.id, ok: true, result: value }, "*");
+        };
+        await window.__dispatchClientFixture("task:new", { title: "New Workspace", provider });
+      }, provider);
+      await page.waitForFunction(() => document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === "created-stream");
+      assert.equal((await page.evaluate(() => window.__newTaskParams)).workspaceName, "New Workspace");
+      assert.equal((await page.evaluate(() => window.__newTaskParams)).provider, provider);
+      assert.equal(new URL(page.url()).hash, "#/chat/stream/created-stream");
+      assert.equal(await page.locator("[data-composer-input]").isVisible(), true);
+      assert.deepEqual(errors, []);
+    } finally { await page?.unrouteAll({ behavior: "wait" }); await browser.close(); }
+  });
+}

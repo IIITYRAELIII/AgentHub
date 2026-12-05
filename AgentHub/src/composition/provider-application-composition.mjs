@@ -1,4 +1,7 @@
+import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
+import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { providerRunTerminalIdentity } from "../domain/provider-run-terminal.mjs";
 import { TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
@@ -574,7 +577,42 @@ export async function createProviderApplicationComposition({
     discardContextCompactionRun: api.discardContextCompactionRun,
     wakeDeferredInputs: api.wakeDeferredInputs,
   });
+  const openCodeServer = config.openCode && new OpenCodeServer({
+    config: config.openCode,
+    profileDirectory: path.join(config.dataDir, "opencode"),
+    credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
+  });
+  const openCodeProvider = openCodeServer && createOpenCodeProvider({
+    server: openCodeServer,
+    creationTarget: () => ({ projectRoot: selectedProjectRoot(), title: selectedTaskTitle() }),
+    saveState: api.saveState,
+    reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),
+    progress: (run) => runtimeData.taskRuns.touch(run),
+    measure: (run, stage, operation) => commandTraceService?.measureBestEffort({
+      commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
+      metadata: { provider: "opencode", threadId: run.threadId },
+    }, operation) ?? operation(),
+    warn: message => console.warn(message),
+    complete: async (run, { status, answer, responseItemId }) => {
+      if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
+      run.responseText = answer;
+      run.responseItemId = responseItemId;
+      const committed = await completion.turnEndDelivery.commit({
+        provider: run.provider, threadId: run.threadId, turnId: run.turnId, streamId: run.streamId,
+        status, projectRoot: run.projectRoot, taskTitle: runTaskTitle(run), startedAt: run.startedAt,
+        completedAt: new Date().toISOString(), operationKind: "user-turn", model: run.modelId,
+        prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
+        userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
+      }, { run });
+      run.providerTerminalStatus = status;
+      run.terminalRevision = committed.terminal?.terminalRevision;
+      await completion.managedRunLifecycle.markCompleted(run);
+      await completion.managedRunLifecycle.complete(run);
+      await completion.turnEndDelivery.deliverOutbox(committed.outbox, { projectionOnly: true });
+    },
+  });
   const providerCatalog = createProviderCatalogComposition({
+    openCodeProvider,
     receiptForMessage: (identity) => runtimeData.desktopMessageReceipts.get(identity),
     taskSyncStore: runtimeData.taskSyncStore,
     workspaceCatalogStore,
@@ -650,6 +688,7 @@ export async function createProviderApplicationComposition({
   }));
 
   return {
+    openCodeServer,
     runtimeTimers,
     commandTraceService,
     usageSyncAuto,

@@ -73,7 +73,7 @@
       return null;
     }
     const [page, provider, taskThreadId, target, turnThreadId, turnId, message, role, itemId] = parts;
-    if (page !== "chat" || !["codex", "claude"].includes(provider) || target !== "turn"
+    if (page !== "chat" || !["codex", "claude", "opencode"].includes(provider) || target !== "turn"
       || !taskThreadId || !turnThreadId || !turnId || ![6, 9].includes(parts.length)
       || parts.some(part => /[\u0000-\u001f]/u.test(part))) return null;
     if (parts.length === 9 && (message !== "message" || !["user", "agent"].includes(role) || !itemId)) return null;

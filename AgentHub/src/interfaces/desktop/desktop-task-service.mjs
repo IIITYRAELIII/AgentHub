@@ -28,7 +28,7 @@ function normalizedTaskReference(params = {}) {
   const provider = String(params.provider ?? "").trim();
   const threadId = String(params.threadId ?? params.taskThreadId ?? "").trim();
   if (streamId) return { streamId, provider, threadId };
-  if (!["codex", "claude"].includes(provider) || !threadId) {
+  if (!["codex", "claude", "opencode"].includes(provider) || !threadId) {
     throw new Error("Укажите корректный поток");
   }
   return { streamId: "", provider, threadId };

@@ -43,7 +43,7 @@ function validBinding(binding) {
   return binding
     && Number.isSafeInteger(binding.chatId)
     && Number.isSafeInteger(binding.messageId)
-    && (binding.provider === "codex" || binding.provider === "claude")
+    && ["codex", "claude", "opencode"].includes(binding.provider)
     && typeof binding.threadId === "string" && binding.threadId.trim()
     && typeof binding.projectRoot === "string" && binding.projectRoot.trim()
     && (binding.taskTitle == null || typeof binding.taskTitle === "string");

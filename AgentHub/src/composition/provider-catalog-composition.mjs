@@ -86,6 +86,7 @@ export function createProviderCatalogComposition({
   claudeCompletionService,
   codexTurnService,
   providerCancellationService,
+  openCodeProvider = null,
   readCodexTaskSnapshot,
   readCodexThread,
   applyCodexObservedSnapshot,
@@ -230,6 +231,7 @@ export function createProviderCatalogComposition({
       completeManagedClaudeRun: (...args) => claudeCompletionService.completeManaged(...args),
     },
   });
+  if (openCodeProvider) agentProviders.register(openCodeProvider);
   const currentWorkspaceEntries = currentWorkspaceThreadEntries(workspaceCatalogStore);
   const visibleStreamIds = new Set(currentWorkspaceEntries.map((entry) => entry.streamId));
   const background = workspaceCatalogStore.backgroundVisibility?.().thread;

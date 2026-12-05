@@ -111,7 +111,7 @@ export class DesktopReadModelService {
     const saved = retained(savedFinal);
     const provider = saved?.provider ?? task?.provider;
     const threadId = saved?.threadId ?? task?.threadId;
-    const identified = ["codex", "claude"].includes(provider) && Boolean(threadId);
+    const identified = ["codex", "claude", "opencode"].includes(provider) && Boolean(threadId);
     const cursor = identified && typeof this.readStateStore.get === "function"
       ? this.readStateStore.get({ accountId, provider, threadId }) : null;
     const indexed = identified ? this.readStateStore.readyAnswers?.(provider, threadId, cursor) ?? [] : [];

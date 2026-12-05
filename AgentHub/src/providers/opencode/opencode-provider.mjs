@@ -1,0 +1,321 @@
+import { createHash } from "node:crypto";
+import { appendRunActivity } from "../../domain/run-activity.mjs";
+import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
+import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
+import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
+
+function turnIdFor(run, newest) {
+  // OpenCode sorts message IDs. The prefix is time-ordered and the suffix
+  // binds retries and readback to this exact Hub input.
+  const mask = (1n << 48n) - 1n;
+  const wallClock = (BigInt(Date.now()) << 12n) & mask;
+  const retainedPrefix = /^msg_([a-f0-9]{12})/u.exec(newest)?.[1];
+  const retained = retainedPrefix ? BigInt(`0x${retainedPrefix}`) : 0n;
+  const time = (wallClock > retained ? wallClock : retained + 1n).toString(16).padStart(12, "0");
+  const original = String(run.clientUserMessageId ?? run.id);
+  const suffix = createHash("sha256").update(original).digest("hex").slice(0, 24);
+  return `msg_${time}${suffix}`;
+}
+
+function textParts(input) {
+  if (typeof input === "string") return [{ type: "text", text: input }];
+  if (!Array.isArray(input) || input.some(item => item?.type !== "text")) {
+    throw new Error("OpenCode pilot accepts text messages");
+  }
+  return input.map(item => ({ type: "text", text: String(item.text ?? "") }));
+}
+
+async function observeEvents(response, observe) {
+  const stream = response.body.pipeThrough(new TextDecoderStream());
+  let pending = "";
+  for await (const chunk of stream) {
+    pending += chunk;
+    let newline;
+    while ((newline = pending.indexOf("\n")) !== -1) {
+      const line = pending.slice(0, newline).trimEnd();
+      pending = pending.slice(newline + 1);
+      if (line.startsWith("data: ")) observe(JSON.parse(line.slice(6)));
+    }
+    if (pending.length > 2_000_000) throw new Error("OpenCode event exceeds the pilot limit");
+  }
+}
+
+function endpoint(threadId) {
+  if (!/^ses_[\w-]+$/u.test(threadId)) throw new Error("Invalid OpenCode session identity");
+  return `/session/${encodeURIComponent(threadId)}`;
+}
+
+function isAssistantForTurn(info, threadId, turnId) {
+  return info?.role === "assistant" && info.sessionID === threadId && info.parentID === turnId;
+}
+
+function finishFromMessage(message, threadId, turnId) {
+  const info = message?.info;
+  const parts = message?.parts ?? [];
+  if (!isAssistantForTurn(info, threadId, turnId) || !Array.isArray(parts)) return null;
+  const error = info.error?.name;
+  return {
+    status: error === "MessageAbortedError" ? "aborted" : error ? "failed" : "completed",
+    answer: parts.filter(part => part?.type === "text").map(part => part.text).join("\n"),
+    responseItemId: info.id,
+  };
+}
+
+export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete,
+  progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation() }) {
+  const active = new Map();
+  let feed;
+  let afterAbort;
+  let creating = 0;
+
+  async function readBeforeDispatch(read) {
+    const connection = await server.connect();
+    const signal = afterAbort === connection && !active.size && !creating ? AbortSignal.timeout(2_000) : undefined;
+    try {
+      const value = await read(connection, signal);
+      const current = await server.connect();
+      return current === connection ? { connection, value }
+        : { connection: current, value: await read(current) };
+    } catch (error) {
+      if (!signal?.aborted || active.size || creating) throw error;
+      // The previous turn has an exact terminal. An unanswered idle read can
+      // recover the private server before any provider input is dispatched.
+      const replacement = await server.reconnect(connection);
+      if (afterAbort === connection) {
+        afterAbort = null;
+        warn("OpenCode reconnected after an unanswered idle read");
+      }
+      return { connection: replacement, value: await read(replacement) };
+    }
+  }
+
+  // One directory-scoped event feed follows this server's lifetime.
+  function ensureEventFeed(connection) {
+    if (feed?.connection === connection) return feed.ready;
+    const current = { connection };
+    feed = current;
+    current.ready = (async () => {
+      const controller = new AbortController();
+      const handshake = setTimeout(() => controller.abort(), 15_000);
+      try {
+        const response = await connection.request("/event", { open: true, signal: controller.signal })
+          .finally(() => clearTimeout(handshake));
+        void observeEvents(response, event => {
+          const props = event?.properties;
+          const session = props?.info?.sessionID ?? props?.part?.sessionID ?? props?.sessionID;
+          const state = active.get(session);
+          if (state?.connection === connection && !state.settling) onEvent(state, event);
+        }).catch(() => {
+          if (!connection.lifetime.aborted) warn("OpenCode event stream closed");
+        }).finally(() => {
+          if (feed === current) feed = null;
+        });
+      } catch (error) {
+        if (feed === current) feed = null;
+        throw error;
+      }
+    })();
+    return current.ready;
+  }
+
+  async function createTask() {
+    const target = creationTarget();
+    await server.assertDirectory(target.projectRoot);
+    creating += 1;
+    try {
+      const connection = await server.connect();
+      if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+      const { request, directory } = connection;
+      const session = await request("/session", { method: "POST", body: { title: target.title || "OpenCode" } });
+      endpoint(session.id);
+      if (session.directory !== directory) await server.assertDirectory(session.directory);
+      return { provider: "opencode", threadId: session.id, projectRoot: directory, title: session.title };
+    } finally {
+      creating -= 1;
+    }
+  }
+
+  function onEvent(state, event) {
+    const { run, turnId, assistantIds, parts } = state;
+    const props = event?.properties;
+    const info = props?.info;
+    if (event?.type === "message.updated" && info?.sessionID === run.threadId) {
+      if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
+      if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
+      return;
+    }
+    const part = props?.part ?? props;
+    if (part?.sessionID !== run.threadId || !assistantIds.has(part.messageID)) return;
+    if (!state.accepted) state.accept();
+    markProviderFirstEvent(run, { turnId, method: event.type });
+    if (event.type === "message.part.delta" && part.field === "text") {
+      parts.set(part.partID, (parts.get(part.partID) ?? "") + part.delta);
+      run.responseText = [...parts.values()].join("\n");
+      progress(run);
+    } else if (event.type === "message.part.updated" && part.type === "text") {
+      parts.set(part.id, part.text ?? "");
+      run.responseText = [...parts.values()].join("\n");
+      progress(run);
+    } else if (event.type === "message.part.updated" && part.type === "tool") {
+      const status = part.state?.status;
+      appendRunActivity(run, {
+        id: part.id, type: "tool", label: part.tool,
+        status: status === "completed" ? "completed" : status === "error" ? "failed" : "running",
+      });
+      progress(run);
+    }
+  }
+
+  async function launchTurn(run, input) {
+    const parts = textParts(input);
+    const route = endpoint(run.threadId);
+    if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+    await server.assertDirectory(run.projectRoot);
+    let prepared;
+    do {
+      prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
+        ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
+      ));
+    } while (!server.ownsConnection(prepared.connection));
+    // Recovery and reservation examine the same active map. No await from the
+    // generation check through the reservation, so recovery cannot overtake it.
+    const { connection, value: previous } = prepared;
+    const { request } = connection;
+    if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+    const turnId = turnIdFor(run, previous.at(-1)?.info?.id);
+    const previousTurnId = run.turnId;
+    markProviderTurnRequested(run);
+    run.turnId = turnId;
+    run.model = OPEN_CODE_MODEL_LABEL;
+    run.modelId = OPEN_CODE_MODEL;
+    reindexRun(run, { turnId: previousTurnId });
+    const admission = Promise.withResolvers();
+    // The settle path owns every failure, even when launch returns early
+    // after the provider confirms its exact persisted user message.
+    void admission.promise.catch(() => {});
+    const state = {
+      run, turnId, connection, accepted: false, assistantIds: new Set(), parts: new Map(),
+      accept(at) {
+        if (this.accepted) return;
+        this.accepted = true;
+        markProviderTurnAccepted(run, { turnId, acceptedAt: at });
+        progress(run);
+        void measure(run, "opencode-accept", () => saveState()).then(admission.resolve, admission.reject);
+      },
+    };
+    active.set(run.threadId, state);
+    try {
+      await saveState();
+      await ensureEventFeed(connection);
+      const work = async () => {
+        let terminal;
+        let dispatched = false;
+        try {
+          const result = await measure(run, "opencode-message", async () => {
+            // Shutdown can fence a reserved turn while save or feed setup waits.
+            if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+            dispatched = true;
+            const response = await request(`${route}/message`, {
+              method: "POST", body: { messageID: turnId, parts, model: { providerID: "openai", modelID: OPEN_CODE_MODEL } },
+              open: true,
+            });
+            return response.json();
+          });
+          terminal = finishFromMessage(result, run.threadId, turnId);
+          if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
+          state.accept();
+        } catch (error) {
+          if (!dispatched) {
+            admission.reject(error);
+            return;
+          }
+          // An exact read can prove completion after the terminal reply was lost.
+          const history = await request(`${route}/message?limit=32`).catch(() => []);
+          const settled = Array.isArray(history) && history.findLast(item =>
+            isAssistantForTurn(item?.info, run.threadId, turnId)
+            && item.info.time?.completed && item.info.finish !== "tool-calls");
+          terminal = finishFromMessage(settled, run.threadId, turnId);
+          if (terminal) {
+            state.accept();
+          } else if (error.status >= 400 && error.status < 500 && !state.accepted) {
+            admission.reject(error);
+            return;
+          } else {
+            state.uncertain = true;
+            run.progressStage = "Исход хода OpenCode не подтверждён.";
+            try {
+              await saveState();
+            } finally {
+              if (!state.accepted) {
+                const unknown = new Error("OpenCode turn acceptance is unconfirmed", { cause: error });
+                unknown.deliveryOutcome = "unknown";
+                admission.reject(unknown);
+              }
+            }
+            return;
+          }
+        }
+        state.settling = true;
+        if (terminal.status === "aborted") afterAbort = connection;
+        else if (afterAbort === connection) afterAbort = null;
+        await admission.promise.catch(() => {});
+        await complete(run, terminal);
+      };
+      void work().catch(() => {
+        warn("OpenCode terminal persistence failed");
+        if (!state.accepted) admission.reject(new Error("OpenCode turn could not be settled"));
+      }).finally(() => {
+        if (!state.uncertain && active.get(run.threadId) === state) active.delete(run.threadId);
+      });
+    } catch (error) {
+      active.delete(run.threadId);
+      throw error;
+    }
+    return admission.promise;
+  }
+
+  async function cancelRun(run) {
+    const state = active.get(run.threadId);
+    if (!state?.accepted || state.run !== run || state.turnId !== run.turnId) {
+      return { accepted: false, stopRequested: false, message: "OpenCode ещё не подтвердил активный ход" };
+    }
+    if (!server.ownsConnection(state.connection)) {
+      return { accepted: false, stopRequested: false, message: "Соединение OpenCode закрывается" };
+    }
+    const stopped = await state.connection.request(`${endpoint(run.threadId)}/abort`, { method: "POST" });
+    return { accepted: stopped === true, stopRequested: stopped === true };
+  }
+
+  return {
+    id: "opencode", name: "OpenCode",
+    discoverTasks: async () => [], projectTasks: () => [],
+    createTask, launchTurn, cancelRun,
+    steerTurn: unsupportedProviderSteer,
+    findTurnByClientMessage: async (target, clientUserMessageId) => {
+      const state = active.get(target.threadId);
+      return state?.accepted && state.run.clientUserMessageId === clientUserMessageId
+        ? { id: state.turnId } : null;
+    },
+    readTaskActivity: async target => {
+      if (!target?.threadId) return { state: "unknown" };
+      await server.assertDirectory(target.projectRoot);
+      const state = active.get(target.threadId);
+      if (state) return { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) };
+      const { value } = await readBeforeDispatch(async ({ request }, signal) => {
+        const status = await request("/session/status", { signal });
+        if (status[target.threadId] && status[target.threadId].type !== "idle") return "active";
+        const session = await request(endpoint(target.threadId), { signal });
+        return session?.id === target.threadId ? "inactive" : "unknown";
+      });
+      return { state: value };
+    },
+    readRunSnapshot: async () => null,
+    shouldObserveRun: () => false,
+    applyObservedSnapshot: () => {},
+    applyActiveSnapshot: () => {},
+    completeObservedRun: async () => {},
+    completeManagedRun: complete,
+    blocksRuntimeRestart: run => taskRunIsActive(run),
+    stopManagedRunForShutdown: () => {},
+  };
+}
