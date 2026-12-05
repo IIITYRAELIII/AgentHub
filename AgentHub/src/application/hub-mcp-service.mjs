@@ -509,7 +509,7 @@ export class HubMcpService {
     taskOperationReconciliation = null, claimCustodyRuntime = null, withLaunchMessageCommand = null,
     measureOperation = async (_stage, operation) => operation(),
     reconcilePendingOnStartup = true,
-    recordCommandTrace = () => {},
+    recordCommandTrace = () => {}, browserSessions = null,
   } = {}) {
     for (const name of [
       "resolveThread", "workspace", "hierarchy", "developerRulesForStream",
@@ -538,6 +538,7 @@ export class HubMcpService {
     this.releasePreflight = releasePreflight;
     this.recordCommandTrace = recordCommandTrace;
     this.taskGitWorkspaces = taskGitWorkspaces;
+    this.browserSessions = browserSessions;
     this.claimCustodyRuntime = claimCustodyRuntime;
     this.withLaunchMessageCommand = withLaunchMessageCommand;
     this.taskLifecycle = taskLifecycle ?? new TaskLifecycleService({
@@ -684,9 +685,28 @@ export class HubMcpService {
 
   }
 
+  stopBrowserSessions() {
+    return this.browserSessions?.stop();
+  }
+
+  resumeBrowserSessions() {
+    return this.browserSessions?.resume();
+  }
+
   tools() {
     return [
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
+      ...(this.browserSessions ? [
+        tool("hub_browser_session", "Manage the official Playwright MCP client owned by this Codex Stream. Connect starts a session, status checks connection and consent, tools lists the available Playwright tool schemas, and disconnect releases this Stream's connection.", {
+          action: { type: "string", enum: ["connect", "status", "tools", "disconnect"] },
+          browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
+            description: "For connect. Auto prefers an existing Chrome or Edge with the official extension. Separate opens a standalone installed Edge or Chrome session." },
+        }, ["action"]),
+        tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read the exact Playwright input schema. List existing tabs with browser_tabs before creating another.", {
+          name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },
+          arguments: { type: "object", description: "Arguments accepted by that Playwright tool." },
+        }, ["name"]),
+      ] : []),
       tool("hub_workspace_get", "Return any existing Workspace and all of its Streams and Threads.", {
         workspace_id: { type: "string", description: "Defaults to the caller Workspace." },
       }),
@@ -1540,6 +1560,12 @@ export class HubMcpService {
     switch (name) {
       case "hub_context_get":
         return context;
+      case "hub_browser_session":
+      case "hub_browser_call":
+        if (!this.browserSessions) throw new Error("Agent Hub browser is unavailable");
+        return name === "hub_browser_session"
+          ? this.browserSessions.manage(context, args)
+          : this.browserSessions.call(context, args);
       case "hub_workspace_get":
         return this.#workspace(context, args.workspace_id);
       case "hub_parallel_streams_list":

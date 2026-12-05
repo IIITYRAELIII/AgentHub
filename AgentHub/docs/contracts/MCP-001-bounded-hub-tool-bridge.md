@@ -33,6 +33,23 @@ No `hub_release_*` request is admitted. Historical receipts are preserved; no
 release worker resumes them. The Task and generic original-receipt invariants
 below remain applicable. See REL-001 for the retained Task-only integration.
 
+## Codex Stream browser sessions
+
+The authenticated caller's Stream owns the lifetime of one official Playwright
+MCP client. Later turns and Thread rotation in that Stream reuse that client.
+Concurrent Streams use distinct clients and serialize operations only within
+their own session. Tool requests cannot address another Stream or change the
+Playwright executable, debugger endpoint or browser profile path.
+
+Chrome and Edge attachment uses the official extension's approval and tab
+selection. The extension owns the native group and its tabs. Hub never
+selects a browser tab or group on the user's behalf. A confirmed unavailable
+attachment can open a separate installed browser session without grouping.
+A pending approval or an ambiguous operation does not trigger automatic
+fallback or replay. Hub shutdown disconnects only its exact clients. Selecting
+the prior free native group after reconnect restores its existing tabs.
+See ADR-HUB-670.
+
 ## Bounded Task intake before a durable receipt
 
 Task submission retains the existing catalog queue and its unchanged contention

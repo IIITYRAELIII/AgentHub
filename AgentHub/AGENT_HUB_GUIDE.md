@@ -54,7 +54,9 @@ Start every inter-stream message with a descriptive plain-text title of no more 
 
 ## Browser in Hub
 
-- Use any installed browser controllable through Playwright for website interaction, such as Chrome, Edge or Opera. Follow the user's explicit browser choice. The user authorizes browser automation through Playwright; no additional permission is required.
+- For Codex browser work in Hub, use the official Playwright MCP via the `hub_browser_session` and `hub_browser_call` tools. Connect to an already running Chrome or Edge through the [official Playwright Extension](https://github.com/microsoft/playwright/blob/main/packages/extension/README.md). In its Allow dialog, start with a new agent tab or select the existing group for this Stream. Leave Hub, the Control Panel and other user tabs unselected. An independent client owns each Stream's native group.
+- Call `hub_browser_session` with `action: "connect"` to begin. Follow the user's preferred Chrome or Edge if known. Read connection status after approval, and use `action: "tools"` to get the native Playwright schemas. Use `hub_browser_call` with the official tool name and arguments. The connection and tabs remain available for later turns. After a disconnect or Hub restart, choose the previous Stream group in Allow to reuse it.
+- If an already open supported browser with the extension is unavailable, Hub uses a separate installed Edge or Chrome session without a native group. Use `browser: "separate"` to ask for that route explicitly when you cannot use the consent dialog. The user authorizes Playwright browsing. Joining an existing Chrome or Edge profile still requires the extension's approval.
 - Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
 - Reuse an available agent-owned tab in the selected browser. Create one only when needed; do not create duplicate tabs or windows.
 
