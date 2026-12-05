@@ -304,9 +304,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (operation === "list") {
         return { providers: await server.refreshProviders(connection, canConfigureServer) };
       }
-      const providers = await server.providers(connection);
-      if (!["save", "remove"].includes(operation) || !providers.some(item => item.id === provider)
-        || (operation === "save" && typeof key !== "string")) throw new Error("Укажите API-провайдера и ключ");
+      const valid = operation === "remove" ? connection.configured.has(provider)
+        : operation === "save" && typeof key === "string"
+          && (await server.providers(connection)).some(item => item.id === provider && item.available !== false);
+      if (!valid) throw new Error("Укажите API-провайдера и ключ");
       if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
       await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
       return { providers: await server.providers(await server.connect()) };

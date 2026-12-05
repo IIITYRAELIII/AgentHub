@@ -273,14 +273,19 @@ export class OpenCodeServer {
       if (!Array.isArray(catalog?.all) || !Array.isArray(catalog.connected)) {
         throw new Error("Некорректный каталог OpenCode");
       }
+      const missing = new Set(connection.configured);
       const providers = catalog.all.flatMap(provider => {
         const { id, name, env } = provider;
         if (!openCodeProviderId(id) || typeof name !== "string"
           || !(env?.length === 1 || methods?.[id]?.some?.(method => method.type === "api" && !method.prompts?.length))) return [];
-        const connected = connection.configured.has(id) && catalog.connected.includes(id);
-        return [{ id, name, connected, models: connected ? Object.entries(provider.models ?? {})
+        const saved = missing.delete(id);
+        const connected = saved && catalog.connected.includes(id);
+        return [{ id, name, available: true, saved, connected, models: connected ? Object.entries(provider.models ?? {})
           .map(([id, model]) => ({ id, name: model.name ?? id })) : [] }];
       });
+      for (const id of missing) {
+        providers.push({ id, name: id, available: false, saved: true, connected: false, models: [] });
+      }
       connection.providerCatalog = providers;
       return providers;
     }).finally(() => { connection.readingCatalog = null; });

@@ -204,7 +204,9 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         if (catalogRevision === 2) models[addedModel] = model(addedModel, "Catalog refresh fixture");
         const catalog = {
           openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
-          anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
+          ...(catalogRevision !== 3 ? {
+            anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
+          } : {}),
         };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(catalog));
         return;
@@ -467,14 +469,45 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
     await sendAndProve(ref, "openai-updated", "openai answer 6");
     await sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2");
+    const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
+    catalogUnavailable = false;
+    catalogRevision = 3;
+    await refreshVendorCache();
+    const accountToggle = account.locator("[data-opencode-providers-toggle]");
+    await accountToggle.click();
+    await accountToggle.click();
+    const orphanRemove = account.getByRole("button", { name: "Удалить ключ anthropic", exact: true });
+    await orphanRemove.waitFor();
+    assert.equal(await account.getByLabel("API-ключ Anthropic", { exact: true }).count(), 0);
+    assert.equal(await account.getByLabel("API-ключ anthropic", { exact: true }).count(), 0);
+    const orphan = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
+    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false, models: [] });
+    await assert.rejects(control("opencode-credentials", { operation: "save", provider: "anthropic", key: anthropicKey }),
+      /Укажите API-провайдера и ключ/u);
+    await orphanRemove.click();
+    await account.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await orphanRemove.waitFor({ state: "detached" });
+    const afterRemoval = JSON.parse(await readFile(vaultPath, "utf8")).keys;
+    assert.equal(afterRemoval.anthropic, null);
+    assert.equal(afterRemoval.openai, openAICiphertext);
+    await sendAndProve(ref, "openai-after-anthropic-delete", "openai answer 7");
+
     await account.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
     await account.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
-    await sendAndProve(secondRef, "anthropic-after-openai-delete", "anthropic exact answer 3");
+    await page.goto("about:blank");
+    await stopHub();
+    catalogRevision = 2;
+    await refreshVendorCache();
+    startHub();
+    await waitReady();
+    const restored = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
+    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false, models: [] });
     const finalVault = await readFile(vaultPath, "utf8");
     assert.equal(JSON.parse(finalVault).keys.openai, null);
-    assert.equal(JSON.parse(finalVault).keys.anthropic, saved.keys.anthropic);
-    assert.equal(anthropicRequests, 3);
-    assert.equal(requests, 6);
+    assert.equal(JSON.parse(finalVault).keys.anthropic, null);
+    assert.equal(anthropicRequests, 2);
+    assert.equal(requests, 7);
+    t.diagnostic("Removed the orphaned Anthropic key from Accounts, preserved OpenAI, and kept the tombstone after reopening Hub");
     const exposed = JSON.stringify(await control("snapshot")) + await page.locator("body").innerText()
       + owner.diagnostics().stderr + owner.diagnostics().stdout + finalVault;
     for (const secret of [initialOpenAIKey, updatedOpenAIKey, anthropicKey]) assert.ok(!exposed.includes(secret));

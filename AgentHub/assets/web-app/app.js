@@ -14519,25 +14519,29 @@ const AgentHub = {
     openCodeStatus.textContent = status ?? "";
     if (!providers) return;
     openCodeProviderList.replaceChildren(...providers.map(provider => {
-      const input = el("input", { type: "password", autocomplete: "off", spellcheck: false,
-        maxlength: "1024", required: true, "aria-label": `API-ключ ${provider.name}` });
+      const available = provider.available !== false;
+      const saved = provider.saved ?? provider.connected;
+      const action = saved ? "Заменить" : "Сохранить";
+      const input = available ? el("input", { type: "password", autocomplete: "off", spellcheck: false,
+        maxlength: "1024", required: true, "aria-label": `API-ключ ${provider.name}` }) : null;
       const form = el("form", { class: "opencode-provider-key" }, [
         el("strong", { text: provider.name }),
-        el("small", { text: provider.connected ? "Ключ сохранён" : "Ключ отсутствует" }),
-        input,
-        el("button", { type: "submit", class: "chip-button", text: provider.connected ? "Заменить" : "Сохранить",
-          "aria-label": `${provider.connected ? "Заменить" : "Сохранить"} ключ ${provider.name}` }),
-        ...(provider.connected ? [el("button", { type: "button", class: "chip-button ghost", text: "Удалить",
+        el("small", { text: available ? (saved ? "Ключ сохранён" : "Ключ отсутствует")
+          : "Ключ сохранён, провайдер отсутствует в каталоге" }),
+        ...(input ? [input, el("button", { type: "submit", class: "chip-button", text: action,
+          "aria-label": `${action} ключ ${provider.name}` })] : []),
+        ...(saved ? [el("button", { type: "button", class: "chip-button ghost", text: "Удалить",
           "aria-label": `Удалить ключ ${provider.name}`, "data-opencode-remove": "" })] : []),
       ]);
       form.addEventListener("submit", event => {
         event.preventDefault();
+        if (!input) return;
         const key = input.value.trim();
         input.value = "";
         if (key) void changeOpenCodeCredential?.({ operation: "save", provider: provider.id, key });
       });
       form.querySelector("[data-opencode-remove]")?.addEventListener("click", () => {
-        input.value = "";
+        if (input) input.value = "";
         void changeOpenCodeCredential?.({ operation: "remove", provider: provider.id });
       });
       return form;
