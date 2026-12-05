@@ -1939,9 +1939,26 @@ export async function readCodexRolloutActivityOnCurrentThread(
       }
     }
   };
+  // Keep split records as stream chunks until a delimiter, the size limit or
+  // EOF. Joining on every chunk repeatedly copies the start of a long record.
+  let fragments = [];
+  let fragmentBytes = 0;
+  const joinPending = (last) => {
+    if (!fragmentBytes) return pending.length ? Buffer.concat([pending, last]) : last;
+    const line = Buffer.concat([pending, ...fragments, last], pending.length + fragmentBytes + last.length);
+    fragments = [];
+    fragmentBytes = 0;
+    return line;
+  };
   try {
     for await (const chunk of input) {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      if ((pending.length || fragmentBytes) && pending.length + fragmentBytes + chunk.length <= maximumLineBytes
+        && !chunk.includes(0x0a)) {
+        fragments.push(chunk);
+        fragmentBytes += chunk.length;
+        continue;
+      }
+      pending = joinPending(chunk);
       let newline;
       while ((newline = pending.indexOf(0x0a)) >= 0) {
         const rawLine = pending.subarray(0, newline);
@@ -1987,6 +2004,7 @@ export async function readCodexRolloutActivityOnCurrentThread(
     if (readMetrics) readMetrics.streamBytes += input.bytesRead;
     input.destroy();
   }
+  if (fragmentBytes) pending = joinPending(Buffer.alloc(0));
   if (discardUntilNewline && oversizedLine?.tail.toString("utf8").trimEnd().endsWith("}")) {
     if (oversizedLine.selected || oversizedLine.captureGeneratedImages) {
       observeOversizedCodexLine(metadata, {
