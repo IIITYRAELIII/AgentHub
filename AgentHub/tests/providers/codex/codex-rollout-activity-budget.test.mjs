@@ -15,11 +15,61 @@ import {
   readCodexAdmissionActivity,
   parseCodexRolloutActivity,
   readCodexRolloutActivity,
+  readCodexRolloutActivityOnCurrentThread,
   readCodexTerminalAttachmentActivity,
 } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 
 const turnId = "long-turn";
 const analysisText = "x".repeat(1_000);
+
+test("assembling a 2 MiB terminal record uses a linear buffer-copy budget", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-copy-budget-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const body = JSON.stringify({ padding: "x".repeat(2 * 1024 * 1024),
+    type: "event_msg", payload: { type: "task_complete", turn_id: turnId } });
+  await writeFile(file, body);
+  const concat = Buffer.concat;
+  let bytes = 0;
+  t.mock.method(Buffer, "concat", (...args) => {
+    const result = concat(...args);
+    bytes += result.length;
+    return result;
+  });
+  const activity = await readCodexRolloutActivityOnCurrentThread(file);
+  assert.equal(activity.terminalStatusesByTurnId[turnId], "completed");
+  assert.ok(bytes <= 3 * Buffer.byteLength(body), `copied ${bytes} bytes`);
+});
+
+test("multi-chunk rollout records survive EOF inside UTF-8, append, and a following record", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "rollout-split-record-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const session = '{"type":"session_meta","payload":{"id":"split-record"}}\n';
+  const user = JSON.stringify({
+    padding: "x".repeat(210_000),
+    type: "response_item",
+    payload: { type: "message", role: "user", content: [{ type: "input_text", text: "hello 🌍" }],
+      internal_chat_message_metadata_passthrough: { turn_id: turnId } },
+  });
+  const body = Buffer.from(session + user);
+  const cut = body.indexOf(Buffer.from("🌍")) + 2;
+  await writeFile(file, body.subarray(0, cut));
+  const partial = await readCodexRolloutActivity(file);
+  assert.equal(partial.userMessageSnapshotAuthority, "incremental");
+  assert.equal(partial.userMessages[turnId], undefined);
+  await appendFile(file, body.subarray(cut));
+  const complete = await readCodexRolloutActivity(file);
+  assert.equal(complete.userMessages[turnId][0].text, "hello 🌍");
+  assert.equal(complete.userMessageSnapshotAuthority, "complete");
+  await appendFile(file, '\r\n' + JSON.stringify({
+    padding: "y".repeat(230_000),
+    type: "event_msg", payload: { type: "task_complete", turn_id: turnId },
+  }) + '\n');
+  const final = await readCodexRolloutActivity(file);
+  assert.equal(final.terminalStatusesByTurnId[turnId], "completed");
+  assert.deepEqual(final.userMessages[turnId], complete.userMessages[turnId]);
+});
 
 test("foreground and background attachment resolution attribute their reads to the terminal owner", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "rollout-terminal-owner-"));
