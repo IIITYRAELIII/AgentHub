@@ -1087,9 +1087,10 @@ export function createDesktopTaskHistoryFactory({
     })) savedCompletion = null;
     let committedOpening = false;
     const expected = params.knownFinal;
+    const readCommitted = (identity) => sync("history-committed-answer", () => historyReader.committedAnswer?.(identity));
     if (!completedOnly && expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
       && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
-      const terminal = historyReader.committedAnswer?.(expected);
+      const terminal = readCommitted(expected);
       if (terminal && terminal.terminalRevision >= expected.revision
         && (!savedCompletion || terminal.turnId === savedCompletion.turnId
           || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
@@ -1137,14 +1138,38 @@ export function createDesktopTaskHistoryFactory({
         answer: completed.text,
       })
     ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
+      const matchingTurns = history.filter(item => String(item.id ?? "").trim() === completedTurnId);
+      const needsTerminalProjection = binding.provider === "codex" && !completedOnly && params.before == null
+        && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
+        && matchingTurns.length <= 1 && matchingTurns.every(item => {
+          const source = historySources.get(item);
+          return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
+            && !completedHistoryTurn(item);
+        });
+      const terminal = needsTerminalProjection ? committedOpening ? completed
+        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
+      const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
+        && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
+        && terminal.text === completed.text;
+      const priorFinal = matchingTurns[0]?.messages?.findLast(message => message.role === "agent"
+        && message.kind !== "subagent" && ["final", "final_answer", "finalAnswer"].includes(message.phase));
+      const hasCitationProjection = exactTerminal && Array.isArray(terminal.responseAnnotationReferences)
+        && (!priorFinal || priorFinal.itemId === `${completedTurnId}:agent:final`
+          || (terminal.responseItemId && priorFinal.itemId === terminal.responseItemId));
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
         completedAt: completed.updatedAt,
         status: completed.status,
         terminalRevision: completed.terminalRevision,
+        ...(hasCitationProjection ? {
+          responseAnnotationReferences: terminal.responseAnnotationReferences,
+          clientUserMessageId: terminal.clientUserMessageId,
+          userMessages: terminal.userMessages,
+        } : {}),
       }, {
-        matchSingleActive: !committedOpening && !unrelatedActiveTurnVisible,
+        matchSingleActive: !committedOpening && !hasCitationProjection && !unrelatedActiveTurnVisible,
+        ...(hasCitationProjection ? { preserveCommentary: true } : {}),
       });
     }
 

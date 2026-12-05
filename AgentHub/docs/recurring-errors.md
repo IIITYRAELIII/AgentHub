@@ -140,6 +140,10 @@ final and a browser frame with working cards are separate observations.
   revision 1 confirms the same provider, Thread, turn and final body, preserve
   the live final's exact references if the snapshot omits them. Check that the
   card survives promotion, revision binding and history without another read.
+  The first page can also synthesize a final before terminal history persists.
+  Project exact references and the addressed user packets from the already
+  committed revision. Hold history persistence and the follow-up read to
+  verify that a cold browser shows the card in that first response.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact

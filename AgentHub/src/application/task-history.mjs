@@ -837,6 +837,7 @@ export function visibleTaskHistory(history, count = 1, { completedOnly = false }
 
 export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   matchSingleActive = true,
+  preserveCommentary = false,
 } = {}) {
   const values = Array.isArray(history) ? history : [];
   const turnId = String(completedTurn.turnId ?? completedTurn.id ?? "").trim();
@@ -879,11 +880,38 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     && !String(message.itemId ?? "").includes(":subagent:")
   ));
   const agent = parentAgents.find((message) => String(message.itemId ?? "") === `${turnId}:agent:final`)
-    ?? parentAgents.findLast((message) => ["final", "final_answer"].includes(String(message.phase ?? "")))
-    ?? parentAgents.at(-1);
+    ?? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(String(message.phase ?? "")))
+    ?? (preserveCommentary ? undefined : parentAgents.at(-1));
+  // A committed answer can precede the history projection. Carry its root and
+  // addressed user packets without replacing an already projected exact user.
+  const targetIds = new Set(responseAnnotationReferences.filter(reference => reference.target?.explicitBatch)
+    .map(reference => reference.target.clientUserMessageId).filter(Boolean));
+  if (targetIds.size && Array.isArray(completedTurn.userMessages)) {
+    const rootId = completedTurn.clientUserMessageId;
+    if (rootId) targetIds.add(rootId);
+    for (const user of completedTurn.userMessages) {
+      const id = user?.clientUserMessageId;
+      if (user?.role !== "user" || !targetIds.delete(id)) continue;
+      const sameUser = (message) => message?.role === "user" && message.clientUserMessageId === id;
+      const supplied = completedTurn.userMessages.filter(sameUser);
+      const existing = messages.filter(sameUser);
+      if (supplied.length !== 1 || existing.length > 1) continue;
+      if (!existing.length) {
+        const firstUser = id === rootId ? messages.findIndex(message => message?.role === "user") : -1;
+        const index = firstUser >= 0 ? firstUser : agent ? messages.indexOf(agent) : messages.length;
+        messages.splice(index, 0, structuredClone(user));
+      } else if (!Array.isArray(existing[0].responseAnnotations) && Array.isArray(supplied[0].responseAnnotations)) {
+        existing[0].responseAnnotations = structuredClone(supplied[0].responseAnnotations);
+        if (existing[0].responseAnnotationRequest == null) {
+          existing[0].responseAnnotationRequest = supplied[0].responseAnnotationRequest;
+        }
+      }
+    }
+  }
+  const explicitReferences = Array.isArray(completedTurn.responseAnnotationReferences);
   if (agent) {
     agent.text = answer;
-    if (responseAnnotationReferences.length) {
+    if (explicitReferences || responseAnnotationReferences.length) {
       agent.responseAnnotationReferences = responseAnnotationReferences;
     }
     agent.phase = "final";
@@ -898,7 +926,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
       role: "agent",
       phase: "final",
       text: answer,
-      ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
+      ...(explicitReferences || responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       ...(completedAt ? { time: completedAt } : {}),
     });
   }

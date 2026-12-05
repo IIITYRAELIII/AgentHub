@@ -193,10 +193,17 @@ export class TaskReadStateStore {
     if (!fields) return null;
     const completion = payload.completion ?? {};
     const history = payload.history ?? {};
+    const text = String(message.text).trim();
+    const sameBodyReferences = (candidate, body) => (
+      Array.isArray(candidate) && typeof body === "string" && body.trim() === text ? candidate : undefined
+    );
+    const references = sameBodyReferences(completion.responseAnnotationReferences, completion.finalAnswer)
+      ?? sameBodyReferences(history.responseAnnotationReferences, history.responseText);
     return { ...message, ...(fields.interstream ? { interstreamOnly: true } : {}), provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
       taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
       prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
-      messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt };
+      messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt,
+      ...(references ? { responseAnnotationReferences: references, responseItemId: history.responseItemId } : {}) };
   }
 
   readyAnswers(provider, threadId, cursor) {
