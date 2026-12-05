@@ -31,7 +31,7 @@ function validBase(value) {
   if (!value || typeof value !== "object") return null;
   const provider = String(value.provider ?? "").trim().toLowerCase();
   const threadId = String(value.threadId ?? "").trim();
-  if (!["codex", "claude"].includes(provider) || !threadId) return null;
+  if (!["codex", "claude", "opencode"].includes(provider) || !threadId) return null;
   return { provider, threadId };
 }
 

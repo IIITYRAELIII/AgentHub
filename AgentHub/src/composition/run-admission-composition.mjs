@@ -152,7 +152,7 @@ export function createRunAdmissionComposition({
     const launchAdmission = stageLaunchAdmission(run);
     try {
       const preparedInput = prependStreamHandoff(input, await streamHandoffPrefix(run));
-      if (run.provider === "codex") {
+      if (run.provider === "codex" || run.provider === "opencode") {
         return agentProviders.call(run.provider, "launchTurn", run, preparedInput, temporaryFiles, { forceSpeechButton });
       }
       const trace = commandTrace?.startBestEffortSpan?.({

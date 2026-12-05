@@ -4014,7 +4014,7 @@ telegram?.onEvent?.("fullscreenFailed", (event) => {
 
 /* ============================================================ список задач */
 
-const providerLabels = { codex: "Codex", claude: "Claude" };
+const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 
 function streamProviderModelTitle({ provider = "", agentLabel = "", modelLabel = "" } = {}) {
   const normalizedProvider = String(provider ?? "").trim();
@@ -5314,7 +5314,7 @@ function renderWorkspaceMessageSearch() {
         title: "Открыть сообщение",
       }, [
         el("span", { class: "workspace-message-search-hit-meta" }, [
-          el("strong", { text: result.author || (result.role === "user" ? "Вы" : result.provider === "claude" ? "Claude" : "Codex") }),
+          el("strong", { text: result.author || (result.role === "user" ? "Вы" : providerLabels[result.provider] ?? "Codex") }),
           el("span", { text: occurred && Number.isFinite(occurred.getTime())
             ? occurred.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" })
             : "" }),
@@ -12736,9 +12736,9 @@ function renderDialogSettings() {
       ? state.options.provider
       : [{ value: task?.provider ?? "", label: task?.agentLabel || providerLabels[task?.provider] || "—" }],
     model: state.options.modelOptionsByProvider?.[effectiveProvider] ?? state.options.model,
-    reasoning: state.options.reasoningOptionsByProvider?.[effectiveProvider]
-      ?? state.options.reasoning,
-    mode: state.options.mode,
+    reasoning: effectiveProvider === "opencode" ? []
+      : state.options.reasoningOptionsByProvider?.[effectiveProvider] ?? state.options.reasoning,
+    mode: effectiveProvider === "opencode" ? [] : state.options.mode,
   };
   for (const [group, values] of Object.entries(optionGroups)) {
     const container = dialogSettings.querySelector(`[data-dialog-options='${group}']`);
@@ -13636,7 +13636,7 @@ async function handleAction(action, trigger, event) {
       openNewWorkspaceCard();
       break;
     case "task-new": {
-      const provider = ["codex", "claude"].includes(trigger?.dataset?.provider)
+      const provider = state.options.provider.some(entry => entry.value === trigger?.dataset?.provider)
         ? trigger.dataset.provider
         : (currentTask()?.provider ?? "codex");
       const title = await askText({ title: "Название новой задачи" });

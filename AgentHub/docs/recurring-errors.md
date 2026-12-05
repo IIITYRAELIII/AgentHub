@@ -101,7 +101,9 @@ changed layout, and a cold restart through the same migration.
 ### R30. An adapter expects an obsolete provider format
 Bind parsing to observed provider event shapes. Keep unknown events diagnosable.
 Check current and legacy events, including maintenance completion and image
-captions, through the final user-visible projection.
+captions, through the final user-visible projection. When a provider sorts
+client-issued IDs, check its native ordering against retained history and prove
+that the second turn uses the same session and sees the first turn.
 
 ### R32. A style declaration is mistaken for rendered geometry
 Fix the owning cascade, sizing rule or token. Check computed geometry with

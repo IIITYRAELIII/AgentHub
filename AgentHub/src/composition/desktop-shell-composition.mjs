@@ -364,6 +364,7 @@ export function createDesktopShellComposition({
   };
 
   const prepareTaskCreation = createDesktopTaskCreationPreparation({
+    openCodeWorkingDirectory: config.openCode?.workingDirectory,
     selectedProjectRoot,
     findProject,
     taskGitWorkspaces,
@@ -474,6 +475,7 @@ export function createDesktopShellComposition({
       completeRun: (run) => managedRunLifecycle.complete(run),
       createTask: createThread,
       prepareTaskCreation,
+      providerAvailable: id => agentProviders.has(id),
       streamContextMaintenance,
       streamHandoff,
       workspaceCatalog: workspaceCatalogStore,

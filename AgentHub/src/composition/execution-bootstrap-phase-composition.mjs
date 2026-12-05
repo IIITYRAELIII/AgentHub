@@ -342,6 +342,16 @@ export function createExecutionBootstrapPhase({
     ports: { telegramShell: ports.telegramShell },
   });
 
+  if (provider.openCodeServer) {
+    runtime.runtimeResources.register("close", {
+      name: "OpenCode pilot server",
+      run: () => provider.openCodeServer.close(),
+    });
+    runtime.runtimeResources.register("recover", {
+      name: "OpenCode pilot server",
+      run: () => provider.openCodeServer.resume(),
+    });
+  }
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,

@@ -33,6 +33,7 @@ export class TaskCommandService {
     selectionStore,
     rotateStream,
     prepareTaskCreation,
+    providerAvailable = provider => ["codex", "claude"].includes(provider),
     streamHandoff = null,
   }) {
     Object.assign(this, {
@@ -69,6 +70,7 @@ export class TaskCommandService {
       selectionStore,
       rotateStream,
       prepareTaskCreation,
+      providerAvailable,
       streamHandoff,
     });
   }
@@ -245,8 +247,8 @@ export class TaskCommandService {
       ...(params.settings && typeof params.settings === "object" ? params.settings : {}),
     };
     const provider = String(params.provider ?? streamSettings.provider ?? this.activeProvider()).trim();
-    if (!["codex", "claude"].includes(provider)) throw new Error("Неизвестный агент");
-    if (provider !== this.activeProvider()) await this.switchProvider(provider);
+    if (!this.providerAvailable(provider)) throw new Error("Неизвестный или отключённый агент");
+    if (provider !== "opencode" && provider !== this.activeProvider()) await this.switchProvider(provider);
     if (!stream && workspace) {
       stream = await this.#mutateWorkspace(() => this.workspaceCatalog.createStream({
         workspaceId: workspace.id,

@@ -3,6 +3,7 @@
 (() => {
 
 const agentHub = window.AgentHub;
+const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 const commandTrace = window.AgentHubCommandTrace;
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
@@ -1725,7 +1726,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       ...(selected?.latestFinal?.migrationGuard
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }
         : {}),
-      author: replacement.provider === "claude" ? "Claude" : "Codex",
+      author: providerLabels[replacement.provider] ?? "Codex",
       phase: "final",
       text: replacement.answer,
       ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
@@ -2051,7 +2052,7 @@ function updateLiveMessage(taskIdValue, selected) {
     && previousLive.text === response;
   const phase = reportedPhase || (sameLiveFinal ? previousLive.responsePhase : "");
   const liveCard = mergeLiveMaintenance({
-    author: selected.provider === "claude" ? "Claude" : "Codex",
+    author: providerLabels[selected.provider] ?? "Codex",
     stage: window.AgentHubMessageProjection.userRunActivity(run).preparing
       ? "Подготовка хода…" : activeStageLabel(run.stage),
     reasoning: run.progress || "",
@@ -2881,7 +2882,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     provider: task.provider,
     projectRoot: task.projectRoot ?? null,
     sessionCwd: task.sessionCwd ?? null,
-    agentLabel: task.provider === "claude" ? "Claude" : "Codex",
+    agentLabel: providerLabels[task.provider] ?? "Codex",
     modelLabel: window.AgentHubStreamTabs.streamModelLabel(task, catalogStream, snapshot.settings)
       || (serverSelected ? snapshot.selected?.model : ""),
     reasoningLabel: serverSelected ? snapshot.selected?.reasoning : task.run?.reasoning ?? "",
@@ -2964,7 +2965,7 @@ function emptyStreamModels(snapshot, effectiveSelectedId) {
         threadPosition: 0,
         threadId: null,
         provider: settings.provider,
-        agentLabel: settings.provider === "claude" ? "Claude" : "Codex",
+        agentLabel: providerLabels[settings.provider] ?? "Codex",
         modelLabel: model?.label ?? settings.model,
         reasoningLabel: settings.reasoning,
         modeLabel: settings.mode,
@@ -3751,7 +3752,8 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   });
   const settings = snapshot.settings ?? {};
   agentHub.setOptions({
-    provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" }],
+    provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
+      ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
     modelOptionsByProvider: settings.modelOptionsByProvider ?? {},
     reasoning: settings.reasoningOptions ?? [],
@@ -5662,7 +5664,7 @@ agentHub.on("message:retry-unconfirmed", ({ taskId: requestTaskId, clientUserMes
 
 agentHub.on("task:new", ({ title, provider }) => runAction(async () => {
   beginNavigation();
-  const selectedProvider = ["codex", "claude"].includes(provider)
+  const selectedProvider = ["codex", "claude", "opencode"].includes(provider)
     ? provider
     : (lastSnapshot?.settings?.provider ?? "codex");
   const snapshot = await control("new-task", {

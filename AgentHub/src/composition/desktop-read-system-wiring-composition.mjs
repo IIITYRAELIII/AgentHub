@@ -111,6 +111,7 @@ export function createDesktopReadSystemWiring({
       settings: {
         current: () => ({
           activeProvider: state.activeProvider(),
+          openCodeEnabled: Boolean(config.openCode),
           activeProjectRoot: state.activeProjectRoot(),
           ...services.preferencesSnapshot(),
           autoApprove: state.autoApprove(),

@@ -2083,7 +2083,7 @@ function createHistoryMessageProjection({
       turnId: focusedTurn.turnId,
       itemId: `${focusedTurn.turnId}:focused:agent`,
       role: "agent",
-      author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
+      author: focusedTurn.provider === "opencode" ? "OpenCode" : focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
       ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
         terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",

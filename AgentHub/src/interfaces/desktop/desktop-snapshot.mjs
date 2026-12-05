@@ -1,5 +1,6 @@
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
+import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
@@ -982,13 +983,13 @@ export function createDesktopSnapshotFactory({
         title: selectedTaskSnapshot?.displayTitle
           ?? taskDisplayTitle(selectedTaskSnapshot, selection.activeThreadTitle()),
         projectName: selection.activeProject().name,
-        model: activeProvider === "codex"
+        model: activeProvider === "opencode" ? OPEN_CODE_MODEL_LABEL : activeProvider === "codex"
           ? current.codexModelLabel(current.codexModel)
           : claudeLabel(current.claudeModel),
-        reasoning: reasoningLabels[activeProvider === "codex"
+        reasoning: activeProvider === "opencode" ? null : reasoningLabels[activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort],
-        mode: current.collaborationModeLabels[
+        mode: activeProvider === "opencode" ? null : current.collaborationModeLabels[
           activeProvider === "codex"
             ? current.codexCollaborationMode
             : current.claudeCollaborationMode
@@ -996,11 +997,12 @@ export function createDesktopSnapshotFactory({
       },
       settings: {
         provider: activeProvider,
-        model: activeProvider === "codex" ? current.codexModel : current.claudeModel,
-        reasoning: activeProvider === "codex"
+        ...(current.openCodeEnabled ? { openCodeEnabled: true } : {}),
+        model: activeProvider === "opencode" ? OPEN_CODE_MODEL : activeProvider === "codex" ? current.codexModel : current.claudeModel,
+        reasoning: activeProvider === "opencode" ? null : activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort,
-        mode: activeProvider === "codex"
+        mode: activeProvider === "opencode" ? null : activeProvider === "codex"
           ? current.codexCollaborationMode
           : current.claudeCollaborationMode,
         approvalMode: current.autoApprove ? "auto" : "manual",
@@ -1013,10 +1015,12 @@ export function createDesktopSnapshotFactory({
         pinnedWorkspaceStreams: current.pinnedWorkspaceStreams ?? {},
         quickMessages: current.quickMessages ?? { global: [], streams: {}, workspaces: {} },
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
-        models: activeProvider === "codex" ? codexModelOptions : claudeOptions,
+        models: activeProvider === "opencode" ? [{ value: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }]
+          : activeProvider === "codex" ? codexModelOptions : claudeOptions,
         modelOptionsByProvider: {
           codex: codexModelOptions,
           claude: claudeOptions,
+          ...(current.openCodeEnabled ? { opencode: [{ value: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }] } : {}),
         },
         reasoningOptions: reasoningEfforts.map((value) => ({
           value,

@@ -134,7 +134,7 @@ export class ClientTaskSelectionService {
   async select(binding, context = {}) {
     const project = this.findProject(binding?.projectRoot);
     if (!project) throw new Error("проект привязанного сообщения больше не разрешён");
-    if (!["codex", "claude"].includes(binding?.provider)) {
+    if (!["codex", "claude", "opencode"].includes(binding?.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");
     }
     const threadId = String(binding?.threadId ?? "").trim();
@@ -156,7 +156,7 @@ export class ClientTaskSelectionService {
       taskTitle: String(binding?.taskTitle ?? "").trim()
         || String(entry?.title ?? "").trim()
         || (threadId
-          ? `${binding.provider === "codex" ? "Codex" : "Claude"} · ${threadId.slice(0, 8)}`
+          ? `${({ codex: "Codex", claude: "Claude", opencode: "OpenCode" })[binding.provider]} · ${threadId.slice(0, 8)}`
           : "Новый поток Claude"),
     };
     const changed = previous.provider !== next.provider
