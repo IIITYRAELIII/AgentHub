@@ -110,7 +110,7 @@ export function createJournalBackfillComposition({
         } else {
           for (const item of turns) {
             const usage = await measure("pricing-image-usage-read", { threadId, turnId: item.turnId },
-              () => readCodexTurnUsage(rolloutPath, item.turnId, { signal }));
+              () => readCodexTurnUsage(rolloutPath, item.turnId, { signal, readCaller: "imageBackfill" }));
             signal?.throwIfAborted();
             if (Number(usage?.imageGenerationCount) > 0) imageEstimates.push({
               ...item, estimatedCredits: usage.estimatedCredits, estimateKind: usage.estimateKind,

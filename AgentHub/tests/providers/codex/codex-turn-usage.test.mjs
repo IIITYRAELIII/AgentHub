@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { appendFile, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -6,6 +8,7 @@ import test from "node:test";
 
 import {
   codexExactTurnReadDiagnostics,
+  codexExactTurnCallerDiagnostics,
   codexRecentTerminalTurnsFromJsonl,
   codexSubagentSpawnFromJsonl,
   codexTurnUsageFromJsonl,
@@ -1894,6 +1897,60 @@ test("cold exact-turn lookup searches backward and scans forward from task start
   assert.equal(after.forwardBytes - before.forwardBytes, source.length - start);
   assert.equal(result.status, "completed");
   assert.equal(result.usage.inputTokens, 70);
+});
+
+test("stable large exact reads reuse start positions and complete results only for their file version", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "exact-turn-source-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "history.jsonl");
+  const filler = (JSON.stringify({ padding: "x".repeat(65536) }) + "\n").repeat(256);
+  const turn = (id, answer) => [
+    { type: "event_msg", payload: { type: "task_started", turn_id: id } },
+    response(id), token(20, 8, 2, 0),
+    { type: "event_msg", payload: { type: "task_complete", turn_id: id, last_agent_message: answer } },
+  ].map(line).join("\n") + "\n";
+  const content = turn("a", "one") + turn("b", "two") + turn("c", "old") + filler;
+  await writeFile(file, content);
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  const read = id => readCodexTurnUsage(file, id, { attempts: 1, readCaller: "reconciliation" });
+  const before = codexExactTurnCallerDiagnostics().reconciliation;
+  const first = await read("a");
+  assert.equal(first.finalAnswer, "one");
+  const cold = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.ok(cold.reverseBytes > before.reverseBytes);
+  first.generatedImageSources.push({ value: "changed by consumer" });
+  const second = await read("b");
+  assert.equal(second.finalAnswer, "two");
+  const indexed = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.equal(indexed.cachedStarts - cold.cachedStarts, 1);
+  assert.equal(indexed.reverseBytes, cold.reverseBytes);
+  assert.deepEqual((await read("a")).generatedImageSources, []);
+  const warm = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.equal(warm.cachedResults - indexed.cachedResults, 1);
+  assert.equal(warm.forwardBytes, indexed.forwardBytes);
+  await assert.rejects(readCodexTurnUsage(file, "a", { signal: AbortSignal.abort() }), { name: "AbortError" });
+  const editor = await open(file, "r+");
+  try {
+    const pending = read("c");
+    let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled && codexExactTurnCallerDiagnostics().reconciliation.forwardBytes === warm.forwardBytes) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(settled, false);
+    await editor.write(Buffer.from("new"), 0, 3, content.indexOf('"old"') + 1);
+    assert.equal((await pending).finalAnswer, "new");
+    assert.equal((await read("c")).finalAnswer, "new");
+  } finally {
+    await editor.close();
+  }
+  await writeFile(file, content.replace('"one"', '"new"'));
+  assert.equal((await read("a")).finalAnswer, "new");
+  await appendFile(file, turn("a", "last"));
+  assert.equal((await read("a")).finalAnswer, "last");
+  await rename(file, path.join(root, "previous.jsonl"));
+  await writeFile(file, turn("a", "replacement"));
+  assert.equal((await read("a")).finalAnswer, "replacement");
 });
 
 test("grouped backward lookup finds the latest start of each turn in one pass", async () => {

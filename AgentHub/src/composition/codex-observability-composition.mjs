@@ -197,7 +197,7 @@ export function createCodexObservabilityComposition({
     operationStore,
     accountingThread: accountingPorts.accountingThread,
     subagentParentTurnId: accountingPorts.subagentParentTurnId,
-    readTurnUsage: readCodexTurnUsage,
+    readTurnUsage: (file, turnId) => readCodexTurnUsage(file, turnId, { readCaller: "reconciliation" }),
     taskGitDiff,
     dataDir: config.dataDir,
     changedFilesForRun,

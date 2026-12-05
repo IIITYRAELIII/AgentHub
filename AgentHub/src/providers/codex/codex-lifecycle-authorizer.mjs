@@ -23,7 +23,7 @@ export async function authorizeCodexLifecycle(request, {
   const rolloutPath = String(threadResult.thread?.path ?? "").trim();
   const project = findProject(threadResult.thread?.cwd);
   if (!rolloutPath || !project) throw new Error("Cannot verify the lifecycle turn against a configured Codex rollout");
-  const usage = await readUsage(rolloutPath, turnId, { attempts: 1 });
+  const usage = await readUsage(rolloutPath, turnId, { attempts: 1, readCaller: "lifecycle" });
   if (request.command === "turn-start") {
     const activity = await readActivity(rolloutPath, { includeHistoricalImages: false, readCaller: "lifecycle" });
     if (!activity.activeTurnIds.includes(turnId)) {
