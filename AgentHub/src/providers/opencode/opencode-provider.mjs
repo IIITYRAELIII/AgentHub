@@ -62,9 +62,31 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation() }) {
   const active = new Map();
   let feed;
+  let afterAbort;
+  let creating = 0;
 
-  // The server emits directory-scoped events on one connection. Closing a
-  // feed after a cancelled request can stall subsequent control requests.
+  async function readBeforeDispatch(read) {
+    const connection = await server.connect();
+    const signal = afterAbort === connection && !active.size && !creating ? AbortSignal.timeout(2_000) : undefined;
+    try {
+      const value = await read(connection, signal);
+      const current = await server.connect();
+      return current === connection ? { connection, value }
+        : { connection: current, value: await read(current) };
+    } catch (error) {
+      if (!signal?.aborted || active.size || creating) throw error;
+      // The previous turn has an exact terminal. An unanswered idle read can
+      // recover the private server before any provider input is dispatched.
+      const replacement = await server.reconnect(connection);
+      if (afterAbort === connection) {
+        afterAbort = null;
+        warn("OpenCode reconnected after an unanswered idle read");
+      }
+      return { connection: replacement, value: await read(replacement) };
+    }
+  }
+
+  // One directory-scoped event feed follows this server's lifetime.
   function ensureEventFeed(connection) {
     if (feed?.connection === connection) return feed.ready;
     const current = { connection };
@@ -96,11 +118,16 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   async function createTask() {
     const target = creationTarget();
     await server.assertDirectory(target.projectRoot);
-    const { request, directory } = await server.connect();
-    const session = await request("/session", { method: "POST", body: { title: target.title || "OpenCode" } });
-    endpoint(session.id);
-    if (session.directory !== directory) await server.assertDirectory(session.directory);
-    return { provider: "opencode", threadId: session.id, projectRoot: directory, title: session.title };
+    creating += 1;
+    try {
+      const { request, directory } = await server.connect();
+      const session = await request("/session", { method: "POST", body: { title: target.title || "OpenCode" } });
+      endpoint(session.id);
+      if (session.directory !== directory) await server.assertDirectory(session.directory);
+      return { provider: "opencode", threadId: session.id, projectRoot: directory, title: session.title };
+    } finally {
+      creating -= 1;
+    }
   }
 
   function onEvent(state, event) {
@@ -139,9 +166,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const route = endpoint(run.threadId);
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     await server.assertDirectory(run.projectRoot);
-    const connection = await measure(run, "opencode-connect", () => server.connect());
+    const { connection, value: previous } = await measure(run, "opencode-connect", () => readBeforeDispatch(
+      ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
+    ));
     const { request } = connection;
-    const previous = await request(`${route}/message?limit=1`);
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     const turnId = turnIdFor(run, previous.at(-1)?.info?.id);
     const previousTurnId = run.turnId;
@@ -193,6 +221,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             admission.reject(error);
             return;
           } else {
+            state.uncertain = true;
             run.progressStage = "Исход хода OpenCode не подтверждён.";
             await saveState();
             if (!state.accepted) {
@@ -204,6 +233,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           }
         }
         state.settling = true;
+        if (terminal.status === "aborted") afterAbort = connection;
+        else if (afterAbort === connection) afterAbort = null;
         await admission.promise.catch(() => {});
         await complete(run, terminal);
       };
@@ -211,7 +242,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         warn("OpenCode terminal persistence failed");
         if (!state.accepted) admission.reject(new Error("OpenCode turn could not be settled"));
       }).finally(() => {
-        if (active.get(run.threadId) === state) active.delete(run.threadId);
+        if (!state.uncertain && active.get(run.threadId) === state) active.delete(run.threadId);
       });
     } catch (error) {
       active.delete(run.threadId);
@@ -242,14 +273,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     readTaskActivity: async target => {
       if (!target?.threadId) return { state: "unknown" };
       await server.assertDirectory(target.projectRoot);
-      const { request } = await server.connect();
       const state = active.get(target.threadId);
-      const status = await request("/session/status");
-      if (state || (status[target.threadId] && status[target.threadId].type !== "idle")) {
-        return { state: "active", ...(state?.accepted ? { turnId: state.turnId } : {}) };
-      }
-      const session = await request(endpoint(target.threadId));
-      return { state: session?.id === target.threadId ? "inactive" : "unknown" };
+      if (state) return { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) };
+      const { value } = await readBeforeDispatch(async ({ request }, signal) => {
+        const status = await request("/session/status", { signal });
+        if (status[target.threadId] && status[target.threadId].type !== "idle") return "active";
+        const session = await request(endpoint(target.threadId), { signal });
+        return session?.id === target.threadId ? "inactive" : "unknown";
+      });
+      return { state: value };
     },
     readRunSnapshot: async () => null,
     shouldObserveRun: () => false,

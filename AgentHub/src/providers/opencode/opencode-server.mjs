@@ -90,6 +90,8 @@ export class OpenCodeServer {
   #child = null;
   #connection = null;
   #starting = null;
+  #stopping = null;
+  #reconnecting = null;
   #closing = false;
 
   constructor({ config, profileDirectory, credential, baseURL = OPENAI_ENDPOINT }) {
@@ -111,7 +113,21 @@ export class OpenCodeServer {
 
   connect() {
     if (this.#closing) throw new Error("OpenCode is shutting down");
+    return this.#reconnecting ?? this.#connect();
+  }
+
+  #connect() {
     return this.#connection ?? (this.#starting ??= this.#start().finally(() => { this.#starting = null; }));
+  }
+
+  reconnect(previous) {
+    if (this.#closing) throw new Error("OpenCode is shutting down");
+    if (this.#reconnecting || this.#connection !== previous) return this.connect();
+    this.#reconnecting = this.#stop().then(() => {
+      if (this.#closing) throw new Error("OpenCode is shutting down");
+      return this.#connect();
+    }).finally(() => { this.#reconnecting = null; });
+    return this.#reconnecting;
   }
 
   async #start() {
@@ -200,15 +216,22 @@ export class OpenCodeServer {
     this.#closing = false;
   }
 
-  async close() {
-    this.#closing = true;
-    const child = this.#child;
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+  #stop() {
+    this.#stopping ??= (async () => {
+      const child = this.#child;
+      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
       if (!await stopProcessTree(child.pid)) throw new Error("OpenCode process could not stop");
       if (child.exitCode === null && child.signalCode === null) {
         await once(child, "exit", { signal: AbortSignal.timeout(5_000) });
       }
-    }
+    })().finally(() => { this.#stopping = null; });
+    return this.#stopping;
+  }
+
+  async close() {
+    this.#closing = true;
+    await this.#stop();
+    await this.#reconnecting?.catch(() => {});
     await this.#starting?.catch(() => {});
   }
 }

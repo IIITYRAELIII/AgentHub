@@ -261,7 +261,7 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
         assert.equal(stopped.stopRequested, true);
         await waitFor(async () => (await activeTask())?.running === false, "OpenCode Desktop records the abort");
       }
-      const clientUserMessageId = `opencode-desktop-${order}`;
+      const clientUserMessageId = `opencode-desktop-${order.replaceAll(" ", "-")}`;
       const sent = await control("send-message", { ...ref, clientUserMessageId, text: `desktop ${order} prompt` });
       assert.equal(sent.accepted, true);
       if (order === "first") {
@@ -279,6 +279,9 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
       assert.equal(history.threadId, threadId);
     }
     assert.equal(requests, 4);
+    const recoveries = owner.diagnostics().stderr.match(/OpenCode reconnected after an unanswered idle read/gu)?.length ?? 0;
+    assert.ok(recoveries <= 1);
+    t.diagnostic(`OpenCode idle reconnects after cancel: ${recoveries}`);
   } catch (error) {
     throw owner.failure(error);
   } finally {

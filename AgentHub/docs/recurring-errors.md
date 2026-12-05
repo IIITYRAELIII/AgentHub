@@ -20,7 +20,10 @@ owner retires its binding before freeing the lane and preserves history, receipt
 attachments and queued input. An independently live foreign turn stays with its
 owner and is never adopted or terminated automatically. Test a cold start with
 an unavailable old turn and a live foreign turn. Verify that new input proceeds
-without replay or a fabricated provider result.
+without replay or a fabricated provider result. A confirmed cancellation can
+leave a private provider server unable to answer even a fresh read. Check the
+next turn in the same session with durable history intact. Recover the private
+server only while its execution slots are idle and before the next dispatch.
 
 ### R03. Intake, provider acceptance and rendering are conflated
 Keep the Hub receipt, provider acceptance and display as separate facts. Reconcile
