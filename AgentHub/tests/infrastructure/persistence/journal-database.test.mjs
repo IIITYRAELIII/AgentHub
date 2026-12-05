@@ -1014,10 +1014,20 @@ test("image backfill progress survives a projection conflict and clears with the
     assert.equal((await db.replaceProjection({ html: "stale" }, options)).conflict, true);
     assert.deepEqual(await db.imageBackfillEmptySources(), [proof]);
     assert.equal(await db.imageBackfillVersion(), "");
-    const accepted = await db.replaceProjection({ html: "latest" }, { ...options, expectedRevision: initial.revision });
+    const peer = new JournalDatabase(path.join(root, "journal.sqlite"));
+    let accepted;
+    try {
+      accepted = await peer.replaceProjection({ html: "latest" }, { ...options, expectedRevision: initial.revision });
+    } finally { peer.close(); }
     assert.equal(accepted.projected, true);
     assert.equal(await db.imageBackfillVersion(), "complete");
+    await db.saveImageBackfillEmptySources([proof], "");
     assert.deepEqual(await db.imageBackfillEmptySources(), []);
+    // A newer migration may already have saved its own progress against this version.
+    const newer = "2".repeat(64);
+    await db.saveImageBackfillEmptySources([newer], "complete");
+    await db.saveImageBackfillEmptySources([], "");
+    assert.deepEqual(await db.imageBackfillEmptySources(), [newer]);
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });

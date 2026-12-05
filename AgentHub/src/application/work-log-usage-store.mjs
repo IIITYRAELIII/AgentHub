@@ -1015,9 +1015,9 @@ export class WorkLogUsageStore {
     );
   }
 
-  saveImageBackfillEmptySources(keys) {
+  saveImageBackfillEmptySources(keys, expectedVersion) {
     return this.#repository.enqueue(
-      () => this.#repository.saveImageBackfillEmptySources(keys), { load: false, pointRead: true },
+      () => this.#repository.saveImageBackfillEmptySources(keys, expectedVersion), { load: false, pointRead: true },
     );
   }
 

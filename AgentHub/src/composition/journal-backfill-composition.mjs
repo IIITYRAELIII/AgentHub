@@ -64,8 +64,9 @@ export function createJournalBackfillComposition({
         }));
       }
 
+      const storedImageVersion = await workLogUsageStore.imageBackfillVersion?.();
       const recheckHistoricalImages = typeof workLogUsageStore.imageBackfillVersion === "function"
-        && await workLogUsageStore.imageBackfillVersion() !== WORK_LOG_IMAGE_BACKFILL_VERSION;
+        && storedImageVersion !== WORK_LOG_IMAGE_BACKFILL_VERSION;
       const missingImageEstimates = await workLogUsageStore
         .missingImageGenerationEstimateTurns({ provider: "codex", allUnestimated: recheckHistoricalImages });
       const previousEmpty = new Set(recheckHistoricalImages
@@ -130,7 +131,7 @@ export function createJournalBackfillComposition({
       if (recheckHistoricalImages && unavailableImageThreads > 0 &&
         (currentEmpty.size !== previousEmpty.size || [...currentEmpty].some(key => !previousEmpty.has(key)))) {
         signal?.throwIfAborted();
-        await workLogUsageStore.saveImageBackfillEmptySources?.([...currentEmpty]);
+        await workLogUsageStore.saveImageBackfillEmptySources?.([...currentEmpty], storedImageVersion);
       }
       if (recheckHistoricalImages && projects.length && unavailableImageThreads === 0) {
         signal?.throwIfAborted();

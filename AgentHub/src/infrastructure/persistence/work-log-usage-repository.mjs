@@ -308,8 +308,8 @@ export class WorkLogUsageRepository {
     return this.#database.imageBackfillEmptySources();
   }
 
-  saveImageBackfillEmptySources(keys) {
-    return this.#write(() => this.#database.saveImageBackfillEmptySources(keys));
+  saveImageBackfillEmptySources(keys, expectedVersion) {
+    return this.#write(() => this.#database.saveImageBackfillEmptySources(keys, expectedVersion));
   }
 
   imageBackfillVersion() {

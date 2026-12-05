@@ -1476,10 +1476,18 @@ export class JournalDatabase {
     }
   }
 
-  async saveImageBackfillEmptySources(keys) {
+  async saveImageBackfillEmptySources(keys, expectedVersion = "") {
     const database = await this.#open();
-    if (keys.length) writeStoreMetadataValue(database, "image_backfill_empty_sources", JSON.stringify(keys));
-    else database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
+    const sameVersion = "COALESCE((SELECT value FROM journal_store_meta WHERE key = 'image_backfill_version'), '') = ?";
+    if (keys.length) {
+      database.prepare(`
+        INSERT INTO journal_store_meta (key, value)
+        SELECT 'image_backfill_empty_sources', ? WHERE ${sameVersion}
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(JSON.stringify(keys), expectedVersion);
+    } else {
+      database.prepare(`DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources' AND ${sameVersion}`).run(expectedVersion);
+    }
   }
 
   async imageBackfillVersion() {
