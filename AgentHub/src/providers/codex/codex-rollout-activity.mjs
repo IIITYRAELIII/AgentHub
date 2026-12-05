@@ -1589,6 +1589,20 @@ export function readCodexRolloutActivityOnCurrentThread(rolloutPath, options, re
   return scanRolloutActivity(rolloutPath, options, readMetrics);
 }
 
+async function restoreDeferredImages(rolloutPath, checkpoint, info, readMetrics) {
+  const origin = checkpoint.deferredImageScan;
+  const options = { tailBytes: origin.tailBytes, maximumLineBytes: origin.maximumLineBytes, freshnessMs: Infinity };
+  // Use the original boundary so an image call in the old tail can bind its
+  // result in a later append, even after both move outside the current tail.
+  const original = await scanRolloutActivity(rolloutPath, {
+    ...options, exactTerminalTurnId: origin.exactTerminalTurnId,
+  }, readMetrics, { info: { ...info, size: origin.size, mtimeMs: origin.mtimeMs }, prior: null });
+  if (origin.size === checkpoint.size) return original;
+  return scanRolloutActivity(rolloutPath, options, readMetrics, {
+    info: { ...info, size: checkpoint.size, mtimeMs: checkpoint.mtimeMs }, prior: original,
+  });
+}
+
 async function scanRolloutActivity(
   rolloutPath,
   {
@@ -1605,7 +1619,7 @@ async function scanRolloutActivity(
     includeHistoricalImages = true,
   } = {},
   readMetrics = null,
-  imageReplayInfo = null,
+  imageReplay = null,
 ) {
   const normalized = String(rolloutPath ?? "").trim();
   const requestedTerminalTurnId = String(exactTerminalTurnId ?? "").trim();
@@ -1634,7 +1648,7 @@ async function scanRolloutActivity(
   }
   let info;
   try {
-    info = imageReplayInfo ?? await stat(normalized);
+    info = imageReplay?.info ?? await stat(normalized);
   } catch (error) {
     if (error?.code === "ENOENT") {
       return {
@@ -1663,32 +1677,28 @@ async function scanRolloutActivity(
   }
   if (activityOnly && (!info.isFile() || info.size === 0)) return { sourceUnavailable: true };
   const wantsTail = includeHistoricalImages === false && !fullHistory && Boolean(requestedTerminalTurnId);
-  let prior = imageReplayInfo || fullHistory ? null : cachedActivity(normalized, shouldPinCache());
+  let prior = imageReplay ? imageReplay.prior : fullHistory ? null : cachedActivity(normalized, shouldPinCache());
   let sourceGeneration;
   let extendsPrior;
   const deferred = prior?.deferredImageScan;
-  if (deferred && !sameRolloutFile(deferred, info)) prior = null;
+  if (deferred && (!sameRolloutFile(deferred, info)
+    || (prior.size === info.size && prior.ctimeMs !== info.ctimeMs))) prior = null;
   if (prior && deferred) {
     const sameStat = prior.size === info.size && prior.mtimeMs === info.mtimeMs;
     const stale = nowMs - info.mtimeMs > freshnessMs;
-    const needsImages = !wantsTail || info.size <= CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES
-      || deferred.tailBytes !== tailBytes || deferred.maximumLineBytes !== maximumLineBytes;
+    const needsImages = !wantsTail || info.size <= CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES;
     const mightAppend = !reparseTail && info.size > prior.size && exactTerminalKnown(prior, requestedTerminalTurnId);
-    if (needsImages || mightAppend) {
+    if (needsImages) {
       sourceGeneration = await rolloutObservationGeneration(normalized, info);
       const sameGeneration = prior.sourceObservationGeneration === sourceGeneration;
       extendsPrior = sameGeneration && info.size > prior.size && prior.suffix === await rolloutSuffix(normalized, prior.size);
       if (!sameGeneration || (stale && !sameStat && !extendsPrior)) {
         prior = null;
       } else if (sameStat || (extendsPrior && (mightAppend || stale))) {
-        // Reconstruct the omitted images at the original EOF before consuming
-        // new bytes. Keep lifecycle, message identities and incomplete-line state.
-        const images = await scanRolloutActivity(normalized, {
-          tailBytes: deferred.tailBytes, maximumLineBytes: deferred.maximumLineBytes,
-          exactTerminalTurnId: deferred.exactTerminalTurnId, freshnessMs: Infinity,
-        }, readMetrics, { ...info, size: prior.size, mtimeMs: prior.mtimeMs });
+        const images = await restoreDeferredImages(normalized, prior, info, readMetrics);
         const after = await stat(normalized);
-        if (sameRolloutFile(deferred, after) && after.size >= prior.size
+        if (sameRolloutFile(info, after) && info.size === after.size
+          && info.mtimeMs === after.mtimeMs && info.ctimeMs === after.ctimeMs
           && images.suffix === prior.suffix && images.sourceObservationGeneration === prior.sourceObservationGeneration) {
           prior = { ...prior, generatedImageSources: images.generatedImageSources,
             pendingGeneratedImageCalls: images.pendingGeneratedImageCalls,
@@ -2118,9 +2128,7 @@ async function scanRolloutActivity(
   const cacheEntry = {
     size: info.size,
     mtimeMs: info.mtimeMs,
-    ...(snapshotTail && (needImagePrefix || generatedImageCacheReusable && prior?.deferredImageScan)
-      ? { deferredImageScan: { tailBytes, maximumLineBytes, exactTerminalTurnId: requestedTerminalTurnId,
-        dev: info.dev, ino: info.ino, birthtimeMs: info.birthtimeMs } } : {}),
+    ctimeMs: info.ctimeMs,
     agentMessageGeneration,
     activeTurnIds: [...activeTurnIds],
     lastSeenAtByTurnId: [...lastSeenAtByTurnId],
@@ -2165,7 +2173,14 @@ async function scanRolloutActivity(
     discardUntilNewline,
     suffix: await rolloutSuffix(normalized, info.size),
   };
-  if (imageReplayInfo) return cacheEntry;
+  if (snapshotTail && needImagePrefix) {
+    cacheEntry.deferredImageScan = { size: info.size, mtimeMs: info.mtimeMs,
+      tailBytes, maximumLineBytes, exactTerminalTurnId: requestedTerminalTurnId,
+      dev: info.dev, ino: info.ino, birthtimeMs: info.birthtimeMs };
+  } else if (prior?.deferredImageScan && (appendOnly || generatedImageCacheReusable)) {
+    cacheEntry.deferredImageScan = prior.deferredImageScan;
+  }
+  if (imageReplay) return cacheEntry;
   if (fullHistory) {
     cacheEntry.cacheBytes = Buffer.byteLength(JSON.stringify(cacheEntry));
     retainCachedActivity(codexHistoryActivityCache, normalized, cacheEntry, 1, CODEX_ACTIVITY_CACHE_BYTE_LIMIT);
