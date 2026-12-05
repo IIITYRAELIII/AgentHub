@@ -15,7 +15,7 @@ async function execute(message, scan, traceMetrics, readMetrics) {
   if (message.operation === "trace-page") return readCodexTracePage(message.rolloutPath, message.options, traceMetrics);
   if (message.operation === "visualization") return readCodexVisualization(message.rolloutPath, message.options, scan);
   if (message.operation === "recover-subagents") {
-    return recoverCodexRolloutSubagentsOnCurrentThread(message.rolloutPath, message.candidates);
+    return recoverCodexRolloutSubagentsOnCurrentThread(message.rolloutPath, message.candidates, readMetrics);
   }
   if (message.operation === "annotation-source") return readCodexAnnotationSource(message.rolloutPath, message.options);
   if (message.operation === "read") {
@@ -50,7 +50,7 @@ async function respond(message) {
   const readMetrics = message.operation === "read" ? {
     kind: workerData?.admission ? "admission" : message.options?.fullHistory ? "history" : "activity",
     streamBytes: 0,
-  } : null;
+  } : message.operation === "recover-subagents" ? { kind: "subagentRecovery", streamBytes: 0 } : null;
   if (readMetrics?.kind === "activity") {
     readMetrics.caller = message.options?.readCaller;
     readMetrics.forced = message.options?.reparseTail === true;

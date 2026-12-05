@@ -49,7 +49,13 @@ test("lifecycle authorization treats an early turn-start notification as retryab
     command: "turn-start",
   };
   await assert.rejects(
-    authorizeCodexLifecycle(request, dependencies),
+    authorizeCodexLifecycle(request, {
+      ...dependencies,
+      readActivity: async (file, options) => {
+        assert.deepEqual(options, { includeHistoricalImages: false, readCaller: "lifecycle" });
+        return dependencies.readActivity(file);
+      },
+    }),
     DurableCommandRetryableError,
   );
 });

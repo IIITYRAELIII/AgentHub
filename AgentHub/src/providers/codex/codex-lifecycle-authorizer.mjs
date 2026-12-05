@@ -25,7 +25,7 @@ export async function authorizeCodexLifecycle(request, {
   if (!rolloutPath || !project) throw new Error("Cannot verify the lifecycle turn against a configured Codex rollout");
   const usage = await readUsage(rolloutPath, turnId, { attempts: 1 });
   if (request.command === "turn-start") {
-    const activity = await readActivity(rolloutPath);
+    const activity = await readActivity(rolloutPath, { includeHistoricalImages: false, readCaller: "lifecycle" });
     if (!activity.activeTurnIds.includes(turnId)) {
       throw new DurableCommandRetryableError("Lifecycle turn is not active in the Codex rollout");
     }

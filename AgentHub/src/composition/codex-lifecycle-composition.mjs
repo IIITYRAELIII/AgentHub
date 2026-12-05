@@ -4,6 +4,7 @@ import { CodexExecutableUpdateService } from "../infrastructure/process/codex-ex
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
+import { codexExactTurnReadDiagnostics } from "../providers/codex/codex-turn-usage.mjs";
 import {
   codexRolloutActivityScanDiagnostics,
   codexRolloutReadDiagnostics,
@@ -75,6 +76,7 @@ export function createCodexLifecycleComposition({
   }));
   agentHubRuntimeHealth.setDiagnosticSource("codexExecutableUpdate", () => executableUpdates.diagnostics());
   agentHubRuntimeHealth.setDiagnosticSource("codexRolloutPlainReads", codexRolloutReadDiagnostics);
+  agentHubRuntimeHealth.setDiagnosticSource("codexExactTurnReads", codexExactTurnReadDiagnostics);
   agentHubRuntimeHealth.setDiagnosticSource("codexRolloutActivityScans", codexRolloutActivityScanDiagnostics);
 
   async function start() {

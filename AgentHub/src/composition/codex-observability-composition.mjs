@@ -228,7 +228,9 @@ export function createCodexObservabilityComposition({
       includeTurns: true,
     }),
     isTurnActive: async (thread, turnId) => {
-      const activity = await readCodexRolloutActivity(thread?.path);
+      const activity = await readCodexRolloutActivity(thread?.path, {
+        includeHistoricalImages: false, readCaller: "terminalAudit",
+      });
       return activity.activeTurnIds.includes(String(turnId));
     },
     onTurnStarted: rememberAuditedTurnStart,
