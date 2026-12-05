@@ -29,12 +29,16 @@ test('full and incremental journal renders stop between days when another writer
   for (const full of [true, false]) {
     let revisionChecks = 0;
     const options = { full, currentHtml: '', turns, accounting: {}, dirtyDates: [],
-      options: {}, expectedRevision: 4 };
+      options: { now: Date.UTC(2026, 8, 5, 12) }, expectedRevision: 4 };
     const stale = await renderJournalAtRevision({ ...options, currentRevision: () => ++revisionChecks < 2 ? 4 : 5 });
     assert.deepEqual(stale, { conflict: true, revision: 5, renderedDayCount: 1 });
     const stable = await renderJournalAtRevision({ ...options, currentRevision: () => 4 });
     assert.equal(stable.renderedDayCount, 3);
     assert.ok(stable.payload.html);
+    if (full) {
+      const previous = buildLazyJournalPayload(projectWorkLogUsage('# Глобальный журнал работ\n', turns, options.options));
+      assert.equal(journalProjectionVersion(4, stable.payload), journalProjectionVersion(4, previous));
+    }
   }
 });
 
@@ -166,9 +170,13 @@ test('scope changes and existing workspace rebindings rebuild once with canonica
     assert.equal((await worker.projectJournal(options,resolver)).recordCount,0);
     await parity([root]);
     binding = {...binding,workspaceName:'After'};
-    assert.equal((await worker.projectJournal(options,resolver)).projectionMode,'full');
+    const rebound = await worker.projectJournal(options,resolver);
+    assert.equal(rebound.projectionMode,'full');
+    assert.equal(rebound.fullRenderReason,'workspace-binding');
     await parity([root]);
-    assert.equal((await worker.projectJournal({...options,projectRoots:[root,other]},resolver)).projectionMode,'full');
+    const rescaled = await worker.projectJournal({...options,projectRoots:[root,other]},resolver);
+    assert.equal(rescaled.projectionMode,'full');
+    assert.equal(rescaled.fullRenderReason,'scope');
     await parity([root,other]);
     assert.equal((await worker.projectJournal({...options,projectRoots:[root,other]},resolver)).reason,'unchanged');
   } finally {await worker.close();journal.close();await rm(root,{recursive:true,force:true});}

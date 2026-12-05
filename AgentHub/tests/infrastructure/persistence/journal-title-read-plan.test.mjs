@@ -46,4 +46,14 @@ test("title metadata seeks the exact task, including subagent rows, without scan
   assert.ok(plans.some(({ detail }) => detail.includes("provider=? AND task_thread_id=?")),
     JSON.stringify(plans));
   assert.ok(plans.every(({ detail }) => !detail.startsWith("SCAN ")), JSON.stringify(plans));
+  const requested = [{ provider: "codex", threadId: "task" }, { provider: "claude", threadId: "task" }];
+  assert.equal(await journal.taskTitleMetadataForCatalog(requested), null);
+  const all = await journal.taskTitleMetadataForCatalog([...requested, ...Array.from({length:200}, (_, i) => ({
+    provider: "codex", threadId: `unrelated-${i}`,
+  }))]);
+  assert.equal(all.length, 203);
+  assert.deepEqual(all.filter(row => row.taskThreadId === "task")
+    .map(row => [row.provider, row.threadId, row.taskTitle]).sort(), [
+    ["claude", "task", "Other provider"], ["codex", "child", "Child"], ["codex", "task", "Root"],
+  ]);
 });

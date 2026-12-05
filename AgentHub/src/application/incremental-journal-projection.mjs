@@ -53,14 +53,33 @@ export async function renderJournalAtRevision({
 }) {
   const rateLimits = full ? extractRateLimitsHtml(currentHtml).html : '';
   const header = '# Глобальный журнал работ\n' + (rateLimits ? rateLimits + '\n' : '');
-  const days = projectWorkLogUsageByDay(header, turns, full ? options : { ...options, includeAccountPanel: false });
+  // This renderer starts with a header only. The projection yields each distinct
+  // ledger date in descending order, which is also the ordering of virtual buckets.
+  const sections = [];
+  const fragments = { days: {}, turns: {}, summary: { version: 1, buckets: [] },
+    entries: [], virtualDates: [], virtualComplete: true };
+  const collectDay = section => {
+    const day = buildLazyJournalPayload(section);
+    sections.push(day.html);
+    Object.assign(fragments.days, day.days);
+    Object.assign(fragments.turns, day.turns);
+    for (const bucket of day.summary.buckets) fragments.summary.buckets.push(bucket);
+    for (const entry of day.entries) fragments.entries.push(entry);
+    fragments.virtualDates.push(...day.virtualDates);
+  };
+  const days = projectWorkLogUsageByDay(header, turns, {
+    ...options, includeAccountPanel: full && options.includeAccountPanel !== false, collectDay,
+  });
   let renderedDayCount = 0;
   for (;;) {
     const revision = await currentRevision();
     if (revision !== expectedRevision) return { conflict: true, revision, renderedDayCount };
     const step = days.next();
     if (step.done) {
-      const changed = buildLazyJournalPayload(step.value);
+      const changed = sections.length ? {
+        html: [rateLimits, extractAccountPanelHtml(step.value).html, ...sections].filter(Boolean).join('\n'),
+        ...fragments,
+      } : buildLazyJournalPayload(step.value);
       const payload = full ? changed : mergeJournalDays(currentHtml, changed, accounting, dirtyDates, options);
       const finalRevision = await currentRevision();
       if (finalRevision !== expectedRevision) return { conflict: true, revision: finalRevision, renderedDayCount };
