@@ -9345,7 +9345,8 @@ document.addEventListener("click", (event) => {
       return;
     }
   }
-  if (ordinaryClick && link.closest("[data-chat-pane] .msg-body")) {
+  const messageBody = ordinaryClick && link.closest("[data-chat-pane] .msg-body");
+  if (messageBody || (ordinaryClick && link.closest("[data-chat-pane] .turn-trace-reasoning"))) {
     const preview = resourceInteractions.imageLinkPreview({
       href: link.href,
       localPath,
@@ -9367,7 +9368,7 @@ document.addEventListener("click", (event) => {
       if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
       return;
     }
-    const format = localPath && documentPreview.kind({ name: localPath });
+    const format = messageBody && localPath && documentPreview.kind({ name: localPath });
     if (format) {
       event.preventDefault();
       const name = resourceInteractions.workspaceFilePath(localPath).replaceAll("\\", "/").split("/").at(-1);
