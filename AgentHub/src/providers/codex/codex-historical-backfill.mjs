@@ -1,16 +1,22 @@
 import { observeRuntimeWorkerMemory } from "../../application/runtime-worker-memory.mjs";
+import { open } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { WORK_LOG_IMAGE_BACKFILL_VERSION } from "../../domain/codex-usage-estimate.mjs";
 import { Worker } from "node:worker_threads";
 
 function scanRolloutInWorker(workerData, {
   signal,
   WorkerImpl = Worker,
+  transferList,
+  onReadBytes,
   workerUrl = new URL("./codex-historical-backfill-worker.mjs", import.meta.url),
 } = {}) {
   signal?.throwIfAborted();
   const live = workerData.mode === "live";
   return new Promise((resolve, reject) => {
     const worker = new WorkerImpl(workerUrl, {
-      workerData,
+      workerData, transferList,
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
     observeRuntimeWorkerMemory("historicalBackfill", worker);
@@ -22,9 +28,10 @@ function scanRolloutInWorker(workerData, {
     let settled = false;
     worker.once("message", (message) => {
       settled = true;
+      if (Number.isSafeInteger(message?.readBytes)) onReadBytes?.(message.readBytes);
       if (message?.ok !== true) {
         reject(new Error(String(message?.error ?? (live ? "Live rollout worker failed" : "Historical rollout worker failed"))));
-      } else if (workerData.mode === "pricing") {
+      } else if (workerData.mode === "pricing" || workerData.mode === "image-backfill") {
         resolve(message.result);
       } else if (!live) {
         resolve({ turns: message.turns ?? [] });
@@ -46,6 +53,7 @@ function scanRolloutInWorker(workerData, {
     worker.once("exit", (code) => {
       signal?.removeEventListener("abort", cancel);
       if (!settled && live) reject(new Error(`Live rollout worker exited with code ${code} without a scan result`));
+      else if (!settled && workerData.mode === "image-backfill") reject(new Error("Image backfill worker exited without a scan result"));
       else if (!settled && workerData.mode === "pricing") reject(new Error(`Pricing rollout worker exited with code ${code} without a scan result`));
       else if (!settled && code !== 0) reject(new Error(`Historical rollout worker exited with code ${code}`));
       else if (!settled) resolve({ turns: [] });
@@ -53,8 +61,42 @@ function scanRolloutInWorker(workerData, {
   });
 }
 
-export function scanPricingUsageInWorker(transcriptPath, threadId, turnIds, recoverUsageIds, { signal } = {}) {
-  return scanRolloutInWorker({ mode: "pricing", transcriptPath, threadId, turnIds, recoverUsageIds }, { signal });
+// A receipt covers only a completed, image-free historical scan. The global migration
+// still waits for every missing rollout. New files, appended bytes and replacements
+// get a different key. Recent or weak identities always take the full read path.
+export function imageBackfillSourceKey(info, threadId, file) {
+  if (!info.isFile() || !info.ino || !info.birthtimeNs || !info.ctimeNs || !info.mtimeNs) return "";
+  return createHash("sha256").update(JSON.stringify([
+    WORK_LOG_IMAGE_BACKFILL_VERSION, threadId, path.resolve(file),
+    ...[info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].map(String),
+  ])).digest("hex");
+}
+
+export async function scanImageBackfillRollout(threadId, transcriptPath, emptySources, { signal, onReadBytes } = {}) {
+  signal?.throwIfAborted();
+  const file = await open(transcriptPath, "r");
+  try {
+    const info = await file.stat({ bigint: true });
+    // Some mounted filesystems round timestamps. Do not issue a receipt in the
+    // same two-second timestamp interval as a write.
+    const latestChange = info.ctimeNs > info.mtimeNs ? info.ctimeNs : info.mtimeNs;
+    const key = BigInt(Date.now()) * 1_000_000n - latestChange >= 2_000_000_000n
+      ? imageBackfillSourceKey(info, threadId, transcriptPath) : "";
+    if (key && emptySources.has(key)) {
+      onReadBytes?.(0);
+      return { turns: [], emptySource: key, reused: true };
+    }
+    // Transfer the same open file that established the key, including across path replacement.
+    return await scanRolloutInWorker({
+      mode: "image-backfill", file, key, transcriptPath, rolloutId: threadId,
+    }, { signal, onReadBytes, transferList: [file] });
+  } finally {
+    await file.close();
+  }
+}
+
+export function scanPricingUsageInWorker(transcriptPath, threadId, turnIds, recoverUsageIds, { signal, onReadBytes } = {}) {
+  return scanRolloutInWorker({ mode: "pricing", transcriptPath, threadId, turnIds, recoverUsageIds }, { signal, onReadBytes });
 }
 
 export function scanCodexHistoricalRolloutInWorker(thread, options = {}) {

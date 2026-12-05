@@ -1564,6 +1564,7 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   threadId = "",
   recoverUsageIds = [],
   signal,
+  onReadBytes,
 } = {}) {
   const requested = new Set(
     [...(turnIds ?? [])].map((value) => String(value ?? "").trim()).filter(Boolean),
@@ -1640,6 +1641,11 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
     }
   } finally {
     lines.close();
+    const closed = onReadBytes && Number.isSafeInteger(input.bytesRead) && !input.closed
+      ? new Promise(resolve => input.once("close", resolve)) : null;
+    input.destroy();
+    if (closed) await closed;
+    if (Number.isSafeInteger(input.bytesRead)) onReadBytes?.(input.bytesRead);
   }
   for (const [id, usage] of exactUsage) result.set(id, { ...result.get(id), exactUsage: usage });
   return result;
