@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createServer as createTcpServer } from "node:net";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,11 +11,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
-import { cleanupE2eTemporaryRoot, E2eChildProcessOwner, waitFor } from "../../e2e/telegram-harness.mjs";
+import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
+import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
+import { launchBrowser } from "../public/composer-production.fixture.mjs";
 
 const executable = process.env.AGENT_HUB_TEST_OPENCODE_EXECUTABLE;
 
@@ -74,6 +78,12 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   const held = Promise.withResolvers();
   const upstream = createServer((req, res) => {
     void (async () => {
+      if (req.url === "/api.json" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
+        }));
+        return;
+      }
       const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
       assert.equal(req.url, "/v1/responses");
       assert.equal(input.model, OPEN_CODE_MODEL);
@@ -115,6 +125,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     profileDirectory: path.join(root, "profile"),
     credential: () => "isolated-fixture",
     baseURL: `http://127.0.0.1:${upstream.address().port}/v1`,
+    modelsURL: `http://127.0.0.1:${upstream.address().port}`,
   });
   try {
     const adapter = createOpenCodeProvider({
@@ -158,22 +169,68 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   }
 });
 
-test("a started Hub creates and retains an OpenCode stream through Desktop IPC", {
-  skip: !executable || process.platform !== "win32", timeout: 90_000,
+test("a started Hub manages OpenCode API keys in Accounts and routes each selected model", {
+  skip: !executable || process.platform !== "win32", timeout: 180_000,
 }, async t => {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
   const owner = new E2eChildProcessOwner({ label: "OpenCode Desktop Hub" });
+  const telegram = new FakeTelegramApi();
+  const initialOpenAIKey = "sk-openai-isolated-fixture";
+  const updatedOpenAIKey = "sk-openai-updated-fixture";
+  const anthropicKey = "sk-ant-isolated-fixture";
+  const anthropicModel = "claude-sonnet-4-6";
+  const addedModel = "claude-sonnet-catalog-fixture";
+  let catalogRevision = 1;
+  let catalogRequests = 0;
+  let catalogUnavailable = false;
+  let expectedOpenAIKey = initialOpenAIKey;
+  let browser;
+  let page;
   let requests = 0;
+  let anthropicRequests = 0;
   const firstDelta = Promise.withResolvers();
   const held = Promise.withResolvers();
   const upstream = createServer((req, res) => {
     void (async () => {
+      if (req.url === "/api.json" && req.method === "GET") {
+        catalogRequests += 1;
+        if (catalogUnavailable) { res.writeHead(503).end(); return; }
+        const model = (id, name) => ({ id, name, release_date: "2026-01-01", reasoning: false,
+          attachment: false, temperature: true, tool_call: true,
+          limit: { context: 200_000, output: 8_192 } });
+        const models = { [anthropicModel]: model(anthropicModel, "Claude Sonnet 4.6") };
+        if (catalogRevision === 2) models[addedModel] = model(addedModel, "Catalog refresh fixture");
+        const catalog = {
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
+          anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
+        };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(catalog));
+        return;
+      }
       const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+      if (req.url === "/anthropic/v1/messages") {
+        assert.equal(req.headers["x-api-key"], anthropicKey);
+        assert.equal(input.model, anthropicModel);
+        anthropicRequests += 1;
+        const text = `anthropic exact answer ${anthropicRequests}`;
+        const events = [
+          { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant",
+            content: [], model: anthropicModel, stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } },
+          { type: "message_stop" },
+        ];
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+        return;
+      }
       assert.equal(req.url, "/v1/responses");
       assert.equal(input.model, OPEN_CODE_MODEL);
-      assert.equal(req.headers.authorization, "Bearer isolated-fixture");
+      assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
       const id = ++requests;
       if (id === 2) assert.match(JSON.stringify(input.input), /desktop first prompt/u);
@@ -184,7 +241,7 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
         held.resolve();
         return;
       }
-      await textResponse(res, id, "desktop after stop answer");
+      await textResponse(res, id, id === 4 ? "desktop after stop answer" : `openai answer ${id}`);
     })().catch(error => {
       t.diagnostic(error.message);
       if (!res.headersSent) res.writeHead(500);
@@ -194,12 +251,22 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
   try {
+    await telegram.start();
     await mkdir(projectRoot);
     assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
     const dataDir = path.join(root, "data");
     const configFile = path.join(root, "config.json");
+    const portProbe = createTcpServer();
+    portProbe.listen(0, "127.0.0.1");
+    await once(portProbe, "listening");
+    const webPort = portProbe.address().port;
+    await new Promise((resolve, reject) => portProbe.close(error => error ? reject(error) : resolve()));
+    const webOrigin = `http://127.0.0.1:${webPort}`;
     await writeFile(configFile, JSON.stringify({
-      components: { telegram: false, miniApp: false, androidApp: false, codexContextCleanup: false },
+      components: { telegram: true, miniApp: true, androidApp: false, codexContextCleanup: false },
+      telegramBotToken: "123:test-token", telegramApiBaseUrl: telegram.baseUrl,
+      allowedUserIds: [USER_ID], allowedChatIds: [CHAT_ID],
+      miniApp: { host: "127.0.0.1", port: webPort, quickTunnel: { enabled: false }, worker: { enabled: false } },
       provider: "codex", projectRoot, dataDir,
       openCode: { enabled: true, executable, workingDirectory: projectRoot },
       codexExecutable: process.execPath,
@@ -211,14 +278,18 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
-    const baseURL = `http://127.0.0.1:${upstream.address().port}/v1`;
+    const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
+    const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
       import { mock } from "node:test";
       const module = await import(${JSON.stringify(vendor)});
       mock.module(${JSON.stringify(vendor)}, { exports: {
         ...module,
         OpenCodeServer: class extends module.OpenCodeServer {
-          constructor(options) { super({ ...options, baseURL: ${JSON.stringify(baseURL)} }); }
+          constructor(options) {
+            super({ ...options, baseURL: ${JSON.stringify(baseURL)}, modelsURL: ${JSON.stringify(modelsURL)},
+              providerEndpoints: { anthropic: ${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/anthropic/v1`)} } });
+          }
         },
       }});
       process.on("message", async request => {
@@ -229,18 +300,77 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
       });
     `);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEMP|TMP|PROGRAMFILES|PROGRAMFILES\(X86\)|COMMONPROGRAMFILES)$/iu.test(name)));
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEMP|TMP|USERDOMAIN|USERNAME|PROGRAMFILES|PROGRAMFILES\(X86\)|COMMONPROGRAMFILES)$/iu.test(name)));
     Object.assign(env, {
       AGENT_HUB_CONFIG: configFile, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_ISOLATED_ACCEPTANCE: "1",
-      AGENT_HUB_OPENCODE_API_KEY: "isolated-fixture", AGENT_HUB_RELEASE_ID: "opencode-desktop-fixture",
-      AGENT_HUB_DISABLE_SECRET_ACL: "1", USERPROFILE: path.join(root, "profile"),
+      AGENT_HUB_RELEASE_ID: "opencode-desktop-fixture",
+      USERPROFILE: path.join(root, "profile"),
       APPDATA: path.join(root, "profile", "roaming"), LOCALAPPDATA: path.join(root, "profile", "local"),
     });
-    owner.start(() => spawn(process.execPath, [
+    const cache = path.join(dataDir, "opencode", "cache");
+    const catalogFile = path.join(cache, "opencode", `models-${createHash("sha1").update(modelsURL).digest("hex")}.json`);
+    const refreshVendorCache = async () => {
+      const before = catalogRequests;
+      const profile = path.join(root, "catalog-fixture");
+      const child = spawn(executable, ["models", "--refresh"], {
+        cwd: projectRoot, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+        env: { ...env, USERPROFILE: profile, XDG_CACHE_HOME: cache,
+          XDG_DATA_HOME: path.join(profile, "data"), XDG_CONFIG_HOME: path.join(profile, "config"),
+          XDG_STATE_HOME: path.join(profile, "state"), OPENCODE_MODELS_URL: modelsURL,
+          OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
+          OPENCODE_DISABLE_EXTERNAL_SKILLS: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" },
+      });
+      const stderr = Array.fromAsync(child.stderr);
+      const [exit] = await once(child, "close");
+      assert.equal(exit, 0, Buffer.concat(await stderr).toString("utf8"));
+      assert.ok(catalogRequests > before, "the official refresh fetched the isolated catalog");
+    };
+    const startHub = () => owner.start(() => spawn(process.execPath, [
       "--experimental-test-module-mocks", "--import", pathToFileURL(preload).href, path.join(app, "agent-hub-main.mjs"),
     ], { cwd: app, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] }));
     const control = (action, params = {}) => callDesktopControl(action, params, { runtimeRoot: root, timeoutMs: 12_000 });
-    await waitFor(async () => (await control("runtime-health")).ready, "isolated Hub Ready", 22_000);
+    const waitReady = () => waitFor(async () => owner.child?.exitCode !== null || (await control("runtime-health")).ready,
+      "isolated Hub Ready", 22_000).then(() => assert.equal(owner.child?.exitCode, null));
+    const stopHub = async () => {
+      owner.child.send("shutdown");
+      await waitFor(() => !owner.child?.connected, "OpenCode Hub shutdown", 8_000);
+      await owner.stop();
+    };
+    await refreshVendorCache();
+    startHub();
+    await waitReady();
+    browser = await launchBrowser();
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(12_000);
+    const account = page.locator("[data-opencode-account]");
+    const openHubPage = async () => {
+      const secret = (await readFile(path.join(root, "local-web.secret"), "utf8")).trim();
+      await page.goto("about:blank");
+      await page.goto(localWebAccessUrl(webOrigin, secret));
+      await page.evaluate(() => window.AgentHubLocalSessionReady);
+    };
+    const openAccounts = async () => {
+      await page.locator('[data-view-button="server"]').click();
+      const toggle = account.locator("[data-opencode-providers-toggle]");
+      if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+      await account.getByLabel("API-ключ OpenAI", { exact: true }).waitFor();
+      assert.equal(await account.evaluate(node => node.nextElementSibling.hasAttribute("data-github-account")), true);
+    };
+    const saveKey = async (provider, key, replace = false) => {
+      await account.getByLabel(`API-ключ ${provider}`, { exact: true }).fill(key);
+      await account.getByRole("button", { name: `${replace ? "Заменить" : "Сохранить"} ключ ${provider}`, exact: true }).click();
+      await account.getByRole("status").filter({ hasText: "Ключ сохранён" }).waitFor();
+      assert.equal(await account.getByLabel(`API-ключ ${provider}`, { exact: true }).inputValue(), "");
+    };
+    const sendAndProve = async (target, id, answer) => {
+      await control("send-message", { ...target, clientUserMessageId: id, text: id });
+      await waitFor(async () => (await control("task-history", { ...target, limit: 10 })).items
+        .some(item => item.completed && item.messages.some(message => message.role === "agent" && message.text === answer)),
+      answer, 20_000);
+    };
+    await openHubPage();
+    await openAccounts();
+    await saveKey("OpenAI", initialOpenAIKey);
     const tasks = await control("new-task", { provider: "opencode", workspaceName: "OpenCode pilot" });
     assert.equal(tasks.settings.openCodeEnabled, true);
     const { provider, streamId, threadId } = tasks.createdTask;
@@ -282,15 +412,90 @@ test("a started Hub creates and retains an OpenCode stream through Desktop IPC",
     const recoveries = owner.diagnostics().stderr.match(/OpenCode reconnected after an unanswered idle read/gu)?.length ?? 0;
     assert.ok(recoveries <= 1);
     t.diagnostic(`OpenCode idle reconnects after cancel: ${recoveries}`);
+
+    await page.goto("about:blank");
+    await stopHub();
+    startHub();
+    await waitReady();
+    await openHubPage();
+    await page.getByText("desktop after stop answer", { exact: true }).first().waitFor({ state: "attached" });
+    await openAccounts();
+    await account.getByRole("button", { name: "Заменить ключ OpenAI", exact: true }).waitFor();
+    await sendAndProve(ref, "openai-after-hub-restart", "openai answer 5");
+    await saveKey("Anthropic", anthropicKey);
+    const vaultPath = path.join(dataDir, "opencode", "vault", "credentials.json");
+    const saved = JSON.parse(await readFile(vaultPath, "utf8"));
+    const second = (await control("new-task", { provider: "opencode", workspaceName: "Second OpenCode provider" })).createdTask;
+    const secondRef = { provider: second.provider, streamId: second.streamId, threadId: second.threadId };
+    await page.locator('[data-view-button="chat"]').click();
+    await page.evaluate(threadId => { location.hash = `#/chat/opencode/${encodeURIComponent(threadId)}`; }, second.threadId);
+    await page.locator(`[data-stream-tab-id="${second.streamId}"][data-current]:visible`).waitFor();
+    const streamSettings = page.locator("[data-dialog-settings-toggle]");
+    await streamSettings.click();
+    const modelButton = page.getByRole("button", { name: "Модель", exact: true });
+    await modelButton.click();
+    const anthropicOption = page.getByRole("option", { name: "Anthropic · Claude Sonnet 4.6", exact: true });
+    const updated = page.waitForResponse(response => response.request().method() === "POST"
+      && response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-stream-settings");
+    await anthropicOption.click();
+    assert.equal((await updated).ok(), true);
+    await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
+
+    const hubPid = owner.child.pid;
+    catalogRevision = 2;
+    await refreshVendorCache();
+    const refreshedCache = await readFile(catalogFile, "utf8");
+    await modelButton.click();
+    const addedOption = page.getByRole("option", { name: "Anthropic · Catalog refresh fixture", exact: true });
+    await addedOption.waitFor();
+    assert.equal(await anthropicOption.getAttribute("aria-selected"), "true");
+    assert.equal(owner.child.pid, hubPid);
+
+    catalogUnavailable = true;
+    await modelButton.click();
+    await refreshVendorCache();
+    assert.equal(await readFile(catalogFile, "utf8"), refreshedCache);
+    await modelButton.click();
+    await addedOption.waitFor();
+    assert.equal(await anthropicOption.getAttribute("aria-selected"), "true");
+    t.diagnostic("Official Models.dev refresh added an option without restarting Hub; HTTP 503 preserved the cache and selection");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await openAccounts();
+    expectedOpenAIKey = updatedOpenAIKey;
+    await saveKey("OpenAI", updatedOpenAIKey, true);
+    assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
+    await sendAndProve(ref, "openai-updated", "openai answer 6");
+    await sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2");
+    await account.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
+    await account.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await sendAndProve(secondRef, "anthropic-after-openai-delete", "anthropic exact answer 3");
+    const finalVault = await readFile(vaultPath, "utf8");
+    assert.equal(JSON.parse(finalVault).keys.openai, null);
+    assert.equal(JSON.parse(finalVault).keys.anthropic, saved.keys.anthropic);
+    assert.equal(anthropicRequests, 3);
+    assert.equal(requests, 6);
+    const exposed = JSON.stringify(await control("snapshot")) + await page.locator("body").innerText()
+      + owner.diagnostics().stderr + owner.diagnostics().stdout + finalVault;
+    for (const secret of [initialOpenAIKey, updatedOpenAIKey, anthropicKey]) assert.ok(!exposed.includes(secret));
   } catch (error) {
+    if (page) t.diagnostic(JSON.stringify(await page.evaluate(() => ({
+      view: document.querySelector("[data-view]")?.dataset.view,
+      accountHidden: document.querySelector("[data-opencode-account]")?.hidden,
+      listHidden: document.querySelector("[data-opencode-providers]")?.hidden,
+      status: document.querySelector("[data-opencode-credentials-status]")?.textContent,
+      streamSettingsOpen: document.querySelector("[data-dialog-settings]")?.open,
+    })).catch(() => null)));
     throw owner.failure(error);
   } finally {
     firstDelta.resolve();
+    await browser?.close();
     if (owner.child?.connected) {
       owner.child.send("shutdown");
       await waitFor(() => !owner.child?.connected, "OpenCode Hub shutdown", 8_000).catch(() => {});
     }
     await owner.stop();
+    await telegram.stop();
     upstream.closeAllConnections();
     upstream.close();
     await cleanupE2eTemporaryRoot(root);

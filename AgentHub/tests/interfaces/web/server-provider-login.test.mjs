@@ -11,6 +11,31 @@ import path from "node:path";
 
 const CODE = "Kc0de-AbC_123#sTaTe-456_xyz";
 
+test("OpenCode credentials use only authenticated local control and return safe provider metadata", async () => {
+  let mutations = 0;
+  const key = "synthetic-opencode-key";
+  const providers = [{ id: "openai", name: "OpenAI", connected: true, models: [] }];
+  const router = createDesktopApplicationRouter({
+    handlers: new Proxy({ openCodeCredentials: async params => {
+      assert.equal(params.key, key);
+      mutations += 1;
+      return { providers };
+    } }, { get: (target, name) => target[name] ?? (async () => assert.fail(`unused handler ${String(name)}`)) }),
+    commands: { dispatch: async () => assert.fail("Credentials cannot enter durable Task commands"), settingTarget: () => ({}) },
+  });
+  const invoke = source => router.handleDesktopControl({
+    action: "opencode-credentials", params: { operation: "save", provider: "openai", key },
+    context: { source, commandId: "open-code-account-test" },
+  });
+  for (const source of ["telegram-mini-app", "remote-worker"]) {
+    await assert.rejects(invoke(source), /только локальному Agent Hub/u);
+  }
+  assert.equal(mutations, 0);
+  const result = await invoke("desktop-control");
+  assert.deepEqual(result, { providers });
+  assert.equal(mutations, 1);
+});
+
 test("hub410 official login replies cross actual IPC without unrelated oversized snapshots", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub410-login-ipc-"));
   let broadReads = 0, starts = 0;

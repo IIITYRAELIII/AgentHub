@@ -921,6 +921,12 @@ export function createDesktopSnapshotFactory({
     const selectedIdentity = selected;
     const current = settings.current();
     const activeProvider = current.activeProvider;
+    const selectedStreamId = selectedTaskSnapshot?.streamId ?? selectedIdentity.streamId;
+    const openCodeSelection = activeProvider === "opencode"
+      ? workspaces.map(workspace => workspace.streams?.find(stream => stream.id === selectedStreamId)).find(Boolean)?.settings?.model
+      : null;
+    const openCodeModel = openCodeSelection?.includes("/") ? openCodeSelection
+      : `openai/${openCodeSelection || OPEN_CODE_MODEL}`;
     const claudeReasoningEfforts = current.claudeReasoningEfforts ?? current.reasoningEfforts;
     const claudeReasoningLabels = current.claudeReasoningLabels ?? current.reasoningLabels;
     const claudeLabel = current.claudeModelLabel
@@ -983,9 +989,9 @@ export function createDesktopSnapshotFactory({
         title: selectedTaskSnapshot?.displayTitle
           ?? taskDisplayTitle(selectedTaskSnapshot, selection.activeThreadTitle()),
         projectName: selection.activeProject().name,
-        model: activeProvider === "opencode" ? OPEN_CODE_MODEL_LABEL : activeProvider === "codex"
-          ? current.codexModelLabel(current.codexModel)
-          : claudeLabel(current.claudeModel),
+        model: activeProvider === "opencode"
+          ? (openCodeModel === `openai/${OPEN_CODE_MODEL}` ? OPEN_CODE_MODEL_LABEL : openCodeModel)
+          : activeProvider === "codex" ? current.codexModelLabel(current.codexModel) : claudeLabel(current.claudeModel),
         reasoning: activeProvider === "opencode" ? null : reasoningLabels[activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort],
@@ -998,7 +1004,7 @@ export function createDesktopSnapshotFactory({
       settings: {
         provider: activeProvider,
         ...(current.openCodeEnabled ? { openCodeEnabled: true } : {}),
-        model: activeProvider === "opencode" ? OPEN_CODE_MODEL : activeProvider === "codex" ? current.codexModel : current.claudeModel,
+        model: activeProvider === "opencode" ? openCodeModel : activeProvider === "codex" ? current.codexModel : current.claudeModel,
         reasoning: activeProvider === "opencode" ? null : activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort,
@@ -1015,12 +1021,12 @@ export function createDesktopSnapshotFactory({
         pinnedWorkspaceStreams: current.pinnedWorkspaceStreams ?? {},
         quickMessages: current.quickMessages ?? { global: [], streams: {}, workspaces: {} },
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
-        models: activeProvider === "opencode" ? [{ value: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }]
+        models: activeProvider === "opencode" ? []
           : activeProvider === "codex" ? codexModelOptions : claudeOptions,
         modelOptionsByProvider: {
           codex: codexModelOptions,
           claude: claudeOptions,
-          ...(current.openCodeEnabled ? { opencode: [{ value: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }] } : {}),
+          ...(current.openCodeEnabled ? { opencode: [] } : {}),
         },
         reasoningOptions: reasoningEfforts.map((value) => ({
           value,

@@ -62,11 +62,13 @@ function finishFromMessage(message, threadId, turnId) {
 }
 
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete,
-  progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation() }) {
+  progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
+  resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   let feed;
   let afterAbort;
   let creating = 0;
+  const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
 
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
@@ -172,11 +174,18 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     await server.assertDirectory(run.projectRoot);
     let prepared;
+    let model;
     do {
       prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
         ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
       ));
-    } while (!server.ownsConnection(prepared.connection));
+      try { model = await resolveModel(prepared.connection, run); }
+      catch (error) {
+        if (server.ownsConnection(prepared.connection)) throw error;
+        continue;
+      }
+      if (server.ownsConnection(prepared.connection)) break;
+    } while (true);
     // Recovery and reservation examine the same active map. No await from the
     // generation check through the reservation, so recovery cannot overtake it.
     const { connection, value: previous } = prepared;
@@ -186,8 +195,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const previousTurnId = run.turnId;
     markProviderTurnRequested(run);
     run.turnId = turnId;
-    run.model = OPEN_CODE_MODEL_LABEL;
-    run.modelId = OPEN_CODE_MODEL;
+    run.model = model.label;
+    run.modelId = model.modelID;
     reindexRun(run, { turnId: previousTurnId });
     const admission = Promise.withResolvers();
     // The settle path owns every failure, even when launch returns early
@@ -216,7 +225,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
             dispatched = true;
             const response = await request(`${route}/message`, {
-              method: "POST", body: { messageID: turnId, parts, model: { providerID: "openai", modelID: OPEN_CODE_MODEL } },
+              method: "POST", body: { messageID: turnId, parts, model: { providerID: model.providerID, modelID: model.modelID } },
               open: true,
             });
             return response.json();
@@ -290,6 +299,18 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun,
+    async credentials({ operation = "list", provider, key } = {}) {
+      const connection = await server.connect();
+      if (operation === "list") {
+        return { providers: await server.refreshProviders(connection, canConfigureServer) };
+      }
+      const providers = await server.providers(connection);
+      if (!["save", "remove"].includes(operation) || !providers.some(item => item.id === provider)
+        || (operation === "save" && typeof key !== "string")) throw new Error("Укажите API-провайдера и ключ");
+      if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
+      await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
+      return { providers: await server.providers(await server.connect()) };
+    },
     steerTurn: unsupportedProviderSteer,
     findTurnByClientMessage: async (target, clientUserMessageId) => {
       const state = active.get(target.threadId);

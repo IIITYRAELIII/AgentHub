@@ -584,6 +584,9 @@ export async function createProviderApplicationComposition({
   });
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
+    resolveModel: (connection, run) => openCodeServer.modelFor(
+      connection, workspaceCatalogStore.stream(run.streamId)?.settings?.model,
+    ),
     creationTarget: () => ({ projectRoot: selectedProjectRoot(), title: selectedTaskTitle() }),
     saveState: api.saveState,
     reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),
@@ -689,6 +692,7 @@ export async function createProviderApplicationComposition({
 
   return {
     openCodeServer,
+    openCodeCredentials: openCodeProvider?.credentials,
     runtimeTimers,
     commandTraceService,
     usageSyncAuto,

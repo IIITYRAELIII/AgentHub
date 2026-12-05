@@ -35,6 +35,7 @@ const vscode = window.__agentHubVscode ?? (typeof window.acquireVsCodeApi === "f
   ? window.acquireVsCodeApi()
   : null);
 const pendingBridgeCalls = new Map();
+let openCodeModels = null;
 const localWorkspaceFilesAvailable = window.AgentHubResourceInteractions.localWorkspaceFilesAvailable({
   vscode: Boolean(vscode),
   protocol: window.location.protocol,
@@ -2616,7 +2617,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
-    shouldRetry: (error) => !signal?.aborted && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
+    shouldRetry: (error) => action !== "opencode-credentials" && !signal?.aborted
+      && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
   if (payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
@@ -3755,11 +3757,13 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
       ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
-    modelOptionsByProvider: settings.modelOptionsByProvider ?? {},
+    modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
+      : settings.modelOptionsByProvider ?? {},
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
   });
+  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && localWorkspaceFilesAvailable);
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
   agentHub.setSelection(window.AgentHubSnapshotTransport.selectionFromSnapshotSettings(
     settings,
@@ -7522,6 +7526,37 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   else applySnapshot(await control("snapshot"));
   agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
 }));
+let openCodeRequest = null;
+function requestOpenCodeCredentials(params, visible) {
+  if (openCodeRequest) {
+    if (params.operation === "list") return openCodeRequest;
+    agentHub.setOpenCodeProviders(null, "Дождитесь завершения текущей операции");
+    return;
+  }
+  if (visible) agentHub.setOpenCodeProviders(null, "Загрузка…");
+  openCodeRequest = (async () => {
+    try {
+      if (!await hasLocalWorkspaceFileAccess()) throw new Error();
+      const { providers } = await controlTransport("opencode-credentials", params);
+      openCodeModels = providers.flatMap(provider => provider.models.map(model => ({
+        value: `${provider.id}/${model.id}`, label: `${provider.name} · ${model.name}`,
+      })));
+      agentHub.setOptions({ modelOptionsByProvider: {
+        ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
+      } });
+      agentHub.setOpenCodeProviders(providers, params.operation === "remove" ? "Ключ удалён"
+        : params.operation === "save" ? "Ключ сохранён" : "");
+    } catch (error) {
+      if (visible) agentHub.setOpenCodeProviders(null,
+        error?.message?.startsWith("Завершите активные ходы OpenCode") ? error.message : "Подключение OpenCode не обновилось");
+    }
+  })().finally(() => { openCodeRequest = null; });
+  return openCodeRequest;
+}
+agentHub.bindOpenCodeCredentialHandler(params => requestOpenCodeCredentials(params, true));
+agentHub.on("opencode:credentials", () => requestOpenCodeCredentials({ operation: "list" }, true));
+agentHub.on("opencode:models", () => requestOpenCodeCredentials({ operation: "list" }, false));
+
 function applyProviderLoginReply(result) {
   if (!Array.isArray(result?.accounts)) return;
   const server = { ...(lastSnapshot?.server ?? {}), accounts: result.accounts };

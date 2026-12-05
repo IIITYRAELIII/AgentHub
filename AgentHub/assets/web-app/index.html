@@ -1875,6 +1875,15 @@
             <div class="server-component-grid" data-server-accounts>
               <span class="setting-empty">Загрузка…</span>
             </div>
+            <div class="server-component" data-opencode-account hidden>
+              <span class="server-component-name">OpenCode</span>
+              <button type="button" class="chip-button" data-opencode-providers-toggle
+                aria-expanded="false" aria-controls="opencode-providers">API-провайдеры</button>
+              <div id="opencode-providers" data-opencode-providers hidden>
+                <div data-opencode-provider-list></div>
+              </div>
+              <small data-opencode-credentials-status role="status"></small>
+            </div>
             <div class="server-component github-account" data-github-account></div>
           </section>
 

@@ -2,9 +2,12 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
+import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
+import { OpenCodeCredentialVault, openCodeProviderId } from "../../infrastructure/filesystem/opencode-credential-vault.mjs";
+import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
 export const OPEN_CODE_MODEL = "gpt-6.2-sol";
@@ -27,11 +30,11 @@ export function openCodeSettings(value, configDirectory) {
   };
 }
 
-function serverConfiguration(allowTools, baseURL) {
+function serverConfiguration(allowTools, baseURL, providerEndpoints) {
   // Tool permissions are OpenCode's approval policy, not an OS sandbox.
   return {
     model: `openai/${OPEN_CODE_MODEL}`,
-    enabled_providers: ["openai"],
+    agent: { title: { disable: true }, summary: { disable: true } },
     autoupdate: false,
     share: "disabled",
     permission: {
@@ -45,6 +48,7 @@ function serverConfiguration(allowTools, baseURL) {
       external_directory: "deny",
     },
     provider: {
+      ...Object.fromEntries(Object.entries(providerEndpoints).map(([id, url]) => [id, { options: { baseURL: url } }])),
       openai: {
         npm: "@ai-sdk/openai",
         options: { baseURL },
@@ -93,12 +97,20 @@ export class OpenCodeServer {
   #stopping = null;
   #reconnecting = null;
   #closing = false;
+  #changingCredential = null;
 
-  constructor({ config, profileDirectory, credential, baseURL = OPENAI_ENDPOINT }) {
+  constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {}, modelsURL }) {
     this.config = config;
     this.profileDirectory = profileDirectory;
     this.credential = credential;
     this.baseURL = baseURL;
+    this.providerEndpoints = providerEndpoints;
+    this.modelsURL = modelsURL;
+    // The vendor uses SHA-1 only to name the cache for a nondefault source.
+    const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
+    this.catalogFile = path.join(profileDirectory, "cache", "opencode", cacheName);
+    this.vault = new OpenCodeCredentialVault(path.join(profileDirectory, "vault"));
+    this.nativeAuthFile = path.join(profileDirectory, "data", "opencode", "auth.json");
   }
 
   async assertDirectory(directory) {
@@ -113,11 +125,12 @@ export class OpenCodeServer {
 
   connect() {
     if (this.#closing) throw new Error("OpenCode is shutting down");
+    if (this.#changingCredential) throw new Error("Обновляется подключение OpenCode");
     return this.#reconnecting ?? this.#connect();
   }
 
   ownsConnection(connection) {
-    return !this.#closing && !this.#reconnecting && !this.#stopping
+    return !this.#closing && !this.#changingCredential && !this.#reconnecting && !this.#stopping
       && this.#connection === connection && !connection.lifetime.aborted;
   }
 
@@ -127,7 +140,7 @@ export class OpenCodeServer {
 
   reconnect(previous) {
     if (this.#closing) throw new Error("OpenCode is shutting down");
-    if (this.#reconnecting || this.#connection !== previous) return this.connect();
+    if (this.#changingCredential || this.#reconnecting || this.#connection !== previous) return this.connect();
     this.#reconnecting = this.#stop().then(() => {
       if (this.#closing) throw new Error("OpenCode is shutting down");
       return this.#connect();
@@ -137,14 +150,12 @@ export class OpenCodeServer {
 
   async #start() {
     if (process.platform !== "win32" || process.arch !== "x64") throw new Error("OpenCode pilot requires Windows x64");
-    const key = this.credential()?.trim();
-    if (!key) {
-      // Only the pilot's own private OpenCode credential store is examined.
-      // An existing account sign-in never authorizes this API-only route.
-      const retained = await readFile(path.join(this.profileDirectory, "data", "opencode", "auth.json"), "utf8")
-        .then(content => JSON.parse(content).openai?.type === "api").catch(() => false);
-      if (!retained) throw new Error("The OpenCode API key is not configured");
-    }
+    const records = await this.vault.read();
+    const credentials = await this.vault.credentials(records);
+    await mkdir(this.profileDirectory, { recursive: true, mode: 0o700 });
+    await protectRuntimeDirectory(this.profileDirectory);
+    const legacy = await this.#keepLegacyOpenAI(records);
+    if (legacy) credentials.set("openai", legacy);
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(this.config.executable)) hash.update(chunk);
     if (hash.digest("hex") !== WINDOWS_X64_SHA256) throw new Error(`Expected official OpenCode ${OPEN_CODE_VERSION} for Windows x64`);
@@ -154,9 +165,9 @@ export class OpenCodeServer {
     Object.assign(env, {
       USERPROFILE: this.profileDirectory,
       OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(serverConfiguration(this.config.allowTools, this.baseURL)),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints)),
       OPENCODE_DISABLE_PROJECT_CONFIG: "1",
-      OPENCODE_DISABLE_MODELS_FETCH: "1",
+      ...(this.modelsURL ? { OPENCODE_MODELS_URL: this.modelsURL } : {}),
       OPENCODE_DISABLE_AUTOUPDATE: "1",
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
@@ -166,6 +177,7 @@ export class OpenCodeServer {
       await mkdir(target, { recursive: true, mode: 0o700 });
       env[`XDG_${folder.toUpperCase()}_HOME`] = target;
     }
+    const catalogVersion = await this.#catalogVersion();
     if (this.#closing) throw new Error("OpenCode is shutting down");
     const child = spawn(this.config.executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
       cwd: directory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
@@ -207,14 +219,101 @@ export class OpenCodeServer {
       };
       const health = await request("/global/health");
       if (health.healthy !== true || health.version !== OPEN_CODE_VERSION) throw new Error("Unexpected OpenCode server identity");
-      if (key) await request("/auth/openai", { method: "PUT", body: { type: "api", key } });
+      for (const [id, key] of credentials) {
+        await request(`/auth/${encodeURIComponent(id)}`, { method: "PUT", body: { type: "api", key } });
+      }
       if (this.#closing) throw new Error("OpenCode is shutting down");
-      this.#connection = { request, directory, lifetime: lifetime.signal };
+      this.#connection = { request, directory, lifetime: lifetime.signal, configured: new Set(credentials.keys()), catalogVersion };
       return this.#connection;
     } catch (error) {
       if (child.pid && child.exitCode === null && child.signalCode === null) await stopProcessTree(child.pid);
       throw error;
     }
+  }
+
+  async #keepLegacyOpenAI(records) {
+    // Only the old, explicitly configured OpenAI pilot can predate the vault.
+    let native;
+    try { native = JSON.parse(await readFile(this.nativeAuthFile, "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") throw new Error("Не удалось прочитать профиль OpenCode"); }
+    const retained = !Object.hasOwn(records, "openai") && native?.openai?.type === "api" ? native.openai : null;
+    if (native) {
+      if (retained) await atomicAccountFile(this.nativeAuthFile, JSON.stringify({ openai: retained }));
+      else await unlink(this.nativeAuthFile);
+    }
+    return Object.hasOwn(records, "openai") ? null : this.credential()?.trim() || retained?.key;
+  }
+
+  async #catalogVersion() {
+    try {
+      // The pinned vendor writes the Models.dev cache by atomic rename.
+      const file = await stat(this.catalogFile, { bigint: true });
+      return [file.ino, file.mtimeNs, file.size].join(":");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    }
+  }
+
+  async refreshProviders(connection, canReconnect) {
+    // 1.17.13 also memoizes connected providers per instance. Reopen the
+    // private server after a vendor cache change only at an idle boundary.
+    const version = await this.#catalogVersion().catch(() => connection.catalogVersion);
+    if (version !== connection.catalogVersion && this.ownsConnection(connection) && canReconnect()) {
+      connection = await this.reconnect(connection);
+    }
+    return this.providers(connection, { refresh: true });
+  }
+
+  async providers(connection, { refresh = false } = {}) {
+    if (!refresh && connection.providerCatalog) return connection.providerCatalog;
+    connection.readingCatalog ??= Promise.all([
+      connection.request("/provider"), connection.request("/provider/auth"),
+    ]).then(([catalog, methods]) => {
+      if (!Array.isArray(catalog?.all) || !Array.isArray(catalog.connected)) {
+        throw new Error("Некорректный каталог OpenCode");
+      }
+      const providers = catalog.all.flatMap(provider => {
+        const { id, name, env } = provider;
+        if (!openCodeProviderId(id) || typeof name !== "string"
+          || !(env?.length === 1 || methods?.[id]?.some?.(method => method.type === "api" && !method.prompts?.length))) return [];
+        const connected = connection.configured.has(id) && catalog.connected.includes(id);
+        return [{ id, name, connected, models: connected ? Object.entries(provider.models ?? {})
+          .map(([id, model]) => ({ id, name: model.name ?? id })) : [] }];
+      });
+      connection.providerCatalog = providers;
+      return providers;
+    }).finally(() => { connection.readingCatalog = null; });
+    try { return await connection.readingCatalog; }
+    catch (error) {
+      if (connection.providerCatalog) return connection.providerCatalog;
+      throw error;
+    }
+  }
+
+  async modelFor(connection, value) {
+    const requested = String(value ?? "").trim() || `openai/${OPEN_CODE_MODEL}`;
+    const separator = requested.indexOf("/");
+    const providerID = separator === -1 ? "openai" : requested.slice(0, separator);
+    const modelID = separator === -1 ? requested : requested.slice(separator + 1);
+    const provider = (await this.providers(connection)).find(item => item.id === providerID && item.connected);
+    const model = provider?.models.find(item => item.id === modelID);
+    if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
+    return { providerID, modelID, label: model.name };
+  }
+
+  async changeCredential(connection, provider, key) {
+    if (!this.ownsConnection(connection)) throw new Error("Соединение OpenCode изменилось. Повторите операцию");
+    if (key !== null && (typeof key !== "string" || !/^[!-~]{1,1024}$/u.test(key))) {
+      throw new Error("Введите API-ключ OpenCode без пробелов");
+    }
+    this.#changingCredential = (async () => {
+      await this.#stop();
+      if (this.#closing) throw new Error("OpenCode is shutting down");
+      await this.vault.update(provider, key);
+      await this.#keepLegacyOpenAI(await this.vault.read());
+    })().finally(() => { this.#changingCredential = null; });
+    await this.#changingCredential;
   }
 
   resume() {
@@ -238,5 +337,7 @@ export class OpenCodeServer {
     await this.#stop();
     await this.#reconnecting?.catch(() => {});
     await this.#starting?.catch(() => {});
+    await this.#changingCredential?.catch(() => {});
+    await this.#keepLegacyOpenAI(await this.vault.read());
   }
 }

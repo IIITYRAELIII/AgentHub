@@ -15287,6 +15287,20 @@ html[data-view="server"] .server-view {
   color: var(--accent);
 }
 
+.opencode-provider-key {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--accent-line);
+}
+
+.opencode-provider-key input {
+  grid-column: 1 / -1;
+  min-width: 0;
+  width: 100%;
+}
+
 .server-component-name,
 .server-config-name,
 .server-config-switch-control .switch-text {
