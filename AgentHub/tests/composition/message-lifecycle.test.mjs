@@ -3104,6 +3104,31 @@ test("late snapshot final replaces an earlier terminal commentary overlay", () =
   }, completion), null);
 });
 
+test("the initial terminal revision binds citation references only from the same promoted final", () => {
+  const references = [{ index: 1, target: { clientUserMessageId: "exact-source", explicitBatch: true } }];
+  const completion = { provider: "codex", threadId: "thread-1", turnId: "turn-2", answer: "Цитата 1", revision: 1 };
+  const final = {
+    provider: completion.provider, threadId: completion.threadId, turnId: completion.turnId,
+    itemId: "msg_native_final", role: "agent", phase: "final",
+    text: completion.answer, responseAnnotationReferences: references,
+  };
+  const overlay = (message) => ({ answer: message.text, messages: [message], liveFinalItemId: final.itemId });
+  const accept = (message, incoming = completion) => (
+    lifecycle.snapshotCompletionReplacement(overlay(message), incoming, { bindInitialRevision: true })
+  );
+  assert.equal(accept(final).references, references);
+  assert.equal(lifecycle.snapshotCompletionReplacement(overlay(final), completion), completion);
+  assert.deepEqual(accept(final, { ...completion, references: [] }).references, []);
+  assert.equal(accept(final, { ...completion, revision: 2 }).references, undefined);
+  assert.equal(accept({ ...final, terminalRevision: 1 }, { ...completion, revision: 2 }).references, undefined);
+  for (const unrelated of [
+    { provider: "claude" }, { threadId: "thread-foreign" }, { turnId: "turn-foreign" },
+    { text: "Different body" }, { phase: "commentary" }, { itemId: "msg_other" }, { kind: "subagent" },
+  ]) {
+    assert.equal(accept({ ...final, ...unrelated }).references, undefined);
+  }
+});
+
 test("terminal snapshot run cannot mask its own final answer", () => {
   const terminal = {
     provider: "codex",

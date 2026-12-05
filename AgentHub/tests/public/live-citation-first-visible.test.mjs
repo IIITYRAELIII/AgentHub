@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const turnId = "citation-handoff";
 const identity = { provider: "codex", threadId: "thread-a", streamId: "stream-a" };
@@ -120,3 +120,119 @@ for (const mode of ["missing source annotations", "omitted final phase and refs"
     } finally { await browser.close(); }
   });
 }
+
+test("the first body-only terminal revision keeps the displayed live citations", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5000);
+    const initial = snapshot();
+    initial.version = "handoff-live-final";
+    const itemId = "msg_native_final";
+    Object.assign(initial.tasks[0], { running: true, run: {
+      turnId, clientUserMessageId: users[0].clientUserMessageId, operationKind: "user-turn",
+      projectionState: "active", startedAt: new Date().toISOString(), userMessages: users,
+      response: answer, responsePhase: "final_answer", responseItemId: itemId,
+      responseFinalItemCompleted: true, responseAnnotationReferences: refs,
+    } });
+    const thinUsers = users.map(({ responseAnnotations, ...user }) => user);
+    const pending = structuredClone(initial);
+    pending.version = "handoff-pending";
+    delete pending.tasks[0].run.response;
+    delete pending.tasks[0].run.responseAnnotationReferences;
+    const errors = await openFixture(page, {
+      fixtureSnapshot: pending, fixtureHistory: pageOf("handoff-pending", thinUsers, false),
+    });
+    await page.evaluate(() => {
+      window.__handoffTrace = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__handoffTrace.push(...events));
+    });
+    const quotes = "button[data-response-citation-target] .msg-response-citation-quote";
+    const live = page.locator("[data-chat-live] " + quotes);
+    const history = page.locator("[data-chat-log] " + quotes);
+    const paints = () => page.evaluate(async () => {
+      await window.AgentHubCommandTrace.flush();
+      return window.__handoffTrace.filter(event => event.commandId === "packet-a"
+        && event.metadata?.action === "terminal-citation-paint" && event.outcome === "succeeded")
+        .map(event => [event.metadata.source, event.metadata.citationCount]);
+    });
+    const waitForPaint = async (source, count, expectedTotal) => {
+      for (let frame = 0; frame < 24; frame++) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        const observed = await paints();
+        if (observed.length < expectedTotal) continue;
+        assert.deepEqual(observed.at(-1), [source, count]);
+        return;
+      }
+      assert.fail(`missing citation paint ${source}/${count} at ${expectedTotal}: ${JSON.stringify(await paints())}`);
+    };
+    await applyFixtureSnapshot(page, initial);
+    await live.first().waitFor();
+    assert.deepEqual(await live.allTextContents(), expected);
+    await waitForPaint("live-final", 3, 1);
+
+    const cleared = structuredClone(initial);
+    cleared.version = "handoff-live-clear";
+    cleared.tasks[0].run.responseAnnotationReferences = [];
+    await applyFixtureSnapshot(page, cleared);
+    await live.first().waitFor({ state: "detached" });
+    await waitForPaint("live-final", 0, 2);
+    const omitted = structuredClone(cleared);
+    omitted.version = "handoff-live-omit-after-clear";
+    delete omitted.tasks[0].run.responseAnnotationReferences;
+    await applyFixtureSnapshot(page, omitted);
+    await waitForPaint("live-final", 0, 3);
+    await applyFixtureSnapshot(page, { ...initial, version: "handoff-live-restored" });
+    await live.first().waitFor();
+    await waitForPaint("live-final", 3, 4);
+
+    const terminal = structuredClone(initial);
+    terminal.version = "handoff-compact-terminal";
+    delete terminal.tasks[0].run;
+    Object.assign(terminal.tasks[0], {
+      running: false, lastAnswer: "", lastAnswerTurnId: "earlier-turn", lastAnswerRevision: 1,
+    });
+    await applyFixtureSnapshot(page, terminal);
+    await page.locator("[data-chat-live]").waitFor({ state: "hidden" });
+    await history.first().waitFor();
+    const promoted = await history.allTextContents();
+    assert.deepEqual(promoted, expected, "the promoted final has the live source packets");
+    await waitForPaint("snapshot-final", 3, 5);
+
+    const exact = structuredClone(terminal);
+    exact.version = "handoff-first-revision";
+    Object.assign(exact.tasks[0], {
+      lastAnswer: answer, lastAnswerTurnId: turnId,
+      latestFinal: { provider: identity.provider, threadId: identity.threadId, turnId, revision: 1 },
+    });
+    await applyFixtureSnapshot(page, exact);
+    await page.locator("[data-chat-log] [data-message-id$=':snapshot-final']").getByText(headline).waitFor();
+    assert.deepEqual(await history.allTextContents(), expected, "the first revision keeps the exact packets");
+    await waitForPaint("snapshot-final", 3, 6);
+    await applyFixtureSnapshot(page, { ...exact, version: "handoff-repeat" });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await paints(), [
+      ["live-final", 3], ["live-final", 0], ["live-final", 0], ["live-final", 3],
+      ["snapshot-final", 3], ["snapshot-final", 3],
+    ]);
+    const receipts = await page.evaluate(() => window.__handoffTrace.filter(event => event.commandId === "packet-a"
+      && event.metadata?.action === "terminal-citation-received").map(event => event.metadata.citationReferenceCount));
+    assert.deepEqual(receipts, [3, 0, undefined, 3, undefined, undefined]);
+
+    const read = async (version, messages) => {
+      const sentinel = { role: "user", itemId: "read-sentinel", clientUserMessageId: "read-sentinel",
+        turnUserSlot: "steer", text: version };
+      await page.evaluate(value => { window.__agentHubFixture.history = value; },
+        pageOf(version, [...messages.slice(0, -1), sentinel, messages.at(-1)], true));
+      await page.locator("[data-stream-task-id='stream-b']").first().click();
+      await page.locator("[data-stream-task-id='stream-a']").first().click();
+      await page.locator("[data-chat-log]").getByText(version, { exact: true }).waitFor({ state: "attached" });
+      return history.allTextContents();
+    };
+    const thin = await read("Handoff first thin page", [...thinUsers, finalMessage]);
+    const complete = await read("Handoff complete page", [...users, finalMessage]);
+    assert.deepEqual(complete, expected);
+    assert.deepEqual(thin, expected, "canonical history must keep verified packets from the promoted final");
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
