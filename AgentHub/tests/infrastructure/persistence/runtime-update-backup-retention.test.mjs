@@ -71,6 +71,36 @@ async function fixture(t, { states = [], copies = 6 } = {}) {
   return { base, root, data, store, backups, make, composition, count };
 }
 
+test("backup manifest preserves exact payload spelling and rejects aliased retention entries", async t => {
+  const f = await fixture(t, { copies: 1 });
+  const original = f.store.getReadonly("update-0");
+  const snapshot = original.metadata.packageBackup;
+  const file = { ...snapshot.files[0], path: "nested/File" };
+  const other = { ...file, path: "nested/other" };
+  const { owner } = await f.make();
+  const readPage = f.store.listPackageBackupOriginsReadonly.bind(f.store);
+  let backup;
+  f.store.listPackageBackupOriginsReadonly = options => {
+    const page = readPage(options);
+    for (const row of page.items) row.metadata.packageBackup = backup;
+    return page;
+  };
+  const check = async (files, retentionFiles, expected) => {
+    backup = { ...snapshot, files, retentionFiles };
+    await owner.list({ after: "", limit: 1 });
+    assert.equal(owner.status().knownBackups, expected);
+    assert.equal(owner.status().unverified, 1 - expected);
+  };
+  await check([file, other], [other, file], 1);
+  await check([file], undefined, 1);
+  await check([file], [file, { ...file }], 0);
+  await check([file], [{ ...file, bytes: file.bytes + 1 }], 0);
+  await check([file], [{ ...file, path: "nested/../nested/File" }], 0);
+  const alias = { ...file, path: "NESTED\\file" };
+  await check([file], [alias], 0);
+  await check([file, alias], [file, alias], process.platform === "win32" ? 0 : 1);
+});
+
 test("backup inventory lets a foreground callback run between indexed pages", async (t) => {
   const f = await fixture(t);
   const events = [];
@@ -82,7 +112,7 @@ test("backup inventory lets a foreground callback run between indexed pages", as
       return page;
     },
     listInstallerStorageEvidenceReadonly: f.store.listInstallerStorageEvidenceReadonly.bind(f.store),
-    latestStorageArtifactReadonly: f.store.latestStorageArtifactReadonly.bind(f.store),
+    isLatestUpdateBackupRetiredReadonly: f.store.isLatestUpdateBackupRetiredReadonly.bind(f.store),
   };
   const { owner } = await f.make({ store });
   const page = await owner.list({ limit: 8 });

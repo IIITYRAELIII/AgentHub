@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createReadStream } from "node:fs";
+import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { Readable } from "node:stream";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, utimes, stat, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createJournalBackfillComposition } from "../../src/composition/journal-backfill-composition.mjs";
@@ -133,4 +135,82 @@ test("background image usage scan yields per chunk and aborts without retrying",
     await assert.rejects(pending, { name: "AbortError" });
     assert.equal(opened, 1);
   } finally { clearImmediate(cancel); }
+});
+
+test("incomplete image migration reuses only completed empty scans after reopening SQLite", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "image-backfill-progress-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = dir;
+  t.after(() => { if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome; });
+  const file = path.join(dir, "first.jsonl");
+  const threadId = "session-one", turnId = "turn-one";
+  const event = type => ({ type: "event_msg", payload: { type, turn_id: turnId } });
+  const image = event("item_completed");
+  image.payload.item = { type: "Extension", kind: "image_gen.generation", id: "img",
+    status: "completed", failure: null, savedPath: path.join(dir, "img.png") };
+  const body = item => [event("task_started"), item, event("task_complete")].map(JSON.stringify).join("\n") + "\n";
+  const empty = body(event("unused")).padEnd(4096, "\n");
+  await writeFile(file, empty);
+  const frozenTime = Date.now() + 60_000;
+  t.mock.method(Date, "now", () => frozenTime);
+  const traces = [], projected = [];
+  async function restart() {
+    const db = new JournalDatabase(path.join(dir, "journal.sqlite"));
+    try {
+      const service = createJournalBackfillComposition({
+        projects: [{ path: dir }], projectionProjectRoots: [dir], logger: { warn() {}, log() {}, error() {} },
+        commandTrace: { measureBestEffort: async ({ stage, metadata }, fn) => {
+          const result = await fn();
+          if (stage === "pricing-image-rollout-read") traces.push({ ...metadata });
+          return result;
+        } },
+        workLogUsageStore: {
+          missingPricingTurns: async () => [], synchronizePricingMetadataAndProject: async () => {},
+          imageBackfillVersion: () => db.imageBackfillVersion(),
+          imageBackfillEmptySources: () => db.imageBackfillEmptySources(),
+          saveImageBackfillEmptySources: keys => db.saveImageBackfillEmptySources(keys),
+          missingImageGenerationEstimateTurns: async () => [{ threadId, turnId }, { threadId: "missing", turnId }],
+          synchronizeUsageEstimatesAndProject: async ({ items }) => projected.push(items),
+          project: () => assert.fail("unavailable rollout must keep the global migration pending"),
+        },
+      });
+      await service.backfill([{ id: threadId, path: file }], { propagateErrors: true });
+      return await db.imageBackfillEmptySources();
+    } finally { db.close(); }
+  }
+  const firstKeys = await restart();
+  assert.equal(firstKeys.length, 1);
+  assert.deepEqual(await restart(), firstKeys);
+  assert.equal(traces[0].readBytes, Buffer.byteLength(empty));
+  assert.deepEqual([traces[1].reusedEmptySource, traces[1].readBytes], [true, 0]);
+  const prior = await stat(file);
+  const replacement = path.join(dir, "new.jsonl");
+  await writeFile(replacement, body(image).padEnd(4096, "\n"));
+  await utimes(replacement, prior.atime, prior.mtime);
+  await rename(replacement, file);
+  assert.deepEqual(await restart(), []);
+  assert.equal(traces[2].reusedEmptySource, false);
+  assert.equal(projected.at(-1)[0].imageGenerationCount, 1);
+  await writeFile(file, empty + '{"type":');
+  assert.deepEqual(await restart(), []);
+  assert.deepEqual(await restart(), []);
+  assert.equal(traces.at(-1).reusedEmptySource, false);
+});
+
+test("early pricing metadata match closes the actual file and reports read-ahead", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "pricing-close-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "pricing.jsonl");
+  const record = JSON.stringify({ type: "turn_context", payload: { turn_id: "t", model: "test" } });
+  await writeFile(file, record + "\n" + "{}\n".repeat(100_000));
+  let input, readBytes;
+  const result = await scanCodexTurnPricingMetadata(file, ["t"], {
+    createReadStreamImpl: (...args) => (input = createReadStream(...args)),
+    onReadBytes: count => { readBytes = count; },
+  });
+  assert.equal(result.get("t").model, "test");
+  assert.equal(input.closed, true);
+  assert.equal(input.bytesRead, readBytes);
+  assert.ok(readBytes > 0 && readBytes < (await stat(file)).size);
 });

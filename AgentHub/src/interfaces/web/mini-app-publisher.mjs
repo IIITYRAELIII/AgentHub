@@ -47,6 +47,8 @@ const MAX_CONTROL_RETRY_MS = 60_000;
 const DEFAULT_SNAPSHOT_REFRESH_MS = 2_000;
 const MAX_CONTROL_RESULT_BYTES = 1024 * 1024;
 const MAX_CONTROL_ERROR_CHARS = 4_096;
+const JOURNAL_RETRY_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
+const JOURNAL_RETRY_ARCHIVE_TTL_MS = 5 * 60_000;
 const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -153,6 +155,11 @@ export async function journalSyncPayload(journalDatabase) {
   return payload;
 }
 
+function journalRetryArchiveKey(payload) {
+  if (!payload?.version || !payload.updatedAt || !Number.isSafeInteger(payload.revision) || payload.revision < 0) return "";
+  return JSON.stringify([payload.version, payload.updatedAt, payload.revision]);
+}
+
 export class MiniAppPublisher {
   #journalDatabase;
   #ownsJournalDatabase;
@@ -200,6 +207,8 @@ export class MiniAppPublisher {
   #pending = false;
   #snapshotPending = false;
   #published = false;
+  #journalRetryArchive = null;
+  #journalRetryArchiveTimer = null;
   #closed = false;
   #backgroundBudget;
   #backgroundEnabled;
@@ -342,6 +351,24 @@ export class MiniAppPublisher {
     }, Math.max(1, next - Date.now()));
     this.#retryTimer.unref?.();
     return true;
+  }
+
+  #clearJournalRetryArchive() {
+    clearTimeout(this.#journalRetryArchiveTimer);
+    this.#journalRetryArchiveTimer = null;
+    this.#journalRetryArchive = null;
+  }
+
+  #rememberJournalRetryArchive(key, prepared) {
+    const compressedBytes = prepared.measurements.compressedBytes;
+    if (this.#closed || !key || journalRetryArchiveKey(prepared) !== key
+        || compressedBytes > JOURNAL_RETRY_ARCHIVE_MAX_BYTES) return;
+    const { syncId, chunks, version, updatedAt } = prepared;
+    this.#journalRetryArchive = { key, compressedBytes, payload: { syncId, chunks, version, updatedAt },
+      expiresAt: performance.now() + JOURNAL_RETRY_ARCHIVE_TTL_MS };
+    // Chunks are views of one gzip buffer. The timer never extends on reuse.
+    this.#journalRetryArchiveTimer = setTimeout(() => this.#clearJournalRetryArchive(), JOURNAL_RETRY_ARCHIVE_TTL_MS);
+    this.#journalRetryArchiveTimer.unref?.();
   }
 
   #journalTrace(phase, attempt) {
@@ -1006,12 +1033,23 @@ export class MiniAppPublisher {
     const version = String(index.version);
     const legacy = baseSyncId === null;
     const publicationCommandId = `journal-publication:${createHash("sha256").update(expectedIdentity).digest("hex")}`;
+    const archiveKey = journalRetryArchiveKey(index);
+    if (this.#journalPublication && this.#journalRetryArchive
+        && (this.#journalRetryArchive.key !== archiveKey || this.#journalRetryArchive.expiresAt <= performance.now())) {
+      this.#clearJournalRetryArchive();
+    }
     const pending = this.#pendingJournalUpload;
     if (pending?.baseSyncId === baseSyncId && pending.publicationCommandId === publicationCommandId
+      && (!this.#journalPublication || this.#journalRetryArchive?.payload.syncId === pending.upload.syncId)
       && pending.legacy === legacy && pending.upload.version === version
       && pending.upload.syncId === (legacy ? state.pendingLegacyJournal?.syncId : state.pendingJournal?.syncId)) {
-      return { upload: pending.upload, publicationCommandId, reuse: true };
+      const attempt = { commandId: publicationCommandId, id: randomUUID() };
+      this.#journalTrace("prepare", attempt)("skipped", { archiveReused: true, compressedBytes: pending.upload.bodyBytes });
+      return { upload: this.#journalRetryArchive
+        ? { ...pending.upload, chunks: this.#journalRetryArchive.payload.chunks } : pending.upload,
+        publicationCommandId, reuse: true, attempt };
     }
+    this.#clearJournalRetryArchive();
     this.#pendingJournalUpload = null;
     const background = { baseline: legacy ? null : state.baseline, legacy, baseSyncId,
       pendingIdentity: legacy ? state.pendingLegacyJournal?.identity
@@ -1034,7 +1072,15 @@ export class MiniAppPublisher {
       error.publicationAttempt = attempt;
       throw error;
     }
+    signal.throwIfAborted();
     this.#pendingJournalUpload = { baseSyncId, publicationCommandId, upload, legacy };
+    if (this.#journalPublication) {
+      this.#rememberJournalRetryArchive(archiveKey, { ...upload, updatedAt: upload.sourceUpdatedAt });
+      // The expiring archive owns the worker's gzip. Keep only the protocol
+      // metadata needed to resume it in the background publication state.
+      this.#pendingJournalUpload = this.#journalRetryArchive
+        ? { baseSyncId, publicationCommandId, upload: { ...upload, chunks: undefined }, legacy } : null;
+    }
     return { upload, publicationCommandId, reuse: false, attempt };
   }
 
@@ -1094,6 +1140,7 @@ export class MiniAppPublisher {
         && remote.version === state.pendingJournal.baseline.version) {
         state.baseline = state.pendingJournal.baseline;
         delete state.pendingJournal;
+        this.#clearJournalRetryArchive();
         this.#pendingJournalUpload = null;
         await this.#saveBackgroundState();
       }
@@ -1131,6 +1178,7 @@ export class MiniAppPublisher {
     } catch (error) {
       delivery("failed", { ...metrics, failureKind: error.name === "TimeoutError" ? "timeout"
         : error.name === "AbortError" ? "aborted" : error.code ?? "transport_failed" });
+      if (error.code === "background_upload_too_large") error.version = upload.version;
       error.publicationAttempt = attempt;
       throw error;
     }
@@ -1144,6 +1192,7 @@ export class MiniAppPublisher {
       delete state.pendingLegacyJournal;
     }
     delete state[pendingKey];
+    this.#clearJournalRetryArchive();
     this.#pendingJournalUpload = null;
     delete state.blockedJournalVersion;
     await this.#saveBackgroundState();
@@ -1170,6 +1219,7 @@ export class MiniAppPublisher {
       if (error.code === "background_upload_too_large") {
         const state = await this.#loadBackgroundState();
         state.blockedJournalVersion = error.version ?? this.#pendingJournalUpload?.upload.version;
+        this.#clearJournalRetryArchive();
         if (state.blockedJournalVersion) await this.#saveBackgroundState();
         this.#pendingJournalUpload = null;
       }
@@ -1380,6 +1430,7 @@ export class MiniAppPublisher {
   }
 
   #stopBackground() {
+    this.#clearJournalRetryArchive();
     this.#unsubscribeJournal?.();
     this.#unsubscribeJournal = null;
     clearTimeout(this.#debounceTimer);

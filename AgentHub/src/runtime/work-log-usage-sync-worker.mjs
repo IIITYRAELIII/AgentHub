@@ -6,15 +6,13 @@ import {
   normalizePersistedWorkLog,
   normalizeProjectRoot,
   projectWorkLogAccountUsage,
-  projectWorkLogUsage,
   sameProjectRoot,
   syncedUsageRecords,
   taskThreadId,
   WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
   workLogAccountUsageWindow,
 } from "../application/work-log-usage-projection.mjs";
-import { buildLazyJournalPayload } from "../application/journal-projection-data.mjs";
-import { incrementalJournalProjection, accountingRecord } from "../application/incremental-journal-projection.mjs";
+import { renderJournalAtRevision, accountingRecord, journalProjectionVersion } from "../application/incremental-journal-projection.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { JournalDatabase } from "../infrastructure/persistence/journal-database.mjs";
 import { AsyncSqliteMutationQueue } from "../infrastructure/persistence/async-sqlite-mutation-queue.mjs";
@@ -109,12 +107,23 @@ async function synchronizeTaskTitles(payload, measurements = {}, acquireMutation
     }));
     if (normalized.ledger.turns[key]) records.push({ ...record, taskTitle: title.taskTitle });
   };
-  for (const [key, title] of titles) {
-    if (previous?.titles.get(key)?.taskTitle === title.taskTitle) continue;
-    phases.titleMetadataPointReads += 1;
-    const rows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
-    phases.titleMetadataRows += rows.length;
-    for (const metadata of rows) await accountForMetadata(title, metadata);
+  const changedTitles = [...titles].filter(([key, title]) => previous?.titles.get(key)?.taskTitle !== title.taskTitle)
+    .map(([, title]) => title);
+  const batch = changedTitles.length > 1
+    ? await measure("metadataReadMs", () => journal.taskTitleMetadataForCatalog(changedTitles)) : null;
+  if (batch) {
+    phases.titleMetadataBatchReads = 1;
+    phases.titleMetadataRows += batch.length;
+    for (const metadata of batch) {
+      await accountForMetadata(titles.get(`${metadata.provider}\0${metadata.taskThreadId}`), metadata);
+    }
+  } else {
+    for (const title of changedTitles) {
+      phases.titleMetadataPointReads += 1;
+      const rows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
+      phases.titleMetadataRows += rows.length;
+      for (const metadata of rows) await accountForMetadata(title, metadata);
+    }
   }
   if (previous && previous.revision < expectedRevision) {
     phases.titleMetadataDeltaReads += 1;
@@ -166,14 +175,20 @@ async function projectJournal(payload, id) {
   const selectRecord = record => !roots.some(Boolean) || roots.some(root =>
     sameProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot), root));
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
-  let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({ scope, selectRecord, accountingProjector })));
+  // Render filters and workspace bindings change which days to publish. Only
+  // the default root changes how accountingRecord normalizes a retained row.
+  const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
+    selectRecord, accountingProjector, deferFullTurns: true };
+  let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput(inputOptions)));
+  if (input.full) phases.fullRenderReason = input.source?.incrementalVersion === 1 ? "scope" : "initial";
   let accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
   let imageVersionCurrent = payload.imageBackfillVersion == null
     || await journal.imageBackfillVersion() === payload.imageBackfillVersion;
   if (!input.full && (!accountingVersionCurrent || !imageVersionCurrent)) {
+    phases.fullRenderReason = accountingVersionCurrent ? "image-version" : "pricing-version";
     input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({
-      full: true, scope, selectRecord, accountingProjector,
+      ...inputOptions, full: true,
     })));
   }
   const previousSource = input.source;
@@ -216,11 +231,12 @@ async function projectJournal(payload, id) {
   // already known to fail the final CAS: avoid reading all usage facts and
   // rendering a journal which cannot be committed. The caller retains its
   // existing bounded retry; the consuming transaction still checks again.
-  if (await measure("revisionCheckMs", () => journal.currentRevision()) !== expectedRevision) {
+  const observedRevision = await measure("revisionCheckMs", () => journal.currentRevision());
+  if (observedRevision !== expectedRevision) {
     journalReuse = null;
     return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
       reason: "stale-journal-revision", renderSkipped: true,
-      revision: input.revision, expectedRevision, recordCount: 0,
+      revision: observedRevision, expectedRevision, recordCount: 0,
       accountingRecordsRead: input.accountingRecordsRead, factsSourceRead: false,
       accountingPointReads: input.accountingPointReads, accountingBulkRead: input.accountingBulkRead,
       factsReadMs: 0, renderMs: 0, ...phases,
@@ -237,12 +253,12 @@ async function projectJournal(payload, id) {
   if (!full && (!accountingVersionCurrent || !imageVersionCurrent
     || (previousSource.bindings ?? []).some(([key, value]) => bindings.has(key)
       && JSON.stringify(bindings.get(key)) !== JSON.stringify(value)))) {
+    if (!accountingVersionCurrent) phases.fullRenderReason = "pricing-version";
+    else if (!imageVersionCurrent) phases.fullRenderReason = "image-version";
+    else phases.fullRenderReason = "workspace-binding";
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
+    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
   }
-  const rateLimits = String(current?.html ?? "").match(
-    /<div\b[^>]*data-work-log-rate-limits\b[^>]*>[\s\S]*?<\/div>/iu,
-  )?.[0] ?? "";
   const factsIdentity = await measure("factsRevisionReadMs", () => store.projectionFactsIdentity());
   const accountCatalog = await measure("accountCatalogReadMs", () => journal.accountCatalog());
   const now = payload.now === undefined ? Date.now() : Number(payload.now);
@@ -292,12 +308,16 @@ async function projectJournal(payload, id) {
   }
   journalReuse = null;
   if (reuseEligible) {
+    phases.fullRenderReason = "reuse-fence";
     // A failed final snapshot can include a marker change after the callback
     // observation. Reconstruct fully, preserving the original revision CAS.
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
+    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
   }
-  const persisted = { version: 9, turns: input.turns };
+  // A cold accounting pass already has the bodies. A warm full rebuild only
+  // needs them after workspace resolution and its revision check have passed.
+  const persisted = { version: 9, turns: input.turns
+    ?? (await measure("fullTurnReadMs", () => journal.loadLedger())).turns };
   const normalized = await measure("normalizeMs", () => normalizePersistedWorkLog(persisted, {
     defaultProjectRoot: payload.defaultProjectRoot,
   }));
@@ -323,13 +343,20 @@ async function projectJournal(payload, id) {
     }
     return records;
   });
-  const lazyPayload = await measure("renderMs", () => full
-    ? buildLazyJournalPayload(projectWorkLogUsage(`# Глобальный журнал работ\n${rateLimits ? `${rateLimits}\n` : ""}`, turns, options))
-    : incrementalJournalProjection(current?.html ?? '', turns, accounting, input.dirtyDates, options));
-  // Include changed lazy bodies and the source revision, not only the compact
-  // index: an answer correction can leave every day heading unchanged.
-  const version = `sha256:${crypto.createHash("sha256")
-    .update(JSON.stringify([expectedRevision, lazyPayload]), "utf8").digest("hex")}`;
+  const rendered = await measure("renderMs", () => renderJournalAtRevision({
+    full, currentHtml: current?.html ?? "", turns, accounting, dirtyDates: input.dirtyDates,
+    options, expectedRevision, currentRevision: () => journal.currentRevision(),
+  }));
+  phases.renderedDayCount = rendered.renderedDayCount;
+  if (rendered.conflict) {
+    return { projected: false, conflict: true, projectionDeferred: true, projectionReused: false,
+      reason: "stale-journal-revision", revision: rendered.revision, expectedRevision,
+      recordCount: Object.keys(turns).length, projectionMode: full ? "full" : "days",
+      accountingRecordsRead: input.accountingRecordsRead, accountingPointReads: input.accountingPointReads,
+      accountingBulkRead: input.accountingBulkRead, factsSourceRead: factsSnapshot.sourceRead,
+      ...phases, durationMs: performance.now() - startedAt, workerThreadId: threadId };
+  }
+  const lazyPayload = rendered.payload;
   let result;
   const projectionSource = { revision: expectedRevision, projectRoots: roots,
     incrementalVersion: 1, scope, bindings: [...bindings], openDate: input.openDate };
@@ -340,6 +367,7 @@ async function projectJournal(payload, id) {
     && JSON.stringify(previousSource.projectRoots) === JSON.stringify(roots)) {
     result = { projected: false, reason: "unchanged", version: current.version, revision: expectedRevision };
   } else {
+    const version = journalProjectionVersion(expectedRevision, lazyPayload);
     result = await measure("commitMs", () => journalOperations.run(() => journal.replaceProjection(lazyPayload, {
       expectedRevision, version, projectionSource,
       incrementalSource: true,

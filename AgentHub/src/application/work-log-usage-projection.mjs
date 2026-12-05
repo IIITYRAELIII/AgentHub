@@ -2954,8 +2954,16 @@ function projectDaySection(
   ].join("\n");
 }
 
-export function projectWorkLogUsage(workLogText, turns = {}, {
+export function projectWorkLogUsage(workLogText, turns, options) {
+  const days = projectWorkLogUsageByDay(workLogText, turns, options);
+  let step = days.next();
+  while (!step.done) step = days.next();
+  return step.value;
+}
+
+export function* projectWorkLogUsageByDay(workLogText, turns = {}, {
   includeAccountPanel = true,
+  collectDay = null,
   preferredOpenDate = null,
   includeClaudeUsage = true,
   workspaceResolver = null,
@@ -3015,7 +3023,9 @@ export function projectWorkLogUsage(workLogText, turns = {}, {
       workspaceResolver,
       isBackgroundThread,
     );
-    projected.push(replacement);
+    if (collectDay) collectDay(replacement);
+    else projected.push(replacement);
+    yield index + 1;
   }
   return insertAccountUsagePanel(projected.join(""), accountPanel);
 }

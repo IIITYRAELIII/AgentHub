@@ -8,6 +8,8 @@ const BUSY_TIMEOUT_MS = 0;
 // node:sqlite versions including 24.15.0 truncate TEXT at NUL. The ledger
 // stores UTF-8 TEXT, so read the key's bytes without changing its storage or index.
 const COMMAND_RECORD_COLUMNS = "*, CAST(occupancy_key AS BLOB) AS occupancy_key_bytes";
+const RECEIPT_COLUMNS = `client_user_message_id, fingerprint, state, item_json,
+  receipt_json, result_json, accepted_at_ms, terminal_at_ms`;
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
 const TERMINAL_STATES_SQL = [...TERMINAL_STATES].map((state) => `'${state}'`).join(", ");
 const ACTIVE_STATES = ["accepted", "queued", "attention-required", "dispatching", "started", "unknown"];
@@ -1625,8 +1627,28 @@ export class MessageCommandLedgerStore {
   }
 
   projectReceipt(receipt) {
-    const record = this.get(receipt?.clientUserMessageId);
+    const row = this.#database.prepare(`
+      SELECT ${RECEIPT_COLUMNS} FROM message_commands WHERE client_user_message_id = ?
+    `).get(clientMessageId(receipt));
+    const record = recordFromRow(row);
     return record ? projectedReceipt(record) ?? receipt : receipt;
+  }
+
+  projectReceipts(receipts) {
+    if (!receipts.length) return [];
+    const positions = receipts.map((_, index) => `(${index}, ?)`).join(", ");
+    // Let SQLite match each bound ID exactly as get() does. Decoding the stored
+    // TEXT key in JS cannot round-trip every accepted JSON string.
+    const rows = this.#database.prepare(`
+      WITH requested(receipt_position, requested_id) AS (VALUES ${positions})
+      SELECT receipt_position, ${RECEIPT_COLUMNS} FROM requested
+      JOIN message_commands ON client_user_message_id = requested_id
+    `).all(...receipts.map(clientMessageId));
+    const result = receipts.slice();
+    for (const row of rows) {
+      result[row.receipt_position] = projectedReceipt(recordFromRow(row)) ?? receipts[row.receipt_position];
+    }
+    return result;
   }
 
   records() {

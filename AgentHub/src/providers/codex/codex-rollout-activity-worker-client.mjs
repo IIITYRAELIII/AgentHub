@@ -2,6 +2,21 @@ import { observeRuntimeWorkerMemory } from "../../application/runtime-worker-mem
 import { Worker } from "node:worker_threads";
 
 const workerUrl = new URL("./codex-rollout-activity-worker.mjs", import.meta.url);
+const plainStreamReads = new Map(["activity", "history", "admission", "subagentRecovery"].map(kind => [
+  kind, { replies: 0, failures: 0, streamBytes: 0 },
+]));
+
+export function codexRolloutReadDiagnostics() {
+  return Object.fromEntries([...plainStreamReads].map(([kind, totals]) => [kind, { ...totals }]));
+}
+
+const activityScans = new Map();
+const activityCallers = new Set(["catalog", "taskSnapshot", "terminalAttachment", "terminalAudit", "lifecycle"]);
+
+export function codexRolloutActivityScanDiagnostics() {
+  return Object.fromEntries([...activityScans].map(([key, totals]) => [key, { ...totals }]));
+}
+
 function createRolloutWorkerClient(admission = false) {
   const pending = new Map();
   let nextRequestId = 0;
@@ -33,6 +48,23 @@ function createRolloutWorkerClient(admission = false) {
     activeWorker.on("message", (message) => {
       const requestId = Number(message?.requestId);
       const timing = message?.timing;
+      const reads = plainStreamReads.get(message?.readMetrics?.kind);
+      if (reads) {
+        reads.replies++;
+        if (!message.ok) reads.failures++;
+        reads.streamBytes += message.readMetrics.streamBytes;
+        if (message.readMetrics.kind === "activity") {
+          const { caller, scan, forced, streamBytes } = message.readMetrics;
+          // A coalesced read belongs to the request that opened the worker stream.
+          const key = (activityCallers.has(caller) ? caller : "other") + "." + scan;
+          const totals = activityScans.get(key) ?? { replies: 0, failures: 0, forcedReplies: 0, streamBytes: 0 };
+          totals.replies++;
+          if (!message.ok) totals.failures++;
+          if (forced) totals.forcedReplies++;
+          totals.streamBytes += streamBytes;
+          activityScans.set(key, totals);
+        }
+      }
       if (Number.isFinite(timing?.finishedAt)) {
         timing.returnMs = Math.max(0, performance.timeOrigin + performance.now() - timing.finishedAt);
       }

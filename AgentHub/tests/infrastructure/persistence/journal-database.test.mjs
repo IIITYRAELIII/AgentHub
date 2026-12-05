@@ -12,6 +12,39 @@ import {
   replaceJournalProjectionFromMarkdown,
 } from "../../../src/application/journal-projection-service.mjs";
 
+test("full replacement prunes absent or invalid entries and only writes changed fragments", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-journal-prune-"));
+  const file = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(file);
+  t.after(async () => { journal.close(); await rm(root, { recursive: true, force: true }); });
+  const entry = id => ({ turnRef: id, workspaceId: "w", streamId: "s", provider: "codex",
+    threadId: "thread", turnId: id, date: "01.01.2026", html: id });
+  const payload = { html: "index", days: { kept: "d", removed: "old" }, turns: { kept: "t", removed: "old" },
+    entries: ["kept", "removed", "invalid"].map(entry) };
+  await journal.replaceProjection(payload);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("CREATE TABLE changes_seen (table_name TEXT, action TEXT)");
+    for (const table of ["journal_days", "journal_turns", "journal_turn_index"]) {
+      for (const action of ["insert", "update", "delete"]) {
+        db.exec(`CREATE TRIGGER count_${table}_${action} AFTER ${action} ON ${table}
+          BEGIN INSERT INTO changes_seen VALUES ('${table}', '${action}'); END`);
+      }
+    }
+    await journal.replaceProjection({ ...payload, days: { kept: "d" }, turns: { kept: "corrected" },
+      entries: [entry("kept"), { ...entry("invalid"), threadId: "" }] });
+    assert.deepEqual(db.prepare("SELECT turn_ref FROM journal_turn_index").all().map(r => r.turn_ref), ["kept"]);
+    assert.equal(await journal.fragment("turn", "kept"), "corrected");
+    assert.equal(await journal.fragment("day", "removed"), null);
+    assert.equal(await journal.fragment("turn", "removed"), null);
+    const counts = db.prepare("SELECT table_name, action, count(*) AS n FROM changes_seen GROUP BY 1, 2 ORDER BY 1, 2").all();
+    assert.deepEqual(counts.map(row => Object.values(row)), [
+      ["journal_days", "delete", 1], ["journal_turn_index", "delete", 2],
+      ["journal_turns", "delete", 1], ["journal_turns", "update", 1],
+    ]);
+  } finally { db.close(); }
+});
+
 function turn(id, text) {
   const reference = Buffer.from(JSON.stringify(["codex", "thread-1", id]), "utf8")
     .toString("base64url");
@@ -46,6 +79,102 @@ function accountPanel() {
     "<!-- work-log-account-panel:end -->",
   ].join("");
 }
+
+test("account catalog retains exact latest metadata across providers, ties and index changes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-accounts-"));
+  const file = path.join(root, "journal.sqlite");
+  const writer = new DatabaseSync(file);
+  const journal = new JournalDatabase(file, { readOnly: true });
+  try {
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE rate_limit_snapshots (
+        id INTEGER PRIMARY KEY, observed_ms INTEGER NOT NULL, provider TEXT NOT NULL,
+        account_key TEXT, account_label TEXT, account_type TEXT, account_plan TEXT
+      );
+      CREATE INDEX rate_limit_snapshots_observed_idx
+        ON rate_limit_snapshots (observed_ms, provider, account_key);
+      CREATE TABLE rate_limit_account_events (
+        observed_ms INTEGER PRIMARY KEY, account_key TEXT,
+        account_label TEXT, account_type TEXT, account_plan TEXT
+      ) WITHOUT ROWID;
+      INSERT INTO rate_limit_snapshots VALUES
+        (11, 40, 'codex', 'snapshot-tie', 'zeta', ' api-key ', ' api '),
+        (10, 40, 'claude', 'snapshot-tie', 'wrong tie', 'wrong', 'wrong'),
+        (14, 30, 'codex', 'snapshot-tie', 'wrong time', 'wrong', 'wrong'),
+        (1, 50, 'codex', 'shared', 'wrong provider', 'wrong', 'wrong'),
+        (3, 60, 'claude', 'shared', 'amber', 'oauth', 'max'),
+        (4, 30, 'codex', 'override', 'wrong source', 'wrong', 'wrong'),
+        (5, 65, 'claude', 'claude-only', 'amber', 'oauth', NULL),
+        (6, 90, 'codex', ' ', 'ignored', '', ''),
+        (7, 91, 'claude', '', 'ignored', '', ''),
+        (8, 92, 'claude', NULL, 'ignored', '', '');
+      INSERT INTO rate_limit_account_events VALUES
+        (20, 'override', 'wrong event time', 'wrong', 'wrong'),
+        (25, 'shared', 'wrong older event', 'wrong', 'wrong'),
+        (30, 'override', 'beta', 'manual', 'team'),
+        (70, ' event-only ', ' gamma ', NULL, NULL);
+    `);
+    // Ordering occurs on stored labels, before trimming the returned fields.
+    const expected = [
+      { key: "event-only", label: "gamma", type: "", planType: "" },
+      { key: "claude-only", label: "amber", type: "oauth", planType: "" },
+      { key: "shared", label: "amber", type: "oauth", planType: "max" },
+      { key: "override", label: "beta", type: "manual", planType: "team" },
+      { key: "snapshot-tie", label: "zeta", type: "api-key", planType: "api" },
+    ];
+    assert.deepEqual(await journal.accountCatalog(), expected);
+    writer.exec("DROP INDEX rate_limit_snapshots_observed_idx");
+    assert.deepEqual(await journal.accountCatalog(), expected);
+    writer.exec(`
+      INSERT INTO rate_limit_snapshots VALUES (15, 80, 'codex', 'override', 'beta', NULL, 'next');
+    `);
+    assert.deepEqual(await journal.accountCatalog(), expected.map((account) => account.key === "override"
+      ? { ...account, type: "", planType: "next" } : account));
+  } finally {
+    journal.close();
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("account catalog reads optional tables and pre-attribution snapshots without migrating", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-accounts-legacy-"));
+  const file = path.join(root, "journal.sqlite");
+  const writer = new DatabaseSync(file);
+  const journal = new JournalDatabase(file, { readOnly: true });
+  try {
+    assert.deepEqual(await journal.accountCatalog(), []);
+    writer.exec(`
+      CREATE TABLE rate_limit_snapshots (id INTEGER PRIMARY KEY, observed_ms INTEGER, provider TEXT);
+      INSERT INTO rate_limit_snapshots VALUES (1, 20, 'codex');
+      CREATE TABLE rate_limit_account_events (
+        observed_ms INTEGER PRIMARY KEY, account_key TEXT, account_label TEXT,
+        account_type TEXT, account_plan TEXT
+      ) WITHOUT ROWID;
+      INSERT INTO rate_limit_account_events VALUES (20, 'manual', 'Manual', '', 'team');
+    `);
+    assert.deepEqual(await journal.accountCatalog(), [
+      { key: "manual", label: "Manual", type: "", planType: "team" },
+    ]);
+    assert.deepEqual(writer.prepare("PRAGMA table_info(rate_limit_snapshots)").all().map(({ name }) => name), [
+      "id", "observed_ms", "provider",
+    ]);
+    writer.exec(`
+      DROP TABLE rate_limit_account_events;
+      ALTER TABLE rate_limit_snapshots ADD COLUMN account_key TEXT;
+      ALTER TABLE rate_limit_snapshots ADD COLUMN account_label TEXT;
+      UPDATE rate_limit_snapshots SET account_key = 'identified', account_label = 'Identified';
+    `);
+    assert.deepEqual(await journal.accountCatalog(), [
+      { key: "identified", label: "Identified", type: "", planType: "" },
+    ]);
+  } finally {
+    journal.close();
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("terminal readback keeps the exact projected row on legacy and upgraded journals", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "journal-readback-"));
@@ -903,6 +1032,37 @@ test("compatibility adapter detects same-size updates with the same timestamp", 
     assert.match(second.html, /BBBB/u);
   } finally {
     database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("image backfill progress survives a projection conflict and clears with the global version", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-image-progress-"));
+  const db = new JournalDatabase(path.join(root, "journal.sqlite"));
+  try {
+    const proof = "1".repeat(64);
+    const initial = await db.replaceProjection({ html: "initial" });
+    await db.saveImageBackfillEmptySources([proof]);
+    const options = { imageBackfillVersion: "complete", expectedRevision: initial.revision - 1 };
+    assert.equal((await db.replaceProjection({ html: "stale" }, options)).conflict, true);
+    assert.deepEqual(await db.imageBackfillEmptySources(), [proof]);
+    assert.equal(await db.imageBackfillVersion(), "");
+    const peer = new JournalDatabase(path.join(root, "journal.sqlite"));
+    let accepted;
+    try {
+      accepted = await peer.replaceProjection({ html: "latest" }, { ...options, expectedRevision: initial.revision });
+    } finally { peer.close(); }
+    assert.equal(accepted.projected, true);
+    assert.equal(await db.imageBackfillVersion(), "complete");
+    await db.saveImageBackfillEmptySources([proof], "");
+    assert.deepEqual(await db.imageBackfillEmptySources(), []);
+    // A newer migration may already have saved its own progress against this version.
+    const newer = "2".repeat(64);
+    await db.saveImageBackfillEmptySources([newer], "complete");
+    await db.saveImageBackfillEmptySources([], "");
+    assert.deepEqual(await db.imageBackfillEmptySources(), [newer]);
+  } finally {
+    db.close();
     await rm(root, { recursive: true, force: true });
   }
 });

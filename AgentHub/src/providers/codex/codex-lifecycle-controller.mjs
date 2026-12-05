@@ -1,5 +1,5 @@
 import { resolveAllowedNotificationCwd } from "../../infrastructure/telegram/notification-security.mjs";
-import { authorizeCodexLifecycle } from "./codex-lifecycle-authorizer.mjs";
+import { authorizeCodexLifecycle, supersededCodexStart } from "./codex-lifecycle-authorizer.mjs";
 import {
   normalizeTaskExecutionOwner,
   TASK_EXECUTION_OWNERS,
@@ -40,6 +40,7 @@ export class CodexLifecycleController {
       readThread: d.readCodexThread,
       readActivity: d.readCodexRolloutActivity,
       readUsage: d.readCodexTurnUsage,
+      hasCommittedTerminal: d.hasCommittedTerminal,
       findProject: d.findProject,
     });
   }
@@ -315,6 +316,9 @@ export class CodexLifecycleController {
   }
 
   async handle(request) {
+    if (request.command === "turn-start" && request[supersededCodexStart]) {
+      return "Ignored Codex turn start because the turn is already terminal.";
+    }
     if (request.command === "turn-start") return this.#handleStart(request);
     if (request.command === "turn-complete") return this.#handleComplete(request);
     throw new Error(`Unsupported Codex lifecycle command: ${request.command}`);

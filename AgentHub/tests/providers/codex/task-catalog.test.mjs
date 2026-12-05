@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { appendFileSync, closeSync, openSync, utimesSync, writeSync } from "node:fs";
+import { appendFile, mkdtemp, rename, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,6 +13,7 @@ import {
   parseCodexRolloutActivity,
   parseCodexRolloutRunning,
   readCodexRolloutActivity,
+  readCodexRolloutActivityOnCurrentThread,
   readCodexRolloutRunning,
   selectCodexTurn,
   selectExactActiveCodexTurnId,
@@ -1096,6 +1098,171 @@ test("concurrent rollout activity reads share one in-flight operation", async ()
 
   assert.equal(first, second);
   assert.deepEqual((await first).activeTurnIds, ["shared"]);
+});
+
+test("an exact task snapshot reads the large rollout tail and leaves full image recovery intact", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-snapshot-images-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const image = JSON.stringify({ type: "event_msg", payload: {
+    type: "image_generation_end", turn_id: "old", saved_path: "C:/generated/old.png",
+  } });
+  const event = (type, turn_id) => JSON.stringify({
+    type: "event_msg", timestamp: new Date().toISOString(), payload: { type, turn_id },
+  }) + "\n";
+  await writeFile(file, JSON.stringify({ type: "session_meta", payload: { id: "scope" } })
+    + "\n" + image + "\n" + JSON.stringify({ type: "response_item", payload: {
+      type: "custom_tool_call", name: "imagegen", call_id: "pending-old", turn_id: "old",
+    } }) + "\n" + event("task_complete", "old"));
+  await truncate(file, 257 * 1024 * 1024);
+  const tail = event("task_started", "live");
+  await appendFile(file, "\n" + tail + " ".repeat(511 - Buffer.byteLength(tail)) + "\n");
+  const options = { freshnessMs: Infinity, tailBytes: 512,
+    maximumLineBytes: 65536, exactTerminalTurnId: "live", pinCache: true };
+  async function snapshot(extra = {}) {
+    const metrics = { kind: "activity", streamBytes: 0 };
+    const result = await readCodexRolloutActivityOnCurrentThread(file,
+      { ...options, includeHistoricalImages: false, ...extra }, metrics);
+    assert.ok(metrics.streamBytes <= options.tailBytes + 1, `read ${metrics.streamBytes} bytes`);
+    return result;
+  }
+  assert.deepEqual((await snapshot()).activeTurnIds, ["live"]);
+  assert.deepEqual((await snapshot()).activeTurnIds, ["live"]);
+  await appendFile(file, '{"type":"inert"}\n');
+  assert.equal((await snapshot({ exactTerminalTurnId: "old" })).terminalStatusesByTurnId.old, undefined);
+  await appendFile(file, event("task_complete", "live"));
+  assert.equal((await snapshot()).terminalStatusesByTurnId.live, "completed");
+  const [light, rich] = await Promise.all([
+    readCodexRolloutActivity(file, { ...options, includeHistoricalImages: false }),
+    readCodexRolloutActivity(file, options),
+  ]);
+  assert.equal(light.terminalStatusesByTurnId.live, rich.terminalStatusesByTurnId.live);
+  assert.deepEqual(rich.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/old.png" }]);
+  // The first rich read in this isolate occurs after the terminal left the tail.
+  const appendedImage = JSON.stringify({ type: "event_msg", payload: {
+    type: "image_generation_end", call_id: "pending-old", saved_path: "C:/generated/new.png",
+  } }) + "\n";
+  const afterTerminal = '{"type":"inert"}\n';
+  for (const addition of [appendedImage, " ".repeat(4096) + "\n", afterTerminal]) {
+    // Advance the deferred cursor even after the old image and terminal leave the tail.
+    await appendFile(file, addition);
+    const metrics = { kind: "activity", streamBytes: 0 };
+    const narrow = await readCodexRolloutActivityOnCurrentThread(file, { ...options, includeHistoricalImages: false }, metrics);
+    assert.equal(narrow.terminalStatusesByTurnId.live, "completed");
+    assert.equal(metrics.streamBytes, Buffer.byteLength(addition));
+  }
+  // Grow the file while the first full read restores the old images. The
+  // completed event is outside the current tail and the new start is at EOF.
+  let grew = false;
+  const metrics = { kind: "activity", streamBytes: 0, set scan(_mode) {
+    if (grew) return;
+    grew = true;
+    appendFileSync(file, event("task_started", "next"));
+  } };
+  const direct = await readCodexRolloutActivityOnCurrentThread(file, options, metrics);
+  assert.equal(grew, true);
+  assert.deepEqual(direct.activeTurnIds, ["next"]);
+  assert.equal(direct.terminalStatusesByTurnId.live, "completed");
+  assert.deepEqual(direct.generatedImageSources.old, [...rich.generatedImageSources.old,
+    { type: "generated-path", value: "C:/generated/new.png" }]);
+  assert.ok(metrics.streamBytes < 258 * 1024 * 1024, `read ${metrics.streamBytes} bytes`);
+  const repeated = { kind: "activity", streamBytes: 0 };
+  const cached = await readCodexRolloutActivityOnCurrentThread(file, options, repeated);
+  assert.equal(cached.terminalStatusesByTurnId.live, "completed");
+  assert.deepEqual(cached.activeTurnIds, direct.activeTurnIds);
+  assert.deepEqual(cached.generatedImageSources, direct.generatedImageSources);
+  assert.equal(repeated.streamBytes, 0);
+});
+
+test("catalog activity reads only the tail and a later rich reader recovers older images", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-catalog-images-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  await writeFile(file, JSON.stringify({ type: "event_msg", payload: {
+    type: "image_generation_end", turn_id: "old", saved_path: "C:/generated/old.png",
+  } }) + "\n");
+  await truncate(file, 257 * 1024 * 1024);
+  await appendFile(file, "\n" + JSON.stringify({ type: "event_msg", timestamp: new Date().toISOString(),
+    payload: { type: "task_started", turn_id: "live" } }) + "\n");
+  const options = { freshnessMs: Infinity, tailBytes: 512 };
+  const metrics = { kind: "activity", streamBytes: 0 };
+  const catalog = await readCodexRolloutActivityOnCurrentThread(file,
+    { ...options, readCaller: "catalog", includeHistoricalImages: false }, metrics);
+  assert.equal(metrics.streamBytes, 513);
+  assert.deepEqual(catalog.activeTurnIds, ["live"]);
+  const rich = await readCodexRolloutActivityOnCurrentThread(file, options);
+  assert.deepEqual(rich.activeTurnIds, catalog.activeTurnIds);
+  assert.deepEqual(rich.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/old.png" }]);
+});
+
+
+async function checkRewriteDuringImageRecovery(t, { grow = false, afterRead = false, continuous = false } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-rewrite-images-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "rollout.jsonl");
+  const imageOffset = 512 * 1024;
+  const terminalOffset = 257 * 1024 * 1024;
+  const row = (payload) => JSON.stringify({ type: "event_msg", payload }).padEnd(160) + "\n";
+  const image = name => row({ type: "image_generation_end", turn_id: "old", saved_path: `C:/generated/${name}.png` });
+  const terminal = type => row({ type, turn_id: "live" });
+  await writeFile(file, JSON.stringify({ type: "session_meta", payload: { id: "rewrite" } }) + "\n");
+  await truncate(file, imageOffset - 1);
+  await appendFile(file, "\n" + image("old"));
+  await truncate(file, terminalOffset - 1);
+  await appendFile(file, "\n" + terminal("task_complete") + " ".repeat(300) + "\n");
+  const options = { freshnessMs: Infinity, tailBytes: 512, exactTerminalTurnId: "live" };
+  const first = await readCodexRolloutActivityOnCurrentThread(file, { ...options, includeHistoricalImages: false });
+  assert.equal(first.terminalStatusesByTurnId.live, "completed");
+  let rewritten = false;
+  function rewrite() {
+    if (rewritten && !continuous) return;
+    rewritten = true;
+    const handle = openSync(file, "r+");
+    try {
+      writeSync(handle, image("new"), imageOffset, "utf8");
+      writeSync(handle, terminal("turn_aborted"), terminalOffset, "utf8");
+    } finally {
+      closeSync(handle);
+    }
+    if (grow) appendFileSync(file, " ".repeat(4096) + "\n");
+    const modified = new Date(Date.now() + 10000);
+    utimesSync(file, modified, modified);
+  }
+  let bytes = 0;
+  const metrics = { kind: "activity",
+    set scan(_mode) { if (!afterRead) rewrite(); },
+    get streamBytes() { return bytes; },
+    set streamBytes(value) { bytes = value; if (afterRead) rewrite(); },
+  };
+  let full = await readCodexRolloutActivityOnCurrentThread(file, options, metrics);
+  assert.equal(rewritten, true);
+  if (continuous) {
+    assert.equal(full.sourceUnavailable, true);
+    assert.deepEqual(full.generatedImageSources, {});
+    full = await readCodexRolloutActivityOnCurrentThread(file, options);
+    assert.ok(!full.sourceUnavailable);
+  }
+  assert.equal(full.terminalStatusesByTurnId.live, "aborted");
+  assert.deepEqual(full.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/new.png" }]);
+  const cached = await readCodexRolloutActivityOnCurrentThread(file, options);
+  assert.equal(cached.terminalStatusesByTurnId.live, "aborted");
+  assert.deepEqual(cached.generatedImageSources, full.generatedImageSources);
+}
+
+test("a full read restarts from the visible version after a same-size rewrite during image recovery", (t) => {
+  return checkRewriteDuringImageRecovery(t);
+});
+
+test("a rewrite followed by growth during image recovery projects the rewritten lifecycle", (t) => {
+  return checkRewriteDuringImageRecovery(t, { grow: true });
+});
+
+test("a rewrite behind the image replay cursor replaces cached lifecycle and image sources", (t) => {
+  return checkRewriteDuringImageRecovery(t, { grow: true, afterRead: true });
+});
+
+test("repeated writes during image recovery leave a retryable snapshot until the file settles", (t) => {
+  return checkRewriteDuringImageRecovery(t, { grow: true, afterRead: true, continuous: true });
 });
 
 test("terminal rollout tail recovery and reparse retain the same generated image", async () => {

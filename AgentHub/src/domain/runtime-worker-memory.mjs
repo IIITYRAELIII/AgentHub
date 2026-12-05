@@ -38,11 +38,20 @@ export function createRuntimeWorkerMemoryObserver({ clock = Date.now } = {}) {
   function sample(joinPending = true) {
     const pending = [];
     for (const pool of pools.values()) for (const [sequence, record] of pool.records) {
+      const worker = record.ref.deref();
+      if (record.cpuPending) {
+        if (joinPending) pending.push(record.cpuPending);
+      } else if (typeof worker?.cpuUsage === "function") {
+        record.cpuPending = Promise.resolve().then(() => worker.cpuUsage()).then(({ user, system }) => {
+          record.cpu = Number.isSafeInteger(user) && user >= 0 && Number.isSafeInteger(system) && system >= 0
+            ? { cpuUserUs: user, cpuSystemUs: system, cpuSampleAtMs: clock() } : null;
+        }).catch(() => { record.cpu = null; }).finally(() => { record.cpuPending = null; });
+        pending.push(record.cpuPending);
+      }
       if (record.pending) {
         if (joinPending) pending.push(record.pending);
         continue;
       }
-      const worker = record.ref.deref();
       if (!worker || typeof worker.getHeapStatistics !== "function") {
         record.state = "unavailable";
         record.sample = null;
@@ -91,7 +100,7 @@ export function createRuntimeWorkerMemoryObserver({ clock = Date.now } = {}) {
         oldestSampleAtMs: samples.length ? Math.min(...samples.map(value => value.completedAtMs)) : null,
         newestSampleAtMs: samples.length ? Math.max(...samples.map(value => value.completedAtMs)) : null,
         workers: records.map(record => ({ threadId: Number.isSafeInteger(record.threadId) ? record.threadId : null,
-          generation: record.generation, state: record.state, ...(record.sample ?? {}) })),
+          generation: record.generation, state: record.state, ...record.sample, ...record.cpu })),
       };
     }
     return result;

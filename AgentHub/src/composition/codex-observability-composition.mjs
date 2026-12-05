@@ -151,7 +151,9 @@ export function createCodexObservabilityComposition({
 
   const resolveTerminalAttachments = createCodexTerminalAttachmentResolver({
     knownRolloutPath,
-    readRolloutActivity: readCodexRolloutActivity,
+    readRolloutActivity: (rolloutPath, options) => readCodexRolloutActivity(rolloutPath, {
+      ...options, readCaller: "terminalAttachment",
+    }),
     readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
     importAttachments: importCodexAssistantAttachments,
   });
@@ -195,7 +197,7 @@ export function createCodexObservabilityComposition({
     operationStore,
     accountingThread: accountingPorts.accountingThread,
     subagentParentTurnId: accountingPorts.subagentParentTurnId,
-    readTurnUsage: readCodexTurnUsage,
+    readTurnUsage: (file, turnId) => readCodexTurnUsage(file, turnId, { readCaller: "reconciliation" }),
     taskGitDiff,
     dataDir: config.dataDir,
     changedFilesForRun,
@@ -226,7 +228,9 @@ export function createCodexObservabilityComposition({
       includeTurns: true,
     }),
     isTurnActive: async (thread, turnId) => {
-      const activity = await readCodexRolloutActivity(thread?.path);
+      const activity = await readCodexRolloutActivity(thread?.path, {
+        includeHistoricalImages: false, readCaller: "terminalAudit",
+      });
       return activity.activeTurnIds.includes(String(turnId));
     },
     onTurnStarted: rememberAuditedTurnStart,

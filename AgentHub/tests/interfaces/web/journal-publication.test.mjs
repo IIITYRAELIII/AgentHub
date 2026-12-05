@@ -83,10 +83,58 @@ test("file-backed publisher never hydrates full journal in the main-thread adapt
   assert.equal(requests[0].headers["X-Agent-Hub-Sync-Id"], requests[1].headers["X-Agent-Hub-Sync-Id"]);
   assert.deepEqual(JSON.parse(gunzipSync(requests[1].body)), expected);
   const complete = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "succeeded");
-  assert.equal(complete.length, 1, "retry reuses the already prepared bytes");
+  const reused = traces.filter((span) => span.stage === "journal-publication-prepare" && span.outcome === "skipped");
+  assert.equal(complete.length, 1);
+  assert.equal(reused.length, 1);
+  assert.equal(complete[0].commandId, reused[0].commandId);
+  assert.notEqual(complete[0].metadata.publicationAttemptId, reused[0].metadata.publicationAttemptId);
+  assert.equal(reused[0].metadata.archiveReused, true);
+  assert.equal(Object.hasOwn(reused[0].metadata, "encodedInputBytes"), false);
   assert.ok(complete.every((span) => span.metadata.workerThreadId > 0));
   assert.equal(JSON.stringify(traces).includes("Private final"), false);
 });
+
+for (const legacy of [false, true]) {
+  for (const changeRevision of [false, true]) {
+    test(`HTTP 413 persists the attempted journal version (legacy=${legacy}, revision change=${changeRevision})`, async t => {
+      const { root, file, journal, secretFile, cleanup } = await fixture(t);
+      const initial = await journal.metadata();
+      const writer = new JournalDatabase(file);
+      cleanup.push(() => writer.close());
+      let uploads = 0, statusReads = 0;
+      const options = {
+        backgroundSyncEnabled: true, retrySeconds: 0, journalDatabase: journal, journalDatabaseFile: file,
+        dataDirectory: root, publicUrl: "https://hub.example.test", syncSecretFile: secretFile,
+        fetchImpl: async (url, request) => {
+          if (url.endsWith("/api/sync/status")) {
+            if (++statusReads === 1 && changeRevision) {
+              await writer.upsertRecords([{ provider: "codex", threadId: "test", taskThreadId: "test",
+                turnId: "after-index", completedAt: "2026-10-23T12:00:00Z", body: "ledger", status: "completed" }]);
+              const next = await writer.metadata();
+              assert.equal(next.version, initial.version);
+              assert.equal(next.updatedAt, initial.updatedAt);
+            }
+            return legacy ? new Response(null, { status: 404 })
+              : Response.json({ protocol: "agent-hub-background-sync-v1", currentSyncId: "", deltaReady: false });
+          }
+          uploads++;
+          const sent = JSON.parse(gunzipSync(Buffer.from(request.body)));
+          assert.equal(sent.revision, initial.revision + Number(changeRevision));
+          return new Response(null, { status: 413 });
+        },
+      };
+      const publisher = new MiniAppPublisher(options);
+      try {
+        await assert.rejects(publisher.sync(), { code: "background_upload_too_large" });
+        assert.equal(await publisher.sync(), false);
+      } finally { await publisher.close(); }
+      const reopened = new MiniAppPublisher(options);
+      cleanup.push(() => reopened.close());
+      assert.equal(await reopened.sync(), false);
+      assert.equal(uploads, 1);
+    });
+  }
+}
 
 test("publisher shutdown drains an active worker preparation without late publication", async (t) => {
   const { root, file, journal, secretFile, cleanup } = await fixture(t);

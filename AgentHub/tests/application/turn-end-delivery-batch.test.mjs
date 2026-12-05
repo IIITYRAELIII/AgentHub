@@ -198,6 +198,41 @@ test("terminal usage read and worker timings retain the original command ID", as
   } finally { await trace.store.close(); }
 });
 
+test("terminal projection retries a changed measurement mask and acknowledges the exact persisted fact", async (t) => {
+  const state = await completionRecoveryFixture(t);
+  const { commits, runJournal } = state.openOwner();
+  const trace = createCommandTraceComposition({ dataDir: state.root });
+  try {
+    await trace.initialize();
+    state.service.commandTrace = trace.service;
+    const completion = { ...historicalCompletion, projectRoot: state.root,
+      clientUserMessageId: "measured-terminal", usage: { inputTokens: 23, outputTokens: 0,
+        measuredTokenFields: "inputTokens,outputTokens" } };
+    const committed = await commits.commit(completion);
+    const ensure = (...args) => runJournal.ensureTurnUsageFact(...args);
+    state.service.ensureTurnUsageFact = async (...args) => {
+      const result = await ensure(...args);
+      const db = new DatabaseSync(path.join(state.root, "journal.sqlite"));
+      try {
+        assert.equal(db.prepare("UPDATE usage_sync_events SET measured_token_fields = 'inputTokens'").run().changes, 1);
+      } finally { db.close(); }
+      return result;
+    };
+    await assert.rejects(state.service.deliverOutbox(committed.outbox), /readback is incomplete/u);
+    const pending = await commits.pendingProjections();
+    assert.equal(pending.length, 1);
+    state.service.ensureTurnUsageFact = ensure;
+    assert.equal((await state.service.deliverOutbox(pending[0])).projection, true);
+    const checked = await runJournal.turnProjectionStatus(completion);
+    assert.equal(checked.usageFact.usage.measuredTokenFields, "inputTokens,outputTokens");
+    assert.equal(checked.current, true);
+    assert.deepEqual(await commits.pendingProjections(), []);
+    const spans = await trace.service.readCommandTimeline(completion.clientUserMessageId);
+    assert.ok(spans.some(span => span.stage === "terminal-outbox-retry" && span.metadata.usageFactMatches === false));
+    assert.equal(spans.filter(span => span.stage === "terminal-outbox-ack" && span.outcome === "succeeded").length, 1);
+  } finally { await trace.store.close(); }
+});
+
 test("Codex releases after durable final and resumes attachment discovery after reopening", async (t) => {
   const state = await fixture(t, 1);
   const known = { id: "codex-generated-early", name: "early.png" };

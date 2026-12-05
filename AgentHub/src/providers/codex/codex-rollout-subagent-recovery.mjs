@@ -6,11 +6,11 @@ import {
   rolloutRecordFingerprint,
   rolloutSourceByteOccurrenceId,
 } from "./codex-rollout-activity.mjs";
-import { findCodexTurnStartOffsetFromTail } from "./codex-turn-usage.mjs";
+import { findCodexTurnsStartOffsetFromTail } from "./codex-turn-usage.mjs";
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 
-export async function recoverCodexRolloutSubagentsOnCurrentThread(rolloutPath, candidates) {
+export async function recoverCodexRolloutSubagentsOnCurrentThread(rolloutPath, candidates, readMetrics) {
   if (!Array.isArray(candidates) || candidates.length > 1000) throw new Error("Invalid recovery candidates");
   const wanted = new Set(candidates.map((item) => item.sourceOccurrenceId).filter(Boolean));
   const completeTurns = new Set(candidates.filter((item) => !item.sourceOccurrenceId).map((item) => item.turnId));
@@ -25,13 +25,10 @@ export async function recoverCodexRolloutSubagentsOnCurrentThread(rolloutPath, c
   const info = await stat(rolloutPath);
   const generation = await rolloutObservationGeneration(rolloutPath, info);
   if (!generation) return [];
-  const starts = [];
-  for (const turnId of turnIds) {
-    const offset = await findCodexTurnStartOffsetFromTail(rolloutPath, turnId);
-    if (Number.isSafeInteger(offset) && offset >= 0) starts.push(offset);
-  }
-  if (!starts.length) return [];
-  const start = Math.min(...starts);
+  const start = await findCodexTurnsStartOffsetFromTail(rolloutPath, turnIds, {
+    endOffset: info.size,
+    onRead: readMetrics && (bytes => { readMetrics.streamBytes += bytes; }),
+  });
   const stream = createReadStream(rolloutPath, { start, end: info.size - 1, highWaterMark: 64 * 1024 });
   const recovered = [];
   let offset = start;
@@ -40,6 +37,7 @@ export async function recoverCodexRolloutSubagentsOnCurrentThread(rolloutPath, c
   let currentTurnId = "";
   try {
     for await (const chunk of stream) {
+      if (readMetrics) readMetrics.streamBytes += chunk.length;
       let cursor = 0;
       while (cursor < chunk.length) {
         const newline = chunk.indexOf(0x0a, cursor);

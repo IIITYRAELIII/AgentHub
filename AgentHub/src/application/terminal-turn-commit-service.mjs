@@ -468,6 +468,14 @@ export class TerminalTurnCommitService {
     return this.get(identity).then(Boolean);
   }
 
+  async hasCommittedTerminal(identity) {
+    // Older revisions may persist "unknown"; only a confirmed terminal supersedes a start.
+    const row = this.store.readRevision
+      ? await this.store.readRevision(identity, { includeStatus: true })
+      : await this.store.get(identity);
+    return Boolean(normalizeProviderRunTerminalStatus(row?.status));
+  }
+
   committedProjectionKeys(items) {
     return this.store.committedProjectionKeys(items);
   }

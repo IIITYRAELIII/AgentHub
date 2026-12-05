@@ -16,6 +16,7 @@ test('projection facts reuse unchanged rows and observe local and foreign fact w
   let restarted;
   try {
     const first = await store.projectionFacts();
+    assert.equal(first.cacheBytes, 2);
     assert.equal(first.sourceRead, true);
     assert.equal((await store.projectionFacts()).sourceRead, false);
     const event = index => ({ deviceId: 'remote', provider: 'codex', threadId: 'thread',

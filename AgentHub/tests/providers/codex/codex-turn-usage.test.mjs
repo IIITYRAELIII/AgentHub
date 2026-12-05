@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
+import { appendFile, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 
 
 import {
+  codexExactTurnReadDiagnostics,
+  codexExactTurnCallerDiagnostics,
   codexRecentTerminalTurnsFromJsonl,
   codexSubagentSpawnFromJsonl,
   codexTurnUsageFromJsonl,
   discoverCodexRollouts,
   discoverCodexSubagentRollouts,
   findCodexTurnStartOffsetFromTail,
+  findCodexTurnsStartOffsetFromTail,
   findCodexRolloutPath,
   readCodexRolloutSession,
   readCodexRolloutTail,
@@ -1872,17 +1877,133 @@ test("cold exact-turn lookup searches backward and scans forward from task start
   assert.equal(reads.reduce((total, read) => total + read.length, 0) < source.length, true);
 
   const starts = [];
+  const before = codexExactTurnReadDiagnostics();
+  reads.length = 0;
   const result = await scanCodexTurnJsonlIncrementally("large-rollout.jsonl", "turn-latest", {
     attempts: 1,
-    findTurnStartImpl: async () => start,
+    findTurnStartImpl: (file, id, options) => findCodexTurnStartOffsetFromTail(file, id, {
+      ...options, openImpl, chunkBytes: 512,
+    }),
     createReadStreamImpl: (_file, options) => {
       starts.push(options.start);
       return Readable.from([source.subarray(options.start)]);
     },
   });
   assert.deepEqual(starts, [start]);
+  const after = codexExactTurnReadDiagnostics();
+  assert.equal(after.requests - before.requests, 1);
+  assert.equal(after.forwardPasses - before.forwardPasses, 1);
+  assert.equal(after.reverseBytes - before.reverseBytes, reads.reduce((n, read) => n + read.length, 0));
+  assert.equal(after.forwardBytes - before.forwardBytes, source.length - start);
   assert.equal(result.status, "completed");
   assert.equal(result.usage.inputTokens, 70);
+});
+
+test("stable large exact reads reuse start positions and complete results only for their file version", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "exact-turn-source-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "history.jsonl");
+  const filler = (JSON.stringify({ padding: "x".repeat(65536) }) + "\n").repeat(256);
+  const turn = (id, answer) => [
+    { type: "event_msg", payload: { type: "task_started", turn_id: id } },
+    response(id), token(20, 8, 2, 0),
+    { type: "event_msg", payload: { type: "task_complete", turn_id: id, last_agent_message: answer } },
+  ].map(line).join("\n") + "\n";
+  const content = turn("a", "one") + turn("b", "two") + turn("c", "old") + filler;
+  await writeFile(file, content);
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  const read = id => readCodexTurnUsage(file, id, { attempts: 1, readCaller: "reconciliation" });
+  const before = codexExactTurnCallerDiagnostics().reconciliation;
+  const first = await read("a");
+  assert.equal(first.finalAnswer, "one");
+  const cold = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.ok(cold.reverseBytes > before.reverseBytes);
+  first.generatedImageSources.push({ value: "changed by consumer" });
+  const second = await read("b");
+  assert.equal(second.finalAnswer, "two");
+  const indexed = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.equal(indexed.cachedStarts - cold.cachedStarts, 1);
+  assert.equal(indexed.reverseBytes, cold.reverseBytes);
+  assert.deepEqual((await read("a")).generatedImageSources, []);
+  const warm = codexExactTurnCallerDiagnostics().reconciliation;
+  assert.equal(warm.cachedResults - indexed.cachedResults, 1);
+  assert.equal(warm.forwardBytes, indexed.forwardBytes);
+  await assert.rejects(readCodexTurnUsage(file, "a", { signal: AbortSignal.abort() }), { name: "AbortError" });
+  const editor = await open(file, "r+");
+  try {
+    const pending = read("c");
+    let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled && codexExactTurnCallerDiagnostics().reconciliation.forwardBytes === warm.forwardBytes) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(settled, false);
+    await editor.write(Buffer.from("new"), 0, 3, content.indexOf('"old"') + 1);
+    assert.equal((await pending).finalAnswer, "new");
+    assert.equal((await read("c")).finalAnswer, "new");
+  } finally {
+    await editor.close();
+  }
+  await writeFile(file, content.replace('"one"', '"new"'));
+  assert.equal((await read("a")).finalAnswer, "new");
+  await appendFile(file, turn("a", "last"));
+  assert.equal((await read("a")).finalAnswer, "last");
+  await rename(file, path.join(root, "previous.jsonl"));
+  await writeFile(file, turn("a", "replacement"));
+  assert.equal((await read("a")).finalAnswer, "replacement");
+});
+
+test("an exact result cache hit rechecks the named file after observing the open descriptor", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "exact-turn-replacement-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = path.join(root, "history.jsonl");
+  const replacement = path.join(root, "replacement.jsonl");
+  const rows = answer => [
+    { type: "event_msg", payload: { type: "task_started", turn_id: "a" } },
+    response("a"), token(20, 8, 2, 0),
+    { type: "event_msg", payload: { type: "task_complete", turn_id: "a", last_agent_message: answer } },
+  ].map(line).join("\n") + "\n";
+  await writeFile(file, rows("old") + (JSON.stringify({ padding: "x".repeat(65536) }) + "\n").repeat(256));
+  await writeFile(replacement, rows("new"));
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  const read = () => readCodexTurnUsage(file, "a", { attempts: 1 });
+  assert.equal((await read()).finalAnswer, "old");
+  const handle = await open(file, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const original = prototype.stat;
+  t.mock.method(prototype, "stat", async function (options) {
+    const info = await original.call(this, options);
+    await rename(file, path.join(root, "previous.jsonl"));
+    await rename(replacement, file);
+    return info;
+  }, { times: 1 });
+  const before = codexExactTurnReadDiagnostics();
+  assert.equal((await read()).finalAnswer, "new");
+  const after = codexExactTurnReadDiagnostics();
+  assert.equal(after.cachedResults, before.cachedResults);
+  assert.ok(after.forwardBytes > before.forwardBytes);
+  assert.equal((await read()).finalAnswer, "new");
+});
+
+test("grouped backward lookup finds the latest start of each turn in one pass", async () => {
+  const started = id => JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: id } }) + "\n";
+  const prefix = started("old") + started("first") + started("other");
+  const source = Buffer.from(prefix + started("first") + started("second") + "{}\n".repeat(500));
+  const handle = {
+    stat: async () => ({ size: source.length }),
+    read: async (buffer, offset, length, position) => ({
+      bytesRead: source.copy(buffer, offset, position, position + length),
+    }),
+  };
+  let bytes = 0;
+  const options = { handle, chunkBytes: 47, onRead: n => { bytes += n; } };
+  const ids = ["second", "first", " first "];
+  assert.equal(await findCodexTurnsStartOffsetFromTail("fixture", ids, options), Buffer.byteLength(prefix));
+  assert.ok(bytes <= source.length);
+  bytes = 0;
+  assert.equal(await findCodexTurnsStartOffsetFromTail("fixture", ["missing", "second"], options), 0);
+  assert.equal(bytes, source.length);
 });
 
 test("backward lookup crosses a long record and respects escaped starts and byte boundaries", async () => {

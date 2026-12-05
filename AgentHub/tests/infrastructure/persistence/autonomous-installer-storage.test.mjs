@@ -291,7 +291,7 @@ test("completed backup preserves creator root through sealing and preview; ident
       return { ...page, items: page.items.map(op => op.operationId === original.id ? current : op) };
     },
     listInstallerStorageEvidenceReadonly: input => f.store.listInstallerStorageEvidenceReadonly(input),
-    latestStorageArtifactReadonly: (...args) => f.store.latestStorageArtifactReadonly(...args),
+    isLatestUpdateBackupRetiredReadonly: (...args) => f.store.isLatestUpdateBackupRetiredReadonly(...args),
   };
   const owner = new RuntimeUpdateBackupRetention({ runtimeRoot: f.root, store,
     deleteEntry: () => assert.fail("replacement must not reach native deletion") });
@@ -344,7 +344,9 @@ test("existing command trace receives numeric per-original cleanup bytes/time an
     assert.equal(span.stage, "storage-update-artifact-prune");
     assert.ok(f.store.getReadonly(span.commandId));
     assert.ok(span.monotonicDurationMs >= 0);
-    assert.deepEqual(Object.keys(span.metadata).sort(), ["artifactClass", "logicalBytes", "partial", "reconciliation"]);
+    const timings = ["inventoryMs", "validationMs", "checkpointMs", "nativeDeleteMs", "sqlitePersistenceMs", "sqliteQueueMs"];
+    assert.deepEqual(Object.keys(span.metadata).sort(), ["artifactClass", "logicalBytes", "partial", "reconciliation", ...timings].sort());
+    for (const key of timings) assert.ok(Number.isFinite(span.metadata[key]) && span.metadata[key] >= 0, key);
   }
 });
 

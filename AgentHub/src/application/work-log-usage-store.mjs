@@ -1008,6 +1008,18 @@ export class WorkLogUsageStore {
     );
   }
 
+  imageBackfillEmptySources() {
+    return this.#repository.enqueue(
+      () => this.#repository.imageBackfillEmptySources(), { load: false, pointRead: true },
+    );
+  }
+
+  saveImageBackfillEmptySources(keys, expectedVersion) {
+    return this.#repository.enqueue(
+      () => this.#repository.saveImageBackfillEmptySources(keys, expectedVersion), { load: false, pointRead: true },
+    );
+  }
+
   imageBackfillVersion() {
     return this.#repository.enqueue(
       () => this.#repository.imageBackfillVersion(), { load: false, pointRead: true },

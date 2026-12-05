@@ -163,6 +163,14 @@ function parseJson(value, fallback) {
   }
 }
 
+function collectFacts(statement, normalize, facts) {
+  for (const row of statement.iterate()) {
+    const fact = normalize(row);
+    if (fact) facts.push(fact);
+  }
+  return facts;
+}
+
 function rowToEvent(row) {
   const schemaVersion = Number(row.schema_version ?? 1);
   return normalizeUsageSyncEvent({
@@ -394,29 +402,37 @@ export class WorkLogUsageSyncStore {
       ? database.prepare(`
           SELECT * FROM usage_sync_events WHERE device_id < ? OR device_id > ?
           ORDER BY completed_ms, device_id, event_id
-        `).all(excludedDeviceId, excludedDeviceId)
+        `).iterate(excludedDeviceId, excludedDeviceId)
       : database.prepare(`
           SELECT * FROM usage_sync_events ORDER BY completed_ms, device_id, event_id
-        `).all();
-    return rows.map(rowToEvent).filter(Boolean);
+        `).iterate();
+    const facts = [];
+    for (const row of rows) {
+      const fact = rowToEvent(row);
+      if (fact) facts.push(fact);
+    }
+    return facts;
   }
 
-  #readAuthObservations(database) {
-    return database.prepare(`
+  #readAuthObservations(database, facts = []) {
+    return collectFacts(database.prepare(`
       SELECT fact_json FROM usage_auth_observations
       ORDER BY observed_at, device_id, provider, runtime_home_id, observation_id
-    `).all()
-      .map((row) => normalizeAuthObservation(parseJson(row.fact_json, null)))
-      .filter(Boolean);
+    `), row => normalizeAuthObservation(parseJson(row.fact_json, null)), facts);
   }
 
-  #readLimitObservations(database) {
-    return database.prepare(`
+  #readLimitObservations(database, facts = []) {
+    return collectFacts(database.prepare(`
       SELECT fact_json FROM usage_limit_observations
       ORDER BY observed_at, provider, account_key, limit_id, window, observation_id
-    `).all()
-      .map((row) => normalizeLimitObservation(parseJson(row.fact_json, null)))
-      .filter(Boolean);
+    `), row => normalizeLimitObservation(parseJson(row.fact_json, null)), facts);
+  }
+
+  #readFacts(database) {
+    const facts = this.#readAll(database);
+    this.#readAuthObservations(database, facts);
+    this.#readLimitObservations(database, facts);
+    return facts;
   }
 
   #journalDelta(database, {
@@ -742,11 +758,7 @@ export class WorkLogUsageSyncStore {
   }
 
   facts() {
-    return this.#enqueue((database) => [
-      ...this.#readAll(database),
-      ...this.#readAuthObservations(database),
-      ...this.#readLimitObservations(database),
-    ]);
+    return this.#enqueue(database => this.#readFacts(database));
   }
 
   // Disposable read model for repeated journal projections. The revision is
@@ -781,12 +793,12 @@ export class WorkLogUsageSyncStore {
           return { facts: this.#projectionFactsCache.facts, sourceRead: false,
             cacheBytes: this.#projectionFactsCache.cacheBytes, cacheRetained: true, revision, generation };
         }
-        const facts = [
-          ...this.#readAll(database, excluded),
-          ...this.#readAuthObservations(database),
-          ...this.#readLimitObservations(database),
-        ];
-        const cacheBytes = Buffer.byteLength(JSON.stringify(facts));
+        const facts = this.#readAll(database, excluded);
+        this.#readAuthObservations(database, facts);
+        this.#readLimitObservations(database, facts);
+        // Count the JSON array brackets and separators without allocating a second copy of the snapshot.
+        let cacheBytes = 2 + Math.max(0, facts.length - 1);
+        for (const fact of facts) cacheBytes += Buffer.byteLength(JSON.stringify(fact));
         const cacheRetained = cacheBytes <= PROJECTION_FACT_CACHE_BYTE_LIMIT;
         database.exec("COMMIT");
         this.#projectionFactsCache = cacheRetained ? { revision, generation, excluded, facts, cacheBytes } : null;
@@ -800,11 +812,7 @@ export class WorkLogUsageSyncStore {
 
   usageSyncState() {
     return this.#enqueue((database) => {
-      const facts = [
-        ...this.#readAll(database),
-        ...this.#readAuthObservations(database),
-        ...this.#readLimitObservations(database),
-      ];
+      const facts = this.#readFacts(database);
       return {
         localStoreGeneration: this.#localStoreGeneration(database),
         factSummary: usageFactSummary(facts),

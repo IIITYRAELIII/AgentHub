@@ -51,7 +51,7 @@ export class ProviderTaskCatalogBuilder {
     const discoveries = await Promise.allSettled(
       this.#sources.map((source) => Promise.resolve().then(() => source.discover())),
     );
-    const entries = [...requireEntries(await this.durableEntries(), "durableEntries")];
+    const entries = [...requireEntries(await this.durableEntries(context), "durableEntries")];
     const sourceResults = [];
     for (let index = 0; index < this.#sources.length; index += 1) {
       const source = this.#sources[index];

@@ -333,7 +333,8 @@ function projectionVersion(payload) {
   }));
 }
 
-function upsertVirtualEntries(database, entries) {
+function upsertVirtualEntries(database, entries, { replaceAll = false } = {}) {
+  const retained = replaceAll ? [] : null;
   const insertTurnIndex = database.prepare(`
     INSERT INTO journal_turn_index
       (turn_ref, date, day_ms, workspace_id, stream_id, provider, thread_id, turn_id,
@@ -349,6 +350,9 @@ function upsertVirtualEntries(database, entries) {
       turn_id = excluded.turn_id,
       completed_at_ms = excluded.completed_at_ms,
       html = excluded.html
+    WHERE (date, day_ms, workspace_id, stream_id, provider, thread_id, turn_id, completed_at_ms, html)
+       IS NOT (excluded.date, excluded.day_ms, excluded.workspace_id, excluded.stream_id, excluded.provider,
+               excluded.thread_id, excluded.turn_id, excluded.completed_at_ms, excluded.html)
   `);
   for (const entry of Array.isArray(entries) ? entries : []) {
     const turnRef = String(entry?.turnRef ?? "").trim().slice(0, 1024);
@@ -358,6 +362,7 @@ function upsertVirtualEntries(database, entries) {
     const threadId = String(entry?.threadId ?? "").trim().slice(0, 256);
     const turnId = String(entry?.turnId ?? "").trim().slice(0, 256);
     if (!turnRef || !workspaceId || !streamId || !provider || !threadId || !turnId) continue;
+    retained?.push(turnRef);
     insertTurnIndex.run(
       turnRef,
       String(entry.date ?? "").trim().slice(0, 10),
@@ -370,6 +375,10 @@ function upsertVirtualEntries(database, entries) {
       Math.max(0, Number(entry.completedAtMs) || 0),
       String(entry.html ?? ""),
     );
+  }
+  if (retained) {
+    database.prepare("DELETE FROM journal_turn_index WHERE turn_ref NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(retained));
   }
 }
 
@@ -458,12 +467,15 @@ function writeProjection(database, payload, {
     database.prepare(`DELETE FROM journal_days WHERE date NOT IN (${keep})`).run(...preserved);
     const dropTurn = database.prepare("DELETE FROM journal_turns WHERE id = ?");
     for (const id of Object.keys(turns)) dropTurn.run(id);
+  } else if (virtualComplete) {
+    database.prepare("DELETE FROM journal_days WHERE date NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(Object.keys(days)));
+    database.prepare("DELETE FROM journal_turns WHERE id NOT IN (SELECT value FROM json_each(?))")
+      .run(JSON.stringify(Object.keys(turns)));
   } else {
     database.exec("DELETE FROM journal_days; DELETE FROM journal_turns;");
   }
-  if (virtualComplete) {
-    database.exec("DELETE FROM journal_turn_index;");
-  } else if (virtualDates.length) {
+  if (!virtualComplete && virtualDates.length) {
     const placeholders = virtualDates.map(() => "?").join(", ");
     // Removed or moved turns must not retain stale lazy bodies after a partial
     // day replacement. Other dates' bodies remain byte-for-byte unchanged.
@@ -474,12 +486,16 @@ function writeProjection(database, payload, {
       .run(...virtualDates);
   }
   const insertDay = database.prepare(
-    "INSERT INTO journal_days (date, html) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET html = excluded.html",
+    `INSERT INTO journal_days (date, html) VALUES (?, ?) ON CONFLICT(date) DO UPDATE SET html = excluded.html
+     WHERE html IS NOT excluded.html`,
   );
   for (const [date, dayHtml] of Object.entries(days)) insertDay.run(date, dayHtml);
-  const insertTurn = database.prepare("INSERT INTO journal_turns (id, html) VALUES (?, ?)");
+  const insertTurn = database.prepare(
+    `INSERT INTO journal_turns (id, html) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET html = excluded.html
+     WHERE html IS NOT excluded.html`,
+  );
   for (const [id, turnHtml] of Object.entries(turns)) insertTurn.run(id, turnHtml);
-  upsertVirtualEntries(database, entries);
+  upsertVirtualEntries(database, entries, { replaceAll: virtualComplete });
   const resolvedVersion = String(version || projectionVersion(payload));
   database.prepare(`
     INSERT INTO journal_meta (id, schema_version, source_version, updated_at, html, summary_json)
@@ -748,7 +764,7 @@ export class JournalDatabase {
   // content is read for dirty dates and accounting cache misses, never on each
   // warm projection for all retained records.
   async projectionInput({
-    full = false, scope = null, selectRecord = () => true,
+    full = false, scope = null, accountingScope = scope, deferFullTurns = false, selectRecord = () => true,
     accountingProjector = record => record,
   } = {}) {
     const database = await this.#open();
@@ -773,9 +789,9 @@ export class JournalDatabase {
         } catch { /* Invalid source bytes remain available for repair. */ }
       };
       const accounting = {};
-      if (this.#projectionAccountingScope !== scope) {
+      if (this.#projectionAccountingScope !== accountingScope) {
         this.#projectionAccounting.clear();
-        this.#projectionAccountingScope = scope;
+        this.#projectionAccountingScope = accountingScope;
       }
       const retained = new Set();
       const readRecord = database.prepare(`SELECT record_json FROM journal_records
@@ -826,7 +842,8 @@ export class JournalDatabase {
         if (source?.openDate) dirtyDates.add(source.openDate);
         if (openDate) dirtyDates.add(openDate);
       }
-      if (full && !accountingBulkRead) {
+      const fullTurnsDeferred = full && !accountingBulkRead && deferFullTurns;
+      if (full && !accountingBulkRead && !fullTurnsDeferred) {
         for (const row of database.prepare("SELECT * FROM journal_records ORDER BY provider, thread_id, turn_id").iterate()) insert(row, turns);
       } else if (!full) {
         const readDay = database.prepare(`SELECT * FROM journal_records
@@ -837,7 +854,7 @@ export class JournalDatabase {
         }
       }
       database.exec("COMMIT");
-      return { revision, dirtyDates: [...dirtyDates], turns, accounting, accountingRecordsRead,
+      return { revision, dirtyDates: [...dirtyDates], turns: fullTurnsDeferred ? null : turns, accounting, accountingRecordsRead,
         accountingPointReads, accountingBulkRead, source, current, full, openDate };
     } catch (error) {
       database.exec("ROLLBACK");
@@ -915,6 +932,8 @@ export class JournalDatabase {
           longContextReasoningOutputTokens:
             Number(usageRow.long_context_reasoning_output_tokens) || 0,
           totalTokens: Number(usageRow.total_tokens) || 0,
+          ...(typeof usageRow.measured_token_fields === "string"
+            ? { measuredTokenFields: usageRow.measured_token_fields } : {}),
         },
         usageReported: Number(usageRow.usage_reported) !== 0,
         model: usageRow.model,
@@ -1030,6 +1049,36 @@ export class JournalDatabase {
     return (await this.#open()).prepare(`
       SELECT changed_revision FROM journal_records WHERE provider = ? AND thread_id = ? AND turn_id = ?
     `).get(provider, threadId, turnId)?.changed_revision ?? null;
+  }
+
+  async taskTitleMetadataForCatalog(titles) {
+    if (!titles.length) return [];
+    // JSON1 encodes lone surrogates differently from bound SQLite text.
+    // Keep the original title paired with its point read for these identities.
+    if (titles.some(({ provider, threadId }) => !provider.isWellFormed() || !threadId.isWellFormed())) return null;
+    const database = await this.#open();
+    const pairs = JSON.stringify(titles.map(({ provider, threadId }) => [provider, threadId]));
+    const { matches } = database.prepare(`SELECT count(*) AS matches
+      FROM json_each(?) AS requested
+      CROSS JOIN journal_records AS r INDEXED BY journal_records_task_idx
+      WHERE r.provider = json_extract(requested.value, '$[0]')
+        AND r.task_thread_id = json_extract(requested.value, '$[1]')`).get(pairs);
+    if (!matches) return [];
+    // When the catalog covers at least half the ledger, one sequential scan
+    // avoids a random primary-key seek for every large JSON record. Bound the
+    // coverage check itself to twice the matched rows, using a compact index.
+    const sparse = database.prepare(`SELECT 1 FROM journal_records INDEXED BY journal_records_task_idx
+      LIMIT 1 OFFSET ?`).get(2 * matches);
+    if (sparse) return null;
+    // Unary + prevents the IN predicate from reintroducing task-index point seeks.
+    return database.prepare(`SELECT provider, thread_id AS threadId, turn_id AS turnId,
+        task_thread_id AS taskThreadId, project_root AS projectRoot, changed_revision AS changedRevision,
+        CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.taskTitle') END AS taskTitle
+        FROM journal_records NOT INDEXED
+        WHERE (+provider, +task_thread_id) IN (
+          SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+        )
+        ORDER BY provider, thread_id, turn_id`).all(pairs);
   }
 
   async taskTitleMetadata({ provider, threadId }) {
@@ -1368,6 +1417,7 @@ export class JournalDatabase {
       }
       if (options.imageBackfillVersion != null) {
         writeStoreMetadataValue(database, "image_backfill_version", options.imageBackfillVersion);
+        database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
       }
       revision = advanceRevision(database);
       database.exec("COMMIT");
@@ -1462,6 +1512,31 @@ export class JournalDatabase {
     return storeMetadataValue(await this.#open(), "pricing_projection_version");
   }
 
+  async imageBackfillEmptySources() {
+    const value = storeMetadataValue(await this.#open(), "image_backfill_empty_sources");
+    if (!value) return [];
+    try {
+      const keys = JSON.parse(value);
+      return Array.isArray(keys) ? keys.filter(key => typeof key === "string" && /^[0-9a-f]{64}$/u.test(key)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async saveImageBackfillEmptySources(keys, expectedVersion = "") {
+    const database = await this.#open();
+    const sameVersion = "COALESCE((SELECT value FROM journal_store_meta WHERE key = 'image_backfill_version'), '') = ?";
+    if (keys.length) {
+      database.prepare(`
+        INSERT INTO journal_store_meta (key, value)
+        SELECT 'image_backfill_empty_sources', ? WHERE ${sameVersion}
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(JSON.stringify(keys), expectedVersion);
+    } else {
+      database.prepare(`DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources' AND ${sameVersion}`).run(expectedVersion);
+    }
+  }
+
   async imageBackfillVersion() {
     return storeMetadataValue(await this.#open(), "image_backfill_version");
   }
@@ -1500,36 +1575,44 @@ export class JournalDatabase {
 
   async accountCatalog() {
     const database = await this.#open();
-    const sources = [];
-    if (tableExists(database, "rate_limit_snapshots")) {
-      sources.push(`
-        SELECT observed_ms, account_key, account_label, account_type, account_plan,
-          0 AS event_priority, id AS stable_order
-        FROM rate_limit_snapshots
-        WHERE account_key <> ''
+    const timeline = [];
+    const metadata = [];
+    for (const [table, orderColumn, priority] of [
+      ["rate_limit_snapshots", "id", 0],
+      ["rate_limit_account_events", "observed_ms", 1],
+    ]) {
+      if (!tableExists(database, table)) continue;
+      const columns = new Set(database.prepare(`PRAGMA table_info(${table})`).all().map(({ name }) => name));
+      // Older snapshots without account identity cannot contribute to the catalog.
+      if (!columns.has("account_key")) continue;
+      const fields = ["account_label", "account_type", "account_plan"]
+        .map((column) => columns.has(column) ? `entry.${column}` : `NULL AS ${column}`);
+      timeline.push(`
+        SELECT observed_ms, account_key, ${priority} AS event_priority, ${orderColumn} AS stable_order
+        FROM ${table} WHERE account_key <> ''
+      `);
+      metadata.push(`
+        SELECT entry.account_key, ${fields.join(", ")}
+        FROM winners CROSS JOIN ${table} AS entry
+          ON winners.event_priority = ${priority} AND entry.${orderColumn} = winners.stable_order
       `);
     }
-    if (tableExists(database, "rate_limit_account_events")) {
-      sources.push(`
-        SELECT observed_ms, account_key, account_label, account_type, account_plan,
-          1 AS event_priority, observed_ms AS stable_order
-        FROM rate_limit_account_events
-        WHERE account_key <> ''
-      `);
-    }
-    if (!sources.length) return [];
+    if (!timeline.length) return [];
+    // The existing observed index covers the snapshot ranking, including the rowid.
+    // Ranking without that index still needs only the account key and ordering fields.
     return database.prepare(`
-      WITH timeline AS (${sources.join(" UNION ALL ")}), ranked AS (
-        SELECT account_key, account_label, account_type, account_plan,
-          ROW_NUMBER() OVER (
+      WITH timeline AS (${timeline.join(" UNION ALL ")}), winners AS MATERIALIZED (
+        SELECT event_priority, stable_order
+        FROM (
+          SELECT event_priority, stable_order, ROW_NUMBER() OVER (
             PARTITION BY account_key
             ORDER BY observed_ms DESC, event_priority DESC, stable_order DESC
           ) AS account_sequence
-        FROM timeline
+          FROM timeline
+        )
+        WHERE account_sequence = 1
       )
-      SELECT account_key, account_label, account_type, account_plan
-      FROM ranked
-      WHERE account_sequence = 1
+      ${metadata.join(" UNION ALL ")}
       ORDER BY account_label, account_key
     `).all().map((row) => ({
       key: String(row.account_key ?? "").trim(),

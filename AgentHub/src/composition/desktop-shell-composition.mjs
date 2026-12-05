@@ -278,8 +278,7 @@ export function createDesktopShellComposition({
         const receipt = runtimeStateStore.projectMessageReceipt(desktopMessageReceipts.get(identity) ?? identity);
         return receipt?.result ? receipt : null;
       },
-      recentReceipts: () => desktopMessageReceipts.snapshot().slice(-100)
-        .map((receipt) => runtimeStateStore.projectMessageReceipt(receipt)),
+      recentReceipts: () => runtimeStateStore.projectMessageReceipts(desktopMessageReceipts.recent(100)),
       messagePinsSnapshot: () => streamMessagePins.snapshot(),
       receiptsForTurn: (identity) => desktopMessageReceipts.findAllByTurn(identity),
       interstreamOriginForClientMessage: (clientUserMessageId) => (

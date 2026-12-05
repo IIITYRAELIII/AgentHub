@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -7,6 +8,39 @@ import { JournalDatabase } from '../../src/infrastructure/persistence/journal-da
 import { WorkLogUsageSyncWorkerStore } from '../../src/runtime/work-log-usage-sync-worker-client.mjs';
 import { projectWorkLogUsage, normalizePersistedWorkLog } from '../../src/application/work-log-usage-projection.mjs';
 import { buildLazyJournalPayload } from '../../src/application/journal-projection-data.mjs';
+import { journalProjectionVersion, renderJournalAtRevision } from '../../src/application/incremental-journal-projection.mjs';
+
+test('full and partial journal version hashes retain the original JSON byte order and escaping', () => {
+  const escaped = 'Кириллица "\n😀\ud800';
+  const empty = buildLazyJournalPayload('');
+  for (const payload of [empty, { ...empty, days: { [escaped]: escaped }, turns: { 12: 'x', 1: escaped },
+    entries: [{ html: escaped, turnRef: 'a' }, { html: '', turnRef: 'b' }], virtualComplete: false }]) {
+    const expected = createHash('sha256').update(JSON.stringify([42, payload])).digest('hex');
+    assert.equal(journalProjectionVersion(42, payload), 'sha256:' + expected);
+  }
+});
+
+test('full and incremental journal renders stop between days when another writer advances the revision', async () => {
+  const turns = {};
+  for (let day = 1; day <= 3; day++) {
+    turns[`codex\0thread\0t${day}`] = { provider: 'codex', threadId: 'thread', turnId: `t${day}`,
+      projectRoot: '/test', completedAt: `2026-09-0${day}T12:00:00Z`, body: 'answer' };
+  }
+  for (const full of [true, false]) {
+    let revisionChecks = 0;
+    const options = { full, currentHtml: '', turns, accounting: {}, dirtyDates: [],
+      options: { now: Date.UTC(2026, 8, 5, 12) }, expectedRevision: 4 };
+    const stale = await renderJournalAtRevision({ ...options, currentRevision: () => ++revisionChecks < 2 ? 4 : 5 });
+    assert.deepEqual(stale, { conflict: true, revision: 5, renderedDayCount: 1 });
+    const stable = await renderJournalAtRevision({ ...options, currentRevision: () => 4 });
+    assert.equal(stable.renderedDayCount, 3);
+    assert.ok(stable.payload.html);
+    if (full) {
+      const previous = buildLazyJournalPayload(projectWorkLogUsage('# Глобальный журнал работ\n', turns, options.options));
+      assert.equal(journalProjectionVersion(4, stable.payload), journalProjectionVersion(4, previous));
+    }
+  }
+});
 
 test('incremental days match full projection after correction, move, delete, restart and conflict', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(),'ah-incremental-'));
@@ -62,6 +96,43 @@ test('incremental days match full projection after correction, move, delete, res
     await parity();
     assert.equal((await journal.projectionInput()).dirtyDates.length,0);
   } finally { await worker.close(); journal.close(); await rm(root,{recursive:true,force:true}); }
+});
+
+test('a warm render scope change keeps accounting and reads complete bodies only after workspace validation', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-render-scope-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
+  const options = { projectRoots: [root], defaultProjectRoot: root, now: Date.UTC(2026, 8, 10) };
+  const record = { provider: 'codex', threadId: 'thread', turnId: 'turn', projectRoot: root,
+    completedAt: '2026-09-08T12:00:00Z', body: 'Initial answer' };
+  try {
+    await journal.upsertRecords([record]);
+    const initial = await worker.projectJournal(options);
+    assert.equal(initial.accountingRecordsRead, 1);
+    const original = await journal.snapshot();
+    const corrected = { ...record, body: 'Answer from the concurrent write' };
+    const stale = await worker.projectJournal(options, { workspaceResolver: async () => {
+      await journal.upsertRecords([corrected]);
+      return null;
+    } });
+    assert.equal(stale.conflict, true);
+    assert.equal(stale.accountingRecordsRead, 0);
+    assert.equal(stale.fullTurnReadMs, undefined);
+    assert.equal((await journal.snapshot()).version, original.version);
+    const stable = await worker.projectJournal(options, { workspaceResolver: () => null });
+    assert.equal(stable.projected, true);
+    assert.equal(stable.accountingRecordsRead, 1);
+    assert.ok(Number.isFinite(stable.fullTurnReadMs));
+    assert.match(JSON.stringify((await journal.snapshot()).turns), /Answer from the concurrent write/u);
+    const changedRoot = await worker.projectJournal({ ...options, defaultProjectRoot: path.join(root, 'other') });
+    assert.equal(changedRoot.accountingBulkRead, true);
+    assert.equal(changedRoot.accountingRecordsRead, 1);
+  } finally {
+    await worker.close();
+    journal.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('compact accounting preserves nonempty legacy compactions and prompt-based image estimates', async () => {
@@ -136,9 +207,13 @@ test('scope changes and existing workspace rebindings rebuild once with canonica
     assert.equal((await worker.projectJournal(options,resolver)).recordCount,0);
     await parity([root]);
     binding = {...binding,workspaceName:'After'};
-    assert.equal((await worker.projectJournal(options,resolver)).projectionMode,'full');
+    const rebound = await worker.projectJournal(options,resolver);
+    assert.equal(rebound.projectionMode,'full');
+    assert.equal(rebound.fullRenderReason,'workspace-binding');
     await parity([root]);
-    assert.equal((await worker.projectJournal({...options,projectRoots:[root,other]},resolver)).projectionMode,'full');
+    const rescaled = await worker.projectJournal({...options,projectRoots:[root,other]},resolver);
+    assert.equal(rescaled.projectionMode,'full');
+    assert.equal(rescaled.fullRenderReason,'scope');
     await parity([root,other]);
     assert.equal((await worker.projectJournal({...options,projectRoots:[root,other]},resolver)).reason,'unchanged');
   } finally {await worker.close();journal.close();await rm(root,{recursive:true,force:true});}
