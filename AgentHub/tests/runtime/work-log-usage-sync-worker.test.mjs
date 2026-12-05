@@ -23,6 +23,33 @@ import {
   WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
 } from "../../src/application/work-log-usage-projection.mjs";
 
+test("catalog title updates preserve bound SQLite identities with unpaired surrogates", async () => {
+  const projectRoot = await mkdtemp(path.join(os.tmpdir(), "agent-hub-title-identity-"));
+  const databaseFile = path.join(projectRoot, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
+  try {
+    const titles = [
+      { provider: "codex", threadId: "task-\ud800", taskTitle: "Codex title" },
+      { provider: "claude", threadId: "task-\udc00", taskTitle: "Claude title" },
+    ];
+    const children = titles.map(({ provider, threadId }) => ({
+      provider, threadId: "child", taskThreadId: threadId, turnId: "one", projectRoot,
+      completedAt: "2026-09-08T10:00:00.000Z", body: "Answer", taskTitle: "Before",
+    }));
+    await journal.upsertRecords(children);
+    const request = { titles, projectRoot, defaultProjectRoot: projectRoot };
+    assert.equal((await worker.synchronizeTaskTitles(request)).updated, 2);
+    assert.equal((await worker.synchronizeTaskTitles(request)).updated, 0);
+    const saved = await Promise.all(children.map(child => journal.getRecord(child)));
+    assert.deepEqual(saved.map(row => row.taskTitle), titles.map(title => title.taskTitle));
+  } finally {
+    await worker.close();
+    journal.close();
+    await rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
 test("GPT-6.2 pricing refreshes durable journal rows and Statistics without touching their usage", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-gpt62-pricing-"));
   const databaseFile = path.join(root, "journal.sqlite");

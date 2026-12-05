@@ -1052,6 +1052,9 @@ export class JournalDatabase {
 
   async taskTitleMetadataForCatalog(titles) {
     if (!titles.length) return [];
+    // JSON1 encodes lone surrogates differently from bound SQLite text.
+    // Keep the original title paired with its point read for these identities.
+    if (titles.some(({ provider, threadId }) => !provider.isWellFormed() || !threadId.isWellFormed())) return null;
     const database = await this.#open();
     const pairs = JSON.stringify(titles.map(({ provider, threadId }) => [provider, threadId]));
     const { matches } = database.prepare(`SELECT count(*) AS matches
