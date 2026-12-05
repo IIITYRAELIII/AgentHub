@@ -944,6 +944,7 @@ export function createDesktopTaskHistoryFactory({
         tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
     }
     const history = [];
+    let citationSourceReceipts;
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
     let sourceFresh = null;
     let sourceRefreshId = "";
@@ -1159,9 +1160,18 @@ export function createDesktopTaskHistoryFactory({
         ? priorFinal.responseAnnotationReferences : null;
       const missingCitationPackets = projectedReferences?.some(reference => {
         const target = reference?.target;
-        return target?.explicitBatch && !target.unresolved && target.clientUserMessageId
-          && !priorTurn.messages.some(message => message?.role === "user"
-            && message.clientUserMessageId === target.clientUserMessageId);
+        const id = target?.clientUserMessageId;
+        if (!target?.explicitBatch || target.unresolved || !id) return false;
+        const matches = priorTurn.messages.filter(message => message?.role === "user" && message.clientUserMessageId === id);
+        if (!matches.length) return true;
+        const [source] = matches;
+        if (matches.length !== 1 || Array.isArray(source.responseAnnotations)) return false;
+        citationSourceReceipts ??= new Map();
+        if (!citationSourceReceipts.has(id)) {
+          citationSourceReceipts.set(id, receiptForUserMessage(binding.provider, binding.threadId, source));
+        }
+        const receipt = citationSourceReceipts.get(id);
+        return !Array.isArray(receipt?.result?.responseAnnotations) && !responseAnnotationDetails(source.text)?.items.length;
       });
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
@@ -1427,9 +1437,11 @@ export function createDesktopTaskHistoryFactory({
             return sourceMessages.flatMap((message, messageIndex) => {
               const role = String(message?.role ?? "");
               const turnReceipt = turnReceiptBindings.get(messageIndex) ?? null;
-              const receipt = role === "user"
-                ? receiptForUserMessage(itemProvider, itemThreadId, message) ?? turnReceipt
-                : null;
+              const cachedCitationReceipt = itemProvider === binding.provider && itemThreadId === binding.threadId
+                && citationSourceReceipts?.has(message.clientUserMessageId);
+              const receipt = role === "user" ? (cachedCitationReceipt
+                ? citationSourceReceipts.get(message.clientUserMessageId)
+                : receiptForUserMessage(itemProvider, itemThreadId, message)) ?? turnReceipt : null;
               const clientUserMessageId = String(
                 message.clientUserMessageId
                   ?? receipt?.clientUserMessageId

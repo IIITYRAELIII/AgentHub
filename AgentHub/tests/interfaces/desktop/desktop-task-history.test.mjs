@@ -3503,26 +3503,39 @@ test("history API extracts retained raw quotes without receipts and keeps explic
   assert.equal(setup.state.history[0].messages[0].text, raw);
 });
 
-test("provisional exact final with explicit empty or complete references skips the terminal read", async () => {
+test("provisional exact final skips the terminal read when no exact annotation is missing", async () => {
   const identity = { provider: "codex", threadId: "thread-1", turnId: "first-final" };
   const text = "Result Цитата 1";
   const summary = { ...identity, text, terminalRevision: 1, updatedAt: "2026-07-30T11:00:00Z" };
   const annotations = [{ text: "Exact source", annotation: "Comment" }];
-  const user = { role: "user", itemId: "root", clientUserMessageId: "cited-prompt", text: "Question", responseAnnotations: annotations };
+  const thin = { role: "user", itemId: "root", clientUserMessageId: "cited-prompt", text: "Question" };
   const final = { role: "agent", phase: "final", itemId: "native-final", text };
   const references = [{ index: 1, position: { start: 7, end: text.length },
     target: { clientUserMessageId: "cited-prompt", explicitBatch: true, batchScoped: true } }];
-  for (const projected of [[], references]) {
+  for (const { projected, users, receiptAnnotations, expectedAnnotations } of [
+    { projected: [], users: [thin] },
+    { projected: references, users: [{ ...thin, responseAnnotations: annotations }], expectedAnnotations: annotations },
+    { projected: references, users: [{ ...thin, responseAnnotations: [] }] },
+    { projected: references, users: [thin, { ...thin, itemId: "ambiguous" }] },
+    { projected: references, users: [thin], receiptAnnotations: annotations, expectedAnnotations: annotations },
+  ]) {
+    let receiptReads = 0;
     const { desktopTaskHistory } = fixture({
       run: null,
       history: [{ id: identity.turnId, active: true, terminalRevision: 1,
-        messages: [user, { ...final, responseAnnotationReferences: projected }] }],
+        messages: [...users, { ...final, responseAnnotationReferences: projected }] }],
       latestMessage: () => summary,
       committedAnswer: () => assert.fail("The current projection needs no missing citation data"),
+      receipts: { forMessage: () => {
+        receiptReads += 1;
+        return receiptAnnotations ? { result: { responseAnnotations: receiptAnnotations } } : null;
+      } },
     });
     const item = (await desktopTaskHistory({})).items.find(turn => turn.id === identity.turnId);
     const refs = item.messages.find(message => message.itemId === final.itemId).responseAnnotationReferences;
     assert.deepEqual(refs, projected);
+    assert.deepEqual(item.messages.find(message => message.role === "user").responseAnnotations, expectedAnnotations);
+    if (receiptAnnotations) assert.equal(receiptReads, 1);
   }
 });
 

@@ -45,8 +45,10 @@ test("the first history response shows committed citations before the indexed tu
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(false));
 test("the first history response restores the missing packet for a projected citation",
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true));
+test("the first history response completes an existing thin citation source",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(true, true));
 
-async function verifyFirstCommittedCitation(projectedFinal) {
+async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
   const state = snapshot();
   const task = state.tasks[1];
@@ -55,12 +57,14 @@ async function verifyFirstCommittedCitation(projectedFinal) {
   const text = "Result Цитата 1";
   const reference = { index: 1, position: { start: 7, end: text.length },
     target: { explicitBatch: true, batchScoped: true, clientUserMessageId } };
+  const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
+  const annotations = [{ text: "Exact source", annotation: "Comment" }];
   const itemId = projectedFinal ? "native-final" : "committed-citation:agent:final";
   const previousHistory = projectedFinal ? [{
     id: identity.turnId, active: true, terminalRevision: 1,
-    messages: [{ role: "agent", itemId, phase: "final", text, responseAnnotationReferences: [reference] }],
+    messages: [...(thinSource ? [user] : []),
+      { role: "agent", itemId, phase: "final", text, responseAnnotationReferences: [reference] }],
   }] : [];
-  const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
   const terminalStore = new ProviderTurnTerminalStore({ dataDir });
   const reader = new TaskReadStateStore({ dataDir });
   const secret = "h".repeat(43);
@@ -77,7 +81,8 @@ async function verifyFirstCommittedCitation(projectedFinal) {
       lastMessage: { text, updatedAt: completedAt },
       payload: {
         completion: { finalAnswer: text, completedAt, responseAnnotationReferences: projectedFinal ? [] : [reference] },
-        history: { responseText: text, responseItemId: itemId, clientUserMessageId, userMessages: [user] },
+        history: { responseText: text, responseItemId: itemId, clientUserMessageId,
+          userMessages: [thinSource ? { ...user, responseAnnotations: annotations } : user] },
       } });
     const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
@@ -91,8 +96,8 @@ async function verifyFirstCommittedCitation(projectedFinal) {
       },
       receipts: {
         forMessage: ({ provider, threadId, clientUserMessageId: id }) => (
-          provider === identity.provider && threadId === identity.threadId && id === clientUserMessageId
-            ? { clientUserMessageId, result: { responseAnnotations: [{ text: "Exact source", annotation: "Comment" }] } }
+          !thinSource && provider === identity.provider && threadId === identity.threadId && id === clientUserMessageId
+            ? { clientUserMessageId, result: { responseAnnotations: annotations } }
             : null
         ),
       },
@@ -135,8 +140,9 @@ async function verifyFirstCommittedCitation(projectedFinal) {
     const displayed = item.messages.find(message => message.role === "agent");
     assert.equal(displayed.itemId, itemId);
     assert.deepEqual(displayed.responseAnnotationReferences, [reference]);
-    assert.deepEqual(item.messages.find(message => message.role === "user").responseAnnotations,
-      [{ text: "Exact source", annotation: "Comment" }]);
+    const users = item.messages.filter(message => message.role === "user");
+    assert.equal(users.length, 1);
+    assert.deepEqual(users[0].responseAnnotations, annotations);
     const button = final.locator("button[data-response-citation-target]");
     assert.equal(await button.count(), 1);
     assert.equal(await button.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
