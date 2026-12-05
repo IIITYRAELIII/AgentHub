@@ -1139,22 +1139,32 @@ export function createDesktopTaskHistoryFactory({
       })
     ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
       const matchingTurns = history.filter(item => String(item.id ?? "").trim() === completedTurnId);
-      const needsTerminalProjection = binding.provider === "codex" && !completedOnly && params.before == null
+      const priorTurn = matchingTurns[0];
+      const priorRevision = Number(priorTurn?.terminalRevision ?? priorTurn?.completedAtRevision);
+      const mayNeedTerminalProjection = binding.provider === "codex" && params.before == null
         && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
+        && (!priorRevision || priorRevision === completed.terminalRevision)
         && matchingTurns.length <= 1 && matchingTurns.every(item => {
           const source = historySources.get(item);
           return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
             && !completedHistoryTurn(item);
         });
+      const priorAgents = mayNeedTerminalProjection && Array.isArray(priorTurn?.messages)
+        ? priorTurn.messages.filter(message => message?.role === "agent"
+          && message.kind !== "subagent" && !String(message.itemId ?? "").includes(":subagent:")) : [];
+      const syntheticItemId = `${completedTurnId}:agent:final`;
+      const priorFinal = priorAgents.find(message => message.itemId === syntheticItemId)
+        ?? priorAgents.findLast(message => ["final", "final_answer", "finalAnswer"].includes(message.phase));
+      const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
+        || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
+          && !Array.isArray(priorFinal.responseAnnotationReferences)));
       const terminal = needsTerminalProjection ? committedOpening ? completed
         : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
       const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
         && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
         && terminal.text === completed.text;
-      const priorFinal = matchingTurns[0]?.messages?.findLast(message => message.role === "agent"
-        && message.kind !== "subagent" && ["final", "final_answer", "finalAnswer"].includes(message.phase));
       const hasCitationProjection = exactTerminal && Array.isArray(terminal.responseAnnotationReferences)
-        && (!priorFinal || priorFinal.itemId === `${completedTurnId}:agent:final`
+        && (!priorFinal || priorFinal.itemId === syntheticItemId
           || (terminal.responseItemId && priorFinal.itemId === terminal.responseItemId));
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,

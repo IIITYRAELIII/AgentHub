@@ -143,7 +143,10 @@ final and a browser frame with working cards are separate observations.
   The first page can also synthesize a final before terminal history persists.
   Project exact references and the addressed user packets from the already
   committed revision. Hold history persistence and the follow-up read to
-  verify that a cold browser shows the card in that first response.
+  verify that a cold browser shows the card in that first response. An
+  already projected array, including an empty one, wins even on a provisional
+  row. Position missing packets using exact neighboring command IDs in the
+  committed order, preserving the order of messages already in the page.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact

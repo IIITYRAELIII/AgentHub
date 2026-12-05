@@ -3502,3 +3502,46 @@ test("history API extracts retained raw quotes without receipts and keeps explic
   assert.equal(users[3].text, "Запрос");
   assert.equal(setup.state.history[0].messages[0].text, raw);
 });
+
+test("provisional exact final with explicit empty references stays cleared", async () => {
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "first-final" };
+  const text = "Result Цитата 1";
+  const summary = { ...identity, text, terminalRevision: 1, updatedAt: "2026-07-30T11:00:00Z" };
+  const annotations = [{ text: "Exact source", annotation: "Comment" }];
+  const user = { role: "user", itemId: "root", clientUserMessageId: "cited-prompt", text: "Question", responseAnnotations: annotations };
+  const final = { role: "agent", phase: "final", itemId: "native-final", text, responseAnnotationReferences: [] };
+  const references = [{ index: 1, position: { start: 7, end: text.length },
+    target: { clientUserMessageId: "cited-prompt", explicitBatch: true, batchScoped: true } }];
+  const { desktopTaskHistory } = fixture({
+    run: null,
+    history: [{ id: identity.turnId, active: true, terminalRevision: 1, messages: [user, final] }],
+    latestMessage: () => summary,
+    committedAnswer: () => ({ ...summary, responseItemId: final.itemId, responseAnnotationReferences: references, userMessages: [user] }),
+  });
+  const item = (await desktopTaskHistory({})).items.find(turn => turn.id === identity.turnId);
+  const refs = item.messages.find(message => message.itemId === final.itemId).responseAnnotationReferences;
+  assert.deepEqual(refs, []);
+});
+
+
+test("first history inserts missing addressed steer in original order", async () => {
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "first-final" };
+  const text = "Result Цитата 1";
+  const summary = { ...identity, text, terminalRevision: 1, updatedAt: "2026-07-30T11:00:00Z" };
+  const user = (id) => ({ role: "user", itemId: id, clientUserMessageId: id,
+    text: id, responseAnnotations: [{ text: id, annotation: id }] });
+  const packets = ["root", "steer-earlier", "steer-later"].map(user);
+  const references = [{ index: 1, position: { start: 7, end: text.length },
+    target: { clientUserMessageId: "steer-earlier", explicitBatch: true, batchScoped: true } }];
+  const final = { role: "agent", phase: "final", itemId: "native-final", text };
+  const { desktopTaskHistory } = fixture({
+    run: null,
+    history: [{ id: identity.turnId, active: true, messages: [packets[0], packets[2], final] }],
+    latestMessage: () => summary,
+    committedAnswer: () => ({ ...summary, responseItemId: final.itemId, clientUserMessageId: "root",
+      responseAnnotationReferences: references, userMessages: packets }),
+  });
+  const item = (await desktopTaskHistory({})).items.find(turn => turn.id === identity.turnId);
+  const order = item.messages.filter(message => message.role === "user").map(message => message.clientUserMessageId);
+  assert.deepEqual(order, ["root", "steer-earlier", "steer-later"]);
+});

@@ -889,21 +889,36 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   if (targetIds.size && Array.isArray(completedTurn.userMessages)) {
     const rootId = completedTurn.clientUserMessageId;
     if (rootId) targetIds.add(rootId);
-    for (const user of completedTurn.userMessages) {
-      const id = user?.clientUserMessageId;
-      if (user?.role !== "user" || !targetIds.delete(id)) continue;
-      const sameUser = (message) => message?.role === "user" && message.clientUserMessageId === id;
-      const supplied = completedTurn.userMessages.filter(sameUser);
-      const existing = messages.filter(sameUser);
-      if (supplied.length !== 1 || existing.length > 1) continue;
+    const packets = completedTurn.userMessages.filter(message => message?.role === "user" && message.clientUserMessageId);
+    const packetCounts = new Map();
+    for (const { clientUserMessageId: id } of packets) packetCounts.set(id, (packetCounts.get(id) ?? 0) + 1);
+    const currentUser = id => messages.filter(message => message?.role === "user" && message.clientUserMessageId === id);
+    for (const [position, user] of packets.entries()) {
+      const id = user.clientUserMessageId;
+      if (!targetIds.delete(id) || packetCounts.get(id) !== 1) continue;
+      const existing = currentUser(id);
+      if (existing.length > 1) continue;
       if (!existing.length) {
-        const firstUser = id === rootId ? messages.findIndex(message => message?.role === "user") : -1;
-        const index = firstUser >= 0 ? firstUser : agent ? messages.indexOf(agent) : messages.length;
+        const end = agent ? messages.indexOf(agent) : messages.length;
+        let index = end;
+        for (const next of packets.slice(position + 1)) {
+          if (packetCounts.get(next.clientUserMessageId) !== 1) continue;
+          const matches = currentUser(next.clientUserMessageId);
+          if (matches.length !== 1) continue;
+          const anchor = messages.indexOf(matches[0]);
+          if (anchor >= end) continue;
+          index = anchor;
+          break;
+        }
+        if (index === end && id === rootId) {
+          const firstUser = messages.findIndex(message => message?.role === "user");
+          if (firstUser >= 0 && firstUser < end) index = firstUser;
+        }
         messages.splice(index, 0, structuredClone(user));
-      } else if (!Array.isArray(existing[0].responseAnnotations) && Array.isArray(supplied[0].responseAnnotations)) {
-        existing[0].responseAnnotations = structuredClone(supplied[0].responseAnnotations);
+      } else if (!Array.isArray(existing[0].responseAnnotations) && Array.isArray(user.responseAnnotations)) {
+        existing[0].responseAnnotations = structuredClone(user.responseAnnotations);
         if (existing[0].responseAnnotationRequest == null) {
-          existing[0].responseAnnotationRequest = supplied[0].responseAnnotationRequest;
+          existing[0].responseAnnotationRequest = user.responseAnnotationRequest;
         }
       }
     }
