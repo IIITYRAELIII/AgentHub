@@ -163,6 +163,9 @@ final and a browser frame with working cards are separate observations.
   revision 1 confirms the same provider, Thread, turn and final body, preserve
   the live final's exact references if the snapshot omits them. Check that the
   card survives promotion, revision binding and history without another read.
+  Revision 1 can also be the first observation of a final anywhere in a full
+  catalog snapshot. Creating or configuring an empty Stream must apply that
+  final even when the browser has no live overlay for it.
   The first page can also synthesize a final before terminal history persists.
   Project exact references and the addressed user packets from the already
   committed revision. Hold history persistence and the follow-up read to
