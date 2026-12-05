@@ -3116,6 +3116,7 @@ test("the initial terminal revision binds citation references only from the same
   const accept = (message, incoming = completion) => (
     lifecycle.snapshotCompletionReplacement(overlay(message), incoming, { bindInitialRevision: true })
   );
+  assert.equal(lifecycle.snapshotCompletionReplacement(undefined, completion, { bindInitialRevision: true }), completion);
   assert.equal(accept(final).references, references);
   assert.equal(lifecycle.snapshotCompletionReplacement(overlay(final), completion), completion);
   assert.deepEqual(accept(final, { ...completion, references: [] }).references, []);
