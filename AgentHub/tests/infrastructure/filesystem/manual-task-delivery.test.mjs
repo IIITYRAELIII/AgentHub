@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, readdir, stat, utimes, rm, writeFile, unlink, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { readManualTaskDelivery } from "../../../src/infrastructure/filesystem/manual-task-delivery.mjs";
 import { createManualDevResolutionBinding, assertNativeMergedResults } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
 import { verifyManualDevResolutionReview } from "../../../src/infrastructure/persistence/manual-dev-resolution-review.mjs";
@@ -106,7 +108,7 @@ test("ordinary Close removes dirty unpublished artifacts with no publication or 
   const unpublished = await f.commit(f.managed.projectRoot);
   assert.notEqual(unpublished, f.base);
   await writeFile(path.join(f.managed.projectRoot, "unpublished.txt"), "dirty result");
-  await mkdir(path.join(f.managed.projectRoot, "WIP"));
+  await mkdir(path.join(f.managed.projectRoot, "WIP"), { recursive: true });
   await writeFile(path.join(f.managed.projectRoot, "WIP", "local.txt"), "ignored data");
   await f.git(["branch", "unrelated", f.base]);
   f.taskGit.cleanupPreview = () => assert.fail("Close should not prepare a cleanup preview");
@@ -1505,6 +1507,225 @@ test("batch Complete resumes its exact original after SQLite reopen without repl
   assert.deepEqual(catalog.mcpOperation(child.requestId), child);
   assert.deepEqual(board.task(f.task.id), first);
   assert.equal(board.task(later.id).status, "done");
+});
+
+test("batch Complete retains the original across process exits at Done, historical archive and current Close", { timeout: 180_000 }, async t => {
+  const f = await publicFixture(t);
+  const workspaceId = f.task.workspaceId;
+  const refused = f.raw.create({ text: "Delivery changed after workflow admission", bucket: "workspace", workspaceId });
+  const refusedBefore = f.board.task(refused.id);
+  const later = f.raw.create({ text: "Continue after an independent refusal", bucket: "workspace", workspaceId });
+  const fresh = f.raw.create({ text: "Close a newly admitted batch", bucket: "workspace", workspaceId });
+  await f.taskGit.prepare({ taskId: refused.id, projectRoot: f.repo, dependencyMode: "skip" });
+  const laterWork = await f.taskGit.prepare({ taskId: later.id, projectRoot: f.repo, dependencyMode: "skip" });
+  const freshWork = await f.taskGit.prepare({ taskId: fresh.id, projectRoot: f.repo, dependencyMode: "skip" });
+  const preservedFile = path.join(f.managed.projectRoot, "local-legacy.txt");
+  await f.confirmDelivery();
+  const batch = { request_id: "batch-process-restart", task_ids: [f.task.id, refused.id, later.id], manual_delivery: f.input };
+  const childId = (stage, taskId = f.task.id, batchId = batch.request_id) =>
+    `batch-${stage}-${sha(JSON.stringify([batchId, taskId]))}`;
+  const refusal = "fixture: delivery changed after Done admission";
+  const moduleUrl = name => JSON.stringify(new URL(`../../../src/${name}.mjs`, import.meta.url).href);
+  const worker = `
+    import { writeSync } from "node:fs";
+    import path from "node:path";
+    import { HubMcpService } from ${moduleUrl("application/hub-mcp-service")};
+    import { TaskBoardService } from ${moduleUrl("application/task-board-service")};
+    import { TaskLifecycleService } from ${moduleUrl("application/task-lifecycle-service")};
+    import { TaskBoardStore } from ${moduleUrl("infrastructure/persistence/task-board-store")};
+    import { WorkspaceCatalogStore } from ${moduleUrl("infrastructure/persistence/workspace-catalog-store")};
+    import { TaskGitWorkspaceService } from ${moduleUrl("infrastructure/filesystem/task-git-workspace")};
+    import { TaskIntegrationGitService } from ${moduleUrl("infrastructure/filesystem/task-integration-git")};
+    import { TaskIntegrationService } from ${moduleUrl("application/task-integration-service")};
+    import { readManualTaskDelivery } from ${moduleUrl("infrastructure/filesystem/manual-task-delivery")};
+    import { mcpArgumentsHash } from ${moduleUrl("domain/mcp-arguments-hash")};
+    const { root, runtimeRoot, batch, stage, cutId, threadId, refusedTaskId, refusal } = JSON.parse(process.argv[1]);
+    const databaseFile = path.join(root, "journal.sqlite");
+    const catalog = new WorkspaceCatalogStore({ databaseFile });
+    await catalog.load();
+    const raw = new TaskBoardStore({ databaseFile });
+    const board = new TaskBoardService({ store: raw, workspaceCatalog: catalog });
+    const taskGit = new TaskGitWorkspaceService({ dataDir: path.join(root, "data"), runtimeRoot, recordTiming: () => {},
+      readManualDelivery: args => readManualTaskDelivery({ ...args, verifyInstalled: async () => true,
+        status: async () => ({ pid: 1, running: true, ready: true, current: "manual",
+          runningRelease: "manual", restartRequired: false }) }) });
+    if (stage === "failed") {
+      const readDelivery = taskGit.manualDeliveryPreviewOwned.bind(taskGit);
+      let reads = 0;
+      taskGit.manualDeliveryPreviewOwned = args => {
+        if (args.task.id === refusedTaskId && ++reads === 2) throw new Error(refusal);
+        return readDelivery(args);
+      };
+    }
+    const releasePreflight = new TaskIntegrationService({ taskGitWorkspaces: taskGit,
+      releaseGitWorkspaces: new TaskIntegrationGitService({ dataDir: path.join(root, "data") }),
+      releasePlanner: { plan: () => { throw new Error("unexpected release plan"); } },
+      readPublicationState: () => { throw new Error("unexpected publication read"); } });
+    const lifecycle = new TaskLifecycleService({
+      taskBoard: board, workspaceCatalog: catalog, taskGitWorkspaces: taskGit, releasePreflight });
+    const hub = new HubMcpService({ workspaceCatalog: catalog, taskBoard: board, taskLifecycle: lifecycle,
+      taskGitWorkspaces: taskGit, workLog: { threadTurns: () => [] }, attachmentDirectory: root, secret: "fixture" });
+    const interrupt = () => { writeSync(1, "interrupted:" + stage); process.exit(73); };
+    const complete = catalog.completeMcpOperation.bind(catalog);
+    catalog.completeMcpOperation = (id, ...args) => {
+      if (id === cutId) {
+        if (stage === "done") throw new Error("fixture: lost the Done receipt");
+        interrupt();
+      }
+      return complete(id, ...args);
+    };
+    const unknown = catalog.markMcpOperationUnknown.bind(catalog);
+    catalog.markMcpOperationUnknown = (id, ...args) => {
+      if (id === cutId && stage === "failed") interrupt();
+      const result = unknown(id, ...args);
+      if (id === cutId && stage === "done") interrupt();
+      return result;
+    };
+    try {
+      const args = { ...batch, context_token: hub.contextToken({ provider: "codex", threadId }) };
+      if (stage === "done") {
+        await hub.call("hub_task_get", { context_token: args.context_token, task_id: batch.task_ids[0] });
+        const task = board.task(batch.task_ids[0]);
+        const binding = catalog.resolveThread({ provider: "codex", threadId });
+        // The pre-Close owner admitted the parent without a mode and sent Done
+        // as its first child, before it could admit an archive preview.
+        catalog.beginMcpOperation({ requestId: batch.request_id, workspaceId: task.workspaceId,
+          streamId: binding.streamId, provider: "codex", threadId,
+          toolName: "hub_task_complete_batch", argumentsHash: mcpArgumentsHash(batch) });
+        await hub.call("hub_task_status_update", { context_token: args.context_token, task_id: task.id,
+          request_id: cutId, status: "done", expected_task_revision: task.revision,
+          expected_workflow_status: task.workflowStatus, manual_delivery: batch.manual_delivery });
+      } else if (stage === "preview") {
+        // Admit the preview an older Hub would have issued for this batch.
+        // Current batches without a historical preview use direct Close.
+        await hub.call("hub_task_complete", { context_token: args.context_token, task_id: batch.task_ids[0],
+          request_id: cutId, completion_mode: "archive", retain_artifacts: true });
+      }
+      await hub.submitTaskOperation("hub_task_complete_batch", args);
+      const result = await hub.joinSubmittedTaskOperation(args);
+      writeSync(1, JSON.stringify(result));
+    } finally {
+      raw.close();
+      catalog.close();
+    }
+  `;
+  const start = (stage, threadId, input = batch) => promisify(execFile)(process.execPath, [
+    "--input-type=module", "--eval", worker,
+    JSON.stringify({ root: f.root, runtimeRoot: f.runtimeRoot, batch: input, stage,
+      cutId: stage === "failed" ? childId("done", refused.id)
+        : childId(stage === "close" ? "archive" : stage, input.task_ids[0], input.request_id), threadId,
+      refusedTaskId: refused.id, refusal }),
+  ], { timeout: 30_000, windowsHide: true });
+  const interrupt = async (stage, threadId = "rm") => {
+    const error = await start(stage, threadId).then(({ stdout }) => {
+      assert.fail(`Expected interruption at ${stage}, got ${stdout}`);
+    }, failure => failure);
+    assert.equal(error.code, 73, error.stderr || error.stdout);
+    assert.equal(error.stdout, `interrupted:${stage}`);
+  };
+  await interrupt("done");
+  const original = f.catalog.mcpOperation(batch.request_id);
+  const doneOutcome = f.board.lifecycleOutcome(childId("done"));
+  assert.equal(original.status, "pending");
+  assert.equal(f.catalog.mcpOperation(childId("done")).status, "unknown");
+  assert.equal(f.board.task(f.task.id).workflowStatus, "done", f.catalog.mcpOperation(childId("done")).error);
+  assert.equal(f.catalog.mcpOperation(childId("preview")), null);
+  await writeFile(preservedFile, "Uncommitted historical work");
+  const unproved = JSON.parse((await start(null, "rm")).stdout);
+  assert.equal(unproved.taskOperation.status, "unknown");
+  assert.equal(unproved.result.resolutionDeferred, true);
+  assert.deepEqual(unproved.result.results.map(item => [item.taskId, item.stage, item.outcome]),
+    batch.task_ids.map(taskId => [taskId, "completion_mode", "unknown"]));
+  assert.equal(unproved.result.results[0].doneReceipt.requestId, childId("done"));
+  assert.equal(f.catalog.mcpOperation(childId("archive")), null);
+  assert.equal(f.catalog.mcpOperation(childId("done", later.id)), null);
+  assert.equal(await readFile(preservedFile, "utf8"), "Uncommitted historical work");
+  assert.equal(await f.git(["rev-parse", f.managed.branch]), f.base);
+
+  await interrupt("preview");
+  assert.equal(f.catalog.mcpOperation(childId("preview")).status, "pending");
+  assert.equal(f.catalog.mcpOperation(childId("archive")), null);
+  const other = await f.catalog.runMutation(() => f.catalog.createStream({ workspaceId, name: "Other caller" }));
+  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "codex", threadId: "other", streamId: other.id }));
+  await f.catalog.runMutation(() => f.catalog.bindThread({ provider: "codex", threadId: "rotated", streamId: original.streamId }));
+  await assert.rejects(start("archive", "other"), error => {
+    assert.match(error.stderr, /request_id was already used for another operation/u);
+    return true;
+  });
+  await assert.rejects(start("archive", "rotated", { ...batch, task_ids: [later.id] }), error => {
+    assert.match(error.stderr, /request_id was already used for another operation/u);
+    return true;
+  });
+  await interrupt("archive", "rotated");
+  const done = f.catalog.mcpOperation(childId("done"));
+  assert.equal(done.status, "succeeded");
+  assert.deepEqual(f.board.lifecycleOutcome(childId("done")), doneOutcome);
+  const preview = f.catalog.mcpOperation(childId("preview"));
+  const archived = f.board.task(f.task.id);
+  const archiveOutcome = f.board.lifecycleOutcome(childId("archive"));
+  assert.equal(preview.status, "succeeded");
+  assert.equal(archived.status, "done");
+  assert.ok(archiveOutcome);
+  assert.equal(f.catalog.mcpOperation(childId("archive")).status, "pending");
+  assert.equal(f.board.task(later.id).status, later.status);
+
+  await interrupt("failed", "rotated");
+  const refusedDoneId = childId("done", refused.id);
+  const failedTransition = f.board.lifecycleTransition(refusedDoneId);
+  assert.equal(failedTransition.phase, "failed");
+  assert.equal(failedTransition.error, refusal);
+  assert.equal(f.catalog.mcpOperation(refusedDoneId).status, "pending");
+  assert.equal(f.catalog.mcpOperation(childId("done", later.id)), null);
+
+  const resumed = JSON.parse((await start(null, "rotated")).stdout);
+  assert.equal(resumed.taskOperation.status, "succeeded");
+  assert.equal(resumed.taskOperation.argumentsHash, original.argumentsHash);
+  assert.equal(resumed.taskOperation.threadId, original.threadId);
+  assert.equal(resumed.taskOperation.createdAtMs, original.createdAtMs);
+  const [first, incomplete, next] = resumed.result.results;
+  assert.deepEqual([first.taskId, incomplete.taskId, next.taskId], batch.task_ids);
+  assert.equal(first.outcome, "archived");
+  assert.equal(first.doneReceipt.requestId, done.requestId);
+  assert.equal(first.receipt.requestId, childId("archive"));
+  assert.equal(incomplete.stage, "done");
+  assert.equal(incomplete.outcome, "failed");
+  assert.equal(incomplete.error, refusal);
+  assert.equal(incomplete.receipt.requestId, refusedDoneId);
+  assert.equal(f.catalog.mcpOperation(refusedDoneId).result.operatorReconciliation.durableState, "failed_transition");
+  assert.deepEqual(f.board.lifecycleTransition(refusedDoneId), failedTransition);
+  assert.equal(f.catalog.mcpOperation(childId("preview", refused.id)), null);
+  assert.equal(next.outcome, "archived");
+  assert.deepEqual(f.board.task(refused.id), refusedBefore);
+  assert.deepEqual(f.board.task(f.task.id), archived);
+  assert.deepEqual(f.catalog.mcpOperation(childId("done")), done);
+  assert.deepEqual(f.catalog.mcpOperation(childId("preview")), preview);
+  assert.deepEqual(f.board.lifecycleOutcome(childId("archive")), archiveOutcome);
+  assert.equal(await readFile(preservedFile, "utf8"), "Uncommitted historical work");
+  assert.ok((await stat(laterWork.projectRoot)).isDirectory());
+  assert.equal(await f.git(["rev-parse", laterWork.branch]), f.base);
+  const repeated = JSON.parse((await start(null, "rotated")).stdout);
+  assert.deepEqual(repeated.result, resumed.result);
+  assert.equal(await f.git(["rev-parse", f.managed.branch]), f.base);
+
+  const freshBatch = { request_id: "new-direct-batch", task_ids: [fresh.id] };
+  await assert.rejects(start("close", "rotated", freshBatch), error => {
+    assert.equal(error.code, 73, error.stderr || error.stdout);
+    assert.equal(error.stdout, "interrupted:close");
+    return true;
+  });
+  const closeId = childId("archive", fresh.id, freshBatch.request_id);
+  const closed = f.board.task(fresh.id);
+  const closeOutcome = f.board.lifecycleOutcome(closeId);
+  assert.equal(closed.status, "done");
+  assert.ok(closeOutcome);
+  assert.equal(f.catalog.mcpOperation(closeId).status, "pending");
+  assert.equal(f.catalog.mcpOperation(childId("preview", fresh.id, freshBatch.request_id)), null);
+  await assert.rejects(stat(freshWork.projectRoot), { code: "ENOENT" });
+  const freshReadback = JSON.parse((await start(null, "rotated", freshBatch)).stdout);
+  assert.equal(freshReadback.taskOperation.status, "succeeded");
+  assert.equal(freshReadback.result.results[0].outcome, "archived");
+  assert.deepEqual(f.board.task(fresh.id), closed);
+  assert.deepEqual(f.board.lifecycleOutcome(closeId), closeOutcome);
 });
 
 test("batch Complete uses the existing delivery proof for Done before archive", async t => {

@@ -1147,20 +1147,31 @@ operation ID and arguments hash for the same page reads.
 
 ### Batch Task archive (ADR-HUB-466)
 
-`hub_task_complete_batch` archives the unique Task IDs in supplied order.
+`hub_task_complete_batch` closes the unique Task IDs in supplied order.
 Each item reports its own outcome and exact child receipt when one exists.
-Batch archive retains artifacts and history and keeps its inventory preview,
-token, Task lease and CAS. Optional
-`manual_delivery` invokes the existing Done transition with its real proof
-before archive, leaving each failed or unresolved item visible in the result.
+New batches bind direct Close in the original receipt at admission. For older
+unmarked batches, an exact admitted Close child can continue that item. An
+exact retain-artifacts preview under the same batch authorizes the archival
+path for the remaining items, including those without a preview yet. The
+archive keeps its preview, token, Task lease and CAS. Where neither mode is
+proved, the item reports UNKNOWN and the batch retains that ordered summary
+as UNKNOWN without admitting new work for that item. Optional
+`manual_delivery` invokes the existing verified Done transition before
+closure, leaving each failed or unresolved item visible in the result.
 A bounded batch preserves the full index of item outcomes in the outer receipt.
 
-An exact aggregate repeat may read existing child receipts and admit only
-missing stages under deterministic child IDs. An unresolved archive can
-settle through the single-card reconciler when its exact admitted evidence
-exists. A missing or unresolved effect is never labeled an archived Task.
-Terminal child receipts are not replayed. Terminal aggregate readback is
-immutable; an unresolved child has its own canonical readback.
+Startup retains an interrupted aggregate as UNKNOWN when its summary was
+lost. The original request with identical arguments can continue from the
+same authenticated Workspace, Stream and provider after Thread rotation.
+The saved actor and deterministic child IDs remain attached to that batch.
+The repeat reads terminal children and admits missing stages. An UNKNOWN Done
+can settle from its exact committed workflow outcome or a durable failure
+through the existing workflow reconciler. An UNKNOWN retain-only
+preview can read its exact saved result or obtain a current token through the
+single-card preview owner. An unresolved Close or historical archive can settle
+through its single-card reconciler when its exact admitted evidence exists.
+A missing or unresolved effect is never labeled an archived Task. Terminal
+child receipts are not replayed. Terminal aggregate readback is immutable.
 
 Successful complete/delete preview compaction preserves action, token, exact
 Task identity/revision and the complete preview digest/length within 64 KiB.

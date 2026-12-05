@@ -1400,14 +1400,27 @@ export class WorkspaceCatalogStore {
     ).get(id));
   }
 
-  markMcpOperationUnknown(requestId, error) {
+  markMcpOperationUnknown(requestId, error, { argumentsHash, batchSummary } = {}) {
     const id = safeIdentifier(requestId, "MCP request id");
     if (this.claimCustodyForOriginal(id)) throw new TaskClaimContinuationWithdrawnError();
-    this.#database.prepare(`
-      UPDATE hub_mcp_operations
-      SET receipt_state = 'unknown', error_text = ?, completed_at_ms = ?
-      WHERE request_id = ? AND receipt_state IN ('pending', 'reconciling')
-    `).run(String(error?.message ?? error ?? "authoritative reconciliation is unavailable").slice(0, 4000), this.#nowMs(), id);
+    const reason = String(error?.message ?? error ?? "authoritative reconciliation is unavailable").slice(0, 4000);
+    if (batchSummary) {
+      const changed = this.#database.prepare(`
+        UPDATE hub_mcp_operations
+        SET receipt_state = 'unknown', result_json = ?,
+            error_text = CASE WHEN receipt_state = 'unknown' THEN error_text ELSE ? END,
+            completed_at_ms = COALESCE(completed_at_ms, ?)
+        WHERE request_id = ? AND tool_name = 'hub_task_complete_batch' AND arguments_hash = ?
+          AND status = 'pending' AND receipt_state IN ('pending', 'reconciling', 'unknown')
+      `).run(compactMcpOperationResult(batchSummary), reason, this.#nowMs(), id, argumentsHash);
+      if (Number(changed.changes) !== 1) throw new Error("Unknown batch summary receipt identity differs");
+    } else {
+      this.#database.prepare(`
+        UPDATE hub_mcp_operations
+        SET receipt_state = 'unknown', error_text = ?, completed_at_ms = ?
+        WHERE request_id = ? AND receipt_state IN ('pending', 'reconciling')
+      `).run(reason, this.#nowMs(), id);
+    }
     return mcpOperationFromRow(this.#database.prepare(
       "SELECT * FROM hub_mcp_operations WHERE request_id = ?",
     ).get(id));
