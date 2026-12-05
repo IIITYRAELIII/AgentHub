@@ -344,7 +344,9 @@ test("existing command trace receives numeric per-original cleanup bytes/time an
     assert.equal(span.stage, "storage-update-artifact-prune");
     assert.ok(f.store.getReadonly(span.commandId));
     assert.ok(span.monotonicDurationMs >= 0);
-    assert.deepEqual(Object.keys(span.metadata).sort(), ["artifactClass", "logicalBytes", "partial", "reconciliation"]);
+    const timings = ["inventoryMs", "validationMs", "checkpointMs", "nativeDeleteMs", "sqlitePersistenceMs", "sqliteQueueMs"];
+    assert.deepEqual(Object.keys(span.metadata).sort(), ["artifactClass", "logicalBytes", "partial", "reconciliation", ...timings].sort());
+    for (const key of timings) assert.ok(Number.isFinite(span.metadata[key]) && span.metadata[key] >= 0, key);
   }
 });
 
