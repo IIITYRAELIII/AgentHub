@@ -19,13 +19,11 @@ const OPENAI_ENDPOINT = "https://api.openai.com/v1";
 
 export function openCodeSettings(value, configDirectory) {
   if (value?.enabled !== true) return null;
-  if (typeof value.executable !== "string" || !value.executable.trim()
-    || typeof value.workingDirectory !== "string" || !value.workingDirectory.trim()) {
-    throw new Error("OpenCode requires an executable and an explicit working directory");
+  if (typeof value.executable !== "string" || !value.executable.trim()) {
+    throw new Error("OpenCode requires an executable");
   }
   return {
     executable: path.resolve(configDirectory, value.executable),
-    workingDirectory: path.resolve(configDirectory, value.workingDirectory),
     allowTools: value.allowTools === true,
   };
 }
@@ -114,12 +112,9 @@ export class OpenCodeServer {
   }
 
   async assertDirectory(directory) {
-    const [configured, actual] = await Promise.all([
-      realpath(this.config.workingDirectory), realpath(directory),
-    ]);
-    if (path.relative(configured, actual) !== "") {
-      throw new Error("OpenCode is enabled only for its configured pilot working directory");
-    }
+    if (!directory) throw new Error("Укажи рабочую папку потока OpenCode");
+    const actual = await realpath(directory);
+    if (!(await stat(actual)).isDirectory()) throw new Error("Рабочая папка OpenCode должна быть каталогом");
     return actual;
   }
 
@@ -159,7 +154,6 @@ export class OpenCodeServer {
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(this.config.executable)) hash.update(chunk);
     if (hash.digest("hex") !== WINDOWS_X64_SHA256) throw new Error(`Expected official OpenCode ${OPEN_CODE_VERSION} for Windows x64`);
-    const directory = await realpath(this.config.workingDirectory);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PROCESS_ENV.test(name)));
     const password = randomBytes(32).toString("hex");
     Object.assign(env, {
@@ -180,7 +174,7 @@ export class OpenCodeServer {
     const catalogVersion = await this.#catalogVersion();
     if (this.#closing) throw new Error("OpenCode is shutting down");
     const child = spawn(this.config.executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
-      cwd: directory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+      cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     });
     this.#child = child;
     const lifetime = new AbortController();
@@ -196,13 +190,13 @@ export class OpenCodeServer {
       const origin = await waitForOrigin(child);
       // Drain output without logging the provider's request data.
       child.stdout.resume();
-      const request = async (endpoint, { method = "GET", body, signal, open = false } = {}) => {
+      const request = async (endpoint, { method = "GET", body, signal, open = false, directory } = {}) => {
         const response = await fetch(origin + endpoint, {
           method,
           headers: {
             authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
             "content-type": "application/json",
-            "x-opencode-directory": encodeURIComponent(directory),
+            ...(directory ? { "x-opencode-directory": encodeURIComponent(directory) } : {}),
           },
           body: body === undefined ? undefined : JSON.stringify(body),
           signal: AbortSignal.any([lifetime.signal, ...(signal ? [signal] : []),
@@ -223,7 +217,7 @@ export class OpenCodeServer {
         await request(`/auth/${encodeURIComponent(id)}`, { method: "PUT", body: { type: "api", key } });
       }
       if (this.#closing) throw new Error("OpenCode is shutting down");
-      this.#connection = { request, directory, lifetime: lifetime.signal, configured: new Set(credentials.keys()), catalogVersion };
+      this.#connection = { request, lifetime: lifetime.signal, configured: new Set(credentials.keys()), catalogVersion };
       return this.#connection;
     } catch (error) {
       if (child.pid && child.exitCode === null && child.signalCode === null) await stopProcessTree(child.pid);

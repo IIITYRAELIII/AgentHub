@@ -7527,13 +7527,9 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
 }));
 let openCodeRequest = null;
-function requestOpenCodeCredentials(params, visible) {
-  if (openCodeRequest) {
-    if (params.operation === "list") return openCodeRequest;
-    agentHub.setOpenCodeProviders(null, "Дождитесь завершения текущей операции");
-    return;
-  }
-  if (visible) agentHub.setOpenCodeProviders(null, "Загрузка…");
+function requestOpenCodeCredentials(params) {
+  if (openCodeRequest) return openCodeRequest;
+  agentHub.setOpenCodeProviders(null, "Загрузка…", true);
   openCodeRequest = (async () => {
     try {
       if (!await hasLocalWorkspaceFileAccess()) throw new Error();
@@ -7547,15 +7543,15 @@ function requestOpenCodeCredentials(params, visible) {
       agentHub.setOpenCodeProviders(providers, params.operation === "remove" ? "Ключ удалён"
         : params.operation === "save" ? "Ключ сохранён" : "");
     } catch (error) {
-      if (visible) agentHub.setOpenCodeProviders(null,
+      agentHub.setOpenCodeProviders(null,
         error?.message?.startsWith("Завершите активные ходы OpenCode") ? error.message : "Подключение OpenCode не обновилось");
     }
   })().finally(() => { openCodeRequest = null; });
   return openCodeRequest;
 }
-agentHub.bindOpenCodeCredentialHandler(params => requestOpenCodeCredentials(params, true));
-agentHub.on("opencode:credentials", () => requestOpenCodeCredentials({ operation: "list" }, true));
-agentHub.on("opencode:models", () => requestOpenCodeCredentials({ operation: "list" }, false));
+agentHub.bindOpenCodeCredentialHandler(requestOpenCodeCredentials);
+agentHub.on("opencode:credentials", () => requestOpenCodeCredentials({ operation: "list" }));
+agentHub.on("opencode:models", () => requestOpenCodeCredentials({ operation: "list" }));
 
 function applyProviderLoginReply(result) {
   if (!Array.isArray(result?.accounts)) return;

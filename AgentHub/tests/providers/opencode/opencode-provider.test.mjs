@@ -7,6 +7,8 @@ const run = (id, threadId) => ({
 });
 const nextEventLoopTurn = () => new Promise(resolve => setImmediate(resolve));
 const emptyFeed = () => new Response(new ReadableStream({ start(controller) { controller.close(); } }));
+const sessionInfo = route => ({ id: route.split("/")[2], directory: "fixture" });
+const isSessionRead = route => /^\/session\/ses_[\w-]+$/u.test(route);
 
 function assistant(sessionID, parentID, text, error) {
   return {
@@ -20,7 +22,7 @@ function assistant(sessionID, parentID, text, error) {
 
 function providerFor(server, overrides = {}) {
   return createOpenCodeProvider({
-    server: { assertDirectory: async () => {}, ...server },
+    server: { assertDirectory: async directory => directory, ...server },
     creationTarget: () => ({}),
     saveState: async () => {},
     reindexRun: () => {},
@@ -54,7 +56,8 @@ test("recovery repeats a concurrent preflight on the new server before reserving
   });
 
   const oldConnection = { lifetime: oldLifetime.signal, async request(route, { body, signal } = {}) {
-    if (route === "/event") return emptyFeed();
+    if (!body && isSessionRead(route)) return sessionInfo(route);
+    if (route === "/global/event") return emptyFeed();
     if (route === `/session/${firstThread}/message?limit=1`) {
       if (!seeded) return [];
       firstRead.resolve();
@@ -75,7 +78,8 @@ test("recovery repeats a concurrent preflight on the new server before reserving
     throw new Error(`Unexpected old route ${route}`);
   } };
   const replacement = { lifetime: new AbortController().signal, async request(route, { body } = {}) {
-    if (route === "/event") return emptyFeed();
+    if (!body && isSessionRead(route)) return sessionInfo(route);
+    if (route === "/global/event") return emptyFeed();
     const [, , thread] = route.split("/");
     if (route.endsWith("?limit=1")) {
       newReads.push(thread);
@@ -135,7 +139,8 @@ test("a failed catalog read from a replaced generation repeats only preflight", 
   const connection = id => ({
     id, lifetime: new AbortController().signal,
     async request(route, { body } = {}) {
-      if (route === "/event") return emptyFeed();
+      if (!body && isSessionRead(route)) return sessionInfo(route);
+      if (route === "/global/event") return emptyFeed();
       if (route.endsWith("?limit=1")) return [];
       posts.push({ id, model: body.model });
       return Response.json(assistant(thread, body.messageID, "updated catalog"));
@@ -161,6 +166,17 @@ test("a failed catalog read from a replaced generation repeats only preflight", 
   assert.deepEqual(posts, [{ id: "replacement", model: { providerID: "anthropic", modelID: "claude-new" } }]);
 });
 
+test("a session bound to another directory cannot receive a provider POST", async () => {
+  const thread = "ses_other_directory";
+  const connection = { lifetime: new AbortController().signal, async request(route, options) {
+    assert.equal(route, `/session/${thread}`);
+    assert.equal(options.directory, "fixture");
+    return { id: thread, directory: "other-fixture" };
+  } };
+  const provider = providerFor({ connect: () => connection, ownsConnection: candidate => candidate === connection });
+  await assert.rejects(provider.launchTurn(run("directory", thread), "one"), /папка сессии OpenCode не совпадает/u);
+});
+
 test("shutdown during the reserved turn's save prevents dispatch", async () => {
   const saveStarted = Promise.withResolvers();
   const releaseSave = Promise.withResolvers();
@@ -168,8 +184,9 @@ test("shutdown during the reserved turn's save prevents dispatch", async () => {
   let stopping = false;
   let posts = 0;
   const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+    if (!body && isSessionRead(route)) return sessionInfo(route);
     if (route.endsWith("?limit=1")) return [];
-    if (route === "/event") return emptyFeed();
+    if (route === "/global/event") return emptyFeed();
     if (method === "POST") {
       posts += 1;
       return Response.json(assistant(thread, body.messageID, "unexpected send"));
@@ -196,8 +213,9 @@ for (const mode of ["foreign only", "exact and foreign", "exact only", "absent",
     let turn;
     let posts = 0;
     const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+      if (!body && isSessionRead(route)) return sessionInfo(route);
       if (route.endsWith("?limit=1")) return [];
-      if (route === "/event") return emptyFeed();
+      if (route === "/global/event") return emptyFeed();
       if (method === "POST") {
         posts += 1;
         turn = body.messageID;
@@ -219,7 +237,6 @@ for (const mode of ["foreign only", "exact and foreign", "exact only", "absent",
         })[mode];
       }
       if (route === "/session/status") return {};
-      if (route === `/session/${thread}`) return { id: thread };
       throw new Error(`Unexpected route ${route}`);
     } };
     const provider = providerFor({

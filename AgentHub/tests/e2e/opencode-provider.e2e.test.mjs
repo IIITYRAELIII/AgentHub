@@ -137,7 +137,9 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     });
     const providers = new AgentProviderRegistry([adapter]);
     const task = await providers.call("opencode", "createTask");
-    await assert.rejects(server.assertDirectory(root), /pilot working directory/u);
+    await assert.rejects(providers.call("opencode", "launchTurn",
+      createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
+    /папка сессии OpenCode не совпадает/u);
     const start = async (input) => {
       const run = createManagedTaskRun(task);
       await providers.call("opencode", "launchTurn", run, input);
@@ -175,6 +177,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
+  const externalDirectory = path.join(root, "Внешняя папка без Git");
   const owner = new E2eChildProcessOwner({ label: "OpenCode Desktop Hub" });
   const telegram = new FakeTelegramApi();
   const initialOpenAIKey = "sk-openai-isolated-fixture";
@@ -182,6 +185,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   const anthropicKey = "sk-ant-isolated-fixture";
   const anthropicModel = "claude-sonnet-4-6";
   const addedModel = "claude-sonnet-catalog-fixture";
+  const similarModelNames = ["Alpha", "Beta"].map(suffix =>
+    `GPT-6.2 Sol reasoning and deployment configuration ${suffix}`);
   let catalogRevision = 1;
   let catalogRequests = 0;
   let catalogUnavailable = false;
@@ -202,8 +207,19 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
           limit: { context: 200_000, output: 8_192 } });
         const models = { [anthropicModel]: model(anthropicModel, "Claude Sonnet 4.6") };
         if (catalogRevision === 2) models[addedModel] = model(addedModel, "Catalog refresh fixture");
+        const extraProviders = Object.fromEntries(Array.from({ length: 96 }, (_, index) => {
+          const id = `fixture-vendor-${index}`;
+          return [id, { id, name: `Synthetic Catalog Provider ${index}`, env: ["FIXTURE_API_KEY"],
+            models: { "fixture-model": model("fixture-model", "Unconnected fixture") } }];
+        }));
+        const openAIModels = Object.fromEntries([...similarModelNames,
+          ...Array.from({ length: 18 }, (_, index) => `Synthetic OpenAI variant ${index}`)].map((name, index) => {
+          const id = `fixture-model-${index}`;
+          return [id, model(id, name)];
+        }));
         const catalog = {
-          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
+          ...extraProviders,
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels },
           ...(catalogRevision !== 3 ? {
             anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
           } : {}),
@@ -255,6 +271,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   try {
     await telegram.start();
     await mkdir(projectRoot);
+    await mkdir(externalDirectory);
     assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
     const dataDir = path.join(root, "data");
     const configFile = path.join(root, "config.json");
@@ -270,7 +287,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       allowedUserIds: [USER_ID], allowedChatIds: [CHAT_ID],
       miniApp: { host: "127.0.0.1", port: webPort, quickTunnel: { enabled: false }, worker: { enabled: false } },
       provider: "codex", projectRoot, dataDir,
-      openCode: { enabled: true, executable, workingDirectory: projectRoot },
+      openCode: { enabled: true, executable, workingDirectory: path.join(root, "legacy-pilot") },
       codexExecutable: process.execPath,
       codexExecutableArgs: [path.join(app, "e2e/fake-codex-app-server.mjs"), "--state", path.join(root, "fake-codex.json")],
       codexExecutableAutoUpdate: false, createInitialThreadOnStartup: false,
@@ -344,7 +361,15 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     browser = await launchBrowser();
     page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(12_000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
     const account = page.locator("[data-opencode-account]");
+    const accountSummary = account.locator("[data-opencode-saved-summary]");
+    const providerDialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
+    const savedProviders = providerDialog.locator("[data-opencode-saved-list]");
+    const providerSearch = providerDialog.getByRole("searchbox", { name: "Поиск по названию или ID" });
+    const providerResults = providerDialog.locator("[data-opencode-provider-results]");
+    const keyInput = providerDialog.locator("[data-opencode-key]");
     const openHubPage = async () => {
       const secret = (await readFile(path.join(root, "local-web.secret"), "utf8")).trim();
       await page.goto("about:blank");
@@ -353,16 +378,27 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     };
     const openAccounts = async () => {
       await page.locator('[data-view-button="server"]').click();
-      const toggle = account.locator("[data-opencode-providers-toggle]");
-      if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-      await account.getByLabel("API-ключ OpenAI", { exact: true }).waitFor();
+      await account.waitFor();
       assert.equal(await account.evaluate(node => node.nextElementSibling.hasAttribute("data-github-account")), true);
     };
+    const openProviderDialog = async () => {
+      await account.getByRole("button", { name: "API-провайдеры" }).click();
+      await providerDialog.waitFor();
+      await providerSearch.waitFor();
+    };
+    const closeProviderDialog = async () => {
+      await providerDialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+      await providerDialog.waitFor({ state: "hidden" });
+    };
     const saveKey = async (provider, key, replace = false) => {
-      await account.getByLabel(`API-ключ ${provider}`, { exact: true }).fill(key);
-      await account.getByRole("button", { name: `${replace ? "Заменить" : "Сохранить"} ключ ${provider}`, exact: true }).click();
-      await account.getByRole("status").filter({ hasText: "Ключ сохранён" }).waitFor();
-      assert.equal(await account.getByLabel(`API-ключ ${provider}`, { exact: true }).inputValue(), "");
+      if (!replace) await providerSearch.fill(provider);
+      await (replace ? savedProviders : providerResults).getByRole("button", { name: provider, exact: true }).click();
+      await providerDialog.getByLabel(`API-ключ ${provider}`, { exact: true }).fill(key);
+      await providerDialog.getByRole("button", { name: `${replace ? "Заменить" : "Сохранить"} ключ ${provider}`, exact: true }).click();
+      await providerDialog.getByRole("status").filter({ hasText: "Ключ сохранён" }).waitFor();
+      await accountSummary.getByText(provider, { exact: true }).waitFor({ state: "attached" });
+      await savedProviders.getByRole("button", { name: provider, exact: true }).waitFor();
+      assert.equal(await keyInput.inputValue(), "");
     };
     const sendAndProve = async (target, id, answer) => {
       await control("send-message", { ...target, clientUserMessageId: id, text: id });
@@ -371,9 +407,27 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       answer, 20_000);
     };
     await openHubPage();
+    assert.match(await page.title(), /Agent Hub/u);
     await openAccounts();
+    await accountSummary.getByText("Ключи пока не добавлены").waitFor();
+    assert.equal(await account.locator("input").count(), 0);
+    await openProviderDialog();
+    assert.equal(await keyInput.isVisible(), false);
+    await providerSearch.fill("FIXTURE-VENDOR-80");
+    await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
+    assert.equal(await providerResults.getByRole("button").count(), 1);
+    await providerSearch.fill("synthetic catalog provider 81");
+    await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
+    await providerSearch.fill("no-such-provider-fixture");
+    await providerResults.getByText("Провайдеры не найдены").waitFor();
     await saveKey("OpenAI", initialOpenAIKey);
-    const tasks = await control("new-task", { provider: "opencode", workspaceName: "OpenCode pilot" });
+    await closeProviderDialog();
+    const { createdWorkspace } = await control("create-workspace", {
+      name: "OpenCode folder inheritance", settings: { workingDirectory: projectRoot },
+    });
+    const workspaceId = createdWorkspace.workspace.id;
+    const tasks = await control("new-task", { provider: "opencode", workspaceId });
+    assert.equal(tasks.createdTask.projectRoot, projectRoot);
     assert.equal(tasks.settings.openCodeEnabled, true);
     const { provider, streamId, threadId } = tasks.createdTask;
     assert.equal(provider, "opencode");
@@ -422,26 +476,73 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await openHubPage();
     await page.getByText("desktop after stop answer", { exact: true }).first().waitFor({ state: "attached" });
     await openAccounts();
-    await account.getByRole("button", { name: "Заменить ключ OpenAI", exact: true }).waitFor();
+    await accountSummary.getByText("OpenAI", { exact: true }).waitFor();
     await sendAndProve(ref, "openai-after-hub-restart", "openai answer 5");
+    await openProviderDialog();
+    assert.equal(await providerSearch.inputValue(), "");
+    await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).waitFor();
     await saveKey("Anthropic", anthropicKey);
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "providers-dialog.png") });
+    }
+    await closeProviderDialog();
     const vaultPath = path.join(dataDir, "opencode", "vault", "credentials.json");
     const saved = JSON.parse(await readFile(vaultPath, "utf8"));
-    const second = (await control("new-task", { provider: "opencode", workspaceName: "Second OpenCode provider" })).createdTask;
+    const second = (await control("new-task", { provider: "opencode", workspaceId,
+      settings: { workingDirectory: externalDirectory, model: `anthropic/${anthropicModel}` } })).createdTask;
+    assert.equal(second.projectRoot, externalDirectory);
     const secondRef = { provider: second.provider, streamId: second.streamId, threadId: second.threadId };
+    await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
     await page.locator('[data-view-button="chat"]').click();
-    await page.evaluate(threadId => { location.hash = `#/chat/opencode/${encodeURIComponent(threadId)}`; }, second.threadId);
+    const secondTab = page.locator(`[data-stream-tab-id="${second.streamId}"]:visible`);
+    await secondTab.click();
     await page.locator(`[data-stream-tab-id="${second.streamId}"][data-current]:visible`).waitFor();
     const streamSettings = page.locator("[data-dialog-settings-toggle]");
     await streamSettings.click();
     const modelButton = page.getByRole("button", { name: "Модель", exact: true });
+    await page.setViewportSize({ width: 430, height: 680 });
     await modelButton.click();
+    const labels = similarModelNames.map(name => `OpenAI · ${name}`);
+    const firstOption = page.getByRole("option", { name: labels[0], exact: true });
+    const secondOption = page.getByRole("option", { name: labels[1], exact: true });
+    await firstOption.waitFor();
+    const modelMenu = page.getByRole("listbox", { name: "Модель", exact: true });
+    await modelMenu.evaluate((menu, expected) => {
+      const box = menu.getBoundingClientRect();
+      if (box.top < 0 || box.left < 0 || box.bottom > innerHeight || box.right > innerWidth
+        || menu.scrollHeight <= menu.clientHeight || menu.scrollWidth > menu.clientWidth) {
+        throw new Error("OpenCode model menu must scroll vertically inside the viewport");
+      }
+      for (const label of expected) {
+        const option = [...menu.querySelectorAll('[role="option"]')].find(item => item.textContent === label);
+        const range = document.createRange();
+        range.selectNodeContents(option);
+        const lines = [...range.getClientRects()];
+        const optionBox = option.getBoundingClientRect();
+        if (lines.length < 2 || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1)) {
+          throw new Error(`OpenCode model label is clipped: ${label}`);
+        }
+      }
+    }, labels);
+    await firstOption.click();
+    await modelButton.getByText(labels[0], { exact: true }).waitFor();
+    await modelButton.press("Enter");
+    await page.waitForFunction(label => document.activeElement?.textContent === label, labels[0]);
+    await firstOption.press("ArrowDown");
+    await page.waitForFunction(label => document.activeElement?.textContent === label, labels[1]);
+    await secondOption.press("Enter");
+    await modelButton.getByText(labels[1], { exact: true }).waitFor();
+    assert.equal(await modelButton.locator(".themed-select-value").evaluate(label => label.scrollWidth <= label.clientWidth), true);
+    await modelButton.click();
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "models-narrow.png") });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
     const anthropicOption = page.getByRole("option", { name: "Anthropic · Claude Sonnet 4.6", exact: true });
     const updated = page.waitForResponse(response => response.request().method() === "POST"
       && response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-stream-settings");
     await anthropicOption.click();
     assert.equal((await updated).ok(), true);
-    await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
 
     const hubPid = owner.child.pid;
     catalogRevision = 2;
@@ -464,36 +565,49 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     await openAccounts();
+    await openProviderDialog();
     expectedOpenAIKey = updatedOpenAIKey;
     await saveKey("OpenAI", updatedOpenAIKey, true);
     assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
-    await sendAndProve(ref, "openai-updated", "openai answer 6");
-    await sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2");
+    await Promise.all([
+      sendAndProve(ref, "openai-updated", "openai answer 6"),
+      sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2"),
+    ]);
+    t.diagnostic("First and repeated turns ran in the inherited Git folder and a separate selected non-Git folder.");
     const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
     catalogUnavailable = false;
     catalogRevision = 3;
     await refreshVendorCache();
-    const accountToggle = account.locator("[data-opencode-providers-toggle]");
-    await accountToggle.click();
-    await accountToggle.click();
-    const orphanRemove = account.getByRole("button", { name: "Удалить ключ anthropic", exact: true });
+    await closeProviderDialog();
+    await openProviderDialog();
+    await savedProviders.getByRole("button", { name: "anthropic", exact: true }).click();
+    const orphanRemove = providerDialog.getByRole("button", { name: "Удалить ключ anthropic", exact: true });
     await orphanRemove.waitFor();
-    assert.equal(await account.getByLabel("API-ключ Anthropic", { exact: true }).count(), 0);
-    assert.equal(await account.getByLabel("API-ключ anthropic", { exact: true }).count(), 0);
+    assert.equal(await keyInput.isVisible(), false);
     const orphan = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
     assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false, models: [] });
     await assert.rejects(control("opencode-credentials", { operation: "save", provider: "anthropic", key: anthropicKey }),
       /Укажите API-провайдера и ключ/u);
     await orphanRemove.click();
-    await account.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
-    await orphanRemove.waitFor({ state: "detached" });
+    await providerDialog.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await orphanRemove.waitFor({ state: "hidden" });
+    assert.equal(await accountSummary.getByText("anthropic", { exact: true }).count(), 0);
+    assert.equal(await savedProviders.getByRole("button", { name: "anthropic", exact: true }).count(), 0);
     const afterRemoval = JSON.parse(await readFile(vaultPath, "utf8")).keys;
     assert.equal(afterRemoval.anthropic, null);
     assert.equal(afterRemoval.openai, openAICiphertext);
     await sendAndProve(ref, "openai-after-anthropic-delete", "openai answer 7");
 
-    await account.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
-    await account.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).click();
+    await providerDialog.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
+    await providerDialog.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await accountSummary.getByText("Ключи пока не добавлены").waitFor({ state: "attached" });
+    await closeProviderDialog();
+    await openProviderDialog();
+    assert.equal(await keyInput.isVisible(), false);
+    assert.equal(await providerSearch.inputValue(), "");
+    await closeProviderDialog();
+    assert.deepEqual(errors, []);
     await page.goto("about:blank");
     await stopHub();
     catalogRevision = 2;
@@ -515,7 +629,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     if (page) t.diagnostic(JSON.stringify(await page.evaluate(() => ({
       view: document.querySelector("[data-view]")?.dataset.view,
       accountHidden: document.querySelector("[data-opencode-account]")?.hidden,
-      listHidden: document.querySelector("[data-opencode-providers]")?.hidden,
+      providerDialogOpen: document.querySelector("[data-opencode-providers]")?.open,
       status: document.querySelector("[data-opencode-credentials-status]")?.textContent,
       streamSettingsOpen: document.querySelector("[data-dialog-settings]")?.open,
     })).catch(() => null)));

@@ -8,7 +8,6 @@ export function createDesktopTaskCreationPreparation({
   agentPreferences,
   hostState,
   saveState,
-  openCodeWorkingDirectory = "",
 }) {
   return async function prepareTaskCreation({
     provider: targetProvider,
@@ -24,25 +23,27 @@ export function createDesktopTaskCreationPreparation({
     taskNumber = null,
   } = {}) {
     const normalizedProvider = ["claude", "opencode"].includes(targetProvider) ? targetProvider : "codex";
-    const requestedDirectory = [workingDirectory, normalizedProvider === "opencode" ? openCodeWorkingDirectory : "", project, selectedProjectRoot()]
+    const requestedDirectory = [workingDirectory, project, selectedProjectRoot()]
       .map((value) => String(value ?? "").trim())
       .find(Boolean) ?? "";
-    const selectedProject = await configuredProjectForTaskWorkingDirectory({
+    const selectedProject = normalizedProvider === "opencode" ? null : await configuredProjectForTaskWorkingDirectory({
       workingDirectory: requestedDirectory,
       findProject,
       taskGitWorkspaces,
       taskId,
       taskNumber,
     });
-    if (!selectedProject) {
+    if (normalizedProvider !== "opencode" && !selectedProject) {
       throw new Error("Рабочая директория должна находиться внутри настроенного репозитория");
     }
+    const projectRoot = requestedDirectory || selectedProject?.path;
+    const threadTitle = String(title ?? "").trim();
     selectionStore.selectTask({
-      activeProjectRoot: requestedDirectory || selectedProject.path,
+      activeProjectRoot: projectRoot,
       activeProvider: normalizedProvider,
       threadId: null,
       streamId,
-      activeThreadTitle: String(title ?? "").trim(),
+      activeThreadTitle: threadTitle,
     });
     if (model && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexModel(model);
@@ -58,5 +59,6 @@ export function createDesktopTaskCreationPreparation({
     }
     if (normalizedProvider !== "opencode" && typeof targetAutoApprove === "boolean") hostState.setAutoApprove(targetAutoApprove);
     await saveState();
+    return { provider: normalizedProvider, projectRoot, title: threadTitle };
   };
 }
