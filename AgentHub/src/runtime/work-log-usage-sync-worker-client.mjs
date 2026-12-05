@@ -14,7 +14,7 @@ const TRACE_MEASUREMENTS = [
   "queueWaitMs", "durationMs", "recordCount", "invalidRecordCount", "eventCount", "factCount",
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs",
-  "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataDeltaReads", "titleMetadataRows",
+  "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataBatchReads", "titleMetadataDeltaReads", "titleMetadataRows",
   "workspaceResolveMs", "workspaceReadMs", "factsReadMs", "accountCatalogReadMs", "renderMs",
   "lazyBuildMs", "commitMs", "aggregateMs", "reuseCheckMs", "reuseWindowMs", "factsRevisionReadMs", "reuseReceiptFailed",
   "expectedRevision", "revision",
@@ -109,6 +109,7 @@ export class WorkLogUsageSyncWorkerStore {
           ...(["ERR_SQLITE_ERROR", "SQLITE_BUSY", "SQLITE_LOCKED"].includes(value?.code)
             ? { sqliteErrorCode: value.code } : {}),
           ...(Number.isSafeInteger(value?.errcode) && value.errcode >= 0 ? { sqliteNativeCode: value.errcode } : {}),
+          ...(source?.fullRenderReason ? { fullRenderReason: source.fullRenderReason } : {}),
           ...Object.fromEntries(TRACE_MEASUREMENTS
             .filter((key) => Number.isFinite(source?.[key]) && source[key] >= 0)
             .map((key) => [key, source[key]])),

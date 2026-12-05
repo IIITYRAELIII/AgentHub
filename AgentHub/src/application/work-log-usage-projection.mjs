@@ -2962,6 +2962,7 @@ export function projectWorkLogUsage(workLogText, turns, options) {
 
 export function* projectWorkLogUsageByDay(workLogText, turns = {}, {
   includeAccountPanel = true,
+  collectDay = null,
   preferredOpenDate = null,
   includeClaudeUsage = true,
   workspaceResolver = null,
@@ -3019,7 +3020,8 @@ export function* projectWorkLogUsageByDay(workLogText, turns = {}, {
       workspaceResolver,
       isBackgroundThread,
     );
-    projected.push(replacement);
+    if (collectDay) collectDay(replacement);
+    else projected.push(replacement);
     yield index + 1;
   }
   return insertAccountUsagePanel(projected.join(""), accountPanel);

@@ -1050,6 +1050,33 @@ export class JournalDatabase {
     `).get(provider, threadId, turnId)?.changed_revision ?? null;
   }
 
+  async taskTitleMetadataForCatalog(titles) {
+    if (!titles.length) return [];
+    const database = await this.#open();
+    const pairs = JSON.stringify(titles.map(({ provider, threadId }) => [provider, threadId]));
+    const { matches } = database.prepare(`SELECT count(*) AS matches
+      FROM json_each(?) AS requested
+      CROSS JOIN journal_records AS r INDEXED BY journal_records_task_idx
+      WHERE r.provider = json_extract(requested.value, '$[0]')
+        AND r.task_thread_id = json_extract(requested.value, '$[1]')`).get(pairs);
+    if (!matches) return [];
+    // When the catalog covers at least half the ledger, one sequential scan
+    // avoids a random primary-key seek for every large JSON record. Bound the
+    // coverage check itself to twice the matched rows, using a compact index.
+    const sparse = database.prepare(`SELECT 1 FROM journal_records INDEXED BY journal_records_task_idx
+      LIMIT 1 OFFSET ?`).get(2 * matches);
+    if (sparse) return null;
+    // Unary + prevents the IN predicate from reintroducing task-index point seeks.
+    return database.prepare(`SELECT provider, thread_id AS threadId, turn_id AS turnId,
+        task_thread_id AS taskThreadId, project_root AS projectRoot, changed_revision AS changedRevision,
+        CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.taskTitle') END AS taskTitle
+        FROM journal_records NOT INDEXED
+        WHERE (+provider, +task_thread_id) IN (
+          SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+        )
+        ORDER BY provider, thread_id, turn_id`).all(pairs);
+  }
+
   async taskTitleMetadata({ provider, threadId }) {
     // Without an explicit task seek SQLite may choose the WITHOUT ROWID
     // provider prefix, rereading every provider record for each catalog title.

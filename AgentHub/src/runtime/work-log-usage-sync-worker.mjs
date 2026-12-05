@@ -105,12 +105,23 @@ async function synchronizeTaskTitles(payload, measurements = {}, acquireMutation
     }));
     if (normalized.ledger.turns[key]) records.push({ ...record, taskTitle: title.taskTitle });
   };
-  for (const [key, title] of titles) {
-    if (previous?.titles.get(key)?.taskTitle === title.taskTitle) continue;
-    phases.titleMetadataPointReads += 1;
-    const rows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
-    phases.titleMetadataRows += rows.length;
-    for (const metadata of rows) await accountForMetadata(title, metadata);
+  const changedTitles = [...titles].filter(([key, title]) => previous?.titles.get(key)?.taskTitle !== title.taskTitle)
+    .map(([, title]) => title);
+  const batch = changedTitles.length > 1
+    ? await measure("metadataReadMs", () => journal.taskTitleMetadataForCatalog(changedTitles)) : null;
+  if (batch) {
+    phases.titleMetadataBatchReads = 1;
+    phases.titleMetadataRows += batch.length;
+    for (const metadata of batch) {
+      await accountForMetadata(titles.get(`${metadata.provider}\0${metadata.taskThreadId}`), metadata);
+    }
+  } else {
+    for (const title of changedTitles) {
+      phases.titleMetadataPointReads += 1;
+      const rows = await measure("metadataReadMs", () => journal.taskTitleMetadata(title));
+      phases.titleMetadataRows += rows.length;
+      for (const metadata of rows) await accountForMetadata(title, metadata);
+    }
   }
   if (previous && previous.revision < expectedRevision) {
     phases.titleMetadataDeltaReads += 1;
@@ -163,11 +174,13 @@ async function projectJournal(payload, id) {
     sameProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot), root));
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
   let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({ scope, selectRecord, accountingProjector })));
+  if (input.full) phases.fullRenderReason = input.source?.incrementalVersion === 1 ? "scope" : "initial";
   let accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
   let imageVersionCurrent = payload.imageBackfillVersion == null
     || await journal.imageBackfillVersion() === payload.imageBackfillVersion;
   if (!input.full && (!accountingVersionCurrent || !imageVersionCurrent)) {
+    phases.fullRenderReason = accountingVersionCurrent ? "image-version" : "pricing-version";
     input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({
       full: true, scope, selectRecord, accountingProjector,
     })));
@@ -234,6 +247,9 @@ async function projectJournal(payload, id) {
   if (!full && (!accountingVersionCurrent || !imageVersionCurrent
     || (previousSource.bindings ?? []).some(([key, value]) => bindings.has(key)
       && JSON.stringify(bindings.get(key)) !== JSON.stringify(value)))) {
+    if (!accountingVersionCurrent) phases.fullRenderReason = "pricing-version";
+    else if (!imageVersionCurrent) phases.fullRenderReason = "image-version";
+    else phases.fullRenderReason = "workspace-binding";
     full = true;
     input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
   }
@@ -286,6 +302,7 @@ async function projectJournal(payload, id) {
   }
   journalReuse = null;
   if (reuseEligible) {
+    phases.fullRenderReason = "reuse-fence";
     // A failed final snapshot can include a marker change after the callback
     // observation. Reconstruct fully, preserving the original revision CAS.
     full = true;
