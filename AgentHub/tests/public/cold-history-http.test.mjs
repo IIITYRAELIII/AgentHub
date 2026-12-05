@@ -8,6 +8,8 @@ import test from "node:test";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
+import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
@@ -38,6 +40,123 @@ test("cold HTTP paints the complete final when newer requests alone exceed the t
   { timeout: 45_000 }, () => verifyColdHistory("large"));
 test("scrollback reaches the intervening annotated turn after a disjoint post-paint refresh",
   { timeout: 45_000 }, () => verifyColdHistory("annotated"));
+
+test("the first history response shows committed citations before the indexed turn exists",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(false));
+test("the first history response restores the missing packet for a projected citation",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(true));
+test("the first history response completes an existing thin citation source",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(true, true));
+
+async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
+  const state = snapshot();
+  const task = state.tasks[1];
+  const identity = { provider: task.provider, threadId: task.threadId, turnId: "committed-citation" };
+  const clientUserMessageId = "committed-source";
+  const text = "Result Цитата 1";
+  const reference = { index: 1, position: { start: 7, end: text.length },
+    target: { explicitBatch: true, batchScoped: true, clientUserMessageId } };
+  const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
+  const annotations = [{ text: "Exact source", annotation: "Comment" }];
+  const itemId = projectedFinal ? "native-final" : "committed-citation:agent:final";
+  const previousHistory = projectedFinal ? [{
+    id: identity.turnId, active: true, terminalRevision: 1,
+    messages: [...(thinSource ? [user] : []),
+      { role: "agent", itemId, phase: "final", text, responseAnnotationReferences: [reference] }],
+  }] : [];
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir });
+  const reader = new TaskReadStateStore({ dataDir });
+  const secret = "h".repeat(43);
+  let browser;
+  let server;
+  let releaseFollowup;
+  const followup = new Promise(resolve => { releaseFollowup = resolve; });
+  let reads = 0;
+  let committedReads = 0;
+  let firstHistory;
+  try {
+    await reader.initialize();
+    await terminalStore.commit({ ...identity, status: "completed", finalAnswer: text,
+      lastMessage: { text, updatedAt: completedAt },
+      payload: {
+        completion: { finalAnswer: text, completedAt, responseAnnotationReferences: projectedFinal ? [] : [reference] },
+        history: { responseText: text, responseItemId: itemId, clientUserMessageId,
+          userMessages: [thinSource ? { ...user, responseAnnotations: annotations } : user] },
+      } });
+    const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
+    const readHistory = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => state.tasks[0].threadId, chatId: () => 1 },
+      catalog: { entries: () => state.tasks },
+      latestMessage: binding => binding.threadId === identity.threadId ? row : null,
+      historyReader: {
+        read: async binding => ({ history: binding.threadId === identity.threadId
+          ? structuredClone(previousHistory) : [turn("startup")] }),
+        committedAnswer: (key) => { committedReads += 1; return reader.committedAnswer(key); },
+      },
+      receipts: {
+        forMessage: ({ provider, threadId, clientUserMessageId: id }) => (
+          !thinSource && provider === identity.provider && threadId === identity.threadId && id === clientUserMessageId
+            ? { clientUserMessageId, result: { responseAnnotations: annotations } }
+            : null
+        ),
+      },
+      runs: { forTask: () => null },
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: fitTaskHistoryPayload },
+    });
+    const router = createDesktopControlRouter({ mutationActions: [], handlers: {
+      snapshot: () => state,
+      "runtime-health": () => ({ ok: true, ready: true }),
+      "select-task": params => params.deferSnapshot ? { selectionChanged: true, snapshotDeferred: true } : state,
+      "open-task": async params => ({ history: await readHistory(params), snapshot: state }),
+      "task-history": async (params, context) => {
+        if (params.streamId !== task.streamId) return readHistory(params, context);
+        const first = ++reads === 1;
+        if (!first) await followup;
+        const result = await readHistory(params, context);
+        if (first) firstHistory = result;
+        return result;
+      },
+    } });
+    server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+      health: { snapshot: () => ({ live: true, ready: true, status: "ready", capabilities: [] }) },
+      journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl });
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
+    const session = await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    });
+    assert.equal(session.status(), 200);
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url, { waitUntil: "load" });
+    await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+    const final = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"]').first();
+    await final.waitFor();
+    const [item] = firstHistory.items;
+    const displayed = item.messages.find(message => message.role === "agent");
+    assert.equal(displayed.itemId, itemId);
+    assert.deepEqual(displayed.responseAnnotationReferences, [reference]);
+    const users = item.messages.filter(message => message.role === "user");
+    assert.equal(users.length, 1);
+    assert.deepEqual(users[0].responseAnnotations, annotations);
+    const button = final.locator("button[data-response-citation-target]");
+    assert.equal(await button.count(), 1);
+    assert.equal(await button.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
+    await button.click();
+    await page.locator(".msg-annotation-content.is-citation-target").waitFor({ timeout: 4000 });
+    assert.equal(committedReads, 1);
+  } finally {
+    releaseFollowup();
+    await browser?.close();
+    await server?.close();
+    await reader.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}
 
 test("exact quote HTTP timings survive a full browser resource buffer and join the Hub receipt", { timeout: 30_000 }, async () => {
   const state = snapshot();

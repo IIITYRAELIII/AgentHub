@@ -3,12 +3,110 @@ import test from "node:test";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
+import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 test("an addressed completed turn outside the page opens its citation and hands off to pagination", { timeout: 35_000 },
   () => checkAddressedCitationAfterPagination("final"));
 test("a paginated commentary item cannot inherit the addressed final citation", { timeout: 35_000 },
   () => checkAddressedCitationAfterPagination("commentary"));
+
+test("a cold addressed turn keeps its exact focus until the first catalog arrives", { timeout: 30_000 }, async () => {
+  const catalog = snapshot();
+  const { provider, threadId, streamId } = catalog.tasks[0];
+  const turnId = "old-direct-target";
+  const label = "Цитата 1";
+  const source = { role: "user", itemId: "old-source", clientUserMessageId: "old-direct-command",
+    turnUserSlot: "root", text: "Old request",
+    responseAnnotations: [{ text: "Exact source", annotation: "Exact comment" }] };
+  const final = { role: "agent", itemId: "old-final", phase: "final", text: label,
+    responseAnnotationReferences: [{ index: 1, position: { start: 0, end: label.length },
+      target: { explicitBatch: true, batchScoped: true, clientUserMessageId: source.clientUserMessageId } }] };
+  const turn = (id, offset, messages) => ({
+    id, provider, threadId, status: "completed", completed: true, terminalRevision: 1,
+    startedAt: new Date(Date.UTC(2026, 11, 1, 0, offset)).toISOString(),
+    completedAt: new Date(Date.UTC(2026, 11, 1, 0, offset, 20)).toISOString(), messages,
+  });
+  const recent = Array.from({ length: 20 }, (_, index) => turn("recent-" + index, index + 1, [
+    { role: "user", itemId: "request-" + index, text: "New request " + index },
+    { role: "agent", itemId: "answer-" + index, phase: "final", text: "New answer " + index },
+  ]));
+  const focusedItem = turn(turnId, 0, [source, final]);
+  const history = { provider, threadId, streamId, items: recent, focusedItem,
+    start: 1, end: 21, total: 21, messageTotal: 42, nextBefore: 1, version: "recent-history" };
+  catalog.tasks[0].context = { compaction: { operationId: "recent-compaction", status: "failed",
+    completedAt: "2026-12-01T00:21:00.000Z" } };
+  const allowCatalog = Promise.withResolvers();
+  const catalogRequested = Promise.withResolvers();
+  const calls = { open: 0, history: [] };
+  const secret = "g".repeat(43);
+  const server = new MiniAppServer({
+    host: "127.0.0.1", port: 0, localAccessSecret: secret,
+    journalDatabase: { subscribe: () => () => {} },
+    health: { snapshot: () => ({ live: true, ready: true, status: "ready" }) },
+    controlHandler: async ({ action, params }) => {
+      if (action === "open-turn") {
+        calls.open++;
+        assert.equal(params.turnId, turnId);
+        return { snapshot: null, snapshotDeferred: true, history,
+          focusedTurn: { provider, taskThreadId: threadId, turnThreadId: threadId, turnId,
+            status: "completed", terminalRevision: 1 } };
+      }
+      if (action === "snapshot") {
+        catalogRequested.resolve();
+        await allowCatalog.promise;
+        return catalog;
+      }
+      if (action === "task-history") {
+        if (params.streamId !== streamId) return {};
+        calls.history.push({ before: params.before, focusTurnId: params.focusTurnId,
+          annotationSource: Boolean(params.annotationSource) });
+        return { ...history, items: [focusedItem], focusedItem: null, start: 0, end: 1, nextBefore: null };
+      }
+      if (action === "runtime-health") return { ok: true, ready: true };
+      return {};
+    },
+  });
+  let browser;
+  try {
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
+    assert.equal((await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    })).status(), 200);
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url + "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId);
+    await catalogRequested.promise;
+    assert.equal(calls.open, 1);
+    assert.equal(await page.locator("[data-chat-log] [data-turn-id]").count(), 0);
+    allowCatalog.resolve();
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      const answer = page.locator('[data-chat-log] [data-item-id="old-final"]');
+      await answer.waitFor();
+      assert.equal(await answer.evaluate(node => document.activeElement === node), true);
+      await answer.locator("button[data-response-citation-target]").click();
+      await page.locator('[data-item-id="old-source"] .msg-annotation-content.is-citation-target')
+        .getByText("Exact source", { exact: true }).waitFor();
+      assert.equal(await answer.count(), 1);
+      assert.equal(calls.open, reload ? 2 : 1);
+      await page.waitForFunction(() => document.querySelector("[data-history-loader]")?.hidden);
+      assert.deepEqual(calls.history, Array.from({ length: reload ? 2 : 1 }, () => ({
+        before: 1, focusTurnId: undefined, annotationSource: false,
+      })));
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    allowCatalog.resolve();
+    await browser?.close();
+    await server.close();
+  }
+});
 
 async function checkAddressedCitationAfterPagination(pagedPhase) {
   const initial = snapshot();

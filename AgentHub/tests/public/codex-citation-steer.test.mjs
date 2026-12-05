@@ -1403,6 +1403,130 @@ test("exact prior batch opens the saved comment in and outside the history windo
   }
 });
 
+
+test("one response citation click reveals its exact loaded annotation after a deferred snapshot", { timeout: 30_000 }, async () => {
+  const { provider, threadId, streamId } = binding;
+  const marker = "Цитата 1";
+  const targetId = "citation-second-user";
+  const startedAt = "2026-09-04T08:01:00.000Z";
+  const completedAt = "2026-09-04T08:02:00.000Z";
+  const answerItem = "citation-addressed-answer";
+  const addressed = {
+    ...binding, id: turnId, status: "completed", completed: true, terminalRevision: 1, startedAt, completedAt,
+    prompt: "Addressed question", answer: marker,
+    messages: [
+      { role: "user", itemId: "citation-first-user", clientUserMessageId: "citation-first-user", text: "First question",
+        responseAnnotations: [{ text: "Same source text", annotation: "First command comment" }] },
+      { role: "user", itemId: targetId, clientUserMessageId: targetId, text: "Steered question",
+        responseAnnotations: [{ text: "Same source text", annotation: "Exact command comment" }] },
+      { role: "agent", itemId: answerItem, phase: "final_answer", text: marker, responseAnnotationReferences: [{
+        index: 1, target: { clientUserMessageId: targetId, batchScoped: true, explicitBatch: true },
+        position: { start: 0, end: marker.length },
+      }] },
+    ],
+  };
+  const newer = Array.from({ length: 20 }, (_, index) => {
+    const id = "citation-newer-" + index;
+    const time = new Date(Date.parse(completedAt) + 60_000 * (index + 1)).toISOString();
+    return {
+      provider, threadId, id, status: "completed", completed: true, terminalRevision: 1,
+      startedAt: time, completedAt: time, prompt: "Recent question",
+      messages: [
+        { role: "user", itemId: id + "-user", clientUserMessageId: id + "-user", text: "Recent question" },
+        ...(index < 4
+          ? [{ role: "user", itemId: id + "-steer", clientUserMessageId: id + "-steer", text: "Recent steer" }]
+          : []),
+        { role: "agent", itemId: id + "-answer", phase: "final_answer", text: "Recent answer" },
+      ],
+    };
+  });
+  const model = snapshot();
+  const historyVersion = "loaded-annotation-reveal";
+  const browser = await launchBrowser();
+  try {
+    for (const olderInput of [null, "keyboard", "wheel-after-click"]) {
+      const snapshotDeferred = olderInput !== null;
+      const page = await browser.newPage({ viewport: { width: 1700, height: 1000 }, reducedMotion: "reduce" });
+      let releaseSnapshot;
+      const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
+      try {
+        const errors = await openFixture(page, { fixtureSnapshot: model, surface: "browser", localWeb: true });
+        let opening = false;
+        const historyRequests = [];
+        await page.route("**/api/control", async route => {
+          const { action } = route.request().postDataJSON();
+          if (action === "open-turn") {
+            opening = true;
+            historyRequests.push(action);
+            return route.fulfill({ json: { ok: true, result: {
+              ...(snapshotDeferred ? { snapshot: null, snapshotDeferred } : { snapshot: model }),
+              focusedTurn: { provider, taskThreadId: threadId, turnThreadId: threadId, turnId,
+                title: "Addressed question", status: "completed", terminalRevision: 1, startedAt, completedAt },
+              history: { provider, threadId, streamId, start: 180, end: 200, total: 200,
+                version: historyVersion, items: newer, focusedItem: addressed },
+            } } });
+          }
+          if (action === "snapshot" && opening && snapshotDeferred) {
+            await snapshotGate;
+            return route.fulfill({ json: { ok: true, result: model } });
+          }
+          if (action === "task-history") {
+            historyRequests.push(action);
+            return route.fulfill({ json: { ok: true, result: {
+              provider, threadId, streamId, notModified: true, version: historyVersion,
+            } } });
+          }
+          return route.fallback();
+        });
+
+        const url = new URL(page.url());
+        url.searchParams.set("citationFixture", olderInput ?? "with-snapshot");
+        url.hash = "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId;
+        await page.goto(url.href, { waitUntil: "domcontentloaded" });
+        const citation = page.locator('[data-chat-log] [data-item-id="' + answerItem + '"] button[data-response-citation-target]');
+        await citation.waitFor({ timeout: 5_000 });
+        const exactTarget = page.locator('[data-chat-log] .msg-annotation-content').filter({ hasText: "Exact command comment" });
+        const earlierUser = page.locator('[data-chat-log] .msg-annotation-content').filter({ hasText: "First command comment" });
+        assert.equal(await citation.getAttribute("data-response-citation-target"), "client\u001f" + targetId);
+        assert.equal(await exactTarget.count(), snapshotDeferred ? 0 : 1);
+        const requestsBeforeClick = historyRequests.length;
+
+        await citation.click();
+        await exactTarget.and(page.locator(".is-citation-target:focus")).waitFor({ timeout: 2_500 });
+        await page.waitForFunction(() => {
+          const target = document.activeElement;
+          const scroll = document.querySelector("[data-chat-scroll]");
+          if (!target?.matches(".is-citation-target") || !scroll) return false;
+          const view = scroll.getBoundingClientRect();
+          const rect = target.getBoundingClientRect();
+          return rect.top >= view.top && rect.bottom <= view.bottom;
+        }, undefined, { timeout: 1_500 });
+        assert.equal(await exactTarget.count(), 1);
+        assert.equal(await earlierUser.count(), snapshotDeferred ? 0 : 1);
+        assert.equal(await page.locator(".msg-recovered-citation").count(), 0);
+        assert.equal(historyRequests.length, requestsBeforeClick);
+        if (olderInput) {
+          await page.waitForFunction(() => document.querySelector("[data-chat-scroll]")?.scrollTop <= 1,
+            undefined, { timeout: 1_500 });
+          if (olderInput === "wheel-after-click") {
+            await exactTarget.click();
+            assert.equal(await earlierUser.count(), 0);
+            await page.mouse.wheel(0, -600);
+          } else {
+            await page.keyboard.press("ArrowUp");
+          }
+          await earlierUser.waitFor({ timeout: 2_500 });
+          assert.equal(historyRequests.length, requestsBeforeClick);
+        }
+        assert.deepEqual(errors, []);
+      } finally {
+        releaseSnapshot();
+        await page.close();
+      }
+    }
+  } finally { await browser.close(); }
+});
+
 test("a trace selected in a saved message uses its outer history owner before and after reload", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-trace-outer-owner-"));
   const file = path.join(directory, "rollout.jsonl");

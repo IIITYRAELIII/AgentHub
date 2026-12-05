@@ -437,6 +437,68 @@ test("expired upload traces cannot poison fresh traces after a same-page outage"
   assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
 });
 
+test("cited history measurements survive reporting outage and reload without a normal-path cache write", async () => {
+  const { trace, storage, frames } = fixture();
+  const metadata = { historyCitationReferenceCount: 1, requestTraceId: "exact-history-read" };
+  trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  trace.record("ui-control", "history-retrieved", 0, "root-command",
+    { ...metadata, citationReferenceCount: 1, citationSameTurnSourceCount: 0 });
+  trace.afterPaint("ui-render", "history-terminal-paint", 10, "root-command", metadata,
+    () => ({ outcome: "succeeded", metadata: { citationCount: 0, citationFallbackCount: 1 } }));
+  frames.shift()(); frames.shift()();
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  await trace.flush();
+  const restored = fixture(storage);
+  const delivered = [];
+  restored.trace.bindReporter(async ({ events }) => delivered.push(...clientPerformanceTraceSpans({ events })));
+  await restored.trace.flush();
+  assert.deepEqual(delivered.map(span => [span.metadata.action, span.outcome]), [
+    ["history-retrieved", "succeeded"],
+    ["history-terminal-paint", "started"],
+    ["history-terminal-paint", "succeeded"],
+  ]);
+  assert.ok(delivered.every(span => span.commandId === "root-command" && span.metadata.requestTraceId === "exact-history-read"));
+  assert.equal(delivered[0].metadata.citationSameTurnSourceCount, 0);
+  assert.equal(delivered[2].metadata.citationFallbackCount, 1);
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+});
+
+test("known citation history retains explicit clears and omissions without retaining ordinary history", async () => {
+  const { trace, storage } = fixture();
+  const identity = { provider: "codex", citationItemId: "exact-final", threadId: "exact-thread",
+    turnId: "exact-turn", terminalRevision: 3 };
+  const observe = (requestTraceId, referenceCount, scope = identity) => {
+    const metadata = { ...scope, requestTraceId,
+      ...(referenceCount === undefined ? {} : { historyCitationReferenceCount: referenceCount, citationReferenceCount: referenceCount }) };
+    trace.record("ui-control", "history-retrieved", 0, "root-command", metadata);
+    trace.record("ui-render", "history-terminal-paint", 0, "root-command", { ...metadata, citationCount: 0 });
+  };
+  const earlierFinal = { ...identity, citationItemId: "previous-final" };
+  const delivered = [];
+  trace.bindReporter(async ({ events }) => delivered.push(...clientPerformanceTraceSpans({ events })));
+  observe("earlier-success", 1, earlierFinal);
+  await trace.flush();
+  assert.equal(delivered.length, 2);
+  trace.bindReporter(async () => { throw new Error("offline"); });
+  observe("same-batch-positive", 1);
+  observe("explicit-clear", 0);
+  observe("thin-dto", undefined);
+  observe("previously-reported-clear", 0, earlierFinal);
+  observe("ordinary-uncited", 0, { ...identity, citationItemId: "other-final" });
+  observe("new-revision-uncited", undefined, { ...identity, terminalRevision: 4 });
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  await trace.flush();
+  const restored = fixture(storage);
+  const replay = [];
+  restored.trace.bindReporter(async ({ events }) => replay.push(...clientPerformanceTraceSpans({ events })));
+  await restored.trace.flush();
+  for (const action of ["history-retrieved", "history-terminal-paint"]) {
+    assert.deepEqual(replay.filter(span => span.metadata.action === action)
+      .map(span => [span.metadata.requestTraceId, span.metadata.historyCitationReferenceCount]),
+    [["same-batch-positive", 1], ["explicit-clear", 0], ["thin-dto", undefined], ["previously-reported-clear", 0]]);
+  }
+});
+
 test("after-paint observer cancels an obsolete display and read metadata remains content-free", async () => {
   const { trace, frames } = fixture();
   const events = [];

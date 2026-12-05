@@ -77,6 +77,59 @@ async function setup(page) {
   return { state, diagnostics, async advance(next) { state.snapshot = next; await applyFixtureSnapshot(page, next); } };
 }
 
+test("terminal history traces the final body and the exact steer input separately", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  try {
+    const { state, diagnostics } = await setup(page);
+    const turnId = "old-turn";
+    const commandId = turnId + "-client";
+    const answer = "Saved terminal answer\n\nЦитата 1";
+    const reply = turn("thread-a", turnId, answer);
+    const steer = { role: "user", itemId: "late-steer", clientUserMessageId: "late-steer-client",
+      turnUserSlot: "steer", text: "Late steer" };
+    reply.messages.splice(1, 0, steer);
+    reply.messages.at(-1).responseAnnotationReferences = [{
+      index: 1, position: { start: answer.indexOf("Цитата"), end: answer.length },
+      target: { clientUserMessageId: steer.clientUserMessageId, explicitBatch: true, batchScoped: true },
+    }];
+    const final = page.locator('[data-chat-log] [data-item-id="old-turn-answer"]');
+    let previousRequest;
+    for (const hasSource of [false, true]) {
+      if (hasSource) steer.responseAnnotations = [{ text: "Private selected text", annotation: "Private comment" }];
+      state.turns.set("thread-a", [reply]);
+      const readbackPromise = page.waitForResponse(response => response.url().endsWith("/api/command-trace/client-events")
+        && response.request().postDataJSON()?.events?.some(event =>
+          event.commandId === commandId && event.metadata?.action === "history-terminal-paint"
+          && event.metadata.historyCitationReferenceCount === 1
+          && event.metadata.requestTraceId !== previousRequest && event.outcome === "succeeded"));
+      await page.locator('.stream-tab[data-stream-task-id="stream-b"]').click();
+      await page.locator('.stream-tab[data-stream-task-id="stream-a"]').click();
+      const readback = await readbackPromise;
+      await final.getByText("Saved terminal answer", { exact: true }).waitFor();
+      assert.equal(readback.status(), 200);
+      const paint = state.traces.findLast(event => event.commandId === commandId
+        && event.metadata.action === "history-terminal-paint" && event.outcome === "succeeded"
+        && event.metadata.requestTraceId !== previousRequest);
+      assert.ok(paint);
+      previousRequest = paint.metadata.requestTraceId;
+      const received = state.traces.find(event => event.commandId === commandId
+        && event.metadata.action === "history-retrieved" && event.metadata.requestTraceId === previousRequest);
+      assert.ok(received);
+      assert.equal(received.metadata.citationItemId, reply.messages.at(-1).itemId);
+      assert.equal(paint.metadata.citationItemId, received.metadata.citationItemId);
+      assert.equal(received.metadata.citationReferenceCount, 1);
+      assert.equal(received.metadata.citationSameTurnSourceCount, Number(hasSource));
+      assert.equal(paint.metadata.citationCount, Number(hasSource));
+      assert.equal(paint.metadata.citationFallbackCount, Number(!hasSource));
+      assert.equal(await final.locator(":scope > .msg-body button[data-response-citation-target]").count(), Number(hasSource));
+      assert.equal(await final.locator(".msg-body").first().evaluate(body => Boolean(body.closest("[data-turn-history]"))), true);
+      assert.doesNotMatch(JSON.stringify([received, paint]), /Private|late-steer-client/u);
+    }
+    assert.deepEqual([...diagnostics, ...state.traceFailures], []);
+  } finally { await page.close(); await browser.close(); }
+});
+
 // Hold only the target diagnostic's existing RAF chain. Production history,
 // rendering, navigation and the trace implementation remain executable.
 async function holdTerminalPaint(page) {

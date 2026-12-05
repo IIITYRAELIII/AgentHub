@@ -159,6 +159,22 @@ final and a browser frame with working cards are separate observations.
   explicit empty list from the authoritative source as a clear for that
   field. Check clearing of both references and source annotations, including
   an omitted field after the clear. A stale live snapshot must not revive it.
+  A promoted live final can precede the first canonical revision. When
+  revision 1 confirms the same provider, Thread, turn and final body, preserve
+  the live final's exact references if the snapshot omits them. Check that the
+  card survives promotion, revision binding and history without another read.
+  The first page can also synthesize a final before terminal history persists.
+  Project exact references and the addressed user packets from the already
+  committed revision. Hold history persistence and the follow-up read to
+  verify that a cold browser shows the card in that first response. An
+  already projected array, including an empty one, wins even on a provisional
+  row. Position missing packets using exact neighboring command IDs in the
+  committed order, preserving the order of messages already in the page.
+  If a provisional final already lists references, an exact read may supply
+  a missing user packet or fill omitted annotations on the uniquely
+  identified packet. Keep projected references and explicit annotation
+  arrays, including empty arrays. Skip the terminal read when the projected
+  references are empty or their source annotations are already available.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact
@@ -171,11 +187,44 @@ final and a browser frame with working cards are separate observations.
   original message, including one outside the loaded or rendered window,
   without creating an extra source card. Test a neighboring item with the
   same text, a wrong hash, pagination, a Stream switch and SQLite reopen.
+- **Loaded annotation above the rendered tail.** An addressed final can
+  render before its earlier user annotation while the snapshot is deferred.
+  Its response citation already has the exact user message key. Reuse the
+  chat render window to reveal that message and focus its annotation on the
+  same click. Check two user commands with the same annotation index, the
+  visible-target control and the deferred snapshot, including the exact
+  focus, no duplicate card and no extra history read. Clicking the revealed
+  card must leave the next upward scroll able to load older messages even
+  when the viewport is already at its top edge.
+- **Addressed history before the catalog.** A cold link can return the exact
+  completed turn and its citation with a deferred snapshot. No chat surface
+  exists yet, and the first catalog can add a row that pushes the target out
+  of the render window. Carry the current exact navigation to the first
+  matching catalog paint and compute the window from the reconciled messages.
+  Hold the catalog in a clean browser, then check the first focus, one-click
+  source reveal, reload and pagination without another addressed read.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish
   what the missing intermediate browser frame contained. Retain the proven
   failure and its negative control separately from a suspected live cause.
+  When a turn contains a steer, the first descendant message body can belong
+  to the nested user message. Measure the final article's own body. Test the
+  same final with and without its exact steer packet: the incoming reference
+  count stays constant while the source and interactive card counts change.
+  First-paint deduplication can hide a later clear, omission or restoration.
+  Recheck the already cited live item when its citation inputs change, and
+  observe its promoted final even when the compact snapshot omits the last
+  answer and the original command ID. Verify both using the original command,
+  wait for each paint opportunity, and suppress repeated identical snapshots.
+- **Evidence after reporter failure.** A positive citation count, an explicit
+  zero and a later omitted count are distinct observations. After a failed
+  report, preserve all observations for a known cited final in the existing
+  bounded retry queue, keyed by original command, provider, Thread, turn, item
+  and terminal revision. Ordinary uncited history stays outside this retry.
+  Fail the reporter and reload after the sequence, including a positive
+  report sent in an earlier batch. Verify that zero and omission survive, and
+  that another item and a new revision do not inherit retention.
 
 Extend this entry when a citation fix exposes another verified mechanism.
 Record the boundary, the failing sequence and a regression check that

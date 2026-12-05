@@ -837,6 +837,7 @@ export function visibleTaskHistory(history, count = 1, { completedOnly = false }
 
 export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   matchSingleActive = true,
+  preserveCommentary = false,
 } = {}) {
   const values = Array.isArray(history) ? history : [];
   const turnId = String(completedTurn.turnId ?? completedTurn.id ?? "").trim();
@@ -879,11 +880,53 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     && !String(message.itemId ?? "").includes(":subagent:")
   ));
   const agent = parentAgents.find((message) => String(message.itemId ?? "") === `${turnId}:agent:final`)
-    ?? parentAgents.findLast((message) => ["final", "final_answer"].includes(String(message.phase ?? "")))
-    ?? parentAgents.at(-1);
+    ?? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(String(message.phase ?? "")))
+    ?? (preserveCommentary ? undefined : parentAgents.at(-1));
+  // A committed answer can precede the history projection. Carry its root and
+  // addressed user packets without replacing an already projected exact user.
+  const targetIds = new Set(responseAnnotationReferences.filter(reference => reference.target?.explicitBatch)
+    .map(reference => reference.target.clientUserMessageId).filter(Boolean));
+  if (targetIds.size && Array.isArray(completedTurn.userMessages)) {
+    const rootId = completedTurn.clientUserMessageId;
+    if (rootId) targetIds.add(rootId);
+    const packets = completedTurn.userMessages.filter(message => message?.role === "user" && message.clientUserMessageId);
+    const packetCounts = new Map();
+    for (const { clientUserMessageId: id } of packets) packetCounts.set(id, (packetCounts.get(id) ?? 0) + 1);
+    const currentUser = id => messages.filter(message => message?.role === "user" && message.clientUserMessageId === id);
+    for (const [position, user] of packets.entries()) {
+      const id = user.clientUserMessageId;
+      if (!targetIds.delete(id) || packetCounts.get(id) !== 1) continue;
+      const existing = currentUser(id);
+      if (existing.length > 1) continue;
+      if (!existing.length) {
+        const end = agent ? messages.indexOf(agent) : messages.length;
+        let index = end;
+        for (const next of packets.slice(position + 1)) {
+          if (packetCounts.get(next.clientUserMessageId) !== 1) continue;
+          const matches = currentUser(next.clientUserMessageId);
+          if (matches.length !== 1) continue;
+          const anchor = messages.indexOf(matches[0]);
+          if (anchor >= end) continue;
+          index = anchor;
+          break;
+        }
+        if (index === end && id === rootId) {
+          const firstUser = messages.findIndex(message => message?.role === "user");
+          if (firstUser >= 0 && firstUser < end) index = firstUser;
+        }
+        messages.splice(index, 0, structuredClone(user));
+      } else if (!Array.isArray(existing[0].responseAnnotations) && Array.isArray(user.responseAnnotations)) {
+        existing[0].responseAnnotations = structuredClone(user.responseAnnotations);
+        if (existing[0].responseAnnotationRequest == null) {
+          existing[0].responseAnnotationRequest = user.responseAnnotationRequest;
+        }
+      }
+    }
+  }
+  const explicitReferences = Array.isArray(completedTurn.responseAnnotationReferences);
   if (agent) {
     agent.text = answer;
-    if (responseAnnotationReferences.length) {
+    if (explicitReferences || responseAnnotationReferences.length) {
       agent.responseAnnotationReferences = responseAnnotationReferences;
     }
     agent.phase = "final";
@@ -898,7 +941,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
       role: "agent",
       phase: "final",
       text: answer,
-      ...(responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
+      ...(explicitReferences || responseAnnotationReferences.length ? { responseAnnotationReferences } : {}),
       ...(completedAt ? { time: completedAt } : {}),
     });
   }

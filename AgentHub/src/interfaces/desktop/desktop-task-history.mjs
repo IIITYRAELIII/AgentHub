@@ -981,6 +981,7 @@ export function createDesktopTaskHistoryFactory({
         tracePage: { ...tracePage, groups, ...(activityTimeline ? { activityTimeline } : {}) } };
     }
     const history = [];
+    let citationSourceReceipts;
     const deferProviderRefresh = params.coldHistory === true && params.before == null;
     let sourceFresh = null;
     let sourceRefreshId = "";
@@ -1126,9 +1127,10 @@ export function createDesktopTaskHistoryFactory({
     })) savedCompletion = null;
     let committedOpening = false;
     const expected = params.knownFinal;
+    const readCommitted = (identity) => sync("history-committed-answer", () => historyReader.committedAnswer?.(identity));
     if (!completedOnly && expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
       && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
-      const terminal = historyReader.committedAnswer?.(expected);
+      const terminal = readCommitted(expected);
       if (terminal && terminal.terminalRevision >= expected.revision
         && (!savedCompletion || terminal.turnId === savedCompletion.turnId
           || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
@@ -1176,14 +1178,66 @@ export function createDesktopTaskHistoryFactory({
         answer: completed.text,
       })
     ) && (committedOpening || matchingTurnVisible || !unrelatedActiveTurnVisible || unrelatedUserTurnVisible)) {
+      const matchingTurns = history.filter(item => String(item.id ?? "").trim() === completedTurnId);
+      const priorTurn = matchingTurns[0];
+      const priorRevision = Number(priorTurn?.terminalRevision ?? priorTurn?.completedAtRevision);
+      const mayNeedTerminalProjection = binding.provider === "codex" && params.before == null
+        && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
+        && (!priorRevision || priorRevision === completed.terminalRevision)
+        && matchingTurns.length <= 1 && matchingTurns.every(item => {
+          const source = historySources.get(item);
+          return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
+            && !completedHistoryTurn(item);
+        });
+      const priorAgents = mayNeedTerminalProjection && Array.isArray(priorTurn?.messages)
+        ? priorTurn.messages.filter(message => message?.role === "agent"
+          && message.kind !== "subagent" && !String(message.itemId ?? "").includes(":subagent:")) : [];
+      const syntheticItemId = `${completedTurnId}:agent:final`;
+      const priorFinal = priorAgents.find(message => message.itemId === syntheticItemId)
+        ?? priorAgents.findLast(message => ["final", "final_answer", "finalAnswer"].includes(message.phase));
+      const projectedReferences = Array.isArray(priorFinal?.responseAnnotationReferences)
+        ? priorFinal.responseAnnotationReferences : null;
+      const missingCitationPackets = projectedReferences?.some(reference => {
+        const target = reference?.target;
+        const id = target?.clientUserMessageId;
+        if (!target?.explicitBatch || target.unresolved || !id) return false;
+        const matches = priorTurn.messages.filter(message => message?.role === "user" && message.clientUserMessageId === id);
+        if (!matches.length) return true;
+        const [source] = matches;
+        if (matches.length !== 1 || Array.isArray(source.responseAnnotations)) return false;
+        citationSourceReceipts ??= new Map();
+        if (!citationSourceReceipts.has(id)) {
+          citationSourceReceipts.set(id, receiptForUserMessage(binding.provider, binding.threadId, source));
+        }
+        const receipt = citationSourceReceipts.get(id);
+        return !Array.isArray(receipt?.result?.responseAnnotations) && !responseAnnotationDetails(source.text)?.items.length;
+      });
+      const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
+        || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
+          && (projectedReferences === null || missingCitationPackets)));
+      const terminal = needsTerminalProjection ? committedOpening ? completed
+        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
+      const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
+        && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
+        && terminal.text === completed.text;
+      const citationReferences = projectedReferences ?? terminal?.responseAnnotationReferences;
+      const hasCitationProjection = exactTerminal && Array.isArray(citationReferences)
+        && (!priorFinal || priorFinal.itemId === syntheticItemId
+          || (terminal.responseItemId && priorFinal.itemId === terminal.responseItemId));
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
         completedAt: completed.updatedAt,
         status: completed.status,
         terminalRevision: completed.terminalRevision,
+        ...(hasCitationProjection ? {
+          responseAnnotationReferences: citationReferences,
+          clientUserMessageId: terminal.clientUserMessageId,
+          userMessages: terminal.userMessages,
+        } : {}),
       }, {
-        matchSingleActive: !committedOpening && !unrelatedActiveTurnVisible,
+        matchSingleActive: !committedOpening && !hasCitationProjection && !unrelatedActiveTurnVisible,
+        ...(hasCitationProjection ? { preserveCommentary: true } : {}),
       });
     }
 
@@ -1422,9 +1476,11 @@ export function createDesktopTaskHistoryFactory({
             return sourceMessages.flatMap((message, messageIndex) => {
               const role = String(message?.role ?? "");
               const turnReceipt = turnReceiptBindings.get(messageIndex) ?? null;
-              const receipt = role === "user"
-                ? receiptForUserMessage(itemProvider, itemThreadId, message) ?? turnReceipt
-                : null;
+              const cachedCitationReceipt = itemProvider === binding.provider && itemThreadId === binding.threadId
+                && citationSourceReceipts?.has(message.clientUserMessageId);
+              const receipt = role === "user" ? (cachedCitationReceipt
+                ? citationSourceReceipts.get(message.clientUserMessageId)
+                : receiptForUserMessage(itemProvider, itemThreadId, message)) ?? turnReceipt : null;
               const clientUserMessageId = String(
                 message.clientUserMessageId
                   ?? receipt?.clientUserMessageId

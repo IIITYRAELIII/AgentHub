@@ -7,7 +7,7 @@ const commandTrace = window.AgentHubCommandTrace;
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub637.client.1";
+const clientAssetRevision = "hub654.citation.3";
 const documentInstanceId = commandTrace.newId();
 commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
@@ -160,6 +160,7 @@ let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
 let coldSelectionRead = null;
+let resumeAddressedPaint = null;
 let resumeAddressedContext = null;
 let selectionTail = Promise.resolve();
 let initialRouteOpening = true;
@@ -766,6 +767,7 @@ function invalidateHistoryRequests(id) {
 
 function beginNavigation(identity = null) {
   const generation = navigationIntents.begin();
+  resumeAddressedPaint = null;
   resumeAddressedContext = null;
   if (coldSelectionRead) {
     const { id, controller } = coldSelectionRead;
@@ -989,32 +991,99 @@ function renderOutgoingWithoutBlockingSend(taskIdValue, { queue = false, convers
 }
 
 const firstResponsePaints = new Map();
-const terminalCitationPaints = new Map();
+const liveCitationReceipts = new Map();
+const snapshotCitationReceipts = new Map();
 const { isFinalResponsePhase } = window.AgentHubMessageView;
 
 function citationPaintResult(node) {
   const textRendered = Boolean(node?.textContent?.trim() && node.getClientRects().length);
-  const citationCount = node?.querySelectorAll(".msg-response-citation:not(.is-fallback)").length ?? 0;
-  return { outcome: textRendered ? "succeeded" : "cancelled", metadata: { textRendered, citationCount } };
+  if (!textRendered) return { outcome: "cancelled", metadata: { textRendered, citationCount: 0 } };
+  let citationCount = 0;
+  let citationFallbackCount = 0;
+  for (const citation of node.querySelectorAll(".msg-response-citation")) {
+    if (citation.classList.contains("is-fallback")) citationFallbackCount++;
+    else citationCount++;
+  }
+  return { outcome: "succeeded", metadata: { textRendered, citationCount, citationFallbackCount } };
 }
 
-function observeTerminalCitationPaint(id, identity, commandId, started, source, selector) {
+// Measure only explicit same-turn inputs. The renderer still owns resolution,
+// including retained sources and sources outside the current turn.
+function citationInputCounts(references, messages, final) {
+  if (!Array.isArray(references)) return {};
+  const counts = { citationReferenceCount: references.length };
+  if (!Array.isArray(messages)) return counts;
+  const requested = new Map();
+  for (const reference of references) {
+    const target = reference?.target;
+    const index = reference?.index;
+    if (!target?.explicitBatch || target.unresolved || !target.clientUserMessageId
+      || !Number.isSafeInteger(index) || index < 1) continue;
+    const indices = requested.get(target.clientUserMessageId) ?? [];
+    indices.push(index);
+    requested.set(target.clientUserMessageId, indices);
+  }
+  if (!requested.size) return counts;
+  const matches = new Map();
+  for (const user of messages) {
+    if (user === final) break;
+    if (user?.role !== "user" || !requested.has(user.clientUserMessageId)
+      || (final && (user.provider !== final.provider || user.threadId !== final.threadId || user.turnId !== final.turnId))) continue;
+    matches.set(user.clientUserMessageId, matches.has(user.clientUserMessageId) ? null : user.responseAnnotations);
+  }
+  let citationSameTurnSourceCount = 0;
+  for (const [clientId, indices] of requested) {
+    const annotations = matches.get(clientId);
+    for (const index of indices) if (annotations?.[index - 1]) citationSameTurnSourceCount++;
+  }
+  return { ...counts, citationSameTurnSourceCount };
+}
+
+function observeTerminalCitationPaint(id, identity, commandId, started, source, selector, inputCounts, isCurrent, onSettled) {
   if (!commandId || !identity.turnId || document.documentElement.dataset.view !== "chat") return;
   const showing = () => selectedTaskId === id && document.documentElement.dataset.view === "chat"
     && snapshotTask(lastSnapshot, id)?.threadId === identity.threadId;
   if (!showing()) return;
-  const key = JSON.stringify([identity.provider, identity.threadId, identity.turnId, source, identity.revision]);
-  if (terminalCitationPaints.has(key)) return;
   const metadata = { provider: identity.provider, threadId: identity.threadId, turnId: identity.turnId,
-    streamId: id, terminalRevision: identity.revision, source, clientAssetRevision,
+    streamId: id, terminalRevision: identity.revision, citationItemId: identity.itemId, source,
+    clientAssetRevision, documentInstanceId,
+    serverReleaseId: boundedTraceIdentifier(serverIdentity(lastSnapshot)?.releaseId),
     requestTraceId: commandTrace.objectId(lastSnapshot) };
-  commandTrace.record("ui-control", "terminal-citation-received", 0, commandId, metadata);
-  terminalCitationPaints.set(key, true);
-  if (terminalCitationPaints.size > 128) terminalCitationPaints.delete(terminalCitationPaints.keys().next().value);
-  const scheduled = commandTrace.afterPaint("ui-render", "terminal-citation-paint", started, commandId,
-    metadata, () => citationPaintResult(document.querySelector(selector)), showing,
-    (outcome) => { if (outcome !== "succeeded") terminalCitationPaints.delete(key); });
-  if (!scheduled) terminalCitationPaints.delete(key);
+  commandTrace.record("ui-control", "terminal-citation-received", 0, commandId,
+    { ...metadata, ...inputCounts });
+  return commandTrace.afterPaint("ui-render", "terminal-citation-paint", started, commandId,
+    metadata, () => citationPaintResult(document.querySelector(selector)), () => showing() && isCurrent(), onSettled);
+}
+
+function matchesLiveCitation(receipt, live, commandId) {
+  return receipt && live && receipt.provider === live.provider && receipt.threadId === live.threadId
+    && receipt.turnId === live.turnId && receipt.itemId === live.itemId && receipt.commandId === commandId;
+}
+
+function observeLiveCitationPaint(id, live, run, started) {
+  const commandId = run?.clientUserMessageId;
+  if (!live?.turnId || !live.itemId || !commandId || document.hidden
+    || document.documentElement.dataset.view !== "chat" || selectedTaskId !== id) return;
+  const retained = liveCitationReceipts.get(id);
+  const previous = matchesLiveCitation(retained, live, commandId) ? retained : null;
+  const final = isFinalResponsePhase(live.responsePhase);
+  if (!previous && (!final || !live.responseAnnotationReferences?.length)) return;
+  const counts = citationInputCounts(run.responseAnnotationReferences, run.userMessages);
+  const projectedCount = live.responseAnnotationReferences?.length ?? 0;
+  if (previous && previous.final === final && previous.projectedCount === projectedCount
+    && previous.citationReferenceCount === counts.citationReferenceCount
+    && previous.citationSameTurnSourceCount === counts.citationSameTurnSourceCount && !previous.retry) return;
+  const { provider, threadId, turnId, itemId } = live;
+  const receipt = { provider, threadId, turnId, itemId, commandId, ...counts, final, projectedCount };
+  liveCitationReceipts.set(id, receipt);
+  if (liveCitationReceipts.size > 128) liveCitationReceipts.delete(liveCitationReceipts.keys().next().value);
+  const scheduled = observeTerminalCitationPaint(id, live, commandId, started, "live-final",
+    "[data-chat-pane] [data-chat-live] > [data-live-body]", counts, () => {
+      const current = liveCardsByTask.get(id);
+      const currentCommandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
+      return matchesLiveCitation(receipt, current, currentCommandId) && liveCitationReceipts.get(id) === receipt;
+    }, (outcome) => { receipt.retry = outcome !== "succeeded"; });
+  if (!scheduled) receipt.retry = true;
 }
 
 function observeFirstResponsePaint(taskIdValue, live, started) {
@@ -1050,7 +1119,7 @@ function liveFinalIntersectsViewport(body, scroll) {
     && Math.min(inner.right, outer.right, window.innerWidth) > Math.max(inner.left, outer.left, 0);
 }
 
-function observeCompletedLiveFinal(id, live, started, requestTraceId) {
+function observeCompletedLiveFinal(id, live, started, requestTraceId, incomingReferences) {
   const commandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
   if (!live?.finalItemCompleted || !commandId || !live.itemId) {
     clearSelectedFinalPaint();
@@ -1108,7 +1177,9 @@ function observeCompletedLiveFinal(id, live, started, requestTraceId) {
       });
   };
   selectedFinalPaint = paint;
-  commandTrace.record("ui-control", "terminal-live-final-received", 0, commandId, metadata);
+  commandTrace.record("ui-control", "terminal-live-final-received", 0, commandId, {
+    ...metadata, citationItemId: itemId, ...citationInputCounts(incomingReferences),
+  });
   paint.resume();
 }
 
@@ -1629,12 +1700,17 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
   })) return boundaryChanged;
   const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
   const existing = overlays.get(completion.turnId);
-  const replacement = snapshotCompletionReplacement(existing, completion);
+  const replacement = snapshotCompletionReplacement(existing, completion, {
+    bindInitialRevision: Boolean(terminal && selected.latestFinal?.revision === 1
+      && !selected.latestFinal.migrationGuard),
+  });
   if (!replacement) return boundaryChanged;
   const existingAgent = (Array.isArray(existing?.messages) ? existing.messages : [])
     .findLast((message) => message?.role === "agent" && message?.kind !== "subagent");
   overlays.set(replacement.turnId, {
     answer: replacement.answer,
+    citationCommandId: !completion.references && replacement.references?.length
+      ? existing?.citationCommandId : null,
     messages: [...(existing?.messages ?? []).filter(message => message.role === "user"), {
       id: `${replacement.provider}:${replacement.threadId}:${replacement.turnId}:snapshot-final`,
       provider: replacement.provider,
@@ -1667,41 +1743,70 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
   return true;
 }
 
-function observeSnapshotCitationPaint(taskIdValue, selected, started) {
-  const turnId = String(selected?.lastAnswerTurnId ?? "");
+function observeSnapshotCitationPaint(taskIdValue, selected, started, promotedCitation) {
+  if (selectedTaskId !== taskIdValue || document.documentElement.dataset.view !== "chat") return;
+  const turnId = String(promotedCitation?.turnId || selected?.lastAnswerTurnId || "");
   const overlay = completionOverlaysByTask.get(taskIdValue)?.get(turnId);
   const message = overlay?.messages.findLast(message => message.role === "agent" && message.kind !== "subagent");
-  if (!message?.responseAnnotationReferences?.length) return;
+  if (!message || message.provider !== selected.provider || message.threadId !== selected.threadId
+    || (!promotedCitation && (Number(selected.lastAnswerRevision) || 1) !== message.terminalRevision)
+    || (!promotedCitation && !message.responseAnnotationReferences?.length && !snapshotCitationReceipts.size)) return;
+  const key = JSON.stringify([taskIdValue, message.provider, message.threadId, turnId, message.itemId, message.terminalRevision]);
+  const previous = snapshotCitationReceipts.get(key);
+  const sameAnswerTurn = selected.lastAnswerTurnId === turnId;
+  const incomingCommandId = sameAnswerTurn ? selected.lastAnswerClientUserMessageId : null;
+  const known = previous && (!incomingCommandId || previous.commandId === incomingCommandId) ? previous : null;
+  const commandId = incomingCommandId || known?.commandId || promotedCitation?.commandId || overlay.citationCommandId;
+  const references = sameAnswerTurn ? selected.lastAnswerReferences : undefined;
+  const referenceCount = Array.isArray(references) ? references.length : undefined;
+  if (!commandId || (!promotedCitation && !known && !message.responseAnnotationReferences?.length)
+    || (known && known.referenceCount === referenceCount)) return;
+  const receipt = { commandId, referenceCount };
+  snapshotCitationReceipts.set(key, receipt);
+  if (snapshotCitationReceipts.size > 128) snapshotCitationReceipts.delete(snapshotCitationReceipts.keys().next().value);
   observeTerminalCitationPaint(taskIdValue, { ...message, revision: message.terminalRevision },
-    selected.lastAnswerClientUserMessageId, started, "snapshot-final",
-    `[data-chat-pane] [data-message-id="${CSS.escape(message.id)}"] .msg-body`);
+    commandId, started, "snapshot-final",
+    `[data-chat-pane] [data-message-id="${CSS.escape(message.id)}"] > .msg-body`,
+    citationInputCounts(references), () => snapshotCitationReceipts.get(key) === receipt
+      && completionOverlaysByTask.get(taskIdValue)?.get(turnId)?.messages.includes(message));
+}
+
+function promotedLiveCitation(id, live, selected) {
+  const commandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
+  if (!live?.itemId || !live.turnId || !commandId || live.provider !== selected.provider
+    || live.threadId !== selected.threadId || (!live.responseAnnotationReferences?.length
+    && !matchesLiveCitation(liveCitationReceipts.get(id), live, commandId))) return null;
+  return { turnId: live.turnId, commandId };
 }
 
 function promoteLiveCompletion(taskIdValue, selected, incomingTurnId = "") {
   const previous = liveCardsByTask.get(taskIdValue);
   const previousTurnId = String(previous?.turnId ?? "").trim();
   const transition = liveCompletionTransition(previous, selected, incomingTurnId);
-  if (transition === "none") return false;
+  if (transition === "none") return null;
   if (transition === "discard") {
     liveCardsByTask.delete(taskIdValue);
     liveProbeByTask.delete(taskIdValue);
     liveUserMessagesByTask.delete(taskIdValue);
     completionOverlaysByTask.delete(taskIdValue);
     completionBoundariesByTask.delete(taskIdValue);
-    return true;
+    return {};
   }
   const liveUsers = liveUserMessagesByTask.get(taskIdValue) ?? {};
   const agentMessage = completedLiveAgentMessage(previous, selected);
-  if (!agentMessage) return false;
+  if (!agentMessage) return null;
   const answer = agentMessage.text;
   const messages = mergeLiveUserMessages([], liveUsers);
   messages.push(agentMessage);
   const overlays = completionOverlaysByTask.get(taskIdValue) ?? new Map();
-  overlays.set(previousTurnId, { answer, messages });
+  const citation = promotedLiveCitation(taskIdValue, previous, selected);
+  const liveFinalItemId = previous.finalItemCompleted && isFinalResponsePhase(previous.responsePhase)
+    && String(previous.text ?? "").trim() === answer ? previous.itemId : null;
+  overlays.set(previousTurnId, { answer, messages, liveFinalItemId, citationCommandId: citation?.commandId });
   while (overlays.size > 20) overlays.delete(overlays.keys().next().value);
   completionOverlaysByTask.set(taskIdValue, overlays);
   liveCardsByTask.delete(taskIdValue);
-  return true;
+  return { citation };
 }
 
 function projectedActiveUserRun(taskIdValue, task) {
@@ -1871,8 +1976,8 @@ function updateLiveMessage(taskIdValue, selected) {
     const promoted = promoteLiveCompletion(taskIdValue, selected, rawRun.turnId);
     const snapshotCompletionRemembered = rememberSnapshotCompletion(taskIdValue, selected, rawRun.turnId);
     clearNonUserLiveProjection(taskIdValue);
+    observeSnapshotCitationPaint(taskIdValue, selected, started, promoted?.citation);
     if (promoted || snapshotCompletionRemembered) {
-      observeSnapshotCitationPaint(taskIdValue, selected, started);
       renderTaskMessages(taskIdValue);
     }
     return null;
@@ -1880,7 +1985,7 @@ function updateLiveMessage(taskIdValue, selected) {
   const run = projectedActiveUserRun(taskIdValue, selected);
   const promoted = promoteLiveCompletion(taskIdValue, selected, run?.turnId);
   const snapshotCompletionRemembered = rememberSnapshotCompletion(taskIdValue, selected, run?.turnId);
-  if (promoted || snapshotCompletionRemembered) observeSnapshotCitationPaint(taskIdValue, selected, started);
+  observeSnapshotCitationPaint(taskIdValue, selected, started, promoted?.citation);
   if (!run) {
     const staleLiveRemoved = liveCardsByTask.delete(taskIdValue);
     const removed = liveProbeByTask.delete(taskIdValue);
@@ -3614,12 +3719,10 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       const live = updateLiveMessage(stableTaskId, task);
       agentHub.setLive(stableTaskId, live);
       if (stableTaskId === effectiveSelectedId) {
-        observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot));
+        observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot),
+          task.run?.responseAnnotationReferences);
         observeFirstResponsePaint(stableTaskId, live, liveStarted);
-        if (live?.responseAnnotationReferences?.length && isFinalResponsePhase(live.responsePhase)) {
-          observeTerminalCitationPaint(stableTaskId, live, task.run?.clientUserMessageId, liveStarted, "live-final",
-            ".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
-        }
+        observeLiveCitationPaint(stableTaskId, live, task.run, liveStarted);
       }
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(
         projectedActiveUserRun(stableTaskId, task)).running);
@@ -3661,6 +3764,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     selectedDraft?.streamSettings,
   ));
   applySnapshotConnection(snapshot);
+  resumeAddressedPaint?.();
   considerDisplayedFinal(selectedTaskId);
 }
 
@@ -4134,24 +4238,25 @@ function applyOpened(result, {
     && message.turnUserSlot === "root" && message.provider === finalMessage.provider
     && message.threadId === finalMessage.threadId && message.turnId === finalMessage.turnId);
   if (rootUser?.clientUserMessageId) {
-    const incomingReferences = incoming === newest ? finalMessage.responseAnnotationReferences
-      : incoming.find((message) => message.id === finalMessage.id)?.responseAnnotationReferences;
+    const incomingFinal = incoming === newest ? finalMessage : incoming.find((message) => message.id === finalMessage.id);
+    const incomingReferences = incomingFinal?.responseAnnotationReferences;
     const metadata = { streamId: history.streamId, provider: finalMessage.provider,
       threadId: finalMessage.threadId, turnId: finalMessage.turnId,
       terminalRevision: finalMessage.terminalRevision, requestTraceId: historyTraceId,
+      citationItemId: finalMessage.itemId,
+      serverReleaseId: boundedTraceIdentifier(serverIdentity(lastSnapshot)?.releaseId),
       ...(Array.isArray(incomingReferences) ? { historyCitationReferenceCount: incomingReferences.length } : {}) };
     commandTrace.record("ui-control", "history-retrieved", 0, rootUser.clientUserMessageId,
-      metadata, historyReceivedAtMs);
+      { ...metadata, ...citationInputCounts(incomingReferences, incoming, incomingFinal) }, historyReceivedAtMs);
     if (selectedTaskId === id && document.documentElement.dataset.view === "chat"
       && renderedMessages?.some((message) => message.id === finalMessage.id)) {
       const navigationGeneration = navigationIntents.capture();
       const page = historyPageByTask.get(id);
       const route = window.location.hash;
-      const terminalNode = Array.from(document.querySelectorAll("[data-chat-pane] [data-message-id]"))
-        .find((node) => node.dataset.messageId === finalMessage.id);
+      const terminalNode = document.querySelector(`[data-chat-pane] [data-message-id="${CSS.escape(finalMessage.id)}"]`);
       commandTrace.afterPaint("ui-render", "history-terminal-paint", historyProjectionStarted,
         rootUser.clientUserMessageId, metadata,
-        () => citationPaintResult(terminalNode?.querySelector(".msg-body")),
+        () => citationPaintResult(terminalNode?.querySelector(":scope > .msg-body")),
         () => navigationIntents.current(navigationGeneration)
           && selectedTaskId === id && document.documentElement.dataset.view === "chat"
           && window.location.hash === route && historyPageByTask.get(id) === page
@@ -7690,13 +7795,28 @@ function knownAddressedThread(params) {
     && task.threadId === params.taskThreadId && (!params.streamId || task.streamId === params.streamId)) === true;
 }
 
-function finishAddressedNavigation(opened, params, started) {
+function finishAddressedNavigation(opened, params, started, exactNavigation = null) {
   if (opened.missingTurn) return;
   const history = opened.history;
   const id = taskId(history.provider, history.threadId, history.streamId);
   const navigation = { generation: navigationIntents.capture(), hash: location.hash };
   const isCurrent = () => currentNavigation(navigation) && location.hash === navigation.hash
     && selectedTaskId === id;
+  if (exactNavigation && !snapshotTask(lastSnapshot, id)) {
+    // A deferred catalog leaves the addressed messages in memory without a
+    // chat surface. Replay the exact render when that surface first exists.
+    resumeAddressedPaint = () => {
+      if (!isCurrent()) {
+        resumeAddressedPaint = null;
+        return;
+      }
+      if (!snapshotTask(lastSnapshot, id)) return;
+      resumeAddressedPaint = null;
+      renderTaskMessages(id, { exactNavigation });
+      finishAddressedNavigation(opened, params, started);
+    };
+    return;
+  }
   let contextStarted = false;
   const settleContext = () => {
     if (!opened.historyContextDeferred || contextStarted || !isCurrent()) return;
@@ -7747,8 +7867,10 @@ function presentOpenedTurn(opened, priorityFinal = null) {
   const turn = opened.focusedTurn;
   const turnTarget = priorityFinal ?? { provider: turn.provider, threadId: focusedTurnTaskThreadId(turn), turnId: turn.turnId };
   agentHub.showSelectedTask();
-  applyOpened(opened, { exactNavigation: { streamId: opened.history.streamId, turnId: turn.turnId,
-    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) } });
+  const exactNavigation = { streamId: opened.history.streamId, turnId: turn.turnId,
+    turnTarget, ...(priorityFinal ? { priorityFinal } : {}) };
+  applyOpened(opened, { exactNavigation });
+  return exactNavigation;
 }
 
 function openJournalTurn(params, { updateRoute = true } = {}) {
@@ -7768,11 +7890,10 @@ function openJournalTurn(params, { updateRoute = true } = {}) {
       if (navigation) {
         agentHub.showSelectedTask();
         applyOpened(opened, { exactNavigation: navigation });
-      } else {
-        presentOpenedTurn(opened);
       }
+      const exactNavigation = navigation ?? presentOpenedTurn(opened);
       if (updateRoute) replaceRoute(window.AgentHubNavigationTabs.chatTurnRoute(params));
-      finishAddressedNavigation(opened, request, started);
+      finishAddressedNavigation(opened, request, started, exactNavigation);
     },
   );
 }
