@@ -1175,7 +1175,7 @@ test("an exact task snapshot reads the large rollout tail and leaves full image 
 });
 
 
-async function checkRewriteDuringImageRecovery(t, grow) {
+async function checkRewriteDuringImageRecovery(t, { grow = false, afterRead = false, continuous = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-rewrite-images-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = path.join(root, "rollout.jsonl");
@@ -1193,8 +1193,8 @@ async function checkRewriteDuringImageRecovery(t, grow) {
   const first = await readCodexRolloutActivityOnCurrentThread(file, { ...options, includeHistoricalImages: false });
   assert.equal(first.terminalStatusesByTurnId.live, "completed");
   let rewritten = false;
-  const metrics = { kind: "activity", streamBytes: 0, set scan(_mode) {
-    if (rewritten) return;
+  function rewrite() {
+    if (rewritten && !continuous) return;
     rewritten = true;
     const handle = openSync(file, "r+");
     try {
@@ -1206,9 +1206,21 @@ async function checkRewriteDuringImageRecovery(t, grow) {
     if (grow) appendFileSync(file, " ".repeat(4096) + "\n");
     const modified = new Date(Date.now() + 10000);
     utimesSync(file, modified, modified);
-  } };
-  const full = await readCodexRolloutActivityOnCurrentThread(file, options, metrics);
+  }
+  let bytes = 0;
+  const metrics = { kind: "activity",
+    set scan(_mode) { if (!afterRead) rewrite(); },
+    get streamBytes() { return bytes; },
+    set streamBytes(value) { bytes = value; if (afterRead) rewrite(); },
+  };
+  let full = await readCodexRolloutActivityOnCurrentThread(file, options, metrics);
   assert.equal(rewritten, true);
+  if (continuous) {
+    assert.equal(full.sourceUnavailable, true);
+    assert.deepEqual(full.generatedImageSources, {});
+    full = await readCodexRolloutActivityOnCurrentThread(file, options);
+    assert.ok(!full.sourceUnavailable);
+  }
   assert.equal(full.terminalStatusesByTurnId.live, "aborted");
   assert.deepEqual(full.generatedImageSources.old, [{ type: "generated-path", value: "C:/generated/new.png" }]);
   const cached = await readCodexRolloutActivityOnCurrentThread(file, options);
@@ -1217,11 +1229,19 @@ async function checkRewriteDuringImageRecovery(t, grow) {
 }
 
 test("a full read restarts from the visible version after a same-size rewrite during image recovery", (t) => {
-  return checkRewriteDuringImageRecovery(t, false);
+  return checkRewriteDuringImageRecovery(t);
 });
 
 test("a rewrite followed by growth during image recovery projects the rewritten lifecycle", (t) => {
-  return checkRewriteDuringImageRecovery(t, true);
+  return checkRewriteDuringImageRecovery(t, { grow: true });
+});
+
+test("a rewrite behind the image replay cursor replaces cached lifecycle and image sources", (t) => {
+  return checkRewriteDuringImageRecovery(t, { grow: true, afterRead: true });
+});
+
+test("repeated writes during image recovery leave a retryable snapshot until the file settles", (t) => {
+  return checkRewriteDuringImageRecovery(t, { grow: true, afterRead: true, continuous: true });
 });
 
 test("terminal rollout tail recovery and reparse retain the same generated image", async () => {
