@@ -3091,10 +3091,14 @@ export class LocalTaskSyncStore {
     if (!this.#database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal_records' AND type = 'table'").get()) {
       return [];
     }
+    // Position is part of the compact turn-ID index. Find the boundary there
+    // before fetching timestamps from the one row that owns them.
     const retainedWindow = this.#database.prepare(`
       SELECT started_at, completed_at FROM task_read_model_turns
-      WHERE provider = ? AND thread_id = ?
-      ORDER BY position DESC LIMIT 1 OFFSET ?
+      WHERE provider = ? AND thread_id = ? AND position = (
+        SELECT position FROM task_read_model_turns INDEXED BY task_read_model_turns_id
+        WHERE provider = ? AND thread_id = ? ORDER BY position DESC LIMIT 1 OFFSET ?
+      )
     `);
     const missing = this.#database.prepare(`
       WITH recent AS MATERIALIZED (
@@ -3123,7 +3127,7 @@ export class LocalTaskSyncStore {
         // Replay inserts before the first later position, then keeps the
         // tail. With a full window, a turn that ended before the first retained
         // turn began would be inserted and immediately evicted.
-        const firstRetained = retainedWindow.get(provider, threadId, this.#historyLimit - 1);
+        const firstRetained = retainedWindow.get(provider, threadId, provider, threadId, this.#historyLimit - 1);
         const firstStart = Date.parse(firstRetained?.started_at || firstRetained?.completed_at);
         for (const { turnId } of missing.iterate(provider, threadId, threadId,
           Number.isFinite(firstStart) ? firstStart : Number.MIN_SAFE_INTEGER,

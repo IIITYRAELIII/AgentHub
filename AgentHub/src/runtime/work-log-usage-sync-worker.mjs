@@ -173,7 +173,11 @@ async function projectJournal(payload, id) {
   const selectRecord = record => !roots.some(Boolean) || roots.some(root =>
     sameProjectRoot(normalizeProjectRoot(record.projectRoot, payload.defaultProjectRoot), root));
   const accountingProjector = record => accountingRecord(record, payload.defaultProjectRoot);
-  let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({ scope, selectRecord, accountingProjector })));
+  // Render filters and workspace bindings change which days to publish. Only
+  // the default root changes how accountingRecord normalizes a retained row.
+  const inputOptions = { scope, accountingScope: JSON.stringify([payload.defaultProjectRoot]),
+    selectRecord, accountingProjector, deferFullTurns: true };
+  let input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput(inputOptions)));
   if (input.full) phases.fullRenderReason = input.source?.incrementalVersion === 1 ? "scope" : "initial";
   let accountingVersionCurrent = await journal.pricingProjectionVersion()
     === WORK_LOG_ACCOUNTING_PROJECTION_VERSION;
@@ -182,7 +186,7 @@ async function projectJournal(payload, id) {
   if (!input.full && (!accountingVersionCurrent || !imageVersionCurrent)) {
     phases.fullRenderReason = accountingVersionCurrent ? "image-version" : "pricing-version";
     input = await measure("ledgerReadMs", () => journalOperations.run(() => journal.projectionInput({
-      full: true, scope, selectRecord, accountingProjector,
+      ...inputOptions, full: true,
     })));
   }
   const previousSource = input.source;
@@ -251,7 +255,7 @@ async function projectJournal(payload, id) {
     else if (!imageVersionCurrent) phases.fullRenderReason = "image-version";
     else phases.fullRenderReason = "workspace-binding";
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
+    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
   }
   const factsIdentity = await measure("factsRevisionReadMs", () => store.projectionFactsIdentity());
   const accountCatalog = await measure("accountCatalogReadMs", () => journal.accountCatalog());
@@ -306,9 +310,12 @@ async function projectJournal(payload, id) {
     // A failed final snapshot can include a marker change after the callback
     // observation. Reconstruct fully, preserving the original revision CAS.
     full = true;
-    input = await measure("ledgerReadMs", () => journal.projectionInput({ full: true, scope, selectRecord, accountingProjector }));
+    input = await measure("ledgerReadMs", () => journal.projectionInput({ ...inputOptions, full: true }));
   }
-  const persisted = { version: 9, turns: input.turns };
+  // A cold accounting pass already has the bodies. A warm full rebuild only
+  // needs them after workspace resolution and its revision check have passed.
+  const persisted = { version: 9, turns: input.turns
+    ?? (await measure("fullTurnReadMs", () => journal.loadLedger())).turns };
   const normalized = await measure("normalizeMs", () => normalizePersistedWorkLog(persisted, {
     defaultProjectRoot: payload.defaultProjectRoot,
   }));

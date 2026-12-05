@@ -98,6 +98,43 @@ test('incremental days match full projection after correction, move, delete, res
   } finally { await worker.close(); journal.close(); await rm(root,{recursive:true,force:true}); }
 });
 
+test('a warm render scope change keeps accounting and reads complete bodies only after workspace validation', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ah-render-scope-'));
+  const databaseFile = path.join(root, 'journal.sqlite');
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile });
+  const options = { projectRoots: [root], defaultProjectRoot: root, now: Date.UTC(2026, 8, 10) };
+  const record = { provider: 'codex', threadId: 'thread', turnId: 'turn', projectRoot: root,
+    completedAt: '2026-09-08T12:00:00Z', body: 'Initial answer' };
+  try {
+    await journal.upsertRecords([record]);
+    const initial = await worker.projectJournal(options);
+    assert.equal(initial.accountingRecordsRead, 1);
+    const original = await journal.snapshot();
+    const corrected = { ...record, body: 'Answer from the concurrent write' };
+    const stale = await worker.projectJournal(options, { workspaceResolver: async () => {
+      await journal.upsertRecords([corrected]);
+      return null;
+    } });
+    assert.equal(stale.conflict, true);
+    assert.equal(stale.accountingRecordsRead, 0);
+    assert.equal(stale.fullTurnReadMs, undefined);
+    assert.equal((await journal.snapshot()).version, original.version);
+    const stable = await worker.projectJournal(options, { workspaceResolver: () => null });
+    assert.equal(stable.projected, true);
+    assert.equal(stable.accountingRecordsRead, 1);
+    assert.ok(Number.isFinite(stable.fullTurnReadMs));
+    assert.match(JSON.stringify((await journal.snapshot()).turns), /Answer from the concurrent write/u);
+    const changedRoot = await worker.projectJournal({ ...options, defaultProjectRoot: path.join(root, 'other') });
+    assert.equal(changedRoot.accountingBulkRead, true);
+    assert.equal(changedRoot.accountingRecordsRead, 1);
+  } finally {
+    await worker.close();
+    journal.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('compact accounting preserves nonempty legacy compactions and prompt-based image estimates', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'ah-accounting-parity-'));
   const databaseFile = path.join(root, 'journal.sqlite');
