@@ -364,7 +364,6 @@ export function createDesktopShellComposition({
   };
 
   const prepareTaskCreation = createDesktopTaskCreationPreparation({
-    openCodeWorkingDirectory: config.openCode?.workingDirectory,
     selectedProjectRoot,
     findProject,
     taskGitWorkspaces,

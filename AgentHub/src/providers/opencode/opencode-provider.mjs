@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
@@ -91,46 +92,60 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
-  // One directory-scoped event feed follows this server's lifetime.
+  // The global feed serves all directories. Only the exact active owner consumes an event.
   function ensureEventFeed(connection) {
     if (feed?.connection === connection) return feed.ready;
     const current = { connection };
     feed = current;
+    const forget = () => {
+      if (feed === current) feed = null;
+    };
     current.ready = (async () => {
       const controller = new AbortController();
       const handshake = setTimeout(() => controller.abort(), 15_000);
       try {
-        const response = await connection.request("/event", { open: true, signal: controller.signal })
+        const response = await connection.request("/global/event", { open: true, signal: controller.signal })
           .finally(() => clearTimeout(handshake));
-        void observeEvents(response, event => {
+        void observeEvents(response, envelope => {
+          const event = envelope?.payload;
           const props = event?.properties;
           const session = props?.info?.sessionID ?? props?.part?.sessionID ?? props?.sessionID;
           const state = active.get(session);
-          if (state?.connection === connection && !state.settling) onEvent(state, event);
+          if (state?.connection === connection && !state.settling && typeof envelope.directory === "string"
+            && path.relative(state.directory, envelope.directory) === "") onEvent(state, event);
         }).catch(() => {
           if (!connection.lifetime.aborted) warn("OpenCode event stream closed");
-        }).finally(() => {
-          if (feed === current) feed = null;
-        });
+        }).finally(forget);
       } catch (error) {
-        if (feed === current) feed = null;
+        forget();
         throw error;
       }
     })();
     return current.ready;
   }
 
-  async function createTask() {
-    const target = creationTarget();
-    await server.assertDirectory(target.projectRoot);
+  async function assertSessionDirectory(session, directory) {
+    const actual = await server.assertDirectory(session?.directory);
+    if (path.relative(directory, actual) !== "") {
+      throw new Error("Рабочая папка сессии OpenCode не совпадает с папкой потока");
+    }
+  }
+
+  async function readSession(request, threadId, directory, signal) {
+    const session = await request(endpoint(threadId), { directory, signal });
+    if (session?.id !== threadId) throw new Error("OpenCode session identity changed");
+    await assertSessionDirectory(session, directory);
+  }
+
+  async function createTask(target = creationTarget()) {
+    const directory = await server.assertDirectory(target.projectRoot);
     creating += 1;
     try {
       const connection = await server.connect();
       if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
-      const { request, directory } = connection;
-      const session = await request("/session", { method: "POST", body: { title: target.title || "OpenCode" } });
+      const session = await connection.request("/session", { directory, method: "POST", body: { title: target.title || "OpenCode" } });
       endpoint(session.id);
-      if (session.directory !== directory) await server.assertDirectory(session.directory);
+      await assertSessionDirectory(session, directory);
       return { provider: "opencode", threadId: session.id, projectRoot: directory, title: session.title };
     } finally {
       creating -= 1;
@@ -172,12 +187,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const parts = textParts(input);
     const route = endpoint(run.threadId);
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
-    await server.assertDirectory(run.projectRoot);
+    const directory = await server.assertDirectory(run.projectRoot);
     let prepared;
     let model;
     do {
       prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
-        ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
+        async ({ request }, signal) => {
+          await readSession(request, run.threadId, directory, signal);
+          return request(`${route}/message?limit=1`, { directory, signal });
+        },
       ));
       try { model = await resolveModel(prepared.connection, run); }
       catch (error) {
@@ -203,7 +221,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
     const state = {
-      run, turnId, connection, accepted: false, assistantIds: new Set(), parts: new Map(),
+      run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -225,7 +243,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
             dispatched = true;
             const response = await request(`${route}/message`, {
-              method: "POST", body: { messageID: turnId, parts, model: { providerID: model.providerID, modelID: model.modelID } },
+              directory, method: "POST", body: { messageID: turnId, parts, model: { providerID: model.providerID, modelID: model.modelID } },
               open: true,
             });
             return response.json();
@@ -239,7 +257,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return;
           }
           // An exact read can prove completion after the terminal reply was lost.
-          const history = await request(`${route}/message?limit=32`).catch(() => []);
+          const history = await request(`${route}/message?limit=32`, { directory }).catch(() => []);
           const settled = Array.isArray(history) && history.findLast(item =>
             isAssistantForTurn(item?.info, run.threadId, turnId)
             && item.info.time?.completed && item.info.finish !== "tool-calls");
@@ -291,7 +309,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (!server.ownsConnection(state.connection)) {
       return { accepted: false, stopRequested: false, message: "Соединение OpenCode закрывается" };
     }
-    const stopped = await state.connection.request(`${endpoint(run.threadId)}/abort`, { method: "POST" });
+    const stopped = await state.connection.request(`${endpoint(run.threadId)}/abort`, {
+      directory: state.directory, method: "POST",
+    });
     return { accepted: stopped === true, stopRequested: stopped === true };
   }
 
@@ -320,14 +340,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     },
     readTaskActivity: async target => {
       if (!target?.threadId) return { state: "unknown" };
-      await server.assertDirectory(target.projectRoot);
+      const directory = await server.assertDirectory(target.projectRoot);
       const state = active.get(target.threadId);
-      if (state) return { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) };
+      if (state) return path.relative(directory, state.directory) === ""
+        ? { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) } : { state: "unknown" };
       const { value } = await readBeforeDispatch(async ({ request }, signal) => {
-        const status = await request("/session/status", { signal });
-        if (status[target.threadId] && status[target.threadId].type !== "idle") return "active";
-        const session = await request(endpoint(target.threadId), { signal });
-        return session?.id === target.threadId ? "inactive" : "unknown";
+        await readSession(request, target.threadId, directory, signal);
+        const status = await request("/session/status", { directory, signal });
+        return status[target.threadId] && status[target.threadId].type !== "idle" ? "active" : "inactive";
       });
       return { state: value };
     },

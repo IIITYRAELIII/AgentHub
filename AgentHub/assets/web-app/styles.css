@@ -4864,7 +4864,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 .task-start-modal,
 .task-card-modal,
 .task-delete-modal,
-.context-usage-modal {
+.context-usage-modal,
+.opencode-providers-modal {
   background: var(--surface-1);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
@@ -4878,7 +4879,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 .task-start-modal::backdrop,
 .task-card-modal::backdrop,
 .task-delete-modal::backdrop,
-.context-usage-modal::backdrop {
+.context-usage-modal::backdrop,
+.opencode-providers-modal::backdrop {
   background: rgba(2, 5, 10, 0.76);
   backdrop-filter: blur(3px);
 }
@@ -11007,6 +11009,13 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   white-space: nowrap;
 }
 
+.themed-select[data-wrap-labels] .themed-select-value,
+.themed-select-menu[data-wrap-labels] .themed-select-option {
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .themed-select-option:hover,
 .themed-select-option:focus-visible {
   background: color-mix(in srgb, var(--accent) 11%, transparent);
@@ -15287,18 +15296,88 @@ html[data-view="server"] .server-view {
   color: var(--accent);
 }
 
-.opencode-provider-key {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px 8px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--accent-line);
+.opencode-providers-modal > header {
+  align-items: flex-start;
+  display: flex;
+  gap: 0.8rem;
+  justify-content: space-between;
+  padding: 0.9rem 1rem;
+  border-bottom: 1px solid var(--line);
 }
 
-.opencode-provider-key input {
-  grid-column: 1 / -1;
+.opencode-providers-modal h2,
+.opencode-providers-modal h3 {
+  margin: 0;
+}
+
+.opencode-providers-modal h2 {
+  font-size: 1rem;
+}
+
+.opencode-providers-modal h3 {
+  font-size: 0.85rem;
+  margin-bottom: 0.4rem;
+}
+
+.opencode-providers-body,
+.opencode-provider-key:not([hidden]),
+.opencode-provider-field:not([hidden]) {
+  display: grid;
+  gap: 0.55rem;
   min-width: 0;
+}
+
+.opencode-providers-body {
+  padding: 0.85rem 1rem;
+}
+
+.opencode-provider-key {
+  border-top: 1px solid var(--line);
+  padding-top: 0.65rem;
+}
+
+.opencode-provider-field input {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font: inherit;
+  min-width: 0;
+  padding: 0.45rem 0.58rem;
   width: 100%;
+}
+
+.opencode-provider-field input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.opencode-provider-list {
+  display: grid;
+  gap: 0.25rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+[data-opencode-provider-results] {
+  max-height: 13rem;
+  overflow: auto;
+}
+
+.opencode-provider-list .chip-button {
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+  width: 100%;
+}
+
+.opencode-provider-list .chip-button[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.opencode-provider-key strong {
+  overflow-wrap: anywhere;
 }
 
 .server-component-name,

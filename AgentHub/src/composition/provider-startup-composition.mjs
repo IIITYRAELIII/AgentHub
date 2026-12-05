@@ -33,7 +33,8 @@ export function createProviderStartupComposition({
     return title.replace(/\s+/g, " ").slice(0, 60);
   }
 
-  async function createThread() {
+  async function createThread(target) {
+    if (target?.provider === "opencode") return agentProviders.call("opencode", "createTask", target);
     return agentProviders.call(getProvider(), "createTask");
   }
 

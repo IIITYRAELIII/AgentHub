@@ -274,8 +274,9 @@ export class TaskCommandService {
     const previousThread = params.streamId && typeof this.workspaceCatalog.activeThread === "function"
       ? this.workspaceCatalog.activeThread(stream.id)
       : null;
+    let creationTarget;
     if (typeof this.prepareTaskCreation === "function") {
-      await this.prepareTaskCreation({
+      creationTarget = await this.prepareTaskCreation({
         ...streamSettings,
         workingDirectory,
         provider,
@@ -294,7 +295,8 @@ export class TaskCommandService {
       });
       await this.saveState();
     }
-    const created = await this.createTask();
+    const created = await (provider === "opencode" && creationTarget
+      ? this.createTask(creationTarget) : this.createTask());
     if (created?.threadId) {
       await this.#mutateWorkspace(() => this.workspaceCatalog.bindThread({
         provider: created.provider,
