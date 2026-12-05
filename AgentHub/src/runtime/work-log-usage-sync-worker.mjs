@@ -11,7 +11,7 @@ import {
   WORK_LOG_ACCOUNT_USAGE_PROJECTION_VERSION,
   workLogAccountUsageWindow,
 } from "../application/work-log-usage-projection.mjs";
-import { renderJournalAtRevision, accountingRecord } from "../application/incremental-journal-projection.mjs";
+import { renderJournalAtRevision, accountingRecord, journalProjectionVersion } from "../application/incremental-journal-projection.mjs";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
 import { JournalDatabase } from "../infrastructure/persistence/journal-database.mjs";
 import { AsyncSqliteMutationQueue } from "../infrastructure/persistence/async-sqlite-mutation-queue.mjs";
@@ -322,10 +322,6 @@ async function projectJournal(payload, id) {
       ...phases, durationMs: performance.now() - startedAt, workerThreadId: threadId };
   }
   const lazyPayload = rendered.payload;
-  // Include changed lazy bodies and the source revision, not only the compact
-  // index: an answer correction can leave every day heading unchanged.
-  const version = `sha256:${crypto.createHash("sha256")
-    .update(JSON.stringify([expectedRevision, lazyPayload]), "utf8").digest("hex")}`;
   let result;
   const projectionSource = { revision: expectedRevision, projectRoots: roots,
     incrementalVersion: 1, scope, bindings: [...bindings], openDate: input.openDate };
@@ -336,6 +332,7 @@ async function projectJournal(payload, id) {
     && JSON.stringify(previousSource.projectRoots) === JSON.stringify(roots)) {
     result = { projected: false, reason: "unchanged", version: current.version, revision: expectedRevision };
   } else {
+    const version = journalProjectionVersion(expectedRevision, lazyPayload);
     result = await measure("commitMs", () => journalOperations.run(() => journal.replaceProjection(lazyPayload, {
       expectedRevision, version, projectionSource,
       incrementalSource: true,

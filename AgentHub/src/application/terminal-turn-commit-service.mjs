@@ -468,6 +468,14 @@ export class TerminalTurnCommitService {
     return this.get(identity).then(Boolean);
   }
 
+  async hasCommittedTerminal(identity) {
+    // Checking a late start needs only the durable identity, without replaying delivery.
+    const row = this.store.readRevision
+      ? await this.store.readRevision(identity)
+      : await this.store.get(identity);
+    return Boolean(row);
+  }
+
   committedProjectionKeys(items) {
     return this.store.committedProjectionKeys(items);
   }

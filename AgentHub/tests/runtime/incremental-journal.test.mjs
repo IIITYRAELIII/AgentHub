@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -7,7 +8,17 @@ import { JournalDatabase } from '../../src/infrastructure/persistence/journal-da
 import { WorkLogUsageSyncWorkerStore } from '../../src/runtime/work-log-usage-sync-worker-client.mjs';
 import { projectWorkLogUsage, normalizePersistedWorkLog } from '../../src/application/work-log-usage-projection.mjs';
 import { buildLazyJournalPayload } from '../../src/application/journal-projection-data.mjs';
-import { renderJournalAtRevision } from '../../src/application/incremental-journal-projection.mjs';
+import { journalProjectionVersion, renderJournalAtRevision } from '../../src/application/incremental-journal-projection.mjs';
+
+test('full and partial journal version hashes retain the original JSON byte order and escaping', () => {
+  const escaped = 'Кириллица "\n😀\ud800';
+  const empty = buildLazyJournalPayload('');
+  for (const payload of [empty, { ...empty, days: { [escaped]: escaped }, turns: { 12: 'x', 1: escaped },
+    entries: [{ html: escaped, turnRef: 'a' }, { html: '', turnRef: 'b' }], virtualComplete: false }]) {
+    const expected = createHash('sha256').update(JSON.stringify([42, payload])).digest('hex');
+    assert.equal(journalProjectionVersion(42, payload), 'sha256:' + expected);
+  }
+});
 
 test('full and incremental journal renders stop between days when another writer advances the revision', async () => {
   const turns = {};
