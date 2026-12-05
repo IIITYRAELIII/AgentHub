@@ -45,15 +45,18 @@ function endpoint(threadId) {
   return `/session/${encodeURIComponent(threadId)}`;
 }
 
+function isAssistantForTurn(info, threadId, turnId) {
+  return info?.role === "assistant" && info.sessionID === threadId && info.parentID === turnId;
+}
+
 function finishFromMessage(message, threadId, turnId) {
   const info = message?.info;
-  if (info?.role !== "assistant" || info.sessionID !== threadId || info.parentID !== turnId) {
-    throw new Error("OpenCode terminal message does not match the original turn");
-  }
+  const parts = message?.parts ?? [];
+  if (!isAssistantForTurn(info, threadId, turnId) || !Array.isArray(parts)) return null;
   const error = info.error?.name;
   return {
     status: error === "MessageAbortedError" ? "aborted" : error ? "failed" : "completed",
-    answer: (message.parts ?? []).filter(part => part.type === "text").map(part => part.text).join("\n"),
+    answer: parts.filter(part => part?.type === "text").map(part => part.text).join("\n"),
     responseItemId: info.id,
   };
 }
@@ -101,7 +104,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           const props = event?.properties;
           const session = props?.info?.sessionID ?? props?.part?.sessionID ?? props?.sessionID;
           const state = active.get(session);
-          if (state && !state.settling) onEvent(state, event);
+          if (state?.connection === connection && !state.settling) onEvent(state, event);
         }).catch(() => {
           if (!connection.lifetime.aborted) warn("OpenCode event stream closed");
         }).finally(() => {
@@ -120,7 +123,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     await server.assertDirectory(target.projectRoot);
     creating += 1;
     try {
-      const { request, directory } = await server.connect();
+      const connection = await server.connect();
+      if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+      const { request, directory } = connection;
       const session = await request("/session", { method: "POST", body: { title: target.title || "OpenCode" } });
       endpoint(session.id);
       if (session.directory !== directory) await server.assertDirectory(session.directory);
@@ -166,9 +171,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const route = endpoint(run.threadId);
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     await server.assertDirectory(run.projectRoot);
-    const { connection, value: previous } = await measure(run, "opencode-connect", () => readBeforeDispatch(
-      ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
-    ));
+    let prepared;
+    do {
+      prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
+        ({ request }, signal) => request(`${route}/message?limit=1`, { signal }),
+      ));
+    } while (!server.ownsConnection(prepared.connection));
+    // Recovery and reservation examine the same active map. No await from the
+    // generation check through the reservation, so recovery cannot overtake it.
+    const { connection, value: previous } = prepared;
     const { request } = connection;
     if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     const turnId = turnIdFor(run, previous.at(-1)?.info?.id);
@@ -183,7 +194,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
     const state = {
-      run, turnId, request, accepted: false, assistantIds: new Set(), parts: new Map(),
+      run, turnId, connection, accepted: false, assistantIds: new Set(), parts: new Map(),
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -198,8 +209,12 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       await ensureEventFeed(connection);
       const work = async () => {
         let terminal;
+        let dispatched = false;
         try {
           const result = await measure(run, "opencode-message", async () => {
+            // Shutdown can fence a reserved turn while save or feed setup waits.
+            if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+            dispatched = true;
             const response = await request(`${route}/message`, {
               method: "POST", body: { messageID: turnId, parts, model: { providerID: "openai", modelID: OPEN_CODE_MODEL } },
               open: true,
@@ -207,15 +222,20 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return response.json();
           });
           terminal = finishFromMessage(result, run.threadId, turnId);
+          if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
           state.accept();
         } catch (error) {
-          // A failed response is not a second dispatch. An exact read can
-          // prove completion after the transport lost the terminal reply.
+          if (!dispatched) {
+            admission.reject(error);
+            return;
+          }
+          // An exact read can prove completion after the terminal reply was lost.
           const history = await request(`${route}/message?limit=32`).catch(() => []);
-          const settled = history.findLast(item => item.info?.parentID === turnId
+          const settled = Array.isArray(history) && history.findLast(item =>
+            isAssistantForTurn(item?.info, run.threadId, turnId)
             && item.info.time?.completed && item.info.finish !== "tool-calls");
-          if (settled) {
-            terminal = finishFromMessage(settled, run.threadId, turnId);
+          terminal = finishFromMessage(settled, run.threadId, turnId);
+          if (terminal) {
             state.accept();
           } else if (error.status >= 400 && error.status < 500 && !state.accepted) {
             admission.reject(error);
@@ -223,11 +243,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           } else {
             state.uncertain = true;
             run.progressStage = "Исход хода OpenCode не подтверждён.";
-            await saveState();
-            if (!state.accepted) {
-              const unknown = new Error("OpenCode turn acceptance is unconfirmed", { cause: error });
-              unknown.deliveryOutcome = "unknown";
-              admission.reject(unknown);
+            try {
+              await saveState();
+            } finally {
+              if (!state.accepted) {
+                const unknown = new Error("OpenCode turn acceptance is unconfirmed", { cause: error });
+                unknown.deliveryOutcome = "unknown";
+                admission.reject(unknown);
+              }
             }
             return;
           }
@@ -256,7 +279,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (!state?.accepted || state.run !== run || state.turnId !== run.turnId) {
       return { accepted: false, stopRequested: false, message: "OpenCode ещё не подтвердил активный ход" };
     }
-    const stopped = await state.request(`${endpoint(run.threadId)}/abort`, { method: "POST" });
+    if (!server.ownsConnection(state.connection)) {
+      return { accepted: false, stopRequested: false, message: "Соединение OpenCode закрывается" };
+    }
+    const stopped = await state.connection.request(`${endpoint(run.threadId)}/abort`, { method: "POST" });
     return { accepted: stopped === true, stopRequested: stopped === true };
   }
 

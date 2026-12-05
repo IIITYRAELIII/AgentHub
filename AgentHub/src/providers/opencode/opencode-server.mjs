@@ -116,6 +116,11 @@ export class OpenCodeServer {
     return this.#reconnecting ?? this.#connect();
   }
 
+  ownsConnection(connection) {
+    return !this.#closing && !this.#reconnecting && !this.#stopping
+      && this.#connection === connection && !connection.lifetime.aborted;
+  }
+
   #connect() {
     return this.#connection ?? (this.#starting ??= this.#start().finally(() => { this.#starting = null; }));
   }
