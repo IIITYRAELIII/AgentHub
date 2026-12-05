@@ -1370,6 +1370,7 @@ export class JournalDatabase {
       }
       if (options.imageBackfillVersion != null) {
         writeStoreMetadataValue(database, "image_backfill_version", options.imageBackfillVersion);
+        database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
       }
       revision = advanceRevision(database);
       database.exec("COMMIT");
@@ -1462,6 +1463,23 @@ export class JournalDatabase {
 
   async pricingProjectionVersion() {
     return storeMetadataValue(await this.#open(), "pricing_projection_version");
+  }
+
+  async imageBackfillEmptySources() {
+    const value = storeMetadataValue(await this.#open(), "image_backfill_empty_sources");
+    if (!value) return [];
+    try {
+      const keys = JSON.parse(value);
+      return Array.isArray(keys) ? keys.filter(key => typeof key === "string" && /^[0-9a-f]{64}$/u.test(key)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async saveImageBackfillEmptySources(keys) {
+    const database = await this.#open();
+    if (keys.length) writeStoreMetadataValue(database, "image_backfill_empty_sources", JSON.stringify(keys));
+    else database.prepare("DELETE FROM journal_store_meta WHERE key = 'image_backfill_empty_sources'").run();
   }
 
   async imageBackfillVersion() {

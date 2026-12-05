@@ -304,6 +304,14 @@ export class WorkLogUsageRepository {
     return this.#database.pricingProjectionVersion();
   }
 
+  imageBackfillEmptySources() {
+    return this.#database.imageBackfillEmptySources();
+  }
+
+  saveImageBackfillEmptySources(keys) {
+    return this.#write(() => this.#database.saveImageBackfillEmptySources(keys));
+  }
+
   imageBackfillVersion() {
     return this.#database.imageBackfillVersion();
   }

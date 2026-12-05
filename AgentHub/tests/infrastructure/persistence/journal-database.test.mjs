@@ -1002,3 +1002,24 @@ test("compatibility adapter detects same-size updates with the same timestamp", 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("image backfill progress survives a projection conflict and clears with the global version", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journal-image-progress-"));
+  const db = new JournalDatabase(path.join(root, "journal.sqlite"));
+  try {
+    const proof = "1".repeat(64);
+    const initial = await db.replaceProjection({ html: "initial" });
+    await db.saveImageBackfillEmptySources([proof]);
+    const options = { imageBackfillVersion: "complete", expectedRevision: initial.revision - 1 };
+    assert.equal((await db.replaceProjection({ html: "stale" }, options)).conflict, true);
+    assert.deepEqual(await db.imageBackfillEmptySources(), [proof]);
+    assert.equal(await db.imageBackfillVersion(), "");
+    const accepted = await db.replaceProjection({ html: "latest" }, { ...options, expectedRevision: initial.revision });
+    assert.equal(accepted.projected, true);
+    assert.equal(await db.imageBackfillVersion(), "complete");
+    assert.deepEqual(await db.imageBackfillEmptySources(), []);
+  } finally {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import { WORK_LOG_ACCOUNTING_PROJECTION_VERSION } from "../domain/quota-units.mjs";
-import { scanCodexHistoricalRolloutInWorker, scanPricingUsageInWorker } from "../providers/codex/codex-historical-backfill.mjs";
+import { scanImageBackfillRollout, scanPricingUsageInWorker } from "../providers/codex/codex-historical-backfill.mjs";
 import { WORK_LOG_IMAGE_BACKFILL_VERSION } from "../domain/codex-usage-estimate.mjs";
 import {
   findCodexRolloutPath,
@@ -44,10 +44,11 @@ export function createJournalBackfillComposition({
         if (!rolloutPath) continue;
         const turnIds = turns.map(item => item.turnId);
         const recoverUsageIds = turns.filter(item => item.recoverUsage).map(item => item.turnId);
-        const metadata = await measure("pricing-rollout-scan", { threadId, turnCount: turns.length },
-          () => recoverUsageIds.length
-            ? scanPricingUsageInWorker(rolloutPath, threadId, turnIds, recoverUsageIds, { signal })
-            : scanCodexTurnPricingMetadata(rolloutPath, turnIds, { signal }));
+        const metrics = { threadId, turnCount: turns.length };
+        const options = { signal, onReadBytes: bytes => { metrics.readBytes = bytes; } };
+        const metadata = await measure("pricing-rollout-scan", metrics, () => recoverUsageIds.length
+          ? scanPricingUsageInWorker(rolloutPath, threadId, turnIds, recoverUsageIds, options)
+          : scanCodexTurnPricingMetadata(rolloutPath, turnIds, options));
         for (const item of turns) {
           const pricing = metadata.get(item.turnId);
           if (pricing?.model || pricing?.exactUsage) resolved.push({ ...item, ...pricing });
@@ -67,6 +68,9 @@ export function createJournalBackfillComposition({
         && await workLogUsageStore.imageBackfillVersion() !== WORK_LOG_IMAGE_BACKFILL_VERSION;
       const missingImageEstimates = await workLogUsageStore
         .missingImageGenerationEstimateTurns({ provider: "codex", allUnestimated: recheckHistoricalImages });
+      const previousEmpty = new Set(recheckHistoricalImages
+        ? await workLogUsageStore.imageBackfillEmptySources?.() : []);
+      const currentEmpty = new Set();
       const imageEstimates = [];
       let unavailableImageThreads = 0;
       const missingImagesByThread = new Map();
@@ -85,8 +89,15 @@ export function createJournalBackfillComposition({
           continue;
         }
         if (recheckHistoricalImages) {
-          const scanned = await measure("pricing-image-rollout-read", { threadId, turnCount: turns.length },
-            () => scanCodexHistoricalRolloutInWorker({ id: threadId, path: rolloutPath }));
+          const metrics = { threadId, turnCount: turns.length };
+          const scanned = await measure("pricing-image-rollout-read", metrics, async () => {
+            const scan = await scanImageBackfillRollout(threadId, rolloutPath, previousEmpty, {
+              signal, onReadBytes: bytes => { metrics.readBytes = bytes; },
+            });
+            metrics.reusedEmptySource = scan.reused;
+            return scan;
+          });
+          if (scanned.emptySource) currentEmpty.add(scanned.emptySource);
           const byTurn = new Map(scanned.turns.map((turn) => [turn.turnId, turn]));
           for (const item of turns) {
             const usage = byTurn.get(item.turnId);
@@ -115,6 +126,11 @@ export function createJournalBackfillComposition({
           projectRoot: project.path,
           projectionProjectRoots,
         }));
+      }
+      if (recheckHistoricalImages && unavailableImageThreads > 0 &&
+        (currentEmpty.size !== previousEmpty.size || [...currentEmpty].some(key => !previousEmpty.has(key)))) {
+        signal?.throwIfAborted();
+        await workLogUsageStore.saveImageBackfillEmptySources?.([...currentEmpty]);
       }
       if (recheckHistoricalImages && projects.length && unavailableImageThreads === 0) {
         signal?.throwIfAborted();
