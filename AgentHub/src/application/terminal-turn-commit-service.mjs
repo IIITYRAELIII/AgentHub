@@ -469,11 +469,11 @@ export class TerminalTurnCommitService {
   }
 
   async hasCommittedTerminal(identity) {
-    // Checking a late start needs only the durable identity, without replaying delivery.
+    // Older revisions may persist "unknown"; only a confirmed terminal supersedes a start.
     const row = this.store.readRevision
-      ? await this.store.readRevision(identity)
+      ? await this.store.readRevision(identity, { includeStatus: true })
       : await this.store.get(identity);
-    return Boolean(row);
+    return Boolean(normalizeProviderRunTerminalStatus(row?.status));
   }
 
   committedProjectionKeys(items) {

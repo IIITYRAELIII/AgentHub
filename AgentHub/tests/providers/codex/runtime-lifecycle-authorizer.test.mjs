@@ -74,15 +74,24 @@ test("a spooled late start settles against the exact SQLite terminal without rea
   const identity = { provider: "codex", threadId: "thread-1", turnId: "done" };
   await terminal.commit({ ...identity, status: "completed", projectRoot: root, finalAnswer: "answer" });
   const before = await store.readRevision(identity);
+  const uncertain = { ...identity, turnId: "uncertain" };
+  await terminal.commit({ ...uncertain, status: "unknown", projectRoot: root });
   t.mock.method(store, "get", () => assert.fail("a start lookup must not hydrate the committed terminal"));
   const calls = [];
+  const starts = new Map();
   const controller = new CodexLifecycleController({
     ensureCodexTransport: async () => {},
     readCodexThread: async () => ({ thread: { cwd: root, path: path.join(root, "thread.jsonl") } }),
     findProject: cwd => cwd === root ? { path: root } : null,
     hasCommittedTerminal: key => terminal.hasCommittedTerminal(key),
     readCodexTurnUsage: async () => { calls.push("usage"); return {}; },
-    readCodexRolloutActivity: async () => { calls.push("activity"); return { activeTurnIds: [] }; },
+    readCodexRolloutActivity: async () => { calls.push("activity"); return { activeTurnIds: [uncertain.turnId] }; },
+    config: { projects: [{ path: root }] },
+    codexTurnStarts: starts,
+    setBoundedMapValue: (map, key, value) => map.set(key, value),
+    taskRuns: { forEvent: () => null },
+    setHookReceipt() {},
+    async saveState() {},
   });
   const server = new RuntimeCommandServer({ runtimeRoot: root,
     authorize: value => controller.authorize(value), handler: value => controller.handle(value) });
@@ -95,6 +104,12 @@ test("a spooled late start settles against the exact SQLite terminal without rea
   assert.match(result, /already terminal/);
   assert.deepEqual(calls, []);
   assert.deepEqual(await store.readRevision(identity), before);
+  const regular = await forwardRuntimeCommandThroughSpool("turn-start", [JSON.stringify(uncertain)], {
+    runtimeRoot: root, cwd: root, environment: request.environment, timeoutMs: 5000,
+  });
+  assert.match(regular, /Recorded Codex turn start/);
+  assert.deepEqual(calls.splice(0), ["usage", "activity"]);
+  assert.deepEqual([...starts.values()].map(start => start.turnId), [uncertain.turnId]);
   const unknown = { ...request, command: "turn-start", environment: { CODEX_THREAD_ID: "other" },
     args: [JSON.stringify({ ...identity, threadId: "other" })] };
   await assert.rejects(controller.authorize(unknown), DurableCommandRetryableError);

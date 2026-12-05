@@ -851,13 +851,13 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  readRevision(value, { includeCommandId = false } = {}) {
+  readRevision(value, { includeCommandId = false, includeStatus = false } = {}) {
     const key = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
       try {
         const row = database.prepare(`
-          SELECT terminal.terminal_revision AS revision, outbox.command_state, outbox.command_last_error,
+          SELECT terminal.terminal_revision AS revision, terminal.status, outbox.command_state, outbox.command_last_error,
                  outbox.command_client_user_message_id AS command_id
           FROM provider_turn_terminals AS terminal
           LEFT JOIN provider_turn_terminal_outbox AS outbox
@@ -867,6 +867,7 @@ export class ProviderTurnTerminalStore {
         `).get(key.provider, key.threadId, key.turnId);
         return row ? {
           terminalRevision: Number(row.revision),
+          ...(includeStatus ? { status: row.status } : {}),
           commandAcknowledged: row.command_state === "acked" && !row.command_last_error,
           ...(includeCommandId ? { commandId: row.command_id ?? "" } : {}),
         } : null;
