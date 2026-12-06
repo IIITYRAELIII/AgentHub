@@ -400,6 +400,10 @@ def original_status(operation_id: str, original) -> dict:
     if installer_binding.get("forceReason"):
         result.update(requestedMode=installer_binding["requestedMode"], effectiveMode=installer_binding["mode"],
                       forceReason=installer_binding["forceReason"])
+    if result["phase"] == MANUAL_STOP_PHASE:
+        result["userAction"] = "finish-work-and-close-hub"
+    if installer_binding.get("legacyManualStop") and metadata.get("autonomousWaitError"):
+        result["diagnostic"] = metadata["autonomousWaitError"]["diagnostic"]
     if metadata.get("autonomousCodexPreflight"):
         result["codexPreflight"] = metadata["autonomousCodexPreflight"]
     if metadata.get("autonomousCodexStartupRejection"):
@@ -2147,7 +2151,12 @@ def assert_launched(root, pid, created, web=None):
     finally: k.CloseHandle(handle)
 
 
-INSTALL_MODES = {"wait": "Дождаться ходов, если Hub умеет ждать", "force": "Завершить все ходы"}
+INSTALL_MODES = {"wait": "Дождаться текущих ходов", "force": "Завершить все ходы"}
+MANUAL_STOP_PHASE = "installer-awaiting-user-stop"
+
+
+class UnfencedWait(RuntimeError):
+    """The selected Ready Hub has no common maintenance-admission fence."""
 
 
 def choose_install_mode(value, chooser=None):
@@ -2199,9 +2208,11 @@ def select_wait_admission_protocol(health, root, previous):
     protocol = state.get("protocol") if isinstance(state, dict) else None
     if type(protocol) is not int:
         protocol = "unconfirmed"
-    raise RuntimeError(f"This Hub cannot confirm wait-current mode (installed {version!s:.80}, "
-                       f"cutover protocol {protocol}): maintenance admission is unproved; "
-                       "stop Hub normally and use --offline, or choose --mode force explicitly to interrupt active work")
+    error = (f"This Hub cannot confirm wait-current mode (installed {version!s:.80}, "
+             f"cutover protocol {protocol}): maintenance admission is unproved")
+    if health.get("live") is True and health.get("ready") is True and not has_fenced_wait(state):
+        raise UnfencedWait(error + "; use an interactive wait session for the first update")
+    raise RuntimeError(error)
 
 
 def wait_for_current_turns(probe, operation_id, expected, record=lambda value: None, delay=time.sleep, *, claim):
@@ -2236,6 +2247,90 @@ def wait_for_current_turns(probe, operation_id, expected, record=lambda value: N
             if state["admissionClosed"] and not state["activeCount"] and not state["pendingAdmission"]:
                 return state
         delay(1)
+
+
+def open_live_identity(expected, stack):
+    c, _, k = native_api()
+    handle = k.OpenProcess(0x1000 | 0x100000, False, expected["pid"])
+    if not handle:
+        raise native_process_error(c.get_last_error(), "OpenProcess")
+    stack.callback(k.CloseHandle, handle)
+    identity = process_identity(handle)
+    if process_exited(handle) or any(expected[key] != identity[key] for key in ("created", "image")):
+        raise RuntimeError("The addressed process changed")
+    return handle
+
+
+def manual_wait_decision(request, original, decision):
+    return dict(operationId=request["operationId"], revision=original["revision"],
+                requestSha256=original["metadata"]["autonomousInstaller"]["storageScope"]["requestSha256"],
+                decision=decision)
+
+
+def wait_for_user_stop(root, cache, request, original, console, selected_handles,
+                       *, exited=process_exited, delay=time.sleep, inspect=None):
+    """Only observe the original handles. A legacy idle sample cannot authorize stop."""
+    if inspect is None:
+        inspect = lambda: stop_selected(root, inspect_only=True)
+    decision_file = cache/"manual-stop-decision.json"
+    while True:
+        try:
+            decision = _read_record(decision_file)
+        except FileNotFoundError:
+            if exited(console):
+                raise RuntimeError("The waiting console closed before confirming the stop")
+            delay(0.25)
+            continue
+        if decision == manual_wait_decision(request, original, "cancel"):
+            raise RuntimeError("The operator cancelled the manual stop")
+        if decision != manual_wait_decision(request, original, "stopped"):
+            raise RuntimeError("The manual stop confirmation differs from the original")
+        if not all(exited(handle) for handle in selected_handles):
+            raise RuntimeError("The selected Hub is still running; no installation attempted")
+        inspect()
+        return dict(revision=original["revision"], decision=decision)
+
+
+def follow_wait_console(root, cache, request, worker):
+    """Keep the original invocation open for the one-time stop and checked Ready."""
+    with ExitStack() as stack:
+        try:
+            worker_handle = open_live_identity(worker, stack)
+        except (OSError, RuntimeError):
+            # A very fast worker may already have published the terminal result.
+            if not (cache/"result.json").exists():
+                return
+            worker_handle = None
+        shown = False
+        while True:
+            result = cache/"result.json"
+            if result.exists():
+                print(json.dumps(_read_record(result)), flush=True)
+                return
+            try:
+                original = read_update_original(root, request["operationId"])
+            except sqlite3.OperationalError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                original = None
+            if original and original["phase"] == MANUAL_STOP_PHASE and not shown:
+                shown = True
+                print("Первое обновление: дождитесь окончания ходов и обслуживания, затем остановите Hub обычным способом. "
+                      "После остановки нажмите Enter. Введите любой текст для отмены. "
+                      "Установщик продолжит обновление сам.", file=sys.stderr, flush=True)
+                answer = sys.stdin.readline()
+                decision = "stopped" if answer in ("\n", "\r\n") else "cancel"
+                _write_record(cache/"manual-stop-decision.json", manual_wait_decision(request, original, decision))
+            elif original and not shown:
+                # The guarded automatic route keeps its existing dispatch/readback.
+                return
+            if worker_handle is None or process_exited(worker_handle):
+                if result.exists():
+                    print(json.dumps(_read_record(result)), flush=True)
+                else:
+                    print(json.dumps(original_status(request["operationId"], original)), flush=True)
+                return
+            time.sleep(0.25)
 
 
 OWNER_MODULE = r'''
@@ -2551,7 +2646,7 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
   process.exit(0);
 } else if(action==='codex-preflight-blocked') {
   const {isCodexPreflightRejectionMessage}=await load('src/infrastructure/process/codex-executable.mjs');
-  if(!op || op.status!=='running' || !['installer-waiting','installer-preparing','installer-stopping'].includes(op.phase)
+  if(!op || op.status!=='running' || !['installer-waiting','installer-awaiting-user-stop','installer-preparing','installer-stopping'].includes(op.phase)
      || !op.metadata?.autonomousInstaller || value.status!=='blocked'
      || !['pin-unavailable','no-eligible-trusted-codex','automatic-update-disabled'].includes(value.reason)
      || !isCodexPreflightRejectionMessage(value.rejection)) throw Error('Invalid Codex pre-stop refusal');
@@ -2565,9 +2660,11 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     for(;;) {
       const binding=current?.metadata?.autonomousInstaller;
       if(current?.status==='failed' && current.phase==='installer-wait-refused') return current;
-      if(current?.status!=='running' || binding?.mode!=='wait' || binding.waitAdmissionProtocol!==2
+      const manual=current?.phase==='installer-awaiting-user-stop' && binding?.legacyManualStop===true
+        && binding.workerPid===process.ppid;
+      if(current?.status!=='running' || binding?.mode!=='wait' || (!manual && (binding.waitAdmissionProtocol!==2
         || (current.phase!=='installer-waiting' && current.phase!=='installer-stopping'
-          && !(current.phase==='installer-retiring' && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))
+          && !(current.phase==='installer-retiring' && binding.nativeStopFence===1 && binding.workerPid===process.ppid)))))
         throw Error('Not a pre-stop waiting original');
       const changed=await transitionCheckpoint(id,{status:'failed',outcome:'wait-refused',phase:'installer-wait-refused',
         metadata:{autonomousWaitError:value}},{expectedRevision:current.revision});
@@ -2583,7 +2680,27 @@ if(['wait-probe','wait-close','wait-wake'].includes(action)) {
     throw Error('Waiting admission root is outside the selected runtime');
   if(!op) op=await createCheckpoint({operationId:id,kind:'restart',streamId:'agent-hub-installer',
     threadId:value.mode && process.platform==='win32'?(value.physicalRuntimeRoot ? value.runtimeRoot : root).toLowerCase():root,
-    status:'running',phase:value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}});
+    status:'running',phase:value.legacyManualStop?'installer-awaiting-user-stop':
+      value.mode==='wait'?'installer-waiting':'installer-preparing',metadata:{autonomousInstaller:value}});
+} else if(action==='manual-stop-complete') {
+  const binding=op?.metadata?.autonomousInstaller;
+  const decision=value.decision;
+  if(op?.status!=='running' || op.phase!=='installer-awaiting-user-stop' || op.revision!==value.revision
+    || binding?.mode!=='wait' || binding.legacyManualStop!==true || binding.workerPid!==process.ppid
+    || decision?.decision!=='stopped' || decision.operationId!==id || decision.revision!==op.revision
+    || decision.requestSha256!==binding.storageScope?.requestSha256)
+    throw Error('Manual stop checkpoint does not own the original');
+  const current=JSON.parse(await fs.readFile(path.join(root,'current.json'),'utf8'));
+  const {createHash}=await import('node:crypto');
+  const previousManifest=path.join(root,'releases',binding.previous.releaseId,'runtime-manifest.json');
+  if(current.current!==binding.previous.releaseId
+    || createHash('sha256').update(await fs.readFile(previousManifest)).digest('hex')!==binding.previous.manifestSha256)
+    throw Error('Previous installation changed before the manual stop checkpoint');
+  execFileSync(value.python,[value.installer,'--assert-stopped',root],{windowsHide:true,stdio:'pipe'});
+  const changed=await transitionCheckpoint(id,{phase:'installer-retiring',metadata:{autonomousManualStop:decision}},
+    {expectedRevision:op.revision});
+  if(!changed.applied) throw Error('Manual stop checkpoint changed');
+  op=changed.operation;
 } else if(action==='force-begin-refused') {
   const {isDeepStrictEqual}=await import('node:util');
   const binding=op?.metadata?.autonomousInstaller;
@@ -2898,6 +3015,8 @@ def autonomous_worker(request_file):
         previous_launch_root = None
         previous_processes = None
         previous_observed_stopped = False
+        manual_console = None
+        manual_processes = None
         if mode == "wait":
             # A wait timeout is an observation failure. Keep the exact Ready
             # process and launch address as authority before trying IPC again.
@@ -2921,7 +3040,23 @@ def autonomous_worker(request_file):
                     or wait_process.get("releaseId") != previous["releaseId"]
                     or not isinstance(wait_process.get("instanceId"), str) or not wait_process["instanceId"].strip()):
                 raise RuntimeError("Waiting endpoint is not the selected native Hub")
-            wait_admission_protocol = select_wait_admission_protocol(support, root, previous)
+            try:
+                wait_admission_protocol = select_wait_admission_protocol(support, root, previous)
+            except UnfencedWait as error:
+                try:
+                    console = _read_record(cache/"wait-console.json")
+                except FileNotFoundError:
+                    raise error
+                if console.get("requestSha256") != request_hash:
+                    raise RuntimeError("Waiting console differs from the installer request")
+                recheck_job_scope()
+                manual_console = open_live_identity(console["process"], lock)
+                manual_processes = [open_live_identity(process, lock) for process in previous_processes]
+                codex_preflight = owner("codex-preflight")
+                if codex_preflight.get("status") == "blocked":
+                    raise RuntimeError(codex_preflight["rejection"])
+                if any(process_exited(handle) for handle in manual_processes):
+                    raise RuntimeError("The selected Hub changed before the manual stop request")
         else:
             try:
                 previous_processes, (previous_launch_root, _) = ready_process_proof(root,previous,with_roots=True)
@@ -2941,6 +3076,8 @@ def autonomous_worker(request_file):
             binding.update(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root))
         if wait_admission_protocol is not None:
             binding.update(waitAdmissionProtocol=wait_admission_protocol,maintenanceAdmissionProtocol=1)
+        if manual_console is not None:
+            binding.update(legacyManualStop=True, oldProcesses=previous_processes)
         if request.get("resumePartial"):
             if old != request["resumePartial"]["original"]: raise RuntimeError("Original changed before partial-stop continuation")
             proof = verify_partial_stop_resume(root,Path(request["resumePartial"]["cache"]),old)
@@ -2960,14 +3097,25 @@ def autonomous_worker(request_file):
             op = owner("create",binding)
             if op["metadata"].get("autonomousInstaller") != binding: raise RuntimeError("Original installer binding differs")
         stage("checking-codex-before-stop")
-        codex_preflight = owner("codex-preflight")
+        if codex_preflight is None:
+            codex_preflight = owner("codex-preflight")
         _write_record(cache/"codex-preflight.json",codex_preflight)
         if codex_preflight.get("status") == "blocked":
             refused = owner("codex-preflight-blocked",codex_preflight)
             _write_record(cache/"result.json",refused)
             stage("codex-preflight-blocked")
             return
-        if mode == "wait":
+        if manual_console is not None:
+            waiting = True
+            stage("awaiting-user-stop")
+            proof = wait_for_user_stop(root, cache, request, op, manual_console, manual_processes)
+            if _directory_identity(root) != request["runtimeIdentity"]:
+                raise RuntimeError("Selected runtime root changed before manual stop checkpoint")
+            owner("manual-stop-complete", dict(**proof, python=sys.executable, installer=str(Path(__file__).resolve())))
+            waiting = False
+            previous_retirement_completed = True
+            admitted = True
+        elif mode == "wait":
             waiting = True; stage("waiting-current-turns")
             def verify_waiting_process():
                 proof, current_roots = ready_process_proof(root,previous,with_roots=True)
@@ -3008,20 +3156,22 @@ def autonomous_worker(request_file):
         launch_environment = dict(environment, AGENT_HUB_STARTUP_PRESENTATION_ID=request["operationId"])
         expected_previous_host = job_scope["host"] if job_scope is not None else (
             previous_processes[0] if previous_processes else None)
-        try:
-            admitted = True
-            stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
-                                    expected_host=expected_previous_host,
-                                    before_effect=None if historical else lambda: owner("native-stop-begin"))
-            previous_retirement_completed = True
-        except BaseException as error:
-            if retirement_scope.get("refusedBeforeNativeStop") is True and not historical:
-                admitted = False
-                if wait_admission_protocol is not None:
-                    waiting = True
-                else:
-                    settle_force_refusal(error,refused_native_stop=True)
-            raise
+        stopped = []
+        if manual_console is None:
+            try:
+                admitted = True
+                stopped = stop_selected(root,trace=stop_trace,capture=stop_capture,scope=retirement_scope,
+                                        expected_host=expected_previous_host,
+                                        before_effect=None if historical else lambda: owner("native-stop-begin"))
+                previous_retirement_completed = True
+            except BaseException as error:
+                if retirement_scope.get("refusedBeforeNativeStop") is True and not historical:
+                    admitted = False
+                    if wait_admission_protocol is not None:
+                        waiting = True
+                    else:
+                        settle_force_refusal(error,refused_native_stop=True)
+                raise
         if previous_observed_stopped and not stopped:
             previous_launch_root = root
         _write_record(cache/"retired.json",dict(processes=stopped))
@@ -3160,7 +3310,7 @@ def autonomous_main():
     parser.add_argument("--scratch-root",type=Path,required=True)
     parser.add_argument("--operation-id"); parser.add_argument("--prepare-update",action="store_true")
     parser.add_argument("--mode",choices=INSTALL_MODES,
-                        help="wait: require a verified wait fence; force: stop all current turns")
+                        help="wait: drain active work (first legacy update may ask for a normal stop); force: stop all current turns")
     parser.add_argument("--update-status",action="store_true")
     parser.add_argument("--resume-prestop",action="store_true",help="Continue the exact published pre-stop refusal, retaining its UNKNOWN history")
     parser.add_argument("--resume-partialstop",action="store_true",help="Continue the bound d148 partial-stop failure after previous Ready is restored")
@@ -3262,6 +3412,11 @@ def autonomous_main():
         cache.mkdir()
         _write_record(cache/'request.json',selection)
         request_written = True
+        interactive_wait = mode == "wait" and sys.stdin.isatty()
+        if interactive_wait:
+            _, _, kernel = native_api()
+            _write_record(cache/"wait-console.json", dict(requestSha256=file_hash(cache/'request.json'),
+                process=dict(pid=os.getpid(), **process_identity(kernel.GetCurrentProcess()))))
         worker=cache/'install_release.py'
         shutil.copyfile(Path(__file__).resolve(),worker)
         if file_hash(worker)!=selection['installerSha256']: raise RuntimeError("Retained installer differs")
@@ -3283,6 +3438,8 @@ def autonomous_main():
     _write_record(cache/'dispatch.json',proof)
     # Acknowledgement is dispatch only. Durable original/result is the outcome.
     print(json.dumps(dict(operationId=op,worker=proof,retained=str(cache),resultFile=str(cache/'result.json'),status='dispatched')),flush=True)
+    if interactive_wait:
+        follow_wait_console(root, cache, selection, proof)
 
 
 if __name__ == "__main__":

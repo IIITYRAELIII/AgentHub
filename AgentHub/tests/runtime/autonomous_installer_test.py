@@ -288,6 +288,44 @@ class AutonomousInstallerTests(unittest.TestCase):
             with patch.object(sys,'argv',args), patch.object(installer,'independent_worker',side_effect=AssertionError('replay')):
                 installer.autonomous_main()
 
+    def test_legacy_wait_requires_exact_confirmation_and_all_owned_exits(self):
+        request = dict(operationId="same-original")
+        original = dict(revision=3, metadata={
+            "autonomousInstaller": {"storageScope": {"requestSha256": "a"*64}}})
+        confirm = installer.manual_wait_decision(request, original, "stopped")
+        for scenario, decision, alive, error in (
+            ("foreign revision", {**confirm, "revision": 4}, set(), "differs from the original"),
+            ("foreign request", {**confirm, "requestSha256": "b"*64}, set(), "differs from the original"),
+            ("old Host alive", confirm, {"host"}, "still running"),
+            ("old Node alive", confirm, {"node"}, "still running"),
+            ("operator cancelled", {**confirm, "decision": "cancel"}, set(), "operator cancelled"),
+            ("console gone", None, set(), "console closed"),
+            ("foreign writer", confirm, set(), "foreign writer"),
+            ("stopped", confirm, set(), None),
+        ):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                cache = Path(temp)
+                checks = []
+                if decision is not None:
+                    installer._write_record(cache/"manual-stop-decision.json", decision)
+
+                def inspect():
+                    checks.append("assert-stopped")
+                    if scenario == "foreign writer":
+                        raise RuntimeError("foreign writer")
+
+                def wait_for_stop():
+                    return installer.wait_for_user_stop(cache, cache, request, original,
+                        "console", ["host", "node"], exited=lambda handle: handle not in alive,
+                        delay=lambda _: self.fail("unexpected retry"), inspect=inspect)
+
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        wait_for_stop()
+                else:
+                    self.assertEqual(wait_for_stop(), dict(revision=3, decision=confirm))
+                self.assertEqual(checks, ["assert-stopped"] if scenario in ("foreign writer", "stopped") else [])
+
     @unittest.skipUnless(shutil.which('node'), 'Real authenticated IPC/SQLite/native old-layout fixture')
     def test_unfenced_runtime_refuses_wait_before_creating_an_original(self):
         self._wait_original_authenticated_drain_then_native_stop(atomic_wait=False)
@@ -1670,7 +1708,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertFalse(result["effectsReplayed"])
                     if scenario == "missing-counts":
                         self.assertIn("2.1.31+build.29931213, cutover protocol 1", result["diagnostic"])
-                        self.assertIn("--mode force", result["diagnostic"])
+                        self.assertIn("maintenance admission is unproved", result["diagnostic"])
                     if scenario == "probe-timeout":
                         self.assertEqual(calls.count("wait-probe"), 2)
                     args = [str(SOURCE), "--archive", str(archive), "--sha256", installer.file_hash(archive),

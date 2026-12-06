@@ -1045,11 +1045,20 @@ idle claim cannot add a provider maintenance turn. The native-stop CAS
 requires that same protected idle proof at the current stopping revision.
 
 The original protocol 1 and earlier protocol 2 runtimes without this fence
-cannot prove that their idle snapshot remains valid. The standalone
-`--mode wait` refuses before admission on those runtimes. See
-[ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md).
-For the first migration, finish work, stop Hub normally and use
-`--offline`. Explicit force is available when the user accepts interruption.
+cannot prove that an idle snapshot remains valid. An interactive recipient
+wait can verify the package, bind the authenticated old native cohort, and
+retain a single original in `installer-awaiting-user-stop`. The user finishes
+work, stops Hub normally, and confirms the stop in the originating console.
+The installer observes exit on both retained handles, verifies the stopped
+writer window and the same prior release, then advances the current original
+by CAS without invoking native retirement of that old cohort. Package apply,
+new Ready and recovery use the existing owner. Input and maintenance are still
+owned by the old runtime until its operator stops it. Cancel or confirmation
+while the old cohort is live cannot start application. A replacement writer
+cannot authorize application or become an installer recovery target.
+Noninteractive wait requires the authenticated automatic fence. Explicit
+force is available when the user accepts interruption.
+See [ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md).
 
 A proven refusal before the first maintenance admission attempt is terminal in
 the dispatch cache's declared `resultFile`. `--update-status` returns the same

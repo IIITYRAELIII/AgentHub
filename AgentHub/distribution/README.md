@@ -137,11 +137,16 @@ behind the gate stays in the durable queue, and new compaction and rotation
 cannot reserve a provider operation. Historical builds that advertise only
 wait protocol 1 or 2 lack proof of the maintenance fence.
 
-An old API without the fence, unknown activity or a changed process refuses
-before stopping. For installations without fenced drain, stop Hub normally
-and use `--offline`, or explicitly choose `--mode force` to interrupt the
-selected installation. Both autonomous modes preserve history and queued input;
-terminal accounting for an interrupted turn belongs to the startup owner.
+On the first interactive `--mode wait` upgrade from an authenticated Hub
+without the fence, the installer asks the operator to finish work, stop the
+old Hub normally and confirm in the same terminal. It keeps the original
+operation and continues to Ready after the original Host and Node have exited
+and the native stopped-writer check passes. The installer cannot stop the old
+processes on this route. Cancel, an early confirmation, a changed owner or a
+different live writer refuses the installation. Subsequent upgrades can use
+automatic wait. Noninteractive wait requires the runtime fence. Explicit
+`--offline` remains available for an already stopped installation. Choose
+`--mode force` separately only to interrupt the selected installation.
 
 `install_release.py` is the single-file recipient entry. It needs Windows,
 Python and Node.js with `node:sqlite` (22.5 or newer). It verifies the public
