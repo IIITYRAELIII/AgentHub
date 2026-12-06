@@ -122,6 +122,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #projectionFollowup = null;
   #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
@@ -674,6 +675,7 @@ export class TurnEndDeliveryService {
     this.#attachmentRecoveryTimer = null;
     if (this.#projectionRetryTimer) this.clearTimer(this.#projectionRetryTimer.handle);
     this.#projectionRetryTimer = null;
+    this.#projectionFollowup = null;
   }
 
   #scheduleProjectionRetry(attempts = 1, explicitDelay = null) {
@@ -689,14 +691,22 @@ export class TurnEndDeliveryService {
     this.#projectionRetryTimer = timer;
     timer.handle = this.setTimer(async () => {
       if (this.#projectionRetryTimer !== timer) return;
-      // A fast wake can cover a commit made after the current drain listed its rows.
-      // Periodic wakes still retry the independent title projection during that drain.
-      if (explicitDelay == null && this.#projectionDrain) await this.#projectionDrain.catch(() => {});
-      if (this.#projectionRetryTimer !== timer) return;
       this.#projectionRetryTimer = null;
-      await this.retryPendingProjections().catch((error) => {
-        this.logger.error("Cannot retry terminal projections:", error.message);
-      });
+      const drain = explicitDelay == null ? this.#projectionDrain : null;
+      const logFailure = error => this.logger.error("Cannot retry terminal projections:", error.message);
+      const retry = this.retryPendingProjections().catch(logFailure);
+      // The title backfill runs now and can rearm the shared timer. A fast wake
+      // also needs one follow-up drain if the current pass had already listed its rows.
+      if (drain && this.#projectionFollowup?.drain !== drain) {
+        const followup = { drain };
+        this.#projectionFollowup = followup;
+        await drain.catch(() => {});
+        if (this.#projectionFollowup === followup) {
+          this.#projectionFollowup = null;
+          await this.#drainProjections({}).catch(logFailure);
+        }
+      }
+      await retry;
     }, delay);
     return true;
   }

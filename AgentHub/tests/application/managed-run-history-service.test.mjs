@@ -449,8 +449,13 @@ test("a real SQLite lock on OpenCode history pulls forward the durable projectio
     await releaseDrain.promise;
     return rows;
   };
-  const earlierDrain = delivery.retryPendingProjections();
+  let titleAttempts = 0;
+  terminalCommits.backfillReadyAnswerTitles = async () => {
+    if (++titleAttempts <= 2) throw Object.assign(new Error("Fixture title lock"), { errcode: 5 });
+  };
+  const earlierDrain = delivery.retryPendingProjections({ recoverProjecting: true }).catch(error => error);
   await listed.promise;
+  assert.equal(titleAttempts, 1);
 
   const { outbox } = await terminalCommits.commit({
     ...identity, projectRoot: run.projectRoot, status: completion.status, finalAnswer: completion.answer,
@@ -471,9 +476,14 @@ test("a real SQLite lock on OpenCode history pulls forward the durable projectio
   const retry = fire([...timers.values()][0]);
   await nextTurn();
   assert.equal(store.historyTurn(identity), null);
+  assert.equal(titleAttempts, 2, "the fast wake also leaves title recovery runnable");
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [30_000]);
+  const titleRetry = fire([...timers.values()][0]);
+  await nextTurn();
+  assert.equal(titleAttempts, 3, "a second title failure must arm its own next attempt");
+  assert.equal(store.historyTurn(identity), null);
   releaseDrain.resolve();
-  await earlierDrain;
-  await retry;
+  await Promise.all([earlierDrain, retry, titleRetry]);
 
   const page = await store.readHistoryPage([identity], { limit: 10 });
   assert.equal(page.items.length, 1);
