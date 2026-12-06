@@ -15825,6 +15825,35 @@ html[data-surface="mobile"] .server-config-inline-label {
   margin-bottom: 1rem;
 }
 
+[data-usage-source-field] {
+  margin-bottom: 0.8rem;
+}
+
+.opencode-usage-filters,
+.opencode-usage-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  align-items: end;
+  gap: 0.8rem;
+  margin-block: 0 1rem;
+}
+
+.opencode-usage-filters label {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.opencode-usage-filters :is(select, input) {
+  min-width: 0;
+  width: 100%;
+}
+
+.current-limit[data-current-limit-provider="opencode"] .current-limit-copy {
+  min-width: 0;
+  white-space: normal;
+}
+
 .statistics-preferences-grid {
   display: grid;
   gap: 1rem;

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
+import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../domain/opencode-billing-cycle.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
@@ -121,6 +122,7 @@ function finishFromMessage(message, threadId, turnId) {
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
+  resolveSpendScope = () => undefined,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   let feed;
@@ -130,7 +132,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
 
   function recordSpend(state, part, assistantStartedAt, upperBound) {
     if (!state.spendGeneration || part?.type !== "step-finish") return;
-    const write = server.spend?.record(state.spendGeneration, part, nativeStepTime(part, assistantStartedAt, upperBound));
+    const write = server.spend?.record(
+      state.spendGeneration, part, nativeStepTime(part, assistantStartedAt, upperBound), state.spendScope,
+    );
     write?.catch(() => warn("OpenCode observed spend could not be saved"));
   }
 
@@ -147,12 +151,21 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   async function accountDetails(connection, providers) {
     const configured = await server.budgets.withBudgets(providers);
     const generation = connection.credentialGenerations?.get("openai");
+    const account = configured.find(provider => provider.id === "openai" && provider.saved);
+    const { monthlyBudget } = account ?? {};
+    const cycle = monthlyBudget && openCodeBillingCycle(server.spend.now(), monthlyBudget.resetDay);
     const estimate = generation && await server.spend.estimate(generation).catch(() => {
       warn("OpenCode observed spend could not be read");
       return null;
     });
+    const cycleUsage = generation && cycle ? await server.spend.usage(generation, cycle).catch(() => null) : null;
+    if (!server.ownsConnection(connection)) throw new Error("Подключение OpenCode изменилось. Повторите операцию.");
     return configured.map(provider => {
-      return { ...provider, monthlySpend: provider.id === "openai" ? estimate ?? null : null };
+      return { ...provider, monthlySpend: provider.id === "openai" ? estimate ?? null : null,
+        ...(provider === account && cycle ? { budgetCycle: {
+          ...cycle, usage: cycleUsage, balance: openCodeBudgetBalance(monthlyBudget.cents, cycleUsage?.usd),
+        } } : {}),
+      };
     });
   }
 
@@ -318,15 +331,21 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     run.turnId = turnId;
     run.model = model.label;
     run.modelId = model.modelID;
+    if (model.variant) run.reasoning = model.variant;
     reindexRun(run, { turnId: previousTurnId });
     const admission = Promise.withResolvers();
     // The settle path owns every failure, even when launch returns early
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
     const spendGeneration = model.providerID === "openai" ? connection.credentialGenerations?.get(model.providerID) : null;
+    let spendScope;
+    if (spendGeneration) {
+      try { spendScope = resolveSpendScope(run); }
+      catch { warn("OpenCode spend scope could not be resolved"); }
+    }
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
-      spendGeneration, spendAssistantStarts: spendGeneration ? new Map() : null,
+      spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null,
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -350,7 +369,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             const response = await request(`${route}/message`, {
               directory,
               method: "POST",
-              body: { messageID: turnId, system, parts, model: { providerID: model.providerID, modelID: model.modelID } },
+              body: { messageID: turnId, system, parts, model: { providerID: model.providerID, modelID: model.modelID },
+                agent: model.agent, variant: model.variant },
               open: true,
             });
             return response.json();
@@ -428,8 +448,20 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun,
-    async credentials({ operation = "list", provider, key, amount } = {}) {
+    async credentials({ operation = "list", provider, key, amount, resetDay, range, fromDay, throughDay, workspaceId, streamId } = {}) {
       const connection = await server.connect();
+      if (operation === "usage") {
+        const generation = connection.credentialGenerations?.get("openai");
+        if (!generation) return { usage: null };
+        const [account] = await server.budgets.withBudgets([{ id: "openai" }]);
+        if (range === "cycle" && account.monthlyBudgetUnavailable) return { usage: null };
+        const period = openCodeUsagePeriod({ range, fromDay, throughDay }, server.spend.now(), account.monthlyBudget?.resetDay);
+        const usage = await server.spend.usage(generation, {
+          ...period, workspaceId: String(workspaceId ?? "").slice(0, 300) || null,
+          streamId: String(streamId ?? "").slice(0, 300) || null,
+        });
+        return { usage: server.ownsConnection(connection) ? usage : null };
+      }
       if (operation === "list") {
         const providers = await server.refreshProviders(connection, canConfigureServer);
         const current = await server.connect();
@@ -440,7 +472,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         if (!providers.some(item => item.id === provider && (item.saved || item.connected))) {
           throw new Error("Выберите сохранённое подключение OpenCode");
         }
-        await server.budgets.set(provider, amount);
+        await server.budgets.set(provider, amount, resetDay);
         return { providers: await accountDetails(connection, providers) };
       }
       const valid = operation === "remove" ? connection.configured.has(provider)
