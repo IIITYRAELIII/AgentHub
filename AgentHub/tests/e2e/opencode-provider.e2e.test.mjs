@@ -654,9 +654,13 @@ test("OpenCode 2.4.5 imports the existing session from a SQLite snapshot", {
   }
 });
 
-test("a started Hub manages OpenCode API keys in Accounts and routes each selected model", {
-  skip: !executable || process.platform !== "win32", timeout: 180_000,
-}, async t => {
+for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
+  test(`a started Hub manages OpenCode ${generation} credentials and sends native turns`, {
+    skip: !binary || process.platform !== "win32", timeout: 180_000,
+  }, openCodeBrowserFixture.bind(null, binary, generation === "V2"));
+}
+
+async function openCodeBrowserFixture(executable, v2, t) {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
@@ -716,7 +720,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   const held = Promise.withResolvers();
   const upstream = createServer((req, res) => {
     void (async () => {
-      if (req.url === "/api.json" && req.method === "GET") {
+      if (req.method === "GET" && (req.url === "/api.json"
+        || (v2 && req.url.startsWith("/experimental/v2.0/api.json")))) {
         catalogRequests += 1;
         if (catalogUnavailable) { res.writeHead(503).end(); return; }
         const model = (id, name) => ({ id, name, release_date: "2026-01-01", reasoning: false,
@@ -738,7 +743,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
           attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } };
         const catalog = {
           ...extraProviders,
-          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels },
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels,
+            ...(v2 ? { api: `http://127.0.0.1:${upstream.address().port}/v1` } : {}) },
           ...(catalogRevision !== 3 ? {
             anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
           } : {}),
@@ -746,6 +752,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(catalog));
         return;
       }
+      if (v2 && req.method !== "POST") { res.writeHead(404).end(); return; }
       const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
       if (req.url === "/anthropic/v1/messages") {
         assert.equal(req.headers["x-api-key"], anthropicKey);
@@ -769,6 +776,9 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
         return;
+      }
+      if (v2 && input.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+        return textResponse(res, "title", "Synthetic title");
       }
       assert.equal(req.url, "/v1/responses");
       assert.equal(input.model, OPEN_CODE_MODEL);
@@ -841,6 +851,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       codexRolloutContext: { enabled: false }, codexRateLimitPolling: false, claudeRateLimitPolling: false,
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
+    const steerProof = path.join(root, "steer-inbox-proof");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
@@ -848,6 +859,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
       import { mock } from "node:test";
+      import { writeFile } from "node:fs/promises";
       const module = await import(${JSON.stringify(vendor)});
       mock.module(${JSON.stringify(vendor)}, { exports: {
         ...module,
@@ -855,6 +867,20 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
           constructor(options) {
             super({ ...options, baseURL: ${JSON.stringify(baseURL)}, modelsURL: ${JSON.stringify(modelsURL)},
               providerEndpoints: { anthropic: ${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/anthropic/v1`)} } });
+          }
+          async connect() {
+            const connection = await super.connect();
+            if (!connection.v2 || connection.recordsFixtureSteer) return connection;
+            connection.recordsFixtureSteer = true;
+            const request = connection.request;
+            connection.request = async (endpoint, options) => {
+              const value = await request(endpoint, options);
+              if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
+                await writeFile(${JSON.stringify(steerProof)}, String(value?.data?.id ?? ""));
+              }
+              return value;
+            };
+            return connection;
           }
         },
       }});
@@ -902,7 +928,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       await waitFor(() => !owner.child?.connected, "OpenCode Hub shutdown", 8_000);
       await owner.stop();
     };
-    await refreshVendorCache();
+    if (!v2) await refreshVendorCache();
     startHub();
     await waitReady();
     browser = await launchBrowser();
@@ -959,14 +985,16 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await accountSummary.getByText("Ключи пока не добавлены").waitFor();
     assert.equal(await account.locator("input").count(), 0);
     await openProviderDialog();
-    assert.equal(await keyInput.isVisible(), false);
-    await providerSearch.fill("FIXTURE-VENDOR-80");
-    await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
-    assert.equal(await providerResults.getByRole("button").count(), 1);
-    await providerSearch.fill("synthetic catalog provider 81");
-    await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
-    await providerSearch.fill("no-such-provider-fixture");
-    await providerResults.getByText("Провайдеры не найдены").waitFor();
+    if (!v2) {
+      assert.equal(await keyInput.isVisible(), false);
+      await providerSearch.fill("FIXTURE-VENDOR-80");
+      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
+      assert.equal(await providerResults.getByRole("button").count(), 1);
+      await providerSearch.fill("synthetic catalog provider 81");
+      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
+      await providerSearch.fill("no-such-provider-fixture");
+      await providerResults.getByText("Провайдеры не найдены").waitFor();
+    }
     await saveKey("OpenAI", initialOpenAIKey);
     await closeProviderDialog();
     const { createdWorkspace } = await control("create-workspace", {
@@ -987,6 +1015,35 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       const snapshot = await control("snapshot");
       return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
     };
+    if (v2) {
+      const clientUserMessageId = "opencode-v2-full-first";
+      const sent = await control("send-message", { ...ref, clientUserMessageId, text: "desktop first prompt" });
+      assert.equal(sent.accepted, true);
+      const turn = await waitFor(async () => {
+        const current = await activeTask();
+        return current?.running && current.run?.activeSteerAvailable && requests === 1 && current.run;
+      }, "real Hub V2 run with steer");
+      const steer = control("send-message", {
+        ...ref, clientUserMessageId: "opencode-v2-full-steer", text: "real hub native steer probe", followUpMode: "steer",
+      });
+      void steer.catch(() => {});
+      await waitFor(async () => await readFile(steerProof, "utf8").catch(() => ""), "exact steer inbox proof");
+      firstDelta.resolve();
+      const steered = await steer;
+      assert.equal(steered.accepted, true);
+      const history = await waitFor(async () => {
+        const result = await control("task-history", { ...ref, limit: 10 });
+        return result.items.some(item => item.completed && item.messages.some(message =>
+          message.role === "agent" && message.text?.includes("desktop second answer"))) && result;
+      }, "V2 completed as one original Hub turn", 20_000);
+      assert.equal(history.items.filter(item => item.completed).length, 1);
+      assert.ok(openAIWire.get(2).user.includes("real hub native steer probe"));
+      assertRules(openAIWire.get(1), originalRule, "desktop first prompt");
+      assert.equal(requests, 2);
+      assert.ok(turn.turnId);
+      assert.deepEqual(errors, []);
+      return;
+    }
     for (const [index, order] of ["first", "second", "after stop"].entries()) {
       if (order === "after stop") {
         const attempt = await control("send-message", { ...ref, clientUserMessageId: "opencode-desktop-held", text: "hold this turn" });
@@ -1270,7 +1327,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     upstream.close();
     await cleanupE2eTemporaryRoot(root);
   }
-});
+}
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
   test(`native Hub task tool reads from two managed OpenCode ${generation} Streams in the same directory`, {

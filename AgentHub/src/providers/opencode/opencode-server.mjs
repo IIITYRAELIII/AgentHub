@@ -26,14 +26,20 @@ const CONTROL_TIMEOUT_MS = 15_000;
 const OPENAI_ENDPOINT = "https://api.openai.com/v1";
 const V2_HUB_PLUGIN = new URL("./opencode-v2-hub-tool/", import.meta.url);
 
-async function assertV2HubPlugin(request, directory) {
-  const { data } = await request("/api/plugin", { directory });
+async function assertV2HubPlugin(request, directory, signal) {
   const expected = fileURLToPath(V2_HUB_PLUGIN);
-  const loaded = Array.isArray(data) && data.some(plugin => plugin.id === "agent-hub-tools"
-    && plugin.state?.status === "active" && plugin.features?.server === true
-    && plugin.source?.type === "local" && typeof plugin.source.path === "string"
-    && path.relative(expected, plugin.source.path) === "");
-  if (!loaded) throw new Error("OpenCode не загрузил приватный модуль Hub.");
+  const deadline = performance.now() + 3_000;
+  do {
+    const { data } = await request("/api/plugin", { directory, signal });
+    if (!Array.isArray(data)) break;
+    const plugin = data.find(plugin => plugin.id === "agent-hub-tools"
+      && plugin.features?.server === true && plugin.source?.type === "local"
+      && typeof plugin.source.path === "string" && path.relative(expected, plugin.source.path) === "");
+    if (plugin?.state?.status === "active") return;
+    if (plugin?.state?.status === "failed") break;
+    await delay(150, undefined, { signal });
+  } while (performance.now() < deadline);
+  throw new Error("OpenCode не загрузил приватный модуль Hub.");
 }
 
 export function openCodeSettings(value, configDirectory) {
@@ -376,7 +382,7 @@ export class OpenCodeServer {
         .map(([id, encrypted]) => [id, createHash("sha256").update(id).update("\0").update(encrypted).digest("hex")]));
       this.#connection = {
         request, v2, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
-        ...(v2 ? { assertHubPlugin: directory => assertV2HubPlugin(request, directory) } : {}),
+        ...(v2 ? { assertHubPlugin: directory => assertV2HubPlugin(request, directory, lifetime.signal) } : {}),
       };
       return this.#connection;
     } catch (error) {
