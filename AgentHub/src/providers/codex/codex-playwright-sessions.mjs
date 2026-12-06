@@ -1,17 +1,22 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
-import { readChromePlaywrightProfile } from "../../infrastructure/filesystem/chrome-playwright-profile.mjs";
+import {
+  clearChromePlaywrightProfile, isChromeProfileDirectory, readChromePlaywrightProfile,
+  writeChromePlaywrightProfile,
+} from "../../infrastructure/filesystem/chrome-playwright-profile.mjs";
 
 const require = createRequire(import.meta.url);
 const run = promisify(execFile);
 const channels = ["chrome", "msedge"];
 const standaloneFallback = ["msedge", "chrome"];
 const extensionStoreUrl = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
+const extensionManageUrl = "chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html";
+const profileActions = new Set(["open_token_page", "save_copied_token", "revoke_token"]);
 const extensionInstallMessage = "Install the Playwright Extension in this browser, confirm the installation, and tell the agent when it's ready.";
 const tabTools = new Set([
   "browser_tabs", "browser_navigate", "browser_navigate_back", "browser_navigate_forward",
@@ -39,7 +44,7 @@ function windowsSystemFile(...segments) {
 function runWindowsPowerShell(script) {
   const command = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script;
   return run(windowsSystemFile("WindowsPowerShell", "v1.0", "powershell.exe"),
-    ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: 3_000, windowsHide: true });
+    ["-NoProfile", "-NonInteractive", "-STA", "-Command", command], { timeout: 3_000, windowsHide: true });
 }
 
 async function windowsProgramFiles() {
@@ -78,11 +83,11 @@ async function defaultChannel() {
   return process.platform === "win32" ? windowsDefaultChannel() : null;
 }
 
-async function openExtensionStore(browser, url, signal, profileDirectory) {
+async function openBrowserPage(browser, url, signal, profileDirectory) {
   let command;
   let args = [url];
   if (process.platform === "win32") {
-    if (profileDirectory) args.unshift("--profile-directory=" + profileDirectory);
+    if (profileDirectory || browser === "chrome") args.unshift("--profile-directory=" + (profileDirectory ?? "Default"));
     const executable = browser + ".exe";
     const key = "\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + executable;
     for (const hive of ["HKCU", "HKLM"]) {
@@ -92,6 +97,19 @@ async function openExtensionStore(browser, url, signal, profileDirectory) {
         break;
       }
     }
+    if (!command) {
+      const folders = await windowsProgramFiles();
+      const installation = browser === "chrome" ? ["Google", "Chrome"] : ["Microsoft", "Edge"];
+      for (const folder of folders) {
+        if (!path.isAbsolute(folder)) continue;
+        const candidate = path.join(folder, ...installation, "Application", executable);
+        try {
+          await access(candidate);
+          command = candidate;
+          break;
+        } catch { }
+      }
+    }
     if (!command) return false;
   } else if (process.platform === "darwin") {
     command = "/usr/bin/open";
@@ -99,11 +117,23 @@ async function openExtensionStore(browser, url, signal, profileDirectory) {
   } else {
     command = browser === "chrome" ? "google-chrome" : "microsoft-edge";
   }
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   const child = spawn(command, args, { stdio: "ignore", detached: true, windowsHide: true });
   await once(child, "spawn");
   child.unref();
   return true;
+}
+
+async function readPlaywrightClipboardToken() {
+  try {
+    const { stdout } = await runWindowsPowerShell(
+      "$value = Get-Clipboard -Raw; "
+      + String.raw`if ($value -cmatch '^PLAYWRIGHT_MCP_EXTENSION_TOKEN=([A-Za-z0-9_-]{43})\r?\n?$') { [Console]::Write($Matches[1]) }`,
+    );
+    return /^[A-Za-z0-9_-]{43}$/u.test(stdout) ? stdout : null;
+  } catch {
+    throw new Error("The Windows clipboard could not be read. Copy the Playwright token and try again.");
+  }
 }
 
 export async function browserEnvironment(environment = process.env, {
@@ -193,25 +223,38 @@ function assertCaller(context) {
 export class CodexPlaywrightSessions {
   #sessions = new Map();
   #pendingStoreLaunches = new Map();
+  #profileSetups = new Map();
+  #profileOperations = Promise.resolve();
   #stop = null;
   #accepting = true;
 
   constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels,
-    readDefaultChannel = defaultChannel, openStore = openExtensionStore,
-    readChromeProfile = () => readChromePlaywrightProfile(dataDir) } = {}) {
+    readDefaultChannel = defaultChannel, openStore = openBrowserPage,
+    openTokenPage = openBrowserPage, readClipboardToken = readPlaywrightClipboardToken,
+    platform = process.platform, readChromeProfile = () => readChromePlaywrightProfile(dataDir),
+    writeChromeProfile = settings => writeChromePlaywrightProfile(dataDir, settings),
+    clearChromeProfile = () => clearChromePlaywrightProfile(dataDir) } = {}) {
     this.directory = path.join(dataDir, "playwright-mcp");
     this.startClient = startClient;
     this.listOpenChannels = listOpenChannels;
     this.readDefaultChannel = readDefaultChannel;
     this.openStore = openStore;
+    this.platform = platform;
+    this.openTokenPage = openTokenPage;
+    this.readClipboardToken = readClipboardToken;
     this.readChromeProfile = readChromeProfile;
+    this.writeChromeProfile = writeChromeProfile;
+    this.clearChromeProfile = clearChromeProfile;
   }
 
-  async manage(context, { action, browser = "auto" }) {
+  async manage(context, { action, browser = "auto", profile_directory: profileDirectory, confirmed = false }) {
     assertCaller(context);
+    if (!this.#accepting) throw new Error("Browser sessions are stopping");
+    if (profileActions.has(action)) {
+      return this.#manageProfile(context.streamId, action, profileDirectory, confirmed);
+    }
     if (!["connect", "status", "tools", "disconnect"].includes(action)) throw new Error("Unknown browser session action");
     if (!["auto", "chrome", "msedge", "separate"].includes(browser)) throw new Error("Unknown browser choice");
-    if (!this.#accepting) throw new Error("Browser sessions are stopping");
     let session = this.#sessions.get(context.streamId);
     if (action === "disconnect") {
       if (session) await this.#disconnect(context.streamId, session);
@@ -257,6 +300,60 @@ export class CodexPlaywrightSessions {
       }
     });
     return status(session);
+  }
+
+  #withProfile(operation) {
+    const next = this.#profileOperations.then(operation);
+    this.#profileOperations = next.then(() => {}, () => {});
+    return next;
+  }
+
+  async #manageProfile(streamId, action, requestedDirectory, confirmed) {
+    if (this.platform !== "win32") throw new Error("Persistent Chrome approval requires Windows.");
+    if (action !== "open_token_page" && confirmed !== true) {
+      throw new Error("Ask the user to confirm this Chrome profile action first.");
+    }
+    if (requestedDirectory !== undefined && (action !== "open_token_page" || !isChromeProfileDirectory(requestedDirectory))) {
+      throw new Error("The Chrome profile directory must be a directory name, such as Default or Profile 1.");
+    }
+    const result = await this.#withProfile(async () => {
+      if (!this.#accepting) throw new Error("Browser sessions are stopping");
+      if (action === "open_token_page") {
+        const directory = requestedDirectory ?? (await this.readChromeProfile())?.directory ?? "Default";
+        const launchRequested = await this.openTokenPage("chrome", extensionManageUrl, undefined, directory).catch(() => false);
+        if (!this.#accepting) throw new Error("Browser sessions are stopping");
+        this.#profileSetups.set(streamId, directory);
+        return {
+          state: "awaiting_token_copy", browser: "chrome", profileDirectory: directory,
+          url: extensionManageUrl, launchRequested,
+          message: "Use Copy to clipboard in the Token section, then tell the agent you've copied it. Keep the token out of chat.",
+        };
+      }
+      if (action === "save_copied_token") {
+        const directory = this.#profileSetups.get(streamId);
+        if (!directory) throw new Error("Open the Playwright token page for this Stream first.");
+        const token = await this.readClipboardToken();
+        if (!token) throw new Error("Use the Copy to clipboard button in the Playwright Extension Token section and try again.");
+        if (!this.#accepting) throw new Error("Browser sessions are stopping");
+        try {
+          await this.writeChromeProfile({ directory, token });
+        } catch {
+          throw new Error("The Playwright token could not be saved in the local Windows vault.");
+        }
+        this.#profileSetups.clear();
+        return { state: "token_saved", browser: "chrome", profileDirectory: directory };
+      }
+      try {
+        await this.clearChromeProfile();
+      } catch {
+        throw new Error("The saved Playwright token could not be removed from the local Windows vault.");
+      }
+      this.#profileSetups.clear();
+      return { connections: [...this.#sessions].filter(([, session]) => session.profileToken) };
+    });
+    if (action !== "revoke_token") return result;
+    await Promise.all(result.connections.map(([key, session]) => this.#disconnect(key, session)));
+    return { state: "token_revoked", browser: "chrome" };
   }
 
   async call(context, { name, arguments: args = {} }) {
@@ -311,7 +408,7 @@ export class CodexPlaywrightSessions {
     const { browser, controller: { signal } } = session;
     await closeClient(session);
     signal.throwIfAborted();
-    const key = browser + " " + (profileDirectory ?? "");
+    const key = JSON.stringify([browser, profileDirectory ?? null]);
     let launch = this.#pendingStoreLaunches.get(key);
     if (!launch) {
       launch = Promise.resolve()
@@ -324,6 +421,7 @@ export class CodexPlaywrightSessions {
     signal.throwIfAborted();
     session.installation = {
       url: extensionStoreUrl, launchRequested,
+      ...(browser === "chrome" && this.platform === "win32" && { persistentApprovalAvailable: true }),
       message: profileDirectory
         ? "Install the Playwright Extension in the configured Chrome profile, then check its local token and tell the agent when ready."
         : extensionInstallMessage,
@@ -337,9 +435,16 @@ export class CodexPlaywrightSessions {
     for (const { browser, route } of await this.#routes(session)) {
       signal.throwIfAborted();
       Object.assign(session, { route, browser });
-      const profile = route === "extension" && browser === "chrome" ? await this.readChromeProfile() : null;
+      session.profileToken = undefined;
+      const profile = route === "extension" && browser === "chrome"
+        ? await this.#withProfile(async () => {
+          signal.throwIfAborted();
+          const settings = await this.readChromeProfile();
+          signal.throwIfAborted();
+          session.profileToken = settings?.token;
+          return settings;
+        }) : null;
       signal.throwIfAborted();
-      session.profileToken = profile?.token;
       const args = [
         "--browser=" + browser, "--output-dir=" + session.output,
         "--timeout-navigation=30000",
@@ -410,9 +515,11 @@ export class CodexPlaywrightSessions {
 
   stop() {
     this.#accepting = false;
-    this.#stop ??= Promise.all(
-      [...this.#sessions].map(([key, session]) => this.#disconnect(key, session)),
-    );
+    this.#profileSetups.clear();
+    this.#stop ??= Promise.all([
+      this.#profileOperations,
+      ...[...this.#sessions].map(([key, session]) => this.#disconnect(key, session)),
+    ]);
     return this.#stop;
   }
 

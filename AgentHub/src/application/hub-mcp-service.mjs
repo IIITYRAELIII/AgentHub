@@ -697,10 +697,12 @@ export class HubMcpService {
     return [
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
       ...(this.browserSessions ? [
-        tool("hub_browser_session", "Manage the official Playwright MCP client owned by this Codex Stream. Connect starts a session, status checks connection and consent, tools lists the available Playwright tool schemas, and disconnect releases this Stream's connection.", {
-          action: { type: "string", enum: ["connect", "status", "tools", "disconnect"] },
+        tool("hub_browser_session", "Manage this Codex Stream's official Playwright connection. For persistent Windows Chrome approval, open_token_page opens the official extension's Token section. After the user confirms copying from that page, save_copied_token stores it locally without exposing it. Use revoke_token only at the user's explicit request. See Browser in Hub in the Guide.", {
+          action: { type: "string", enum: ["connect", "status", "tools", "disconnect", "open_token_page", "save_copied_token", "revoke_token"] },
           browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
-            description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If the status is extension_required, give the user the installation URL and ask them to confirm when ready, then connect again." },
+            description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If extension_required, ask the user to install from the returned store URL. On Windows Chrome, follow the Guide's token setup after they confirm installation." },
+          profile_directory: { type: "string", description: "Optional for open_token_page. Exact Chrome profile directory name, such as Profile 1, provided by the user. Defaults to the saved profile or Default." },
+          confirmed: { type: "boolean", description: "Required for save_copied_token after the user confirms using the extension's Copy button, or for revoke_token after explicit user revocation." },
         }, ["action"]),
         tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read the exact Playwright input schema. List existing tabs with browser_tabs before creating another.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },

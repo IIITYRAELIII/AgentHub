@@ -5,7 +5,7 @@ import { protectRuntimeDirectory, windowsCurrentUserCrypt } from "./runtime-secu
 
 const storage = dataDir => path.resolve(dataDir, "playwright-credentials");
 const credential = dataDir => path.join(storage(dataDir), "chrome.dpapi");
-const usableDirectory = value => typeof value === "string" && value === value.trim()
+export const isChromeProfileDirectory = value => typeof value === "string" && value === value.trim()
   && value.length > 0 && value.length <= 255 && !/[/\\:\x00-\x1f\x7f]/u.test(value)
   && value !== "." && value !== "..";
 const usableToken = value => typeof value === "string" && /^[A-Za-z0-9_-]{43}$/u.test(value);
@@ -21,7 +21,7 @@ export async function readChromePlaywrightProfile(dataDir, { crypt = windowsCurr
   try {
     if (ciphertext.length > 8192) throw new Error();
     const settings = JSON.parse((await crypt(Buffer.from(ciphertext, "base64"), true)).toString("utf8"));
-    if (!usableDirectory(settings.directory) || !usableToken(settings.token)) throw new Error();
+    if (!isChromeProfileDirectory(settings.directory) || !usableToken(settings.token)) throw new Error();
     return { directory: settings.directory, token: settings.token };
   } catch {
     throw new Error("Chrome Playwright profile settings are invalid or cannot be decrypted");
@@ -31,7 +31,7 @@ export async function readChromePlaywrightProfile(dataDir, { crypt = windowsCurr
 export async function writeChromePlaywrightProfile(dataDir, { directory, token }, {
   crypt = windowsCurrentUserCrypt, protect = protectRuntimeDirectory,
 } = {}) {
-  if (!usableDirectory(directory) || !usableToken(token)) {
+  if (!isChromeProfileDirectory(directory) || !usableToken(token)) {
     throw new Error("Expected the Chrome profile directory name and the official Playwright Extension token");
   }
   await mkdir(storage(dataDir), { recursive: true, mode: 0o700 });

@@ -47,9 +47,13 @@ Chrome and Edge attachment uses the official extension's approval and tab
 selection. The extension owns the native group and its tabs. Hub never
 selects a browser tab or group on the user's behalf. On Windows the user can
 locally opt in for a named Chrome profile with that profile's official extension
-token. The opt-in is encrypted with current-user DPAPI and consumed only by the
-Chrome extension route. No Hub tool can write it, see its value, or select a
-different profile. Token-based approval starts with a new agent tab after a
+token. The opt-in is encrypted with current-user DPAPI, has no Hub expiration,
+and is consumed only by the Chrome extension route. The setup action opens
+the official token page in a new tab in the named profile. An explicitly
+confirmed import in that Stream accepts only the extension's Copy format
+through the local Windows clipboard. Tool arguments, results and Hub logs
+carry no token. Explicit revocation clears the saved opt-in and disconnects
+Hub clients using it. Token-based approval starts with a new agent tab after a
 client restart with the pinned extension; pre-existing tabs and inactive
 groups require ordinary approval. A confirmed unavailable
 attachment can open a separate installed browser session without grouping.

@@ -41,8 +41,16 @@ extension, with no planned removal.
 The user can configure one named Chrome profile in the local Windows runtime.
 The profile name and token are encrypted with the same current-user DPAPI
 primitive Hub uses for local account credentials. Hub passes the token in the
-official MCP child's environment on the Chrome extension route only. With
-Playwright MCP 0.0.86 and Extension 0.6.0 a new client starts in a new tab,
+official MCP child's environment on the Chrome extension route only.
+Hub opens the official extension's Manage clients page in a separate tab.
+After the user copies the token and confirms, the same Stream can request
+a local clipboard import of the exact official Copy format. The token is
+never returned to the agent. Hub keeps the encrypted setting across restarts
+until the user revokes it or replaces it. Revocation removes the setting and
+disconnects Hub clients using it. Rotation in the extension separately
+invalidates the old token for other clients.
+
+With Playwright MCP 0.0.86 and Extension 0.6.0 a new client starts in a new tab,
 and reconnecting via the ordinary dialog remains the way to reclaim a group.
 A valid token does not allow access to the profile's other open tabs.
 The unmodified official client sends the token in its local Chrome launch URL.
