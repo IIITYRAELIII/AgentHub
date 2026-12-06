@@ -25,7 +25,6 @@ export class BugReportTaskCapture {
     if (this.workspaceName && (
       typeof taskBoard?.create !== "function"
       || typeof taskBoard?.workspaces !== "function"
-      || typeof taskBoard?.move !== "function"
     )) {
       throw new TypeError("taskBoard is required for bug report capture");
     }
@@ -40,26 +39,22 @@ export class BugReportTaskCapture {
     const id = String(report?.id ?? "").trim().toLowerCase();
     const folder = String(report?.folder ?? "").trim();
     const reportFile = `${folder.replace(/\\/gu, "/").replace(/\/+$/gu, "")}/report.md`;
-    const operation = async () => {
-      const task = await this.taskBoard.create({
-        text: bugReportTaskText({ id, folder, text }),
-        source: "bug-report",
-        sourceKey: `bug-report:${id}`,
-        sourceDetails: {
-          bugReportId: id,
-          folder,
-          reportFile,
-          screenshots: Math.max(0, Number(report?.screenshots) || 0),
-        },
-      });
-      const expectedName = normalizedWorkspaceName(this.workspaceName);
-      const workspace = this.taskBoard.workspaces().find((item) => (
-        normalizedWorkspaceName(item?.name) === expectedName
-      ));
-      if (!workspace) return task;
-      return this.taskBoard.move({ id: task.id, bucket: "workspace", workspaceId: workspace.id });
-    };
-    return operation();
+    const expectedName = normalizedWorkspaceName(this.workspaceName);
+    const workspace = this.taskBoard.workspaces().find((item) => (
+      normalizedWorkspaceName(item?.name) === expectedName
+    ));
+    return this.taskBoard.create({
+      text: bugReportTaskText({ id, folder, text }),
+      source: "bug-report",
+      sourceKey: `bug-report:${id}`,
+      ...(workspace ? { bucket: "workspace", workspaceId: workspace.id } : {}),
+      sourceDetails: {
+        bugReportId: id,
+        folder,
+        reportFile,
+        screenshots: Math.max(0, Number(report?.screenshots) || 0),
+      },
+    });
   }
 
   scan() {
