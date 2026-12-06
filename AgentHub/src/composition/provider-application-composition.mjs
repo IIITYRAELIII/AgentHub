@@ -592,6 +592,12 @@ export async function createProviderApplicationComposition({
       const settings = workspaceCatalogStore.stream(run.streamId)?.settings;
       return openCodeServer.modelFor(connection, settings?.model, settings);
     },
+    callHubRead: (run, tool, args) => {
+      const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
+      if (!run.streamId || owner?.streamId !== run.streamId) return null;
+      const context_token = hubMcpService.contextToken({ provider: "opencode", threadId: run.threadId, streamId: run.streamId });
+      return hubMcpService.call(tool, { ...args, context_token });
+    },
     resolveSpendScope: ({ threadId, streamId }) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId });
       if (owner && (!streamId || owner.streamId === streamId)) {
