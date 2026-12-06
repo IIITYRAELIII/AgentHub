@@ -570,10 +570,12 @@ export function parseRuntimeArguments(args) {
   const command = args[0] ?? "status";
   let runtimeRoot = defaultRuntimeRoot();
   let expectedReleaseVersion = null, publicationRevision = null;
+  let deferConfig = false;
   for (let index = 1; index < args.length; index += 1) {
     if (args[index] === "--runtime-root" && args[index + 1]) runtimeRoot = path.resolve(args[++index]);
     else if (args[index] === "--expected-release-version" && args[index + 1] && expectedReleaseVersion === null) expectedReleaseVersion = args[++index];
     else if (args[index] === "--publication-revision" && args[index + 1] && publicationRevision === null) publicationRevision = args[++index];
+    else if (args[index] === "--defer-config" && command === "deploy" && !deferConfig) deferConfig = true;
     else throw new Error(`Unknown argument: ${args[index]}`);
   }
   if (expectedReleaseVersion !== null || publicationRevision !== null) {
@@ -582,14 +584,14 @@ export function parseRuntimeArguments(args) {
     }
     artifactVersionIdentity(expectedReleaseVersion);
   }
-  return { command, runtimeRoot, expectedReleaseVersion, publicationRevision };
+  return { command, runtimeRoot, expectedReleaseVersion, publicationRevision, deferConfig };
 }
 
 export async function main(args = process.argv.slice(2)) {
-  const { command, runtimeRoot, expectedReleaseVersion, publicationRevision } = parseRuntimeArguments(args);
+  const { command, runtimeRoot, expectedReleaseVersion, publicationRevision, deferConfig } = parseRuntimeArguments(args);
   if (command === "deploy") {
     const result = await deployRuntime({ runtimeRoot, expectedReleaseVersion, publicationRevision });
-    await prepareRuntimeConfig({ runtimeRoot });
+    if (!deferConfig) await prepareRuntimeConfig({ runtimeRoot });
     console.log(`Runtime release deployed: ${result.releaseId}`);
   } else if (command === "activate") {
     const result = await activateRuntime({ runtimeRoot });

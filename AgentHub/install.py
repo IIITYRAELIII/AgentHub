@@ -547,6 +547,7 @@ def main() -> int:
     if not isinstance(existing_shared_bot, dict):
         existing_shared_bot = {}
     shared_bot = dict(existing_shared_bot)
+    shared_secret_file = None
     if components["sharedDashboardBot"]:
         shared_bot.setdefault("publicUrl", "https://hub.darksanctuary.ru")
         shared_bot.setdefault("hubId", str(uuid4()))
@@ -556,8 +557,6 @@ def main() -> int:
         shared_secret_file = (target_root / str(shared_bot["secretFile"])).resolve()
         if not shared_secret_file.is_relative_to(target_root.resolve()):
             raise RuntimeError("Shared Dashboard bot secret file must stay inside the Agent Hub runtime")
-        if not shared_secret_file.exists():
-            atomic_private_text(shared_secret_file, secrets.token_urlsafe(48))
     config = {
         **existing,
         "components": components,
@@ -589,15 +588,17 @@ def main() -> int:
     }
     config.pop("profile", None)
     config = apply_rollout_image_cleanup_choice(config, args.rollout_image_cleanup)
-    atomic_private_json(config_file, config)
-    print(f"Created {config_file}")
     if args.install_voice:
         install_voice(target_root)
     subprocess.run(
-        ["node", str(ROOT / "runtime-manager.mjs"), "deploy"],
+        ["node", str(ROOT / "runtime-manager.mjs"), "deploy", "--defer-config"],
         check=True,
         env=dict(os.environ, AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON=sys.executable),
     )
+    if shared_secret_file is not None and not shared_secret_file.exists():
+        atomic_private_text(shared_secret_file, secrets.token_urlsafe(48))
+    atomic_private_json(config_file, config)
+    print(f"Created {config_file}")
     subprocess.run(["node", str(ROOT / "runtime-manager.mjs"), "activate"], check=True)
     subprocess.run(
         ["node", str(ROOT / "src" / "infrastructure" / "codex" / "codex-hook-config.mjs"), "install"],
