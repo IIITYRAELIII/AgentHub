@@ -42,6 +42,11 @@ The module strips private server and provider environment values before
 ordinary shell execution. A fresh managed turn requires the release-owned
 module to be active in that working directory.
 
+The OpenCode selector measures the menu's natural width, caps it to the
+viewport, and wraps labels only when the available width runs out. The
+selected value also wraps in its fixed settings column. Catalog sorting and
+model IDs remain independent of menu geometry.
+
 ## Upgrade and verification
 
 The 2.4.5 OpenCode data lives in a versioned private directory under the Hub

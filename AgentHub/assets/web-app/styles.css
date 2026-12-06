@@ -11013,6 +11013,13 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   scrollbar-gutter: stable;
 }
 
+.themed-select[data-fit-labels] .themed-select-value,
+.themed-select-menu[data-fit-labels] .themed-select-option {
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .themed-select-option:hover,
 .themed-select-option:focus-visible {
   background: color-mix(in srgb, var(--accent) 11%, transparent);

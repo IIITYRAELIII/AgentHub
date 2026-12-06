@@ -64,8 +64,10 @@ selection-state owners and the conditions for the width and right panel options.
 
 OpenCode chooses reasoning variants from the selected model's native catalog.
 The Stream keeps its stored choices across reopening and catalog changes.
-The model menu fits labels on one line within the viewport. It uses the
-provider's release date first, then explicit product tiers for equal dates.
+The model menu expands to fit one-line labels up to the viewport width.
+Long labels wrap when space runs out in the menu or the selected value.
+The menu uses the provider's release date first, then explicit product tiers
+for equal dates.
 Unknown dates and tiers do not imply a capability score.
 An unsupported saved variant is shown as unavailable and the provider uses
 its default. Work uses the managed build profile. Plan uses the native plan

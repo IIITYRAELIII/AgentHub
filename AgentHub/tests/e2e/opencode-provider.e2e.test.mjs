@@ -1165,7 +1165,8 @@ async function openCodeBrowserFixture(executable, v2, t) {
         range.selectNodeContents(option);
         const lines = [...range.getClientRects()];
         const optionBox = option.getBoundingClientRect();
-        if (lines.length !== 1 || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1)) {
+        if (!lines.length || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1
+          || line.top < optionBox.top - 1 || line.bottom > optionBox.bottom + 1)) {
           throw new Error(`OpenCode model label is clipped: ${label}`);
         }
       }
@@ -1178,7 +1179,15 @@ async function openCodeBrowserFixture(executable, v2, t) {
     await page.waitForFunction(label => document.activeElement?.textContent === label, labels[1]);
     await secondOption.press("Enter");
     await modelButton.getByText(labels[1], { exact: true }).waitFor();
-    assert.equal(await modelButton.locator(".themed-select-value").getAttribute("title"), labels[1]);
+    assert.equal(await modelButton.locator(".themed-select-value").evaluate(label => {
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const fragments = [...range.getClientRects()];
+      const box = label.getBoundingClientRect();
+      return fragments.length > 0 && fragments.every(fragment =>
+        fragment.left >= box.left - 1 && fragment.right <= box.right + 1
+        && fragment.top >= box.top - 1 && fragment.bottom <= box.bottom + 1);
+    }), true);
     await modelButton.click();
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
       await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "models-narrow.png") });

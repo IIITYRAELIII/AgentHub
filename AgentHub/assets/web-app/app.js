@@ -1339,6 +1339,7 @@ function enhanceThemedSelect(select) {
     const focusedAction = focused?.dataset.selectAction;
     const focusedValue = focused?.dataset.value;
     const fitLabels = select.dataset.openCodeModelCatalog === "true";
+    shell.toggleAttribute("data-fit-labels", fitLabels);
     menu.toggleAttribute("data-fit-labels", fitLabels);
     fittedWidth = 0;
     const items = options();
