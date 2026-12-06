@@ -9,6 +9,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   let telegramInput;
   const resources = { id: "one-resource-registry" };
   const runs = new Map();
+  const turnEndDelivery = { startProjectionRecovery() {}, stopProjectionRecovery() {} };
   const sends = [];
   const health = { live: true, ready: true, degraded: true, process: { releaseId: "installed" },
     installerCutover: { admissionClosed: false } };
@@ -37,7 +38,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
       sends.push({ name, args });
       return { delivery: { accepted: true } };
     } } },
-    provider: { taskRuns: runs, taskCatalog: [],
+    provider: { taskRuns: runs, taskCatalog: [], turnEndDelivery,
       codexProviderTasks: { discoverTasks: async () => { events.push(["discover"]); return ["thread-exact"]; } },
       backgroundJobs: { restore: () => events.push(["restore"]) } },
     clients: { codexTransport: { running: false } },
@@ -56,6 +57,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   assert.equal(bootstrapInput.runtimeResources, resources);
   assert.equal(bootstrapInput.taskRuns, runs);
   assert.equal(runtimeInput.runtime.taskRuns, runs);
+  assert.equal(runtimeInput.runtime.turnEndDelivery, turnEndDelivery);
   assert.equal(telegramInput.controller.taskRuns, runs);
   assert.equal(bootstrapInput.recoverRuns, undefined);
   bootstrapInput.pollTelegram();

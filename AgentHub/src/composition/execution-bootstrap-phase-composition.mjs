@@ -71,6 +71,7 @@ export function createExecutionBootstrapPhase({
       queuedInputs: provider.queuedInputs,
       scheduleQueuedInput: api.scheduleQueuedInput,
       scheduleDeliveryOutboxFlush: clients.scheduleDeliveryOutboxFlush,
+      turnEndDelivery: provider.turnEndDelivery,
       scheduleCodexTerminalAudit: api.scheduleCodexTerminalAudit,
       rateLimitTelemetry: clients.rateLimitTelemetry,
       providerLogin: clients.providerLogin,

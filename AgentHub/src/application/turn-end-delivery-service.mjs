@@ -122,6 +122,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #projectionFollowup = null;
   #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
   #telegramDeliveryLanes = new Map();
@@ -374,7 +375,12 @@ export class TurnEndDeliveryService {
       ...(historyOnly ? { historyOnly: true } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
-    if (result?.failed) throw new Error(`history projection failed: ${result.error || "unknown error"}`);
+    if (result?.failed) {
+      throw Object.assign(new Error(`history projection failed: ${result.error || "unknown error"}`), {
+        code: result.code,
+        errcode: result.errcode,
+      });
+    }
     return result;
   }
 
@@ -655,9 +661,11 @@ export class TurnEndDeliveryService {
   }
 
   startProjectionRecovery() {
-    if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
-    this.#projectionRecoveryEnabled = true;
-    this.#scheduleProjectionRetry(0, 0);
+    if (!this.#projectionRecoveryEnabled) {
+      this.#projectionRecoveryEnabled = true;
+      this.#readyAnswerRecovery?.owner?.resume();
+      this.#scheduleProjectionRetry(0, 0);
+    }
     this.#scheduleAttachmentRecovery(0);
   }
 
@@ -665,8 +673,9 @@ export class TurnEndDeliveryService {
     this.#projectionRecoveryEnabled = false;
     if (this.#attachmentRecoveryTimer !== null) this.clearTimer(this.#attachmentRecoveryTimer);
     this.#attachmentRecoveryTimer = null;
-    if (this.#projectionRetryTimer !== null) this.clearTimer(this.#projectionRetryTimer);
+    if (this.#projectionRetryTimer) this.clearTimer(this.#projectionRetryTimer.handle);
     this.#projectionRetryTimer = null;
+    this.#projectionFollowup = null;
   }
 
   #scheduleProjectionRetry(attempts = 1, explicitDelay = null) {
@@ -674,12 +683,30 @@ export class TurnEndDeliveryService {
     const delay = explicitDelay == null
       ? Math.min(this.projectionRetryMaxMs, this.projectionRetryBaseMs * (2 ** Math.max(0, attempts - 1)))
       : Math.max(0, Number(explicitDelay) || 0);
-    if (this.#projectionRetryTimer !== null) return false;
-    this.#projectionRetryTimer = this.setTimer(() => {
+    const dueAt = performance.now() + delay;
+    const pending = this.#projectionRetryTimer;
+    if (pending && pending.dueAt <= dueAt) return false;
+    if (pending) this.clearTimer(pending.handle);
+    const timer = { dueAt, handle: null };
+    this.#projectionRetryTimer = timer;
+    timer.handle = this.setTimer(async () => {
+      if (this.#projectionRetryTimer !== timer) return;
       this.#projectionRetryTimer = null;
-      void this.retryPendingProjections().catch((error) => {
-        this.logger.error("Cannot retry terminal projections:", error.message);
-      });
+      const drain = explicitDelay == null ? this.#projectionDrain : null;
+      const logFailure = error => this.logger.error("Cannot retry terminal projections:", error.message);
+      const retry = this.retryPendingProjections().catch(logFailure);
+      // The title backfill runs now and can rearm the shared timer. A fast wake
+      // also needs one follow-up drain if the current pass had already listed its rows.
+      if (drain && this.#projectionFollowup?.drain !== drain) {
+        const followup = { drain };
+        this.#projectionFollowup = followup;
+        await drain.catch(() => {});
+        if (this.#projectionFollowup === followup) {
+          this.#projectionFollowup = null;
+          await this.#drainProjections({}).catch(logFailure);
+        }
+      }
+      await retry;
     }, delay);
     return true;
   }
