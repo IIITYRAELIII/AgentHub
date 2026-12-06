@@ -19,6 +19,7 @@ import { createRunAdmissionComposition } from "../../src/composition/run-admissi
 import { createDesktopRunRouterWiring } from "../../src/composition/desktop-run-router-wiring-composition.mjs";
 import { interstreamAuditContentHash, interstreamMessageDetails } from "../../src/domain/interstream-message.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
+import { unsupportedProviderSteer } from "../../src/providers/provider-turn-services.mjs";
 
 const noop = async () => {};
 const gate = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
@@ -123,7 +124,7 @@ test("browser send intent crosses Desktop intake and resolves the current Stream
   } finally { await browser.close(); }
 });
 
-async function fixture(t, { desktopWiring = false } = {}) {
+async function fixture(t, { desktopWiring = false, provider = "codex" } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-stream-routing-"));
   let store = new RuntimeStateStore({ dataDir: directory });
   let controller;
@@ -136,7 +137,7 @@ async function fixture(t, { desktopWiring = false } = {}) {
   await store.load();
   const deferred = new DeferredInputStore(), receipts = new MessageReceiptRegistry();
   const taskRuns = new TaskRunRegistry();
-  const target = { provider: "codex", streamId: "stream", threadId: "thread-A", projectRoot: directory,
+  const target = { provider, streamId: "stream", threadId: "thread-A", projectRoot: directory,
     taskTitle: "Fixture", clientSource: "desktop-control", telegramDeliveryRequested: false };
   const state = { threadId: target.threadId, barrier: false, readback: null, provider: null };
   const effects = [], traces = [], timers = new Map(); let nextTimer = 0;
@@ -211,7 +212,7 @@ async function fixture(t, { desktopWiring = false } = {}) {
       deferredInputPresentation: presentation, stageLaunchAdmission: () => null, abortLaunchAdmission: () => {},
       workspaceCatalogStore: { stream: (id) => id === target.streamId ? { id } : null,
         mcpOperation: () => state.legacyOperation,
-        activeThread: (id) => ({ streamId: id, provider: "codex", threadId: state.threadId, projectRoot: directory }) },
+        activeThread: (id) => ({ streamId: id, provider, threadId: state.threadId, projectRoot: directory }) },
     }).deferredInputController;
     c.setTimeoutImpl = (callback) => { timers.set(++nextTimer, callback); return nextTimer; };
     c.clearTimeoutImpl = (id) => timers.delete(id);
@@ -351,6 +352,45 @@ test("a rejected still-active turn waits without repeated RPC, then idle launche
   assert.equal(attempts, 1); assert.equal(f.effects.length, 0); assert.equal(f.deferred.pending.size, 0);
   f.taskRuns.remove(a); await f.process(item);
   assert.equal(f.effects.length, 1); assert.equal(f.effects[0].operation, "start");
+});
+
+for (const mcp of [false, true]) test(`unsupported provider steer keeps one original for idle delivery (MCP=${mcp})`, async t => {
+  const f = await fixture(t, { provider: "opencode" });
+  const first = f.active();
+  const file = path.join(f.directory, "retained-attachment.bin");
+  await writeFile(file, Buffer.from([8, 3, 5]));
+  let attempts = 0;
+  f.state.provider = () => { attempts++; return unsupportedProviderSteer(); };
+  const { item, id } = await f.submit({ mcp, attachments: [file] });
+  assert.equal(f.receipts.get({ clientUserMessageId: id }).result.providerAccepted, false);
+  await f.process(item);
+  const queued = f.receipts.get({ clientUserMessageId: id }).result;
+  assert.equal(queued.providerAccepted, false);
+  assert.equal(queued.queued, true);
+  assert.equal(queued.steerPending, false);
+  assert.equal(queued.reason, "provider-steer-unsupported");
+  assert.equal(f.command(id).state, "queued");
+  assert.equal(item.dispatchingAt, undefined);
+  assert.equal(f.effects.length, 0);
+
+  f.taskRuns.remove(first);
+  const second = f.active("B");
+  await f.reopen();
+  const restored = f.deferred.get(item.id);
+  assert.deepEqual(restored.input, item.input);
+  assert.deepEqual(restored.temporaryFiles, [file]);
+  await f.process(restored);
+  assert.equal(attempts, 1, "another turn of the same provider cannot offer the missing capability");
+  assert.equal(f.effects.length, 0);
+  f.taskRuns.remove(second);
+  await f.process(restored);
+  await f.process(restored);
+  assert.equal(f.effects.length, 1);
+  assert.equal(f.effects[0].operation, "start");
+  assert.equal(f.effects[0].id, id);
+  assert.deepEqual(f.effects[0].input, item.input);
+  await f.submit({ mcp, attachments: [file] });
+  assert.equal(f.effects.length, 1);
 });
 
 test("lost ACK pins original attempt across restart and rotation; exact readback retires without resend", async (t) => {
