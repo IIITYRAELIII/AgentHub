@@ -13217,9 +13217,6 @@ const openCodeHasSavedKey = provider => provider.saved ?? provider.connected;
 const openCodeUsdFormat = new Intl.NumberFormat("ru-RU", {
   style: "currency", currency: "USD", maximumFractionDigits: 6,
 });
-const openCodeUtcFormat = new Intl.DateTimeFormat("ru-RU", {
-  dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
-});
 
 function openCodeUsd(value) {
   if (!Number.isFinite(value)) return "неизвестно";
@@ -15342,7 +15339,8 @@ function limitsSpeedChartRate(weeklyRate, chartMaximum) {
 }
 
 function formatResetCountdown(point) {
-  const isoReset = Date.parse(point?.resetsAt ?? "");
+  const resetsAt = point?.resetsAt;
+  const isoReset = Number.isFinite(resetsAt) ? resetsAt : Date.parse(resetsAt ?? "");
   const resetMs = Number.isFinite(isoReset)
     ? isoReset
     : parseClaudeResetAt(point?.resetsText);
@@ -15363,11 +15361,57 @@ function currentLimitSeries(payload) {
   return selectCurrentLimitSeries(payload);
 }
 
+function renderCurrentLimit({ provider, label, remaining, point, status = "" }) {
+  const hasRemaining = Number.isFinite(remaining);
+  const progress = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
+  const countdown = formatResetCountdown(point);
+  const ring = el("span", { class: "current-limit-ring" }, [
+    el("span", {
+      class: "current-limit-ring-value",
+      text: hasRemaining ? `${Math.round(remaining)}%` : "—",
+    }),
+  ]);
+  ring.style.setProperty("--current-limit-progress", `${progress}%`);
+  const bar = el("span", { class: "current-limit-bar" }, [
+    el("span", { class: "current-limit-bar-fill" }),
+  ]);
+  bar.style.setProperty("--current-limit-progress", `${progress}%`);
+  return el("span", { class: "current-limit", "data-current-limit-provider": provider }, [
+    ring,
+    el("span", { class: "current-limit-copy" }, [
+      el("span", { class: "current-limit-primary" }, [
+        el("span", { class: "current-limit-name", text: label }),
+        el("strong", { class: "current-limit-value", text: hasRemaining ? `${remaining.toFixed(1)}%` : "—" }),
+      ]),
+      bar,
+      status ? el("span", { class: "current-limit-status", text: status }) : null,
+      countdown ? el("span", { class: "current-limit-reset", text: countdown }) : null,
+    ]),
+  ]);
+}
+
+function openCodeCurrentLimit() {
+  const account = openCodeProviders?.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider));
+  if (!account) return [];
+  const cycle = account.budgetCycle;
+  const percent = cycle?.balance?.remainingPercent;
+  const remaining = Number.isFinite(percent) ? Math.max(0, percent) : null;
+  let status = "";
+  if (remaining === null) {
+    if (account.monthlyBudgetUnavailable) status = "Ориентир недоступен";
+    else if (!account.monthlyBudget) status = "Ориентир не задан";
+    else status = "Расход неизвестен";
+  }
+  return [renderCurrentLimit({
+    provider: "opencode", label: "OpenCode → OpenAI", remaining, point: { resetsAt: cycle?.to }, status,
+  })];
+}
+
 function renderCurrentLimits() {
   if (!currentLimitsSlots.length) return;
   const series = currentLimitSeries(limitsState.payload);
   for (const slot of currentLimitsSlots) {
-    const apiLimit = openCodeMoneyLimit();
+    const apiLimit = openCodeCurrentLimit();
     if (limitsState.status === "loading" || limitsState.status === "idle") {
       slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }), ...apiLimit);
       continue;
@@ -15380,78 +15424,19 @@ function renderCurrentLimits() {
       continue;
     }
     slot.replaceChildren(...series.map((item) => {
-      const remaining = Number(item.point?.remainingPercent);
-      const progress = Number.isFinite(remaining)
-        ? Math.max(0, Math.min(100, remaining))
-        : 0;
-      const countdown = formatResetCountdown(item.point);
       const id = String(item.id ?? "").toLowerCase();
       const name = String(item.name ?? "").toLowerCase();
       const provider = id.startsWith("claude:") || name === "claude"
         ? "claude"
         : name === "spark" ? "spark" : "codex";
-      const ring = el("span", { class: "current-limit-ring" }, [
-        el("span", {
-          class: "current-limit-ring-value",
-          text: Number.isFinite(remaining) ? `${Math.round(remaining)}%` : "—",
-        }),
-      ]);
-      ring.style.setProperty("--current-limit-progress", `${progress}%`);
-      const bar = el("span", { class: "current-limit-bar" }, [
-        el("span", { class: "current-limit-bar-fill" }),
-      ]);
-      bar.style.setProperty("--current-limit-progress", `${progress}%`);
-      return el("span", {
-        class: "current-limit",
-        "data-current-limit-provider": provider,
-      }, [
-        ring,
-        el("span", { class: "current-limit-copy" }, [
-          el("span", { class: "current-limit-primary" }, [
-            el("span", {
-              class: "current-limit-name",
-              text: item.windowLabel ? `${item.label} · ${item.windowLabel}` : item.label,
-            }),
-            el("strong", {
-              class: "current-limit-value",
-              text: Number.isFinite(remaining) ? `${remaining.toFixed(1)}%` : "—",
-            }),
-          ]),
-          bar,
-          countdown
-            ? el("span", { class: "current-limit-reset", text: countdown })
-            : null,
-        ]),
-      ]);
+      return renderCurrentLimit({
+        provider,
+        label: item.windowLabel ? `${item.label} · ${item.windowLabel}` : item.label,
+        remaining: Number(item.point?.remainingPercent),
+        point: item.point,
+      });
     }), ...apiLimit);
   }
-}
-
-function openCodeMoneyLimit() {
-  const account = openCodeProviders?.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider));
-  const budget = account?.monthlyBudget;
-  const cycle = account?.budgetCycle;
-  if (!account) return [];
-  const balance = cycle?.balance;
-  const percent = value => {
-    if (!Number.isFinite(value)) return "";
-    if (value > 0 && value < 0.000001) return " (< 0,000001%)";
-    if (value !== 100 && Math.abs(100 - value) < 0.0000005) return " (≈ 100%)";
-    return ` (${value.toLocaleString("ru-RU", { maximumFractionDigits: 6 })}%)`;
-  };
-  const reset = cycle?.to ? `${openCodeUtcFormat.format(cycle.to)} UTC · ${formatResetCountdown({ resetsAt: new Date(cycle.to).toISOString() })}` : "";
-  return [el("span", { class: "current-limit", "data-current-limit-provider": "opencode" }, [
-    el("span", { class: "current-limit-copy" }, [
-      el("strong", { class: "current-limit-name", text: "OpenCode → OpenAI" }),
-      el("span", { text: budget ? `Ориентир Hub: ${openCodeUsd(budget.cents / 100)} (100%)` : "Укажи месячный ориентир в настройках подключения." }),
-      cycle ? el("span", { class: "current-limit-reset", text: `Сброс ${reset}` }) : null,
-      cycle ? el("span", { text: `Потрачено по оценке: ${openCodeUsd(balance?.spentUsd)}${percent(balance?.spentPercent)}` }) : null,
-      cycle ? el("span", { text: balance?.remainingUsd < 0
-        ? `Перерасход по оценке: ${openCodeUsd(-balance.remainingUsd)}${percent(-balance.remainingPercent)}`
-        : `Осталось по оценке: ${openCodeUsd(balance?.remainingUsd)}${percent(balance?.remainingPercent)}${balance?.exhausted ? " · ориентир исчерпан" : ""}` }) : null,
-      cycle ? el("small", { class: "current-limit-reset", text: openCodeUsageCoverage(cycle.usage) }) : null,
-    ]),
-  ])];
 }
 
 function updateOpenCodeUsageScopes() {
