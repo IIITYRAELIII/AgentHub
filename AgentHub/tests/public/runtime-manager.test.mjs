@@ -435,6 +435,51 @@ test("actual prepared update preserves old sync address, explicit settings and r
   });
 });
 
+test("source installer publishes migrated settings before runtime selection and rolls them back on refusal", async t => {
+  const { sourceRoot, runtimeRoot } = await fixture();
+  t.after(() => rm(path.dirname(runtimeRoot), { recursive: true, force: true }));
+  await deployRuntime({ sourceRoot, runtimeRoot, releaseId: "source-old" });
+  const prepared = await prepareRuntime({ sourceRoot, runtimeRoot, releaseId: "source-new" });
+  const pointer = path.join(runtimeRoot, "current.json");
+  const configFile = path.join(runtimeRoot, "config.json");
+  const previous = '{ "dataDir":"data", "ttsSpeaker":"custom" }\r\n';
+  const originalPointer = await readFile(pointer);
+  await writeFile(configFile, previous);
+  await mkdir(path.join(runtimeRoot, "data"), { recursive: true });
+  const enrolled = "https://enrolled-source.example.invalid";
+  await writeFile(path.join(runtimeRoot, "data", "usage-sync-remote.json"),
+    JSON.stringify({ deviceId: "existing", serverUrl: enrolled }));
+  const sourceConfiguration = {
+    config: { dataDir: "data", ttsSpeaker: "custom", ttsEnabled: false },
+    previousSha256: createHash("sha256").update(previous).digest("hex"),
+    secretFile: "absent-parent/required.secret",
+  };
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, ...prepared, sourceConfiguration }), { code: "ENOENT" });
+  assert.deepEqual(await readFile(pointer), originalPointer);
+  assert.equal(await readFile(configFile, "utf8"), previous);
+  sourceConfiguration.secretFile = "required.secret";
+  const secret = path.join(runtimeRoot, sourceConfiguration.secretFile);
+  const checkBeforePointer = async () => {
+    assert.deepEqual(await readFile(pointer), originalPointer);
+    assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")),
+      { ...sourceConfiguration.config, usageSyncServerUrl: enrolled });
+    assert.match(await readFile(secret, "utf8"), /^[A-Za-z0-9_-]+\n$/u);
+  };
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, ...prepared, sourceConfiguration,
+    async beforePointerCommit() {
+      await checkBeforePointer();
+      throw new Error("synthetic pointer refusal");
+    },
+  }), /synthetic pointer refusal/u);
+  assert.deepEqual(await readFile(pointer), originalPointer);
+  assert.equal(await readFile(configFile, "utf8"), previous);
+  await assert.rejects(stat(secret), { code: "ENOENT" });
+  await installPreparedRuntime({ runtimeRoot, ...prepared, sourceConfiguration, beforePointerCommit: checkBeforePointer });
+  assert.equal(JSON.parse(await readFile(pointer, "utf8")).current, prepared.releaseId);
+  assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")),
+    { ...sourceConfiguration.config, usageSyncServerUrl: enrolled });
+});
+
 test("actual fresh install has no private sync default; changed old source refuses cutover", async t => {
   const { sourceRoot, runtimeRoot } = await fixture();
   t.after(() => rm(path.dirname(runtimeRoot), { recursive: true, force: true }));

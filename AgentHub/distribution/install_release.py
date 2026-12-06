@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1001,6 +1002,63 @@ def process_security(handle):
         k.CloseHandle(token)
 
 
+@contextmanager
+def process_privilege_token(handle, access):
+    c, w, k = native_api()
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+    adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
+    adv.AdjustTokenPrivileges.argtypes = [w.HANDLE, w.BOOL, c.c_void_p, w.DWORD, c.c_void_p, c.c_void_p]
+    token = w.HANDLE()
+    if not adv.OpenProcessToken(handle, access, c.byref(token)):
+        raise c.WinError(c.get_last_error())
+    try:
+        yield c, w, adv, token
+    finally:
+        k.CloseHandle(token)
+
+
+def enabled_token_privileges(c, w, adv, token):
+    size = w.DWORD()
+    adv.GetTokenInformation(token, 3, None, 0, c.byref(size))  # TokenPrivileges
+    if not 4 <= size.value <= 64 * 1024:
+        raise RuntimeError("Installer token privilege size is invalid")
+    data = c.create_string_buffer(size.value)
+    if not adv.GetTokenInformation(token, 3, data, size, c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    count, = struct.unpack_from("<I", data)
+    if 4 + count * 12 != size.value:
+        raise RuntimeError("Installer token privileges are malformed")
+    return {(low, high) for low, high, attributes in struct.iter_unpack("<IiI", data.raw[4:size.value])
+            if attributes & 2}  # SE_PRIVILEGE_ENABLED
+
+
+def process_enabled_privileges(handle):
+    with process_privilege_token(handle, 8) as token:
+        return enabled_token_privileges(*token)
+
+
+def match_suspended_worker_privileges(caller, worker):
+    # WMI can enable rights that are disabled in the requesting desktop token.
+    # Remove that difference before any worker code or child Host can run.
+    expected = process_enabled_privileges(caller)
+    actual = process_enabled_privileges(worker)
+    if not expected.issubset(actual):
+        raise RuntimeError("Installer worker is missing an enabled initiator privilege")
+    extra = actual - expected
+    if not extra:
+        return
+    state = struct.pack("<I", len(extra)) + b"".join(struct.pack("<IiI", low, high, 0) for low, high in sorted(extra))
+    with process_privilege_token(worker, 0x28) as (c, w, adv, token):
+        c.set_last_error(0)
+        if not adv.AdjustTokenPrivileges(token, False, c.create_string_buffer(state), 0, None, None):
+            raise c.WinError(c.get_last_error())
+        if c.get_last_error():
+            raise c.WinError(c.get_last_error())
+        if enabled_token_privileges(c, w, adv, token) != expected:
+            raise RuntimeError("Installer worker privileges differ from initiator after restriction")
+
+
 def suspended_worker_thread(pid):
     """The never-resumed process must have exactly one native owned thread."""
     c, w, k = native_api()
@@ -1187,6 +1245,7 @@ try {$b=[Text.UTF8Encoding]::new($false).GetBytes($v);$f.Write($b,0,$b.Length);$
         security = process_security(process)
         if security != process_security(k.GetCurrentProcess()):
             raise RuntimeError("Installer worker security context differs from initiator")
+        match_suspended_worker_privileges(k.GetCurrentProcess(), process)
         checks["stage"] = "worker-job-check"
         checks["workerOutsideAllJobs"] = outside_jobs(process)
         scope = {}

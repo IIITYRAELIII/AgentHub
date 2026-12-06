@@ -1270,10 +1270,26 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
     def test_worker_is_outside_all_jobs_without_inheriting_hub_environment(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "native.json"
-            code = "import pathlib,json,os; pathlib.Path(" + repr(str(output)) + ").write_text(json.dumps({'pid':os.getpid(),'hub':[k for k in os.environ if k.startswith('AGENT_HUB_')]}))"
+            probe = """import json, runpy, sys
+api = runpy.run_path(sys.argv[1])
+_, _, kernel = api["native_api"]()
+print(json.dumps(sorted(api["process_enabled_privileges"](kernel.GetCurrentProcess()))))
+"""
+            code = """import json, os, pathlib, runpy, subprocess, sys
+source, output, probe = sys.argv[1:]
+api = runpy.run_path(source)
+_, _, kernel = api["native_api"]()
+child = subprocess.check_output([sys.executable, "-c", probe, source], text=True)
+pathlib.Path(output).write_text(json.dumps({
+    "hub": [key for key in os.environ if key.startswith("AGENT_HUB_")],
+    "privileges": sorted(api["process_enabled_privileges"](kernel.GetCurrentProcess())),
+    "childPrivileges": json.loads(child),
+}))
+"""
             with patch.dict(os.environ, {"AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON": "untrusted.exe"}):
                 environment = installer.clean_installer_environment()
-            proof = installer.independent_worker([sys.executable, "-c", code], Path(temp), environment)
+            proof = installer.independent_worker(
+                [sys.executable, "-c", code, str(SOURCE), str(output), probe], Path(temp), environment)
             c, w, k = installer.native_api()
             handle = k.OpenProcess(0x1000 | 0x100000, False, proof["pid"])
             if handle:
@@ -1281,7 +1297,11 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertTrue(installer.outside_jobs(handle))
                     self.assertEqual(k.WaitForSingleObject(handle, 10000), 0)
                 finally: k.CloseHandle(handle)
-            self.assertEqual(json.loads(output.read_text())["hub"], [])
+            result = json.loads(output.read_text())
+            expected = [list(value) for value in sorted(installer.process_enabled_privileges(k.GetCurrentProcess()))]
+            self.assertEqual(result["hub"], [])
+            self.assertEqual(result["privileges"], expected)
+            self.assertEqual(result["childPrivileges"], expected)
             self.assertTrue(proof["outsideAllJobs"])
             for action in ("package-preflight", "package-install"):
                 package_environment = installer.package_step_environment(action, environment)

@@ -254,17 +254,25 @@ class SecureInstallationTests(unittest.TestCase):
                 if existing:
                     config.write_bytes(saved)
                 failure = subprocess.CalledProcessError(1, ["node", "runtime-manager.mjs", "deploy"])
+
+                def refuse_deploy(arguments, **_options):
+                    staged = json.loads(Path(arguments[-1]).read_text(encoding="utf-8"))
+                    self.assertEqual(staged["config"]["ttsSpeaker"], "custom" if existing else "xenia")
+                    raise failure
+
                 with (
                     mock.patch.object(sys, "argv", ["install.py", "--disable-component", "telegram"]),
                     mock.patch.object(install, "require_embedded_sqlite"),
                     mock.patch.object(install, "runtime_root", return_value=root),
                     mock.patch.object(install, "secure_runtime_root"),
-                    mock.patch.object(install.subprocess, "run", side_effect=failure) as deploy,
+                    mock.patch.object(install.subprocess, "run", side_effect=refuse_deploy) as deploy,
                     self.assertRaises(subprocess.CalledProcessError),
                 ):
                     install.main()
                 deploy.assert_called_once()
-                self.assertEqual(["deploy", "--defer-config"], deploy.call_args.args[0][-2:])
+                invocation = deploy.call_args.args[0]
+                self.assertEqual(["deploy", "--source-configuration"], invocation[-3:-1])
+                self.assertFalse(Path(invocation[-1]).exists())
                 if existing:
                     self.assertEqual(saved, config.read_bytes())
                 else:
