@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as flushTurn, setTimeout as delay } from "node:timers/promises";
 
 import { CodexPlaywrightSessions, windowsDefaultChannel } from "../../../src/providers/codex/codex-playwright-sessions.mjs";
 
@@ -136,7 +136,7 @@ test("explicit closed Chrome uses isolated Chrome even when Edge is open and is 
 const missingExtension = () => fail("Playwright Extension not found in the selected profile");
 const extensionStore = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
 
-test("missing extension opens the preferred browser's store once and retries that browser with consent", async t => {
+test("missing extension opens the preferred browser's store and retries that browser with consent", async t => {
   const opened = [];
   const open = ["chrome", "msedge"];
   const approval = Promise.withResolvers();
@@ -155,10 +155,7 @@ test("missing extension opens the preferred browser's store once and retries tha
   assert.match(required.installation.message, /tell the agent when it's ready/);
   assert.match((await sessions.call(a, list)).content[0].text, /chromewebstore/);
   assert.equal(clients[0].closed, 1);
-  await sessions.manage(b, { action: "connect" });
-  await state(b, "extension_required");
   assert.deepEqual(opened, [["msedge", extensionStore]]);
-  assert.equal(clients.length, 2);
 
   installed = true;
   configured = "chrome";
@@ -170,8 +167,55 @@ test("missing extension opens the preferred browser's store once and retries tha
   assert.equal(ready.browser, "msedge");
   assert.equal(ready.route, "extension");
   assert.equal(ready.installation, undefined);
-  assert.equal(clients.length, 3);
+  assert.equal(clients.length, 2);
   assert.ok(clients.every(client => client.args.includes("--extension")));
+});
+
+test("concurrent onboarding shares a pending store launch and later onboarding starts a fresh one", async t => {
+  const opened = [];
+  const firstLaunch = Promise.withResolvers();
+  const launchStarted = Promise.withResolvers();
+  const laterProbe = Promise.withResolvers();
+  const { sessions, state } = await fixture(t, {
+    openStore: (browser, url) => {
+      opened.push([browser, url]);
+      if (opened.length !== 1) return opened.length === 2;
+      launchStarted.resolve();
+      return firstLaunch.promise;
+    },
+    probe: () => {
+      if (opened.length) laterProbe.resolve();
+      return missingExtension();
+    },
+  });
+  try {
+    await sessions.manage(a, { action: "connect" });
+    await Promise.race([launchStarted.promise, state(a, "extension_required")]);
+    await sessions.manage(b, { action: "connect" });
+    await Promise.race([laterProbe.promise, state(b, "extension_required")]);
+    await flushTurn();
+    assert.equal((await sessions.manage(b, { action: "status" })).state, "connecting");
+    assert.deepEqual(opened, [["chrome", extensionStore]]);
+  } finally {
+    firstLaunch.resolve(true);
+  }
+  for (const caller of [a, b]) {
+    assert.equal((await state(caller, "extension_required")).installation.launchRequested, true);
+  }
+
+  const c = { ...a, streamId: "stream-c" };
+  await sessions.manage(c, { action: "connect" });
+  assert.equal((await state(c, "extension_required")).installation.launchRequested, true);
+  assert.equal(opened.length, 2);
+
+  await sessions.stop();
+  await sessions.resume();
+  const d = { ...a, streamId: "stream-d" };
+  await sessions.manage(d, { action: "connect" });
+  const required = await state(d, "extension_required");
+  assert.equal(required.installation.launchRequested, false);
+  assert.equal(required.installation.url, extensionStore);
+  assert.deepEqual(opened, Array.from({ length: 3 }, () => ["chrome", extensionStore]));
 });
 
 test("store launch failure returns the link and explicit separate works during onboarding", async t => {

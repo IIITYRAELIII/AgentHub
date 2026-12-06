@@ -155,7 +155,7 @@ function assertCaller(context) {
 
 export class CodexPlaywrightSessions {
   #sessions = new Map();
-  #installationPages = new Map();
+  #pendingStoreLaunches = new Map();
   #stop = null;
   #accepting = true;
 
@@ -266,13 +266,15 @@ export class CodexPlaywrightSessions {
     const { browser, controller: { signal } } = session;
     await closeClient(session);
     signal.throwIfAborted();
-    let launch = this.#installationPages.get(browser);
+    let launch = this.#pendingStoreLaunches.get(browser);
     if (!launch) {
-      launch = Promise.resolve().then(() => this.openStore(browser, extensionStoreUrl, signal)).catch(() => false);
-      this.#installationPages.set(browser, launch);
+      launch = Promise.resolve()
+        .then(() => this.openStore(browser, extensionStoreUrl, signal))
+        .catch(() => false)
+        .finally(() => this.#pendingStoreLaunches.delete(browser));
+      this.#pendingStoreLaunches.set(browser, launch);
     }
     const launchRequested = await launch;
-    if (!launchRequested && this.#installationPages.get(browser) === launch) this.#installationPages.delete(browser);
     signal.throwIfAborted();
     session.installation = { url: extensionStoreUrl, launchRequested, message: extensionInstallMessage };
     session.state = "extension_required";
@@ -305,7 +307,6 @@ export class CodexPlaywrightSessions {
       });
       signal.throwIfAborted();
       if (result.isError !== true) {
-        if (route === "extension") this.#installationPages.delete(browser);
         session.tools = tools.filter(tool => tabTools.has(tool.name));
         session.state = "ready";
         return;
