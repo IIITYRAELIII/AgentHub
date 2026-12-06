@@ -33,6 +33,19 @@ function streamMaintenanceKeys(target) {
 export class StreamMaintenanceRegistry {
   #entries = new Map();
   #aliases = new Map();
+  #installerAdmissionClosed;
+
+  constructor({ installerAdmissionClosed = null } = {}) {
+    this.#installerAdmissionClosed = installerAdmissionClosed;
+  }
+
+  get installerAdmissionProtected() {
+    return typeof this.#installerAdmissionClosed === "function";
+  }
+
+  installerAdmissionClosed() {
+    return this.#installerAdmissionClosed?.() === true;
+  }
 
   #entryKey(targetOrEntry) {
     const explicitKey = String(targetOrEntry?.key ?? "").trim();
@@ -49,6 +62,7 @@ export class StreamMaintenanceRegistry {
   }
 
   begin(target, reason = "context-maintenance") {
+    if (this.installerAdmissionClosed()) return null;
     const aliases = streamMaintenanceKeys(target);
     if (aliases.some((alias) => this.#aliases.has(alias))) return null;
     const key = streamMaintenanceKey(target);

@@ -176,7 +176,10 @@ export async function createProviderApplicationComposition({
     refreshTaskDiff: api.refreshTaskDiff,
     runTaskTitle,
   });
+  const maintenanceOperations = new MaintenanceOperationStore({ dataDir: config.dataDir });
   const runtimeData = await createRuntimeDataComposition({
+    installerAdmissionClosed: () => hostState.stopping || installerAdmissionClosed(
+      installerCutoverOperation(maintenanceOperations, config.dataDir), agentHubRuntimeHealth.snapshot().ready),
     config,
     measureStartup,
     startStartupSpan,
@@ -186,7 +189,6 @@ export async function createProviderApplicationComposition({
     findProject,
     canonicalizeProjectRoots,
   });
-  const maintenanceOperations = new MaintenanceOperationStore({ dataDir: config.dataDir });
   const storageRetention = createStorageRetentionComposition({ config, store: maintenanceOperations,
     taskBoard: infrastructure.taskBoard, taskGitWorkspaces: infrastructure.taskGitWorkspaces,
     releaseGitWorkspaces: infrastructure.releaseGitWorkspaces,

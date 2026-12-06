@@ -335,6 +335,13 @@ reuse. Read back the new Ready state or the verified previous runtime.
 When WMI reports a stable image name for a surviving independent panel, check
 the displaced live image and panel entry against the exact installed release.
 Exercise both path reports and a replacement image with the wrong digest.
+For historical upgrades, check authenticated fenced wait with held work and
+durable queued input. Exercise manual compaction and rotation arriving after
+the closed-idle snapshot and before native stop. A counter sampled at the
+stopping revision cannot prove safety if a new reservation bypasses that
+fence. Reject historical runtimes that cannot prove it before admission.
+After proven retirement, keep the stopped-writer check if another Host starts;
+recovery cannot adopt that process as a stop target.
 
 ### R25. Immutable receipt rules are reused for mutable diagnostics
 Keep receipts immutable. Use the intended streaming reader for large pinned

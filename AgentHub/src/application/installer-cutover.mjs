@@ -115,11 +115,14 @@ export async function settlePreApplyInstallerRecovery({ store, dataDir, runtimeR
   }, { requestId: original.operationId, prepare: () => lease.assertOwned() }));
 }
 
-export function installerCutoverSnapshot({ operation, runs, pendingAdmission, maintenanceCount = 0, runtimeReady = false }) {
+export function installerCutoverSnapshot({
+  operation, runs, pendingAdmission, maintenanceCount = 0, maintenanceAdmissionProtected = false, runtimeReady = false,
+}) {
   const active = runs.filter(taskRunIsActive);
   return {
     protocol: 1,
     waitAdmissionProtocol: 2,
+    ...(maintenanceAdmissionProtected ? { maintenanceAdmissionProtocol: 1 } : {}),
     operationId: operation?.operationId ?? null,
     revision: operation?.revision ?? null,
     mode: operation?.metadata?.autonomousInstaller?.mode ?? null,
@@ -149,7 +152,9 @@ export function claimInstallerWaitCutover({ store, dataDir, observe, isStopping 
     if (!health.live || !health.ready || isStopping() || !sameProcess
       || !operationId || operation?.operationId !== operationId || operation.status !== "running"
       || state.operationId !== operationId || state.revision !== operation.revision
-      || operation.metadata.autonomousInstaller.waitAdmissionProtocol !== 2
+      || binding.waitAdmissionProtocol !== 2
+      || (binding.maintenanceAdmissionProtocol !== undefined
+        && (binding.maintenanceAdmissionProtocol !== 1 || state.maintenanceAdmissionProtocol !== 1))
       || operation.metadata.autonomousInstaller.mode !== "wait") {
       throw new Error("Waiting installation identity or runtime changed");
     }
