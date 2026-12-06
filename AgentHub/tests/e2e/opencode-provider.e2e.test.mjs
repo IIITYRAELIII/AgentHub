@@ -722,6 +722,11 @@ async function openCodeBrowserFixture(executable, v2, t) {
   };
   const firstDelta = Promise.withResolvers();
   const held = Promise.withResolvers();
+  const queuePredecessor = "opencode-v2-queue-predecessor";
+  const queueCommand = "opencode-v2-queue-successor";
+  const releaseModel = Promise.withResolvers();
+  const releaseNextModel = Promise.withResolvers();
+  const modelRequestedAt = new Map();
   const upstream = createServer((req, res) => {
     void (async () => {
       if (req.method === "GET" && (req.url === "/api.json"
@@ -789,6 +794,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
       assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
       const id = ++requests;
+      if (v2) modelRequestedAt.set(id, Date.now());
       openAIWire.set(id, observeWire(input, [input.instructions,
         ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
       if (id === 6) {
@@ -815,6 +821,8 @@ async function openCodeBrowserFixture(executable, v2, t) {
       if (id === 2) assert.match(JSON.stringify(input.input), /desktop first prompt/u);
       if (id === 1) return textResponse(res, id, "desktop first answer", firstDelta.promise);
       if (id === 2) return textResponse(res, id, "desktop second answer");
+      if (v2 && id === 3) return textResponse(res, id, "queue predecessor answer", releaseModel.promise);
+      if (v2 && id === 4) return textResponse(res, id, "queue successor answer", releaseNextModel.promise);
       if (id === 3) {
         startResponse(res, id);
         held.resolve();
@@ -856,15 +864,37 @@ async function openCodeBrowserFixture(executable, v2, t) {
       diagnostics: { sentry: { enabled: false, dsn: "" } },
     }));
     const steerProof = path.join(root, "steer-inbox-proof");
+    const idleProof = path.join(root, "queue-idle-proof.json");
+    const releaseProjection = path.join(root, "release-queue-projection");
+    const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
+    const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
     const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
     const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
       import { mock } from "node:test";
-      import { writeFile } from "node:fs/promises";
+      import { appendFile, stat, writeFile } from "node:fs/promises";
+      import { setTimeout as delay } from "node:timers/promises";
       const module = await import(${JSON.stringify(vendor)});
+      const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
+      let nativeConnection;
+      let directory;
+      const deliverOutbox = TurnEndDeliveryService.prototype.deliverOutbox;
+      mock.method(TurnEndDeliveryService.prototype, "deliverOutbox", async function (item, options) {
+        if (item?.payload?.history?.clientUserMessageId === ${JSON.stringify(queuePredecessor)}) {
+          const native = await nativeConnection.request("/api/session/active", { directory });
+          await writeFile(${JSON.stringify(idleProof)}, JSON.stringify({
+            observedAtMs: Date.now(), state: native.data?.[item.threadId]?.type ?? "idle",
+          }));
+          const deadline = Date.now() + 7000;
+          while (Date.now() < deadline && !await stat(${JSON.stringify(releaseProjection)}).catch(() => null)) {
+            await delay(25);
+          }
+        }
+        return deliverOutbox.call(this, item, options);
+      });
       mock.module(${JSON.stringify(vendor)}, { exports: {
         ...module,
         OpenCodeServer: class extends module.OpenCodeServer {
@@ -875,10 +905,18 @@ async function openCodeBrowserFixture(executable, v2, t) {
           async connect() {
             const connection = await super.connect();
             if (!connection.v2 || connection.recordsFixtureSteer) return connection;
+            nativeConnection = connection;
             connection.recordsFixtureSteer = true;
             const request = connection.request;
             connection.request = async (endpoint, options) => {
+              const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
+              const queuePrompt = ordinaryPrompt && options.body?.text === ${JSON.stringify(queueCommand)};
+              const recordQueuePrompt = (phase, id) => appendFile(${JSON.stringify(queueAdmissionProof)},
+                JSON.stringify({ phase, id, at: Date.now() }) + ${JSON.stringify("\n")});
+              if (queuePrompt) await recordQueuePrompt("request", options.body.id);
               const value = await request(endpoint, options);
+              if (ordinaryPrompt) directory = options.directory;
+              if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
               if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
                 await writeFile(${JSON.stringify(steerProof)}, String(value?.data?.id ?? ""));
               }
@@ -1045,6 +1083,70 @@ async function openCodeBrowserFixture(executable, v2, t) {
       assertRules(openAIWire.get(1), originalRule, "desktop first prompt");
       assert.equal(requests, 2);
       assert.ok(turn.turnId);
+      const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      try {
+        assert.equal((await control("send-message", { ...ref, clientUserMessageId: queuePredecessor,
+          text: queuePredecessor })).accepted, true);
+        await waitFor(() => requests === 3, "held predecessor model request");
+        const queued = await control("send-message", { ...ref, clientUserMessageId: queueCommand,
+          text: queueCommand, followUpMode: "queue" });
+        assert.equal(queued.queued, true);
+        assert.equal(queued.clientUserMessageId, queueCommand);
+        const spans = () => trace.prepare("SELECT stage, outcome, observed_at_ms AS at, metadata_json AS metadata"
+          + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence").all(queueCommand);
+        const intake = await waitFor(() => spans().find(row => row.stage === "durable-intake-commit"
+          && row.outcome === "succeeded"), "durable queued intake");
+        await waitFor(() => spans().some(row => row.stage === "deferred-eligibility"
+          && JSON.parse(row.metadata).waitReason === "task-running"), "queue observes actual busy predecessor");
+        assert.equal(requests, 3);
+        releaseModel.resolve();
+        const idle = await waitFor(async () => JSON.parse(await readFile(idleProof, "utf8")), "native idle after terminal");
+        assert.equal(idle.state, "idle");
+        const projectionRelease = delay(1800).then(async () => {
+          const at = Date.now();
+          await writeFile(releaseProjection, "");
+          return at;
+        });
+        await waitFor(() => requests === 4, "queued successor model request", 12_000);
+        const firstEventAt = await waitFor(async () => {
+          const run = (await activeTask())?.run;
+          if (run?.clientUserMessageId === queueCommand && run?.providerStart?.firstEventAt) {
+            return Date.parse(run.providerStart.firstEventAt);
+          }
+        }, "queued successor first progress projection");
+        releaseNextModel.resolve();
+        await page.getByText("queue successor answer", { exact: true }).first().waitFor({ state: "attached" });
+        const projectedAt = Date.now();
+        const nativeReceipts = (await readFile(queueAdmissionProof, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        assert.deepEqual(nativeReceipts.map(row => row.phase), ["request", "accepted"]);
+        const [promptRequest, promptReceipt] = nativeReceipts;
+        assert.ok(promptReceipt.id);
+        assert.equal(promptRequest.id, promptReceipt.id);
+        const projectionReleaseAt = await projectionRelease;
+        const dispatchWhileProjectionHeld = modelRequestedAt.get(4) < projectionReleaseAt;
+        const projected = await control("task-history", { ...ref, limit: 10 });
+        assert.equal(projected.items.filter(item => item.completed && item.messages.some(message =>
+          message.role === "agent" && message.text === "queue successor answer")).length, 1);
+        assert.equal(requests, 4);
+        assert.equal(projected.items.some(item => item.id === promptReceipt.id && item.completed), true);
+        const offsets = spans().flatMap(({ stage, outcome, at, metadata }) => {
+          const { waitReason, delayMs, state } = JSON.parse(metadata);
+          if (!["deferred-wake", "deferred-eligibility", "deferred-dispatch-persist", "admission",
+            "opencode-native-activity", "opencode-message", "terminal-projection-readback"].includes(stage)) return [];
+          return [{ stage, outcome, offsetMs: at - intake.at, waitReason, delayMs, state }];
+        });
+        t.diagnostic(JSON.stringify({ commandId: queueCommand, nativeIdleMs: idle.observedAtMs - intake.at,
+          projectionReleaseMs: projectionReleaseAt - intake.at, modelRequestMs: modelRequestedAt.get(4) - intake.at,
+          providerAcceptedMs: promptReceipt.at - intake.at, firstProgressMs: firstEventAt - intake.at,
+          visibleFinalMs: projectedAt - intake.at,
+          dispatchWhileProjectionHeld, successorRequests: requests - 3, offsets }));
+        assert.equal(dispatchWhileProjectionHeld, true, "terminal projection must not retain an already idle provider");
+      } finally {
+        releaseModel.resolve();
+        releaseNextModel.resolve();
+        await writeFile(releaseProjection, "");
+        trace.close();
+      }
       assert.deepEqual(errors, []);
       return;
     }

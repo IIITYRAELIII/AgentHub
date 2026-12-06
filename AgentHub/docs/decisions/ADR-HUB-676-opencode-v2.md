@@ -31,7 +31,11 @@ uses local persistence after a credential change retires its connection.
 A reopened adapter
 provides evidence only for an addressed command.
 Invalid attachments leave the same input pending with the known reason.
-Ordinary queued delivery retains its current semantics.
+The existing after-turn wake reads fresh OpenCode activity after the exact
+terminal is durable and Hub has released admission. A still-open projection
+writer does not occupy the provider slot. Native external work keeps the queue blocked;
+the existing command trace records the native activity read with the queued
+command ID.
 
 Both native Hub read tools retain the same Workspace, Stream, Thread and active
 invocation checks. The V2 plugin is release-owned and uses the existing private

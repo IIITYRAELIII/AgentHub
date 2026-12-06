@@ -168,6 +168,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   callHubRead,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
+  // The terminal writer can still be delivering its outbox after the exact
+  // durable lifecycle has given up admission. Keep its write ownership separate
+  // from availability, which still requires a fresh native activity read.
+  const admissionReleased = state => Boolean(state?.confirmedTerminal
+    && state.run.completionPrepared === true && state.run.admissionSlotReleased === true);
+  const reservesAdmission = state => state != null && !admissionReleased(state);
+  const hasAdmissionReservations = () => [...active.values()].some(reservesAdmission);
   let feed;
   let afterAbort;
   let creating = 0;
@@ -246,14 +253,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
 
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
-    const signal = afterAbort === connection && !active.size && !creating ? AbortSignal.timeout(2_000) : undefined;
+    const signal = afterAbort === connection && !hasAdmissionReservations() && !creating ? AbortSignal.timeout(2_000) : undefined;
     try {
       const value = await read(connection, signal);
       const current = await server.connect();
       return current === connection ? { connection, value }
         : { connection: current, value: await read(current) };
     } catch (error) {
-      if (!signal?.aborted || active.size || creating) throw error;
+      if (!signal?.aborted || hasAdmissionReservations() || creating) throw error;
       // The previous turn has an exact terminal. An unanswered idle read can
       // recover the private server before any provider input is dispatched.
       const replacement = await server.reconnect(connection);
@@ -484,7 +491,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let pause = 250;
     // Keep the original in-process owner after a missing response. Read only
     // this input and its terminal, with no replay and no inference from idle.
-    while (active.get(run.threadId) === state && !server.shuttingDown) {
+    while (!server.shuttingDown && (active.get(run.threadId) === state || admissionReleased(state))) {
       let terminal = state.confirmedTerminal;
       if (!terminal) {
         if (!server.ownsConnection(connection)) return;
@@ -526,7 +533,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       let nativeParts;
       let textParts;
       route = endpoint(run.threadId);
-      if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+      if (reservesAdmission(active.get(run.threadId))) throw new Error("OpenCode session already has a managed turn");
       directory = await server.assertDirectory(run.projectRoot);
       system = await resolveSystemInstructions(run);
       do {
@@ -552,7 +559,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (parts.some(part => part.type === "file" && OPEN_CODE_IMAGE_TYPES.has(part.mime)) && model.acceptsImages !== true) {
         throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
       }
-      if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+      if (reservesAdmission(active.get(run.threadId))) throw new Error("OpenCode session already has a managed turn");
     } catch (error) {
       throw unsentTurn(error);
     }
@@ -864,18 +871,26 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       }
       return { id };
     },
-    readTaskActivity: async target => {
+    readTaskActivity: async (target, { admissionTrace } = {}) => {
       if (!target?.threadId) return { state: "unknown" };
       const directory = await server.assertDirectory(target.projectRoot);
       const state = active.get(target.threadId);
-      if (state) return path.relative(directory, state.directory) === ""
-        ? { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) } : { state: "unknown" };
-      const { value } = await readBeforeDispatch(async (connection, signal) => {
+      if (state && path.relative(directory, state.directory) !== "") return { state: "unknown" };
+      if (reservesAdmission(state)) {
+        return { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) };
+      }
+      const readNative = () => readBeforeDispatch(async (connection, signal) => {
         await readSession(connection, target.threadId, directory, signal);
         const status = await connection.request(connection.v2 ? "/api/session/active" : "/session/status", { directory, signal });
-        const native = connection.v2 ? status.data : status;
-        return native?.[target.threadId] && native[target.threadId].type !== "idle" ? "active" : "inactive";
+        const native = connection.v2 ? status?.data : status;
+        if (!native || typeof native !== "object" || Array.isArray(native)) {
+          throw new Error("Invalid OpenCode session activity");
+        }
+        return native[target.threadId] && native[target.threadId].type !== "idle" ? "active" : "inactive";
       });
+      const { value } = admissionTrace
+        ? await admissionTrace("opencode-native-activity", readNative, result => ({ state: result.value }))
+        : await readNative();
       return { state: value };
     },
     readRunSnapshot: async run => {

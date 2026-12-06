@@ -306,11 +306,11 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
   const route = "/api/session/" + threadId;
   const posts = [];
   const terminal = Promise.withResolvers();
-  let original, visible = false, ended = false;
+  let original, visible = false, ended = false, external = false;
   const connection = { v2: true, lifetime: new AbortController().signal, assertHubPlugin: async () => {},
     async request(endpoint, { method, body } = {}) {
       if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
-      if (endpoint === "/api/session/active") return { data: visible && !ended ? { [threadId]: { type: "running" } } : {} };
+      if (endpoint === "/api/session/active") return { data: external || (visible && !ended) ? { [threadId]: { type: "running" } } : {} };
       if (endpoint === route + "/inbox") return { data: [] };
       if (/\/(?:instructions\/entries\/agent-hub|model|agent)$/u.test(endpoint)) return {};
       if (endpoint.endsWith("/wait")) return terminal.promise;
@@ -342,11 +342,12 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
     target, posts, completed, server,
     makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
       complete: async (_run, outcome) => {
-        await beforeComplete?.(outcome);
+        await beforeComplete?.(outcome, _run);
         completed.push(outcome);
       },
     }),
     publishTerminal() { visible = true; ended = true; terminal.resolve(); },
+    setExternalActivity(value) { external = value; },
   };
 }
 
@@ -485,4 +486,71 @@ test("replacing OpenCode credentials does not strand a confirmed V2 terminal", a
   assert.equal(attempts, 2);
   assert.equal(fixture.completed.length, 1);
   assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});
+
+test("a released OpenCode slot reads external activity while its exact terminal writer finishes", {
+  timeout: 5000,
+}, async t => {
+  const fixture = v2DeliveryFixture();
+  const old = { ...run("original-completing", fixture.target.threadId), ...fixture.target };
+  const next = { ...run("successor", fixture.target.threadId), ...fixture.target };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), retried = Promise.withResolvers();
+  const enteredNext = Promise.withResolvers(), releaseNext = Promise.withResolvers();
+  let attempts = 0;
+  let previousOutcome;
+  const provider = fixture.makeProvider({
+    beforeComplete: async (outcome, owner) => {
+      if (owner === next) {
+        enteredNext.resolve();
+        await releaseNext.promise;
+      } else if (++attempts === 1) {
+        assert.equal(owner, old);
+        previousOutcome = outcome;
+        entered.resolve();
+        await release.promise;
+        throw Object.assign(new Error("Busy after admission release"), { code: "SQLITE_BUSY" });
+      } else {
+        assert.equal(owner, old);
+        assert.equal(outcome, previousOutcome);
+        retried.resolve();
+      }
+    },
+  });
+  t.after(() => { release.resolve(); releaseNext.resolve(); });
+  await provider.launchTurn(old, "Original");
+  fixture.publishTerminal();
+  await entered.promise;
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "active");
+  old.admissionSlotReleased = true;
+  await assert.rejects(provider.launchTurn(next, "Successor"), /already has a managed turn/iu);
+  assert.equal(fixture.posts.length, 1);
+
+  old.completionPrepared = true;
+  fixture.setExternalActivity(true);
+  const observed = [];
+  const activity = () => provider.readTaskActivity(fixture.target, {
+    admissionTrace: async (stage, operation, metadata) => {
+      const result = await operation();
+      observed.push({ stage, ...metadata(result) });
+      return result;
+    },
+  });
+  assert.deepEqual(await activity(), { state: "active" });
+  assert.deepEqual(observed, [{ stage: "opencode-native-activity", state: "active" }]);
+  assert.equal(fixture.posts.length, 1);
+
+  fixture.setExternalActivity(false);
+  assert.deepEqual(await activity(), { state: "inactive" });
+  await provider.launchTurn(next, "Successor");
+  await enteredNext.promise;
+  release.resolve();
+  await retried.promise;
+  await nextEventLoopTurn();
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).turnId, next.turnId);
+  releaseNext.resolve();
+  await nextEventLoopTurn();
+  assert.equal(fixture.completed.length, 2);
+  assert.equal(attempts, 2);
+  assert.deepEqual(fixture.posts.map(post => post.id), [old.turnId, next.turnId]);
 });
