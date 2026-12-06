@@ -104,9 +104,16 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       assert.equal(req.headers.authorization, "Bearer isolated-fixture");
       requests.push(input);
       const id = requests.length;
-      if (id === 1) return toolResponse(res, id, "apply_patch", {
-        patchText: "*** Begin Patch\n*** Add File: pilot.txt\n+verified\n*** End Patch",
-      });
+      if (id === 1) {
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
+        assert.ok(wireInput.includes(handoff), "the separate handoff has been retained");
+        assert.ok(wireInput.includes("first fixture prompt"));
+        assert.equal(wireInput.split(attachmentText).length, 2);
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false);
+        return toolResponse(res, id, "apply_patch", {
+          patchText: "*** Begin Patch\n*** Add File: pilot.txt\n+verified\n*** End Patch",
+        });
+      }
       if (id === 2) return toolResponse(res, id, "bash", {
         command: "git status --short", description: "Verify the fixture edit", workdir: workingDirectory,
       });
@@ -117,7 +124,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       if (id === 4) {
         assert.ok(/first fixture prompt/u.test(JSON.stringify(input.input)) || input.previous_response_id,
           "repeat request contains preceding session context or its Responses reference");
-        const wireInput = JSON.stringify(input.input);
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
         assert.equal(wireInput.split(attachmentText).length, 2, "the native model received the attached text once");
         assert.ok(wireInput.includes("read the previous turn"), "the request is present alongside the attachment");
         assert.equal(wireInput.includes(path.basename(textAttachment)), false, "no storage ID is sent to the model");
@@ -128,14 +135,6 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
         startResponse(res, id);
         held.resolve(res);
         return;
-      }
-      if (id === 7) {
-        const wireInput = JSON.stringify(input.input);
-        assert.ok(wireInput.includes(handoff), "the separate handoff has been retained");
-        assert.ok(wireInput.includes("continue with the attached file"));
-        assert.equal(wireInput.split(attachmentText).length, 2);
-        assert.equal(wireInput.includes(path.basename(textAttachment)), false);
-        return textResponse(res, id, "handoff attachment verified");
       }
       return textResponse(res, id, "next turn verified");
     })().catch(error => {
@@ -169,18 +168,23 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     assert.equal(initial.monthlySpend.usd, null);
     assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "200" })).monthlyBudget,
       { source: "manual", cents: 20_000 });
+    const previousTask = await providers.call("opencode", "createTask");
     const task = await providers.call("opencode", "createTask");
     await assert.rejects(providers.call("opencode", "launchTurn",
       createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
     /папка сессии OpenCode не совпадает/u);
-    const start = async (input, target = task) => {
-      const run = createManagedTaskRun(target);
+    const start = async (input) => {
+      const run = createManagedTaskRun(task);
       await providers.call("opencode", "launchTurn", run, input);
       assert.ok(run.providerStart.acceptedAt);
       return run;
     };
     const completion = run => waitFor(() => completions.get(run.turnId), "exact OpenCode terminal", 12_000);
-    const first = await start("first fixture prompt");
+    const firstInput = messageInputWithAttachments(
+      "first fixture prompt", [textAttachment], [attachmentDescriptor(textAttachment)],
+    );
+    const first = await start(prependStreamHandoff(firstInput, handoff));
+    assert.notEqual(first.threadId, previousTask.threadId);
     assert.equal((await completion(first)).answer, "fixture edit verified");
     const priced = await waitFor(async () => {
       const { monthlySpend } = await account();
@@ -219,17 +223,9 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     const fourth = await start("run after stop");
     assert.equal((await completion(fourth)).answer, "next turn verified");
     assert.equal(requests.length, 6);
-    const nextTask = await providers.call("opencode", "createTask");
-    const nextInput = messageInputWithAttachments(
-      "continue with the attached file", [textAttachment], [attachmentDescriptor(textAttachment)],
-    );
-    const following = await start(prependStreamHandoff(nextInput, handoff), nextTask);
-    assert.notEqual(following.threadId, first.threadId);
-    assert.equal((await completion(following)).answer, "handoff attachment verified");
-    assert.equal(requests.length, 7);
     await server.close();
     server.resume();
-    assert.equal((await account()).monthlySpend.priced, 6);
+    assert.equal((await account()).monthlySpend.priced, 5);
     assert.equal((await account()).monthlyBudget.cents, 20_525);
     const replacement = await account({ operation: "save", provider: "openai", key: "replacement-fixture" });
     assert.equal(replacement.monthlyBudget.cents, 20_525);
