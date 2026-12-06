@@ -5948,10 +5948,6 @@ function openStreamContextMenu(event, tab) {
   menu.dataset.provider = provider;
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
-  const openCode = effectiveProvider === "opencode";
-  const openCodeModel = String(selection.model || state.options.openCodeDefaultModel || "");
-  const openCodeVariantOptions = openCode && state.options.modelOptionsByProvider?.opencode?.find(option =>
-    option.value === (openCodeModel.includes("/") ? openCodeModel : `openai/${openCodeModel}`))?.reasoning;
   menu.replaceChildren(
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
@@ -12774,6 +12770,10 @@ function renderDialogSettings() {
     dialogStreamName.value = String(task?.streamName ?? task?.streamDisplayName ?? "").trim();
   }
   if (dialogStreamName) dialogStreamName.disabled = !streamId;
+  const openCode = effectiveProvider === "opencode";
+  const openCodeModel = String(selection.model || state.options.openCodeDefaultModel || "");
+  const openCodeVariantOptions = openCode && state.options.modelOptionsByProvider?.opencode?.find(option =>
+    option.value === (openCodeModel.includes("/") ? openCodeModel : `openai/${openCodeModel}`))?.reasoning;
   const optionGroups = {
     provider: task?.draftStream
       ? state.options.provider
@@ -13222,6 +13222,7 @@ function openCodeUsageCoverage(usage) {
   if (usage.observed && !usage.priced) notes.push("Недостаточно данных о расходе или цене.");
   if (usage.unassigned) notes.push(`Запросов без подтверждённой даты: ${usage.unassigned}.`);
   if (usage.legacyExcluded) notes.push(`Исторических наблюдений без точной даты или среза: ${usage.legacyExcluded}.`);
+  if (usage.scopeExcluded) notes.push(`Запросов за этот период без подтверждённой привязки к выбранному срезу: ${usage.scopeExcluded}.`);
   return notes.join(" ");
 }
 

@@ -87,6 +87,36 @@ test("limits and statistics reconcile identical exact steps without guessing the
   } finally { await spend.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("scoped usage reports only exact steps that could belong to the requested slice", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "opencode-spend-scope-"));
+  const spend = new OpenCodeAccountSpend(directory);
+  const from = Date.parse("2026-12-01T00:00:00Z");
+  const to = Date.parse("2027-01-01T00:00:00Z");
+  try {
+    const record = (id, cost, workspaceId, streamId, time = from, generation = "active") =>
+      spend.record(generation, { id: `prt_${id}`, type: "step-finish", cost,
+        tokens: { input: 20, output: 13, reasoning: 0, cache: { read: 8, write: 2 } } },
+      time, { workspaceId, streamId });
+    await record("known", 0.02, "workspace-a", "stream-a");
+    await record("unknown", 0.03, null, null);
+    await record("partial", 0.04, "workspace-a", null);
+    await record("foreign-workspace", 0.05, "workspace-b", null);
+    await record("foreign-stream", 0.06, null, "stream-b");
+    await record("out-of-period", 0.07, null, null, to);
+    await record("other-key", 0.08, null, null, from, "replaced");
+    const scope = { from, to, workspaceId: "workspace-a", streamId: "stream-a" };
+    const scoped = await spend.usage("active", scope);
+    assert.deepEqual([scoped.observed, scoped.usd, scoped.scopeExcluded], [1, 0.02, 2]);
+    const workspace = await spend.usage("active", { from, to, workspaceId: "workspace-a" });
+    assert.deepEqual([workspace.observed, workspace.usd, workspace.scopeExcluded], [2, 0.06, 2]);
+    const global = await spend.usage("active", { from, to });
+    assert.deepEqual([global.observed, global.usd, global.scopeExcluded], [5, 0.2, 0]);
+    await record("unknown", 0.03, "workspace-a", "stream-a");
+    const repaired = await spend.usage("active", scope);
+    assert.deepEqual([repaired.observed, repaired.usd, repaired.scopeExcluded], [2, 0.05, 1]);
+  } finally { await spend.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("one native step belongs to the same month after a live event, POST reply, or exact readback", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "opencode-rollover-"));
   const stepTime = Date.parse("2026-11-30T23:59:59.900Z");

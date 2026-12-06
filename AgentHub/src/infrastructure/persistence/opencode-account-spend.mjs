@@ -158,7 +158,19 @@ export class OpenCodeAccountSpend {
         WHERE credential_generation = ? AND finished_at_ms IS NULL AND utc_month >= ? AND utc_month <= ?
           AND (${filter ? "1" : "utc_month < ? OR utc_month >= ?"})
       `).get(generation, utcMonth(from), utcMonth(to - 1), ...(filter ? [] : [firstWholeMonth, afterWholeMonths]));
-      return { from, to, source: "opencode-observed", ...summary, unassigned, legacyExcluded };
+      let scopeExcluded = 0;
+      if (filters.length) {
+        const columns = [workspaceId && "workspace_id", streamId && "stream_id"].filter(Boolean);
+        const compatible = columns.map(column => `(${column} = ? OR ${column} IS NULL)`).join(" AND ");
+        const unknown = columns.map(column => `${column} IS NULL`).join(" OR ");
+        const excluded = database.prepare(`
+          SELECT COUNT(*) AS count FROM step_estimate
+          WHERE credential_generation = ? AND finished_at_ms >= ? AND finished_at_ms < ?
+            AND ${compatible} AND (${unknown})
+        `).get(generation, from, to, ...filters);
+        scopeExcluded = excluded.count;
+      }
+      return { from, to, source: "opencode-observed", ...summary, unassigned, legacyExcluded, scopeExcluded };
     }, { yieldBeforeExecute: true });
   }
 
