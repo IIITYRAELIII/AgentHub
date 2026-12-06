@@ -26,13 +26,16 @@ export async function readOpenCodeV2Turn(request, route, directory, original, si
   const options = { directory, signal };
   const messages = [];
   const cursors = new Set();
-  let cursor;
+  let cursor, originalMessage;
   for (;;) {
     const page = await request(`${route}/message${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, options);
     if (!Array.isArray(page?.data)) throw new Error("Invalid OpenCode V2 history");
     const first = page.data.findIndex(message => message.id === original && message.type === "user");
     messages.push(...(first === -1 ? page.data : page.data.slice(0, first)));
-    if (first !== -1) break;
+    if (first !== -1) {
+      originalMessage = page.data[first];
+      break;
+    }
     const next = page.cursor?.next;
     if (!next || cursors.has(next) || !page.data.length) return null;
     if (!cursor && !await readOpenCodeV2Message(request, route, directory, original, signal)) return null;
@@ -53,7 +56,7 @@ export async function readOpenCodeV2Turn(request, route, directory, original, si
       break;
     }
   }
-  return { terminal, steps, steers };
+  return { original: originalMessage, terminal, steps, steers };
 }
 
 export function openCodeV2Final(result) {

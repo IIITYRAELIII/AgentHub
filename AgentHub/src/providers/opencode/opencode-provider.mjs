@@ -457,6 +457,44 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
+  function settleTurn(state, terminal) {
+    if (state.terminalWrite) return state.terminalWrite;
+    const { run, connection } = state;
+    state.settling = true;
+    if (terminal.status === "aborted") afterAbort = connection;
+    else if (afterAbort === connection) afterAbort = null;
+    state.terminalWrite = (async () => {
+      await state.acceptance?.catch(() => {});
+      await complete(run, terminal);
+      state.uncertain = false;
+      if (active.get(run.threadId) === state) active.delete(run.threadId);
+    })();
+    return state.terminalWrite;
+  }
+
+  async function reconcileV2Terminal(state) {
+    const { connection, run } = state;
+    let pause = 250;
+    // Keep the original in-process owner after a missing response. Read only
+    // this input and its terminal, with no replay and no inference from idle.
+    while (active.get(run.threadId) === state && server.ownsConnection(connection) && !state.settling) {
+      const view = await readV2Turn(state).catch(() => null);
+      if (active.get(run.threadId) !== state || !server.ownsConnection(connection)) return;
+      if (view?.original) state.accept(view.original.time?.created);
+      const terminal = readV2Final(state, view);
+      if (terminal) return settleTurn(state, terminal);
+      await delay(pause, undefined, { signal: connection.lifetime, ref: false }).catch(() => {});
+      pause = Math.min(8_000, pause * 2);
+    }
+    await state.terminalWrite;
+  }
+
+  function recoveredV2Original(run) {
+    return run.observer !== true && taskRunIsActive(run) && !active.has(run.threadId)
+      && typeof run.clientUserMessageId === "string" && run.clientUserMessageId.length > 0
+      && run.turnId === v2MessageId("turn", run.threadId, run.clientUserMessageId);
+  }
+
   async function launchTurn(run, input) {
     let parts;
     let route;
@@ -530,10 +568,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
-        if (connection.v2) run.activeSteerAvailable = true;
+        if (connection.v2) {
+          run.activeSteerAvailable = true;
+          run.activityUnknown = false;
+        }
         markProviderTurnAccepted(run, { turnId, acceptedAt: at });
         progress(run);
-        void measure(run, "opencode-accept", () => saveState()).then(admission.resolve, admission.reject);
+        this.acceptance = measure(run, "opencode-accept", () => saveState());
+        void this.acceptance.then(admission.resolve, admission.reject);
       },
     };
     active.set(run.threadId, state);
@@ -596,6 +638,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             const v2Route = openCodeV2Route(run.threadId);
             const view = await readV2Turn(state).catch(() => null);
             terminal = readV2Final(state, view);
+            if (terminal) state.accept(view.original.time?.created);
             if (!terminal && !state.accepted) {
               const evidence = await readOpenCodeV2Message(request, v2Route, directory, turnId).catch(() => null);
               if (evidence) {
@@ -619,23 +662,18 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           } else {
             state.uncertain = true;
             run.progressStage = "Исход хода OpenCode не подтверждён.";
-            try {
-              await saveState();
-            } finally {
-              if (!state.accepted) {
-                const unknown = new Error("OpenCode turn acceptance is unconfirmed", { cause: error });
-                unknown.deliveryOutcome = "unknown";
-                admission.reject(unknown);
-              }
+            try { await saveState(); }
+            catch { warn("OpenCode uncertainty could not be saved"); }
+            if (!state.accepted) {
+              const unknown = new Error("OpenCode turn acceptance is unconfirmed", { cause: error });
+              unknown.deliveryOutcome = "unknown";
+              admission.reject(unknown);
             }
+            if (connection.v2) await reconcileV2Terminal(state);
             return;
           }
         }
-        state.settling = true;
-        if (terminal.status === "aborted") afterAbort = connection;
-        else if (afterAbort === connection) afterAbort = null;
-        await admission.promise.catch(() => {});
-        await complete(run, terminal);
+        await settleTurn(state, terminal);
       };
       void work().catch(() => {
         warn("OpenCode terminal persistence failed");
@@ -767,21 +805,35 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     steerTurn,
     findTurnByClientMessage: async (target, clientUserMessageId) => {
       const state = active.get(target.threadId);
-      if (state?.accepted && state.run.clientUserMessageId === clientUserMessageId) return { id: state.turnId };
+      if (state?.accepted && state.run.clientUserMessageId === clientUserMessageId
+        && (!state.connection.v2 || !state.uncertain)) return { id: state.turnId };
       const expected = target.steerTargetTurnId;
-      if (typeof expected === "string" && expected && typeof clientUserMessageId === "string" && clientUserMessageId) {
-        const connection = state?.connection ?? await server.connect();
-        if (!connection.v2) return null;
-        const directory = await server.assertDirectory(target.projectRoot);
-        await readSession(connection, target.threadId, directory);
+      if (typeof clientUserMessageId !== "string" || !clientUserMessageId) return null;
+      const connection = state && server.ownsConnection(state.connection) ? state.connection : await server.connect();
+      if (!connection.v2) return null;
+      const directory = await server.assertDirectory(target.projectRoot);
+      await readSession(connection, target.threadId, directory);
+      const route = openCodeV2Route(target.threadId);
+      if (typeof expected === "string" && expected) {
         const id = v2MessageId("steer", expected, clientUserMessageId);
-        const route = openCodeV2Route(target.threadId);
         const message = await readOpenCodeV2Message(connection.request, route, directory, id);
         if (message && (await readOpenCodeV2Turn(connection.request, route, directory, expected))?.steers.has(id)) {
           return { id: expected };
         }
+        return null;
       }
-      return null;
+      const id = v2MessageId("turn", target.threadId, clientUserMessageId);
+      const message = await readOpenCodeV2Message(connection.request, route, directory, id);
+      if (!message || !server.ownsConnection(connection)) return null;
+      if (state?.turnId === id && state.uncertain && active.get(target.threadId) === state) {
+        const view = await readOpenCodeV2Turn(connection.request, route, directory, id).catch(() => null);
+        if (active.get(target.threadId) === state && server.ownsConnection(connection)) {
+          state.accept(message.time?.created);
+          const terminal = state.connection === connection ? readV2Final(state, view) : openCodeV2Final(view);
+          if (terminal) await settleTurn(state, terminal);
+        }
+      }
+      return { id };
     },
     readTaskActivity: async target => {
       if (!target?.threadId) return { state: "unknown" };
@@ -797,12 +849,24 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       });
       return { state: value };
     },
-    readRunSnapshot: async () => null,
-    shouldObserveRun: () => false,
+    readRunSnapshot: async run => {
+      if (!recoveredV2Original(run)) return null;
+      const directory = await server.assertDirectory(run.projectRoot);
+      const { connection, value } = await readBeforeDispatch(async (connection, signal) => {
+        if (!connection.v2) return null;
+        await readSession(connection, run.threadId, directory, signal);
+        return readOpenCodeV2Turn(connection.request, openCodeV2Route(run.threadId), directory, run.turnId, signal);
+      });
+      if (!value?.original || !server.ownsConnection(connection)) return null;
+      const terminal = openCodeV2Final(value);
+      return terminal ? { ...terminal, turnId: run.turnId, completed: true }
+        : { turnId: run.turnId, activityUnknown: true };
+    },
+    shouldObserveRun: recoveredV2Original,
     applyObservedSnapshot: () => {},
     applyActiveSnapshot: () => {},
     completeObservedRun: async () => {},
-    completeManagedRun: complete,
+    completeManagedRun: (run, { snapshot, ...terminal }) => complete(run, snapshot ?? terminal),
     blocksRuntimeRestart: run => taskRunIsActive(run),
     stopManagedRunForShutdown: () => {},
   };

@@ -789,6 +789,15 @@ export class DeferredInputController {
         }
         return;
       }
+      if (error?.deliveryOutcome === "not-sent") {
+        const detail = safeDeferredError(error);
+        dispatchSpan?.finish({
+          outcome: "failed", queueDepth: this.queuedInputs.size,
+          metadata: { errorCode: detail.code },
+        });
+        await this.requireSteerDecision(item, error);
+        return;
+      }
       dispatchSpan?.finish({
         outcome: "unknown",
         queueDepth: this.queuedInputs.size,

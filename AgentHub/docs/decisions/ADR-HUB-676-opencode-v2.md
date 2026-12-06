@@ -23,8 +23,11 @@ the turn runs, native OpenCode can consume it at a model-step boundary. Hub
 acknowledges exact projected input inside that original turn. On a confirmed
 admission followed by idle, Hub removes that exact pending inbox item and verifies
 absence before reporting no delivery. Ambiguous transport outcomes retain the
-existing durable Hub reconciliation state. Ordinary queued delivery retains its
-current semantics.
+existing durable Hub reconciliation state. A late ordinary prompt receipt or
+terminal is read against the original V2 user ID, without issuing another
+prompt. A reopened adapter provides evidence only for an addressed command.
+Invalid attachments leave the same input pending with the known reason.
+Ordinary queued delivery retains its current semantics.
 
 Both native Hub read tools retain the same Workspace, Stream, Thread and active
 invocation checks. The V2 plugin is release-owned and uses the existing private
