@@ -130,12 +130,12 @@ Choose "Дождаться текущих ходов" (`--mode wait`) or "Зав
 picker. Background callers must pass the explicit mode; closing the picker
 does not start an update.
 
-Wait requires fenced draining on the selected live installation. A protocol 2
-runtime closes admission when its own run owner confirms idle. An original
-protocol 1 runtime closes admission on the durable waiting original. The
-installer verifies that exact gate, waits for current work, and verifies the
-closed and drained gate again at the retirement boundary. New input behind
-either closed gate stays in the durable queue.
+The standalone wait requires the selected live Hub to support both atomic wait
+admission and fenced context-maintenance admission. When its run owner
+confirms idle, it closes new admission in the original's CAS. New input
+behind the gate stays in the durable queue, and new compaction and rotation
+cannot reserve a provider operation. Historical builds that advertise only
+wait protocol 1 or 2 lack proof of the maintenance fence.
 
 An old API without the fence, unknown activity or a changed process refuses
 before stopping. For installations without fenced drain, stop Hub normally

@@ -291,11 +291,19 @@ export class StreamContextMaintenanceService {
     }
   }
 
+  #reserveManual(target, reason) {
+    const reservation = this.registry.begin(target, reason);
+    if (reservation) return reservation;
+    if (this.registry.installerAdmissionClosed?.()) {
+      throw new Error("Agent Hub обновляется. Повтори после перезапуска.");
+    }
+    throw new Error("Для этого Stream уже выполняется обслуживание контекста");
+  }
+
   async compact(target) {
     const provider = this.maintenanceProvider(target);
     if (!provider) throw new Error("Свёртка контекста недоступна для этого провайдера");
-    const reservation = this.registry.begin(target, "manual-compaction");
-    if (!reservation) throw new Error("Для этого Stream уже выполняется обслуживание контекста");
+    const reservation = this.#reserveManual(target, "manual-compaction");
     try {
       const before = this.latestContextUsage(target.threadId, target.provider);
       const beforePercent = contextUsagePercent(before);
@@ -342,8 +350,7 @@ export class StreamContextMaintenanceService {
     if (typeof provider?.rotate !== "function") {
       throw new Error("Перерождение потока недоступно для этого провайдера");
     }
-    const reservation = this.registry.begin(target, "manual-rotation");
-    if (!reservation) throw new Error("Для этого Stream уже выполняется обслуживание контекста");
+    const reservation = this.#reserveManual(target, "manual-rotation");
     let queueTarget = target;
     try {
       const active = this.workspaceCatalog.activeThread?.(target.streamId);

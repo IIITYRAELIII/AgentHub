@@ -1,34 +1,32 @@
-# ADR-HUB-674 — Verify the live legacy wait fence
+# ADR-HUB-674 — Require a drain fence for context maintenance
 
-ADR-HUB-639 qualified two predecessor builds by fingerprint. An installed
-2.1.26 used the same durable wait protocol yet was refused before admission:
-unrelated composition edits changed its fingerprint. A second historical
-case crossed from wait to force because no wait protocol was available. A
-different Host then appeared before the stopped-writer check.
+The legacy installer rejected otherwise compatible 2.1.26 and 2.1.31
+packages based on file hashes. An idle observation also has a stronger
+limitation. On exact 2.1.12 manual compaction can start after the last
+closed-idle snapshot and before the original's stop CAS. It increases
+maintenance activity without changing the original's revision. Earlier
+protocol 2 runtimes have the same manual reservation path.
 
-The installer has already verified the selected package, the previous
-installation and its manifest, and the native Host and Node identities.
-A complete unclaimed original-protocol health response from that Ready Node
-offers compatibility. A protocol number, a release version, or an idle
-snapshot does not authorize stopping. The installer creates its existing
-durable waiting original and observes that same authenticated Node closing
-admission and reporting the original's revision. Active work drains naturally;
-unknown work refuses. A CAS binds the exact closed and idle observation to the
-stopping revision. After native capture and before the first termination, the
-installer matches the same process, original, stopping revision and zero
-active, unknown and pending work again. The existing native-stop CAS still
-owns retirement. There is no separate probe request that can run provider work.
+Replace the fingerprint with an authenticated capability for the common
+context-maintenance reservation owner. The composed runtime declares
+`maintenanceAdmissionProtocol: 1` alongside atomic `waitAdmissionProtocol: 2`.
+Registry reservation checks the same durable stopping phase synchronously
+before registering work, including manual compaction, rotation and automatic
+maintenance. Already reserved work remains visible in the idle decision
+until it settles. Once the live runtime closes admission through its exact
+original's CAS, no later context reservation can reach its provider. The
+standalone worker verifies that capability before creating a wait original.
+Its native-stop checkpoint requires the protected idle proof at the exact
+stopping revision. This uses the existing runtime and installer owners.
 
-Protocol 2 keeps its runtime-owned atomic close. Unsupported or ambiguous
-predecessors refuse before stop. The original request keeps its explicit
-mode. Historical readback still reports the mode actually used by already
-retained originals. After complete retirement the installer cannot adopt a
-different started Host as a recovery stop target. The legacy protocol does
-not implement a wake RPC. Keep the existing refused/recovered original and
-let legacy admission read its normal journal and queue.
+A v1 reply or an earlier v2 reply alone cannot prove this invariant. The
+standalone wait refuses safely before admission on those installations,
+without choosing force, irrespective of version or hash. Users can finish
+work, stop Hub normally and install through the existing offline owner. The
+next wait update uses the new fence. A deliberate force request remains
+available and historical receipts retain their original semantics.
 
-This adapter relies on the documented semantics of the verified installed
-Agent Hub protocol. It does not certify third-party runtimes that imitate
-health responses. An installer or live runtime crash remains subject to that
-generation's original readback and recovery owners. Remove the protocol 1
-adapter when it no longer has supported direct update sources.
+After confirmed retirement, recovery may preserve a separately verified
+prior Ready or inspect for an absent writer. It cannot adopt an externally
+started Host as a recovery stop target. An unproved outcome stays UNKNOWN
+under its original operation ID.

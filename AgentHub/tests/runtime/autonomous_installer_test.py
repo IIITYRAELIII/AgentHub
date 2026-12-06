@@ -218,30 +218,34 @@ class AutonomousInstallerTests(unittest.TestCase):
     def test_wait_current_observes_drain_and_refuses_unknown_or_changed_owner(self):
         process=dict(pid=123,instanceId='original-instance',releaseId='old')
         def health(count=0,pending=False,**delta):
-            state=dict(protocol=1,operationId='same-update',revision=1,mode='wait',admissionClosed=True,
+            state=dict(protocol=1,waitAdmissionProtocol=2,maintenanceAdmissionProtocol=1,
+                       operationId='same-update',revision=1,mode='wait',admissionClosed=True,
                        activeCount=count,unknownCount=0,pendingAdmission=pending)
             state.update(delta)
             return dict(live=True,ready=True,process=process,installerCutover=state)
         samples=iter([health(2),health(0,True),health()]); observed=[]; waits=[]
-        result=installer.wait_for_current_turns(lambda:next(samples),'same-update',process,observed.append,waits.append)
+        no_claim=lambda: self.fail('closed admission needs no claim')
+        result=installer.wait_for_current_turns(lambda:next(samples),'same-update',process,observed.append,waits.append,claim=no_claim)
         self.assertEqual(result['activeCount'],0); self.assertEqual(len(observed),3); self.assertEqual(waits,[1,1])
         negatives=[health(unknownCount=1),health(protocol=0),health(operationId='foreign'),health(mode='force'),
-                   health(admissionClosed=False),health(activeCount=None),health(pendingAdmission=None),
+                   health(maintenanceAdmissionProtocol=True),health(maintenanceAdmissionProtocol=None),
+                   health(activeCount=None),health(pendingAdmission=None),
                    dict(health(),process=dict(process,pid=999)),dict(health(),live=False),dict(health(),ready=False)]
         for sample in negatives:
             with self.subTest(sample=sample):
                 with self.assertRaises(RuntimeError):
-                    installer.wait_for_current_turns(lambda:sample,'same-update',process,delay=lambda _:self.fail('must refuse'))
+                    installer.wait_for_current_turns(lambda:sample,'same-update',process,
+                        delay=lambda _:self.fail('must refuse'),claim=no_claim)
         with self.assertRaises(OSError):
             installer.wait_for_current_turns(lambda: (_ for _ in []).throw(OSError('endpoint unavailable')),
-                                             'same-update',process)
+                                             'same-update',process,claim=no_claim)
 
     def test_open_wait_uses_atomic_claim_and_rechecks_a_concurrent_admission(self):
         process = dict(pid=123, instanceId="original-instance", releaseId="old")
 
         def health(*, closed=False, pending=False, count=0, protocol=2):
             return dict(live=True, ready=True, process=process, installerCutover=dict(
-                protocol=1, waitAdmissionProtocol=protocol, operationId="same-update",
+                protocol=1, waitAdmissionProtocol=protocol, maintenanceAdmissionProtocol=1, operationId="same-update",
                 revision=2 if closed else 1, mode="wait", admissionClosed=closed,
                 activeCount=count, unknownCount=0, pendingAdmission=pending))
 
@@ -285,7 +289,7 @@ class AutonomousInstallerTests(unittest.TestCase):
                 installer.autonomous_main()
 
     @unittest.skipUnless(shutil.which('node'), 'Real authenticated IPC/SQLite/native old-layout fixture')
-    def test_legacy_wait_original_leaves_admission_open(self):
+    def test_unfenced_runtime_refuses_wait_before_creating_an_original(self):
         self._wait_original_authenticated_drain_then_native_stop(atomic_wait=False)
 
     @unittest.skipUnless(shutil.which('node'), 'Windows junction fixture')
@@ -305,17 +309,30 @@ class AutonomousInstallerTests(unittest.TestCase):
                                check=True,capture_output=True,creationflags=0x08000000)
             imports={name:(source/name).as_uri() for name in [
                 'src/infrastructure/process/desktop-control.mjs','src/infrastructure/persistence/maintenance-operation-store.mjs',
-                'src/application/installer-cutover.mjs','src/application/run-coordinator.mjs']}
+                'src/application/installer-cutover.mjs','src/application/run-coordinator.mjs',
+                'src/application/stream-maintenance-registry.mjs','src/application/stream-context-maintenance-service.mjs']}
             code="""import fs from 'node:fs';
 const root=process.argv[2]; const urls=JSON.parse(process.argv[3]);
+const guarded=JSON.parse(process.argv[4]);
 const {DesktopControlServer}=await import(urls['src/infrastructure/process/desktop-control.mjs']);
 const {MaintenanceOperationStore}=await import(urls['src/infrastructure/persistence/maintenance-operation-store.mjs']);
 const {claimInstallerWaitCutover,installerAdmissionClosed,installerCutoverOperation,installerCutoverSnapshot}=await import(urls['src/application/installer-cutover.mjs']);
 const {RunCoordinator}=await import(urls['src/application/run-coordinator.mjs']);
+const {StreamMaintenanceRegistry}=await import(urls['src/application/stream-maintenance-registry.mjs']);
+const {StreamContextMaintenanceService}=await import(urls['src/application/stream-context-maintenance-service.mjs']);
 const store=new MaintenanceOperationStore({dataDir:root+'/data'});
 store.create({operationId:'fixture-schema',kind:'restart',streamId:'fixture',threadId:'fixture',status:'succeeded'});
 const run={id:'actual-current',provider:'codex',threadId:'original-thread',turnId:'original-turn',status:'running'};
-let launches=0;
+let launches=0, maintenanceCalls=0, finishMaintenance;
+const registry=new StreamMaintenanceRegistry({installerAdmissionClosed:guarded ?
+ ()=>installerAdmissionClosed(installerCutoverOperation(store,root+'/data')) : null});
+const maintenance=new StreamContextMaintenanceService({registry,provider:{
+ start(){throw Error('wrong provider start');},
+ startManual:async()=>{maintenanceCalls++;return {accepted:true,compactionId:'manual'};},
+ rotate:async()=>{maintenanceCalls++;throw Error('late rotation escaped');},
+ rotateCompacted(){throw Error('late rotation escaped');},
+ compactions:{waitForSettlement:()=>new Promise(resolve=>{finishMaintenance=resolve;})},
+ },latestContextUsage:()=>null,deferredInputs:{values:()=>[]}});
 const coordinator=new RunCoordinator({taskRuns:{forTask:()=>run},providers:{call:async()=>{run.status='completed';}},
  externalActivity:async()=>({state:'inactive'}),repositoryConflict:async()=>null,
  beginRun:async()=>{launches++;throw Error('new provider execution');},rollbackAdmission:async()=>{},launchTurn:async()=>{launches++;},
@@ -323,9 +340,19 @@ const coordinator=new RunCoordinator({taskRuns:{forTask:()=>run},providers:{call
  deferInput:async()=>({id:'same-queued',item:{id:'same-queued'}})});
 const observe=()=>({live:true,ready:true,process:{pid:process.pid,instanceId:'fixture-native',releaseId:'legacy'},
  installerCutover:installerCutoverSnapshot({operation:installerCutoverOperation(store,root+'/data'),runs:[run],
- pendingAdmission:coordinator.hasPendingAdmission(()=>true)}),launches});
+ pendingAdmission:coordinator.hasPendingAdmission(()=>true),maintenanceCount:registry.activeCount(),
+ maintenanceAdmissionProtected:registry.installerAdmissionProtected}),launches,maintenanceCalls});
 const server=new DesktopControlServer({runtimeRoot:root,protectSecret:async()=>{},handler:async request=>{
- if(request.action==='fixture-complete'){await coordinator.completeManaged(run,{});return {completed:true};}
+ if(request.action==='fixture-complete'){
+   if(run.status==='running')await coordinator.completeManaged(run,{});
+   else finishMaintenance({status:'cancelled'});
+   return {completed:true};
+ }
+ if(request.action==='fixture-compact')return maintenance.compact(run);
+ if(request.action==='fixture-late-maintenance'){
+   const settled=await Promise.allSettled([maintenance.compact(run),maintenance.rotate(run)]);
+   return settled.map(result=>result.status==='rejected' ? result.reason.message : 'escaped');
+ }
  if(request.action==='fixture-input')return coordinator.submitClientInput({input:'retained input',target:run,clientUserMessageId:'same-input'});
  if(request.action==='runtime-health')return observe();
  if(request.action==='installer-wait-cutover' && request.context.source==='desktop-control')
@@ -335,7 +362,7 @@ const server=new DesktopControlServer({runtimeRoot:root,protectSecret:async()=>{
 await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
 """
             entry=root/'bot.mjs'; entry.write_text(code,encoding='utf-8')
-            child=subprocess.Popen(['node',str(alias/entry.name),str(alias),json.dumps(imports)],stdout=subprocess.PIPE,
+            child=subprocess.Popen(['node',str(alias/entry.name),str(alias),json.dumps(imports),json.dumps(atomic_wait)],stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,encoding='utf-8',creationflags=0x08000000)
             try:
                 deadline=time.monotonic()+10
@@ -355,9 +382,19 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                 observed_process=next(row for row in installer.process_snapshot() if row['ProcessId']==child.pid)
                 _,admission_root=installer.previous_runtime_roots(root,'legacy',installer.node_entrypoint(observed_process))
                 self.assertEqual(admission_root,alias)
-                binding=dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait')
-                if atomic_wait:
-                    binding.update(waitAdmissionProtocol=2,nativeStopFence=1,workerPid=os.getpid())
+                manifest=root/'releases/legacy/runtime-manifest.json'
+                manifest.parent.mkdir(parents=True)
+                installer._write_record(manifest,dict(releaseVersion='test-predecessor'))
+                previous=dict(releaseId='legacy',manifestSha256=installer.file_hash(manifest))
+                if not atomic_wait:
+                    with self.assertRaisesRegex(RuntimeError,'maintenance admission is unproved'):
+                        installer.select_wait_admission_protocol(initial,root,previous)
+                    self.assertIsNone(installer.read_update_original(root,'same-install'))
+                    self.assertIsNone(child.poll())
+                    return
+                self.assertEqual(installer.select_wait_admission_protocol(initial,root,previous),2)
+                binding=dict(runtimeRoot=str(admission_root),physicalRuntimeRoot=str(root),mode='wait',
+                    waitAdmissionProtocol=2,maintenanceAdmissionProtocol=1,nativeStopFence=1,workerPid=os.getpid())
                 original=call('create',binding)
                 self.assertEqual(original['phase'],'installer-waiting')
                 def control(action):
@@ -367,22 +404,25 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
                     self.assertEqual(result.returncode,0,result.stderr); return json.loads(result.stdout)
                 states=[]
                 close=lambda:call('wait-close',dict(process=initial['process'],oldProcesses=[{},dict(pid=child.pid)]))
-                if atomic_wait:
-                    busy=close()['installerCutover']
-                    self.assertEqual(busy['activeCount'],1)
-                    self.assertFalse(busy['admissionClosed'])
-                else:
-                    self.assertFalse(call('wait-probe')['installerCutover']['admissionClosed'])
-                    self.assertIsNone(child.poll())
-                    return
+                self.assertTrue(control('fixture-compact')['accepted'])
+                busy=close()['installerCutover']
+                self.assertEqual(busy['activeCount'],2)
+                self.assertFalse(busy['admissionClosed'])
                 settled=installer.wait_for_current_turns(lambda:call('wait-probe'),'same-install',initial['process'],
-                    record=states.append,delay=lambda _:control('fixture-complete'),claim=close if atomic_wait else None)
-                self.assertEqual([s['activeCount'] for s in states],[1,0,0] if atomic_wait else [1,0])
+                    record=states.append,delay=lambda _:control('fixture-complete'),claim=close)
+                self.assertEqual([s['activeCount'] for s in states],[2,1,0,0])
                 self.assertIsNone(child.poll())
                 self.assertEqual(call('wait-probe')['launches'],0)
-                if atomic_wait:
-                    self.assertEqual(close()['installerCutover']['revision'],settled['revision'])
-                    self.assertTrue(control('fixture-input')['queued'])
+                self.assertEqual(close()['installerCutover']['revision'],settled['revision'])
+                self.assertTrue(control('fixture-input')['queued'])
+                # This command arrives after the authenticated zero snapshot
+                # has been taken, before the actual retirement CAS.
+                blocked=control('fixture-late-maintenance')
+                self.assertEqual(blocked,["Agent Hub обновляется. Повтори после перезапуска."]*2)
+                health=call('wait-probe')
+                self.assertEqual(health['maintenanceCalls'],1)
+                self.assertEqual(health['installerCutover']['activeCount'],0)
+                self.assertEqual(health['installerCutover']['revision'],settled['revision'])
                 def observe_retirement():
                     self.assertEqual(call("native-stop-begin")["phase"], "installer-retiring")
                     self.assertTrue(call("wait-probe")["installerCutover"]["admissionClosed"])
@@ -398,7 +438,7 @@ await server.start();fs.writeFileSync(root+'/fixture-ready','ready');
         process = dict(pid=101, instanceId="old", releaseId="previous")
         def health(closed):
             return dict(live=True, ready=True, process=process, installerCutover=dict(
-                protocol=1, waitAdmissionProtocol=2, operationId="same", mode="wait",
+                protocol=1, waitAdmissionProtocol=2, maintenanceAdmissionProtocol=1, operationId="same", revision=2 if closed else 1, mode="wait",
                 admissionClosed=closed, activeCount=0, unknownCount=0, pendingAdmission=False))
         probe = Mock(side_effect=[None, health(False), health(True)])
         claim = Mock(return_value=None)
@@ -1478,19 +1518,15 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             installer.selected_runtime_job_scope(base, node_handle)
 
     @unittest.skipUnless(shutil.which("node"), "Real installer owner and maintenance SQLite")
-    def test_installer_negotiates_legacy_wait_or_force_before_native_retirement(self):
+    def test_unsupported_wait_does_not_create_original_and_explicit_force_keeps_its_cas(self):
         run = subprocess.run
         force_refusals = ("native-cas-rejected", "native-ack-lost", "refusal-store-unavailable")
-        legacy_refusals = ("legacy-cas-rejected", "legacy-ack-lost")
-        final_changes = ("pending-at-stop", "active-at-stop", "revision-at-stop", "changed-at-stop")
-        pre_admission_refusals = ("missing-counts", "malformed-health", "probe-timeout",
-                                  "calendar-without-wait", "missing-capability", "foreign-no-capability")
-        for scenario in ("drained", "renamed-build", "wrong-original", "unknown", "still-open", "stale-revision",
-                         "create-lost-ack", *pre_admission_refusals, *final_changes,
-                         *force_refusals, *legacy_refusals):
+        pre_admission_refusals = ("legacy-v1", "unfenced-v2", "invalid-capability", "missing-counts",
+                                  "malformed-health", "probe-timeout", "calendar-without-wait",
+                                  "missing-capability", "foreign-no-capability")
+        for scenario in (*pre_admission_refusals, *force_refusals):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
                 force = scenario in force_refusals
-                native_refusal = force or scenario in legacy_refusals
                 root, scratch = Path(temp)/"hub", Path(temp)/"scratch"
                 cache = installer.autonomous_cache(scratch, root, "same-original")
                 (root/"data").mkdir(parents=True)
@@ -1518,7 +1554,6 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 process = dict(pid=102, releaseId="legacy", instanceId="installed-instance")
                 processes = [dict(pid=101), dict(pid=102)]
                 calls = []
-                counts = iter((1, 0))
                 def owner(args, **options):
                     if args[1] == "-e":
                         return subprocess.CompletedProcess(args, 0, "", "")
@@ -1531,16 +1566,12 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     if action == "wait-probe":
                         state = dict(protocol=1, operationId=None, revision=None, mode=None,
                                      admissionClosed=False, activeCount=1, unknownCount=0, pendingAdmission=False)
-                        original = installer.read_update_original(root, "same-original")
-                        if original:
-                            state.update(operationId="foreign" if scenario == "wrong-original" else "same-original",
-                                         revision=original["revision"] + int(scenario == "stale-revision"),
-                                         mode="wait", admissionClosed=scenario != "still-open",
-                                         activeCount=next(counts, 0), unknownCount=int(scenario == "unknown"))
-                            if original["phase"] == "installer-stopping":
-                                if scenario == "pending-at-stop": state["pendingAdmission"] = True
-                                if scenario == "active-at-stop": state["activeCount"] = 1
-                                if scenario == "revision-at-stop": state["revision"] -= 1
+                        if scenario != "legacy-v1":
+                            state["waitAdmissionProtocol"] = 2
+                        if scenario == "missing-counts":
+                            state["maintenanceAdmissionProtocol"] = 1
+                        if scenario == "invalid-capability":
+                            state["maintenanceAdmissionProtocol"] = True
                         result = dict(live=True, ready=True, process=process, installerCutover=state)
                         if scenario == "malformed-health":
                             result = []
@@ -1556,25 +1587,15 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         result = run(args, **options)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         saved_binding = json.loads(result.stdout)["metadata"]["autonomousInstaller"]
-                        self.assertEqual(saved_binding["mode"], "force" if force else "wait")
+                        self.assertEqual(saved_binding["mode"], "force")
                         self.assertNotIn("forceReason", saved_binding)
-                        self.assertEqual(saved_binding.get("waitAdmissionProtocol"), None if force else 1)
-                        if scenario == "create-lost-ack":
-                            return subprocess.CompletedProcess(args, 1, "", "injected lost create response")
+                        self.assertNotIn("waitAdmissionProtocol", saved_binding)
                         return result
-                    elif action == "wait-complete":
-                        proof = installer._read_record(Path(args[6]))
-                        self.assertEqual(proof["oldProcesses"], processes)
-                        self.assertEqual(proof["state"]["activeCount"], 0)
-                        self.assertTrue(proof["state"]["admissionClosed"])
-                        return run(args, **options)
                     elif action == "native-stop-begin":
                         if not scenario.endswith("cas-rejected"):
                             result = run(args, **options)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             self.assertEqual(json.loads(result.stdout)["phase"], "installer-retiring")
-                            if not native_refusal:
-                                return result
                         return subprocess.CompletedProcess(args, 1, "", "injected native fence failure")
                     elif action == "force-begin-refused" and scenario == "refusal-store-unavailable":
                         return subprocess.CompletedProcess(args, 1, "", "injected refusal store failure")
@@ -1597,15 +1618,11 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     self.assertEqual(receipt["phase"], "installer-stopping")
                     scope["refusedBeforeNativeStop"] = True
                     before_effect()
-                    self.assertFalse(native_refusal or scenario in final_changes,
-                                     "Cannot cross a rejected native fence")
-                    raise installer.RetirementScopeChanged("fixture holds at the native stop boundary")
+                    self.fail("Cannot cross a rejected native fence")
 
                 def ready(*_args, **_kwargs):
                     if "native-stop-begin" in calls:
                         raise RuntimeError("The old Ready endpoint is now unavailable")
-                    if scenario == "changed-at-stop" and "wait-complete" in calls:
-                        return [dict(pid=201), dict(pid=202)], (root, root)
                     return processes, (root, root)
 
                 with ExitStack() as mocks:
@@ -1618,33 +1635,19 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
                     mocks.enter_context(patch.object(installer.time, "sleep", return_value=None))
                     stop = mocks.enter_context(patch.object(installer, "stop_selected", side_effect=retire))
-                    if native_refusal or scenario in final_changes:
-                        pattern = ("native-stop-begin exited 1" if native_refusal else
-                                   "Waiting Hub changed|Legacy wait drain changed")
-                        with self.assertRaisesRegex(RuntimeError, pattern):
+                    if force:
+                        with self.assertRaisesRegex(RuntimeError, "native-stop-begin exited 1"):
                             installer.autonomous_worker(request)
                         stop.assert_called_once()
-                        self.assertEqual(calls.count("native-stop-begin"), int(native_refusal))
-                        self.assertNotIn("unknown", calls)
-                    elif scenario in ("drained", "renamed-build"):
-                        with self.assertRaisesRegex(installer.RetirementScopeChanged, "native stop boundary"):
-                            installer.autonomous_worker(request)
-                        stop.assert_called_once()
-                        self.assertEqual(calls.count("wait-complete"), 1)
                         self.assertEqual(calls.count("native-stop-begin"), 1)
+                        self.assertNotIn("unknown", calls)
                     else:
                         with self.assertRaisesRegex(RuntimeError, {
-                            "wrong-original": "identity/admission", "unknown": "activity is unknown",
-                            "still-open": "identity/admission", "missing-counts": "cannot confirm wait-current",
-                            "calendar-without-wait": "cannot confirm wait-current",
-                            "missing-capability": "cannot confirm wait-current",
                             "malformed-health": "Invalid waiting Hub health", "probe-timeout": "health timed out",
-                            "stale-revision": "wait-complete exited", "create-lost-ack": "create exited",
                             "foreign-no-capability": "not the selected native Hub",
-                        }[scenario]):
+                        }.get(scenario, "cannot confirm wait-current")):
                             installer.autonomous_worker(request)
                         stop.assert_not_called()
-                        self.assertEqual(calls.count("wait-complete"), int(scenario == "stale-revision"))
                 self.assertNotIn("wait-close", calls)
                 self.assertEqual(calls.count("force-begin"), int(force))
                 receipt = installer.read_update_original(root, "same-original")
@@ -1688,11 +1691,6 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         {**wrong_selection, "release": "different-package"}))
                     self.assertIsNone(installer.retained_pre_admission_status(scratch,
                         {**wrong_selection, "runtimeIdentity": {}}))
-                else:
-                    self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
-                    self.assertEqual(calls.count("wait-failed"), 1)
-                    self.assertEqual((receipt["status"], receipt["phase"]), ("failed", "installer-wait-refused"))
-                    self.assertEqual(installer._read_record(cache/"result.json"), receipt)
 
     def test_scoped_stop_refusal_cannot_retire_or_replace_a_changed_host_during_recovery(self):
         for mode, atomic_wait, change_after_attempt, trace_failure in (
@@ -1744,11 +1742,11 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             "package-preflight": {},
                             "codex-preflight": dict(status="eligible"),
                             "wait-probe": dict(live=True, ready=True, installerCutover=dict(
-                                protocol=1, waitAdmissionProtocol=2 if atomic_wait else 1,
-                                operationId="same-original", mode="wait", admissionClosed=claimed or not atomic_wait,
+                                protocol=1, waitAdmissionProtocol=2 if atomic_wait else 1, maintenanceAdmissionProtocol=1 if atomic_wait else None,
+                                operationId="same-original", revision=2 if claimed else 1, mode="wait", admissionClosed=claimed or not atomic_wait,
                                 activeCount=0, unknownCount=0, pendingAdmission=False), process=process),
                             "wait-close": dict(live=True, ready=True, installerCutover=dict(
-                                protocol=1, waitAdmissionProtocol=2, operationId="same-original", mode="wait",
+                                protocol=1, waitAdmissionProtocol=2, maintenanceAdmissionProtocol=1, operationId="same-original", revision=2, mode="wait",
                                 admissionClosed=True, activeCount=0, unknownCount=0, pendingAdmission=False),
                                 process=process),
                             "force-begin": {},

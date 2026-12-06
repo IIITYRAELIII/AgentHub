@@ -1036,18 +1036,20 @@ after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
 queue on protocol 2.
 
-Legacy protocol 1 compatibility is defined by
-[ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md). The verified,
-authenticated predecessor must expose an open unclaimed gate and observe the
-new durable original with closed admission. The installer observes the same
-Ready process until active and unknown work and pending admissions have
-drained. It binds that observation to the stopping revision, then rechecks
-that the gate is still closed and drained against that exact revision at
-native-stop admission. Input behind the closed gate uses the existing durable
-queue. A joined refusal releases the same original. Unknown or absent
-capability, malformed observations and a changed owner refuse before
-retirement. Wait remains wait; a predecessor without fenced drain needs an
-explicit force request or an offline installation after the user stops Hub.
+The standalone installer also requires the authenticated predecessor to declare
+maintenance admission protocol 1. Its context-maintenance registry checks the
+same stopping original synchronously before reserving manual compaction,
+rotation or automatic maintenance. A reservation that already exists is
+counted as active until it settles. A request arriving after the runtime's
+idle claim cannot add a provider maintenance turn. The native-stop CAS
+requires that same protected idle proof at the current stopping revision.
+
+The original protocol 1 and earlier protocol 2 runtimes without this fence
+cannot prove that their idle snapshot remains valid. The standalone
+`--mode wait` refuses before admission on those runtimes. See
+[ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md).
+For the first migration, finish work, stop Hub normally and use
+`--offline`. Explicit force is available when the user accepts interruption.
 
 A proven refusal before the first maintenance admission attempt is terminal in
 the dispatch cache's declared `resultFile`. `--update-status` returns the same

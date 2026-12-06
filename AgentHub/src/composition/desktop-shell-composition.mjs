@@ -570,6 +570,7 @@ export function createDesktopShellComposition({
         runs: taskRuns.values().filter(taskRunIsActive),
         pendingAdmission: desktopRunCoordinator?.hasPendingAdmission(() => true),
         maintenanceCount: streamMaintenance.activeCount(),
+        maintenanceAdmissionProtected: streamMaintenance.installerAdmissionProtected,
       }),
       ...(includeInstallerWaitScope ? { localBranchWaitDataDir: config.dataDir } : {}),
       ...(process.env.AGENT_HUB_PACKAGE_HANDOFF_PROTOCOL === "1" && typeof desktopActions.restartPackage === "function"
