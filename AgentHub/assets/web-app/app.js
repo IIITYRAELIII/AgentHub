@@ -10302,7 +10302,9 @@ function renderQueueForTask(taskId, container) {
         }));
       }
     } else {
-      const steerAvailable = Boolean(task?.running && ["codex", "claude"].includes(String(task?.provider ?? "")));
+      const steerAvailable = Boolean(task?.running && (
+        task.activeSteerAvailable || ["codex", "claude"].includes(task.provider)
+      ));
       const exactSteerDecision = entry.state === "pending"
         && entry.attentionRequired === true
         && entry.conflictKind === "message-steer";

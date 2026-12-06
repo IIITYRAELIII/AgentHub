@@ -2893,6 +2893,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     runtimeTitle,
     project: task.projectName || "",
     canStop: activity.canStop,
+    activeSteerAvailable: task.run?.activeSteerAvailable === true,
     preparing: activity.preparing === true,
     activityUnknown: unknown,
     status: running ? "running" : unknown ? "unknown" : unread ? "ready" : "idle",

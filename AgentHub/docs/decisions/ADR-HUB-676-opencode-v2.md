@@ -1,0 +1,53 @@
+# ADR-HUB-676 — OpenCode 2.4.5 in the shared Hub turn lifecycle
+
+## Decision
+
+Hub keeps the existing provider-independent run admission, queue, identity,
+attachment preparation and terminal commit. The provider adapter selects the
+OpenCode wire protocol only after verifying the configured Windows x64 binary.
+For 2.4.5 it speaks V2. The 1.17.13 transport remains available for explicitly
+configured old installations. Remove it when supported installations have moved
+to V2 and the old runtime is no longer an operational rollback target.
+
+OpenCode V2 stores a single named Hub instruction entry per session. Hub refreshes
+that entry before admitting a new turn, independently of the prompt and tool
+payload. The entry contains the current resolved Hub instruction layers. V2 can
+retain earlier developer-role instruction updates in native history. It sends a
+replacement update when the value changes. The session itself scopes both the
+rules and the OpenCode agent and model variant.
+
+A regular message has a stable native user ID derived from its session and
+original Hub message ID. A clarification has a different stable ID tied to the
+exact original Hub turn. It uses V2 steer with automatic resume disabled. While
+the turn runs, native OpenCode can consume it at a model-step boundary. Hub
+acknowledges exact projected input inside that original turn. On a confirmed
+admission followed by idle, Hub removes that exact pending inbox item and verifies
+absence before reporting no delivery. Ambiguous transport outcomes retain the
+existing durable Hub reconciliation state. Ordinary queued delivery retains its
+current semantics.
+
+Both native Hub read tools retain the same Workspace, Stream, Thread and active
+invocation checks. The V2 plugin is release-owned and uses the existing private
+loopback bridge. OpenCode reads only the two registered tools. The plugin
+cannot broaden Hub tool permissions. It receives credentials for the private
+bridge from the server configuration, outside the message and model payload.
+The module strips private server and provider environment values before
+ordinary shell execution. A fresh managed turn requires the release-owned
+module to be active in that working directory.
+
+## Upgrade and verification
+
+The 2.4.5 OpenCode data lives in a versioned private directory under the Hub
+OpenCode profile. On first startup Hub uses SQLite backup to seed the new
+database atomically from the 1.17.13 database if present. The old database stays
+available to the old runtime. Native OpenCode migrates the copied history and
+Hub waits for its terminal migration proof. Existing session IDs are preserved.
+The Hub credential vault, monthly budgets and usage database remain shared. New
+native conversation history belongs to V2 after the upgrade.
+
+For a local test install the official Windows x64 binary and set its path via
+the existing OpenCode config. The test binary can be selected independently
+with AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE. Run the normal OpenCode E2E file with
+the old binary also configured to exercise forward session migration.
+
+Applies to TURN-001, MSG-001, MSG-002, USG-001, UI-001 and SYS-001.

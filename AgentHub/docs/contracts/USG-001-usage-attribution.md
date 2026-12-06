@@ -53,10 +53,11 @@ are included only when their whole month is within the requested period,
 and scope and token data stay unknown where the older record lacked them.
 Reobserving an exact native step does not count it twice. Missing pricing,
 usage, account identity or step evidence does not imply zero spend. The panel
-shows the observed coverage alongside the estimate. The pinned OpenCode
-step ID supplies the time when the assistant's lifetime proves a unique
-timestamp, identically for live events and terminal reads. An undated
-observation does not enter a month and can be dated later by stronger evidence.
+shows the observed coverage alongside the estimate. OpenCode 1.17.13 uses the
+native step ID timestamp when the assistant's lifetime proves it uniquely.
+OpenCode 2.4.5 uses the exact assistant step ID and its native stream-end time,
+before any tools settle. An undated observation does not enter a month and can
+be dated later by stronger evidence. Both paths use the same local spend owner.
 This projection does not state a provider billing total, configured limit or credit balance. It does
 not participate in Usage Sync or affect turn admission or terminal delivery.
 

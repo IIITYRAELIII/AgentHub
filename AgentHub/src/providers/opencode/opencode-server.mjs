@@ -2,8 +2,11 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, realpath, stat, unlink } from "node:fs/promises";
+import { link, mkdir, readFile, realpath, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { backup, DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { OPEN_CODE_HUB_READ_TOOLS, prepareOpenCodeHubPluginConfig, startOpenCodeHubToolBridge } from "./opencode-hub-tool-bridge.mjs";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
 import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
@@ -13,12 +16,25 @@ import { OpenCodeAccountSpend } from "../../infrastructure/persistence/opencode-
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
+export const OPEN_CODE_V2_VERSION = "2.4.5";
 export const OPEN_CODE_MODEL = "gpt-6.2-sol";
 export const OPEN_CODE_MODEL_LABEL = "GPT-6.2 Sol";
 const WINDOWS_X64_SHA256 = "f8c45bae73a8f1e2088023fdd34dc2fe0a7f93f505f073e0703e4e1a19afe8ff";
+const WINDOWS_V2_X64_SHA256 = "860f7170dc786f96d56538b6983da4fd1c5b52bece8e2ecc302a5fd94760d3c6";
 const PROCESS_ENV = /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEMP|TMP|PROGRAMFILES|PROGRAMFILES\(X86\)|COMMONPROGRAMFILES)$/iu;
 const CONTROL_TIMEOUT_MS = 15_000;
 const OPENAI_ENDPOINT = "https://api.openai.com/v1";
+const V2_HUB_PLUGIN = new URL("./opencode-v2-hub-tool/", import.meta.url);
+
+async function assertV2HubPlugin(request, directory) {
+  const { data } = await request("/api/plugin", { directory });
+  const expected = fileURLToPath(V2_HUB_PLUGIN);
+  const loaded = Array.isArray(data) && data.some(plugin => plugin.id === "agent-hub-tools"
+    && plugin.state?.status === "active" && plugin.features?.server === true
+    && plugin.source?.type === "local" && typeof plugin.source.path === "string"
+    && path.relative(expected, plugin.source.path) === "");
+  if (!loaded) throw new Error("OpenCode не загрузил приватный модуль Hub.");
+}
 
 export function openCodeSettings(value, configDirectory) {
   if (value?.enabled !== true) return null;
@@ -74,7 +90,7 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints, hubTools) {
   };
 }
 
-function waitForOrigin(child) {
+function waitForOrigin(child, version) {
   return new Promise((resolve, reject) => {
     let pending = "";
     const finish = (error, value) => {
@@ -89,7 +105,9 @@ function waitForOrigin(child) {
     const onExit = () => finish(new Error("OpenCode stopped before the server was ready"));
     const onData = chunk => {
       pending = (pending + chunk).slice(-8192);
-      const match = /(?:^|\r?\n)opencode server listening on (http:\/\/127\.0\.0\.1:[1-9]\d*)\r?\n/u.exec(pending);
+      const match = (version === OPEN_CODE_V2_VERSION
+        ? /(?:^|\r?\n)server listening on (http:\/\/127\.0\.0\.1:[1-9]\d*)\r?\n/u
+        : /(?:^|\r?\n)opencode server listening on (http:\/\/127\.0\.0\.1:[1-9]\d*)\r?\n/u).exec(pending);
       if (match) finish(null, match[1]);
     };
     const timeout = setTimeout(() => finish(new Error("OpenCode server readiness timed out")), CONTROL_TIMEOUT_MS);
@@ -97,6 +115,92 @@ function waitForOrigin(child) {
     child.once("exit", onExit);
     child.once("error", onError);
   });
+}
+
+async function prepareV2Data(profileDirectory, dataDirectory) {
+  const directory = path.join(dataDirectory, "opencode");
+  const source = path.join(profileDirectory, "data", "opencode", "opencode.db");
+  const target = path.join(directory, "opencode.db");
+  if (await stat(target).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  })) return;
+  if (!await stat(source).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  })) return;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const staging = path.join(directory, `migration-${randomBytes(12).toString("hex")}.db`);
+  const database = new DatabaseSync(source, { readOnly: true });
+  try {
+    await backup(database, staging);
+    // Keep the 1.x DB readable by 1.x, and publish the copy only if it is still the first startup.
+    await link(staging, target).catch(error => { if (error.code !== "EEXIST") throw error; });
+  } finally {
+    database.close();
+    await unlink(staging).catch(error => { if (error.code !== "ENOENT") throw error; });
+  }
+}
+
+async function waitForV2Migration(request, signal) {
+  const deadline = performance.now() + 120_000;
+  do {
+    const { status } = await request("/api/experimental/migration/v1", { signal });
+    if (status === "completed") return;
+    if (status !== "running" && status !== "required") break;
+    await delay(250, undefined, { signal });
+  } while (performance.now() < deadline);
+  throw new Error("OpenCode не подтвердил перенос истории сессий.");
+}
+
+async function readV2ProviderCatalog(connection) {
+  const { request } = connection;
+  const [integrations, models, providers] = await Promise.all([
+    request("/api/integration"), request("/api/model"), request("/api/provider"),
+  ]);
+  if (![integrations, models, providers].every(result => Array.isArray(result?.data))) {
+    throw new Error("Некорректный каталог OpenCode");
+  }
+  const nativeProviders = new Map(providers.data.map(provider => [provider.id, provider]));
+  const result = integrations.data.flatMap(integration => {
+    const { id, name, methods } = integration;
+    if (!openCodeProviderId(id) || typeof name !== "string"
+      || !methods?.some(method => (method.type === "key" && !method.form) || method.type === "env")) return [];
+    const saved = connection.configured.has(id);
+    const connected = saved && integration.connections?.some(item => item.type === "env");
+    const availableModels = connected ? models.data.filter(model => {
+      const owner = nativeProviders.get(model.providerID);
+      return (owner?.integrationID ?? model.providerID) === id && (!model.type || model.type === "chat");
+    }) : [];
+    return [{
+      id, name, available: true, saved, connected: Boolean(connected),
+      models: availableModels.map(model => ({
+        id: model.id, providerID: model.providerID, name: model.name ?? model.id,
+        acceptsImages: model.capabilities?.input?.includes("image") === true,
+        ...(model.capabilities?.input?.includes("pdf") ? { acceptsPdf: true } : {}),
+        reasoningVariants: Array.isArray(model.variants) ? model.variants.map(item => item.id).filter(Boolean) : [],
+      })),
+    }];
+  });
+  for (const id of connection.configured) {
+    if (!result.some(provider => provider.id === id)) {
+      result.push({ id, name: id, available: false, saved: true, connected: false, models: [] });
+    }
+  }
+  return result;
+}
+
+async function readV2Providers(connection) {
+  // The initial integration list can precede the model catalog becoming available.
+  // Retry only on cold connection startup. A missing provider stays visible as unavailable.
+  const deadline = performance.now() + (connection.providerCatalog ? 0 : 2_500);
+  for (;;) {
+    const providers = await readV2ProviderCatalog(connection);
+    const defaultProvider = providers.find(provider => provider.id === "openai" && provider.available);
+    const configuredReady = providers.every(provider => !provider.saved || (provider.connected && provider.models.length));
+    if ((defaultProvider && configuredReady) || performance.now() >= deadline) return providers;
+    await delay(150, undefined, { signal: connection.lifetime });
+  }
 }
 
 export class OpenCodeServer {
@@ -166,7 +270,12 @@ export class OpenCodeServer {
     if (legacy) credentials.set("openai", legacy);
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(this.config.executable)) hash.update(chunk);
-    if (hash.digest("hex") !== WINDOWS_X64_SHA256) throw new Error(`Expected official OpenCode ${OPEN_CODE_VERSION} for Windows x64`);
+    const digest = hash.digest("hex");
+    const version = digest === WINDOWS_V2_X64_SHA256 ? OPEN_CODE_V2_VERSION : OPEN_CODE_VERSION;
+    if (version === OPEN_CODE_VERSION && digest !== WINDOWS_X64_SHA256) {
+      throw new Error(`Expected official OpenCode ${OPEN_CODE_V2_VERSION} or ${OPEN_CODE_VERSION} for Windows x64`);
+    }
+    const v2 = version === OPEN_CODE_V2_VERSION;
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PROCESS_ENV.test(name)));
     const password = randomBytes(32).toString("hex");
     Object.assign(env, {
@@ -179,13 +288,14 @@ export class OpenCodeServer {
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
     });
     for (const folder of ["data", "config", "state", "cache"]) {
-      const target = path.join(this.profileDirectory, folder);
+      const target = path.join(this.profileDirectory, ...(v2 ? ["v2"] : []), folder);
       await mkdir(target, { recursive: true, mode: 0o700 });
       env[`XDG_${folder.toUpperCase()}_HOME`] = target;
     }
-    const catalogVersion = await this.#catalogVersion();
-    if (this.readHubTool) {
-      env.XDG_CONFIG_HOME = path.join(this.profileDirectory, "hub-tool-config", OPEN_CODE_VERSION);
+    const catalogVersion = v2 ? null : await this.#catalogVersion();
+    if (v2) await prepareV2Data(this.profileDirectory, env.XDG_DATA_HOME);
+    else if (this.readHubTool) {
+      env.XDG_CONFIG_HOME = path.join(this.profileDirectory, "hub-tool-config", version);
       await prepareOpenCodeHubPluginConfig(env.XDG_CONFIG_HOME);
     }
     const hubTools = this.readHubTool && await startOpenCodeHubToolBridge(this.readHubTool);
@@ -193,7 +303,22 @@ export class OpenCodeServer {
       hubTools?.close();
       throw new Error("OpenCode is shutting down");
     }
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, hubTools));
+    const configuration = serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, v2 ? null : hubTools);
+    if (v2) {
+      configuration.plugins = [{
+        package: V2_HUB_PLUGIN.href,
+        options: hubTools?.options,
+      }];
+      if (hubTools) {
+        for (const name of OPEN_CODE_HUB_READ_TOOLS) configuration.permission[name] = "allow";
+      }
+      for (const [provider, key] of credentials) {
+        const name = `AGENT_HUB_KEY_${Buffer.from(provider).toString("hex")}`;
+        env[name] = key;
+        configuration.provider[provider] = { ...configuration.provider[provider], env: [name] };
+      }
+    }
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(configuration);
     const child = spawn(this.config.executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
       cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     });
@@ -209,7 +334,7 @@ export class OpenCodeServer {
       }
     });
     try {
-      const origin = await waitForOrigin(child);
+      const origin = await waitForOrigin(child, version);
       // Drain output without logging the provider's request data.
       child.stdout.resume();
       const request = async (endpoint, { method = "GET", body, signal, open = false, directory } = {}) => {
@@ -218,6 +343,7 @@ export class OpenCodeServer {
           headers: {
             authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
             "content-type": "application/json",
+            ...(v2 ? { "x-opencode-capabilities": "experimental-media-uri" } : {}),
             ...(directory ? { "x-opencode-directory": encodeURIComponent(directory) } : {}),
           },
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -231,12 +357,17 @@ export class OpenCodeServer {
           error.status = response.status;
           throw error;
         }
-        return open ? response : response.json();
+        return open ? response : response.status === 204 ? undefined : response.json();
       };
-      const health = await request("/global/health");
-      if (health.healthy !== true || health.version !== OPEN_CODE_VERSION) throw new Error("Unexpected OpenCode server identity");
-      for (const [id, key] of credentials) {
-        await request(`/auth/${encodeURIComponent(id)}`, { method: "PUT", body: { type: "api", key } });
+      const health = await request(v2 ? "/api/info" : "/global/health");
+      if (health.version !== version || (v2 ? health.pid !== child.pid : health.healthy !== true)) {
+        throw new Error("Unexpected OpenCode server identity");
+      }
+      if (v2) await waitForV2Migration(request, lifetime.signal);
+      else {
+        for (const [id, key] of credentials) {
+          await request(`/auth/${encodeURIComponent(id)}`, { method: "PUT", body: { type: "api", key } });
+        }
       }
       if (this.#closing) throw new Error("OpenCode is shutting down");
       // The vault ciphertext is stable across server restarts and changes when
@@ -244,7 +375,8 @@ export class OpenCodeServer {
       const credentialGenerations = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
         .map(([id, encrypted]) => [id, createHash("sha256").update(id).update("\0").update(encrypted).digest("hex")]));
       this.#connection = {
-        request, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
+        request, v2, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
+        ...(v2 ? { assertHubPlugin: directory => assertV2HubPlugin(request, directory) } : {}),
       };
       return this.#connection;
     } catch (error) {
@@ -279,6 +411,7 @@ export class OpenCodeServer {
   }
 
   async refreshProviders(connection, canReconnect) {
+    if (connection.v2) return this.providers(connection, { refresh: true });
     // 1.17.13 also memoizes connected providers per instance. Reopen the
     // private server after a vendor cache change only at an idle boundary.
     const version = await this.#catalogVersion().catch(() => connection.catalogVersion);
@@ -290,7 +423,7 @@ export class OpenCodeServer {
 
   async providers(connection, { refresh = false } = {}) {
     if (!refresh && connection.providerCatalog) return connection.providerCatalog;
-    connection.readingCatalog ??= Promise.all([
+    connection.readingCatalog ??= (connection.v2 ? readV2Providers(connection) : Promise.all([
       connection.request("/provider"), connection.request("/provider/auth"),
     ]).then(([catalog, methods]) => {
       if (!Array.isArray(catalog?.all) || !Array.isArray(catalog.connected)) {
@@ -313,6 +446,8 @@ export class OpenCodeServer {
       for (const id of missing) {
         providers.push({ id, name: id, available: false, saved: true, connected: false, models: [] });
       }
+      return providers;
+    })).then(providers => {
       connection.providerCatalog = providers;
       return providers;
     }).finally(() => { connection.readingCatalog = null; });
@@ -328,11 +463,13 @@ export class OpenCodeServer {
     const separator = requested.indexOf("/");
     const providerID = separator === -1 ? "openai" : requested.slice(0, separator);
     const modelID = separator === -1 ? requested : requested.slice(separator + 1);
-    const provider = (await this.providers(connection)).find(item => item.id === providerID && item.connected);
-    const model = provider?.models.find(item => item.id === modelID);
+    const findModel = providers => providers.find(item => item.id === providerID && item.connected)
+      ?.models.find(item => item.id === modelID);
+    let model = findModel(await this.providers(connection));
+    if (!model && connection.v2) model = findModel(await this.providers(connection, { refresh: true }));
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
     const variant = model.reasoningVariants.includes(reasoning) ? reasoning : undefined;
-    return { providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
+    return { providerID: model.providerID ?? providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
       ...(model.acceptsPdf ? { acceptsPdf: true } : {}),
       variant, agent: mode === "plan" ? "plan" : "build" };
   }

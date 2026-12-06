@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
@@ -9,6 +10,7 @@ import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnReque
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
 import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
+import { openCodeV2Final, openCodeV2Input, openCodeV2Route, readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
 import {
   DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf, validateNativeOpenCodePdf,
 } from "./opencode-document-input.mjs";
@@ -24,6 +26,12 @@ function turnIdFor(run, newest) {
   const original = String(run.clientUserMessageId ?? run.id);
   const suffix = createHash("sha256").update(original).digest("hex").slice(0, 24);
   return `msg_${time}${suffix}`;
+}
+
+function v2MessageId(scope, owner, clientUserMessageId) {
+  const digest = createHash("sha256").update(scope).update("\0").update(owner)
+    .update("\0").update(clientUserMessageId).digest("hex");
+  return `msg_${digest.slice(0, 36)}`;
 }
 
 const OPEN_CODE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -95,6 +103,14 @@ async function prepareOpenCodePdfParts(parts, native) {
   return converted;
 }
 
+async function prepareAttachmentCapabilities(parts, model) {
+  if (parts.some(part => part.type === "file" && OPEN_CODE_IMAGE_TYPES.has(part.mime)) && model.acceptsImages !== true) {
+    throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
+  }
+  return parts.some(part => part.type === "file" && part.mime === PDF_MIME)
+    ? prepareOpenCodePdfParts(parts, model.acceptsPdf === true) : parts;
+}
+
 async function observeEvents(response, observe) {
   const stream = response.body.pipeThrough(new TextDecoderStream());
   let pending = "";
@@ -157,9 +173,22 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
 
-  if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID }) => {
+  if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID, callID }) => {
     const state = active.get(sessionID);
     if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return null;
+    if (state.connection.v2) {
+      if (!callID) return null;
+      const view = await readV2Turn(state);
+      if (active.get(sessionID) !== state || state.settling || view?.terminal
+        || !server.ownsConnection(state.connection)) return null;
+      const message = view?.steps.find(item => item.id === messageID);
+      const matching = message?.content?.some(part => {
+        if (part.type !== "tool" || part.id !== callID || part.name !== tool || part.state?.status !== "running") return false;
+        const nativeArgs = openCodeHubReadArguments(tool, part.state.input);
+        return nativeArgs && nativeArgs.task_id === args.task_id;
+      });
+      return matching ? callHubRead(state.run, tool, args) : null;
+    }
     const route = endpoint(sessionID) + "/message/" + encodeURIComponent(messageID);
     const message = await state.connection.request(route, {
       directory: state.directory, signal: AbortSignal.timeout(6000),
@@ -275,8 +304,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
-  async function readSession(request, threadId, directory, signal) {
-    const session = await request(endpoint(threadId), { directory, signal });
+  async function readSession({ request, v2 }, threadId, directory, signal) {
+    const result = await request(v2 ? openCodeV2Route(threadId) : endpoint(threadId), { directory, signal });
+    const session = v2 ? { ...result.data, directory: result.data?.location?.directory } : result;
     if (session?.id !== threadId) throw new Error("OpenCode session identity changed");
     await assertSessionDirectory(session, directory);
   }
@@ -287,7 +317,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     try {
       const connection = await server.connect();
       if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
-      const session = await connection.request("/session", { directory, method: "POST", body: { title: target.title || "OpenCode" } });
+      const title = target.title || "OpenCode";
+      const result = await connection.request(connection.v2 ? "/api/session" : "/session", {
+        directory, method: "POST", body: connection.v2 ? { title, location: { directory } } : { title },
+      });
+      const session = connection.v2 ? { ...result.data, directory: result.data?.location?.directory } : result;
       endpoint(session.id);
       await assertSessionDirectory(session, directory);
       return { provider: "opencode", threadId: session.id, projectRoot: directory, title: session.title };
@@ -333,6 +367,96 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
+  async function readV2Activity(connection, threadId, directory) {
+    const { data } = await connection.request("/api/session/active", { directory });
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid OpenCode session activity");
+    return data[threadId]?.type;
+  }
+
+  async function prepareV2Turn(state, model, system, route) {
+    const { directory, connection, run } = state;
+    const { request } = connection;
+    const [activity, inbox] = await Promise.all([
+      readV2Activity(connection, run.threadId, directory), request(`${route}/inbox`, { directory }),
+    ]);
+    if ((activity && activity !== "idle") || !Array.isArray(inbox.data) || inbox.data.length) {
+      throw new Error("В сессии OpenCode уже выполняется или ожидает ввод.");
+    }
+    const instruction = `${route.replace("/api/session/", "/api/experimental/session/")}/instructions/entries/agent-hub`;
+    await request(instruction, { directory, method: "PUT", body: { value: system ?? "" } });
+    await request(`${route}/model`, { directory, method: "POST", body: { model: {
+      id: model.modelID, providerID: model.providerID, variant: model.variant ?? "default",
+    } } });
+    await request(`${route}/agent`, { directory, method: "POST", body: { agent: model.agent ?? "build" } });
+    await connection.assertHubPlugin(directory);
+  }
+
+  function readV2Turn(state, signal) {
+    const { run, connection, directory, turnId } = state;
+    return readOpenCodeV2Turn(connection.request, openCodeV2Route(run.threadId), directory, turnId, signal);
+  }
+
+  function updateV2Progress(state, view) {
+    if (!view?.steps.length) return;
+    const { run, turnId, v2ToolStatuses } = state;
+    markProviderFirstEvent(run, { turnId, method: "opencode-v2-message" });
+    let toolsChanged = false;
+    for (const step of view.steps) {
+      for (const part of step.content ?? []) {
+        if (part.type !== "tool") continue;
+        const id = `${step.id}:${part.id}`;
+        const nativeStatus = part.state?.status;
+        const status = nativeStatus === "completed" ? "completed" : nativeStatus === "error" ? "failed" : "running";
+        if (v2ToolStatuses.get(id) === status) continue;
+        v2ToolStatuses.set(id, status);
+        appendRunActivity(run, { id, type: "tool", label: part.name, status });
+        toolsChanged = true;
+      }
+    }
+    const text = view.steps.flatMap(step => (step.content ?? [])
+      .filter(part => part.type === "text").map(part => part.text)).join("\n");
+    if (toolsChanged || text !== run.responseText) {
+      run.responseText = text;
+      progress(run);
+    }
+  }
+
+  function readV2Final(state, view) {
+    const terminal = openCodeV2Final(view);
+    if (!terminal) return null;
+    updateV2Progress(state, view);
+    for (const step of view.steps) {
+      if (step.model?.providerID !== "openai" || !step.time?.completed) continue;
+      server.spend?.record(state.spendGeneration, {
+        type: "step-finish", id: `prt_${step.id}`, cost: step.cost, tokens: step.tokens,
+      }, step.time.streamed, state.spendScope)?.catch(() => warn("OpenCode observed spend could not be saved"));
+    }
+    return terminal;
+  }
+
+  async function observeV2Turn(state, route) {
+    const { connection, directory } = state;
+    const watcher = new AbortController();
+    const observations = (async () => {
+      while (!watcher.signal.aborted && server.ownsConnection(connection)) {
+        const view = await readV2Turn(state, watcher.signal).catch(() => null);
+        if (watcher.signal.aborted) break;
+        updateV2Progress(state, view);
+        await delay(750, undefined, { signal: watcher.signal }).catch(() => {});
+      }
+    })();
+    try {
+      await connection.request(`${route.replace("/api/session/", "/api/experimental/session/")}/wait`, {
+        directory, method: "POST", open: true,
+      });
+      await state.steering?.catch(() => {});
+      return readV2Final(state, await readV2Turn(state));
+    } finally {
+      watcher.abort();
+      void observations.catch(() => warn("OpenCode V2 progress could not be read"));
+    }
+  }
+
   async function launchTurn(run, input) {
     let parts;
     let route;
@@ -351,9 +475,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       system = await resolveSystemInstructions(run);
       do {
         prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
-          async ({ request }, signal) => {
-            await readSession(request, run.threadId, directory, signal);
-            return request(`${route}/message?limit=1`, { directory, signal });
+          async (connection, signal) => {
+            await readSession(connection, run.threadId, directory, signal);
+            if (connection.v2) return [];
+            return connection.request(`${route}/message?limit=1`, { directory, signal });
           },
         ));
         try {
@@ -379,7 +504,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // generation check through the reservation, so recovery cannot overtake it.
     const { connection, value: previous } = prepared;
     const { request } = connection;
-    const turnId = turnIdFor(run, previous.at(-1)?.info?.id);
+    const turnId = connection.v2
+      ? v2MessageId("turn", run.threadId, String(run.clientUserMessageId ?? run.id))
+      : turnIdFor(run, previous.at(-1)?.info?.id);
     const previousTurnId = run.turnId;
     markProviderTurnRequested(run);
     run.turnId = turnId;
@@ -399,10 +526,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
-      spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null,
+      spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null, model, v2ToolStatuses: new Map(),
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
+        if (connection.v2) run.activeSteerAvailable = true;
         markProviderTurnAccepted(run, { turnId, acceptedAt: at });
         progress(run);
         void measure(run, "opencode-accept", () => saveState()).then(admission.resolve, admission.reject);
@@ -411,41 +539,78 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     active.set(run.threadId, state);
     try {
       await saveState();
-      await ensureEventFeed(connection);
+      if (!connection.v2) await ensureEventFeed(connection);
       const work = async () => {
         let terminal;
         let dispatched = false;
         try {
-          const result = await measure(run, "opencode-message", async () => {
-            // Shutdown can fence a reserved turn while save or feed setup waits.
-            if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
-            dispatched = true;
-            state.posting = true;
-            const response = await request(`${route}/message`, {
-              directory,
-              method: "POST",
-              body: { messageID: turnId, system, parts, model: { providerID: model.providerID, modelID: model.modelID },
-                agent: model.agent, variant: model.variant },
-              open: true,
+          if (connection.v2) {
+            const v2Route = openCodeV2Route(run.threadId);
+            const retained = await readOpenCodeV2Message(request, v2Route, directory, turnId);
+            if (retained) {
+              dispatched = true;
+              state.posting = true;
+              state.accept(retained.time?.created);
+            } else {
+              await prepareV2Turn(state, model, system, v2Route);
+              if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+              dispatched = true;
+              state.posting = true;
+              const admitted = await measure(run, "opencode-message", () => request(`${v2Route}/prompt`, {
+                directory, method: "POST", body: openCodeV2Input(turnId, parts, { delivery: "queue" }),
+              }));
+              if (admitted?.data?.id !== turnId || admitted.data.sessionID !== run.threadId) {
+                throw new Error("OpenCode V2 did not confirm the original input");
+              }
+              state.accept(admitted.data.time?.created);
+            }
+            terminal = await observeV2Turn(state, v2Route);
+            if (!terminal) throw new Error("OpenCode V2 terminal could not be confirmed");
+          } else {
+            const result = await measure(run, "opencode-message", async () => {
+              // Shutdown can fence a reserved turn while save or feed setup waits.
+              if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
+              dispatched = true;
+              state.posting = true;
+              const response = await request(`${route}/message`, {
+                directory,
+                method: "POST",
+                body: { messageID: turnId, system, parts, model: { providerID: model.providerID, modelID: model.modelID },
+                  agent: model.agent, variant: model.variant },
+                open: true,
+              });
+              return response.json();
             });
-            return response.json();
-          });
-          terminal = finishFromMessage(result, run.threadId, turnId);
-          if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
-          readMessageSpend(state, result);
-          state.accept();
+            terminal = finishFromMessage(result, run.threadId, turnId);
+            if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
+            readMessageSpend(state, result);
+            state.accept();
+          }
         } catch (error) {
           if (!dispatched) {
             admission.reject(unsentTurn(error));
             return;
           }
           // An exact read can prove completion after the terminal reply was lost.
-          const history = await request(`${route}/message?limit=32`, { directory }).catch(() => []);
-          if (Array.isArray(history)) for (const message of history) readMessageSpend(state, message);
-          const settled = Array.isArray(history) && history.findLast(item =>
-            isAssistantForTurn(item?.info, run.threadId, turnId)
-            && item.info.time?.completed && item.info.finish !== "tool-calls");
-          terminal = finishFromMessage(settled, run.threadId, turnId);
+          if (connection.v2) {
+            const v2Route = openCodeV2Route(run.threadId);
+            const view = await readV2Turn(state).catch(() => null);
+            terminal = readV2Final(state, view);
+            if (!terminal && !state.accepted) {
+              const evidence = await readOpenCodeV2Message(request, v2Route, directory, turnId).catch(() => null);
+              if (evidence) {
+                state.accept(evidence.time?.created);
+                terminal = await observeV2Turn(state, v2Route).catch(() => null);
+              }
+            }
+          } else {
+            const history = await request(`${route}/message?limit=32`, { directory }).catch(() => []);
+            if (Array.isArray(history)) for (const message of history) readMessageSpend(state, message);
+            const settled = Array.isArray(history) && history.findLast(item =>
+              isAssistantForTurn(item?.info, run.threadId, turnId)
+              && item.info.time?.completed && item.info.finish !== "tool-calls");
+            terminal = finishFromMessage(settled, run.threadId, turnId);
+          }
           if (terminal) {
             state.accept();
           } else if (error.status >= 400 && error.status < 500 && !state.accepted) {
@@ -493,10 +658,69 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (!server.ownsConnection(state.connection)) {
       return { accepted: false, stopRequested: false, message: "Соединение OpenCode закрывается" };
     }
-    const stopped = await state.connection.request(`${endpoint(run.threadId)}/abort`, {
+    const v2 = state.connection.v2;
+    const stopped = await state.connection.request(v2 ? `${openCodeV2Route(run.threadId)}/interrupt` : `${endpoint(run.threadId)}/abort`, {
       directory: state.directory, method: "POST",
     });
-    return { accepted: stopped === true, stopRequested: stopped === true };
+    const accepted = v2 ? stopped?.interrupted === true : stopped === true;
+    return { accepted, stopRequested: accepted };
+  }
+
+  async function steerTurn({ run, target, input, clientUserMessageId }) {
+    const state = active.get(target.threadId);
+    if (!state?.connection.v2) return unsupportedProviderSteer();
+    const { connection, directory } = state;
+    const current = () => state.run === run && state.turnId === run?.turnId && state.accepted
+      && !state.settling && active.get(target.threadId) === state && server.ownsConnection(connection);
+    const ended = () => Object.assign(new Error("Active turn not steerable"), { deliveryOutcome: "not-sent" });
+    if (!current() || typeof clientUserMessageId !== "string" || !clientUserMessageId) throw ended();
+    let parts;
+    try { parts = await prepareAttachmentCapabilities(await messageParts(input), state.model); }
+    catch (error) { throw unsentTurn(error); }
+    const route = openCodeV2Route(target.threadId);
+    const id = v2MessageId("steer", state.turnId, clientUserMessageId);
+    const { request } = connection;
+    const isActive = async () => await readV2Activity(connection, target.threadId, directory) === "running";
+    const delivered = async () => (await readOpenCodeV2Message(request, route, directory, id))
+      && (await readV2Turn(state))?.steers.has(id);
+    const work = async () => {
+      if (!await isActive() || !current()) throw ended();
+      let admitted = false;
+      try {
+        const { data } = await request(`${route}/prompt`, { directory, method: "POST", body: openCodeV2Input(id, parts, {
+          delivery: "steer", resume: false, metadata: { agentHubTurnId: state.turnId },
+        }) });
+        admitted = data?.id === id && data.sessionID === target.threadId;
+      } catch (error) {
+        if (error.status >= 400 && error.status < 500 && error.status !== 409) throw unsentTurn(error);
+      }
+      const deadline = performance.now() + 10_000;
+      try {
+        do {
+          if (await delivered()) return { turnId: state.turnId };
+          if (!await isActive()) {
+            await request(`${route}/inbox/${id}`, { directory, method: "DELETE" }).catch(error => {
+              if (error.status !== 404) throw error;
+            });
+            if (await delivered()) return { turnId: state.turnId };
+            const message = await readOpenCodeV2Message(request, route, directory, id);
+            const inbox = await request(`${route}/inbox`, { directory });
+            if (admitted && !message && Array.isArray(inbox.data) && !inbox.data.some(item => item.id === id)) throw ended();
+            break;
+          }
+          await delay(200);
+        } while (performance.now() < deadline);
+      } catch (error) {
+        if (error.deliveryOutcome === "not-sent") throw error;
+      }
+      throw Object.assign(new Error("OpenCode did not confirm delivery of the clarification"), {
+        deliveryOutcome: "unknown",
+      });
+    };
+    const turn = (state.steering ?? Promise.resolve()).catch(() => {}).then(work);
+    state.steering = turn;
+    try { return await turn; }
+    finally { if (state.steering === turn) state.steering = null; }
   }
 
   return {
@@ -532,18 +756,32 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       }
       const valid = operation === "remove" ? connection.configured.has(provider)
         : operation === "save" && typeof key === "string"
-          && (await server.providers(connection)).some(item => item.id === provider && item.available !== false);
+          && (await server.providers(connection, { refresh: connection.v2 === true }))
+            .some(item => item.id === provider && item.available !== false);
       if (!valid) throw new Error("Укажите API-провайдера и ключ");
       if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
       await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
       const replacement = await server.connect();
       return { providers: await accountDetails(replacement, await server.providers(replacement)) };
     },
-    steerTurn: unsupportedProviderSteer,
+    steerTurn,
     findTurnByClientMessage: async (target, clientUserMessageId) => {
       const state = active.get(target.threadId);
-      return state?.accepted && state.run.clientUserMessageId === clientUserMessageId
-        ? { id: state.turnId } : null;
+      if (state?.accepted && state.run.clientUserMessageId === clientUserMessageId) return { id: state.turnId };
+      const expected = target.steerTargetTurnId;
+      if (typeof expected === "string" && expected && typeof clientUserMessageId === "string" && clientUserMessageId) {
+        const connection = state?.connection ?? await server.connect();
+        if (!connection.v2) return null;
+        const directory = await server.assertDirectory(target.projectRoot);
+        await readSession(connection, target.threadId, directory);
+        const id = v2MessageId("steer", expected, clientUserMessageId);
+        const route = openCodeV2Route(target.threadId);
+        const message = await readOpenCodeV2Message(connection.request, route, directory, id);
+        if (message && (await readOpenCodeV2Turn(connection.request, route, directory, expected))?.steers.has(id)) {
+          return { id: expected };
+        }
+      }
+      return null;
     },
     readTaskActivity: async target => {
       if (!target?.threadId) return { state: "unknown" };
@@ -551,10 +789,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       const state = active.get(target.threadId);
       if (state) return path.relative(directory, state.directory) === ""
         ? { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) } : { state: "unknown" };
-      const { value } = await readBeforeDispatch(async ({ request }, signal) => {
-        await readSession(request, target.threadId, directory, signal);
-        const status = await request("/session/status", { directory, signal });
-        return status[target.threadId] && status[target.threadId].type !== "idle" ? "active" : "inactive";
+      const { value } = await readBeforeDispatch(async (connection, signal) => {
+        await readSession(connection, target.threadId, directory, signal);
+        const status = await connection.request(connection.v2 ? "/api/session/active" : "/session/status", { directory, signal });
+        const native = connection.v2 ? status.data : status;
+        return native?.[target.threadId] && native[target.threadId].type !== "idle" ? "active" : "inactive";
       });
       return { state: value };
     },

@@ -308,6 +308,352 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
   }
 });
 
+
+const v2Executable = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
+
+test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact session", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-v2-"));
+  const directory = path.join(root, "repo");
+  await mkdir(directory);
+  const routes = new Map(), calls = [], terminals = new Map(), toolReads = [];
+  const taskID = "7f647184-0bf6-46ce-86cb-ffa53b960376";
+  const firstModel = Promise.withResolvers();
+  const firstStep = Promise.withResolvers();
+  const cancelledModel = Promise.withResolvers();
+  const raceModel = Promise.withResolvers();
+  const raceStep = Promise.withResolvers();
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
+  const connectionKey = "v2-isolated-fixture";
+  let origin;
+  let cancellationStarted = false, finishRaceStarted = false, workShellStarted = false;
+  const pdfModel = OPEN_CODE_MODEL + "-native-pdf";
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.method === "GET" && (request.url === "/api.json" || request.url.startsWith("/experimental/v2.0/api.json"))) {
+      const model = {
+        name: "Synthetic V2 model", release_date: "2026-01-01",
+        reasoning: true, attachment: true, tool_call: true, temperature: true,
+        cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+      };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: {
+          id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: origin + "/v1",
+          models: {
+            [OPEN_CODE_MODEL]: { ...model, id: OPEN_CODE_MODEL, modalities: { input: ["text", "image"], output: ["text"] } },
+            [pdfModel]: { ...model, id: pdfModel, modalities: { input: ["text", "application/pdf"], output: ["text"] } },
+          },
+        },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(404).end(); return; }
+    assert.equal(request.url, "/v1/responses");
+    assert.equal(request.headers.authorization, "Bearer " + connectionKey);
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    const input = JSON.stringify(body.input);
+    if (body.input.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(response, "title", "Synthetic title");
+    }
+    calls.push({ input, body, tools: (body.tools ?? []).map(tool => tool.name) });
+    const id = calls.length;
+    if (id === 1) {
+      firstModel.resolve();
+      return textResponse(response, id, "Original step", firstStep.promise);
+    }
+    if (/v2 clarify/u.test(input) && !/task-probe-success/u.test(input)
+      && !input.includes("v2 current rules") && !input.includes("v2 cancel") && !input.includes("v2 race")) {
+      return toolResponse(response, id, "hub_task_get", { task_id: taskID });
+    }
+    if (input.includes("v2 other stream")) {
+      if (!workShellStarted) {
+        workShellStarted = true;
+        const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
+        return toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+      }
+      const result = body.input.find(item => item.type === "function_call_output");
+      assert.ok(JSON.stringify(result).includes("712645"), "the real Work shell omitted private Hub environment");
+    }
+    if (input.includes("v2 cancel") && !cancellationStarted) {
+      cancellationStarted = true;
+      startResponse(response, id);
+      cancelledModel.resolve();
+      return;
+    }
+    if (input.includes("v2 race") && !finishRaceStarted) {
+      finishRaceStarted = true;
+      raceModel.resolve();
+      return textResponse(response, id, "Finished before steer", raceStep.promise);
+    }
+    return textResponse(response, id, "V2 exact answer");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  origin = "http://127.0.0.1:" + upstream.address().port;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable, allowTools: true }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+  });
+  const createProvider = () => createOpenCodeProvider({
+    server, creationTarget: () => ({ projectRoot: directory, title: "Native V2 test" }),
+    resolveSystemInstructions: run => routes.get(run.streamId).instructions,
+    resolveModel: (connection, run) => {
+      const settings = routes.get(run.streamId);
+      return server.modelFor(connection, "openai/" + (settings.model ?? OPEN_CODE_MODEL), settings);
+    },
+    resolveSpendScope: run => ({ workspaceId: "fixture-workspace", streamId: run.streamId }),
+    callHubRead: async (run, name, args) => {
+      toolReads.push({ stream: run.streamId, name, args });
+      return { result: "task-probe-success" };
+    },
+    saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
+  });
+  try {
+    await server.vault.update("openai", connectionKey);
+    const provider = createProvider();
+    const settings = { instructions: "v2 initial rules", reasoning: "high", mode: "plan" };
+    routes.set("stream-one", settings);
+    routes.set("stream-two", { instructions: "v2 independent rules", reasoning: "low", mode: "default" });
+    const main = await provider.createTask();
+    const neighbor = await provider.createTask();
+    const connection = await server.connect();
+    assert.equal(connection.v2, true);
+    const resolveModel = () => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings).catch(() => null);
+    await waitFor(async () => {
+      await server.providers(connection, { refresh: true });
+      return resolveModel();
+    }, "V2 synthetic catalog");
+    const start = async (target, id, text) => {
+      const run = createManagedTaskRun({ ...target, streamId: target === main ? "stream-one" : "stream-two", clientUserMessageId: id });
+      await provider.launchTurn(run, text);
+      return run;
+    };
+    const exactTerminal = run => waitFor(() => terminals.get(run.turnId), "V2 terminal");
+    const first = await start(main, "original-1", "v2 original prompt");
+    await firstModel.promise;
+    assert.ok(calls[0].body.input.some(item => item.role === "developer" && item.content.includes("v2 initial rules")));
+    assert.equal(calls[0].body.reasoning?.effort, "high");
+    assert.ok(calls[0].tools.includes("hub_context_get"));
+    assert.ok(calls[0].tools.includes("hub_task_get"));
+    assert.equal(calls[0].tools.includes("shell"), false);
+    assert.equal(calls[0].tools.includes("patch"), false);
+    const route = "/api/session/" + main.threadId;
+    const clarification = provider.steerTurn({ run: first, target: main, input: "v2 clarify", clientUserMessageId: "steer-1" });
+    await waitFor(async () => (await connection.request(route + "/inbox", { directory })).data.length, "native inbox");
+    assert.equal(calls.length, 1);
+    firstStep.resolve();
+    assert.deepEqual(await clarification, { turnId: first.turnId });
+    assert.equal((await exactTerminal(first)).status, "completed");
+    assert.deepEqual(await provider.findTurnByClientMessage({ ...main, steerTargetTurnId: first.turnId }, "steer-1"), { id: first.turnId });
+    assert.equal(calls.length, 3);
+    assert.ok(calls[1].input.includes("v2 clarify"));
+    assert.deepEqual(toolReads, [{ stream: "stream-one", name: "hub_task_get", args: { task_id: taskID } }]);
+    assert.ok(calls[2].input.includes("task-probe-success"));
+    const spend = await waitFor(async () => {
+      const account = (await provider.credentials()).providers.find(row => row.id === "openai");
+      return account.monthlySpend?.priced === 3 && account.monthlySpend;
+    }, "three priced V2 steps");
+    assert.equal(spend.observed, 3);
+    const budget = (await provider.credentials({ operation: "set-budget", provider: "openai", amount: "200", resetDay: 15 }))
+      .providers.find(row => row.id === "openai").monthlyBudget;
+    assert.deepEqual(budget, { source: "manual", cents: 20_000, resetDay: 15 });
+
+    settings.instructions = "v2 current rules";
+    const documents = [
+      ["test.txt", Buffer.from("V2 UTF-8 контроль")],
+      ["test.pdf", pdfFixture()],
+      ["test.docx", docxFixture()],
+      ["test.zip", zipFixture([["inside.txt", "V2 ZIP контроль"]])],
+      ["test.png", Buffer.from(png, "base64")],
+    ];
+    const paths = await Promise.all(documents.map(async ([name, bytes]) => {
+      const file = path.join(root, createAttachmentStorageName(name));
+      await writeFile(file, bytes);
+      return file;
+    }));
+    const second = await start(main, "original-2", messageInputWithAttachments("v2 documents", paths, paths.map(attachmentDescriptor)));
+    assert.equal((await exactTerminal(second)).status, "completed");
+    const documentWire = calls.at(-1);
+    assert.ok(documentWire.body.input.some(item => item.role === "developer" && item.content.includes("v2 current rules")));
+    for (const marker of ["V2 UTF-8 контроль", "PDF document in Hub", "Документ Word", "V2 ZIP контроль", png]) {
+      assert.ok(documentWire.input.includes(marker), "model received " + marker.slice(0, 22));
+    }
+    assert.ok(!paths.some(file => documentWire.input.includes(path.basename(file))));
+
+    settings.model = pdfModel;
+    const scan = path.join(root, createAttachmentStorageName("scan.pdf"));
+    const scanBytes = pdfFixture({ scanned: true });
+    await writeFile(scan, scanBytes);
+    const nativePdf = await start(main, "original-native-pdf", messageInputWithAttachments("v2 scan", [scan], [attachmentDescriptor(scan)]));
+    assert.equal((await exactTerminal(nativePdf)).status, "completed");
+    const pdf = calls.at(-1).body.input.filter(item => item.role === "user").at(-1).content
+      .find(part => part.type === "input_file");
+    assert.equal(pdf.filename, "scan.pdf");
+    assert.equal(pdf.file_data, "data:application/pdf;base64," + scanBytes.toString("base64"));
+    delete settings.model;
+
+    const independent = await start(neighbor, "neighbor-1", "v2 other stream");
+    assert.equal((await exactTerminal(independent)).status, "completed");
+    const otherWire = calls.at(-1);
+    assert.ok(otherWire.input.includes("v2 independent rules"));
+    assert.ok(!otherWire.input.includes("v2 initial rules") && !otherWire.input.includes("v2 current rules"));
+    assert.equal(otherWire.body.reasoning?.effort, "low");
+    assert.ok(otherWire.tools.includes("shell"), otherWire.tools.join(","));
+
+    const stopped = await start(main, "original-3", "v2 cancel");
+    await cancelledModel.promise;
+    assert.equal((await provider.cancelRun(stopped)).accepted, true);
+    assert.equal((await exactTerminal(stopped)).status, "aborted");
+    const racing = await start(main, "original-4", "v2 race");
+    await raceModel.promise;
+    const pending = Promise.withResolvers();
+    const send = Promise.withResolvers();
+    const request = connection.request;
+    connection.request = async (endpoint, options) => {
+      if (endpoint === route + "/prompt" && options.body?.resume === false) {
+        pending.resolve();
+        await send.promise;
+      }
+      return request(endpoint, options);
+    };
+    try {
+      const late = provider.steerTurn({ run: racing, target: main, input: "v2 too late", clientUserMessageId: "steer-2" });
+      await pending.promise;
+      raceStep.resolve();
+      await waitFor(async () => !(await request("/api/session/active", { directory })).data[main.threadId], "native idle");
+      const before = calls.length;
+      send.resolve();
+      await assert.rejects(late, { deliveryOutcome: "not-sent" });
+      assert.equal((await exactTerminal(racing)).status, "completed");
+      assert.equal(calls.length, before);
+      assert.deepEqual((await request(route + "/inbox", { directory })).data, []);
+    } finally {
+      send.resolve();
+      connection.request = request;
+    }
+
+    await server.close();
+    server.resume();
+    const restored = (await provider.credentials()).providers.find(row => row.id === "openai");
+    assert.deepEqual(restored.monthlyBudget, budget);
+    assert.ok(restored.monthlySpend.priced > 3);
+    const replacement = (await provider.credentials({ operation: "save", provider: "openai", key: "replacement-v2-fixture" }))
+      .providers.find(row => row.id === "openai");
+    assert.deepEqual(replacement.monthlyBudget, budget);
+    assert.equal(replacement.monthlySpend.usd, null);
+  } finally {
+    firstStep.resolve();
+    raceStep.resolve();
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+
+test("OpenCode 2.4.5 imports the existing session from a SQLite snapshot", {
+  skip: !executable || !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-v2-migration-"));
+  const directory = path.join(root, "repo");
+  const profileDirectory = path.join(root, "profile");
+  await mkdir(directory);
+  const prompts = [];
+  let origin;
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.method === "GET" && (request.url === "/api.json" || request.url.startsWith("/experimental/v2.0/api.json"))) {
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: {
+          id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: origin + "/v1",
+          models: {
+            [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Migration model", release_date: "2026-01-01",
+              reasoning: false, attachment: false, tool_call: false, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+              provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+            },
+          },
+        },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(404).end(); return; }
+    assert.equal(request.url, "/v1/responses");
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    if (body.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(response, "title", "Synthetic title");
+    }
+    prompts.push(JSON.stringify(body.input));
+    return textResponse(response, prompts.length, "migration control answer " + prompts.length);
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  origin = "http://127.0.0.1:" + upstream.address().port;
+  const configure = binary => new OpenCodeServer({ config: { executable: binary }, profileDirectory,
+    baseURL: origin + "/v1", modelsURL: origin });
+  let server = configure(executable);
+  const completions = new Map();
+  const attachProvider = () => createOpenCodeProvider({
+    server, creationTarget: () => ({ projectRoot: directory, title: "Migrated session" }),
+    resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL),
+    saveState: async () => {}, reindexRun() {}, complete: async (run, result) => completions.set(run.turnId, result),
+  });
+  const start = async (provider, target, original, text) => {
+    const run = createManagedTaskRun({ ...target, clientUserMessageId: original });
+    await provider.launchTurn(run, text);
+    return waitFor(() => completions.get(run.turnId), "migration fixture terminal");
+  };
+  const discoverModel = async () => {
+    const connection = await server.connect();
+    await waitFor(async () => (await server.providers(connection, { refresh: true }))
+      .find(row => row.id === "openai")?.models.some(model => model.id === OPEN_CODE_MODEL), "migration fixture model");
+    return connection;
+  };
+  try {
+    await server.vault.update("openai", "migration-isolated-key");
+    const legacyProvider = attachProvider();
+    await discoverModel();
+    const task = await legacyProvider.createTask();
+    const first = await start(legacyProvider, task, "v1-original", "v1 migration control prompt");
+    assert.equal(first.answer, "migration control answer 1");
+    await server.close();
+    const oldFile = path.join(profileDirectory, "data", "opencode", "opencode.db");
+    const previous = await readFile(oldFile);
+    server = configure(v2Executable);
+    const v2Provider = attachProvider();
+    const connection = await discoverModel();
+    const history = await connection.request("/api/session/" + task.threadId + "/message", { directory });
+    assert.ok(history.data.some(item => item.type === "user" && item.text === "v1 migration control prompt"));
+    assert.ok(history.data.some(item => item.type === "assistant" && item.content.some(part => part.text === first.answer)));
+    const second = await start(v2Provider, task, "v2-original", "v2 continuation control prompt");
+    assert.equal(second.answer, "migration control answer 2");
+    assert.match(prompts.at(-1), /v1 migration control prompt.+v2 continuation control prompt/u);
+    assert.deepEqual(await readFile(oldFile), previous);
+    await server.close();
+    server = configure(v2Executable);
+    const reopened = await discoverModel();
+    const continued = await reopened.request("/api/session/" + task.threadId + "/message", { directory });
+    assert.ok(continued.data.some(item => item.type === "user" && item.text === "v2 continuation control prompt"));
+    assert.deepEqual(await readFile(oldFile), previous);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
 test("a started Hub manages OpenCode API keys in Accounts and routes each selected model", {
   skip: !executable || process.platform !== "win32", timeout: 180_000,
 }, async t => {
@@ -926,9 +1272,13 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   }
 });
 
-test("native Hub task tool reads from two managed OpenCode Streams in the same directory", {
-  skip: !executable || process.platform !== "win32", timeout: 45_000,
-}, async t => {
+for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
+  test(`native Hub task tool reads from two managed OpenCode ${generation} Streams in the same directory`, {
+    skip: !toolExecutable || process.platform !== "win32", timeout: 45_000,
+  }, nativeHubToolFixture.bind(null, toolExecutable));
+}
+
+async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
   const { HubMcpService } = await import("../../src/application/hub-mcp-service.mjs");
   const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
@@ -954,24 +1304,36 @@ test("native Hub task tool reads from two managed OpenCode Streams in the same d
   const observed = [];
   const completed = new Map();
   let requests = 0;
-  let providerServer;
+  let providerServer, origin;
   const upstream = createServer((req, res) => void (async () => {
-    if (req.url === "/api.json" && req.method === "GET") {
+    if (req.method === "GET" && (req.url === "/api.json" || req.url.startsWith("/experimental/v2.0/api.json"))) {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"],
-        npm: "@ai-sdk/openai", models: {} } }));
+        npm: "@ai-sdk/openai", api: origin + "/v1", models: {
+          [OPEN_CODE_MODEL]: {
+            id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
+            reasoning: false, attachment: false, tool_call: true, temperature: true,
+            limit: { context: 128_000, output: 8_192 },
+            provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+          },
+        },
+      } }));
       return;
     }
+    if (req.method !== "POST") { res.writeHead(404).end(); return; }
     assert.equal(req.url, "/v1/responses");
     const wire = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
     assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|context_token/u);
+    if (wire.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(res, "title", "Synthetic title");
+    }
     requests++;
     const step = requests % 3;
     if (step === 1) {
       const tools = wire.tools.map(item => item.name);
       assert.ok(tools.includes("hub_context_get"));
       assert.ok(tools.includes("hub_task_get"));
-      assert.ok(!tools.some(name => /hub_task_update|bash|apply_patch/u.test(name)));
+      assert.ok(!tools.some(name => /hub_task_update|bash|apply_patch|shell|patch/u.test(name)));
       toolResponse(res, requests, "hub_context_get", {});
     } else if (step === 2) {
       const stream = streams[Math.floor((requests - 1) / 3)];
@@ -988,9 +1350,9 @@ test("native Hub task tool reads from two managed OpenCode Streams in the same d
   try {
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
-    const origin = "http://127.0.0.1:" + upstream.address().port;
+    origin = "http://127.0.0.1:" + upstream.address().port;
     providerServer = new OpenCodeServer({
-      config: { executable, allowTools: false }, profileDirectory: path.join(root, "opencode"),
+      config: { executable: toolExecutable, allowTools: false }, profileDirectory: path.join(root, "opencode"),
       credential: () => "synthetic-only", baseURL: origin + "/v1", modelsURL: origin,
     });
     const adapter = createOpenCodeProvider({
@@ -1008,6 +1370,11 @@ test("native Hub task tool reads from two managed OpenCode Streams in the same d
         return hub.call(tool, { ...args, context_token });
       },
     });
+    if (toolExecutable === v2Executable) {
+      const connection = await providerServer.connect();
+      await waitFor(async () => (await providerServer.providers(connection, { refresh: true }))
+        .find(row => row.id === "openai")?.models.length, "native V2 tool model");
+    }
     for (const [index, stream] of streams.entries()) {
       const native = await adapter.createTask();
       await catalog.bindThread({ streamId: stream.id, provider: "opencode", threadId: native.threadId, projectRoot });
@@ -1034,4 +1401,4 @@ test("native Hub task tool reads from two managed OpenCode Streams in the same d
     taskStore.close();
     await cleanupE2eTemporaryRoot(root);
   }
-});
+}
