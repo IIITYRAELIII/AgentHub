@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setImmediate as flushTurn, setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 
 import {
   browserEnvironment, CodexPlaywrightSessions, windowsDefaultChannel,
@@ -25,8 +25,27 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
     readDefaultChannel: () => configured,
     openStore,
     readChromeProfile,
+    readExtensionProfile: async () => null,
     ...approval,
     startClient: async (args, _signal, options) => {
+      const pages = [];
+      let selected;
+      const browserContext = {
+        pages: () => [...pages],
+        newPage: async () => {
+          const page = {
+            context: () => browserContext, url: () => "about:blank",
+            close: async () => {
+              pages.splice(pages.indexOf(page), 1);
+              if (selected === page) selected = pages[0];
+            },
+          };
+          pages.push(page);
+          selected ??= page;
+          return page;
+        },
+      };
+      await browserContext.newPage();
       const client = {
         args, cwd: options?.cwd, environment: options?.environment, requests: [], closed: 0,
         async listTools() {
@@ -34,6 +53,14 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
         },
         async callTool(request, _schema, options) {
           this.requests.push(request);
+          if (request.name === "browser_run_code_unsafe") {
+            const callback = Function("return (" + request.arguments.code + ")")();
+            return ok("### Result\n" + JSON.stringify(await callback(selected ?? await browserContext.newPage())));
+          }
+          if (request.name === "browser_tabs" && request.arguments.action === "select") {
+            selected = pages[request.arguments.index];
+            return ok("selected");
+          }
           return this.requests.length === 1 ? probe(this, options.signal) : action(this, request, options.signal);
         },
         async close() { this.closed += 1; },
@@ -209,7 +236,7 @@ test("stopping Hub aborts an unverified clipboard approval without a vault write
   assert.equal(writes, 0);
 });
 
-test("copied approval survives reconstruction in the real Windows vault until revocation", {
+test("saved Chrome approval survives restart while group recovery uses Allow", {
   skip: process.platform !== "win32",
 }, async t => {
   const token = "B".repeat(43);
@@ -223,24 +250,25 @@ test("copied approval survives reconstruction in the real Windows vault until re
 
   const second = await fixture(t, { approval: { ...approval, dataDir } });
   await second.sessions.manage(a, { action: "connect", browser: "chrome" });
-  assert.equal((await second.state(a, "ready")).approval, "profile-token");
-  assert.equal(second.clients[0].environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
+  assert.equal((await second.state(a, "ready")).approval, undefined);
+  assert.equal(second.clients[0].environment, undefined);
+  assert.ok(second.clients[0].args.includes("--profile-dir-name=Default"));
+  assert.equal((await readFile(vault, "ascii")).includes(token), false);
   await second.sessions.manage(a, { action: "revoke_token", confirmed: true });
   await assert.rejects(readFile(vault), { code: "ENOENT" });
 });
 
-test("same Stream reuses its connection across Threads, concurrent Streams own different native clients", async t => {
+test("concurrent Streams share a profile client and can only close their own tabs", async t => {
   const { sessions, clients, state } = await fixture(t);
   const [first, second] = await Promise.all([a, b].map(caller => sessions.manage(caller, { action: "connect" })));
   assert.equal(first.state, "connecting");
   assert.equal(second.state, "connecting");
   const [readyA, readyB] = await Promise.all([a, b].map(caller => state(caller, "ready")));
-  assert.notEqual(readyA.group, readyB.group);
+  assert.equal(readyA.group, readyB.group);
   assert.equal(readyA.route, "extension");
   assert.equal(readyB.route, "extension");
-  assert.equal(clients.length, 2);
+  assert.equal(clients.length, 1);
   assert.ok(clients.every(client => client.args.includes("--extension")));
-  assert.notEqual(clients[0].cwd, clients[1].cwd);
   for (const client of clients) {
     assert.ok(path.isAbsolute(client.cwd));
     assert.ok(client.args.includes("--output-dir=" + client.cwd));
@@ -249,17 +277,22 @@ test("same Stream reuses its connection across Threads, concurrent Streams own d
   assert.equal((await sessions.manage(rotated, { action: "connect" })).group, readyA.group);
   const tools = await sessions.manage(rotated, { action: "tools" });
   assert.deepEqual(tools.tools.map(tool => tool.name), ["browser_tabs", "browser_navigate"]);
-  const clientA = clients.find(client => client.args.includes("--session-name=" + readyA.group));
-  const clientB = clients.find(client => client.args.includes("--session-name=" + readyB.group));
-  await sessions.call(rotated, list);
-  assert.equal(clientA.requests.length, 2);
-  assert.equal(clientB.requests.length, 1);
+  const [client] = clients;
+  assert.ok(client.args.includes("--session-name=" + readyA.group));
+  const tab = (caller, action, index) => sessions.call(caller, { name: "browser_tabs", arguments: { action, index } });
+  await tab(a, "new");
+  await tab(b, "new");
+  assert.match((await tab(b, "close", 1)).content[0].text, /only close/i);
+  assert.match((await tab(b, "close", 0)).content[0].text, /only close/i);
+  assert.match((await sessions.call(b, list)).content[0].text, /- 2: \(current\)/u);
   await assert.rejects(sessions.call(rotated, { name: "browser_run_code_unsafe" }), /Unsupported/);
   await assert.rejects(sessions.call({ ...a, provider: "claude" }, list), /Codex Stream/);
   await sessions.manage(rotated, { action: "disconnect" });
-  assert.equal(clientA.closed, 1);
-  assert.equal(clientB.closed, 0);
+  assert.equal(client.closed, 0);
   assert.equal((await state(b, "ready")).group, readyB.group);
+  assert.match((await sessions.call(b, list)).content[0].text, /- 1: \(current\)/u);
+  await tab(b, "close", 1);
+  assert.doesNotMatch((await sessions.call(b, list)).content[0].text, /- 1:/u);
 });
 
 test("Windows reads HTTPS UserChoice first and uses HTTP when HTTPS has no choice", async () => {
@@ -369,7 +402,6 @@ test("concurrent onboarding shares a pending store launch and later onboarding s
   const opened = [];
   const firstLaunch = Promise.withResolvers();
   const launchStarted = Promise.withResolvers();
-  const laterProbe = Promise.withResolvers();
   const { sessions, state } = await fixture(t, {
     openStore: (browser, url) => {
       opened.push([browser, url]);
@@ -377,17 +409,13 @@ test("concurrent onboarding shares a pending store launch and later onboarding s
       launchStarted.resolve();
       return firstLaunch.promise;
     },
-    probe: () => {
-      if (opened.length) laterProbe.resolve();
-      return missingExtension();
-    },
+    probe: () => missingExtension(),
   });
   try {
     await sessions.manage(a, { action: "connect" });
     await Promise.race([launchStarted.promise, state(a, "extension_required")]);
     await sessions.manage(b, { action: "connect" });
-    await Promise.race([laterProbe.promise, state(b, "extension_required")]);
-    await flushTurn();
+    await delay(20);
     assert.equal((await sessions.manage(b, { action: "status" })).state, "connecting");
     assert.deepEqual(opened, [["chrome", extensionStore]]);
   } finally {
@@ -450,7 +478,7 @@ for (const browser of ["chrome", "msedge"]) {
     assert.ok(clients[1].args.includes(`--browser=${browser}`));
     assert.ok(clients[1].args.includes("--isolated"));
     assert.ok(clients[2].args.includes("--isolated"));
-    assert.equal(clients[0].cwd, clients[2].cwd);
+    assert.notEqual(clients[0].cwd, clients[2].cwd);
   });
 }
 
@@ -509,7 +537,7 @@ test("Chrome opt-in binds its local profile and token to extension launches only
   assert.ok(clients[0].args.includes("--redact-url-params=token"));
   assert.ok(!clients[0].args.some(arg => arg.includes(token)));
   assert.deepEqual(clients[0].environment, { PLAYWRIGHT_MCP_EXTENSION_TOKEN: token });
-  const result = await sessions.call(a, list);
+  const result = await sessions.call(a, { name: "browser_navigate", arguments: { url: "about:blank" } });
   assert.equal(result.structuredContent.value, "[redacted]");
   assert.ok(!JSON.stringify(result).includes(token));
   await sessions.manage(a, { action: "disconnect" });

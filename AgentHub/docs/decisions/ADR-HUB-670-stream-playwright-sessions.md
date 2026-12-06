@@ -1,4 +1,4 @@
-# ADR-HUB-670. Official Playwright client per Codex Stream
+# ADR-HUB-670. Official Playwright client per browser profile
 
 ## Decision
 
@@ -8,15 +8,17 @@ Playwright Extension owns browser approval and native tab grouping. The SDK
 and package lock pin the transport and runtime dependencies. Package updates
 use the ordinary npm dependency path and extension updates use the browser.
 
-The authenticated Stream, independent of its current Thread or turn, owns one
-MCP client. A Stream can reconnect through the extension and select its
-existing free group. The Hub itself does not inspect browser credentials,
-install the extension, approve the connection or manipulate native groups.
-Only tab-scoped browser tools are forwarded. Separate installed Edge or Chrome
-uses an isolated profile with no native grouping. The Hub closes its dedicated
-clients when its MCP listener shuts down. User-owned browser processes remain
-owned by their browser. The Stream owns both the MCP working directory and
-the generated artifact directory, including explicitly named captures.
+Streams share one MCP client for each selected browser profile. They keep
+separate active tab selections and custody of the pages they open. Hub invokes
+a fixed internal Playwright program to open and close exact Page objects. The
+agent only receives the tab tool allowlist. Only the extension handles
+browser approval and native group membership. After transport loss the user
+can reclaim the existing free group through Allow. Recovered tabs whose
+custody cannot be re-established are preserved.
+
+Separate installed Edge or Chrome uses a Stream-owned isolated profile
+without native grouping. Hub closes its dedicated clients on shutdown.
+Shared clients use an output subdirectory for each Stream's captures.
 
 Windows auto selection reads the HTTPS UserChoice, with HTTP as a fallback if
 HTTPS has no recorded choice. It prefers that browser even when closed. After
@@ -30,7 +32,7 @@ it and later approves a regular Playwright connection in the same browser.
 
 ## Evidence
 
-Verify consent, native per-Stream grouping, tab reuse across turns and
+Verify consent, native per-profile grouping, tab reuse across turns and
 reconnect, untouched user tabs and isolated fallback. Verify the same CLI is
 present in production dependencies and can be resolved from the packaged Node
 runtime. The separate session is a supported route for an unavailable
@@ -53,8 +55,10 @@ Revocation removes the setting and
 disconnects Hub clients using it. Rotation in the extension separately
 invalidates the old token for other clients.
 
-With Playwright MCP 0.0.86 and Extension 0.6.0 a new client starts in a new tab,
-and reconnecting via the ordinary dialog remains the way to reclaim a group.
+With Playwright MCP 0.0.86 and Extension 0.6.0 a token starts in a fresh tab.
+Hub records a local group attempt before creating the connection. When any
+previous attempt may have left a group behind, the next connection uses Allow.
+A token import in this state verifies the token in an ungrouped connection.
 A valid token does not allow access to the profile's other open tabs.
 The unmodified official client sends the token in its local Chrome launch URL.
 Chrome removes the query token on the extension page before attaching. Host

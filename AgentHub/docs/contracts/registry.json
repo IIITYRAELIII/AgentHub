@@ -884,6 +884,7 @@
         "src/interfaces/mcp/hub-mcp-server.mjs",
         "src/application/hub-mcp-service.mjs",
         "src/providers/codex/codex-playwright-sessions.mjs",
+        "src/providers/codex/codex-playwright-shared-tabs.mjs",
         "src/infrastructure/filesystem/chrome-playwright-profile.mjs",
         "AGENT_HUB_GUIDE.md",
         "src/interfaces/cli/configure-chrome-playwright.mjs",

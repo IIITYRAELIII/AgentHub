@@ -35,13 +35,17 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-The authenticated caller's Stream owns the lifetime of one official Playwright
-MCP client. Later turns and Thread rotation in that Stream reuse that client.
-Concurrent Streams use distinct clients and serialize operations only within
-their own session. Tool requests cannot address another Stream or change the
-Playwright executable, debugger endpoint or browser profile path. The CLI's
-working directory and output directory are both owned by that Stream, so named
-snapshots and screenshots cannot fall back to the shared runtime directory.
+The authenticated caller's Stream joins one official Playwright extension
+client per selected browser profile. Streams retain their tab selection
+across turns and Thread rotation. Operations serialize on the shared client.
+Tab indices are resolved from that Stream's last list. Hub records tabs
+opened by each Stream and closes only those exact Page instances. A recovered
+group stays accessible after Allow. Tabs whose ownership cannot be proven
+after a transport loss stay open. Tool requests cannot address another Stream
+or pass a browser executable, debugger endpoint, or browser profile path.
+Named snapshots and screenshots use the requesting Stream's output directory
+within the shared client's directory. Standalone browser clients remain
+separate per Stream.
 
 Chrome and Edge attachment uses the official extension's approval and tab
 selection. The extension owns the native group and its tabs. Hub never
@@ -53,8 +57,10 @@ the official token page in a new tab in the named profile. An explicitly
 confirmed import in that Stream accepts only the extension's Copy format
 through the local Windows clipboard. The chosen profile must accept the
 copied token over the official Playwright connection before the vault is
-written. Failure preserves the previous approval. A successful verification
-becomes the Stream connection. Tool arguments, results and Hub logs
+written. Failure preserves the previous approval. Successful token verification
+can become the initial shared connection. If a browser profile may already
+have a Hub group, token verification is ungrouped and the user reclaims the
+group through Allow. Tool arguments, results and Hub logs
 carry no token. Explicit revocation clears the saved opt-in and disconnects
 Hub clients using it. Token-based approval starts with a new agent tab after a
 client restart with the pinned extension; pre-existing tabs and inactive

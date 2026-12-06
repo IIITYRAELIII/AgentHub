@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { access, mkdir } from "node:fs/promises";
+import { access, mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,13 +9,15 @@ import {
   clearChromePlaywrightProfile, isChromeProfileDirectory, readChromePlaywrightProfile,
   writeChromePlaywrightProfile,
 } from "../../infrastructure/filesystem/chrome-playwright-profile.mjs";
+import { SharedPlaywrightTabs } from "./codex-playwright-shared-tabs.mjs";
 
 const require = createRequire(import.meta.url);
 const run = promisify(execFile);
 const channels = ["chrome", "msedge"];
 const standaloneFallback = ["msedge", "chrome"];
-const extensionStoreUrl = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
-const extensionManageUrl = "chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html";
+const extensionId = "mmlmfjhmonkocbjadbfplnigmagldckm";
+const extensionStoreUrl = "https://chromewebstore.google.com/detail/playwright-extension/" + extensionId;
+const extensionManageUrl = "chrome-extension://" + extensionId + "/manage.html";
 const profileActions = new Set(["open_token_page", "save_copied_token", "revoke_token"]);
 const extensionInstallMessage = "Install the Playwright Extension in this browser, confirm the installation, and tell the agent when it's ready.";
 const tabTools = new Set([
@@ -81,6 +83,27 @@ export async function windowsDefaultChannel(readProgId = scheme => registryStrin
 
 async function defaultChannel() {
   return process.platform === "win32" ? windowsDefaultChannel() : null;
+}
+
+async function activeExtensionProfile(browser) {
+  if (process.platform !== "win32" || !process.env.LOCALAPPDATA) return null;
+  const product = browser === "chrome" ? ["Google", "Chrome"] : ["Microsoft", "Edge"];
+  const root = path.join(process.env.LOCALAPPDATA, ...product, "User Data");
+  const load = async filename => JSON.parse(await readFile(filename, "utf8").catch(() => "{}"));
+  const last = await load(path.join(root, "Local State")).then(value => value.profile?.last_used, () => undefined);
+  const directories = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const known = directories.filter(entry => entry.isDirectory() && /^(Default|Profile \d+)$/u.test(entry.name)).map(entry => entry.name);
+  const preferred = isChromeProfileDirectory(last) ? last : "Default";
+  for (const directory of new Set([preferred, ...known])) {
+    const profile = path.join(root, directory);
+    if (await access(path.join(profile, "Extensions", extensionId)).then(() => true, () => false)) return directory;
+    for (const filename of ["Secure Preferences", "Preferences"]) {
+      if (await load(path.join(profile, filename)).then(value => Boolean(value.extensions?.settings?.[extensionId]), () => false)) {
+        return directory;
+      }
+    }
+  }
+  return preferred;
 }
 
 async function openBrowserPage(browser, url, signal, profileDirectory) {
@@ -220,8 +243,23 @@ function assertCaller(context) {
   if (context?.provider !== "codex" || !context.streamId) throw new Error("Browser tools require a Codex Stream");
 }
 
+async function waitForConnection(pending, signal) {
+  signal.throwIfAborted();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export class CodexPlaywrightSessions {
   #sessions = new Map();
+  #shared = new Map();
   #pendingStoreLaunches = new Map();
   #profileSetups = new Map();
   #profileOperations = Promise.resolve();
@@ -231,7 +269,8 @@ export class CodexPlaywrightSessions {
   constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels,
     readDefaultChannel = defaultChannel, openStore = openBrowserPage,
     openTokenPage = openBrowserPage, readClipboardToken = readPlaywrightClipboardToken,
-    platform = process.platform, readChromeProfile = () => readChromePlaywrightProfile(dataDir),
+    platform = process.platform, readExtensionProfile = activeExtensionProfile,
+    readChromeProfile = () => readChromePlaywrightProfile(dataDir),
     writeChromeProfile = settings => writeChromePlaywrightProfile(dataDir, settings),
     clearChromeProfile = () => clearChromePlaywrightProfile(dataDir) } = {}) {
     this.directory = path.join(dataDir, "playwright-mcp");
@@ -240,6 +279,7 @@ export class CodexPlaywrightSessions {
     this.readDefaultChannel = readDefaultChannel;
     this.openStore = openStore;
     this.platform = platform;
+    this.readExtensionProfile = readExtensionProfile;
     this.openTokenPage = openTokenPage;
     this.readClipboardToken = readClipboardToken;
     this.readChromeProfile = readChromeProfile;
@@ -276,6 +316,7 @@ export class CodexPlaywrightSessions {
     }
     const retryBrowser = session?.state === "extension_required" && ["auto", "separate", session.browser].includes(browser)
       ? session.browser : null;
+    if (session?.shared) await this.#leaveShared(context.streamId, session);
     session = this.#newSession(context, browser, retryBrowser);
     this.#sessions.set(context.streamId, session);
     session.connecting = this.#connect(session).catch(async error => {
@@ -302,7 +343,9 @@ export class CodexPlaywrightSessions {
       retryBrowser,
       group: "Hub · " + label + " · " + streamKey.slice(0, 8),
       output: path.join(this.directory, streamKey),
+      personalOutput: path.join(this.directory, streamKey),
       controller: new AbortController(),
+      streamId: context.streamId,
     };
   }
 
@@ -310,6 +353,136 @@ export class CodexPlaywrightSessions {
     const next = this.#profileOperations.then(operation);
     this.#profileOperations = next.then(() => {}, () => {});
     return next;
+  }
+
+  #sharedKey(browser, directory) {
+    return createHash("sha256").update(JSON.stringify([
+      browser, this.platform === "win32" ? directory?.toLowerCase() : directory,
+    ])).digest("hex");
+  }
+
+  #groupHistory(browser, directory) {
+    return path.join(this.directory, "profiles", this.#sharedKey(browser, directory), "group-attempted");
+  }
+
+  async #reserveGroup(browser, directory) {
+    const file = this.#groupHistory(browser, directory);
+    await mkdir(path.dirname(file), { recursive: true });
+    try {
+      const handle = await open(file, "wx");
+      await handle.close();
+      return true;
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
+  }
+
+  #startShared(browser, directory, token, verification) {
+    const key = this.#sharedKey(browser, directory);
+    const existing = this.#shared.get(key);
+    if (existing) return existing;
+    const shared = {
+      key, browser, directory, route: "extension", state: "connecting",
+      group: "Agent Hub · " + key.slice(0, 8),
+      output: path.dirname(this.#groupHistory(browser, directory)),
+      controller: new AbortController(),
+      members: new Set(),
+    };
+    this.#shared.set(key, shared);
+    shared.connecting = (async () => {
+      const firstGroup = await this.#reserveGroup(browser, directory);
+      if (verification && !firstGroup) return { verificationOnly: true };
+      shared.profileToken = firstGroup ? token : undefined;
+      for (const member of shared.members) member.profileToken = shared.profileToken;
+      const outcome = await this.#probePlaywright(shared, { directory, token: shared.profileToken }, verification ? 20_000 : 120_000);
+      if (outcome.result.isError === true && firstGroup
+          && (hasBrowserError(outcome.result, "Playwright Extension not found in ")
+            || hasBrowserError(outcome.result, "Invalid token") || unavailableExtension(outcome.result, browser))) {
+        await unlink(this.#groupHistory(browser, directory));
+      }
+      if (outcome.result.isError !== true && !shared.clientClosed) {
+        shared.tabs = new SharedPlaywrightTabs(shared.client, shared.controller.signal);
+        shared.tools = outcome.tools;
+        shared.state = "ready";
+      }
+      if (!verification && hasBrowserError(outcome.result, "Playwright Extension not found in ")) {
+        outcome.installation = await this.#requestInstallation(browser, directory, shared.controller.signal);
+      }
+      return outcome;
+    })();
+    return shared;
+  }
+
+  #attachShared(session, shared) {
+    session.shared = shared;
+    session.group = shared.group;
+    session.profileToken = shared.profileToken;
+    session.output = path.join(shared.output, "streams", path.basename(session.personalOutput));
+    shared.members.add(session);
+  }
+
+  #releaseShared(shared) {
+    return shared.closing ??= (async () => {
+      shared.controller.abort();
+      await shared.connecting.catch(() => {});
+      await closeClient(shared);
+      if (this.#shared.get(shared.key) === shared) this.#shared.delete(shared.key);
+    })();
+  }
+
+  async #leaveShared(streamId, session) {
+    const shared = session.shared;
+    if (!shared) return;
+    if (shared.state === "ready" && !shared.clientClosed) {
+      await shared.tabs.closeOwned(streamId);
+    }
+    shared.members.delete(session);
+    session.shared = null;
+    session.output = session.personalOutput;
+    if (shared.tabs?.empty) await this.#retireEmptyGroup(shared);
+    else if (!shared.members.size) await this.#releaseShared(shared);
+  }
+
+  async #retireEmptyGroup(shared) {
+    for (const member of shared.members) {
+      if (member.state !== "ready") continue;
+      member.state = "failed";
+      member.error = "The group has no open tabs. Reconnect before creating another tab.";
+    }
+    await this.#releaseShared(shared);
+  }
+
+  async #joinShared(session, directory, token) {
+    let shared = this.#shared.get(this.#sharedKey(session.browser, directory));
+    if (shared?.closing) {
+      await shared.closing;
+      shared = null;
+    }
+    session.controller.signal.throwIfAborted();
+    shared ??= this.#startShared(session.browser, directory, token, false);
+    this.#attachShared(session, shared);
+    try {
+      const outcome = await waitForConnection(shared.connecting, session.controller.signal);
+      session.controller.signal.throwIfAborted();
+      if (shared.clientClosed) throw new Error("Playwright disconnected. Reconnect and select the existing Agent Hub group.");
+      if (outcome.verificationOnly) throw new Error("Chrome profile verification is in progress. Try connecting again shortly.");
+      if (shared.state === "ready") {
+        if (shared.profileToken && !shared.initialClaimed) {
+          shared.initialClaimed = true;
+          await shared.tabs.claimInitialTokenTab(session.streamId);
+        }
+        session.profileToken = shared.profileToken;
+        session.tools = shared.tools;
+        session.state = "ready";
+      } else {
+        await this.#leaveShared(session.streamId, session);
+      }
+      return outcome;
+    } catch (error) {
+      await this.#leaveShared(session.streamId, session);
+      throw new Error(withoutProfileToken(error.message, shared.profileToken));
+    }
   }
 
   async #manageProfile(context, action, requestedDirectory, confirmed) {
@@ -337,9 +510,10 @@ export class CodexPlaywrightSessions {
       if (action === "save_copied_token") {
         const directory = this.#profileSetups.get(streamId);
         if (!directory) throw new Error("Open the Playwright token page for this Stream first.");
-        await this.#verifyAndSaveProfile(context, directory);
+        const connected = await this.#verifyAndSaveProfile(context, directory);
         this.#profileSetups.delete(streamId);
-        return { state: "token_saved", browser: "chrome", profileDirectory: directory };
+        return { state: "token_saved", browser: "chrome", profileDirectory: directory,
+          ...(!connected && { connectionRequired: true }) };
       }
       try {
         await this.clearChromeProfile();
@@ -361,6 +535,7 @@ export class CodexPlaywrightSessions {
       throw new Error("Disconnect the existing Stream browser before setting up Chrome profile approval.");
     }
 
+    if (previous?.shared) await this.#leaveShared(streamId, previous);
     const session = this.#newSession(context, "chrome");
     Object.assign(session, { route: "extension", browser: "chrome" });
     this.#sessions.set(streamId, session);
@@ -372,11 +547,32 @@ export class CodexPlaywrightSessions {
         if (!token) throw new Error("Use the Copy to clipboard button in the Playwright Extension Token section and try again.");
         const profile = { directory, token };
         session.profileToken = token;
+        const key = this.#sharedKey("chrome", directory);
+        const live = this.#shared.get(key);
+        let grouped = false;
         try {
-          await mkdir(session.output, { recursive: true });
-          const { tools, result } = await this.#probePlaywright(session, profile, 20_000);
-          if (result.isError === true || session.clientClosed) throw new Error();
-          session.tools = tools;
+          if (!live) {
+            const shared = this.#startShared("chrome", directory, token, true);
+            this.#attachShared(session, shared);
+            const outcome = await waitForConnection(shared.connecting, signal);
+            if (outcome.verificationOnly) await this.#leaveShared(streamId, session);
+            else {
+              if (outcome.result.isError === true || shared.clientClosed) throw new Error();
+              await shared.tabs.claimInitialTokenTab(streamId);
+              shared.initialClaimed = true;
+              session.tools = shared.tools;
+              grouped = true;
+            }
+          }
+          if (!grouped) {
+            await mkdir(session.output, { recursive: true });
+            const { result } = await this.#probePlaywright(session, profile, 20_000, false);
+            if (result.isError === true || session.clientClosed) throw new Error();
+            const tabs = new SharedPlaywrightTabs(session.client, signal);
+            await tabs.claimInitialTokenTab(streamId);
+            await tabs.closeOwned(streamId);
+            await closeClient(session);
+          }
         } catch {
           signal.throwIfAborted();
           throw new Error("Chrome did not verify the copied token in the selected profile. Copy it from that profile and try again.");
@@ -387,9 +583,15 @@ export class CodexPlaywrightSessions {
         } catch {
           throw new Error("The Playwright token could not be saved in the local Windows vault.");
         }
-        if (!signal.aborted) this.#updateConnectedState(session);
+        if (!signal.aborted) {
+          if (grouped) this.#updateConnectedState(session);
+          else if (previous) this.#sessions.set(streamId, previous);
+          else this.#sessions.delete(streamId);
+        }
+        return grouped && !signal.aborted;
       } catch (error) {
         try {
+          await this.#leaveShared(streamId, session);
           await closeClient(session);
         } catch {
           if (!signal.aborted) {
@@ -406,7 +608,7 @@ export class CodexPlaywrightSessions {
       }
     })();
     session.connecting = attempt.then(() => {}, () => {});
-    await attempt;
+    return attempt;
   }
 
   async call(context, { name, arguments: args = {} }) {
@@ -427,9 +629,13 @@ export class CodexPlaywrightSessions {
     if (session.busy) throw new Error("This Stream already has a browser action in progress");
     session.busy = true;
     try {
-      const result = await session.client.callTool({ name, arguments: args }, undefined, {
+      const result = session.shared ? await session.shared.tabs.invoke(session, context.streamId, name, args)
+        : await session.client.callTool({ name, arguments: args }, undefined, {
         timeout: 45_000, signal: session.controller.signal,
       });
+      if (session.shared?.tabs.empty) {
+        await this.#retireEmptyGroup(session.shared);
+      }
       return withoutProfileToken(result, session.profileToken);
     } catch (error) {
       if (!session.profileToken) throw error;
@@ -457,10 +663,7 @@ export class CodexPlaywrightSessions {
     ]);
   }
 
-  async #offerExtension(session, profileDirectory) {
-    const { browser, controller: { signal } } = session;
-    await closeClient(session);
-    signal.throwIfAborted();
+  async #requestInstallation(browser, profileDirectory, signal) {
     const key = JSON.stringify([browser, profileDirectory ?? null]);
     let launch = this.#pendingStoreLaunches.get(key);
     if (!launch) {
@@ -472,28 +675,28 @@ export class CodexPlaywrightSessions {
     }
     const launchRequested = await launch;
     signal.throwIfAborted();
-    session.installation = {
+    return {
       url: extensionStoreUrl, launchRequested,
       ...(browser === "chrome" && this.platform === "win32" && { persistentApprovalAvailable: true }),
       message: profileDirectory
         ? "Install the Playwright Extension in the configured Chrome profile, then check its local token and tell the agent when ready."
         : extensionInstallMessage,
     };
-    session.state = "extension_required";
   }
 
-  async #probePlaywright(session, profile, timeout) {
+  async #probePlaywright(session, profile, timeout, group = true) {
     const { browser, route, controller: { signal } } = session;
     signal.throwIfAborted();
     const args = [
       "--browser=" + browser, "--output-dir=" + session.output,
       "--timeout-navigation=30000",
-      ...(route === "extension" ? ["--extension", "--session-name=" + session.group] : ["--isolated"]),
-      ...(profile ? ["--profile-dir-name=" + profile.directory, "--redact-url-params=token"] : []),
+      ...(route === "extension" ? ["--extension", "--no-webmcp", group ? "--session-name=" + session.group : "--no-tab-group"] : ["--isolated"]),
+      ...(profile?.directory ? ["--profile-dir-name=" + profile.directory] : []),
+      ...(profile?.token ? ["--redact-url-params=token"] : []),
     ];
     const client = await this.startClient(args, signal, {
       cwd: session.output,
-      ...(profile && { environment: { PLAYWRIGHT_MCP_EXTENSION_TOKEN: profile.token } }),
+      ...(profile?.token && { environment: { PLAYWRIGHT_MCP_EXTENSION_TOKEN: profile.token } }),
     });
     session.client = client;
     session.clientClosed = false;
@@ -502,6 +705,12 @@ export class CodexPlaywrightSessions {
       if (session.client !== client) return;
       session.clientClosed = true;
       if (session.state === "ready") this.#updateConnectedState(session);
+      for (const member of session.members ?? []) {
+        if (member.state !== "ready") continue;
+        member.clientClosed = true;
+        this.#updateConnectedState(member);
+      }
+      if (session.key && session.state === "failed") void this.#releaseShared(session).catch(() => {});
     };
     const { tools } = withoutProfileToken(await client.listTools({}, { timeout: 8_000, signal }), session.profileToken);
     const result = await client.callTool({ name: "browser_tabs", arguments: { action: "list" } }, undefined, {
@@ -533,20 +742,23 @@ export class CodexPlaywrightSessions {
           signal.throwIfAborted();
           const settings = await this.readChromeProfile();
           signal.throwIfAborted();
-          session.profileToken = settings?.token;
           return settings;
         }) : null;
-      const { tools, result } = await this.#probePlaywright(session, profile, route === "extension" ? 120_000 : 40_000);
+      const directory = route === "extension" ? profile?.directory ?? await this.readExtensionProfile(browser) : null;
+      const { tools, result, installation } = route === "extension" ? await this.#joinShared(session, directory, profile?.token)
+        : await this.#probePlaywright(session, profile, 40_000);
       if (result.isError !== true) {
+        if (route === "extension") return;
         session.tools = tools;
         this.#updateConnectedState(session);
         return;
       }
       if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
-        await this.#offerExtension(session, profile?.directory);
+        session.installation = installation;
+        session.state = "extension_required";
         return;
       }
-      if (profile && !unavailableExtension(result, browser)) {
+      if (session.profileToken && !unavailableExtension(result, browser)) {
         throw new Error("Playwright could not attach to the configured Chrome profile. Check the extension and update its local token.");
       }
       if (route === "extension" ? unavailableExtension(result, browser) : unavailableBrowser(result, browser)) {
@@ -567,6 +779,7 @@ export class CodexPlaywrightSessions {
     session.disconnecting = (async () => {
       try {
         await session.connecting;
+        await this.#leaveShared(key, session);
         await closeClient(session);
         this.#sessions.delete(key);
       } catch (error) {
