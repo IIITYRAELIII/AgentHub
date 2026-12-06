@@ -11,6 +11,7 @@ import {
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
+import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
 import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
@@ -78,10 +79,6 @@ function fitActivityPage(identity, request, activities, maxBytes) {
     page.nextOffset = nextOffset;
   }
   return result;
-}
-
-function annotationRequest(message, receipt) {
-  return receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest;
 }
 
 function coalesceInterstreamRootAlias(messages, turn) {
@@ -812,10 +809,12 @@ export function createDesktopTaskHistoryFactory({
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
           .map(user => {
-            const text = user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())
-              ? displayUserPrompt(annotationRequest(user, receiptForUserMessage(provider, selectedThreadId, user))
-                ?? responseAnnotationDetails(user.text)?.request)
-              : "";
+            let text = "";
+            if (user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())) {
+              const receipt = receiptForUserMessage(provider, selectedThreadId, user);
+              const fields = responseAnnotationFields(user, user.text, receipt?.result);
+              text = displayUserPrompt(fields.responseAnnotationRequest ?? responseAnnotationDetails(user.text)?.request);
+            }
             return { provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
               itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
               sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations,
@@ -1128,7 +1127,9 @@ export function createDesktopTaskHistoryFactory({
     let committedOpening = false;
     const expected = params.knownFinal;
     const readCommitted = (identity) => sync("history-committed-answer", () => historyReader.committedAnswer?.(identity));
-    if (!completedOnly && expected?.provider === binding.provider && expected.threadId === binding.threadId && expected.turnId
+    if (!completedOnly && params.before == null && expected?.provider === binding.provider
+      && expected.threadId === binding.threadId && expected.turnId
+      && Number.isSafeInteger(expected.revision) && expected.revision > 0
       && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
       const terminal = readCommitted(expected);
       if (terminal && terminal.terminalRevision >= expected.revision
@@ -1181,18 +1182,20 @@ export function createDesktopTaskHistoryFactory({
       const matchingTurns = history.filter(item => String(item.id ?? "").trim() === completedTurnId);
       const priorTurn = matchingTurns[0];
       const priorRevision = Number(priorTurn?.terminalRevision ?? priorTurn?.completedAtRevision);
+      const syntheticItemId = `${completedTurnId}:agent:final`;
+      const committedCitationHint = committedOpening || completed.responseAnnotationReferences?.length > 0;
       const mayNeedTerminalProjection = binding.provider === "codex" && params.before == null
         && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
         && (!priorRevision || priorRevision === completed.terminalRevision)
         && matchingTurns.length <= 1 && matchingTurns.every(item => {
           const source = historySources.get(item);
           return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
-            && !completedHistoryTurn(item);
+            && (!completedHistoryTurn(item) || committedCitationHint && item.messages?.some(message => message.role === "agent"
+              && message.itemId === syntheticItemId && !Array.isArray(message.responseAnnotationReferences)));
         });
       const priorAgents = mayNeedTerminalProjection && Array.isArray(priorTurn?.messages)
         ? priorTurn.messages.filter(message => message?.role === "agent"
           && message.kind !== "subagent" && !String(message.itemId ?? "").includes(":subagent:")) : [];
-      const syntheticItemId = `${completedTurnId}:agent:final`;
       const priorFinal = priorAgents.find(message => message.itemId === syntheticItemId)
         ?? priorAgents.findLast(message => ["final", "final_answer", "finalAnswer"].includes(message.phase));
       const projectedReferences = Array.isArray(priorFinal?.responseAnnotationReferences)
@@ -1210,7 +1213,7 @@ export function createDesktopTaskHistoryFactory({
           citationSourceReceipts.set(id, receiptForUserMessage(binding.provider, binding.threadId, source));
         }
         const receipt = citationSourceReceipts.get(id);
-        return !Array.isArray(receipt?.result?.responseAnnotations) && !responseAnnotationDetails(source.text)?.items.length;
+        return !Array.isArray(responseAnnotationFields(source, source.text, receipt?.result).responseAnnotations);
       });
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
@@ -1542,16 +1545,6 @@ export function createDesktopTaskHistoryFactory({
               const text = role === "user"
                 ? displayUserPrompt(interstream?.text ?? displayText)
                 : sourceText;
-              const responseAnnotations = role === "user" && Array.isArray(
-                receipt?.result?.responseAnnotations ?? message.responseAnnotations,
-              )
-                ? (receipt?.result?.responseAnnotations ?? message.responseAnnotations)
-                : [];
-              const embeddedAnnotations = role === "user" && !responseAnnotations.length
-                ? responseAnnotationDetails(interstream?.text ?? sourceText)
-                : null;
-              const projectedAnnotations = responseAnnotations.length
-                ? responseAnnotations : embeddedAnnotations?.items ?? [];
               if (!["user", "agent"].includes(role) || (!text && !attachments.length)) return [];
               const taskReferencesOnly = attachments.length > 0
                 && attachments.every((attachment) => attachment?.kind === "task");
@@ -1592,13 +1585,8 @@ export function createDesktopTaskHistoryFactory({
                 ...(String(message?.model ?? "").trim()
                   ? { model: String(message.model).trim() }
                   : {}),
-                ...(role === "user" && projectedAnnotations.length
-                  ? {
-                    responseAnnotations: normalizedResponseAnnotations(projectedAnnotations),
-                    responseAnnotationRequest: displayUserPrompt(annotationRequest(message, receipt)
-                      ?? embeddedAnnotations?.request),
-                  }
-                  : {}),
+                ...(role === "user"
+                  ? responseAnnotationFields(message, interstream?.text ?? sourceText, receipt?.result) : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
                   ? { responseAnnotationReferences: references } : {}),
                 ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),

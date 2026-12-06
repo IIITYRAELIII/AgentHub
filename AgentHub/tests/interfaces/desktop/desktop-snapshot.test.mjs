@@ -1258,6 +1258,21 @@ test("desktopRunSnapshot leaves a sparse provider steer unbound from a remaining
   assert.deepEqual(snapshot.userMessages[1].attachments, []);
 });
 
+test("desktopRunSnapshot restores omitted citations without reviving an explicit source clear", () => {
+  const annotations = [{ text: "Selection", annotation: "Old comment" }];
+  const { desktopRunSnapshot, run } = fixture({
+    receiptForMessage: ({ provider, threadId, clientUserMessageId }) =>
+      provider === "codex" && threadId === "thread-1" && clientUserMessageId === "client-1"
+        ? { provider, threadId, clientUserMessageId, result: { responseAnnotations: annotations } }
+        : null,
+  });
+  const raw = "<response-annotations>" + JSON.stringify(annotations) + "</response-annotations>";
+  run.userMessages[0].text = raw;
+  assert.deepEqual(desktopRunSnapshot(run).userMessages[0].responseAnnotations, annotations);
+  run.userMessages[0].responseAnnotations = [];
+  assert.deepEqual(desktopRunSnapshot(run).userMessages[0].responseAnnotations, []);
+});
+
 test("desktopTaskSnapshot carries structural terminal citations with its body", () => {
   const { desktopTaskSnapshot, entry, state } = fixture({ run: null });
   const references = [{ index: 1, position: { start: 0, end: 8 } }];

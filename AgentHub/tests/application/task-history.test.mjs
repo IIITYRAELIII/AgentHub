@@ -1843,11 +1843,10 @@ test("managed history extracts each supplied user's raw quote before display pro
   mergeActiveTaskHistory(history, observed);
   const users = history[0].messages.filter((message) => message.role === "user");
   assert.deepEqual(users.map((message) => message.clientUserMessageId), ["root-client", "steer-client", "plain-client"]);
-  for (const user of users.slice(0, 2)) {
-    assert.equal(user.text, "чё?");
-    assert.deepEqual(user.responseAnnotations, annotations);
-    assert.equal(user.responseAnnotationRequest, "");
-  }
+  assert.deepEqual(users.slice(0, 2).map(user => user.text), ["чё?", "чё?"]);
+  assert.deepEqual(users[0].responseAnnotations, annotations);
+  assert.equal(users[0].responseAnnotationRequest, "");
+  assert.deepEqual(users[1].responseAnnotations, []);
   assert.equal(users[2].responseAnnotations, undefined);
   assert.equal(observed.userMessages[0].responseAnnotations, undefined);
 });

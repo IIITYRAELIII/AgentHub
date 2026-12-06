@@ -15,7 +15,8 @@ import {
 } from "../domain/claude-transcript.mjs";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
 import { codexAssistantResponseProjection, bindResponseAnnotationTarget, normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../domain/codex-response-annotation.mjs";
-import { normalizedResponseAnnotations, normalizedResponseAnnotationItemId } from "../domain/response-annotation-source.mjs";
+import { normalizedResponseAnnotationItemId } from "../domain/response-annotation-source.mjs";
+import { responseAnnotationDetails, responseAnnotationFields, stripInlineImageTags, stripUserServiceMarkup } from "../domain/response-annotation-prompt.mjs";
 import {
   hasCanonicalUserMessages,
   mergedUserMessageSnapshotAuthority,
@@ -24,7 +25,7 @@ import {
 } from "../domain/canonical-user-messages.mjs";
 
 import { EMPTY_TURN_COMPLETION_TEXT } from "../domain/history-page-visibility.mjs";
-export { EMPTY_TURN_COMPLETION_TEXT };
+export { EMPTY_TURN_COMPLETION_TEXT, responseAnnotationDetails };
 
 export function withoutMisclassifiedSubagentUsers(currentMessages, observedMessages) {
   const current = Array.isArray(currentMessages) ? currentMessages : [];
@@ -186,19 +187,6 @@ function inlineImageAttachments(value) {
       };
     })
     .filter((item) => item.path);
-}
-
-function stripInlineImageTags(value) {
-  return String(value ?? "")
-    .replace(/<image\b[^>]*>\s*(?:<\/image>)?/giu, "")
-    .trim();
-}
-
-function stripUserServiceMarkup(value) {
-  return stripInlineImageTags(value)
-    .replace(/<ide_[^>]+>[\s\S]*?<\/ide_[^>]+>/gi, "")
-    .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "")
-    .trim();
 }
 
 function uniquePathAttachments(values) {
@@ -515,46 +503,6 @@ function codexTurnMessages(turn, { userAuthor = "" } = {}) {
     return [];
   });
   return mergeSyntheticRolloutUsers(messages, turnId);
-}
-
-export function responseAnnotationDetails(value) {
-  const text = String(value ?? "");
-  const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/i);
-  if (!block) return null;
-
-  let annotations = [];
-  try {
-    const parsed = JSON.parse(block[1]);
-    if (Array.isArray(parsed)) annotations = parsed;
-  } catch {
-    // A malformed annotation container falls back to the explicit request text.
-  }
-
-  const items = normalizedResponseAnnotations(annotations);
-  const comments = items.flatMap((item, index) => (
-    item.annotation ? [{ index: index + 1, annotation: item.annotation }] : []
-  ));
-  const requestTail = text.slice((block.index ?? 0) + block[0].length);
-  const request = stripUserServiceMarkup(requestTail
-    .replace(/^\s*##\s*My request(?: for Codex)?:\s*/i, ""));
-  const selections = items
-    .map((item) => item.text)
-    .filter(Boolean);
-  const annotationText = comments.length === 1
-    ? comments[0].annotation
-    : comments
-      .map((item) => `Аннотация ${item.index}: ${item.annotation}`)
-      .join("\n");
-  const selectedText = !annotationText && !request
-    ? selections.length === 1
-      ? `Выделено: ${selections[0]}`
-      : selections.map((selection, index) => `Выделено ${index + 1}: ${selection}`).join("\n")
-    : "";
-  const displayText = [annotationText, selectedText, request]
-    .filter(Boolean)
-    .join("\n\n")
-    .trim() || "Аннотация к предыдущему ответу";
-  return { items, request, displayText };
 }
 
 function responseAnnotationPrompt(value) {
@@ -914,11 +862,14 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
           const firstUser = messages.findIndex(message => message?.role === "user");
           if (firstUser >= 0 && firstUser < end) index = firstUser;
         }
-        messages.splice(index, 0, structuredClone(user));
-      } else if (!Array.isArray(existing[0].responseAnnotations) && Array.isArray(user.responseAnnotations)) {
-        existing[0].responseAnnotations = structuredClone(user.responseAnnotations);
-        if (existing[0].responseAnnotationRequest == null) {
-          existing[0].responseAnnotationRequest = user.responseAnnotationRequest;
+        messages.splice(index, 0, { ...structuredClone(user), ...responseAnnotationFields(user) });
+      } else if (!Array.isArray(existing[0].responseAnnotations)) {
+        const projected = Array.isArray(user.responseAnnotations)
+          ? responseAnnotationFields(user) : responseAnnotationFields(existing[0]);
+        const fields = Array.isArray(projected.responseAnnotations) ? projected : responseAnnotationFields(user);
+        if (Array.isArray(fields.responseAnnotations)) {
+          existing[0].responseAnnotations = fields.responseAnnotations;
+          existing[0].responseAnnotationRequest ??= fields.responseAnnotationRequest;
         }
       }
     }
@@ -1037,13 +988,7 @@ export function mergeActiveTaskHistory(history, activeTurn = {}) {
       const origin = normalizeInterstreamOrigin(directOrigin);
       const author = interstreamOriginAuthor(origin) || String(message.author ?? "").trim();
       const messageText = displayUserPrompt(interstream?.text ?? rawMessageText);
-      const embeddedAnnotations = responseAnnotationDetails(interstream?.text ?? rawMessageText);
-      const messageAnnotations = Array.isArray(message.responseAnnotations) && message.responseAnnotations.length
-        ? message.responseAnnotations
-        : embeddedAnnotations?.items ?? [];
-      const annotationRequest = String(
-        message.responseAnnotationRequest ?? embeddedAnnotations?.request ?? "",
-      ).trim();
+      const annotationFields = responseAnnotationFields(message, interstream?.text ?? rawMessageText);
       const clientUserMessageId = directClientUserMessageId
         || (origin?.requestId ? `mcp:${origin.requestId}` : "");
       return {
@@ -1057,12 +1002,7 @@ export function mergeActiveTaskHistory(history, activeTurn = {}) {
         ...(author ? { author } : {}),
         ...(origin ? { kind: "interstream", origin: structuredClone(origin) } : {}),
         ...(normalizedTimestamp(message.time) ? { time: normalizedTimestamp(message.time) } : {}),
-        ...(messageAnnotations.length
-          ? { responseAnnotations: messageAnnotations.map((item) => ({ ...item })) }
-          : {}),
-        ...(messageAnnotations.length || annotationRequest
-          ? { responseAnnotationRequest: annotationRequest }
-          : {}),
+        ...annotationFields,
         ...(Array.isArray(message.attachments)
           ? { attachments: message.attachments.map((item) => ({ ...item })) }
           : {}),
