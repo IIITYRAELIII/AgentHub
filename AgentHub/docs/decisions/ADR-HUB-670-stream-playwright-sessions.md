@@ -21,6 +21,9 @@ the generated artifact directory, including explicitly named captures.
 Windows auto selection reads the HTTPS UserChoice, with HTTP as a fallback if
 HTTPS has no recorded choice. It prefers that browser even when closed. After
 considering an open supported browser, the final auto choice is separate Edge.
+Windows window detection handles either browser independently. When the runtime
+omits the Program Files variables, the browser subprocess receives those roots
+from Windows known folders so that official Playwright can find installed channels.
 For a confirmed missing extension, Hub requests the official store tab and
 returns its URL even if navigation could not be started. The user installs
 it and later approves a regular Playwright connection in the same browser.
