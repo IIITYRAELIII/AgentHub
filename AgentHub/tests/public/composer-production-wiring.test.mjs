@@ -2414,7 +2414,7 @@ test("shipped canonical receipt beats stale wait before history across reload an
   } finally { await browser.close(); }
 });
 
-test("shipped queue explains a real context-maintenance wait without a new toast", {
+test("shipped queue keeps the message and controls visible during context maintenance", {
   timeout: 30_000,
 }, async () => {
   const browser = await launchBrowser();
@@ -2431,7 +2431,9 @@ test("shipped queue explains a real context-maintenance wait without a new toast
     await openFixture(page, { fixtureSnapshot });
     const row = page.locator(".queue-item[data-queue-id='waiting-for-compaction']");
     await row.waitFor({ state: "visible" });
-    assert.match(await row.locator(".queue-status").textContent(), /свёртки или ротации контекста/u);
+    assert.equal(await row.locator(".queue-text").textContent(), "Продолжай");
+    assert.equal(await row.locator(".queue-status").count(), 0);
+    assert.equal(await row.getByRole("button", { name: "Отменить" }).isVisible(), true);
     assert.equal(await page.locator(".queue-toast").count(), 0);
   } finally {
     await browser.close();
