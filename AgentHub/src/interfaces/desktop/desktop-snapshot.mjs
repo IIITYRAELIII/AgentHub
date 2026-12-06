@@ -22,6 +22,7 @@ import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
 import { presentContextUsageBreakdown } from "../../domain/context-usage-breakdown.mjs";
 import { restartUiProjection } from "../../domain/maintenance-operation.mjs";
 import { deferredLaunchWaitReason } from "../../application/deferred-input-controller.mjs";
+import { PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
 import { createSnapshotCollectionDelta } from "./snapshot-collection-delta.mjs";
 import { deferredInputAttachments } from "./deferred-input-presentation-service.mjs";
 
@@ -150,7 +151,8 @@ export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle
     allowForce: item.allowForce === true,
     conflictKind: item.conflictKind ?? null,
     ...(item.conflictKind === "message-steer"
-      && item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
+      && (item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
+        || item.lastErrorCode === PROVIDER_STEER_UNSUPPORTED_ERROR_CODE)
       ? { queueAfterTurnAvailable: true }
       : {}),
     ...waitProjection,

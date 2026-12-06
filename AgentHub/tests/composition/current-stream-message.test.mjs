@@ -10,10 +10,12 @@ import path from "node:path";
 import { TaskRunRegistry, markProviderTurnAccepted, createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DeferredInputService } from "../../src/application/deferred-input-service.mjs";
+import { DeferredInputController } from "../../src/application/deferred-input-controller.mjs";
 import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
 import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
 import { DeferredInputPresentationService } from "../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
+import { deferredPendingInputSnapshot } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { createDesktopMessageController } from "../../src/interfaces/desktop/desktop-message-controller.mjs";
 import { createRunAdmissionComposition } from "../../src/composition/run-admission-composition.mjs";
 import { createDesktopRunRouterWiring } from "../../src/composition/desktop-run-router-wiring-composition.mjs";
@@ -391,6 +393,44 @@ for (const mcp of [false, true]) test(`unsupported provider steer keeps one orig
   assert.deepEqual(f.effects[0].input, item.input);
   await f.submit({ mcp, attachments: [file] });
   assert.equal(f.effects.length, 1);
+});
+
+test("Desktop can queue an exact legacy steer after definite unsupported, but not after unknown", async t => {
+  for (const unknown of [false, true]) {
+    const item = {
+      id: "legacy-item", clientUserMessageId: "legacy-original", provider: "opencode",
+      threadId: "legacy-thread", conflictKind: "message-steer",
+      steerTargetRunId: "legacy-run", steerTargetTurnId: "legacy-turn", input: "Уточнение",
+    };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    let attempts = 0, starts = 0;
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs,
+      occupancy: async () => ({ occupied: true, run: { id: "legacy-run", turnId: "legacy-turn" } }),
+      isBlocked: async () => true, persist: noop, updateMessage: noop, pendingKeyboard: () => [], notifyReturned: noop,
+      steer: async () => {
+        attempts++;
+        if (unknown) throw Object.assign(new Error("reply lost"), {
+          code: "ERR_PROVIDER_STEER_UNSUPPORTED", deliveryOutcome: "unknown",
+        });
+        unsupportedProviderSteer();
+      },
+      start: async () => { starts++; },
+    });
+    t.after(() => controller.stop());
+    await controller.process(item.id);
+    if (unknown) {
+      item.providerReconciliationStartedAt = new Date(Date.now() - 600_000).toISOString();
+      await controller.process(item.id);
+    }
+    assert.equal(pendingInputs.get(item.id), item);
+    const snapshot = deferredPendingInputSnapshot(item, { inputPreview: String }, {});
+    assert.equal(snapshot.clientUserMessageId, item.clientUserMessageId);
+    assert.equal(snapshot.queueAfterTurnAvailable, unknown ? undefined : true);
+    assert.equal(item.lastErrorCode, unknown ? "ERR_PROVIDER_STEER_UNCONFIRMED" : "ERR_PROVIDER_STEER_UNSUPPORTED");
+    assert.equal(attempts, 1);
+    assert.equal(starts, 0);
+  }
 });
 
 test("lost ACK pins original attempt across restart and rotation; exact readback retires without resend", async (t) => {
