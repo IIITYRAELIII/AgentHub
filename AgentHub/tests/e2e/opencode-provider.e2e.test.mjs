@@ -6,12 +6,14 @@ import { createServer } from "node:http";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
+import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
@@ -185,6 +187,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   const anthropicKey = "sk-ant-isolated-fixture";
   const anthropicModel = "claude-sonnet-4-6";
   const addedModel = "claude-sonnet-catalog-fixture";
+  const imageBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
   const similarModelNames = ["Alpha", "Beta"].map(suffix =>
     `GPT-6.2 Sol reasoning and deployment configuration ${suffix}`);
   let catalogRevision = 1;
@@ -217,6 +220,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
           const id = `fixture-model-${index}`;
           return [id, model(id, name)];
         }));
+        openAIModels[OPEN_CODE_MODEL] = { ...model(OPEN_CODE_MODEL, "GPT-6.2 Sol"),
+          attachment: true, modalities: { input: ["text", "image"], output: ["text"] } };
         const catalog = {
           ...extraProviders,
           openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels },
@@ -251,6 +256,10 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
       const id = ++requests;
+      if (id === 6) {
+        assert.ok(input.input.some(message => Array.isArray(message.content) && message.content.some(part =>
+          part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,"))));
+      }
       if (id === 2) assert.match(JSON.stringify(input.input), /desktop first prompt/u);
       if (id === 1) return textResponse(res, id, "desktop first answer", firstDelta.promise);
       if (id === 2) return textResponse(res, id, "desktop second answer");
@@ -400,8 +409,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       await savedProviders.getByRole("button", { name: provider, exact: true }).waitFor();
       assert.equal(await keyInput.inputValue(), "");
     };
-    const sendAndProve = async (target, id, answer) => {
-      await control("send-message", { ...target, clientUserMessageId: id, text: id });
+    const sendAndProve = async (target, id, answer, attachments = []) => {
+      await control("send-message", { ...target, clientUserMessageId: id, text: id, attachments });
       await waitFor(async () => (await control("task-history", { ...target, limit: 10 })).items
         .some(item => item.completed && item.messages.some(message => message.role === "agent" && message.text === answer)),
       answer, 20_000);
@@ -488,15 +497,45 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await closeProviderDialog();
     const vaultPath = path.join(dataDir, "opencode", "vault", "credentials.json");
     const saved = JSON.parse(await readFile(vaultPath, "utf8"));
-    const second = (await control("new-task", { provider: "opencode", workspaceId,
+    const creationTrace = "fixture-opencode-external-create";
+    const second = (await control("new-task", { provider: "opencode", workspaceId, clientTraceId: creationTrace,
       settings: { workingDirectory: externalDirectory, model: `anthropic/${anthropicModel}` } })).createdTask;
     assert.equal(second.projectRoot, externalDirectory);
     const secondRef = { provider: second.provider, streamId: second.streamId, threadId: second.threadId };
     await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
+    const moveTrace = "fixture-opencode-external-move";
+    const { createdWorkspace: destination } = await control("create-workspace", { name: "OpenCode move destination" });
+    const moved = await control("move-stream", { streamId: second.streamId,
+      workspaceId: destination.workspace.id, clientTraceId: moveTrace });
+    assert.ok(moved.workspaces.find(workspace => workspace.id === destination.workspace.id)
+      .streams.some(stream => stream.id === second.streamId));
+    await control("move-stream", { streamId: second.streamId, workspaceId });
+    await control("select-task", { ...ref, deferSnapshot: true });
+    const openedExternal = await control("open-task", { ...secondRef, limit: 10 });
+    assert.equal(openedExternal.selectionChanged, true);
+    assert.equal(openedExternal.history.threadId, second.threadId);
+    assert.ok(openedExternal.history.items.some(item =>
+      item.messages.some(message => message.role === "agent" && message.text === "anthropic exact answer 1")));
+    await control("select-task", { ...ref, deferSnapshot: true });
+    assert.equal((await control("select-task", { ...secondRef, deferSnapshot: true })).selectionChanged, true);
+    const traceDb = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+    try {
+      const readStages = traceDb.prepare("SELECT stage FROM command_trace_spans WHERE command_id = ? AND outcome = 'succeeded'");
+      await waitFor(() => {
+        const stages = id => new Set(readStages.all(id).map(row => row.stage));
+        return ["workspace-move-catalog-write", "workspace-move-state-save", "workspace-move-snapshot"]
+          .every(stage => stages(moveTrace).has(stage))
+          && ["task-create-catalog-stream", "task-create-preparation", "task-create-provider",
+            "task-create-catalog-bind", "task-create-state-save", "task-create-snapshot"]
+            .every(stage => stages(creationTrace).has(stage));
+      }, "Original create/move command IDs retain stage timings");
+    } finally { traceDb.close(); }
     await page.locator('[data-view-button="chat"]').click();
     const secondTab = page.locator(`[data-stream-tab-id="${second.streamId}"]:visible`);
     await secondTab.click();
     await page.locator(`[data-stream-tab-id="${second.streamId}"][data-current]:visible`).waitFor();
+    const externalAnswer = page.locator(".msg-agent").filter({ hasText: "anthropic exact answer 1" });
+    await externalAnswer.getByText("OpenCode", { exact: true }).waitFor();
     const streamSettings = page.locator("[data-dialog-settings-toggle]");
     await streamSettings.click();
     const modelButton = page.getByRole("button", { name: "Модель", exact: true });
@@ -569,10 +608,31 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     expectedOpenAIKey = updatedOpenAIKey;
     await saveKey("OpenAI", updatedOpenAIKey, true);
     assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
+    const attachmentRoot = path.join(root, "attachments");
+    await mkdir(attachmentRoot, { recursive: true });
+    const ignoredFile = path.join(attachmentRoot, "retained-fixture.txt");
+    const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
+    await writeFile(ignoredFile, "this attachment must remain available");
+    await writeFile(image, Buffer.from(imageBase64, "base64"));
+    await control("send-message", { ...ref, clientUserMessageId: "opencode-unsupported-attachment",
+      text: "retain this message", attachments: [ignoredFile] });
+    const rejected = await waitFor(async () => (await control("snapshot")).deferredInputs
+      ?.find(item => item.lastError?.includes("PNG, JPEG, GIF")), "OpenCode attachment refusal is visible");
+    assert.match(rejected.lastError, /вложения сохранены/u);
+    assert.equal(await readFile(ignoredFile, "utf8"), "this attachment must remain available");
+    assert.equal(requests, 5);
+    await control("send-message", { ...secondRef, clientUserMessageId: "opencode-image-model-refusal",
+      text: "retain this image", attachments: [image] });
+    await waitFor(async () => (await control("snapshot")).deferredInputs
+      ?.some(item => item.lastError?.includes("модель OpenCode не принимает изображения")),
+    "OpenCode non-vision model refusal is visible");
+    assert.equal(anthropicRequests, 1);
+    assert.equal(await readFile(image, "base64"), imageBase64);
     await Promise.all([
-      sendAndProve(ref, "openai-updated", "openai answer 6"),
+      sendAndProve(ref, "openai-updated-with-image", "openai answer 6", [image]),
       sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2"),
     ]);
+    t.diagnostic("Rejected unsupported input and a non-vision model without a provider POST; both lanes accepted their next input");
     t.diagnostic("First and repeated turns ran in the inherited Git folder and a separate selected non-Git folder.");
     const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
     catalogUnavailable = false;

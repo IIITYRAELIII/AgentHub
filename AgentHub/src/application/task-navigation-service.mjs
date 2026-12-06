@@ -1,3 +1,5 @@
+import { projectRootForTaskSelection } from "../domain/task-project-root.mjs";
+
 export class TaskNavigationService {
   constructor({
     projects,
@@ -116,12 +118,12 @@ export class TaskNavigationService {
 
   async activate(binding, timing) {
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
-    const project = this.findProject(binding.projectRoot);
-    if (!project) throw new Error("проект привязанного сообщения больше не разрешён");
+    const projectRoot = projectRootForTaskSelection(binding, this.findProject);
+    if (!projectRoot) throw new Error("проект привязанного сообщения больше не разрешён");
     if (!["codex", "claude", "opencode"].includes(binding.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");
     }
-    const alreadyActive = this.samePath(project.path, this.activeProjectRoot())
+    const alreadyActive = this.samePath(projectRoot, this.activeProjectRoot())
       && binding.provider === this.activeProvider()
       && binding.threadId === this.threadId();
     if (alreadyActive) return { changed: false };
@@ -134,7 +136,7 @@ export class TaskNavigationService {
     };
     this.selectionStore.selectTask({
       streamId: binding.streamId ?? null,
-      activeProjectRoot: project.path,
+      activeProjectRoot: projectRoot,
       activeProvider: binding.provider,
       threadId: binding.threadId,
       activeThreadTitle: binding.taskTitle?.trim()

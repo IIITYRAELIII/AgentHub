@@ -219,6 +219,10 @@ export class TaskCommandService {
   }
 
   async create(params = {}, context = {}) {
+    const commandId = params.clientTraceId;
+    const measure = (stage, operation) => commandId && this.commandTrace?.measureBestEffort
+      ? this.commandTrace.measureBestEffort({ commandId, stage, transport: "runtime" }, operation)
+      : operation();
     const normalizedSourceStreamId = String(params.sourceStreamId ?? "").trim();
     let workspace = null;
     let stream = null;
@@ -238,7 +242,7 @@ export class TaskCommandService {
     }
     if (stream && params.settings && typeof this.workspaceCatalog.updateStreamSettings === "function") {
       stream = await this.#mutateWorkspace(
-        () => this.workspaceCatalog.updateStreamSettings(stream.id, params.settings),
+        () => measure("task-create-catalog-settings", () => this.workspaceCatalog.updateStreamSettings(stream.id, params.settings)),
         `desktop-stream-settings:${stream.id}`,
       );
     }
@@ -250,20 +254,20 @@ export class TaskCommandService {
     if (!this.providerAvailable(provider)) throw new Error("Неизвестный или отключённый агент");
     if (provider !== "opencode" && provider !== this.activeProvider()) await this.switchProvider(provider);
     if (!stream && workspace) {
-      stream = await this.#mutateWorkspace(() => this.workspaceCatalog.createStream({
+      stream = await this.#mutateWorkspace(() => measure("task-create-catalog-stream", () => this.workspaceCatalog.createStream({
         workspaceId: workspace.id,
         name: params.streamName,
         settings: streamSettings,
-      }), `desktop-stream-create:${workspace.id}`);
+      })), `desktop-stream-create:${workspace.id}`);
     } else if (!workspace) {
-      workspace = await this.#mutateWorkspace(() => this.workspaceCatalog.createWorkspace({
+      workspace = await this.#mutateWorkspace(() => measure("task-create-catalog-workspace", () => this.workspaceCatalog.createWorkspace({
         name: String(params.workspaceName ?? "New Workspace").trim(),
-      }), "desktop-workspace-create");
-      stream = await this.#mutateWorkspace(() => this.workspaceCatalog.createStream({
+      })), "desktop-workspace-create");
+      stream = await this.#mutateWorkspace(() => measure("task-create-catalog-stream", () => this.workspaceCatalog.createStream({
         workspaceId: workspace.id,
         name: params.streamName,
         ...(provider === "opencode" ? { settings: { ...streamSettings, provider } } : {}),
-      }), `desktop-stream-create:${workspace.id}`);
+      })), `desktop-stream-create:${workspace.id}`);
     }
     const workingDirectory = [
       params.workingDirectory,
@@ -276,7 +280,7 @@ export class TaskCommandService {
       : null;
     let creationTarget;
     if (typeof this.prepareTaskCreation === "function") {
-      creationTarget = await this.prepareTaskCreation({
+      creationTarget = await measure("task-create-preparation", () => this.prepareTaskCreation({
         ...streamSettings,
         workingDirectory,
         provider,
@@ -286,7 +290,7 @@ export class TaskCommandService {
           taskId: params.taskId,
           taskNumber: params.taskNumber,
         } : {}),
-      });
+      }));
     } else {
       this.selectionStore.setThread(null, {
         provider,
@@ -295,16 +299,16 @@ export class TaskCommandService {
       });
       await this.saveState();
     }
-    const created = await (provider === "opencode" && creationTarget
+    const created = await measure("task-create-provider", () => provider === "opencode" && creationTarget
       ? this.createTask(creationTarget) : this.createTask());
     if (created?.threadId) {
-      await this.#mutateWorkspace(() => this.workspaceCatalog.bindThread({
+      await this.#mutateWorkspace(() => measure("task-create-catalog-bind", () => this.workspaceCatalog.bindThread({
         provider: created.provider,
         threadId: created.threadId,
         streamId: stream.id,
         projectRoot: created.projectRoot,
         source: params.streamId ? "rebirth" : "created",
-      }), `desktop-thread-bind:${created.provider}:${created.threadId}`);
+      })), `desktop-thread-bind:${created.provider}:${created.threadId}`);
     }
     if (params.streamId && previousThread?.threadId !== created?.threadId) {
       await this.#requestStreamHandoff({
@@ -320,9 +324,9 @@ export class TaskCommandService {
       title: created?.title ?? workspace.name,
     });
     this.invalidateCatalog();
-    await this.saveState();
+    await measure("task-create-state-save", () => this.saveState());
     return {
-      ...await this.snapshot({ refresh: true }),
+      ...await measure("task-create-snapshot", () => this.snapshot({ refresh: true })),
       createdTask: {
         ...created,
         streamId: stream.id,

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { attachmentContentType, attachmentDescriptor, imageMatchesContentType } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
@@ -18,12 +20,43 @@ function turnIdFor(run, newest) {
   return `msg_${time}${suffix}`;
 }
 
-function textParts(input) {
+const OPEN_CODE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function unsentTurn(error) {
+  return Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
+    code: error?.code,
+    deliveryOutcome: "not-sent",
+  });
+}
+
+function attachmentError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+async function messageParts(input) {
   if (typeof input === "string") return [{ type: "text", text: input }];
-  if (!Array.isArray(input) || input.some(item => item?.type !== "text")) {
-    throw new Error("OpenCode pilot accepts text messages");
+  if (!Array.isArray(input)) throw new TypeError("Invalid OpenCode message input");
+  const parts = [];
+  for (const item of input) {
+    if (item?.type === "text") {
+      parts.push({ type: "text", text: String(item.text ?? "") });
+      continue;
+    }
+    const file = item?.path;
+    const mime = typeof file === "string" ? attachmentContentType(file) : "";
+    if (item?.type !== "localImage" || !OPEN_CODE_IMAGE_TYPES.has(mime)) {
+      throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", "OpenCode принимает вложения PNG, JPEG, GIF и WebP.");
+    }
+    const bytes = await readFile(file).catch(() => null);
+    if (!bytes || !imageMatchesContentType(bytes, mime)) {
+      throw attachmentError("ERR_OPENCODE_IMAGE_READ", "OpenCode не удалось прочитать изображение.");
+    }
+    parts.push({ type: "file", mime,
+      filename: attachmentDescriptor(file)?.name ?? path.basename(file),
+      url: `data:${mime};base64,${bytes.toString("base64")}`,
+    });
   }
-  return input.map(item => ({ type: "text", text: String(item.text ?? "") }));
+  return parts;
 }
 
 async function observeEvents(response, observe) {
@@ -184,31 +217,41 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   }
 
   async function launchTurn(run, input) {
-    const parts = textParts(input);
-    const route = endpoint(run.threadId);
-    if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
-    const directory = await server.assertDirectory(run.projectRoot);
+    let parts;
+    let route;
+    let directory;
     let prepared;
     let model;
-    do {
-      prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
-        async ({ request }, signal) => {
-          await readSession(request, run.threadId, directory, signal);
-          return request(`${route}/message?limit=1`, { directory, signal });
-        },
-      ));
-      try { model = await resolveModel(prepared.connection, run); }
-      catch (error) {
-        if (server.ownsConnection(prepared.connection)) throw error;
-        continue;
+    try {
+      parts = await messageParts(input);
+      route = endpoint(run.threadId);
+      if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+      directory = await server.assertDirectory(run.projectRoot);
+      do {
+        prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
+          async ({ request }, signal) => {
+            await readSession(request, run.threadId, directory, signal);
+            return request(`${route}/message?limit=1`, { directory, signal });
+          },
+        ));
+        try { model = await resolveModel(prepared.connection, run); }
+        catch (error) {
+          if (server.ownsConnection(prepared.connection)) throw error;
+          continue;
+        }
+        if (server.ownsConnection(prepared.connection)) break;
+      } while (true);
+      if (parts.some(part => part.type === "file") && model.acceptsImages !== true) {
+        throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
       }
-      if (server.ownsConnection(prepared.connection)) break;
-    } while (true);
+      if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
+    } catch (error) {
+      throw unsentTurn(error);
+    }
     // Recovery and reservation examine the same active map. No await from the
     // generation check through the reservation, so recovery cannot overtake it.
     const { connection, value: previous } = prepared;
     const { request } = connection;
-    if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
     const turnId = turnIdFor(run, previous.at(-1)?.info?.id);
     const previousTurnId = run.turnId;
     markProviderTurnRequested(run);
@@ -253,7 +296,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           state.accept();
         } catch (error) {
           if (!dispatched) {
-            admission.reject(error);
+            admission.reject(unsentTurn(error));
             return;
           }
           // An exact read can prove completion after the terminal reply was lost.
@@ -296,7 +339,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       });
     } catch (error) {
       active.delete(run.threadId);
-      throw error;
+      throw unsentTurn(error);
     }
     return admission.promise;
   }

@@ -97,6 +97,18 @@ test("stream selection applies the agent settings saved for that stream", async 
   assert.deepEqual(applied, ["stream-two"]);
 });
 
+test("OpenCode activation preserves both external and nested session directories", async () => {
+  const setup = fixture({ findProject: () => ({ path: "D:/one" }) });
+  for (const [threadId, projectRoot] of [["ses_nested", "D:/one/nested"], ["ses_external", "D:/outside/no-git"]]) {
+    const binding = { provider: "opencode", streamId: "stream", threadId, projectRoot };
+    assert.equal((await setup.value.activate(binding)).changed, true);
+    assert.equal(setup.state.projectRoot, projectRoot);
+    assert.equal(setup.state.threadId, threadId);
+    assert.equal((await setup.value.activate(binding)).changed, false);
+  }
+  assert.equal(setup.state.events.includes("start"), false);
+});
+
 test("selection traces failed persistence and rollback without acknowledging the changed task", async () => {
   const stages = [];
   const failure = new Error("save failed");

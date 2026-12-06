@@ -107,6 +107,72 @@ for (const disposition of ["late success", "late rejection", "invalid chat hash"
   });
 }
 
+for (const replacement of [false, true]) {
+  test(`draft send checks the actual OpenCode binding when its creation snapshot is overtaken (replaced=${replacement})`,
+    { timeout: 30_000 }, async () => {
+      const browser = await launchBrowser();
+      try {
+        const page = await browser.newPage();
+        const initial = snapshot();
+        const diagnostics = await openClientEventFixture(page, { fixtureSnapshot: initial, fixtureHistory: history("a") });
+        const exact = { streamId: "stream-a", provider: "opencode", threadId: "ses_new" };
+        await page.evaluate(() => {
+          const bridge = window.__fixtureBridge;
+          const post = bridge.postMessage.bind(bridge);
+          window.__agentHubFixture.mode = "accept";
+          window.__draftStart = { creation: null, sends: [], reads: [], done: false };
+          bridge.postMessage = message => {
+            if (message.action === "new-task") {
+              window.__draftStart.creation = message;
+              return;
+            }
+            if (message.action === "send-message") window.__draftStart.sends.push(message.params);
+            if (message.action === "snapshot") window.__draftStart.reads.push(window.__agentHubFixture.snapshot.version);
+            return post(message);
+          };
+          window.__dispatchClientFixture("message:send", {
+            requestId: "draft-opencode-exact", taskId: "stream-a", streamId: "stream-a",
+            draftStream: true, settings: { provider: "opencode" }, text: "Synthetic draft",
+          }).finally(() => { window.__draftStart.done = true; });
+        });
+        await page.waitForFunction(() => window.__draftStart.creation);
+        await page.evaluate(async () => {
+          window.__agentHubFixture.snapshot = { ...window.__agentHubFixture.snapshot, version: "draft-interim" };
+          await window.__dispatchClientFixture("connection:retry");
+        });
+        await page.waitForFunction(() => window.__clientAppliedVersion === "draft-interim");
+        await page.evaluate(({ initial, exact, replacement }) => {
+          const server = structuredClone(window.__agentHubFixture.snapshot);
+          server.version = "draft-current";
+          server.tasks = server.tasks.map(task => task.streamId === exact.streamId
+            ? { ...task, ...exact, ...(replacement ? { threadId: "ses_replaced" } : {}) } : task);
+          const current = server.tasks.find(task => task.streamId === exact.streamId);
+          server.selected = { ...server.selected, provider: current.provider, threadId: current.threadId };
+          server.workspaces[0].streams[0].threads = [{ id: current.threadId, provider: current.provider }];
+          window.__agentHubFixture.snapshot = server;
+          window.dispatchEvent(new MessageEvent("message", { data: {
+            type: "agenthub:control-result", id: window.__draftStart.creation.id, ok: true,
+            result: { ...initial, version: "draft-creation", createdTask: exact,
+              tasks: initial.tasks.map(task => task.streamId === exact.streamId ? { ...task, ...exact } : task),
+            },
+          } }));
+        }, { initial, exact, replacement });
+        await page.waitForFunction(() => window.__draftStart.done);
+        const { sends, ...evidence } = await page.evaluate(() => ({
+          sends: window.__draftStart.sends, reads: window.__draftStart.reads,
+          toasts: window.__clientProjectionFixture.toasts,
+        }));
+        assert.ok(evidence.reads.includes("draft-current"), JSON.stringify(evidence));
+        assert.equal(sends.length, replacement ? 0 : 1, JSON.stringify(evidence));
+        if (!replacement) {
+          assert.equal(sends[0].threadId, exact.threadId);
+          assert.equal(sends[0].clientUserMessageId, "draft-opencode-exact");
+        }
+        assert.deepEqual(diagnostics, []);
+      } finally { await browser.close(); }
+    });
+}
+
 for (const [intent, detail, action] of [
   ["task:new", { title: "Created", provider: "codex" }, "new-task"],
   ["stream:rebirth", { streamId: "stream-a", taskId: "stream-a", provider: "codex" }, "rotate-stream"],

@@ -110,6 +110,9 @@ const DEFERRED_ERROR_MESSAGES = Object.freeze({
   ERR_CODEX_TURN_START_UNCONFIRMED: "Codex не подтвердил запуск; автоматический повтор не выполнялся.",
   ERR_DEFERRED_INPUT_PROCESSING: "Не удалось обработать сохранённое сообщение.",
   ERR_DEFERRED_INPUT_START: "Не удалось запустить сохранённое сообщение.",
+  ERR_OPENCODE_ATTACHMENT_TYPE: "OpenCode принимает вложения PNG, JPEG, GIF и WebP. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_IMAGE_READ: "Не удалось прочитать изображение для OpenCode. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_MODEL_NO_IMAGE: "Выбранная модель OpenCode не принимает изображения. Сообщение и вложения сохранены.",
   ERR_PROVIDER_STEER_NOT_DELIVERED: "Уточнение не доставлено в исходный ход; выберите дальнейшее действие.",
   ERR_PROVIDER_STEER_UNCONFIRMED: "Провайдер не подтвердил уточнение; автоматический повтор не выполнялся.",
 });

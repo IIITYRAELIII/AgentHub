@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { projectRootForTaskSelection } from "../domain/task-project-root.mjs";
 
 function telegramClientId(chatId) {
   return Number.isSafeInteger(chatId) ? `telegram:${chatId}` : "telegram:unknown";
@@ -132,8 +133,8 @@ export class ClientTaskSelectionService {
   }
 
   async select(binding, context = {}) {
-    const project = this.findProject(binding?.projectRoot);
-    if (!project) throw new Error("проект привязанного сообщения больше не разрешён");
+    const projectRoot = projectRootForTaskSelection(binding, this.findProject);
+    if (!projectRoot) throw new Error("проект привязанного сообщения больше не разрешён");
     if (!["codex", "claude", "opencode"].includes(binding?.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");
     }
@@ -142,7 +143,7 @@ export class ClientTaskSelectionService {
     const entry = threadId ? this.catalogEntries().find((candidate) => (
       candidate.provider === binding.provider
       && candidate.threadId === threadId
-      && this.samePath(candidate.projectRoot, project.path)
+      && this.samePath(candidate.projectRoot, projectRoot)
     )) : null;
     const clientId = String(context?.clientId ?? "").trim()
       || this.clientId(binding?.chatId ?? this.sessionState.chatId);
@@ -151,7 +152,7 @@ export class ClientTaskSelectionService {
     const next = {
       streamId: String(binding?.streamId ?? entry?.streamId ?? "").trim() || null,
       provider: binding.provider,
-      projectRoot: project.path,
+      projectRoot,
       threadId: threadId || null,
       taskTitle: String(binding?.taskTitle ?? "").trim()
         || String(entry?.title ?? "").trim()
