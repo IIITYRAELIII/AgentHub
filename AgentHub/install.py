@@ -577,10 +577,10 @@ def main() -> int:
         "ttsModel": "v5_5_ru",
         "ttsSpeaker": "xenia",
         "ttsIdleTimeoutSeconds": 900,
-        "pythonExe": str(
+        "pythonExe": existing.get("pythonExe") or str(
             target_root / "voice-venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         ),
-        "ttsPythonExe": str(
+        "ttsPythonExe": existing.get("ttsPythonExe") or str(
             target_root / "tts-venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         ),
         "whisperModelDir": "data/models/whisper",
@@ -593,7 +593,11 @@ def main() -> int:
     print(f"Created {config_file}")
     if args.install_voice:
         install_voice(target_root)
-    subprocess.run(["node", str(ROOT / "runtime-manager.mjs"), "deploy"], check=True)
+    subprocess.run(
+        ["node", str(ROOT / "runtime-manager.mjs"), "deploy"],
+        check=True,
+        env=dict(os.environ, AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON=sys.executable),
+    )
     subprocess.run(["node", str(ROOT / "runtime-manager.mjs"), "activate"], check=True)
     subprocess.run(
         ["node", str(ROOT / "src" / "infrastructure" / "codex" / "codex-hook-config.mjs"), "install"],

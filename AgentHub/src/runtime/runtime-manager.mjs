@@ -29,6 +29,9 @@ import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistenc
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
+
+export { prepareRequiredRuntimeDependencies };
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
@@ -240,6 +243,7 @@ async function installPreparedRuntimeOwned({
   }
   await verifyRuntimeManifest(releaseRoot, releaseId);
   const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
+  await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: targetManifest });
   const currentPointer = await readRuntimePointer(runtimeRoot);
   const installedPanelRelease = currentPointer.localWindowRelease ?? currentPointer.current;
   const priorPanel = process.platform === "win32" && installedPanelRelease

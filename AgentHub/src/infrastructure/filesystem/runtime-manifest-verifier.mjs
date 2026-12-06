@@ -73,6 +73,12 @@ export async function verifyRuntimeImportClosure(releaseRoot, files, {
 } = {}) {
   const included = new Set(files.map((entry) => normalizedRelative(entry.path ?? entry)));
   const missing = [];
+  const requiredPython = "src/runtime/required-python-dependencies.mjs";
+  if (included.has(requiredPython) && included.has("src/infrastructure/media/attachment-thumbnail-service.mjs")) {
+    for (const companion of ["requirements.txt", "attachment_thumbnail.py"]) {
+      if (!included.has(companion)) missing.push({ importer: requiredPython, specifier: companion, target: companion });
+    }
+  }
   if (included.has("src/infrastructure/process/lock-publisher-protocol.mjs")
       && !included.has(LOCK_PUBLISHER_RUNTIME_ASSET)) {
     missing.push({ importer: "src/infrastructure/process/windows-lock-directory-publication.mjs",

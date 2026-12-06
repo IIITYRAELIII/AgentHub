@@ -2410,6 +2410,7 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
   if(await statOrMissing(source)) await verifyRuntimeManifest(source,selected.releaseId);
   await verifyTargetIfPresent();
   if(action==='package-preflight') {
+    await manager.prepareRequiredRuntimeDependencies?.({runtimeRoot:root,releaseRoot:packageBody,manifest:selected});
     // Calendar-version distributions predate the autonomous wait protocol.
     // Use the verified installed manifest, never the request or the ZIP name.
     const legacyCalendar=/^(2026\.\d{2}\.\d{2})(?:\.[1-9]\d*)?$/u.exec(previous?.artifactVersion ?? '');
@@ -2846,6 +2847,7 @@ def clean_installer_environment():
     if os.name == "nt":
         result["USERDOMAIN"], result["USERNAME"] = windows_logon_account()
     result.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    result["AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON"] = sys.executable
     return result
 
 
@@ -2906,6 +2908,12 @@ def autonomous_worker(request_file):
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
         if result.returncode:
             (cache/("owner-"+action+".stderr")).write_text(result.stderr,encoding="utf-8")
+            dependency_failure = re.search(
+                r"^Error: (Required runtime dependency Pillow(?:==[0-9.]+)?: [^\r\n]+)$",
+                result.stderr, re.MULTILINE,
+            )
+            if dependency_failure:
+                raise RuntimeError(dependency_failure.group(1))
             raise RuntimeError("Installer owner "+action+" exited "+str(result.returncode))
         return json.loads(result.stdout)
 

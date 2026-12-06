@@ -5,5 +5,6 @@ export function localWindowPanelLevel(manifest) {
   // The domain module itself is part of the verified package closure for the
   // two-group panel; old packages that only have /hub do not claim this level.
   if (!declares("src/domain/local-window-panel-package.mjs")) return 2;
+  if (declares("src/runtime/required-python-dependencies.mjs")) return 5;
   return declares("src/runtime/local-window-branch-wait-observation.mjs") ? 4 : 3;
 }

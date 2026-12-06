@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
+import { preparedThumbnailPython } from "../runtime/required-python-dependencies.mjs";
 
 import { RunJournalService } from "../application/run-journal-service.mjs";
 import { createClaimCustodyRuntime } from "../infrastructure/process/claim-custody-runtime.mjs";
@@ -418,6 +419,7 @@ export async function createHubInfrastructure({
   const attachmentThumbnails = new AttachmentThumbnailService({
     attachmentRoot: attachmentDirectory,
     pythonExe: config.pythonExe,
+    preparedPython: await preparedThumbnailPython(runtimeCommandRoot, agentHubRoot),
   });
   const hubMcpSecret = await ensureLocalWebSecret(path.join(runtimeCommandRoot, "hub-mcp.secret"));
   const fileTransferPolicy = config.miniApp.fileTransfer;

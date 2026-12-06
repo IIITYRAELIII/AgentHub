@@ -40,6 +40,11 @@ A local launch uses the selected ref and commit. The displayed checkpoint
 does not validate the candidate for publication. A selected branch is recorded in the
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
+For a package declaring an essential runtime dependency, the recipient and
+branch preparation owners verify or provision it before the retirement boundary.
+Installation checks the same requirements before pointer publication. Failure
+names the dependency and leaves the previous runtime and its settings in place.
+The existing dependency-free capability of historical packages is unchanged.
 
 The standalone and embedded panel render the same two control groups: Hub
 management and branch launch. Feedback and reconciliation for those actions

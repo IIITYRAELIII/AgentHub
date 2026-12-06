@@ -378,6 +378,10 @@ tree and its correction on the same behavior.
 Include runtime dependencies through the package owner. Inspect the built archive
 and run the affected entry point from it. Test missing companion refusal and
 verify the executing producer identity.
+For server previews, check a new PNG through the installed HTTP route with voice
+disabled and an earlier runtime without Pillow. A failing dependency preflight
+must preserve the old process and pointer. An already compatible interpreter
+must be reused without running pip.
 
 ### R12. Source, build or publication is taken as installed proof
 Track source review, built and published bytes, installer result, loaded runtime

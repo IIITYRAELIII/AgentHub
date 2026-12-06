@@ -49,7 +49,11 @@ and configuration example. No release-side PREPARED.json is required.
 ## Install from the archive
 
 The recipient needs Python >=3.10 and Node >=22.5/SQLite, not Git/npm or the
-source checkout. Use the versioned installer shipped with the exact package:
+source checkout. Preparation validates the pinned Pillow build by encoding
+WebP. If no compatible installation is available, Python must support
+`venv`/`ensurepip` and pip must be able to obtain the pinned binary wheel.
+Voice environments and models are optional. Use the versioned installer
+shipped with the exact package:
 
 ```powershell
 python <recipient>/install_release.py --archive <archive.zip> --sha256 <archive-SHA256> --runtime-root <existing-runtime> --scratch-root <private-scratch> --mode force
