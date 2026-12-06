@@ -97,6 +97,7 @@ function finishFromMessage(message, threadId, turnId) {
 
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
+  resolveSystemInstructions = async () => undefined,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   let feed;
@@ -222,11 +223,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let directory;
     let prepared;
     let model;
+    let system;
     try {
       parts = await messageParts(input);
       route = endpoint(run.threadId);
       if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
       directory = await server.assertDirectory(run.projectRoot);
+      system = await resolveSystemInstructions(run);
       do {
         prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
           async ({ request }, signal) => {
@@ -286,7 +289,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
             dispatched = true;
             const response = await request(`${route}/message`, {
-              directory, method: "POST", body: { messageID: turnId, parts, model: { providerID: model.providerID, modelID: model.modelID } },
+              directory,
+              method: "POST",
+              body: { messageID: turnId, system, parts, model: { providerID: model.providerID, modelID: model.modelID } },
               open: true,
             });
             return response.json();

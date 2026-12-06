@@ -2,6 +2,7 @@ import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
 import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
+import { resolveOpenCodeSystemInstructions } from "./hub-developer-instructions-composition.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { providerRunTerminalIdentity } from "../domain/provider-run-terminal.mjs";
 import { TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
@@ -584,6 +585,9 @@ export async function createProviderApplicationComposition({
   });
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
+    resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
+      threadId, streamId, workspaceCatalogStore, preTurnInstructions,
+    }),
     resolveModel: (connection, run) => openCodeServer.modelFor(
       connection, workspaceCatalogStore.stream(run.streamId)?.settings?.model,
     ),
