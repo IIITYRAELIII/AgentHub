@@ -1,12 +1,11 @@
 import { buildCodexDeveloperInstructions } from "../providers/codex/codex-settings.mjs";
 
-export async function resolveHubDeveloperInstructions({
+async function readHubInstructionLayers({
   provider,
   threadId,
   streamId,
   workspaceCatalogStore,
   preTurnInstructions,
-  hubMcpService,
 }) {
   const rules = streamId
     ? workspaceCatalogStore.developerRulesForStream?.(streamId)
@@ -14,15 +13,29 @@ export async function resolveHubDeveloperInstructions({
       ? workspaceCatalogStore.developerRulesForThread?.({ provider, threadId })
       : null;
   const shared = await preTurnInstructions.snapshot();
-  const context = hubMcpService.developerContext({ provider, threadId, streamId });
-  if (streamId && !String(context ?? "").trim()) {
-    throw new Error("Agent Hub could not inject the current Stream MCP context");
-  }
-  return buildCodexDeveloperInstructions({
+  return {
     guide: shared.guide.content,
     global: shared.global.content,
     workspace: rules?.workspace?.content,
     stream: rules?.stream?.content,
-    context,
-  });
+  };
+}
+
+export async function resolveHubDeveloperInstructions({ hubMcpService, ...scope }) {
+  const layers = await readHubInstructionLayers(scope);
+  const { provider, threadId, streamId } = scope;
+  const context = hubMcpService.developerContext({ provider, threadId, streamId });
+  if (streamId && !String(context ?? "").trim()) {
+    throw new Error("Agent Hub could not inject the current Stream MCP context");
+  }
+  return buildCodexDeveloperInstructions({ ...layers, context });
+}
+
+export async function resolveOpenCodeSystemInstructions(scope) {
+  const layers = await readHubInstructionLayers({ ...scope, provider: "opencode" });
+  return [
+    "This complete Agent Hub instruction snapshot replaces earlier Hub snapshots, including removed rules.",
+    "Use only tools actually available in this OpenCode session. Codex-specific tool instructions apply only to Codex.",
+    buildCodexDeveloperInstructions(layers),
+  ].join("\n\n");
 }

@@ -198,6 +198,34 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   let page;
   let requests = 0;
   let anthropicRequests = 0;
+  const globalRule = "fixture-global-rule";
+  const workspaceRule = "fixture-workspace-rule";
+  const originalRule = "fixture-stream-original";
+  const updatedRule = "fixture-stream-updated";
+  const independentRule = "fixture-stream-independent";
+  const openAIWire = new Map();
+  const anthropicWire = new Map();
+  const observeWire = (body, system, messages) => ({
+    system: JSON.stringify(system),
+    user: JSON.stringify(messages.filter(message => message.role === "user")),
+    includesCredential: [initialOpenAIKey, updatedOpenAIKey, anthropicKey].some(
+      key => JSON.stringify(body).includes(key)),
+  });
+  const assertRules = (wire, expected, prompt) => {
+    const layers = ["<agent_hub_guide>", globalRule, workspaceRule, expected];
+    const positions = layers.map(layer => wire.system.indexOf(layer));
+    assert.ok(positions.every((position, index) => position >= 0
+      && (index === 0 || position > positions[index - 1])), "ordered Hub rules on the model system channel");
+    for (const other of [originalRule, updatedRule, independentRule].filter(rule => rule !== expected)) {
+      assert.equal(wire.system.includes(other), false, "no stale or foreign Stream rule");
+    }
+    assert.equal(wire.user.includes(prompt), true);
+    assert.equal(wire.system.includes(prompt), false, "prompt stays separate");
+    assert.equal(layers.some(layer => wire.user.includes(layer)), false);
+    assert.equal(wire.system.includes("<agent_hub_context>"), false);
+    assert.equal(wire.system.includes("context_token"), false);
+    assert.equal(wire.includesCredential, false);
+  };
   const firstDelta = Promise.withResolvers();
   const held = Promise.withResolvers();
   const upstream = createServer((req, res) => {
@@ -237,6 +265,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         assert.equal(req.headers["x-api-key"], anthropicKey);
         assert.equal(input.model, anthropicModel);
         anthropicRequests += 1;
+        anthropicWire.set(anthropicRequests, observeWire(input, input.system ?? [], input.messages));
         const text = `anthropic exact answer ${anthropicRequests}`;
         const events = [
           { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant",
@@ -256,6 +285,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
       const id = ++requests;
+      openAIWire.set(id, observeWire(input, [input.instructions,
+        ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
       if (id === 6) {
         assert.ok(input.input.some(message => Array.isArray(message.content) && message.content.some(part =>
           part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,"))));
@@ -435,6 +466,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       name: "OpenCode folder inheritance", settings: { workingDirectory: projectRoot },
     });
     const workspaceId = createdWorkspace.workspace.id;
+    await control("update-global-pre-turn-instructions", { content: globalRule });
+    await control("update-workspace-rules", { workspaceId, content: workspaceRule });
     const tasks = await control("new-task", { provider: "opencode", workspaceId });
     assert.equal(tasks.createdTask.projectRoot, projectRoot);
     assert.equal(tasks.settings.openCodeEnabled, true);
@@ -442,6 +475,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
     const ref = { provider, streamId, threadId };
+    await control("update-stream-rules", { streamId, content: originalRule });
     const activeTask = async () => {
       const snapshot = await control("snapshot");
       return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
@@ -472,6 +506,9 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         .filter(message => message.role === "agent" && message.text?.includes("answer"));
       assert.equal(answers.length, index + 1);
       assert.equal(history.threadId, threadId);
+      assertRules(openAIWire.get(order === "after stop" ? 4 : index + 1),
+        order === "first" ? originalRule : updatedRule, `desktop ${order} prompt`);
+      if (order === "first") await control("update-stream-rules", { streamId, content: updatedRule });
     }
     assert.equal(requests, 4);
     const recoveries = owner.diagnostics().stderr.match(/OpenCode reconnected after an unanswered idle read/gu)?.length ?? 0;
@@ -502,7 +539,9 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       settings: { workingDirectory: externalDirectory, model: `anthropic/${anthropicModel}` } })).createdTask;
     assert.equal(second.projectRoot, externalDirectory);
     const secondRef = { provider: second.provider, streamId: second.streamId, threadId: second.threadId };
+    await control("update-stream-rules", { streamId: second.streamId, content: independentRule });
     await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
+    assertRules(anthropicWire.get(1), independentRule, "anthropic-initial");
     const moveTrace = "fixture-opencode-external-move";
     const { createdWorkspace: destination } = await control("create-workspace", { name: "OpenCode move destination" });
     const moved = await control("move-stream", { streamId: second.streamId,
@@ -632,6 +671,9 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       sendAndProve(ref, "openai-updated-with-image", "openai answer 6", [image]),
       sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2"),
     ]);
+    assertRules(openAIWire.get(6), updatedRule, "openai-updated-with-image");
+    assertRules(anthropicWire.get(2), independentRule, "anthropic-after-openai-update");
+    t.diagnostic("Observed ordered Hub rules on OpenAI and Anthropic system channels, including replacement and Stream isolation");
     t.diagnostic("Rejected unsupported input and a non-vision model without a provider POST; both lanes accepted their next input");
     t.diagnostic("First and repeated turns ran in the inherited Git folder and a separate selected non-Git folder.");
     const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
