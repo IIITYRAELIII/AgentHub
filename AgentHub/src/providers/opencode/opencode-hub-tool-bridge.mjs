@@ -51,8 +51,12 @@ export async function startOpenCodeHubToolBridge(invoke) {
       const args = openCodeHubReadArguments(payload?.tool, payload?.arguments);
       if (!args || !/^ses_[\w-]{1,120}$/u.test(payload?.sessionID ?? "")
         || !/^msg_[\w-]{1,120}$/u.test(payload?.messageID ?? "")) return send(response, 400, {});
-      const { tool, sessionID, messageID } = payload;
-      const result = await invoke({ tool, arguments: args, sessionID, messageID });
+      const { tool, sessionID, messageID, callID } = payload;
+      if (callID !== undefined && (typeof callID !== "string" || !callID || callID.length > 200)) {
+        return send(response, 400, {});
+      }
+      const result = await invoke({ tool, arguments: args, sessionID, messageID,
+        ...(callID === undefined ? {} : { callID }) });
       return result == null ? send(response, 403, {}) : send(response, 200, result);
     })().catch(() => {
       if (!response.headersSent && !response.destroyed) send(response, 400, {});

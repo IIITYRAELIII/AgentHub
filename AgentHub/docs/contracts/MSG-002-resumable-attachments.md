@@ -15,7 +15,8 @@ owner; these settings cannot be applied by starting a competing listener.
 ## Authority and transitions
 
 The pinned OpenCode adapter carries supported UTF-8 documents as native
-text/plain data parts with their original display names. Preparing those parts
+text/plain data parts with their original display names. OpenCode 2.4.5
+uses the session prompt's native file list for the same data parts. Preparing those parts
 does not grant filesystem access. Known path hints supplied by the common
 input builder are omitted on that wire only. Text parts do not require a
 vision model. Unreadable text and unsupported binary inputs are refused before

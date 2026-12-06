@@ -299,3 +299,190 @@ for (const mode of ["foreign only", "exact and foreign", "exact only", "absent",
     assert.equal(posts, 1);
   });
 }
+
+function v2DeliveryFixture({ losePromptResponse = false } = {}) {
+  const threadId = "ses_v2_delivery";
+  const target = { provider: "opencode", threadId, streamId: "stream", projectRoot: "fixture" };
+  const route = "/api/session/" + threadId;
+  const posts = [];
+  const terminal = Promise.withResolvers();
+  let original, visible = false, ended = false;
+  const connection = { v2: true, lifetime: new AbortController().signal, assertHubPlugin: async () => {},
+    async request(endpoint, { method, body } = {}) {
+      if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
+      if (endpoint === "/api/session/active") return { data: visible && !ended ? { [threadId]: { type: "running" } } : {} };
+      if (endpoint === route + "/inbox") return { data: [] };
+      if (/\/(?:instructions\/entries\/agent-hub|model|agent)$/u.test(endpoint)) return {};
+      if (endpoint.endsWith("/wait")) return terminal.promise;
+      if (endpoint === route + "/prompt" && method === "POST") {
+        posts.push(body);
+        original = { id: body.id, sessionID: threadId, type: "user", time: { created: 1 } };
+        if (losePromptResponse) throw new Error("Response lost before native projection");
+        visible = true;
+        return { data: original };
+      }
+      if (endpoint.startsWith(route + "/message/")) {
+        if (visible && endpoint === route + "/message/" + original.id) return { data: original };
+        throw Object.assign(new Error("Native message unavailable"), { status: 404 });
+      }
+      if (endpoint === route + "/message") {
+        if (!visible) return { data: [] };
+        return { data: ended ? [
+          { type: "idle", outcome: "succeeded" },
+          { id: "msg_exact_final", type: "assistant", content: [{ type: "text", text: "Exact final" }] },
+          original,
+        ] : [original] };
+      }
+      assert.fail("Unexpected native route " + endpoint);
+    },
+  };
+  const completed = [];
+  const server = { connect: () => connection, ownsConnection: value => value === connection };
+  return {
+    target, posts, completed, server,
+    makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
+      complete: async (_run, outcome) => {
+        await beforeComplete?.(outcome);
+        completed.push(outcome);
+      },
+    }),
+    publishTerminal() { visible = true; ended = true; terminal.resolve(); },
+  };
+}
+
+test("V2 reconciles a late original after losing the prompt response without a second POST", async t => {
+  const fixture = v2DeliveryFixture({ losePromptResponse: true });
+  const provider = fixture.makeProvider();
+  const subject = { ...run("lost-original", fixture.target.threadId), ...fixture.target };
+  t.after(() => fixture.publishTerminal());
+  await assert.rejects(provider.launchTurn(subject, "Same input"), { deliveryOutcome: "unknown" });
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(await provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), null);
+  fixture.publishTerminal();
+  const exact = { id: subject.turnId };
+  assert.deepEqual(await provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), exact);
+  const reopened = fixture.makeProvider();
+  assert.deepEqual(await reopened.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), exact);
+  assert.equal(await reopened.findTurnByClientMessage(fixture.target, "foreign-id"), null);
+  const adopted = { ...subject };
+  assert.equal(reopened.shouldObserveRun(adopted), true);
+  assert.deepEqual(await reopened.readRunSnapshot(adopted), {
+    turnId: subject.turnId, completed: true, status: "completed", answer: "Exact final", responseItemId: "msg_exact_final",
+  });
+  assert.equal(reopened.shouldObserveRun({ ...adopted, clientUserMessageId: "foreign-id" }), false);
+  assert.deepEqual(fixture.completed, [{ status: "completed", answer: "Exact final", responseItemId: "msg_exact_final" }]);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+  assert.equal(fixture.posts.length, 1);
+});
+
+test("definitely refused V2 attachment steer retains its input outside reconciliation", async t => {
+  const { DeferredInputController } = await import("../../../src/application/deferred-input-controller.mjs");
+  const fixture = v2DeliveryFixture();
+  const provider = fixture.makeProvider();
+  const subject = { ...run("original", fixture.target.threadId), ...fixture.target };
+  t.after(() => fixture.publishTerminal());
+  await provider.launchTurn(subject, "Original");
+  const input = [{ type: "localFile", path: "unavailable.fixture.pdf" }];
+  const item = { ...fixture.target, id: "queued", conflictKind: "message-steer", clientUserMessageId: "followup",
+    input, createdAt: new Date().toISOString() };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const states = [];
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, occupancy: async () => ({ occupied: true, run: subject }),
+    isBlocked: async () => true, persist: async () => {}, updateMessage: async () => {},
+    pendingKeyboard: () => [], notifyReturned: async () => {},
+    onStateChange: (_item, state) => states.push(state),
+    steer: () => provider.steerTurn({ run: subject, target: fixture.target, input, clientUserMessageId: item.clientUserMessageId }),
+    start: async () => assert.fail("a rejected attachment must not start another turn"),
+  });
+  t.after(() => controller.stop());
+  await controller.process(item.id);
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(states.at(-1), "pending");
+  assert.equal(pendingInputs.get(item.id)?.input, input);
+  assert.equal(queuedInputs.has(item.id), false);
+  assert.equal(item.lastErrorCode, "ERR_OPENCODE_DOCUMENT_READ");
+  assert.equal(item.waitReason, undefined);
+  assert.equal(item.laneReleased, true);
+});
+
+test("a busy late V2 terminal retries the retained payload once for parallel readback", async t => {
+  const fixture = v2DeliveryFixture({ losePromptResponse: true });
+  const secondStarted = Promise.withResolvers();
+  const allowCommit = Promise.withResolvers();
+  let attempts = 0;
+  let retained;
+  const provider = fixture.makeProvider({
+    beforeComplete: async outcome => {
+      attempts += 1;
+      if (attempts === 1) {
+        retained = outcome;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      assert.equal(outcome, retained);
+      secondStarted.resolve();
+      await allowCommit.promise;
+    },
+  });
+  const subject = { ...run("lost-original-terminal-write", fixture.target.threadId), ...fixture.target };
+  t.after(() => { fixture.publishTerminal(); allowCommit.resolve(); });
+  await assert.rejects(provider.launchTurn(subject, "Same input"), { deliveryOutcome: "unknown" });
+  fixture.publishTerminal();
+  const read = () => provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId);
+  await assert.rejects(read(), { code: "SQLITE_BUSY" });
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "active");
+  const parallel = Promise.all([read(), read(), read()]);
+  await secondStarted.promise;
+  assert.equal(fixture.completed.length, 0);
+  assert.equal(fixture.posts.length, 1);
+  allowCommit.resolve();
+  assert.deepEqual(await parallel, Array.from({ length: 3 }, () => ({ id: subject.turnId })));
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});
+
+test("replacing OpenCode credentials does not strand a confirmed V2 terminal", async t => {
+  const fixture = v2DeliveryFixture();
+  const original = fixture.server.connect();
+  const replacement = { ...original };
+  let owner = original, attempts = 0, rotations = 0;
+  Object.assign(fixture.server, {
+    connect: () => owner, ownsConnection: value => value === owner,
+    providers: async () => [{ id: "openai", available: true, connected: true }],
+    budgets: { withBudgets: async providers => providers },
+    changeCredential: async connection => {
+      assert.equal(connection, original);
+      owner = replacement;
+      rotations += 1;
+    },
+  });
+  const held = Promise.withResolvers(), entered = Promise.withResolvers(), retried = Promise.withResolvers();
+  const provider = fixture.makeProvider({
+    beforeComplete: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        entered.resolve();
+        await held.promise;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      retried.resolve();
+    },
+  });
+  t.after(() => held.resolve());
+  const subject = { ...run("rotated-terminal-write", fixture.target.threadId), ...fixture.target };
+  await provider.launchTurn(subject, "Same input");
+  fixture.publishTerminal();
+  await entered.promise;
+  await provider.credentials({ operation: "save", provider: "openai", key: "replacement-fixture" });
+  assert.equal(rotations, 1);
+  original.request = () => assert.fail("confirmed terminal must not read its retired connection");
+  held.resolve();
+  const timeout = setTimeout(() => retried.reject(new Error("terminal was not retried")), 3_000);
+  try { await retried.promise; } finally { clearTimeout(timeout); }
+  await nextEventLoopTurn();
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});

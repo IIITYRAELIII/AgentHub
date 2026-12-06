@@ -2893,6 +2893,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     runtimeTitle,
     project: task.projectName || "",
     canStop: activity.canStop,
+    activeSteerAvailable: task.run?.activeSteerAvailable === true,
     preparing: activity.preparing === true,
     activityUnknown: unknown,
     status: running ? "running" : unknown ? "unknown" : unread ? "ready" : "idle",
@@ -7559,10 +7560,7 @@ function requestOpenCodeCredentials(params) {
     try {
       if (!await hasLocalWorkspaceFileAccess()) throw new Error();
       const { providers } = await controlTransport("opencode-credentials", params);
-      openCodeModels = providers.flatMap(provider => provider.models.map(model => ({
-        value: `${provider.id}/${model.id}`, label: `${provider.name} · ${model.name}`,
-        reasoning: model.reasoningVariants ?? [],
-      })));
+      openCodeModels = window.AgentHubStreamTabs.openCodeModelOptions(providers);
       agentHub.setOptions({ modelOptionsByProvider: {
         ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
       } });

@@ -385,6 +385,115 @@ test("Stream model label follows saved settings while idle and exact turn while 
   assert.equal(streamModelLabel(task, null, settings), "GPT-5.6 Sol");
 });
 
+
+test("OpenCode model menu fits complete labels and orders release date before tier", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await openStreamTabsDomFixture(page);
+    await page.evaluate(() => {
+      const current = Date.UTC(2026, 11, 6), earlier = Date.UTC(2026, 10, 30);
+      const sharedName = "GPT-6.2 Sol Healthcare extended catalog deployment with identical model prefix";
+      const provider = { id: "openai", name: "OpenAI", models: [
+        { id: "gpt-older-pro", name: "GPT Older Pro", releasedAt: earlier },
+        { id: "gpt-sol-mini", name: "GPT-6.2 Sol Mini", releasedAt: current },
+        { id: "gpt-sol-ultrafast", name: "GPT-6.2 Sol Ultrafast", releasedAt: current },
+        { id: "gpt-sol", name: "GPT-6.2 Sol Healthcare", releasedAt: current },
+        { id: "gpt-sol-pro", name: "GPT-6.2 Sol Healthcare Pro", releasedAt: current, reasoningVariants: ["high"] },
+        ...Array.from({ length: 10 }, (_, index) => ({ id: "gpt-earlier-" + index, name: "GPT Earlier " + index, releasedAt: earlier })),
+        { id: "gpt-long-alpha", name: sharedName + " Alpha" },
+        { id: "gpt-long-beta", name: sharedName + " Beta" },
+      ] };
+      window.__modelIntents = [];
+      document.addEventListener("agenthub:intent", event => window.__modelIntents.push(event.detail));
+      window.AgentHub.setWorkspaces([{ id: "workspace-models", name: "Models", settings: {} }]);
+      window.AgentHub.setOptions({
+        provider: [{ value: "opencode", label: "OpenCode" }],
+        modelOptionsByProvider: { opencode: window.AgentHubStreamTabs.openCodeModelOptions([provider]) },
+        reasoningOptionsByProvider: { opencode: [] }, mode: [],
+      });
+      window.AgentHub.setSelection({ provider: "opencode", model: "openai/gpt-sol" });
+      window.AgentHub.setTasks([{
+        id: "stream-models", selected: true, streamId: "stream-models", streamName: "OpenCode",
+        workspaceId: "workspace-models", provider: "opencode", threadId: "ses_fixture",
+        streamSettings: { provider: "opencode", model: "openai/gpt-sol" },
+      }]);
+      window.AgentHub.openDialogSettings();
+    });
+    const button = page.getByRole("button", { name: "Модель", exact: true });
+    const menu = page.getByRole("listbox", { name: "Модель", exact: true });
+    const expected = ["gpt-sol-pro", "gpt-sol", "gpt-sol-ultrafast", "gpt-sol-mini", "gpt-older-pro",
+      ...Array.from({ length: 10 }, (_, index) => "gpt-earlier-" + index), "gpt-long-alpha", "gpt-long-beta"];
+    const labelGeometry = element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const fragments = [...range.getClientRects()];
+      const box = element.getBoundingClientRect();
+      return {
+        label: element.textContent,
+        lines: new Set(fragments.map(fragment => Math.round(fragment.top))).size,
+        fits: fragments.length > 0 && fragments.every(fragment => fragment.left >= box.left - 1
+          && fragment.right <= box.right + 1 && fragment.top >= box.top - 1 && fragment.bottom <= box.bottom + 1),
+      };
+    };
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await button.click();
+      const bounds = await menu.boundingBox();
+      const anchor = await button.boundingBox();
+      assert.ok(bounds.width > anchor.width, "the menu grows beyond its trigger");
+      assert.ok(bounds.x >= 8 && bounds.x + bounds.width <= width - 8 + 1);
+      assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 800);
+      assert.ok(await menu.evaluate(element => element.scrollHeight > element.clientHeight));
+      assert.deepEqual(await menu.getByRole("option").evaluateAll(options => options.map(row => row.dataset.value)),
+        expected.map(model => "openai/" + model));
+      const short = menu.getByRole("option", { name: "OpenAI · GPT-6.2 Sol Healthcare", exact: true });
+      assert.deepEqual(await short.evaluate(labelGeometry), {
+        label: "OpenAI · GPT-6.2 Sol Healthcare", lines: 1, fits: true,
+      });
+      const alpha = menu.getByRole("option", { name: /deployment with identical model prefix Alpha$/u });
+      const beta = menu.getByRole("option", { name: /deployment with identical model prefix Beta$/u });
+      for (const [option, suffix] of [[alpha, "Alpha"], [beta, "Beta"]]) {
+        await option.scrollIntoViewIfNeeded();
+        const geometry = await option.evaluate(labelGeometry);
+        assert.ok(geometry.label.endsWith(suffix) && geometry.fits, JSON.stringify(geometry));
+        assert.equal(geometry.lines > 1, width === 390);
+      }
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "opencode-models-full-" + width + ".png"),
+        });
+      }
+      if (width === 1440) {
+        await page.keyboard.press("Escape");
+        continue;
+      }
+      await alpha.click();
+      const label = button.locator(".themed-select-value");
+      const selectedAlpha = await label.evaluate(labelGeometry);
+      assert.ok(selectedAlpha.label.endsWith("Alpha") && selectedAlpha.fits && selectedAlpha.lines > 1,
+        JSON.stringify(selectedAlpha));
+      await button.press("Enter");
+      await page.waitForFunction(() => document.activeElement?.textContent?.endsWith("Alpha"));
+      await page.keyboard.press("ArrowDown");
+      await page.waitForFunction(() => document.activeElement?.textContent?.endsWith("Beta"));
+      await page.keyboard.press("Enter");
+      const selectedBeta = await label.evaluate(labelGeometry);
+      assert.ok(selectedBeta.label.endsWith("Beta") && selectedBeta.fits && selectedBeta.lines > 1,
+        JSON.stringify(selectedBeta));
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "opencode-model-selected-390.png") });
+      }
+    }
+    const saves = await page.evaluate(() => window.__modelIntents.filter(entry => entry.type === "stream:settings-save"));
+    assert.deepEqual(saves.slice(-2).map(save => save.settings.model), ["openai/gpt-long-alpha", "openai/gpt-long-beta"]);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("existing Stream dialog selects and saves Stream model, not global or captured turn model", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);

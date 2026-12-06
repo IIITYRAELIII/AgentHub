@@ -479,6 +479,7 @@ export function createDesktopSnapshotFactory({
       threadId: run.threadId,
       taskTitle: runs.titleFor(run),
       status: run.status,
+      ...(run.activeSteerAvailable === true ? { activeSteerAvailable: true } : {}),
       ...(run.activityUnknown === true ? { activityUnknown: true } : {}),
       ...(operationKind ? { operationKind } : {}),
       observer: run.observer === true,
