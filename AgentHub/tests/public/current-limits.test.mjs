@@ -81,7 +81,7 @@ const usage = { usd: 50, priced: 9, observed: 9, metered: 9, inputTokens: 140, o
 
 function openCodeAccount(usd) {
   return {
-    id: "openai", name: "OpenAI", saved: true,
+    id: "openai", name: "OpenAI", saved: true, models: [],
     monthlyBudget: { cents: 20_000, resetDay: 2 },
     budgetCycle: { to: resetsAt, balance: openCodeBudgetBalance(20_000, usd), usage: { ...usage, usd } },
   };
@@ -98,13 +98,13 @@ function codexLimits() {
   };
 }
 
-async function openLimitsFixture(page, options) {
+async function openLimitsFixture(page, { initialView, ...options }) {
   const fixtureSnapshot = snapshot();
   fixtureSnapshot.settings.openCodeEnabled = true;
   page.setDefaultTimeout(5000);
   await page.clock.setFixedTime(now);
-  const diagnostics = await openFixture(page, { ...options, localWeb: true, fixtureSnapshot });
-  await page.route("**/api/control", async route => {
+  if (initialView) await page.addInitScript(view => localStorage.setItem("agent-hub-navigation-tab-v1", view), initialView);
+  const beforeNavigation = () => page.route("**/api/control", async route => {
     const { action, params } = route.request().postDataJSON();
     let result;
     if (action === "rate-limit-history") result = { ...codexLimits(), range: params.range };
@@ -114,15 +114,7 @@ async function openLimitsFixture(page, options) {
     else return route.fallback();
     await route.fulfill({ json: { ok: true, result } });
   });
-  return diagnostics;
-}
-
-async function showLimits(page) {
-  await page.evaluate(({ payload, account }) => {
-    window.AgentHub.setOpenCodeAvailable(true);
-    window.AgentHub.setRateLimitHistory(payload);
-    window.AgentHub.setOpenCodeProviders([account]);
-  }, { payload: codexLimits(), account: openCodeAccount(50) });
+  return openFixture(page, { ...options, localWeb: true, fixtureSnapshot, beforeNavigation });
 }
 
 async function assertCompactLabel(limit) {
@@ -145,16 +137,18 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
   const screenshots = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
   const settings = await browser.newPage({ viewport: { width: 360, height: 760 } });
   const settingsDiagnostics = await openLimitsFixture(settings, { surface: "mobile" });
+  const limits = settings.locator('[data-current-limits="settings"]');
+  const opencode = limits.locator('[data-current-limit-provider="opencode"]');
+  const codex = limits.locator('[data-current-limit-provider="codex"]');
+  // Startup fetches Codex limits before the user opens the panel.
+  await codex.waitFor({ state: "attached" });
+  assert.equal(await opencode.count(), 0);
   const settingsButton = settings.locator('[data-panel-open="settings"]:visible').first();
   if (await settingsButton.isVisible()) await settingsButton.click();
   else {
     await settings.locator('[data-mobile-dialogs-tab="more"]').click();
     await settings.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
   }
-  await showLimits(settings);
-  const limits = settings.locator('[data-current-limits="settings"]');
-  const opencode = limits.locator('[data-current-limit-provider="opencode"]');
-  const codex = limits.locator('[data-current-limit-provider="codex"]');
   await opencode.waitFor();
   await codex.waitFor();
   assert.equal(await opencode.count(), 1);
@@ -170,9 +164,7 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
   if (screenshots) await limits.screenshot({ path: path.join(screenshots, "settings-opencode-ring-360.png") });
 
   const desktop = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const desktopDiagnostics = await openLimitsFixture(desktop, { surface: "desktop" });
-  await desktop.locator('[data-view-button="statistics"]').click();
-  await showLimits(desktop);
+  const desktopDiagnostics = await openLimitsFixture(desktop, { surface: "desktop", initialView: "statistics" });
   const stats = desktop.locator('[data-current-limits="statistics"]');
   const openCodeBar = stats.locator('[data-current-limit-provider="opencode"]');
   await openCodeBar.waitFor();
@@ -217,4 +209,23 @@ test("OpenCode uses the Codex ring in narrow settings and a bar in desktop stati
 
   assert.deepEqual(settingsDiagnostics, []);
   assert.deepEqual(desktopDiagnostics, []);
+});
+
+test("settings do not request the private OpenCode account without an authorized local session", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  await openLimitsFixture(page, { surface: "desktop", localSessionAuthorized: false });
+  let accountRequests = 0;
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/api/control" && request.method() === "POST"
+      && request.postDataJSON()?.action === "opencode-credentials") accountRequests += 1;
+  });
+  const denied = page.waitForResponse(response => new URL(response.url()).pathname === "/api/local-session"
+    && response.request().method() === "HEAD" && response.status() === 401);
+  await page.locator('[data-panel-open="settings"]:visible').first().click();
+  await denied;
+  await page.getByText("Подключение OpenCode не обновилось", { exact: true }).first().waitFor({ state: "attached" });
+  assert.equal(accountRequests, 0);
+  assert.equal(await page.locator('[data-current-limits="settings"] [data-current-limit-provider="opencode"]').count(), 0);
 });

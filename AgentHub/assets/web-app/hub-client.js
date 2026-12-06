@@ -6278,12 +6278,8 @@ async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportEr
   }
 }
 
-agentHub.on("limits:open", ({ range }) => {
-  if (lastSnapshot?.settings?.openCodeEnabled && localWorkspaceFilesAvailable) {
-    void requestOpenCodeCredentials({ operation: "list" });
-  }
-  return runAction(() => refreshRateLimitHistory(range, { reportError: true }));
-});
+agentHub.on("limits:open", ({ range }) =>
+  runAction(() => refreshRateLimitHistory(range, { reportError: true })));
 agentHub.on("usage:open", ({ range, turnTimeMode }) => runAction(async () => {
   try {
     agentHub.setUsageHistory(await readHistoryWithRangeCompatibility("usage-history", range, {

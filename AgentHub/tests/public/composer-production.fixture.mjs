@@ -219,6 +219,7 @@ async function openFixture(page, {
   annotationSourceReader = null,
   activityPageReader = null,
   focusedHistoryReader = null,
+  beforeNavigation = null,
 } = {}) {
   const diagnostics = [];
   page.on("pageerror", (error) => diagnostics.push(error.message));
@@ -665,6 +666,7 @@ async function openFixture(page, {
       await route.fulfill({ status: 404, body: "Not found" });
     }
   });
+  await beforeNavigation?.();
   await page.goto(`${origin}/${initialHash}`, { waitUntil: "load" });
   if (expectedTaskId) {
     try {

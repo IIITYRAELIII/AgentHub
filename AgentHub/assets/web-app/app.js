@@ -3781,6 +3781,10 @@ function persistNavigationTab() {
   }
 }
 
+function requestOpenCodeAccounts() {
+  if (openCodeAccount && !openCodeAccount.hidden) emit("opencode:credentials");
+}
+
 function activateView(view) {
   if (view === "journal") {
     ensureJournalLoaded();
@@ -3791,10 +3795,11 @@ function activateView(view) {
     requestUsageHistory(usageState.range);
     requestLimits(limitsState.range);
     requestUsageComparison(comparisonState.range);
+    requestOpenCodeAccounts();
   }
   if (view === "server") {
     if (lastServerPayload) renderServerStatus(lastServerPayload);
-    if (openCodeAccount && !openCodeAccount.hidden) emit("opencode:credentials");
+    requestOpenCodeAccounts();
     emit("devices:refresh");
   }
 }
@@ -12219,6 +12224,7 @@ function openPanel() {
   panelScrim.hidden = false;
   modalOverlays?.activateOverlay(panelScrim, settingsPanelReturnFocus);
   if (limitsState.status === "idle") requestLimits(limitsState.range);
+  requestOpenCodeAccounts();
   emit("devices:refresh");
   requestAnimationFrame(() => {
     settingsPanel.classList.add("open");
@@ -14716,7 +14722,10 @@ const AgentHub = {
     if (!openCodeAccount || openCodeAccount.hidden === !available) return;
     openCodeAccount.hidden = !available;
     if (!available && openCodeDialog?.open) openCodeDialog.close();
-    if (available && root.dataset.view === "server") emit("opencode:credentials");
+    renderCurrentLimits();
+    if (available && (["server", "statistics"].includes(root.dataset.view) || !settingsPanel.hidden)) {
+      requestOpenCodeAccounts();
+    }
   },
   setOpenCodeProviders(providers, status, busy = false) {
     if (!openCodeSummary) return;
@@ -15391,6 +15400,7 @@ function renderCurrentLimit({ provider, label, remaining, point, status = "" }) 
 }
 
 function openCodeCurrentLimit() {
+  if (!openCodeAccount || openCodeAccount.hidden) return [];
   const account = openCodeProviders?.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider));
   if (!account) return [];
   const cycle = account.budgetCycle;
