@@ -355,11 +355,14 @@ export function createDesktopShellComposition({
     taskBoard,
     blockingRunForWorkspace,
   });
-  const workspaceMutation = async (run, { resultKey = "" } = {}) => {
-    const result = await run();
+  const workspaceMutation = async (run, { resultKey = "", commandId = "" } = {}) => {
+    const measure = (stage, operation) => commandId && commandTraceService?.measureBestEffort
+      ? commandTraceService.measureBestEffort({ commandId, stage, transport: "runtime" }, operation)
+      : operation();
+    const result = await measure("workspace-move-catalog-write", run);
     invalidateTaskCatalog();
-    await saveState();
-    const snapshot = await desktopReadSystem.desktopSnapshot({ refresh: true });
+    await measure("workspace-move-state-save", () => saveState());
+    const snapshot = await measure("workspace-move-snapshot", () => desktopReadSystem.desktopSnapshot({ refresh: true }));
     return resultKey ? { ...snapshot, [resultKey]: result } : snapshot;
   };
 

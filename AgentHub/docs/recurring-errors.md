@@ -24,6 +24,10 @@ without replay or a fabricated provider result. A confirmed cancellation can
 leave a private provider server unable to answer even a fresh read. Check the
 next turn in the same session with durable history intact. Recover the private
 server only while its execution slots are idle and before the next dispatch.
+An adapter can refuse an attachment after Hub admits a run, before it sends
+the provider request. Verify the rejected input and its attachment stay
+available, the next input can run, and an ambiguous provider reply still
+holds its original lane.
 
 ### R03. Intake, provider acceptance and rendering are conflated
 Keep the Hub receipt, provider acceptance and display as separate facts. Reconcile
@@ -324,6 +328,9 @@ Capture exact target identity before waiting and recheck it at the mutation.
 The durable writer merges with the current saved fields or checks the revision
 at commit. Wait for workers outside SQL. Exercise selection changes, a new
 active run and two writes that finish in reverse order.
+If a snapshot overtakes a successful draft Thread creation, re-read only the
+binding. Test the first send with the exact returned Thread and with a replaced
+Thread. The replacement must receive no dispatch.
 
 ### R28. The current directory replaces the session's creation context
 Keep the project, current cwd and provider lookup context separate. Resolve the

@@ -39,8 +39,24 @@ function fixture() {
     samePath: (left, right) => left.toLowerCase() === right.toLowerCase(),
     save: async () => { saves += 1; },
   });
-  return { service, sessionState, saves: () => saves, setFallback: (value) => { fallback = value; } };
+  return { service, catalog, sessionState, saves: () => saves, setFallback: (value) => { fallback = value; } };
 }
+
+test("Telegram can reselect the bound OpenCode session outside registered projects", async () => {
+  const { service, catalog } = fixture();
+  const binding = {
+    provider: "opencode", streamId: "opencode-stream", threadId: "ses_fixture",
+    projectRoot: "D:/External/No Git", sessionCwd: "D:/External/No Git",
+    model: "openai/gpt-6.2-sol",
+  };
+  catalog.push(binding);
+  assert.equal((await service.select(binding)).changed, true);
+  assert.equal((await service.select(binding)).changed, false);
+  assert.equal(service.turnTarget().sessionCwd, binding.sessionCwd);
+  assert.equal(service.turnTarget().projectRoot, binding.projectRoot);
+  assert.equal(service.turnTarget().threadId, binding.threadId);
+  await assert.rejects(service.select({ ...binding, provider: "codex" }), /больше не разрешён/u);
+});
 
 test("Telegram selection remains stable when the shared fallback selection changes", async () => {
   const f = fixture();

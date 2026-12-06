@@ -5367,6 +5367,7 @@ function sendUserMessage(request, frozenParams = null) {
         return control("send-message", structuredClone(frozenParams));
       }
       if (request.draftStream) {
+        const ownerBeforeCreation = snapshotServerKey(observedServerIdentity);
         const createdSnapshot = await control("new-task", {
           streamId: request.streamId,
           provider: request.settings?.provider,
@@ -5379,16 +5380,31 @@ function sendUserMessage(request, frozenParams = null) {
           provider: created.provider,
           threadId: created.threadId,
         };
-        pendingSelectionId = request.taskId;
-        rememberSelectedTaskId(request.taskId);
-        applySnapshot(createdSnapshot);
-        pendingSelectionId = "";
+        const createdOwner = snapshotServerKey(serverIdentity(createdSnapshot)) || ownerBeforeCreation;
+        if (ownerBeforeCreation && createdOwner !== ownerBeforeCreation) assertCurrentSendTaskOperation(null);
+        if (snapshotResponseIsStale(createdSnapshot)) {
+          // A poll can overtake successful creation. Keep its projection and
+          // read the exact new binding before attempting the first send.
+          if (!sameIdentity(taskIdentity(request.taskId), identity)
+            && createdOwner === snapshotServerKey(observedServerIdentity)) {
+            await commandTrace.measure("ui-interaction", "message-draft-thread-readback",
+              () => refresh({ afterCurrent: true }), request.requestId);
+          }
+        } else {
+          pendingSelectionId = request.taskId;
+          rememberSelectedTaskId(request.taskId);
+          applySnapshot(createdSnapshot);
+          pendingSelectionId = "";
+        }
+        sendTaskOperation = createdOwner === snapshotServerKey(observedServerIdentity)
+          ? captureSendTaskOperation(request.taskId, identity)
+          : null;
+        assertCurrentSendTaskOperation(sendTaskOperation);
         const route = window.AgentHubNavigationTabs.resolvedChatRoute(
           { history: identity },
           identity,
         );
-        if (route.hash) replaceRoute(route.hash);
-        sendTaskOperation = captureSendTaskOperation(request.taskId, identity);
+        if (route.hash && selectedTaskId === request.taskId) replaceRoute(route.hash);
       }
       // Worker attachments are deleted after their command finishes. A retry
       // must upload the image again instead of reusing an expired reference.

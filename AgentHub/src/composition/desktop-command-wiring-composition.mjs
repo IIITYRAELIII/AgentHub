@@ -117,6 +117,7 @@ export function createWorkspaceActions(services) {
         }
         return result;
       },
+      { commandId: params?.clientTraceId },
     ),
   };
 }

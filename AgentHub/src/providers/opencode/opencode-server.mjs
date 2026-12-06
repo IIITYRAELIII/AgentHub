@@ -275,7 +275,9 @@ export class OpenCodeServer {
         const saved = missing.delete(id);
         const connected = saved && catalog.connected.includes(id);
         return [{ id, name, available: true, saved, connected, models: connected ? Object.entries(provider.models ?? {})
-          .map(([id, model]) => ({ id, name: model.name ?? id })) : [] }];
+          .map(([id, model]) => ({ id, name: model.name ?? id,
+            acceptsImages: model.capabilities?.input?.image === true,
+          })) : [] }];
       });
       for (const id of missing) {
         providers.push({ id, name: id, available: false, saved: true, connected: false, models: [] });
@@ -298,7 +300,7 @@ export class OpenCodeServer {
     const provider = (await this.providers(connection)).find(item => item.id === providerID && item.connected);
     const model = provider?.models.find(item => item.id === modelID);
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
-    return { providerID, modelID, label: model.name };
+    return { providerID, modelID, label: model.name, acceptsImages: model.acceptsImages };
   }
 
   async changeCredential(connection, provider, key) {
