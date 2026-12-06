@@ -419,6 +419,13 @@ historical Thread contexts.
 Pass the exact root to Git and verify branch, expected HEAD and index in that
 same invocation path. Test that a mismatched root refuses before a mutation.
 Confirm that unrelated roots and dirty files retain their contents.
+After a Windows installation move, a linked Task worktree can still be
+registered through the old installation junction. Match the exact managed
+suffix and both physical paths, then check the checkout's Git admin directory
+and its back-pointer under the repository lease. Repair the registration with
+Git before removing the physical checkout. Exercise repeated Close and a
+foreign installation with the same suffix. This recovery applies while Git
+still holds legacy registrations through the old junction.
 
 ### R51. A portable installation is rejected for missing a local source path
 Verify the installed manifest against its retained prepared provenance and the

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,7 +11,7 @@ import { TaskLifecycleService, TaskIntegrationConflictError } from "../../src/ap
 import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-store.mjs";
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
-import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
+import { taskBranchName, taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 
 
@@ -78,6 +78,48 @@ async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {})
   return { root, primary, workspace, store, taskBoard, taskGitWorkspaces, lifecycle, create, status, timings,
     publish: (value) => { publication = value; } };
 }
+
+test("Close follows an installation-root junction registered by Windows Git", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  const task = f.store.create({ text: "Moved installation", bucket: "workspace", workspaceId: f.workspace.id });
+  const owned = { task, root: path.join(f.root, "data", "task-worktrees", task.id, taskRepositoryKey(f.primary)) };
+  await git(f.primary, "worktree", "add", "-b", taskBranchName(task.id, f.primary), owned.root, "main");
+  const sibling = { root: path.join(f.root, "data", "task-worktrees", randomUUID(), taskRepositoryKey(f.primary)) };
+  await git(f.primary, "worktree", "add", "--detach", sibling.root, "main");
+  const oldData = path.join(f.root, "data");
+  const newData = path.join(f.root, "physical");
+  await rename(oldData, newData);
+  await symlink(newData, oldData, "junction");
+  const workspaces = new TaskGitWorkspaceService({ dataDir: newData });
+  const lifecycle = new TaskLifecycleService({ taskBoard: f.taskBoard, workspaceCatalog: f.lifecycle.workspaceCatalog,
+    taskGitWorkspaces: workspaces });
+  const list = () => git(f.primary, "worktree", "list", "--porcelain");
+  const ownedRegistration = owned.root.replaceAll(path.sep, "/");
+  const before = await list();
+  const siblingBody = await readFile(path.join(sibling.root, "app.txt"));
+  assert.ok(before.includes(ownedRegistration));
+  const close = () => lifecycle.complete({ taskId: owned.task.id, operationId: "close-alias", completionMode: "close" });
+  assert.equal((await close()).status, "done");
+  assert.equal((await close()).status, "done");
+  assert.equal(await list(), before.split("\n\n").filter(record => !record.startsWith("worktree " + ownedRegistration + "\n")).join("\n\n"));
+  await assert.rejects(lstat(path.join(newData, path.relative(oldData, owned.root))), { code: "ENOENT" });
+  assert.deepEqual(await readFile(path.join(sibling.root, "app.txt")), siblingBody);
+  assert.ok((await lstat(oldData)).isSymbolicLink());
+});
+
+test("Close refuses the same Task suffix registered under a different physical root", async t => {
+  const f = await fixture(t);
+  const task = f.store.create({ text: "Other installation", bucket: "workspace", workspaceId: f.workspace.id });
+  const branch = taskBranchName(task.id, f.primary);
+  const foreign = path.join(f.root, "other-data", "task-worktrees", task.id, taskRepositoryKey(f.primary));
+  await git(f.primary, "worktree", "add", "-b", branch, foreign, "main");
+  const before = await git(f.primary, "worktree", "list", "--porcelain");
+  await assert.rejects(f.lifecycle.complete({ taskId: task.id, operationId: "foreign-close", completionMode: "close" }),
+    /another installation path/u);
+  assert.equal(await git(f.primary, "worktree", "list", "--porcelain"), before);
+  assert.equal(await git(foreign, "symbolic-ref", "--short", "HEAD"), branch);
+  assert.equal(f.taskBoard.task(task.id).status, task.status);
+});
 
 for (const durableFailure of [true, false]) test(`history refusal becomes terminal only with durable failure=${durableFailure}`, async (t) => {
   const f = await fixture(t);
