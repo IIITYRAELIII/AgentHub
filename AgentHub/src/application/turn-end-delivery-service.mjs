@@ -374,7 +374,12 @@ export class TurnEndDeliveryService {
       ...(historyOnly ? { historyOnly: true } : {}),
       ...(onHistoryWriteTiming ? { onHistoryWriteTiming } : {}),
     });
-    if (result?.failed) throw new Error(`history projection failed: ${result.error || "unknown error"}`);
+    if (result?.failed) {
+      throw Object.assign(new Error(`history projection failed: ${result.error || "unknown error"}`), {
+        code: result.code,
+        errcode: result.errcode,
+      });
+    }
     return result;
   }
 
@@ -655,9 +660,11 @@ export class TurnEndDeliveryService {
   }
 
   startProjectionRecovery() {
-    if (!this.#projectionRecoveryEnabled) this.#readyAnswerRecovery?.owner?.resume();
-    this.#projectionRecoveryEnabled = true;
-    this.#scheduleProjectionRetry(0, 0);
+    if (!this.#projectionRecoveryEnabled) {
+      this.#projectionRecoveryEnabled = true;
+      this.#readyAnswerRecovery?.owner?.resume();
+      this.#scheduleProjectionRetry(0, 0);
+    }
     this.#scheduleAttachmentRecovery(0);
   }
 
@@ -665,7 +672,7 @@ export class TurnEndDeliveryService {
     this.#projectionRecoveryEnabled = false;
     if (this.#attachmentRecoveryTimer !== null) this.clearTimer(this.#attachmentRecoveryTimer);
     this.#attachmentRecoveryTimer = null;
-    if (this.#projectionRetryTimer !== null) this.clearTimer(this.#projectionRetryTimer);
+    if (this.#projectionRetryTimer) this.clearTimer(this.#projectionRetryTimer.handle);
     this.#projectionRetryTimer = null;
   }
 
@@ -674,10 +681,20 @@ export class TurnEndDeliveryService {
     const delay = explicitDelay == null
       ? Math.min(this.projectionRetryMaxMs, this.projectionRetryBaseMs * (2 ** Math.max(0, attempts - 1)))
       : Math.max(0, Number(explicitDelay) || 0);
-    if (this.#projectionRetryTimer !== null) return false;
-    this.#projectionRetryTimer = this.setTimer(() => {
+    const dueAt = performance.now() + delay;
+    const pending = this.#projectionRetryTimer;
+    if (pending && pending.dueAt <= dueAt) return false;
+    if (pending) this.clearTimer(pending.handle);
+    const timer = { dueAt, handle: null };
+    this.#projectionRetryTimer = timer;
+    timer.handle = this.setTimer(async () => {
+      if (this.#projectionRetryTimer !== timer) return;
+      // A fast wake can cover a commit made after the current drain listed its rows.
+      // Periodic wakes still retry the independent title projection during that drain.
+      if (explicitDelay == null && this.#projectionDrain) await this.#projectionDrain.catch(() => {});
+      if (this.#projectionRetryTimer !== timer) return;
       this.#projectionRetryTimer = null;
-      void this.retryPendingProjections().catch((error) => {
+      await this.retryPendingProjections().catch((error) => {
         this.logger.error("Cannot retry terminal projections:", error.message);
       });
     }, delay);
