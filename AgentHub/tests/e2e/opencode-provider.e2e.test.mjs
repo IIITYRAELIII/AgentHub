@@ -886,3 +886,113 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await cleanupE2eTemporaryRoot(root);
   }
 });
+
+test("native Hub task tool reads from two managed OpenCode Streams in the same directory", {
+  skip: !executable || process.platform !== "win32", timeout: 45_000,
+}, async t => {
+  const { randomBytes } = await import("node:crypto");
+  const { HubMcpService } = await import("../../src/application/hub-mcp-service.mjs");
+  const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
+  const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
+  const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-tools-"));
+  const projectRoot = path.join(root, "repo");
+  await mkdir(projectRoot);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
+  const databaseFile = path.join(root, "runtime.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const taskStore = new TaskBoardStore({ databaseFile });
+  const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
+  await catalog.load();
+  const hub = new HubMcpService({
+    workspaceCatalog: catalog, taskBoard: tasks, workLog: { threadTurns: () => [] },
+    attachmentDirectory: root, secret: randomBytes(32).toString("base64url"), reconcilePendingOnStartup: false,
+  });
+  const workspace = await catalog.createWorkspace({ name: "Synthetic workspace", settings: { workingDirectory: projectRoot } });
+  const streams = await Promise.all(["First native Stream", "Second native Stream"].map(
+    name => catalog.createStream({ workspaceId: workspace.id, name })));
+  const task = await tasks.create({ text: "Synthetic native Task", bucket: "workspace", workspaceId: workspace.id });
+  const observed = [];
+  const completed = new Map();
+  let requests = 0;
+  let providerServer;
+  const upstream = createServer((req, res) => void (async () => {
+    if (req.url === "/api.json" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"],
+        npm: "@ai-sdk/openai", models: {} } }));
+      return;
+    }
+    assert.equal(req.url, "/v1/responses");
+    const wire = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
+    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|context_token/u);
+    requests++;
+    const step = requests % 3;
+    if (step === 1) {
+      const tools = wire.tools.map(item => item.name);
+      assert.ok(tools.includes("hub_context_get"));
+      assert.ok(tools.includes("hub_task_get"));
+      assert.ok(!tools.some(name => /hub_task_update|bash|apply_patch/u.test(name)));
+      toolResponse(res, requests, "hub_context_get", {});
+    } else if (step === 2) {
+      const stream = streams[Math.floor((requests - 1) / 3)];
+      assert.ok(JSON.stringify(wire.input).includes(stream.name ?? stream.displayName));
+      toolResponse(res, requests, "hub_task_get", { task_id: task.id });
+    } else {
+      assert.ok(JSON.stringify(wire.input).includes("Synthetic native Task"));
+      await textResponse(res, requests, "Native tools completed");
+    }
+  })().catch(error => {
+    t.diagnostic(error.message);
+    res.writeHead(400).end();
+  }));
+  try {
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const origin = "http://127.0.0.1:" + upstream.address().port;
+    providerServer = new OpenCodeServer({
+      config: { executable, allowTools: false }, profileDirectory: path.join(root, "opencode"),
+      credential: () => "synthetic-only", baseURL: origin + "/v1", modelsURL: origin,
+    });
+    const adapter = createOpenCodeProvider({
+      server: providerServer, creationTarget: () => ({ projectRoot, title: "Native tool proof" }),
+      saveState: async () => {}, reindexRun: () => {}, complete: async (run, value) => completed.set(run.id, value),
+      callHubRead: async (run, tool, args) => {
+        const owner = catalog.resolveThread({ provider: "opencode", threadId: run.threadId });
+        assert.equal(owner.streamId, run.streamId);
+        assert.equal(owner.workspaceId, workspace.id);
+        assert.equal(await providerServer.readHubTool({
+          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId,
+        }), null, "the native user item cannot stand in for the invoking assistant item");
+        observed.push([run.streamId, tool]);
+        const context_token = hub.contextToken({ provider: "opencode", streamId: run.streamId, threadId: run.threadId });
+        return hub.call(tool, { ...args, context_token });
+      },
+    });
+    for (const [index, stream] of streams.entries()) {
+      const native = await adapter.createTask();
+      await catalog.bindThread({ streamId: stream.id, provider: "opencode", threadId: native.threadId, projectRoot });
+      const run = createManagedTaskRun({ ...native, streamId: stream.id, clientUserMessageId: "native-tool-" + index });
+      assert.equal(await providerServer.readHubTool({
+        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running",
+      }), null);
+      await adapter.launchTurn(run, "Read context and the exact synthetic task");
+      await waitFor(() => completed.has(run.id), "native tool terminal");
+      assert.equal(completed.get(run.id).answer, "Native tools completed");
+      assert.equal(await providerServer.readHubTool({
+        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running",
+      }), null, "terminal turns retire their read authority");
+    }
+    assert.equal(requests, 6);
+    assert.deepEqual(observed, streams.flatMap(stream => [
+      [stream.id, "hub_context_get"], [stream.id, "hub_task_get"],
+    ]));
+  } finally {
+    await providerServer?.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    catalog.close();
+    taskStore.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});

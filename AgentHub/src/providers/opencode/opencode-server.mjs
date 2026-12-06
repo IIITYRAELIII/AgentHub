@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, realpath, stat, unlink } from "node:fs/promises";
 import path from "node:path";
+import { OPEN_CODE_HUB_READ_TOOLS, prepareOpenCodeHubPluginConfig, startOpenCodeHubToolBridge } from "./opencode-hub-tool-bridge.mjs";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
 import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
 import { OpenCodeCredentialVault, openCodeProviderId } from "../../infrastructure/filesystem/opencode-credential-vault.mjs";
@@ -30,7 +31,7 @@ export function openCodeSettings(value, configDirectory) {
   };
 }
 
-function serverConfiguration(allowTools, baseURL, providerEndpoints) {
+function serverConfiguration(allowTools, baseURL, providerEndpoints, hubTools) {
   // Tool permissions are OpenCode's approval policy, not an OS sandbox.
   return {
     model: `openai/${OPEN_CODE_MODEL}`,
@@ -43,6 +44,7 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints) {
     },
     autoupdate: false,
     share: "disabled",
+    ...(hubTools ? { plugin: [[new URL("./opencode-hub-tool-plugin.mjs", import.meta.url).href, hubTools.options]] } : {}),
     permission: {
       "*": "deny",
       read: "allow",
@@ -52,6 +54,7 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints) {
       edit: allowTools ? "allow" : "deny",
       bash: allowTools ? "allow" : "deny",
       external_directory: "deny",
+      ...(hubTools ? Object.fromEntries(OPEN_CODE_HUB_READ_TOOLS.map(name => [name, "allow"])) : {}),
     },
     provider: {
       ...Object.fromEntries(Object.entries(providerEndpoints).map(([id, url]) => [id, { options: { baseURL: url } }])),
@@ -169,7 +172,6 @@ export class OpenCodeServer {
     Object.assign(env, {
       USERPROFILE: this.profileDirectory,
       OPENCODE_SERVER_PASSWORD: password,
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints)),
       OPENCODE_DISABLE_PROJECT_CONFIG: "1",
       ...(this.modelsURL ? { OPENCODE_MODELS_URL: this.modelsURL } : {}),
       OPENCODE_DISABLE_AUTOUPDATE: "1",
@@ -182,12 +184,22 @@ export class OpenCodeServer {
       env[`XDG_${folder.toUpperCase()}_HOME`] = target;
     }
     const catalogVersion = await this.#catalogVersion();
-    if (this.#closing) throw new Error("OpenCode is shutting down");
+    if (this.readHubTool) {
+      env.XDG_CONFIG_HOME = path.join(this.profileDirectory, "hub-tool-config", OPEN_CODE_VERSION);
+      await prepareOpenCodeHubPluginConfig(env.XDG_CONFIG_HOME);
+    }
+    const hubTools = this.readHubTool && await startOpenCodeHubToolBridge(this.readHubTool);
+    if (this.#closing) {
+      hubTools?.close();
+      throw new Error("OpenCode is shutting down");
+    }
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, hubTools));
     const child = spawn(this.config.executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
       cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     });
     this.#child = child;
     const lifetime = new AbortController();
+    lifetime.signal.addEventListener("abort", () => hubTools?.close(), { once: true });
     child.on("error", () => lifetime.abort());
     child.once("exit", () => {
       lifetime.abort();
@@ -236,6 +248,7 @@ export class OpenCodeServer {
       };
       return this.#connection;
     } catch (error) {
+      lifetime.abort();
       if (child.pid && child.exitCode === null && child.signalCode === null) await stopProcessTree(child.pid);
       throw error;
     }

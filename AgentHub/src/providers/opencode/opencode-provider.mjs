@@ -8,6 +8,7 @@ import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
+import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
 
 function turnIdFor(run, newest) {
   // OpenCode sorts message IDs. The prefix is time-ordered and the suffix
@@ -123,12 +124,32 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
+  callHubRead,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   let feed;
   let afterAbort;
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
+
+  if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID }) => {
+    const state = active.get(sessionID);
+    if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return null;
+    const route = endpoint(sessionID) + "/message/" + encodeURIComponent(messageID);
+    const message = await state.connection.request(route, {
+      directory: state.directory, signal: AbortSignal.timeout(6000),
+    });
+    if (active.get(sessionID) !== state || state.settling || !server.ownsConnection(state.connection)
+      || message?.info?.id !== messageID || !isAssistantForTurn(message.info, sessionID, state.turnId)) return null;
+    const parts = Array.isArray(message.parts) ? message.parts : [];
+    const matching = parts.find(part => {
+      if (part.type !== "tool" || part.tool !== tool || part.sessionID !== sessionID
+        || part.messageID !== messageID || part.state?.status !== "running") return false;
+      const nativeArgs = openCodeHubReadArguments(tool, part.state.input);
+      return nativeArgs && nativeArgs.task_id === args.task_id;
+    });
+    return matching ? callHubRead(state.run, tool, args) : null;
+  };
 
   function recordSpend(state, part, assistantStartedAt, upperBound) {
     if (!state.spendGeneration || part?.type !== "step-finish") return;
@@ -366,6 +387,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             // Shutdown can fence a reserved turn while save or feed setup waits.
             if (!server.ownsConnection(connection)) throw new Error("OpenCode connection is stopping");
             dispatched = true;
+            state.posting = true;
             const response = await request(`${route}/message`, {
               directory,
               method: "POST",
