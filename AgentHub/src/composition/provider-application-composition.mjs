@@ -583,6 +583,7 @@ export async function createProviderApplicationComposition({
     profileDirectory: path.join(config.dataDir, "opencode"),
     credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
   });
+  const openCodeTerminalProgress = new WeakMap();
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
     resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
@@ -614,21 +615,30 @@ export async function createProviderApplicationComposition({
     }, operation) ?? operation(),
     warn: message => console.warn(message),
     complete: async (run, { status, answer, responseItemId }) => {
-      if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
-      run.responseText = answer;
-      run.responseItemId = responseItemId;
-      const committed = await completion.turnEndDelivery.commit({
-        provider: run.provider, threadId: run.threadId, turnId: run.turnId, streamId: run.streamId,
-        status, projectRoot: run.projectRoot, taskTitle: runTaskTitle(run), startedAt: run.startedAt,
-        completedAt: new Date().toISOString(), operationKind: "user-turn", model: run.modelId,
-        prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
-        userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
-      }, { run });
-      run.providerTerminalStatus = status;
-      run.terminalRevision = committed.terminal?.terminalRevision;
+      let checkpoint = openCodeTerminalProgress.get(run);
+      if (!checkpoint) {
+        if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
+        checkpoint = { completedAt: new Date().toISOString(), committed: null };
+        openCodeTerminalProgress.set(run, checkpoint);
+      }
+      if (!checkpoint.committed) {
+        if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
+        run.responseText = answer;
+        run.responseItemId = responseItemId;
+        checkpoint.committed = await completion.turnEndDelivery.commit({
+          provider: run.provider, threadId: run.threadId, turnId: run.turnId, streamId: run.streamId,
+          status, projectRoot: run.projectRoot, taskTitle: runTaskTitle(run), startedAt: run.startedAt,
+          completedAt: checkpoint.completedAt, operationKind: "user-turn", model: run.modelId,
+          prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
+          userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
+        }, { run });
+        run.providerTerminalStatus = status;
+        run.terminalRevision = checkpoint.committed.terminal?.terminalRevision;
+      }
       await completion.managedRunLifecycle.markCompleted(run);
       await completion.managedRunLifecycle.complete(run);
-      await completion.turnEndDelivery.deliverOutbox(committed.outbox, { projectionOnly: true });
+      await completion.turnEndDelivery.deliverOutbox(checkpoint.committed.outbox, { projectionOnly: true });
+      openCodeTerminalProgress.delete(run);
     },
   });
   const providerCatalog = createProviderCatalogComposition({

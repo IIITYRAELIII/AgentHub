@@ -340,7 +340,12 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
   const server = { connect: () => connection, ownsConnection: value => value === connection };
   return {
     target, posts, completed,
-    makeProvider: () => providerFor(server, { complete: async (_run, outcome) => completed.push(outcome) }),
+    makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
+      complete: async (_run, outcome) => {
+        await beforeComplete?.(outcome);
+        completed.push(outcome);
+      },
+    }),
     publishTerminal() { visible = true; ended = true; terminal.resolve(); },
   };
 }
@@ -399,4 +404,40 @@ test("definitely refused V2 attachment steer retains its input outside reconcili
   assert.equal(item.lastErrorCode, "ERR_OPENCODE_DOCUMENT_READ");
   assert.equal(item.waitReason, undefined);
   assert.equal(item.laneReleased, true);
+});
+
+test("a busy late V2 terminal retries the retained payload once for parallel readback", async t => {
+  const fixture = v2DeliveryFixture({ losePromptResponse: true });
+  const secondStarted = Promise.withResolvers();
+  const allowCommit = Promise.withResolvers();
+  let attempts = 0;
+  let retained;
+  const provider = fixture.makeProvider({
+    beforeComplete: async outcome => {
+      attempts += 1;
+      if (attempts === 1) {
+        retained = outcome;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      assert.equal(outcome, retained);
+      secondStarted.resolve();
+      await allowCommit.promise;
+    },
+  });
+  const subject = { ...run("lost-original-terminal-write", fixture.target.threadId), ...fixture.target };
+  t.after(() => { fixture.publishTerminal(); allowCommit.resolve(); });
+  await assert.rejects(provider.launchTurn(subject, "Same input"), { deliveryOutcome: "unknown" });
+  fixture.publishTerminal();
+  const read = () => provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId);
+  await assert.rejects(read(), { code: "SQLITE_BUSY" });
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "active");
+  const parallel = Promise.all([read(), read(), read()]);
+  await secondStarted.promise;
+  assert.equal(fixture.completed.length, 0);
+  assert.equal(fixture.posts.length, 1);
+  allowCommit.resolve();
+  assert.deepEqual(await parallel, Array.from({ length: 3 }, () => ({ id: subject.turnId })));
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
 });

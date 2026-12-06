@@ -28,17 +28,21 @@ const V2_HUB_PLUGIN = new URL("./opencode-v2-hub-tool/", import.meta.url);
 
 async function assertV2HubPlugin(request, directory, signal) {
   const expected = fileURLToPath(V2_HUB_PLUGIN);
-  const deadline = performance.now() + 3_000;
-  do {
-    const { data } = await request("/api/plugin", { directory, signal });
-    if (!Array.isArray(data)) break;
-    const plugin = data.find(plugin => plugin.id === "agent-hub-tools"
-      && plugin.features?.server === true && plugin.source?.type === "local"
-      && typeof plugin.source.path === "string" && path.relative(expected, plugin.source.path) === "");
-    if (plugin?.state?.status === "active") return;
-    if (plugin?.state?.status === "failed") break;
-    await delay(150, undefined, { signal });
-  } while (performance.now() < deadline);
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  try {
+    while (!budget.aborted) {
+      const { data } = await request("/api/plugin", { directory, signal: budget });
+      if (!Array.isArray(data)) break;
+      const plugin = data.find(plugin => plugin.id === "agent-hub-tools"
+        && plugin.features?.server === true && plugin.source?.type === "local"
+        && typeof plugin.source.path === "string" && path.relative(expected, plugin.source.path) === "");
+      if (plugin?.state?.status === "active") return;
+      if (plugin?.state?.status === "failed") break;
+      await delay(150, undefined, { signal: budget });
+    }
+  } catch (error) {
+    if (!budget.aborted || signal.aborted) throw error;
+  }
   throw new Error("OpenCode не загрузил приватный модуль Hub.");
 }
 

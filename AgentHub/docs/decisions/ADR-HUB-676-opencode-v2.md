@@ -25,7 +25,9 @@ admission followed by idle, Hub removes that exact pending inbox item and verifi
 absence before reporting no delivery. Ambiguous transport outcomes retain the
 existing durable Hub reconciliation state. A late ordinary prompt receipt or
 terminal is read against the original V2 user ID, without issuing another
-prompt. A reopened adapter provides evidence only for an addressed command.
+prompt. A failed local terminal write retains the confirmed terminal and
+allows one write at a time under that original owner. A reopened adapter
+provides evidence only for an addressed command.
 Invalid attachments leave the same input pending with the known reason.
 Ordinary queued delivery retains its current semantics.
 

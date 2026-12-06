@@ -460,16 +460,23 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   function settleTurn(state, terminal) {
     if (state.terminalWrite) return state.terminalWrite;
     const { run, connection } = state;
-    state.settling = true;
-    if (terminal.status === "aborted") afterAbort = connection;
-    else if (afterAbort === connection) afterAbort = null;
-    state.terminalWrite = (async () => {
+    if (!state.confirmedTerminal) {
+      state.confirmedTerminal = Object.freeze({ ...terminal });
+      state.settling = true;
+      if (state.confirmedTerminal.status === "aborted") afterAbort = connection;
+      else if (afterAbort === connection) afterAbort = null;
+    }
+    const attempt = (async () => {
       await state.acceptance?.catch(() => {});
-      await complete(run, terminal);
+      await complete(run, state.confirmedTerminal);
       state.uncertain = false;
       if (active.get(run.threadId) === state) active.delete(run.threadId);
     })();
-    return state.terminalWrite;
+    state.terminalWrite = attempt;
+    if (connection.v2) void attempt.catch(() => {
+      if (state.terminalWrite === attempt) state.terminalWrite = null;
+    });
+    return attempt;
   }
 
   async function reconcileV2Terminal(state) {
@@ -477,16 +484,23 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let pause = 250;
     // Keep the original in-process owner after a missing response. Read only
     // this input and its terminal, with no replay and no inference from idle.
-    while (active.get(run.threadId) === state && server.ownsConnection(connection) && !state.settling) {
-      const view = await readV2Turn(state).catch(() => null);
-      if (active.get(run.threadId) !== state || !server.ownsConnection(connection)) return;
-      if (view?.original) state.accept(view.original.time?.created);
-      const terminal = readV2Final(state, view);
-      if (terminal) return settleTurn(state, terminal);
+    while (active.get(run.threadId) === state && server.ownsConnection(connection)) {
+      let terminal = state.confirmedTerminal;
+      if (!terminal) {
+        const view = await readV2Turn(state).catch(() => null);
+        if (active.get(run.threadId) !== state || !server.ownsConnection(connection)) return;
+        if (view?.original) state.accept(view.original.time?.created);
+        terminal = readV2Final(state, view);
+      }
+      if (terminal) {
+        try {
+          await settleTurn(state, terminal);
+          return;
+        } catch { warn("OpenCode terminal persistence will retry"); }
+      }
       await delay(pause, undefined, { signal: connection.lifetime, ref: false }).catch(() => {});
       pause = Math.min(8_000, pause * 2);
     }
-    await state.terminalWrite;
   }
 
   function recoveredV2Original(run) {
@@ -673,13 +687,19 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return;
           }
         }
-        await settleTurn(state, terminal);
+        try { await settleTurn(state, terminal); }
+        catch (error) {
+          if (!connection.v2) throw error;
+          warn("OpenCode terminal persistence will retry");
+          await reconcileV2Terminal(state);
+        }
       };
       void work().catch(() => {
         warn("OpenCode terminal persistence failed");
         if (!state.accepted) admission.reject(new Error("OpenCode turn could not be settled"));
       }).finally(() => {
-        if (!state.uncertain && active.get(run.threadId) === state) active.delete(run.threadId);
+        if (!state.uncertain && !(connection.v2 && state.confirmedTerminal)
+          && active.get(run.threadId) === state) active.delete(run.threadId);
       });
     } catch (error) {
       active.delete(run.threadId);
@@ -805,9 +825,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     steerTurn,
     findTurnByClientMessage: async (target, clientUserMessageId) => {
       const state = active.get(target.threadId);
+      const expected = target.steerTargetTurnId;
+      if (!expected && state?.confirmedTerminal && state.connection.v2
+        && state.run.clientUserMessageId === clientUserMessageId) {
+        await settleTurn(state, state.confirmedTerminal);
+        return { id: state.turnId };
+      }
       if (state?.accepted && state.run.clientUserMessageId === clientUserMessageId
         && (!state.connection.v2 || !state.uncertain)) return { id: state.turnId };
-      const expected = target.steerTargetTurnId;
       if (typeof clientUserMessageId !== "string" || !clientUserMessageId) return null;
       const connection = state && server.ownsConnection(state.connection) ? state.connection : await server.connect();
       if (!connection.v2) return null;
