@@ -9,6 +9,7 @@ import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnReque
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
 import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
+import { DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf } from "./opencode-document-input.mjs";
 
 function turnIdFor(run, newest) {
   // OpenCode sorts message IDs. The prefix is time-ordered and the suffix
@@ -25,7 +26,8 @@ function turnIdFor(run, newest) {
 
 const OPEN_CODE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const OPEN_CODE_TEXT_TYPES = new Set(["text/plain", "text/markdown", "text/csv", "application/json", "application/xml"]);
-const OPEN_CODE_ATTACHMENT_FORMATS = "OpenCode принимает PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml).";
+const OPEN_CODE_ATTACHMENT_FORMATS = "OpenCode принимает PDF, DOCX, ZIP с текстом UTF-8, PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml).";
+const PDF_DATA_PREFIX = "data:application/pdf;base64,";
 
 function unsentTurn(error) {
   return Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
@@ -36,6 +38,10 @@ function unsentTurn(error) {
 
 function attachmentError(code, message) {
   return Object.assign(new Error(message), { code });
+}
+
+function filePart(bytes, mime, filename) {
+  return { type: "file", mime, filename, url: `data:${mime};base64,${bytes.toString("base64")}` };
 }
 
 async function messageParts(input) {
@@ -51,7 +57,9 @@ async function messageParts(input) {
     const mime = typeof file === "string" ? attachmentContentType(file) : "";
     const image = item?.type === "localImage" && OPEN_CODE_IMAGE_TYPES.has(mime);
     const text = item?.type === "localFile" && OPEN_CODE_TEXT_TYPES.has(mime);
-    if (!image && !text) throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", OPEN_CODE_ATTACHMENT_FORMATS);
+    const pdf = item?.type === "localFile" && mime === PDF_MIME;
+    const archive = item?.type === "localFile" && (mime === DOCX_MIME || mime === ZIP_MIME);
+    if (!image && !text && !pdf && !archive) throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", OPEN_CODE_ATTACHMENT_FORMATS);
     const bytes = await readFile(file).catch(() => null);
     if (image && (!bytes || !imageMatchesContentType(bytes, mime))) {
       throw attachmentError("ERR_OPENCODE_IMAGE_READ", "OpenCode не удалось прочитать изображение.");
@@ -61,13 +69,23 @@ async function messageParts(input) {
     }
     // The pinned OpenCode version expands text/plain data URLs directly into
     // the model input without opening a filesystem path or requesting tool access.
-    const nativeMime = text ? "text/plain" : mime;
-    parts.push({ type: "file", mime: nativeMime,
-      filename: attachmentDescriptor(file)?.name ?? path.basename(file),
-      url: `data:${nativeMime};base64,${bytes.toString("base64")}`,
-    });
+    if (pdf) requireOpenCodePdf(bytes);
+    const filename = attachmentDescriptor(file)?.name ?? path.basename(file);
+    parts.push(filePart(archive ? await openCodeArchiveText(bytes, mime) : bytes, text || archive ? "text/plain" : mime, filename));
   }
   return parts;
+}
+
+async function convertOpenCodePdfParts(parts) {
+  const converted = [];
+  for (const part of parts) {
+    if (part.type !== "file" || part.mime !== PDF_MIME) converted.push(part);
+    else {
+      const bytes = Buffer.from(part.url.slice(PDF_DATA_PREFIX.length), "base64");
+      converted.push(filePart(await openCodePdfText(bytes), "text/plain", part.filename));
+    }
+  }
+  return converted;
 }
 
 async function observeEvents(response, observe) {
@@ -316,7 +334,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let model;
     let system;
     try {
-      parts = await messageParts(input);
+      const originalParts = await messageParts(input);
+      const hasPdf = originalParts.some(part => part.type === "file" && part.mime === PDF_MIME);
+      let textParts;
       route = endpoint(run.threadId);
       if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
       directory = await server.assertDirectory(run.projectRoot);
@@ -328,8 +348,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
             return request(`${route}/message?limit=1`, { directory, signal });
           },
         ));
-        try { model = await resolveModel(prepared.connection, run); }
-        catch (error) {
+        try {
+          model = await resolveModel(prepared.connection, run);
+          if (!server.ownsConnection(prepared.connection)) continue;
+          parts = hasPdf && model.acceptsPdf !== true
+            ? (textParts ??= await convertOpenCodePdfParts(originalParts))
+            : originalParts;
+        } catch (error) {
           if (server.ownsConnection(prepared.connection)) throw error;
           continue;
         }

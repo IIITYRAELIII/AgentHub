@@ -21,6 +21,7 @@ import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/op
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
 import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
 import { launchBrowser } from "../public/composer-production.fixture.mjs";
+import { docxFixture, pdfFixture, zipFixture } from "../fixtures/document-fixtures.mjs";
 
 const executable = process.env.AGENT_HUB_TEST_OPENCODE_EXECUTABLE;
 
@@ -199,7 +200,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     const archive = path.join(root, "archive.zip");
     await writeFile(invalidText, Buffer.from([0xff, 0x00]));
     await writeFile(archive, Buffer.from("synthetic archive"));
-    for (const [file, code] of [[invalidText, "ERR_OPENCODE_TEXT_READ"], [archive, "ERR_OPENCODE_ATTACHMENT_TYPE"]]) {
+    for (const [file, code] of [[invalidText, "ERR_OPENCODE_TEXT_READ"], [archive, "ERR_OPENCODE_DOCUMENT_READ"]]) {
       await assert.rejects(start(messageInputWithAttachments(
         "read the file", [file], [attachmentDescriptor(file)],
       )), { code, deliveryOutcome: "not-sent" });
@@ -322,6 +323,11 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
   const anthropicModel = "claude-sonnet-4-6";
   const addedModel = "claude-sonnet-catalog-fixture";
   const imageBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
+  const zipControl = "Контроль ZIP из вложенного файла";
+  const textControl = "Контроль UTF-8 рядом с документами";
+  const pdfControl = "PDF document in Hub";
+  const documentAnswer = "PDF document in Hub / Документ Word / Контроль ZIP из вложенного файла";
+  let attachedPaths;
   const similarModelNames = ["Alpha", "Beta"].map(suffix =>
     `GPT-6.2 Sol reasoning and deployment configuration ${suffix}`);
   let catalogRevision = 1;
@@ -383,7 +389,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
           return [id, model(id, name)];
         }));
         openAIModels[OPEN_CODE_MODEL] = { ...model(OPEN_CODE_MODEL, "GPT-6.2 Sol"),
-          attachment: true, modalities: { input: ["text", "image"], output: ["text"] } };
+          attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } };
         const catalog = {
           ...extraProviders,
           openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels },
@@ -401,6 +407,10 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         anthropicRequests += 1;
         anthropicWire.set(anthropicRequests, observeWire(input, input.system ?? [], input.messages));
         const text = `anthropic exact answer ${anthropicRequests}`;
+        if (anthropicRequests === 2) {
+          assert.ok(JSON.stringify(input.messages).includes(pdfControl), "PDF text fallback reaches the model without native PDF support");
+          assert.ok(!input.messages.flatMap(message => message.content).some(part => part?.type === "document"));
+        }
         const events = [
           { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant",
             content: [], model: anthropicModel, stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } },
@@ -422,8 +432,21 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
       openAIWire.set(id, observeWire(input, [input.instructions,
         ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
       if (id === 6) {
-        assert.ok(input.input.some(message => Array.isArray(message.content) && message.content.some(part =>
-          part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,"))));
+        const parts = input.input.filter(message => message.role === "user").at(-1).content;
+        assert.ok(parts.some(part => part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,")));
+        const pdf = parts.find(part => part.type === "input_file" && part.filename === "отчёт.pdf");
+        assert.ok(pdf, "the native PDF-capable model receives an actual PDF file");
+        const bytes = Buffer.from(pdf.file_data.replace(/^data:application\/pdf;base64,/u, ""), "base64");
+        assert.deepEqual(bytes, pdfFixture());
+        const { extractText } = await import("unpdf");
+        const { text } = await extractText(new Uint8Array(bytes), { mergePages: true });
+        assert.equal(text, pdfControl);
+        const inline = parts.filter(part => part.type === "input_text").map(part => part.text).join("\n");
+        assert.match(inline, /Документ Word\s+Жирный текст/u);
+        assert.ok(inline.includes("папка.txt") && inline.includes(zipControl));
+        assert.ok(inline.includes(textControl));
+        assert.equal(attachedPaths.some(file => inline.includes(path.basename(file)) || inline.includes(file)), false);
+        return textResponse(res, id, `${text} / Документ Word / ${zipControl}`);
       }
       if (id === 2) assert.match(JSON.stringify(input.input), /desktop first prompt/u);
       if (id === 1) return textResponse(res, id, "desktop first answer", firstDelta.promise);
@@ -785,12 +808,21 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await mkdir(attachmentRoot, { recursive: true });
     const ignoredFile = path.join(attachmentRoot, "retained-fixture.zip");
     const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
+    const pdf = path.join(attachmentRoot, createAttachmentStorageName("отчёт.pdf"));
+    const docx = path.join(attachmentRoot, createAttachmentStorageName("документ.docx"));
+    const zip = path.join(attachmentRoot, createAttachmentStorageName("архив.zip"));
+    const text = path.join(attachmentRoot, createAttachmentStorageName("заметка.md"));
+    attachedPaths = [image, pdf, docx, zip, text];
     await writeFile(ignoredFile, "this attachment must remain available");
     await writeFile(image, Buffer.from(imageBase64, "base64"));
+    await writeFile(pdf, pdfFixture());
+    await writeFile(docx, docxFixture());
+    await writeFile(zip, zipFixture([["nested/папка.txt", zipControl]]));
+    await writeFile(text, textControl);
     await control("send-message", { ...ref, clientUserMessageId: "opencode-unsupported-attachment",
       text: "retain this message", attachments: [ignoredFile] });
     const rejected = await waitFor(async () => (await control("snapshot")).deferredInputs
-      ?.find(item => item.lastError?.includes("PNG, JPEG, GIF")), "OpenCode attachment refusal is visible");
+      ?.find(item => item.lastError?.includes("OpenCode не удалось прочитать PDF, DOCX или ZIP")), "OpenCode archive refusal is visible");
     assert.match(rejected.lastError, /вложения сохранены/u);
     assert.equal(await readFile(ignoredFile, "utf8"), "this attachment must remain available");
     assert.equal(requests, 5);
@@ -802,13 +834,14 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     assert.equal(anthropicRequests, 1);
     assert.equal(await readFile(image, "base64"), imageBase64);
     await Promise.all([
-      sendAndProve(ref, "openai-updated-with-image", "openai answer 6", [image]),
-      sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2"),
+      sendAndProve(ref, "openai-updated-with-documents", documentAnswer, attachedPaths),
+      sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2", [pdf]),
     ]);
-    assertRules(openAIWire.get(6), updatedRule, "openai-updated-with-image");
+    assertRules(openAIWire.get(6), updatedRule, "openai-updated-with-documents");
     assertRules(anthropicWire.get(2), independentRule, "anthropic-after-openai-update");
     t.diagnostic("Observed ordered Hub rules on OpenAI and Anthropic system channels, including replacement and Stream isolation");
-    t.diagnostic("Rejected unsupported input and a non-vision model without a provider POST; both lanes accepted their next input");
+    t.diagnostic("Managed OpenCode read PDF, DOCX and a ZIP member with the image and UTF-8 attachments intact.");
+    t.diagnostic("Rejected malformed ZIP and an image on a non-vision model before POST; both lanes accepted their next input");
     t.diagnostic("First and repeated turns ran in the inherited Git folder and a separate selected non-Git folder.");
     const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
     catalogUnavailable = false;

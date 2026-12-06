@@ -306,6 +306,7 @@ export class OpenCodeServer {
         return [{ id, name, available: true, saved, connected, models: connected ? Object.entries(provider.models ?? {})
           .map(([id, model]) => ({ id, name: model.name ?? id,
             acceptsImages: model.capabilities?.input?.image === true,
+            ...(model.capabilities?.input?.pdf === true ? { acceptsPdf: true } : {}),
             reasoningVariants: Object.keys(model.variants ?? {}),
           })) : [] }];
       });
@@ -332,6 +333,7 @@ export class OpenCodeServer {
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
     const variant = model.reasoningVariants.includes(reasoning) ? reasoning : undefined;
     return { providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
+      ...(model.acceptsPdf ? { acceptsPdf: true } : {}),
       variant, agent: mode === "plan" ? "plan" : "build" };
   }
 
