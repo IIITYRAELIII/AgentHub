@@ -697,7 +697,7 @@ export class HubMcpService {
     return [
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
       ...(this.browserSessions ? [
-        tool("hub_browser_session", "Manage this Codex Stream's official Playwright connection. For persistent Windows Chrome approval, open_token_page opens the official extension's Token section. After the user confirms copying from that page, save_copied_token stores it locally without exposing it. Use revoke_token only at the user's explicit request. See Browser in Hub in the Guide.", {
+        tool("hub_browser_session", "Manage this Codex Stream's official Playwright connection. For persistent Windows Chrome approval, open_token_page opens the official extension's Token section. After the user confirms copying from that page, save_copied_token verifies the selected Chrome profile before saving locally and starts its Stream connection. Use revoke_token only at the user's explicit request. See Browser in Hub in the Guide.", {
           action: { type: "string", enum: ["connect", "status", "tools", "disconnect", "open_token_page", "save_copied_token", "revoke_token"] },
           browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
             description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If extension_required, ask the user to install from the returned store URL. On Windows Chrome, follow the Guide's token setup after they confirm installation." },

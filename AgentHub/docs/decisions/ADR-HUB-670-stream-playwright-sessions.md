@@ -44,9 +44,12 @@ primitive Hub uses for local account credentials. Hub passes the token in the
 official MCP child's environment on the Chrome extension route only.
 Hub opens the official extension's Manage clients page in a separate tab.
 After the user copies the token and confirms, the same Stream can request
-a local clipboard import of the exact official Copy format. The token is
-never returned to the agent. Hub keeps the encrypted setting across restarts
-until the user revokes it or replaces it. Revocation removes the setting and
+a local clipboard import of the exact official Copy format. Hub reuses the
+official connection to verify the copied token against the named profile
+before replacing the encrypted setting. Verification failure preserves the
+previous saved pair. The token is never returned to the agent. Hub keeps the
+encrypted setting across restarts until the user revokes or replaces it.
+Revocation removes the setting and
 disconnects Hub clients using it. Rotation in the extension separately
 invalidates the old token for other clients.
 

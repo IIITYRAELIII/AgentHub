@@ -51,7 +51,10 @@ token. The opt-in is encrypted with current-user DPAPI, has no Hub expiration,
 and is consumed only by the Chrome extension route. The setup action opens
 the official token page in a new tab in the named profile. An explicitly
 confirmed import in that Stream accepts only the extension's Copy format
-through the local Windows clipboard. Tool arguments, results and Hub logs
+through the local Windows clipboard. The chosen profile must accept the
+copied token over the official Playwright connection before the vault is
+written. Failure preserves the previous approval. A successful verification
+becomes the Stream connection. Tool arguments, results and Hub logs
 carry no token. Explicit revocation clears the saved opt-in and disconnects
 Hub clients using it. Token-based approval starts with a new agent tab after a
 client restart with the pinned extension; pre-existing tabs and inactive

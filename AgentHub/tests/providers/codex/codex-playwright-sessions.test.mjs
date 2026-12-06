@@ -109,6 +109,7 @@ test("guided Chrome approval asks for a copy and keeps the token out of every to
   assert.equal((await state(b, "ready")).route, "extension");
   const chrome = clients.find(client => client.args.includes("--browser=chrome"));
   const edge = clients.find(client => client.args.includes("--browser=msedge"));
+  assert.equal(clients.filter(client => client.args.includes("--browser=chrome")).length, 1);
   assert.ok(chrome.args.includes("--profile-dir-name=Profile 4"));
   assert.equal(chrome.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
   assert.equal(edge.environment, undefined);
@@ -119,6 +120,93 @@ test("guided Chrome approval asks for a copy and keeps the token out of every to
   assert.equal(edge.closed, 0);
   await sessions.manage(a, { action: "connect", browser: "chrome" });
   assert.equal((await state(a, "ready")).approval, undefined);
+});
+
+test("a later Copy from another Chrome profile cannot replace the saved approval", async t => {
+  const token2 = "C".repeat(43);
+  const token3 = "D".repeat(43);
+  const original = { directory: "Profile 2", token: token2 };
+  let stored = original;
+  const writes = [];
+  let clipboard = token2;
+  const readStarted = Promise.withResolvers();
+  const completeFirstRead = Promise.withResolvers();
+  let firstRead = true;
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => stored,
+    probe: client => {
+      const directory = client.args.includes("--profile-dir-name=Profile 2") ? "Profile 2" : "Profile 3";
+      const candidate = client.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+      return candidate === (directory === "Profile 2" ? token2 : token3)
+        ? ok("agent tab")
+        : fail("Invalid token " + candidate);
+    },
+    approval: {
+      platform: "win32",
+      openTokenPage: async () => true,
+      readClipboardToken: async () => {
+        if (firstRead) {
+          firstRead = false;
+          readStarted.resolve();
+          await completeFirstRead.promise;
+        }
+        return clipboard;
+      },
+      writeChromeProfile: async settings => {
+        stored = settings;
+        writes.push(settings);
+      },
+    },
+  });
+  const save = { action: "save_copied_token", confirmed: true };
+  await sessions.manage(a, { action: "open_token_page", profile_directory: "Profile 2" });
+  await sessions.manage(b, { action: "open_token_page", profile_directory: "Profile 3" });
+
+  const attempted = sessions.manage(a, save);
+  await readStarted.promise;
+  clipboard = token3;
+  completeFirstRead.resolve();
+  await assert.rejects(attempted, error => /did not verify the copied token in the selected profile/u.test(error.message)
+    && !error.message.includes(token3));
+  assert.equal(stored, original);
+  assert.deepEqual(writes, []);
+  assert.equal(clients[0].closed, 1);
+  assert.deepEqual(await sessions.manage(a, { action: "status" }), { state: "disconnected" });
+
+  clipboard = token2;
+  assert.equal((await sessions.manage(a, save)).state, "token_saved");
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  clipboard = token3;
+  assert.equal((await sessions.manage(b, save)).state, "token_saved");
+  assert.equal((await state(b, "ready")).approval, "profile-token");
+  assert.deepEqual(writes, [original, { directory: "Profile 3", token: token3 }]);
+  assert.equal(clients.length, 3);
+  assert.equal(clients[1].closed, 0);
+});
+
+test("stopping Hub aborts an unverified clipboard approval without a vault write", async t => {
+  const entered = Promise.withResolvers();
+  let writes = 0;
+  const { sessions, clients } = await fixture(t, {
+    probe: (_client, signal) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      entered.resolve();
+    }),
+    approval: {
+      platform: "win32",
+      openTokenPage: async () => true,
+      readClipboardToken: async () => "E".repeat(43),
+      writeChromeProfile: async () => { writes++; },
+    },
+  });
+  await sessions.manage(a, { action: "open_token_page" });
+  const rejected = assert.rejects(sessions.manage(a, { action: "save_copied_token", confirmed: true }),
+    { name: "AbortError" });
+  await entered.promise;
+  await sessions.stop();
+  await rejected;
+  assert.equal(clients[0].closed, 1);
+  assert.equal(writes, 0);
 });
 
 test("copied approval survives reconstruction in the real Windows vault until revocation", {
