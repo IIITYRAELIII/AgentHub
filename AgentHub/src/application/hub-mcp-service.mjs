@@ -700,7 +700,7 @@ export class HubMcpService {
         tool("hub_browser_session", "Manage the official Playwright MCP client owned by this Codex Stream. Connect starts a session, status checks connection and consent, tools lists the available Playwright tool schemas, and disconnect releases this Stream's connection.", {
           action: { type: "string", enum: ["connect", "status", "tools", "disconnect"] },
           browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
-            description: "For connect. Auto prefers an existing Chrome or Edge with the official extension. Separate opens a standalone installed Edge or Chrome session." },
+            description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If the status is extension_required, give the user the installation URL and ask them to confirm when ready, then connect again." },
         }, ["action"]),
         tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read the exact Playwright input schema. List existing tabs with browser_tabs before creating another.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },

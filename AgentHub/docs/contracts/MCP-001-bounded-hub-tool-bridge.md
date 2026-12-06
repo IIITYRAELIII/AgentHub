@@ -47,6 +47,13 @@ Chrome and Edge attachment uses the official extension's approval and tab
 selection. The extension owns the native group and its tabs. Hub never
 selects a browser tab or group on the user's behalf. A confirmed unavailable
 attachment can open a separate installed browser session without grouping.
+Windows auto selection reads the user's web association and tries the supported
+default browser first, then an open supported browser, then separate Edge. An
+explicit supported browser is tried first independently of the association.
+Confirmed missing extension pauses that attachment and offers the official
+store link in the same browser. The next connect for this Stream retries that
+browser unless the caller explicitly chooses another browser or separate mode.
+Separate mode during installation starts with that browser's isolated session.
 A pending approval or an ambiguous operation does not trigger automatic
 fallback or replay. Hub shutdown disconnects only its exact clients. Selecting
 the prior free native group after reconnect restores its existing tabs.

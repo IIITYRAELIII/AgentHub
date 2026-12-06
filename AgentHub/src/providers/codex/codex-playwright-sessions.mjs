@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -8,6 +9,9 @@ import { promisify } from "node:util";
 const require = createRequire(import.meta.url);
 const run = promisify(execFile);
 const channels = ["chrome", "msedge"];
+const standaloneFallback = ["msedge", "chrome"];
+const extensionStoreUrl = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
+const extensionInstallMessage = "Install the Playwright Extension in this browser, confirm the installation, and tell the agent when it's ready.";
 const tabTools = new Set([
   "browser_tabs", "browser_navigate", "browser_navigate_back", "browser_navigate_forward",
   "browser_snapshot", "browser_click", "browser_drag", "browser_hover", "browser_fill_form",
@@ -18,16 +22,72 @@ const tabTools = new Set([
 async function openChannels() {
   try {
     const windows = process.platform === "win32";
+    const windowNames = "Get-Process -Name chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty ProcessName";
     const { stdout } = windows
-      ? await run(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tasklist.exe"),
-        ["/NH", "/FO", "CSV"], { timeout: 3_000, windowsHide: true })
+      ? await run(windowsSystemFile("WindowsPowerShell", "v1.0", "powershell.exe"),
+        ["-NoProfile", "-NonInteractive", "-Command", windowNames], { timeout: 3_000, windowsHide: true })
       : await run("ps", ["-A", "-o", "comm="], { timeout: 3_000 });
-    return channels.filter(channel => windows
-      ? stdout.toLowerCase().includes('"' + channel + '.exe",')
-      : stdout.split(/\r?\n/u).some(line => path.basename(line.trim()) === channel));
+    const names = stdout.split(/\r?\n/u).map(line => path.basename(line.trim()).toLowerCase());
+    return channels.filter(channel => names.includes(channel));
   } catch {
     return [];
   }
+}
+
+function windowsSystemFile(...segments) {
+  return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", ...segments);
+}
+
+async function registryString(key, ...value) {
+  try {
+    const { stdout } = await run(windowsSystemFile("reg.exe"), ["query", key, ...value],
+      { timeout: 3_000, windowsHide: true });
+    return stdout.match(/^[ \t]+[^\r\n]+?[ \t]+REG_SZ[ \t]+([^\r\n]+)$/mu)?.[1]?.trim() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function windowsDefaultChannel(readProgId = scheme => registryString(
+  "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\" + scheme + "\\UserChoice", "/v", "ProgId",
+)) {
+  const progId = await readProgId("https") ?? await readProgId("http");
+  switch (progId?.toLowerCase()) {
+    case "chromehtml": return "chrome";
+    case "msedgehtm": return "msedge";
+    default: return null;
+  }
+}
+
+async function defaultChannel() {
+  return process.platform === "win32" ? windowsDefaultChannel() : null;
+}
+
+async function openExtensionStore(browser, url, signal) {
+  let command;
+  let args = [url];
+  if (process.platform === "win32") {
+    const executable = browser + ".exe";
+    const key = "\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + executable;
+    for (const hive of ["HKCU", "HKLM"]) {
+      const candidate = await registryString(hive + key, "/ve");
+      if (candidate && path.isAbsolute(candidate) && path.basename(candidate).toLowerCase() === executable) {
+        command = candidate;
+        break;
+      }
+    }
+    if (!command) return false;
+  } else if (process.platform === "darwin") {
+    command = "/usr/bin/open";
+    args = ["-a", browser === "chrome" ? "Google Chrome" : "Microsoft Edge", url];
+  } else {
+    command = browser === "chrome" ? "google-chrome" : "microsoft-edge";
+  }
+  signal.throwIfAborted();
+  const child = spawn(command, args, { stdio: "ignore", detached: true, windowsHide: true });
+  await once(child, "spawn");
+  child.unref();
+  return true;
 }
 
 function browserEnvironment() {
@@ -67,8 +127,7 @@ function hasBrowserError(result, diagnostic) {
 }
 
 function unavailableExtension(result, browser) {
-  return hasBrowserError(result, "Playwright Extension not found in ")
-    || hasBrowserError(result, `"${browser}" executable not found.`);
+  return hasBrowserError(result, `"${browser}" executable not found.`);
 }
 
 function unavailableBrowser(result, browser) {
@@ -78,7 +137,9 @@ function unavailableBrowser(result, browser) {
 function status(session) {
   if (!session) return { state: "disconnected" };
   const { state, route, browser, group, error } = session;
-  return { state, route, browser, group: route === "extension" ? group : null, ...(error && { error }) };
+  return { state, route, browser, group: route === "extension" && state !== "extension_required" ? group : null,
+    ...(error && { error }),
+    ...(state === "extension_required" && { installation: session.installation }) };
 }
 
 async function closeClient(session) {
@@ -94,13 +155,17 @@ function assertCaller(context) {
 
 export class CodexPlaywrightSessions {
   #sessions = new Map();
+  #installationPages = new Map();
   #stop = null;
   #accepting = true;
 
-  constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels } = {}) {
+  constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels,
+    readDefaultChannel = defaultChannel, openStore = openExtensionStore } = {}) {
     this.directory = path.join(dataDir, "playwright-mcp");
     this.startClient = startClient;
     this.listOpenChannels = listOpenChannels;
+    this.readDefaultChannel = readDefaultChannel;
+    this.openStore = openStore;
   }
 
   async manage(context, { action, browser = "auto" }) {
@@ -121,7 +186,7 @@ export class CodexPlaywrightSessions {
     if (session?.state === "failed" && session.client) {
       throw new Error("Disconnect the previous Playwright client before reconnecting");
     }
-    if (session && session.state !== "failed") {
+    if (session && !["failed", "extension_required"].includes(session.state)) {
       if (browser !== "auto" && browser !== session.requestedBrowser) {
         throw new Error("Disconnect the existing Stream browser before choosing a different browser");
       }
@@ -129,9 +194,12 @@ export class CodexPlaywrightSessions {
     }
     const streamKey = createHash("sha256").update(context.streamId).digest("hex");
     const label = String(context.streamName || "Stream").replace(/[\0-\x1f\x7f]/gu, " ").trim().slice(0, 45);
+    const retryBrowser = session?.state === "extension_required" && ["auto", "separate", session.browser].includes(browser)
+      ? session.browser : null;
     session = {
       state: "connecting",
       requestedBrowser: browser,
+      retryBrowser,
       group: "Hub · " + label + " · " + streamKey.slice(0, 8),
       output: path.join(this.directory, streamKey),
       controller: new AbortController(),
@@ -160,7 +228,8 @@ export class CodexPlaywrightSessions {
         isError: true,
         content: [{ type: "text", text: session?.state === "connecting"
           ? "Browser connection is pending. In Chrome or Edge, confirm the official Playwright connection, then check browser session status."
-          : "No ready browser session for this Stream. Connect or check the browser session status first." }],
+          : session?.state === "extension_required" ? extensionInstallMessage + " " + extensionStoreUrl
+            : "No ready browser session for this Stream. Connect or check the browser session status first." }],
       };
     }
     if (!session.tools.some(tool => tool.name === name)) throw new Error("Unsupported Playwright browser tool");
@@ -175,17 +244,44 @@ export class CodexPlaywrightSessions {
     }
   }
 
+  async #routes({ requestedBrowser, retryBrowser }) {
+    if (requestedBrowser === "separate") {
+      const order = retryBrowser ? new Set([retryBrowser, ...standaloneFallback]) : standaloneFallback;
+      return [...order].map(browser => ({ browser, route: "separate" }));
+    }
+    const auto = requestedBrowser === "auto";
+    const [open, configured] = await Promise.all([
+      this.listOpenChannels(), auto && !retryBrowser ? this.readDefaultChannel() : null,
+    ]);
+    const preferred = retryBrowser ?? (auto ? configured : requestedBrowser);
+    const order = new Set([preferred, ...(auto ? open : []), ...(auto ? ["msedge"] : standaloneFallback)]);
+    return [...order].filter(browser => channels.includes(browser)).flatMap(browser => [
+      ...(browser === retryBrowser || (open.includes(browser) && (auto || browser === preferred))
+        ? [{ browser, route: "extension" }] : []),
+      { browser, route: "separate" },
+    ]);
+  }
+
+  async #offerExtension(session) {
+    const { browser, controller: { signal } } = session;
+    await closeClient(session);
+    signal.throwIfAborted();
+    let launch = this.#installationPages.get(browser);
+    if (!launch) {
+      launch = Promise.resolve().then(() => this.openStore(browser, extensionStoreUrl, signal)).catch(() => false);
+      this.#installationPages.set(browser, launch);
+    }
+    const launchRequested = await launch;
+    if (!launchRequested && this.#installationPages.get(browser) === launch) this.#installationPages.delete(browser);
+    signal.throwIfAborted();
+    session.installation = { url: extensionStoreUrl, launchRequested, message: extensionInstallMessage };
+    session.state = "extension_required";
+  }
+
   async #connect(session) {
     const signal = session.controller.signal;
     await mkdir(session.output, { recursive: true });
-    const open = session.requestedBrowser === "separate" ? [] : await this.listOpenChannels();
-    const requested = session.requestedBrowser;
-    const preferred = requested === "auto" ? open : open.filter(browser => browser === requested);
-    const routes = [
-      ...preferred.map(browser => ({ browser, route: "extension" })),
-      ...["msedge", "chrome"].map(browser => ({ browser, route: "separate" })),
-    ];
-    for (const { browser, route } of routes) {
+    for (const { browser, route } of await this.#routes(session)) {
       signal.throwIfAborted();
       Object.assign(session, { route, browser });
       const args = [
@@ -209,8 +305,13 @@ export class CodexPlaywrightSessions {
       });
       signal.throwIfAborted();
       if (result.isError !== true) {
+        if (route === "extension") this.#installationPages.delete(browser);
         session.tools = tools.filter(tool => tabTools.has(tool.name));
         session.state = "ready";
+        return;
+      }
+      if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
+        await this.#offerExtension(session);
         return;
       }
       if (route === "extension" ? unavailableExtension(result, browser) : unavailableBrowser(result, browser)) {

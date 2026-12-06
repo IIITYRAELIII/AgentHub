@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { CodexPlaywrightSessions } from "../../../src/providers/codex/codex-playwright-sessions.mjs";
+import { CodexPlaywrightSessions, windowsDefaultChannel } from "../../../src/providers/codex/codex-playwright-sessions.mjs";
 
 const a = { provider: "codex", streamId: "stream-a", threadId: "old-thread", streamName: "A" };
 const b = { provider: "codex", streamId: "stream-b", threadId: "thread-b", streamName: "B" };
@@ -13,12 +13,15 @@ const list = { name: "browser_tabs", arguments: { action: "list" } };
 const ok = text => ({ content: [{ type: "text", text }] });
 const fail = text => ({ ...ok(text), isError: true });
 
-async function fixture(t, { open = ["chrome"], probe = () => ok("tabs"), action = () => ok("page") } = {}) {
+async function fixture(t, { open = ["chrome"], configured = null, openStore = async () => true,
+  probe = () => ok("tabs"), action = () => ok("page") } = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-playwright-"));
   const clients = [];
   const sessions = new CodexPlaywrightSessions({
     dataDir,
     listOpenChannels: () => open,
+    readDefaultChannel: () => configured,
+    openStore,
     startClient: async (args, _signal, options) => {
       const client = {
         args, cwd: options?.cwd, requests: [], closed: 0,
@@ -85,19 +88,107 @@ test("same Stream reuses its connection across Threads, concurrent Streams own d
   assert.equal((await state(b, "ready")).group, readyB.group);
 });
 
-test("missing extension uses installed Edge in a separate isolated session", async t => {
-  const { sessions, clients, state } = await fixture(t, {
-    probe: client => client.args.includes("--extension")
-      ? fail("Playwright Extension not found in the selected profile")
-      : ok("Edge tabs"),
+test("Windows reads HTTPS UserChoice first and uses HTTP when HTTPS has no choice", async () => {
+  const reads = [];
+  assert.equal(await windowsDefaultChannel(scheme => { reads.push(scheme); return "ChromeHTML"; }), "chrome");
+  assert.deepEqual(reads, ["https"]);
+  assert.equal(await windowsDefaultChannel(scheme => scheme === "http" ? "MSEdgeHTM" : null), "msedge");
+  assert.equal(await windowsDefaultChannel(scheme => scheme === "https" ? "FirefoxURL" : "ChromeHTML"), null);
+});
+
+test("closed default Chrome uses its separate profile before an open Edge", async t => {
+  const { sessions, clients, state } = await fixture(t, { configured: "chrome", open: ["msedge"] });
+  await sessions.manage(a, { action: "connect" });
+  assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "chrome", group: null });
+  assert.equal(clients.length, 1);
+  assert.ok(clients[0].args.includes("--isolated"));
+});
+
+test("unavailable default Chrome advances to an open Edge with extension", async t => {
+  const { sessions, clients, state } = await fixture(t, { configured: "chrome", open: ["msedge"],
+    probe: client => client.args.includes("--browser=chrome")
+      ? fail("Chromium distribution 'chrome' is not found at the standard location") : ok("tabs"),
   });
   await sessions.manage(a, { action: "connect" });
-  assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "msedge", group: null });
+  assert.equal((await state(a, "ready")).browser, "msedge");
   assert.equal(clients.length, 2);
+  assert.ok(clients[1].args.includes("--extension"));
+});
+
+test("unsupported default visits an open supported browser and otherwise falls back to isolated Edge", async t => {
+  for (const open of [["chrome"], []]) {
+    const { sessions, clients, state } = await fixture(t, { configured: "firefox", open });
+    await sessions.manage(a, { action: "connect" });
+    const ready = await state(a, "ready");
+    assert.equal(ready.browser, open.length ? "chrome" : "msedge");
+    assert.equal(ready.route, open.length ? "extension" : "separate");
+    assert.equal(clients.length, 1);
+  }
+});
+
+test("explicit closed Chrome uses isolated Chrome even when Edge is open and is default", async t => {
+  const { sessions, clients, state } = await fixture(t, { configured: "msedge", open: ["msedge"] });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "chrome", group: null });
+  assert.equal(clients.length, 1);
+});
+
+const missingExtension = () => fail("Playwright Extension not found in the selected profile");
+const extensionStore = "https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm";
+
+test("missing extension opens the preferred browser's store once and retries that browser with consent", async t => {
+  const opened = [];
+  const open = ["chrome", "msedge"];
+  const approval = Promise.withResolvers();
+  let configured = "msedge";
+  let installed = false;
+  const { sessions, clients, state } = await fixture(t, { open, configured,
+    openStore: (browser, url) => { opened.push([browser, url]); return true; },
+    probe: () => installed ? approval.promise : missingExtension(),
+  });
+  sessions.readDefaultChannel = () => configured;
+  await sessions.manage(a, { action: "connect" });
+  const required = await state(a, "extension_required");
+  assert.equal(required.browser, "msedge");
+  assert.equal(required.installation.url, extensionStore);
+  assert.equal(required.installation.launchRequested, true);
+  assert.match(required.installation.message, /tell the agent when it's ready/);
+  assert.match((await sessions.call(a, list)).content[0].text, /chromewebstore/);
   assert.equal(clients[0].closed, 1);
+  await sessions.manage(b, { action: "connect" });
+  await state(b, "extension_required");
+  assert.deepEqual(opened, [["msedge", extensionStore]]);
+  assert.equal(clients.length, 2);
+
+  installed = true;
+  configured = "chrome";
+  open.splice(1);
+  await sessions.manage(a, { action: "connect" });
+  assert.equal((await sessions.manage(a, { action: "status" })).state, "connecting");
+  approval.resolve(ok("Allow confirmed"));
+  const ready = await state(a, "ready");
+  assert.equal(ready.browser, "msedge");
+  assert.equal(ready.route, "extension");
+  assert.equal(ready.installation, undefined);
+  assert.equal(clients.length, 3);
+  assert.ok(clients.every(client => client.args.includes("--extension")));
+});
+
+test("store launch failure returns the link and explicit separate works during onboarding", async t => {
+  const { sessions, clients, state } = await fixture(t, { configured: "chrome",
+    openStore: async () => { throw Error("shell unavailable"); },
+    probe: client => client.args.includes("--extension") ? missingExtension() : ok("isolated tabs"),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  const required = await state(a, "extension_required");
+  assert.equal(required.browser, "chrome");
+  assert.equal(required.installation.launchRequested, false);
+  assert.equal(required.installation.url, extensionStore);
+  assert.equal(clients.length, 1);
+  await sessions.manage(a, { action: "connect", browser: "separate" });
+  assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "chrome", group: null });
+  assert.equal(clients.length, 2);
   assert.ok(clients[1].args.includes("--isolated"));
-  assert.ok(clients[1].args.includes("--browser=msedge"));
-  assert.ok(!clients[1].args.some(arg => arg.startsWith("--session-name")));
 });
 
 for (const browser of ["chrome", "msedge"]) {
@@ -106,16 +197,22 @@ for (const browser of ["chrome", "msedge"]) {
       open: [browser],
       probe: client => client.args.includes("--extension")
         ? fail(`"${browser}" executable not found. Make sure it is installed at a standard location.`)
-        : ok("Separate Edge"),
+        : client.args.includes(`--browser=${browser}`)
+          ? fail(`Chromium distribution '${browser}' is not found at the standard location`)
+          : ok("Other installed browser"),
     });
     await sessions.manage(a, { action: "connect", browser });
-    assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: "msedge", group: null });
-    assert.equal(clients.length, 2);
+    const fallback = browser === "chrome" ? "msedge" : "chrome";
+    assert.deepEqual(await state(a, "ready"), { state: "ready", route: "separate", browser: fallback, group: null });
+    assert.equal(clients.length, 3);
     assert.equal(clients[0].closed, 1);
+    assert.equal(clients[1].closed, 1);
     assert.ok(clients[0].args.includes(`--browser=${browser}`));
     assert.ok(clients[0].args.includes("--extension"));
+    assert.ok(clients[1].args.includes(`--browser=${browser}`));
     assert.ok(clients[1].args.includes("--isolated"));
-    assert.equal(clients[0].cwd, clients[1].cwd);
+    assert.ok(clients[2].args.includes("--isolated"));
+    assert.equal(clients[0].cwd, clients[2].cwd);
   });
 }
 

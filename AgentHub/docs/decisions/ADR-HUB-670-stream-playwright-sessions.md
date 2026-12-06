@@ -18,6 +18,13 @@ clients when its MCP listener shuts down. User-owned browser processes remain
 owned by their browser. The Stream owns both the MCP working directory and
 the generated artifact directory, including explicitly named captures.
 
+Windows auto selection reads the HTTPS UserChoice, with HTTP as a fallback if
+HTTPS has no recorded choice. It prefers that browser even when closed. After
+considering an open supported browser, the final auto choice is separate Edge.
+For a confirmed missing extension, Hub requests the official store tab and
+returns its URL even if navigation could not be started. The user installs
+it and later approves a regular Playwright connection in the same browser.
+
 ## Evidence
 
 Verify consent, native per-Stream grouping, tab reuse across turns and
