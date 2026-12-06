@@ -45,7 +45,13 @@ snapshots and screenshots cannot fall back to the shared runtime directory.
 
 Chrome and Edge attachment uses the official extension's approval and tab
 selection. The extension owns the native group and its tabs. Hub never
-selects a browser tab or group on the user's behalf. A confirmed unavailable
+selects a browser tab or group on the user's behalf. On Windows the user can
+locally opt in for a named Chrome profile with that profile's official extension
+token. The opt-in is encrypted with current-user DPAPI and consumed only by the
+Chrome extension route. No Hub tool can write it, see its value, or select a
+different profile. Token-based approval starts with a new agent tab after a
+client restart with the pinned extension; pre-existing tabs and inactive
+groups require ordinary approval. A confirmed unavailable
 attachment can open a separate installed browser session without grouping.
 Windows auto selection reads the user's web association and tries the supported
 default browser first, then an open supported browser, then separate Edge. An

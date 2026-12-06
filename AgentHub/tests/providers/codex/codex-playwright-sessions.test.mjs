@@ -16,7 +16,7 @@ const ok = text => ({ content: [{ type: "text", text }] });
 const fail = text => ({ ...ok(text), isError: true });
 
 async function fixture(t, { open = ["chrome"], configured = null, openStore = async () => true,
-  probe = () => ok("tabs"), action = () => ok("page") } = {}) {
+  probe = () => ok("tabs"), action = () => ok("page"), readChromeProfile } = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-playwright-"));
   const clients = [];
   const sessions = new CodexPlaywrightSessions({
@@ -24,9 +24,10 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
     listOpenChannels: () => open,
     readDefaultChannel: () => configured,
     openStore,
+    readChromeProfile,
     startClient: async (args, _signal, options) => {
       const client = {
-        args, cwd: options?.cwd, requests: [], closed: 0,
+        args, cwd: options?.cwd, environment: options?.environment, requests: [], closed: 0,
         async listTools() {
           return { tools: [{ name: "browser_tabs" }, { name: "browser_navigate" }, { name: "browser_run_code_unsafe" }] };
         },
@@ -323,4 +324,44 @@ test("shutdown aborts pending approval and allows clean admission after restart"
   await assert.rejects(sessions.manage(b, { action: "connect" }), /stopping/);
   await sessions.resume();
   assert.deepEqual(await sessions.manage(a, { action: "status" }), { state: "disconnected" });
+});
+
+test("Chrome opt-in binds its local profile and token to extension launches only", async t => {
+  const token = "A".repeat(43);
+  const { sessions, clients, state } = await fixture(t, {
+    open: ["chrome", "msedge"], readChromeProfile: async () => ({ directory: "Profile 2", token }),
+    action: () => ({ ...ok("https://test.example/?token=" + token), structuredContent: { value: token } }),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.ok(clients[0].args.includes("--profile-dir-name=Profile 2"));
+  assert.ok(clients[0].args.includes("--redact-url-params=token"));
+  assert.ok(!clients[0].args.some(arg => arg.includes(token)));
+  assert.deepEqual(clients[0].environment, { PLAYWRIGHT_MCP_EXTENSION_TOKEN: token });
+  const result = await sessions.call(a, list);
+  assert.equal(result.structuredContent.value, "[redacted]");
+  assert.ok(!JSON.stringify(result).includes(token));
+  await sessions.manage(a, { action: "disconnect" });
+  await sessions.manage(a, { action: "connect", browser: "separate" });
+  assert.equal((await state(a, "ready")).route, "separate");
+  await sessions.manage(b, { action: "connect", browser: "msedge" });
+  assert.equal((await state(b, "ready")).approval, undefined);
+  for (const client of clients.slice(1)) {
+    assert.equal(client.environment, undefined);
+    assert.ok(!client.args.some(arg => arg.startsWith("--profile-dir-name=")));
+  }
+});
+
+test("a rejected configured Chrome token does not prompt in another profile", async t => {
+  const token = "A".repeat(43);
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => ({ directory: "Default", token }),
+    probe: () => fail("Invalid token " + token),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  const result = await state(a, "failed");
+  assert.match(result.error, /configured Chrome profile/);
+  assert.ok(!JSON.stringify(result).includes(token));
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].closed, 1);
 });

@@ -884,6 +884,8 @@
         "src/interfaces/mcp/hub-mcp-server.mjs",
         "src/application/hub-mcp-service.mjs",
         "src/providers/codex/codex-playwright-sessions.mjs",
+        "src/infrastructure/filesystem/chrome-playwright-profile.mjs",
+        "src/interfaces/cli/configure-chrome-playwright.mjs",
         "tests/providers/codex/codex-playwright-sessions.test.mjs",
         "docs/decisions/ADR-HUB-670-stream-playwright-sessions.md",
         "src/application/release-operation-service.mjs",

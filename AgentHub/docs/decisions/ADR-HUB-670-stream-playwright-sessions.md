@@ -35,3 +35,16 @@ reconnect, untouched user tabs and isolated fallback. Verify the same CLI is
 present in production dependencies and can be resolved from the packaged Node
 runtime. The separate session is a supported route for an unavailable
 extension, with no planned removal.
+
+## Optional persistent profile approval
+
+The user can configure one named Chrome profile in the local Windows runtime.
+The profile name and token are encrypted with the same current-user DPAPI
+primitive Hub uses for local account credentials. Hub passes the token in the
+official MCP child's environment on the Chrome extension route only. With
+Playwright MCP 0.0.86 and Extension 0.6.0 a new client starts in a new tab,
+and reconnecting via the ordinary dialog remains the way to reclaim a group.
+A valid token does not allow access to the profile's other open tabs.
+The unmodified official client sends the token in its local Chrome launch URL.
+Chrome removes the query token on the extension page before attaching. Host
+process-command-line auditing is controlled by the operating system.

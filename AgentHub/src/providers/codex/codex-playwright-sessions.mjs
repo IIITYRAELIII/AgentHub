@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
+import { readChromePlaywrightProfile } from "../../infrastructure/filesystem/chrome-playwright-profile.mjs";
 
 const require = createRequire(import.meta.url);
 const run = promisify(execFile);
@@ -157,10 +158,22 @@ function unavailableBrowser(result, browser) {
   return hasBrowserError(result, `Chromium distribution '${browser}' is not found`);
 }
 
+function withoutProfileToken(value, token) {
+  if (!token) return value;
+  if (typeof value === "string") return value.replaceAll(token, "[redacted]");
+  if (Array.isArray(value)) return value.map(entry => withoutProfileToken(entry, token));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) =>
+      [withoutProfileToken(key, token), withoutProfileToken(entry, token)]));
+  }
+  return value;
+}
+
 function status(session) {
   if (!session) return { state: "disconnected" };
   const { state, route, browser, group, error } = session;
   return { state, route, browser, group: route === "extension" && state !== "extension_required" ? group : null,
+    ...(session.profileToken && { approval: "profile-token" }),
     ...(error && { error }),
     ...(state === "extension_required" && { installation: session.installation }) };
 }
@@ -183,12 +196,14 @@ export class CodexPlaywrightSessions {
   #accepting = true;
 
   constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels,
-    readDefaultChannel = defaultChannel, openStore = openExtensionStore } = {}) {
+    readDefaultChannel = defaultChannel, openStore = openExtensionStore,
+    readChromeProfile = () => readChromePlaywrightProfile(dataDir) } = {}) {
     this.directory = path.join(dataDir, "playwright-mcp");
     this.startClient = startClient;
     this.listOpenChannels = listOpenChannels;
     this.readDefaultChannel = readDefaultChannel;
     this.openStore = openStore;
+    this.readChromeProfile = readChromeProfile;
   }
 
   async manage(context, { action, browser = "auto" }) {
@@ -236,7 +251,7 @@ export class CodexPlaywrightSessions {
       } finally {
         if (session.state !== "disconnecting") {
           session.state = "failed";
-          session.error = error.message;
+          session.error = withoutProfileToken(error.message, session.profileToken);
         }
       }
     });
@@ -250,7 +265,9 @@ export class CodexPlaywrightSessions {
       return {
         isError: true,
         content: [{ type: "text", text: session?.state === "connecting"
-          ? "Browser connection is pending. In Chrome or Edge, confirm the official Playwright connection, then check browser session status."
+          ? session.profileToken
+            ? "Chrome profile connection is pending. Check browser session status."
+            : "Browser connection is pending. In Chrome or Edge, confirm the official Playwright connection, then check browser session status."
           : session?.state === "extension_required" ? extensionInstallMessage + " " + extensionStoreUrl
             : "No ready browser session for this Stream. Connect or check the browser session status first." }],
       };
@@ -259,9 +276,13 @@ export class CodexPlaywrightSessions {
     if (session.busy) throw new Error("This Stream already has a browser action in progress");
     session.busy = true;
     try {
-      return await session.client.callTool({ name, arguments: args }, undefined, {
+      const result = await session.client.callTool({ name, arguments: args }, undefined, {
         timeout: 45_000, signal: session.controller.signal,
       });
+      return withoutProfileToken(result, session.profileToken);
+    } catch (error) {
+      if (!session.profileToken) throw error;
+      throw new Error(withoutProfileToken(error.message, session.profileToken));
     } finally {
       session.busy = false;
     }
@@ -309,22 +330,30 @@ export class CodexPlaywrightSessions {
     for (const { browser, route } of await this.#routes(session)) {
       signal.throwIfAborted();
       Object.assign(session, { route, browser });
+      const profile = route === "extension" && browser === "chrome" ? await this.readChromeProfile() : null;
+      signal.throwIfAborted();
+      session.profileToken = profile?.token;
       const args = [
         "--browser=" + browser, "--output-dir=" + session.output,
         "--timeout-navigation=30000",
         ...(route === "extension" ? ["--extension", "--session-name=" + session.group] : ["--isolated"]),
+        ...(profile ? ["--profile-dir-name=" + profile.directory, "--redact-url-params=token"] : []),
       ];
-      const client = await this.startClient(args, signal, { cwd: session.output });
+      const client = await this.startClient(args, signal, {
+        cwd: session.output,
+        ...(profile && { environment: { PLAYWRIGHT_MCP_EXTENSION_TOKEN: profile.token } }),
+      });
       session.client = client;
       signal.throwIfAborted();
       client.onclose = () => {
         if (session.client === client && session.state === "ready") {
           session.state = "failed";
-          session.error = "Playwright disconnected. Reconnect and select the existing group if available.";
+          session.error = profile ? "Playwright disconnected. Reconnect to the configured Chrome profile."
+            : "Playwright disconnected. Reconnect and select the existing group if available.";
         }
       };
       const options = { timeout: 8_000, signal };
-      const { tools } = await client.listTools({}, options);
+      const { tools } = withoutProfileToken(await client.listTools({}, options), session.profileToken);
       const result = await client.callTool({ name: "browser_tabs", arguments: { action: "list" } }, undefined, {
         timeout: route === "extension" ? 120_000 : 40_000, signal,
       });
@@ -333,6 +362,9 @@ export class CodexPlaywrightSessions {
         session.tools = tools.filter(tool => tabTools.has(tool.name));
         session.state = "ready";
         return;
+      }
+      if (profile && !unavailableExtension(result, browser)) {
+        throw new Error("Playwright could not attach to the configured Chrome profile. Check the extension and update its local token.");
       }
       if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
         await this.#offerExtension(session);
@@ -362,7 +394,8 @@ export class CodexPlaywrightSessions {
         session.state = "failed";
         session.error = "Playwright client did not close.";
         session.disconnecting = null;
-        throw error;
+        if (!session.profileToken) throw error;
+        throw new Error(session.error);
       }
     })();
     return session.disconnecting;
