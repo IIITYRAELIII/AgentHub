@@ -365,3 +365,26 @@ test("a rejected configured Chrome token does not prompt in another profile", as
   assert.equal(clients.length, 1);
   assert.equal(clients[0].closed, 1);
 });
+
+test("Chrome onboarding opens the official store in the configured profile", async t => {
+  const token = "A".repeat(43);
+  const launches = [];
+  let missing = true;
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => ({ directory: "Profile 2", token }),
+    openStore: (browser, url, _signal, profileDirectory) => { launches.push({ browser, url, profileDirectory }); return true; },
+    probe: () => missing ? fail('Playwright Extension not found in "fixture"') : ok("tabs"),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  const required = await state(a, "extension_required");
+  assert.equal(launches.length, 1);
+  assert.deepEqual(launches[0], { browser: "chrome", url: required.installation.url, profileDirectory: "Profile 2" });
+  assert.match(required.installation.url, /^https:\/\/chromewebstore\.google\.com\//u);
+  assert.equal(required.installation.launchRequested, true);
+  assert.match(required.installation.message, /configured Chrome profile/);
+  assert.equal(clients[0].closed, 1);
+  missing = false;
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.equal(launches.length, 1);
+});

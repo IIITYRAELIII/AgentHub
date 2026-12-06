@@ -78,10 +78,11 @@ async function defaultChannel() {
   return process.platform === "win32" ? windowsDefaultChannel() : null;
 }
 
-async function openExtensionStore(browser, url, signal) {
+async function openExtensionStore(browser, url, signal, profileDirectory) {
   let command;
   let args = [url];
   if (process.platform === "win32") {
+    if (profileDirectory) args.unshift("--profile-directory=" + profileDirectory);
     const executable = browser + ".exe";
     const key = "\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + executable;
     for (const hive of ["HKCU", "HKLM"]) {
@@ -268,7 +269,7 @@ export class CodexPlaywrightSessions {
           ? session.profileToken
             ? "Chrome profile connection is pending. Check browser session status."
             : "Browser connection is pending. In Chrome or Edge, confirm the official Playwright connection, then check browser session status."
-          : session?.state === "extension_required" ? extensionInstallMessage + " " + extensionStoreUrl
+          : session?.state === "extension_required" ? session.installation.message + " " + extensionStoreUrl
             : "No ready browser session for this Stream. Connect or check the browser session status first." }],
       };
     }
@@ -306,21 +307,27 @@ export class CodexPlaywrightSessions {
     ]);
   }
 
-  async #offerExtension(session) {
+  async #offerExtension(session, profileDirectory) {
     const { browser, controller: { signal } } = session;
     await closeClient(session);
     signal.throwIfAborted();
-    let launch = this.#pendingStoreLaunches.get(browser);
+    const key = browser + " " + (profileDirectory ?? "");
+    let launch = this.#pendingStoreLaunches.get(key);
     if (!launch) {
       launch = Promise.resolve()
-        .then(() => this.openStore(browser, extensionStoreUrl, signal))
+        .then(() => this.openStore(browser, extensionStoreUrl, signal, profileDirectory))
         .catch(() => false)
-        .finally(() => this.#pendingStoreLaunches.delete(browser));
-      this.#pendingStoreLaunches.set(browser, launch);
+        .finally(() => this.#pendingStoreLaunches.delete(key));
+      this.#pendingStoreLaunches.set(key, launch);
     }
     const launchRequested = await launch;
     signal.throwIfAborted();
-    session.installation = { url: extensionStoreUrl, launchRequested, message: extensionInstallMessage };
+    session.installation = {
+      url: extensionStoreUrl, launchRequested,
+      message: profileDirectory
+        ? "Install the Playwright Extension in the configured Chrome profile, then check its local token and tell the agent when ready."
+        : extensionInstallMessage,
+    };
     session.state = "extension_required";
   }
 
@@ -363,12 +370,12 @@ export class CodexPlaywrightSessions {
         session.state = "ready";
         return;
       }
+      if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
+        await this.#offerExtension(session, profile?.directory);
+        return;
+      }
       if (profile && !unavailableExtension(result, browser)) {
         throw new Error("Playwright could not attach to the configured Chrome profile. Check the extension and update its local token.");
-      }
-      if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
-        await this.#offerExtension(session);
-        return;
       }
       if (route === "extension" ? unavailableExtension(result, browser) : unavailableBrowser(result, browser)) {
         await closeClient(session);
