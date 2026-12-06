@@ -385,6 +385,77 @@ test("Stream model label follows saved settings while idle and exact turn while 
   assert.equal(streamModelLabel(task, null, settings), "GPT-5.6 Sol");
 });
 
+
+test("OpenCode model menu fits one-line options and orders release date before tier", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await openStreamTabsDomFixture(page);
+    await page.evaluate(() => {
+      const current = Date.UTC(2026, 11, 6), earlier = Date.UTC(2026, 10, 30);
+      const provider = { id: "openai", name: "OpenAI", models: [
+        { id: "gpt-older-pro", name: "GPT Older Pro", releasedAt: earlier },
+        { id: "gpt-sol-mini", name: "GPT-6.2 Sol Mini", releasedAt: current },
+        { id: "gpt-sol-ultrafast", name: "GPT-6.2 Sol Ultrafast", releasedAt: current },
+        { id: "gpt-sol", name: "GPT-6.2 Sol Healthcare", releasedAt: current },
+        { id: "gpt-sol-pro", name: "GPT-6.2 Sol Healthcare Pro", releasedAt: current, reasoningVariants: ["high"] },
+        { id: "gpt-unknown", name: "Synthetic " + "extra long catalog name ".repeat(5) },
+      ] };
+      window.__modelIntents = [];
+      document.addEventListener("agenthub:intent", event => window.__modelIntents.push(event.detail));
+      window.AgentHub.setWorkspaces([{ id: "workspace-models", name: "Models", settings: {} }]);
+      window.AgentHub.setOptions({
+        provider: [{ value: "opencode", label: "OpenCode" }],
+        modelOptionsByProvider: { opencode: window.AgentHubStreamTabs.openCodeModelOptions([provider]) },
+        reasoningOptionsByProvider: { opencode: [] }, mode: [],
+      });
+      window.AgentHub.setSelection({ provider: "opencode", model: "openai/gpt-sol" });
+      window.AgentHub.setTasks([{
+        id: "stream-models", selected: true, streamId: "stream-models", streamName: "OpenCode",
+        workspaceId: "workspace-models", provider: "opencode", threadId: "ses_fixture",
+        streamSettings: { provider: "opencode", model: "openai/gpt-sol" },
+      }]);
+      window.AgentHub.openDialogSettings();
+    });
+    const button = page.getByRole("button", { name: "Модель", exact: true });
+    const menu = page.getByRole("listbox", { name: "Модель", exact: true });
+    const expected = ["gpt-sol-pro", "gpt-sol", "gpt-sol-ultrafast", "gpt-sol-mini", "gpt-older-pro", "gpt-unknown"];
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await button.click();
+      const bounds = await menu.boundingBox();
+      const anchor = await button.boundingBox();
+      assert.ok(bounds.width > anchor.width, "the menu grows beyond its trigger");
+      assert.ok(bounds.x >= 8 && bounds.x + bounds.width <= width - 8 + 1);
+      const rows = await menu.getByRole("option").evaluateAll(options => options.map(row => {
+        const range = document.createRange();
+        range.selectNodeContents(row);
+        return { value: row.dataset.value, lines: new Set([...range.getClientRects()].map(rect => Math.round(rect.top))).size,
+          fullLabel: row.title === row.textContent,
+          overflows: row.scrollWidth > row.clientWidth };
+      }));
+      assert.deepEqual(rows.map(row => row.value), expected.map(model => "openai/" + model));
+      assert.ok(rows.every(row => row.fullLabel && row.lines === 1), JSON.stringify(rows));
+      assert.ok(rows.slice(0, -1).every(row => !row.overflows), "normal names fit entirely");
+      assert.equal(rows.at(-1).overflows, width < 400, "only viewport-sized names use ellipsis on a narrow screen");
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({
+          path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "opencode-models-full-" + width + ".png"),
+        });
+      }
+      await page.keyboard.press("Escape");
+    }
+    await button.click();
+    await menu.getByRole("option", { name: "OpenAI · GPT-6.2 Sol Healthcare Pro", exact: true }).click();
+    const saved = await page.evaluate(() => window.__modelIntents.findLast(entry => entry.type === "stream:settings-save"));
+    assert.equal(saved.settings.model, "openai/gpt-sol-pro");
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("existing Stream dialog selects and saves Stream model, not global or captured turn model", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);

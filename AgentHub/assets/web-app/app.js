@@ -1288,6 +1288,7 @@ function enhanceThemedSelect(select) {
       menu.scrollTop = optionBottom - menu.clientHeight;
     }
   };
+  let fittedWidth = 0;
   const positionMenu = () => {
     if (menu.hidden) return;
     const rect = button.getBoundingClientRect();
@@ -1295,7 +1296,11 @@ function enhanceThemedSelect(select) {
     const gap = 5;
     const below = window.innerHeight - rect.bottom - margin - gap;
     const above = rect.top - margin - gap;
-    const width = Math.min(rect.width, window.innerWidth - 2 * margin);
+    if (menu.hasAttribute("data-fit-labels") && !fittedWidth) {
+      menu.style.width = "max-content";
+      fittedWidth = Math.ceil(menu.getBoundingClientRect().width);
+    }
+    const width = Math.min(Math.max(rect.width, fittedWidth), window.innerWidth - 2 * margin);
     menu.style.width = `${width}px`;
     menu.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin))}px`;
     const contentHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
@@ -1333,9 +1338,9 @@ function enhanceThemedSelect(select) {
     const focused = menu.contains(document.activeElement) ? document.activeElement : null;
     const focusedAction = focused?.dataset.selectAction;
     const focusedValue = focused?.dataset.value;
-    const wrapLabels = select.dataset.openCodeModelCatalog === "true";
-    shell.toggleAttribute("data-wrap-labels", wrapLabels);
-    menu.toggleAttribute("data-wrap-labels", wrapLabels);
+    const fitLabels = select.dataset.openCodeModelCatalog === "true";
+    menu.toggleAttribute("data-fit-labels", fitLabels);
+    fittedWidth = 0;
     const items = options();
     const hasActions = items.some((item) => item.action);
     if (hasActions) menu.removeAttribute("aria-activedescendant");
@@ -1355,6 +1360,7 @@ function enhanceThemedSelect(select) {
       item.id = `${menu.id}-option-${option.index}`;
       item.tabIndex = -1;
       item.textContent = option.label;
+      if (fitLabels) item.title = option.label;
       if (option.action) {
         item.type = "button";
         item.dataset.selectAction = option.action;
@@ -1371,6 +1377,8 @@ function enhanceThemedSelect(select) {
     }
     const selected = items.find((option) => option.selected) ?? items.find((option) => !option.action);
     value.textContent = selected?.label ?? "";
+    if (fitLabels) value.title = value.textContent;
+    else value.removeAttribute("title");
     button.disabled = select.disabled && !hasActions;
     if (!menu.hidden) {
       positionMenu();

@@ -286,6 +286,7 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
     const model = (await server.providers(connection)).find(row => row.id === "openai").models
       .find(row => row.id === OPEN_CODE_MODEL);
     assert.ok(model.reasoningVariants.includes("high"));
+    assert.equal(model.releasedAt, Date.UTC(2026, 0, 1));
     for (const [mode, variant, expectedAgent] of [["plan", "high", "plan"], ["default", "low", "build"]]) {
       Object.assign(settings, { mode, reasoning: variant });
       const run = createManagedTaskRun(task);
@@ -429,6 +430,9 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
       await server.providers(connection, { refresh: true });
       return resolveModel();
     }, "V2 synthetic catalog");
+    const catalogModel = (await server.providers(connection)).find(row => row.id === "openai").models
+      .find(row => row.id === OPEN_CODE_MODEL);
+    assert.equal(catalogModel.releasedAt, Date.UTC(2026, 0, 1));
     const start = async (target, id, text) => {
       const run = createManagedTaskRun({ ...target, streamId: target === main ? "stream-one" : "stream-two", clientUserMessageId: id });
       await provider.launchTurn(run, text);
@@ -1161,7 +1165,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
         range.selectNodeContents(option);
         const lines = [...range.getClientRects()];
         const optionBox = option.getBoundingClientRect();
-        if (lines.length < 2 || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1)) {
+        if (lines.length !== 1 || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1)) {
           throw new Error(`OpenCode model label is clipped: ${label}`);
         }
       }
@@ -1174,7 +1178,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
     await page.waitForFunction(label => document.activeElement?.textContent === label, labels[1]);
     await secondOption.press("Enter");
     await modelButton.getByText(labels[1], { exact: true }).waitFor();
-    assert.equal(await modelButton.locator(".themed-select-value").evaluate(label => label.scrollWidth <= label.clientWidth), true);
+    assert.equal(await modelButton.locator(".themed-select-value").getAttribute("title"), labels[1]);
     await modelButton.click();
     if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
       await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "models-narrow.png") });

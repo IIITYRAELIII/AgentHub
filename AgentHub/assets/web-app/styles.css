@@ -11009,11 +11009,8 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   white-space: nowrap;
 }
 
-.themed-select[data-wrap-labels] .themed-select-value,
-.themed-select-menu[data-wrap-labels] .themed-select-option {
-  overflow-wrap: anywhere;
-  text-overflow: clip;
-  white-space: normal;
+.themed-select-menu[data-fit-labels] {
+  scrollbar-gutter: stable;
 }
 
 .themed-select-option:hover,

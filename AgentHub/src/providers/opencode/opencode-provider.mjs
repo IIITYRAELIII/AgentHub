@@ -484,9 +484,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     let pause = 250;
     // Keep the original in-process owner after a missing response. Read only
     // this input and its terminal, with no replay and no inference from idle.
-    while (active.get(run.threadId) === state && server.ownsConnection(connection)) {
+    while (active.get(run.threadId) === state && !server.shuttingDown) {
       let terminal = state.confirmedTerminal;
       if (!terminal) {
+        if (!server.ownsConnection(connection)) return;
         const view = await readV2Turn(state).catch(() => null);
         if (active.get(run.threadId) !== state || !server.ownsConnection(connection)) return;
         if (view?.original) state.accept(view.original.time?.created);
@@ -498,7 +499,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           return;
         } catch { warn("OpenCode terminal persistence will retry"); }
       }
-      await delay(pause, undefined, { signal: connection.lifetime, ref: false }).catch(() => {});
+      // After exact native evidence, only the Hub terminal writer is needed.
+      // Credential replacement retires the native connection, not this run.
+      const signal = state.confirmedTerminal ? undefined : connection.lifetime;
+      await delay(pause, undefined, { signal, ref: false }).catch(() => {});
       pause = Math.min(8_000, pause * 2);
     }
   }

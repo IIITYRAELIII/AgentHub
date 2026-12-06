@@ -26,7 +26,9 @@ absence before reporting no delivery. Ambiguous transport outcomes retain the
 existing durable Hub reconciliation state. A late ordinary prompt receipt or
 terminal is read against the original V2 user ID, without issuing another
 prompt. A failed local terminal write retains the confirmed terminal and
-allows one write at a time under that original owner. A reopened adapter
+allows one write at a time under that original owner. A confirmed terminal
+uses local persistence after a credential change retires its connection.
+A reopened adapter
 provides evidence only for an addressed command.
 Invalid attachments leave the same input pending with the known reason.
 Ordinary queued delivery retains its current semantics.

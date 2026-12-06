@@ -339,7 +339,7 @@ function v2DeliveryFixture({ losePromptResponse = false } = {}) {
   const completed = [];
   const server = { connect: () => connection, ownsConnection: value => value === connection };
   return {
-    target, posts, completed,
+    target, posts, completed, server,
     makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
       complete: async (_run, outcome) => {
         await beforeComplete?.(outcome);
@@ -437,6 +437,51 @@ test("a busy late V2 terminal retries the retained payload once for parallel rea
   assert.equal(fixture.posts.length, 1);
   allowCommit.resolve();
   assert.deepEqual(await parallel, Array.from({ length: 3 }, () => ({ id: subject.turnId })));
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});
+
+test("replacing OpenCode credentials does not strand a confirmed V2 terminal", async t => {
+  const fixture = v2DeliveryFixture();
+  const original = fixture.server.connect();
+  const replacement = { ...original };
+  let owner = original, attempts = 0, rotations = 0;
+  Object.assign(fixture.server, {
+    connect: () => owner, ownsConnection: value => value === owner,
+    providers: async () => [{ id: "openai", available: true, connected: true }],
+    budgets: { withBudgets: async providers => providers },
+    changeCredential: async connection => {
+      assert.equal(connection, original);
+      owner = replacement;
+      rotations += 1;
+    },
+  });
+  const held = Promise.withResolvers(), entered = Promise.withResolvers(), retried = Promise.withResolvers();
+  const provider = fixture.makeProvider({
+    beforeComplete: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        entered.resolve();
+        await held.promise;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      retried.resolve();
+    },
+  });
+  t.after(() => held.resolve());
+  const subject = { ...run("rotated-terminal-write", fixture.target.threadId), ...fixture.target };
+  await provider.launchTurn(subject, "Same input");
+  fixture.publishTerminal();
+  await entered.promise;
+  await provider.credentials({ operation: "save", provider: "openai", key: "replacement-fixture" });
+  assert.equal(rotations, 1);
+  original.request = () => assert.fail("confirmed terminal must not read its retired connection");
+  held.resolve();
+  const timeout = setTimeout(() => retried.reject(new Error("terminal was not retried")), 3_000);
+  try { await retried.promise; } finally { clearTimeout(timeout); }
+  await nextEventLoopTurn();
+  assert.equal(fixture.posts.length, 1);
   assert.equal(attempts, 2);
   assert.equal(fixture.completed.length, 1);
   assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");

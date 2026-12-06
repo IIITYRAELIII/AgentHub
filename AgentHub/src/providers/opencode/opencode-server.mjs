@@ -186,6 +186,8 @@ async function readV2ProviderCatalog(connection) {
       id, name, available: true, saved, connected: Boolean(connected),
       models: availableModels.map(model => ({
         id: model.id, providerID: model.providerID, name: model.name ?? model.id,
+        ...(model.time?.released > 0 ? { releasedAt: model.time.released } : {}),
+        ...(model.experimental?.speed ? { speedVariant: true } : {}),
         acceptsImages: model.capabilities?.input?.includes("image") === true,
         ...(model.capabilities?.input?.includes("pdf") ? { acceptsPdf: true } : {}),
         reasoningVariants: Array.isArray(model.variants) ? model.variants.map(item => item.id).filter(Boolean) : [],
@@ -250,6 +252,8 @@ export class OpenCodeServer {
     if (this.#changingCredential) throw new Error("Обновляется подключение OpenCode");
     return this.#reconnecting ?? this.#connect();
   }
+
+  get shuttingDown() { return this.#closing; }
 
   ownsConnection(connection) {
     return !this.#closing && !this.#changingCredential && !this.#reconnecting && !this.#stopping
@@ -447,11 +451,14 @@ export class OpenCodeServer {
         const saved = missing.delete(id);
         const connected = saved && catalog.connected.includes(id);
         return [{ id, name, available: true, saved, connected, models: connected ? Object.entries(provider.models ?? {})
-          .map(([id, model]) => ({ id, name: model.name ?? id,
-            acceptsImages: model.capabilities?.input?.image === true,
-            ...(model.capabilities?.input?.pdf === true ? { acceptsPdf: true } : {}),
-            reasoningVariants: Object.keys(model.variants ?? {}),
-          })) : [] }];
+          .map(([id, model]) => {
+            const releasedAt = Date.parse(model.release_date ?? "");
+            return { id, name: model.name ?? id, ...(releasedAt > 0 ? { releasedAt } : {}),
+              acceptsImages: model.capabilities?.input?.image === true,
+              ...(model.capabilities?.input?.pdf === true ? { acceptsPdf: true } : {}),
+              reasoningVariants: Object.keys(model.variants ?? {}),
+            };
+          }) : [] }];
       });
       for (const id of missing) {
         providers.push({ id, name: id, available: false, saved: true, connected: false, models: [] });
