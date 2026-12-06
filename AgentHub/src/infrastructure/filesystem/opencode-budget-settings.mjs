@@ -9,6 +9,7 @@ const maxBudgetCents = 99_999_999_999;
 function validBudget(cents) {
   return Number.isSafeInteger(cents) && cents >= 0 && cents <= maxBudgetCents;
 }
+const validResetDay = value => Number.isSafeInteger(value) && value >= 1 && value <= 31;
 
 function parseBudget(amount) {
   const text = typeof amount === "string" ? amount.trim() : null;
@@ -28,38 +29,46 @@ export class OpenCodeBudgetSettings {
 
   async #read() {
     try {
-      const { version, budgets } = JSON.parse(await readFile(this.file, "utf8"));
+      const { version, budgets, resetDays = {} } = JSON.parse(await readFile(this.file, "utf8"));
       if (version !== 1 || !budgets || Array.isArray(budgets) || typeof budgets !== "object"
-        || Object.entries(budgets).some(([id, cents]) => !openCodeProviderId(id) || !validBudget(cents))) {
+        || Object.entries(budgets).some(([id, cents]) => !openCodeProviderId(id) || !validBudget(cents))
+        || !resetDays || Array.isArray(resetDays) || typeof resetDays !== "object"
+        || Object.entries(resetDays).some(([id, day]) => !openCodeProviderId(id) || !validResetDay(day))) {
         throw new Error("Invalid OpenCode budgets");
       }
-      return new Map(Object.entries(budgets));
+      return { budgets: new Map(Object.entries(budgets)), resetDays: new Map(Object.entries(resetDays)) };
     } catch (error) {
-      if (error.code === "ENOENT") return new Map();
+      if (error.code === "ENOENT") return { budgets: new Map(), resetDays: new Map() };
       throw new Error("Не удалось прочитать месячные ориентиры OpenCode.");
     }
   }
 
   async withBudgets(providers) {
     await this.#pending;
-    const budgets = await this.#read().catch(() => null);
+    const data = await this.#read().catch(() => null);
     return providers.map(provider => {
-      if (!budgets) return { ...provider, monthlyBudgetUnavailable: true };
-      const cents = budgets.get(provider.id);
-      return { ...provider, monthlyBudget: cents === undefined ? null : { source: "manual", cents } };
+      if (!data) return { ...provider, monthlyBudgetUnavailable: true };
+      const cents = data.budgets.get(provider.id);
+      const resetDay = data.resetDays.get(provider.id);
+      return { ...provider, monthlyBudget: cents === undefined ? null : {
+        source: "manual", cents, ...(resetDay ? { resetDay } : {}),
+      } };
     });
   }
 
-  async set(provider, amount) {
+  async set(provider, amount, resetDay) {
     if (!openCodeProviderId(provider)) throw new Error("Некорректный API-провайдер OpenCode");
     const cents = parseBudget(amount);
+    if (resetDay !== undefined && !validResetDay(resetDay)) throw new Error("Выберите день сброса от 1 до 31.");
     const write = this.#pending.then(async () => {
-      const budgets = await this.#read();
-      if (cents === null) budgets.delete(provider);
+      const { budgets, resetDays } = await this.#read();
+      if (cents === null) { budgets.delete(provider); resetDays.delete(provider); }
       else budgets.set(provider, cents);
+      if (cents !== null && resetDay !== undefined) resetDays.set(provider, resetDay);
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       await protectRuntimeDirectory(this.directory);
-      await atomicAccountFile(this.file, JSON.stringify({ version: 1, budgets: Object.fromEntries(budgets) }));
+      await atomicAccountFile(this.file, JSON.stringify({ version: 1, budgets: Object.fromEntries(budgets),
+        resetDays: Object.fromEntries(resetDays) }));
     });
     this.#pending = write.catch(() => {});
     await write;

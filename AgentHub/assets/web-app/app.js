@@ -474,8 +474,15 @@ const openCodeSaveKey = openCodeEditor?.querySelector("[data-opencode-key-save]"
 const openCodeRemoveKey = openCodeEditor?.querySelector("[data-opencode-key-remove]");
 const openCodeBudgetEditor = openCodeDialog?.querySelector("[data-opencode-budget-editor]");
 const openCodeBudget = openCodeBudgetEditor?.querySelector("[data-opencode-budget]");
+const openCodeBudgetResetDay = openCodeBudgetEditor?.querySelector("[data-opencode-budget-reset-day]");
 const openCodeBudgetSave = openCodeBudgetEditor?.querySelector("[data-opencode-budget-save]");
 const openCodeMonthlySpend = openCodeBudgetEditor?.querySelector("[data-opencode-month-spend]");
+const usageSourceField = document.querySelector("[data-usage-source-field]");
+const usageSource = document.querySelector("[data-usage-source]");
+const usageJournalSource = document.querySelector("[data-usage-journal-source]");
+const openCodeUsageSource = document.querySelector("[data-opencode-usage-source]");
+const openCodeUsageFilters = document.querySelector("[data-opencode-usage-filters]");
+const openCodeUsageResult = document.querySelector("[data-opencode-usage-result]");
 const openCodeStatus = openCodeDialog?.querySelector("[data-opencode-credentials-status]");
 let changeOpenCodeCredential = null;
 let openCodeProviders = null;
@@ -5941,6 +5948,10 @@ function openStreamContextMenu(event, tab) {
   menu.dataset.provider = provider;
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
+  const openCode = effectiveProvider === "opencode";
+  const openCodeModel = String(selection.model || state.options.openCodeDefaultModel || "");
+  const openCodeVariantOptions = openCode && state.options.modelOptionsByProvider?.opencode?.find(option =>
+    option.value === (openCodeModel.includes("/") ? openCodeModel : `openai/${openCodeModel}`))?.reasoning;
   menu.replaceChildren(
     el("button", {
       type: "button", role: "menuitem", class: "stream-context-action",
@@ -12768,9 +12779,9 @@ function renderDialogSettings() {
       ? state.options.provider
       : [{ value: task?.provider ?? "", label: task?.agentLabel || providerLabels[task?.provider] || "—" }],
     model: state.options.modelOptionsByProvider?.[effectiveProvider] ?? state.options.model,
-    reasoning: effectiveProvider === "opencode" ? []
+    reasoning: openCode ? openCodeVariantOptions ?? []
       : state.options.reasoningOptionsByProvider?.[effectiveProvider] ?? state.options.reasoning,
-    mode: effectiveProvider === "opencode" ? [] : state.options.mode,
+    mode: state.options.mode,
   };
   for (const [group, values] of Object.entries(optionGroups)) {
     const container = dialogSettings.querySelector(`[data-dialog-options='${group}']`);
@@ -12783,10 +12794,17 @@ function renderDialogSettings() {
     const configured = String(selection?.[group] ?? "").trim();
     const saved = group === "model" && effectiveProvider === "opencode" && configured && !configured.includes("/")
       ? `openai/${configured}` : configured;
+    const unsupportedReasoning = openCode && group === "reasoning"
+      ? openCodeVariantOptions ? "У этой модели OpenCode нет вариантов Reasoning" : "Каталог модели OpenCode недоступен"
+      : "";
+    if (openCode && group === "reasoning") container.title = values.length ? "" : unsupportedReasoning;
+    else if (group === "reasoning") container.removeAttribute("title");
     if (!Array.isArray(values) || values.length === 0) {
       if (container instanceof HTMLSelectElement) {
         container.append(el("option", { value: "", selected: true,
-          text: saved ? `Сохранено: ${saved} (каталог недоступен)` : "Наследуется" }));
+          text: unsupportedReasoning
+            ? saved ? `Сохранено: ${saved}. ${unsupportedReasoning}` : unsupportedReasoning
+            : saved ? `Сохранено: ${saved} (каталог недоступен)` : "Наследуется" }));
         container.disabled = true;
       } else {
         container.append(el("span", { class: "setting-empty", text: "—" }));
@@ -12795,8 +12813,13 @@ function renderDialogSettings() {
     }
     if (container instanceof HTMLSelectElement) container.disabled = false;
     if (container instanceof HTMLSelectElement && group !== "provider") {
+      if (openCode && group === "reasoning") {
+        container.append(el("option", { value: "", selected: !saved, text: "По умолчанию для модели" }));
+      }
       if (!saved) {
-        container.append(el("option", { value: "", selected: true, text: "Наследуется" }));
+        if (!(openCode && group === "reasoning")) {
+          container.append(el("option", { value: "", selected: true, text: "Наследуется" }));
+        }
       } else if (!values.some((option) => (typeof option === "string" ? option : option.value) === saved)) {
         container.append(el("option", { value: "", selected: true, disabled: true,
           text: `Сохранено: ${saved} (сейчас недоступно)` }));
@@ -12910,7 +12933,7 @@ function selectDialogSetting(group, value) {
         task.streamSettings.model = models[0]?.value ?? "";
       }
       const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
-      if (!efforts.some((option) => option.value === task.streamSettings.reasoning)) {
+      if (value !== "opencode" && !efforts.some((option) => option.value === task.streamSettings.reasoning)) {
         task.streamSettings.reasoning = efforts[0]?.value ?? "";
       }
     }
@@ -13180,6 +13203,27 @@ const SERVER_CONFIG_ADVANCED_COLUMNS = Object.freeze([
 ]);
 
 const openCodeHasSavedKey = provider => provider.saved ?? provider.connected;
+const openCodeUsdFormat = new Intl.NumberFormat("ru-RU", {
+  style: "currency", currency: "USD", maximumFractionDigits: 6,
+});
+const openCodeUtcFormat = new Intl.DateTimeFormat("ru-RU", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+});
+
+function openCodeUsd(value) {
+  if (!Number.isFinite(value)) return "неизвестно";
+  if (value !== 0 && Math.abs(value) < 0.000001) return `${value < 0 ? "−" : ""}< 0,000001 USD`;
+  return openCodeUsdFormat.format(value);
+}
+
+function openCodeUsageCoverage(usage) {
+  if (!usage) return "Данные об учтённом расходе недоступны.";
+  const notes = [`Стоимость известна для ${usage.priced} из ${usage.observed} наблюдавшихся запросов.`];
+  if (usage.observed && !usage.priced) notes.push("Недостаточно данных о расходе или цене.");
+  if (usage.unassigned) notes.push(`Запросов без подтверждённой даты: ${usage.unassigned}.`);
+  if (usage.legacyExcluded) notes.push(`Исторических наблюдений без точной даты или среза: ${usage.legacyExcluded}.`);
+  return notes.join(" ");
+}
 
 function selectedOpenCodeProvider() {
   return openCodeProviders?.find(provider => provider.id === openCodeSelectedId);
@@ -13216,26 +13260,20 @@ function renderOpenCodeProviderEditor() {
   const budgetVisible = Boolean(provider && openCodeHasSavedKey(provider));
   openCodeBudgetEditor.hidden = !budgetVisible;
   openCodeBudget.disabled = openCodeBudgetSave.disabled = openCodeBusy || Boolean(provider?.monthlyBudgetUnavailable);
+  if (openCodeBudgetResetDay) openCodeBudgetResetDay.disabled = openCodeBudget.disabled;
   if (!openCodeBusy) {
     const cents = provider?.monthlyBudget?.cents;
     openCodeBudget.value = Number.isSafeInteger(cents) ? (cents / 100).toFixed(2) : "";
+    if (openCodeBudgetResetDay) openCodeBudgetResetDay.value = String(provider?.monthlyBudget?.resetDay ?? 1);
   }
-  const spend = provider?.monthlySpend;
-  const estimate = spend?.usd > 0 && spend?.priced > 0
-    ? (spend.usd < 0.000001 ? "менее 0,000001 USD" : new Intl.NumberFormat("ru-RU", {
-      style: "currency", currency: "USD", maximumFractionDigits: 6,
-    }).format(spend.usd))
-    : null;
+  const spend = provider?.budgetCycle ? provider.budgetCycle.usage : provider?.monthlySpend;
+  const estimate = Number.isFinite(spend?.usd) ? openCodeUsd(spend.usd) : null;
   const spendText = [];
   if (provider?.monthlyBudgetUnavailable) spendText.push("Ориентир недоступен.");
   spendText.push(estimate
-    ? `Оценка Hub за ${spend.month} (UTC): ${estimate}.`
+    ? `Оценка Hub за ${provider?.budgetCycle ? "текущий цикл" : `${spend.month} (UTC)`}: ${estimate}.`
     : "Оценка расхода за месяц недоступна.");
-  if (spend?.observed > 0) {
-    spendText.push(`Учтено ${spend.priced} из ${spend.observed} наблюдавшихся запросов за ${spend.month} (UTC).`);
-    if (!estimate) spendText.push("OpenCode не предоставил данные, достаточные для оценки этих запросов.");
-  }
-  if (spend?.unassigned > 0) spendText.push(`Запросов без подтверждённого месяца: ${spend.unassigned}.`);
+  if (spend?.observed || spend?.unassigned || spend?.legacyExcluded) spendText.push(openCodeUsageCoverage(spend));
   openCodeMonthlySpend.textContent = spendText.join(" ");
   if (openCodeEditor.dataset.provider !== provider?.id || provider?.available === false) openCodeKey.value = "";
   openCodeEditor.hidden = !provider;
@@ -13308,7 +13346,8 @@ openCodeBudgetEditor?.addEventListener("submit", event => {
   event.preventDefault();
   const provider = selectedOpenCodeProvider();
   if (!provider || !openCodeHasSavedKey(provider) || openCodeBusy || provider.monthlyBudgetUnavailable) return;
-  void changeOpenCodeCredential?.({ operation: "set-budget", provider: provider.id, amount: openCodeBudget.value });
+  void changeOpenCodeCredential?.({ operation: "set-budget", provider: provider.id, amount: openCodeBudget.value,
+    resetDay: Number(openCodeBudgetResetDay.value) });
 });
 
 function renderServerStatus(payload = {}) {
@@ -14660,6 +14699,11 @@ const AgentHub = {
     changeOpenCodeCredential = handler;
   },
   setOpenCodeAvailable(available) {
+    if (usageSourceField) usageSourceField.hidden = !available;
+    if (!available && usageSource?.value === "opencode") {
+      usageSource.value = "journal";
+      selectUsageSource();
+    }
     if (!openCodeAccount || openCodeAccount.hidden === !available) return;
     openCodeAccount.hidden = !available;
     if (!available && openCodeDialog?.open) openCodeDialog.close();
@@ -14675,7 +14719,28 @@ const AgentHub = {
       if (!selectedOpenCodeProvider()) openCodeSelectedId = null;
       renderOpenCodeProviderList(openCodeSummary, providers.filter(openCodeHasSavedKey), "Ключи пока не добавлены");
     }
+    renderCurrentLimits();
     renderOpenCodeProviderDialog();
+  },
+  setOpenCodeUsage(payload) {
+    if (!openCodeUsageResult) return;
+    const usage = payload?.usage;
+    if (!usage) {
+      openCodeUsageResult.textContent = payload?.error || "Данные OpenCode → OpenAI недоступны.";
+      return;
+    }
+    const number = value => Number.isFinite(value) ? value.toLocaleString("ru-RU") : "неизвестно";
+    openCodeUsageResult.replaceChildren(
+      el("dl", { class: "opencode-usage-values" }, [
+        serverFact("Оценка расхода", openCodeUsd(usage.usd)),
+        serverFact("Входные токены", number(usage.inputTokens)),
+        serverFact("Из них из кеша или записаны в кеш", number(usage.cachedTokens)),
+        serverFact("Выходные токены", number(usage.outputTokens)),
+        serverFact("Из них reasoning", number(usage.reasoningTokens)),
+      ]),
+      el("p", { class: "statistics-note", text:
+        `${openCodeUsageCoverage(usage)} Токены известны для ${usage.metered} из ${usage.observed} запросов.` }),
+    );
   },
   setGitHubAccount(payload, error = "") {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };
@@ -15290,15 +15355,16 @@ function renderCurrentLimits() {
   if (!currentLimitsSlots.length) return;
   const series = currentLimitSeries(limitsState.payload);
   for (const slot of currentLimitsSlots) {
+    const apiLimit = openCodeMoneyLimit();
     if (limitsState.status === "loading" || limitsState.status === "idle") {
-      slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }));
+      slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }), ...apiLimit);
       continue;
     }
     if (!series.length) {
       slot.replaceChildren(el("span", {
         class: "current-limits-empty",
         text: limitsState.status === "error" ? "Лимиты недоступны" : "Нет данных",
-      }));
+      }), ...apiLimit);
       continue;
     }
     slot.replaceChildren(...series.map((item) => {
@@ -15345,9 +15411,84 @@ function renderCurrentLimits() {
             : null,
         ]),
       ]);
-    }));
+    }), ...apiLimit);
   }
 }
+
+function openCodeMoneyLimit() {
+  const account = openCodeProviders?.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider));
+  const budget = account?.monthlyBudget;
+  const cycle = account?.budgetCycle;
+  if (!account) return [];
+  const balance = cycle?.balance;
+  const percent = value => {
+    if (!Number.isFinite(value)) return "";
+    if (value > 0 && value < 0.000001) return " (< 0,000001%)";
+    if (value !== 100 && Math.abs(100 - value) < 0.0000005) return " (≈ 100%)";
+    return ` (${value.toLocaleString("ru-RU", { maximumFractionDigits: 6 })}%)`;
+  };
+  const reset = cycle?.to ? `${openCodeUtcFormat.format(cycle.to)} UTC · ${formatResetCountdown({ resetsAt: new Date(cycle.to).toISOString() })}` : "";
+  return [el("span", { class: "current-limit", "data-current-limit-provider": "opencode" }, [
+    el("span", { class: "current-limit-copy" }, [
+      el("strong", { class: "current-limit-name", text: "OpenCode → OpenAI" }),
+      el("span", { text: budget ? `Ориентир Hub: ${openCodeUsd(budget.cents / 100)} (100%)` : "Укажи месячный ориентир в настройках подключения." }),
+      cycle ? el("span", { class: "current-limit-reset", text: `Сброс ${reset}` }) : null,
+      cycle ? el("span", { text: `Потрачено по оценке: ${openCodeUsd(balance?.spentUsd)}${percent(balance?.spentPercent)}` }) : null,
+      cycle ? el("span", { text: balance?.remainingUsd < 0
+        ? `Перерасход по оценке: ${openCodeUsd(-balance.remainingUsd)}${percent(-balance.remainingPercent)}`
+        : `Осталось по оценке: ${openCodeUsd(balance?.remainingUsd)}${percent(balance?.remainingPercent)}${balance?.exhausted ? " · ориентир исчерпан" : ""}` }) : null,
+      cycle ? el("small", { class: "current-limit-reset", text: openCodeUsageCoverage(cycle.usage) }) : null,
+    ]),
+  ])];
+}
+
+function updateOpenCodeUsageScopes() {
+  if (!openCodeUsageFilters) return;
+  const { workspaceId, streamId } = openCodeUsageFilters.elements;
+  const pick = (select, values) => {
+    const previous = select.value;
+    select.replaceChildren(el("option", { value: "", text: "Все" }), ...values.map(({ value, label }) =>
+      el("option", { value, text: label })));
+    if (values.some(option => option.value === previous)) select.value = previous;
+  };
+  pick(workspaceId, workspaceMenuOptions("").map(workspace => ({ value: workspace.id, label: workspace.name })));
+  const visible = state.workspaces.filter(workspace => !workspaceId.value || workspace.id === workspaceId.value);
+  pick(streamId, visible.flatMap(workspace => (workspace.streams ?? []).filter(stream => !stream.archivedAtMs)
+    .map(stream => ({
+      value: stream.id,
+      label: workspaceId.value ? stream.displayName : `${workspace.name} · ${stream.displayName}`,
+    }))));
+}
+
+function requestOpenCodeUsage() {
+  openCodeUsageResult.textContent = "Загрузка…";
+  emit("opencode:usage", Object.fromEntries(new FormData(openCodeUsageFilters)));
+}
+
+function selectUsageSource() {
+  const openCode = usageSource?.value === "opencode";
+  if (usageJournalSource) usageJournalSource.hidden = openCode;
+  if (openCodeUsageSource) openCodeUsageSource.hidden = !openCode;
+  if (openCode) {
+    updateOpenCodeUsageScopes();
+    requestOpenCodeUsage();
+  }
+}
+
+usageSource?.addEventListener("change", selectUsageSource);
+openCodeUsageFilters?.addEventListener("change", event => {
+  if (event.target.name === "workspaceId") updateOpenCodeUsageScopes();
+  if (event.target.name !== "range") return;
+  const explicit = event.target.value === "dates";
+  for (const label of openCodeUsageFilters.querySelectorAll("[data-opencode-usage-date]")) {
+    label.hidden = !explicit;
+    label.querySelector("input").required = explicit;
+  }
+});
+openCodeUsageFilters?.addEventListener("submit", event => {
+  event.preventDefault();
+  requestOpenCodeUsage();
+});
 
 /* Запрос данных за период: показываем загрузку (если нет свежих данных за этот
  * период) и просим backend прислать историю. */

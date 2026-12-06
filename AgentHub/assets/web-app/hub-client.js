@@ -3757,6 +3757,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
       ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
+    openCodeDefaultModel: settings.openCodeDefaultModel,
     modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
       : settings.modelOptionsByProvider ?? {},
     reasoning: settings.reasoningOptions ?? [],
@@ -6276,9 +6277,12 @@ async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportEr
   }
 }
 
-agentHub.on("limits:open", ({ range }) => runAction(
-  () => refreshRateLimitHistory(range, { reportError: true }),
-));
+agentHub.on("limits:open", ({ range }) => {
+  if (lastSnapshot?.settings?.openCodeEnabled && localWorkspaceFilesAvailable) {
+    void requestOpenCodeCredentials({ operation: "list" });
+  }
+  return runAction(() => refreshRateLimitHistory(range, { reportError: true }));
+});
 agentHub.on("usage:open", ({ range, turnTimeMode }) => runAction(async () => {
   try {
     agentHub.setUsageHistory(await readHistoryWithRangeCompatibility("usage-history", range, {
@@ -7552,6 +7556,7 @@ function requestOpenCodeCredentials(params) {
       const { providers } = await controlTransport("opencode-credentials", params);
       openCodeModels = providers.flatMap(provider => provider.models.map(model => ({
         value: `${provider.id}/${model.id}`, label: `${provider.name} · ${model.name}`,
+        reasoning: model.reasoningVariants ?? [],
       })));
       agentHub.setOptions({ modelOptionsByProvider: {
         ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
@@ -7561,7 +7566,7 @@ function requestOpenCodeCredentials(params) {
         : params.operation === "save" ? "Ключ сохранён" : "");
     } catch (error) {
       agentHub.setOpenCodeProviders(null,
-        /^(?:Завершите активные ходы OpenCode|Введите сумму в USD)/u.test(error?.message ?? "")
+        /^(?:Завершите активные ходы OpenCode|Введите сумму в USD|Выберите день сброса)/u.test(error?.message ?? "")
           ? error.message : "Подключение OpenCode не обновилось");
     }
   })().finally(() => { openCodeRequest = null; });
@@ -7570,6 +7575,17 @@ function requestOpenCodeCredentials(params) {
 agentHub.bindOpenCodeCredentialHandler(requestOpenCodeCredentials);
 agentHub.on("opencode:credentials", () => requestOpenCodeCredentials({ operation: "list" }));
 agentHub.on("opencode:models", () => requestOpenCodeCredentials({ operation: "list" }));
+let openCodeUsageRequest = 0;
+agentHub.on("opencode:usage", async params => {
+  const request = ++openCodeUsageRequest;
+  try {
+    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Статистика OpenCode доступна в локальном Hub.");
+    const payload = await controlTransport("opencode-credentials", { ...params, operation: "usage" });
+    if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage(payload);
+  } catch (error) {
+    if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage({ error: error.message });
+  }
+});
 
 function applyProviderLoginReply(result) {
   if (!Array.isArray(result?.accounts)) return;

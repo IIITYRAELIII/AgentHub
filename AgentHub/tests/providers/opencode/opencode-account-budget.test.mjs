@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../../src/domain/opencode-billing-cycle.mjs";
 import { OpenCodeBudgetSettings } from "../../../src/infrastructure/filesystem/opencode-budget-settings.mjs";
 import { OpenCodeAccountSpend } from "../../../src/infrastructure/persistence/opencode-account-spend.mjs";
 import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
@@ -20,11 +22,69 @@ test("manual USD monthly budgets persist independently by connection name", asyn
     assert.deepEqual((await reopened.withBudgets(accounts)).map(row => row.monthlyBudget), [
       { source: "manual", cents: 20_000 }, { source: "manual", cents: 12_345 }, null,
     ]);
+    await reopened.set("openai", "200", 31);
+    await reopened.set("openai", "200.00");
+    assert.deepEqual((await settings.withBudgets(accounts))[0].monthlyBudget,
+      { source: "manual", cents: 20_000, resetDay: 31 });
     await reopened.set("openai", "");
     assert.deepEqual((await settings.withBudgets(accounts)).map(row => row.monthlyBudget), [
       null, { source: "manual", cents: 12_345 }, null,
     ]);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("UTC budget resets clamp to short months and calculate exhaustion and overspend", () => {
+  const iso = value => new Date(value).toISOString();
+  const dates = ({ from, to }) => [iso(from), iso(to)];
+  assert.deepEqual(dates(openCodeBillingCycle(Date.parse("2028-02-28T23:59:59Z"), 31)),
+    ["2028-01-31T00:00:00.000Z", "2028-02-29T00:00:00.000Z"]);
+  assert.deepEqual(dates(openCodeBillingCycle(Date.parse("2028-02-29T00:00:00Z"), 31)),
+    ["2028-02-29T00:00:00.000Z", "2028-03-31T00:00:00.000Z"]);
+  assert.equal(openCodeBudgetBalance(20_000, null), null);
+  assert.deepEqual(openCodeBudgetBalance(20_000, 50), {
+    spentUsd: 50, remainingUsd: 150, spentPercent: 25, remainingPercent: 75, exhausted: false,
+  });
+  assert.equal(openCodeBudgetBalance(20_000, 200).exhausted, true);
+  assert.equal(openCodeBudgetBalance(20_000, 250).remainingPercent, -25);
+  assert.equal(openCodeBudgetBalance(0, 0.02).remainingPercent, null);
+  assert.throws(() => openCodeUsagePeriod({ range: "dates", fromDay: "2026-02-29", throughDay: "2026-03-01" }));
+});
+
+test("limits and statistics reconcile identical exact steps without guessing the date or scope of legacy data", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "opencode-legacy-spend-"));
+  const now = Date.parse("2026-12-26T12:00:00Z");
+  const spend = new OpenCodeAccountSpend(directory, { now: () => now });
+  try {
+    const legacy = new DatabaseSync(path.join(directory, "account-spend.sqlite"));
+    legacy.exec(`CREATE TABLE step_estimate (
+      credential_generation TEXT NOT NULL, step_id TEXT NOT NULL, utc_month TEXT, usd REAL,
+      PRIMARY KEY (credential_generation, step_id)
+    );
+    INSERT INTO step_estimate VALUES
+      ('active', 'prt_legacy', '2026-12', 4), ('active', 'prt_unknown', NULL, NULL), ('other', 'prt_legacy', '2026-12', 99);`);
+    legacy.close();
+    const step = (id, cost) => ({ id: `prt_${id}`, type: "step-finish", cost,
+      tokens: { input: 20, output: 13, reasoning: 3, cache: { read: 8, write: 2 } } });
+    const scope = { workspaceId: "workspace-a", streamId: "stream-a" };
+    const cycle = openCodeBillingCycle(now, 15);
+    await spend.record("active", step("before", 5), cycle.from - 1, scope);
+    await spend.record("active", step("a", 50), cycle.from, scope);
+    await spend.record("active", step("a", 50), cycle.from, scope);
+    await spend.record("active", step("b", 0), now, { workspaceId: "workspace-b", streamId: "stream-b" });
+    await spend.record("other", step("c", 30), now, scope);
+    await spend.record("active", step("next", 1), cycle.to, scope);
+    const limits = await spend.usage("active", cycle);
+    assert.deepEqual(await spend.usage("active", openCodeUsagePeriod({ range: "cycle" }, now, 15)), limits);
+    assert.deepEqual({
+      observed: limits.observed, priced: limits.priced, usd: limits.usd, tokens: limits.inputTokens,
+      legacyExcluded: limits.legacyExcluded, unassigned: limits.unassigned,
+    }, { observed: 2, priced: 1, usd: 50, tokens: 60, legacyExcluded: 1, unassigned: 1 });
+    const scoped = await spend.usage("active", { ...cycle, ...scope });
+    assert.deepEqual([scoped.observed, scoped.usd, scoped.cachedTokens, scoped.outputTokens, scoped.reasoningTokens],
+      [1, 50, 10, 16, 3]);
+    assert.equal((await spend.usage("active", { ...cycle, ...scope, workspaceId: "workspace-b" })).observed, 0);
+    assert.equal((await spend.usage("active", openCodeBillingCycle(now, 1))).usd, 59);
+  } finally { await spend.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("one native step belongs to the same month after a live event, POST reply, or exact readback", async () => {

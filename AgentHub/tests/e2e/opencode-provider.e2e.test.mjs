@@ -241,6 +241,72 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   }
 });
 
+test("native OpenCode applies a model variant and keeps Plan read-only before Work", {
+  skip: !executable || process.platform !== "win32", timeout: 60_000,
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-settings-"));
+  const directory = path.join(root, "repo");
+  await mkdir(directory);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: directory, windowsHide: true }).status, 0);
+  const wires = [];
+  const upstream = createServer((req, res) => void (async () => {
+    if (req.method === "GET" && req.url === "/api.json") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {
+          [OPEN_CODE_MODEL]: { id: OPEN_CODE_MODEL, name: "Synthetic reasoning", release_date: "2026-01-01",
+            reasoning: true, attachment: true, tool_call: true, temperature: true,
+            cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 } },
+        } },
+      }));
+      return;
+    }
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
+    wires.push({ effort: body.reasoning?.effort, tools: (body.tools ?? []).map(tool => tool.name) });
+    await textResponse(res, wires.length, "managed settings verified");
+  })().catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const server = new OpenCodeServer({
+    config: { executable, allowTools: true }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+  });
+  try {
+    await server.vault.update("openai", "synthetic-only");
+    const terminal = new Map();
+    const settings = { model: `openai/${OPEN_CODE_MODEL}`, reasoning: "high", mode: "plan" };
+    const provider = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot: directory, title: "Synthetic agent settings" }),
+      resolveModel: connection => server.modelFor(connection, settings.model, settings),
+      saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminal.set(run.turnId, result),
+    });
+    const task = await provider.createTask();
+    const connection = await server.connect();
+    const model = (await server.providers(connection)).find(row => row.id === "openai").models
+      .find(row => row.id === OPEN_CODE_MODEL);
+    assert.ok(model.reasoningVariants.includes("high"));
+    for (const [mode, variant, expectedAgent] of [["plan", "high", "plan"], ["default", "low", "build"]]) {
+      Object.assign(settings, { mode, reasoning: variant });
+      const run = createManagedTaskRun(task);
+      await provider.launchTurn(run, `Synthetic ${mode} request`);
+      assert.equal((await waitFor(() => terminal.get(run.turnId), "native settings terminal")).status, "completed");
+      const { info } = await connection.request(`/session/${task.threadId}/message/${run.turnId}`, { directory });
+      assert.equal(info.agent, expectedAgent);
+      assert.equal(info.model.variant, variant);
+      const wire = wires.at(-1);
+      assert.equal(wire.effort, variant);
+      assert.equal(wire.tools.includes("bash"), mode === "default");
+      assert.equal(wire.tools.includes("apply_patch"), mode === "default");
+    }
+    assert.equal(wires.length, 2);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
 test("a started Hub manages OpenCode API keys in Accounts and routes each selected model", {
   skip: !executable || process.platform !== "win32", timeout: 180_000,
 }, async t => {

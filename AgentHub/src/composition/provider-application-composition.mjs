@@ -588,9 +588,16 @@ export async function createProviderApplicationComposition({
     resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
       threadId, streamId, workspaceCatalogStore, preTurnInstructions,
     }),
-    resolveModel: (connection, run) => openCodeServer.modelFor(
-      connection, workspaceCatalogStore.stream(run.streamId)?.settings?.model,
-    ),
+    resolveModel: (connection, run) => {
+      const settings = workspaceCatalogStore.stream(run.streamId)?.settings;
+      return openCodeServer.modelFor(connection, settings?.model, settings);
+    },
+    resolveSpendScope: ({ threadId, streamId }) => {
+      const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId });
+      if (owner && (!streamId || owner.streamId === streamId)) {
+        return { workspaceId: owner.workspaceId, streamId: owner.streamId };
+      }
+    },
     creationTarget: () => ({ projectRoot: selectedProjectRoot(), title: selectedTaskTitle() }),
     saveState: api.saveState,
     reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),

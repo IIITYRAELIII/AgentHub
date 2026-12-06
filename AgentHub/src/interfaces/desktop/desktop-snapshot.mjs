@@ -925,10 +925,10 @@ export function createDesktopSnapshotFactory({
     const activeProvider = current.activeProvider;
     const selectedStreamId = selectedTaskSnapshot?.streamId ?? selectedIdentity.streamId;
     const openCodeSelection = activeProvider === "opencode"
-      ? workspaces.map(workspace => workspace.streams?.find(stream => stream.id === selectedStreamId)).find(Boolean)?.settings?.model
+      ? workspaces.map(workspace => workspace.streams?.find(stream => stream.id === selectedStreamId)).find(Boolean)?.settings
       : null;
-    const openCodeModel = openCodeSelection?.includes("/") ? openCodeSelection
-      : `openai/${openCodeSelection || OPEN_CODE_MODEL}`;
+    const savedOpenCodeModel = String(openCodeSelection?.model ?? "").trim();
+    const openCodeModel = savedOpenCodeModel.includes("/") ? savedOpenCodeModel : `openai/${savedOpenCodeModel || OPEN_CODE_MODEL}`;
     const claudeReasoningEfforts = current.claudeReasoningEfforts ?? current.reasoningEfforts;
     const claudeReasoningLabels = current.claudeReasoningLabels ?? current.reasoningLabels;
     const claudeLabel = current.claudeModelLabel
@@ -994,23 +994,23 @@ export function createDesktopSnapshotFactory({
         model: activeProvider === "opencode"
           ? (openCodeModel === `openai/${OPEN_CODE_MODEL}` ? OPEN_CODE_MODEL_LABEL : openCodeModel)
           : activeProvider === "codex" ? current.codexModelLabel(current.codexModel) : claudeLabel(current.claudeModel),
-        reasoning: activeProvider === "opencode" ? null : reasoningLabels[activeProvider === "codex"
+        reasoning: activeProvider === "opencode" ? openCodeSelection?.reasoning || null : reasoningLabels[activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort],
-        mode: activeProvider === "opencode" ? null : current.collaborationModeLabels[
+        mode: current.collaborationModeLabels[
           activeProvider === "codex"
             ? current.codexCollaborationMode
-            : current.claudeCollaborationMode
+            : activeProvider === "opencode" ? openCodeSelection?.mode || "default" : current.claudeCollaborationMode
         ],
       },
       settings: {
         provider: activeProvider,
-        ...(current.openCodeEnabled ? { openCodeEnabled: true } : {}),
+        ...(current.openCodeEnabled ? { openCodeEnabled: true, openCodeDefaultModel: `openai/${OPEN_CODE_MODEL}` } : {}),
         model: activeProvider === "opencode" ? openCodeModel : activeProvider === "codex" ? current.codexModel : current.claudeModel,
-        reasoning: activeProvider === "opencode" ? null : activeProvider === "codex"
+        reasoning: activeProvider === "opencode" ? openCodeSelection?.reasoning || null : activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort,
-        mode: activeProvider === "opencode" ? null : activeProvider === "codex"
+        mode: activeProvider === "opencode" ? openCodeSelection?.mode || "default" : activeProvider === "codex"
           ? current.codexCollaborationMode
           : current.claudeCollaborationMode,
         approvalMode: current.autoApprove ? "auto" : "manual",

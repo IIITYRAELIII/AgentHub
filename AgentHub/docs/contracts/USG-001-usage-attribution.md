@@ -43,15 +43,21 @@ Changing it does not change credentials, restart the provider, enforce a
 limit, or require billing permissions.
 
 The local estimate for OpenAI through OpenCode covers observed, priced model
-steps in the current UTC month for the current saved credential generation.
+steps in the selected UTC period for the current saved credential generation.
+The budget period resets at 00:00 UTC on the configured day of each month,
+clamped to the last day in shorter months. Profiles without a saved reset day
+keep the calendar-month meaning of their budget. Limits and Statistics use the
+same step records and half-open periods. Scope filters bind to the Workspace
+and Stream recorded for that exact managed turn. Older monthly observations
+are included only when their whole month is within the requested period,
+and scope and token data stay unknown where the older record lacked them.
 Reobserving an exact native step does not count it twice. Missing pricing,
 usage, account identity or step evidence does not imply zero spend. The panel
 shows the observed coverage alongside the estimate. The pinned OpenCode
 step ID supplies the time when the assistant's lifetime proves a unique
 timestamp, identically for live events and terminal reads. An undated
 observation does not enter a month and can be dated later by stronger evidence.
-This projection does not
-state a provider billing total, configured limit or credit balance. It does
+This projection does not state a provider billing total, configured limit or credit balance. It does
 not participate in Usage Sync or affect turn admission or terminal delivery.
 
 ## Identity and owner

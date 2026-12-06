@@ -34,7 +34,13 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints) {
   // Tool permissions are OpenCode's approval policy, not an OS sandbox.
   return {
     model: `openai/${OPEN_CODE_MODEL}`,
-    agent: { title: { disable: true }, summary: { disable: true } },
+    agent: {
+      title: { disable: true },
+      summary: { disable: true },
+      // OpenCode merges global permission rules after the native plan
+      // defaults. Profile overrides keep plan read-only even with allowTools.
+      plan: { permission: { edit: "deny", bash: "deny", external_directory: "deny" } },
+    },
     autoupdate: false,
     share: "disabled",
     permission: {
@@ -287,6 +293,7 @@ export class OpenCodeServer {
         return [{ id, name, available: true, saved, connected, models: connected ? Object.entries(provider.models ?? {})
           .map(([id, model]) => ({ id, name: model.name ?? id,
             acceptsImages: model.capabilities?.input?.image === true,
+            reasoningVariants: Object.keys(model.variants ?? {}),
           })) : [] }];
       });
       for (const id of missing) {
@@ -302,7 +309,7 @@ export class OpenCodeServer {
     }
   }
 
-  async modelFor(connection, value) {
+  async modelFor(connection, value, { reasoning, mode } = {}) {
     const requested = String(value ?? "").trim() || `openai/${OPEN_CODE_MODEL}`;
     const separator = requested.indexOf("/");
     const providerID = separator === -1 ? "openai" : requested.slice(0, separator);
@@ -310,7 +317,9 @@ export class OpenCodeServer {
     const provider = (await this.providers(connection)).find(item => item.id === providerID && item.connected);
     const model = provider?.models.find(item => item.id === modelID);
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
-    return { providerID, modelID, label: model.name, acceptsImages: model.acceptsImages };
+    const variant = model.reasoningVariants.includes(reasoning) ? reasoning : undefined;
+    return { providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
+      variant, agent: mode === "plan" ? "plan" : "build" };
   }
 
   async changeCredential(connection, provider, key) {
