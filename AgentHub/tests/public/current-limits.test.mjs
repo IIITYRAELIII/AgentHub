@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { openCodeBudgetBalance } from "../../src/domain/opencode-billing-cycle.mjs";
+import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const source = await readFile(
   new URL("../../assets/web-app/rate-limit-series.js", import.meta.url),
@@ -70,4 +73,148 @@ test("current limits preserve legacy series-level account metadata", () => {
   });
 
   assert.equal(result[0].point.remainingPercent, 42);
+});
+
+const now = Date.parse("2026-12-07T22:00:00Z");
+const resetsAt = now + (25 * 24 + 2) * 60 * 60 * 1000;
+const usage = { usd: 50, priced: 9, observed: 9, metered: 9, inputTokens: 140, outputTokens: 22 };
+
+function openCodeAccount(usd) {
+  return {
+    id: "openai", name: "OpenAI", saved: true,
+    monthlyBudget: { cents: 20_000, resetDay: 2 },
+    budgetCycle: { to: resetsAt, balance: openCodeBudgetBalance(20_000, usd), usage: { ...usage, usd } },
+  };
+}
+
+function codexLimits() {
+  return {
+    currentAccount: { key: "current" },
+    series: [{
+      id: "codex:secondary", name: "CODEX", window: "secondary",
+      points: [{ at: new Date(now).toISOString(), accountKey: "current", usedPercent: 10,
+        remainingPercent: 90, windowDurationMins: 10080, resetsAt: new Date(resetsAt).toISOString() }],
+    }],
+  };
+}
+
+async function openLimitsFixture(page, options) {
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  page.setDefaultTimeout(5000);
+  await page.clock.setFixedTime(now);
+  const diagnostics = await openFixture(page, { ...options, localWeb: true, fixtureSnapshot });
+  await page.route("**/api/control", async route => {
+    const { action, params } = route.request().postDataJSON();
+    let result;
+    if (action === "rate-limit-history") result = { ...codexLimits(), range: params.range };
+    else if (action === "opencode-credentials" && params.operation === "list") {
+      result = { providers: [openCodeAccount(50)] };
+    } else if (action === "opencode-credentials" && params.operation === "usage") result = { usage };
+    else return route.fallback();
+    await route.fulfill({ json: { ok: true, result } });
+  });
+  return diagnostics;
+}
+
+async function showLimits(page) {
+  await page.evaluate(({ payload, account }) => {
+    window.AgentHub.setOpenCodeAvailable(true);
+    window.AgentHub.setRateLimitHistory(payload);
+    window.AgentHub.setOpenCodeProviders([account]);
+  }, { payload: codexLimits(), account: openCodeAccount(50) });
+}
+
+async function assertCompactLabel(limit) {
+  assert.equal(await limit.locator(".current-limit-name").textContent(), "OpenCode → OpenAI");
+  assert.equal(await limit.locator(".current-limit-name").evaluate(label => {
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    const box = label.getBoundingClientRect();
+    const lines = [...range.getClientRects()];
+    return lines.length > 0 && lines.every(line => line.left >= box.left - 1
+      && line.right <= box.right + 1 && line.top >= box.top - 1 && line.bottom <= box.bottom + 1);
+  }), true, "the rendered label is fully readable");
+  assert.equal(await limit.getByText("25 д. 2 ч.", { exact: true }).isVisible(), true);
+  assert.doesNotMatch(await limit.innerText(), /[$]| USD|UTC|из 9|Ориентир Hub/u);
+}
+
+test("OpenCode uses the Codex ring in narrow settings and a bar in desktop statistics", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const screenshots = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
+  const settings = await browser.newPage({ viewport: { width: 360, height: 760 } });
+  const settingsDiagnostics = await openLimitsFixture(settings, { surface: "mobile" });
+  const settingsButton = settings.locator('[data-panel-open="settings"]:visible').first();
+  if (await settingsButton.isVisible()) await settingsButton.click();
+  else {
+    await settings.locator('[data-mobile-dialogs-tab="more"]').click();
+    await settings.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+  }
+  await showLimits(settings);
+  const limits = settings.locator('[data-current-limits="settings"]');
+  const opencode = limits.locator('[data-current-limit-provider="opencode"]');
+  const codex = limits.locator('[data-current-limit-provider="codex"]');
+  await opencode.waitFor();
+  await codex.waitFor();
+  assert.equal(await opencode.count(), 1);
+  await assertCompactLabel(opencode);
+  const ring = opencode.locator(".current-limit-ring");
+  assert.equal(await ring.innerText(), "75%");
+  const { width, height } = await ring.boundingBox();
+  const codexBox = await codex.locator(".current-limit-ring").boundingBox();
+  assert.equal(width, height);
+  assert.deepEqual([width, height], [codexBox.width, codexBox.height]);
+  assert.equal(await opencode.locator(".current-limit-bar").isVisible(), false);
+  assert.equal(await limits.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+  if (screenshots) await limits.screenshot({ path: path.join(screenshots, "settings-opencode-ring-360.png") });
+
+  const desktop = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const desktopDiagnostics = await openLimitsFixture(desktop, { surface: "desktop" });
+  await desktop.locator('[data-view-button="statistics"]').click();
+  await showLimits(desktop);
+  const stats = desktop.locator('[data-current-limits="statistics"]');
+  const openCodeBar = stats.locator('[data-current-limit-provider="opencode"]');
+  await openCodeBar.waitFor();
+  await stats.locator('[data-current-limit-provider="codex"]').waitFor();
+  await assertCompactLabel(openCodeBar);
+  assert.equal(await openCodeBar.locator(".current-limit-ring").isVisible(), false);
+  assert.equal(await openCodeBar.locator(".current-limit-value").innerText(), "75.0%");
+  const track = await openCodeBar.locator(".current-limit-bar").boundingBox();
+  const bar = await openCodeBar.locator(".current-limit-bar-fill").boundingBox();
+  assert.ok(Math.abs(bar.width / track.width - 0.75) < 0.01);
+  if (screenshots) await stats.screenshot({ path: path.join(screenshots, "statistics-opencode-bar-1280.png") });
+
+  await desktop.locator("[data-usage-source-field] .themed-select-button").click();
+  await desktop.getByRole("option", { name: "OpenCode → OpenAI", exact: true }).click();
+  const detail = desktop.locator("[data-opencode-usage-result]");
+  await detail.getByText("Оценка расхода", { exact: true }).waitFor();
+  assert.match(await detail.innerText(), /50.*[$]/u);
+  assert.match(await detail.innerText(), /9 из 9/u);
+
+  for (const [page, card, gauge] of [
+    [settings, opencode, ".current-limit-ring-value"],
+    [desktop, openCodeBar, ".current-limit-value"],
+  ]) {
+    await page.evaluate(account => window.AgentHub.setOpenCodeProviders([account]), openCodeAccount(null));
+    assert.equal(await card.locator(gauge).innerText(), "—");
+    assert.equal(await card.getByText("Расход неизвестен", { exact: true }).isVisible(), true);
+    assert.equal(await card.getByText("25 д. 2 ч.", { exact: true }).isVisible(), true);
+    assert.doesNotMatch(await card.innerText(), /%/u);
+    if (screenshots && page === settings) {
+      await limits.screenshot({ path: path.join(screenshots, "settings-opencode-unknown-360.png") });
+    }
+    await page.evaluate(account => window.AgentHub.setOpenCodeProviders([account]), openCodeAccount(220));
+    assert.match(await card.locator(gauge).innerText(), /^0(?:[.]0)?%$/u);
+  }
+  await desktop.locator('[data-view-button="server"]').click();
+  await desktop.locator("[data-opencode-account]").getByRole("button", { name: "API-провайдеры" }).click();
+  const providerDialog = desktop.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
+  await desktop.evaluate(account => window.AgentHub.setOpenCodeProviders([account]), openCodeAccount(50));
+  await providerDialog.getByRole("button", { name: "OpenAI", exact: true }).click();
+  assert.equal(await providerDialog.locator("[data-opencode-budget]").inputValue(), "200.00");
+  assert.match(await providerDialog.innerText(), /9 из 9/u);
+
+  assert.deepEqual(settingsDiagnostics, []);
+  assert.deepEqual(desktopDiagnostics, []);
 });

@@ -15733,7 +15733,8 @@ html[data-surface="mobile"] .server-config-inline-label {
   width: var(--current-limit-progress);
 }
 
-.current-limit[data-current-limit-provider="codex"] {
+.current-limit[data-current-limit-provider="codex"],
+.current-limit[data-current-limit-provider="opencode"] {
   --current-limit-accent: oklch(0.74 0.11 150);
 }
 
@@ -15761,6 +15762,7 @@ html[data-surface="mobile"] .server-config-inline-label {
 }
 
 .current-limit-reset,
+.current-limit-status,
 .current-limits-empty {
   color: var(--text-muted);
   font-size: 0.68rem;
@@ -15853,8 +15855,13 @@ html[data-surface="mobile"] .server-config-inline-label {
   width: 100%;
 }
 
-.current-limit[data-current-limit-provider="opencode"] .current-limit-copy {
-  min-width: 0;
+.current-limit[data-current-limit-provider="opencode"] .current-limit-primary {
+  height: auto;
+}
+
+.current-limit[data-current-limit-provider="opencode"] .current-limit-name {
+  overflow-wrap: anywhere;
+  text-transform: none;
   white-space: normal;
 }
 
