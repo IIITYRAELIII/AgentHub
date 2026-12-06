@@ -15,6 +15,7 @@ import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
 import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
+import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
@@ -77,6 +78,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   const requests = [];
   const textAttachment = path.join(root, createAttachmentStorageName("заметка.md"));
   const attachmentText = "Проверка точного UTF-8 вложения в OpenCode.";
+  const handoff = "Сохранённые решения предыдущего потока.";
   await writeFile(textAttachment, attachmentText, "utf8");
   const completions = new Map();
   const live = [];
@@ -127,6 +129,14 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
         held.resolve(res);
         return;
       }
+      if (id === 7) {
+        const wireInput = JSON.stringify(input.input);
+        assert.ok(wireInput.includes(handoff), "the separate handoff has been retained");
+        assert.ok(wireInput.includes("continue with the attached file"));
+        assert.equal(wireInput.split(attachmentText).length, 2);
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false);
+        return textResponse(res, id, "handoff attachment verified");
+      }
       return textResponse(res, id, "next turn verified");
     })().catch(error => {
       t.diagnostic(error.message);
@@ -163,8 +173,8 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     await assert.rejects(providers.call("opencode", "launchTurn",
       createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
     /папка сессии OpenCode не совпадает/u);
-    const start = async (input) => {
-      const run = createManagedTaskRun(task);
+    const start = async (input, target = task) => {
+      const run = createManagedTaskRun(target);
       await providers.call("opencode", "launchTurn", run, input);
       assert.ok(run.providerStart.acceptedAt);
       return run;
@@ -209,9 +219,17 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     const fourth = await start("run after stop");
     assert.equal((await completion(fourth)).answer, "next turn verified");
     assert.equal(requests.length, 6);
+    const nextTask = await providers.call("opencode", "createTask");
+    const nextInput = messageInputWithAttachments(
+      "continue with the attached file", [textAttachment], [attachmentDescriptor(textAttachment)],
+    );
+    const following = await start(prependStreamHandoff(nextInput, handoff), nextTask);
+    assert.notEqual(following.threadId, first.threadId);
+    assert.equal((await completion(following)).answer, "handoff attachment verified");
+    assert.equal(requests.length, 7);
     await server.close();
     server.resume();
-    assert.equal((await account()).monthlySpend.priced, 5);
+    assert.equal((await account()).monthlySpend.priced, 6);
     assert.equal((await account()).monthlyBudget.cents, 20_525);
     const replacement = await account({ operation: "save", provider: "openai", key: "replacement-fixture" });
     assert.equal(replacement.monthlyBudget.cents, 20_525);

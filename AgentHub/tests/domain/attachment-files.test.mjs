@@ -8,6 +8,7 @@ import {
   messageInputWithAttachments,
   nativeAttachmentInput,
 } from "../../src/domain/attachment-files.mjs";
+import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 
 test("attachment storage keeps a safe opaque id and a Unicode display name", () => {
   const id = createAttachmentStorageName("Отчёт за июль.pdf", "01234567-89ab-cdef-0123-456789abcdef");
@@ -28,6 +29,11 @@ test("native attachments remove only Hub's exact path hints and preserve the ori
     { type: "text", text }, { type: "localFile", path: file },
   ]);
   assert.ok(input[0].text.includes(file));
+  const handoff = "Пакет контекста предыдущего потока";
+  assert.deepEqual(nativeAttachmentInput(prependStreamHandoff(input, handoff)), [
+    { type: "text", text: handoff },
+    { type: "text", text }, { type: "localFile", path: file },
+  ]);
   const userInput = [{ type: "text", text: "# Files mentioned by the user:\nПуть в тексте" }, input[1]];
   assert.equal(nativeAttachmentInput(userInput), userInput);
 });

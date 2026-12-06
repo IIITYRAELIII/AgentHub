@@ -154,15 +154,15 @@ function attachmentPathPrompt(attachments, metadata) {
 }
 
 export function nativeAttachmentInput(input) {
-  const first = input[0];
-  if (first?.type !== "text" || typeof first.text !== "string"
-    || !input.some(item => item?.type === "localFile")) return input;
+  if (!input.some(item => item?.type === "localFile")) return input;
   const files = input.filter(item => ["localImage", "localFile"].includes(item?.type)).map(item => item.path);
   if (!files.every(file => typeof file === "string")) return input;
   const prefix = attachmentPathPrompt(files, files.map(attachmentDescriptor));
-  return first.text.startsWith(prefix)
-    ? [{ ...first, text: first.text.slice(prefix.length) }, ...input.slice(1)]
-    : input;
+  const index = input.findIndex(item => item?.type === "text"
+    && typeof item.text === "string" && item.text.startsWith(prefix));
+  if (index < 0) return input;
+  const request = input[index];
+  return input.with(index, { ...request, text: request.text.slice(prefix.length) });
 }
 
 export function messageInputWithAttachments(text, files, descriptors) {
