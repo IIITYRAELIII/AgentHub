@@ -288,6 +288,200 @@ class AutonomousInstallerTests(unittest.TestCase):
             with patch.object(sys,'argv',args), patch.object(installer,'independent_worker',side_effect=AssertionError('replay')):
                 installer.autonomous_main()
 
+    @unittest.skipUnless(shutil.which("node"), "Real installer owner and maintenance SQLite")
+    def test_manual_wait_worker_reconciles_lost_owner_replies(self):
+        run = subprocess.run
+        for checkpoint, loss in (("create", "before"), ("create", "after"),
+                                 ("manual-stop-complete", "before"), ("manual-stop-complete", "after"),
+                                 ("manual-stop-complete", "none")):
+            with self.subTest(checkpoint=checkpoint, loss=loss), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                root, scratch = base/"hub", base/"scratch"
+                operation_id = "same-original"
+                cache = installer.autonomous_cache(scratch, root, operation_id)
+                cache.mkdir(parents=True)
+                release = root/"releases/legacy"
+                release.mkdir(parents=True)
+                (root/"data").mkdir()
+                manifest = release/"runtime-manifest.json"
+                installer._write_record(manifest, dict(releaseId="legacy", files=[]))
+                installer._write_record(root/"current.json", dict(current="legacy"))
+                previous = dict(releaseId="legacy", manifestSha256=installer.file_hash(manifest))
+                archive = base/"package.zip"
+                archive.touch()
+                request_path = cache/"request.json"
+                request = dict(operationId=operation_id, runtimeRoot=str(root),
+                    runtimeIdentity=installer._directory_identity(root), mode="wait", archive=str(archive),
+                    sha256=installer.file_hash(archive), installerSha256=installer.file_hash(SOURCE))
+                installer._write_record(request_path, request)
+                worker = dict(pid=os.getpid(), created="worker-birth", image=sys.executable)
+                installer._write_record(cache/"wait-console.json", dict(
+                    process=dict(pid=100), requestSha256=installer.file_hash(request_path)))
+                process = dict(pid=102, releaseId="legacy", instanceId="installed-instance")
+                cohort = [dict(pid=101), dict(pid=102)]
+                calls = []
+                stopped = []
+                launches = []
+
+                def owner(args, **options):
+                    if args[1] == "-e":
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    action = args[5]
+                    calls.append(action)
+                    self.assertEqual(args[4], operation_id)
+                    if action == "previous":
+                        module = "src/infrastructure/persistence/maintenance-operation-store.mjs"
+                        target = Path(args[2])/"runtime"/module
+                        target.parent.mkdir(parents=True)
+                        target.write_text("export * from " + json.dumps((SOURCE.parents[1]/module).as_uri()),
+                                          encoding="utf-8")
+                    if action == checkpoint and loss == "before":
+                        return subprocess.CompletedProcess(args, 1, "", "owner died before CAS")
+                    if action in ("create", "manual-stop-complete", "apply-begin", "wait-failed"):
+                        reply = run(args, **options)
+                        self.assertEqual(reply.returncode, 0, reply.stderr)
+                        if action == checkpoint and loss == "after":
+                            return subprocess.CompletedProcess(args, 0, "{", "")
+                        return reply
+                    if action == "package-install":
+                        saved = installer.read_update_original(root, operation_id)
+                        self.assertEqual((saved["phase"], saved["revision"]), ("installer-applying", 3))
+                        self.assertEqual(saved["metadata"]["autonomousManualStop"]["decision"], "stopped")
+                    if action == "ready":
+                        self.assertEqual(launches, [str(root/"AgentHub.RuntimeHost.exe")])
+                    result = {
+                        "previous": previous, "package-preflight": previous,
+                        "wait-probe": dict(live=True, ready=True, process=process),
+                        "wait-wake": {}, "codex-preflight": dict(status="eligible"),
+                        "package-install": dict(installed="candidate"),
+                        "ready": dict(operationId=operation_id, phase="ready", status="succeeded"),
+                    }[action]
+                    return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
+
+                def extract(file, checksum, package, **options):
+                    package.mkdir()
+                    (package/"package-manifest.json").touch()
+                    return dict(releaseId="candidate")
+
+                def confirm(actual_root, actual_cache, actual_request, original, console, handles):
+                    self.assertEqual((actual_root, actual_cache, actual_request), (root, cache, request))
+                    self.assertEqual(installer.read_update_original(root, operation_id), original)
+                    installer._write_record(cache/"manual-stop-decision.json",
+                                            installer.manual_wait_decision(request, original, "stopped"))
+                    return wait_for_stop(root, cache, request, original, console, handles,
+                        exited=lambda handle: handle in (101, 102))
+
+                def inspect(selected, *, inspect_only):
+                    self.assertTrue(inspect_only, "Manual wait must never retire a process")
+                    self.assertEqual(selected, root)
+                    stopped.append("inspect")
+
+                popen = subprocess.Popen
+
+                def launch(args, *options, **kwargs):
+                    if args[0] == str(root/"AgentHub.RuntimeHost.exe"):
+                        launches.append(args[0])
+                        return Mock(pid=200, _handle=200)
+                    return popen(args, *options, **kwargs)
+
+                wait_for_stop = installer.wait_for_user_stop
+                with ExitStack() as mocks:
+                    for name, options in (
+                        ("extract_verified", dict(side_effect=extract)),
+                        ("verified_worker_scope", dict(return_value=worker)),
+                        ("ready_process_proof", dict(return_value=(cohort, (root, root)))),
+                        ("open_live_identity", dict(side_effect=lambda identity, _stack: identity["pid"])),
+                        ("process_exited", dict(return_value=False)),
+                        ("wait_for_user_stop", dict(side_effect=confirm)),
+                        ("stop_selected", dict(side_effect=inspect)),
+                        ("root_process_identity", dict(return_value=dict(created="new-host"))),
+                    ):
+                        mocks.enter_context(patch.object(installer, name, **options))
+                    mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
+                    mocks.enter_context(patch.object(installer.subprocess, "Popen", side_effect=launch))
+                    if loss == "before":
+                        with self.assertRaises((RuntimeError, ValueError)):
+                            installer.autonomous_worker(request_path)
+                    else:
+                        installer.autonomous_worker(request_path)
+                        self.assertEqual(installer._read_record(cache/"result.json")["phase"], "ready")
+                self.assertEqual(calls.count(checkpoint), 1)
+                self.assertNotIn("native-stop-begin", calls)
+                self.assertNotIn("force-begin", calls)
+                self.assertEqual(calls.count("apply-begin"), int(loss != "before"))
+                saved = installer.read_update_original(root, operation_id)
+                if loss != "before":
+                    self.assertEqual(stopped, ["inspect", "inspect"])
+                elif checkpoint == "create":
+                    self.assertIsNone(saved)
+                    self.assertEqual(installer.console_wait_result(root, cache, request)["state"], "unknown")
+                else:
+                    self.assertEqual((saved["status"], saved["phase"], saved["revision"]),
+                                     ("failed", "installer-wait-refused", 2))
+                    self.assertEqual(stopped, ["inspect"])
+                if loss == "before":
+                    self.assertEqual(launches, [])
+
+    def test_manual_wait_does_not_accept_a_different_checkpoint_on_readback(self):
+        request = dict(operationId="same-original")
+        binding = dict(legacyManualStop=True, storageScope=dict(requestSha256="a"*64))
+        original = dict(operationId=request["operationId"], kind="restart", streamId="agent-hub-installer",
+                        status="running", outcome=None, phase=installer.MANUAL_STOP_PHASE, revision=1,
+                        createdAt="same-creation", metadata=dict(autonomousInstaller=binding))
+        decision = installer.manual_wait_decision(request, original, "stopped")
+        saved = {**original, "revision": 2, "phase": "installer-retiring",
+                 "metadata": {"autonomousInstaller": binding, "autonomousManualStop": decision}}
+        for row in (original, {**saved, "createdAt": "other-creation"}, {**saved, "operationId": "foreign"},
+                    {**saved, "metadata": {**saved["metadata"], "autonomousManualStop": {**decision, "revision": 3}}},
+                    {**saved, "metadata": {**saved["metadata"], "autonomousInstaller": {**binding, "workerPid": 99}}}):
+            with self.subTest(row=row):
+                owner = Mock(side_effect=RuntimeError("missing acknowledgement"))
+                with self.assertRaisesRegex(RuntimeError, "could not be confirmed"):
+                    installer.manual_wait_checkpoint(owner, lambda: row, "manual-stop-complete", {"decision": decision},
+                        operation_id=request["operationId"], binding=binding, original=original)
+                owner.assert_called_once_with("manual-stop-complete", {"decision": decision})
+
+    def test_manual_wait_console_checks_worker_and_rereads_after_exit(self):
+        for scenario, liveness in (("dead-before-open", []), ("dead-before-prompt", [False, True]),
+                                   ("dead-after-input", [False, False, True]), ("orphan", [False, True]),
+                                   ("foreign-worker", [False])):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root, cache = Path(temp)/"hub", Path(temp)/"cache"
+                cache.mkdir()
+                operation_id = "same-original"
+                request = dict(operationId=operation_id, runtimeRoot=str(root))
+                installer._write_record(cache/"request.json", request)
+                worker = dict(pid=42, created="birth", image="worker.exe")
+                binding = dict(legacyManualStop=True, mode="wait", workerPid=worker["pid"],
+                    storageScope=dict(worker=worker if scenario != "foreign-worker" else {**worker, "created": "old"},
+                                      requestSha256=installer.file_hash(cache/"request.json")))
+                running = dict(operationId=operation_id, status="running", phase=installer.MANUAL_STOP_PHASE,
+                    streamId="agent-hub-installer", revision=1, createdAt="creation",
+                    metadata=dict(autonomousInstaller=binding))
+                failed = dict(**{**running, "status": "failed", "phase": "installer-wait-refused", "revision": 2},
+                              outcome="wait-refused")
+                retained = running if scenario == "orphan" else failed
+                reads = [retained] if not liveness else [running, retained]
+                out, err = io.StringIO(), io.StringIO()
+                stdin = Mock()
+                stdin.readline.return_value = "\n"
+                error = RuntimeError("exited") if not liveness else None
+                with patch.object(installer, "read_update_original", side_effect=reads) as read, \
+                        patch.object(installer, "open_live_identity", side_effect=error, return_value=77), \
+                        patch.object(installer, "process_exited", side_effect=liveness), \
+                        patch.object(sys, "stdin", stdin), redirect_stdout(out), redirect_stderr(err):
+                    installer.follow_wait_console(root, cache, request, worker)
+                result = json.loads(out.getvalue())
+                self.assertEqual(result["operationId"], operation_id)
+                self.assertEqual(read.call_args.kwargs, {"timeout": 2})
+                self.assertEqual(stdin.readline.call_count, int(scenario == "dead-after-input"))
+                self.assertEqual(bool(err.getvalue()), scenario == "dead-after-input")
+                self.assertFalse((cache/"manual-stop-decision.json").exists())
+                if scenario == "orphan":
+                    self.assertEqual((result["state"], result["phase"]), ("unknown", installer.MANUAL_STOP_PHASE))
+                else:
+                    self.assertEqual((result["status"], result["phase"]), ("failed", "installer-wait-refused"))
+
     def test_legacy_wait_requires_exact_confirmation_and_all_owned_exits(self):
         request = dict(operationId="same-original")
         original = dict(revision=3, metadata={

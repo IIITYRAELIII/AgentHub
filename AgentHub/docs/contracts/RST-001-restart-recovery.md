@@ -1034,7 +1034,10 @@ admissions and commits the same original's stopping phase in one synchronous
 idle decision. An earlier admission keeps the original waiting. Admission
 after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
-queue on protocol 2.
+queue on protocol 2. If a local branch wait loses the native retirement reply,
+the controller consults native retirement status for the same original before
+reporting the failure. A proven refusal reopens admission on the old Hub.
+An unknown result retains the wait for later reconciliation.
 
 The standalone installer also requires the authenticated predecessor to declare
 maintenance admission protocol 1. Its context-maintenance registry checks the
@@ -1056,6 +1059,11 @@ new Ready and recovery use the existing owner. Input and maintenance are still
 owned by the old runtime until its operator stops it. Cancel or confirmation
 while the old cohort is live cannot start application. A replacement writer
 cannot authorize application or become an installer recovery target.
+If the owner reply is lost on creation or manual stop confirmation, the worker
+can proceed only after verifying the exact persisted binding, phase, revision
+and, for confirmation, the same recorded decision. It does not reissue the
+checkpoint. The console checks the retained worker before requesting or writing
+a decision, and reads the journal again when that worker exits.
 Noninteractive wait requires the authenticated automatic fence. Explicit
 force is available when the user accepts interruption.
 See [ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md).

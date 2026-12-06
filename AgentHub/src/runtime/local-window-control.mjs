@@ -269,6 +269,15 @@ export class LocalWindowControl {
         const refusal = possibleLaunch && await this.confirmedLaunchRefusal(original);
         const retirementPending = original.phase === "stopping"
           && ((waiting && retirementInvoked) || await readJson(path.join(this.directory, id + ".retire")).catch(() => true));
+        if (waiting && retirementPending) {
+          // A lost native reply may precede the retirement intent. Query the
+          // same original without resuming retirement or launching a second Hub.
+          const outcome = await this.reconcileOriginal(original).catch(() => original);
+          if (settled.has(outcome.phase)) {
+            await update(outcome.phase, { error: outcome.error });
+            return { ...await this.observe().catch(() => ({ state: "unknown" })), operation: original };
+          }
+        }
         const waitRefusal = error instanceof LocalWindowWaitRefusal ? error.diagnostic : undefined;
         if (waiting && !retirementPending) await this.branchWait.settle(id, false, waitRefusal);
         await update((possibleLaunch && !refusal) || retirementPending ? "unknown" : "failed",
