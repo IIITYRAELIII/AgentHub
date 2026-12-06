@@ -718,7 +718,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await orphanRemove.waitFor();
     assert.equal(await keyInput.isVisible(), false);
     const orphan = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
-    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false, models: [] });
+    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
     await assert.rejects(control("opencode-credentials", { operation: "save", provider: "anthropic", key: anthropicKey }),
       /Укажите API-провайдера и ключ/u);
     await orphanRemove.click();
@@ -748,7 +749,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     startHub();
     await waitReady();
     const restored = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
-    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false, models: [] });
+    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
     const finalVault = await readFile(vaultPath, "utf8");
     assert.equal(JSON.parse(finalVault).keys.openai, null);
     assert.equal(JSON.parse(finalVault).keys.anthropic, null);

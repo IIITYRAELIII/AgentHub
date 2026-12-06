@@ -13226,10 +13226,17 @@ function renderOpenCodeProviderEditor() {
       style: "currency", currency: "USD", maximumFractionDigits: 6,
     }).format(spend.usd))
     : null;
-  const coverage = estimate
-    ? `Оценка Hub за ${spend.month} (UTC): ${estimate}. Учтено ${spend.priced} из ${spend.observed} наблюдавшихся запросов.`
-    : "Оценка расхода за месяц недоступна.";
-  openCodeMonthlySpend.textContent = provider?.monthlyBudgetUnavailable ? `Ориентир недоступен. ${coverage}` : coverage;
+  const spendText = [];
+  if (provider?.monthlyBudgetUnavailable) spendText.push("Ориентир недоступен.");
+  spendText.push(estimate
+    ? `Оценка Hub за ${spend.month} (UTC): ${estimate}.`
+    : "Оценка расхода за месяц недоступна.");
+  if (spend?.observed > 0) {
+    spendText.push(`Учтено ${spend.priced} из ${spend.observed} наблюдавшихся запросов за ${spend.month} (UTC).`);
+    if (!estimate) spendText.push("OpenCode не предоставил данные, достаточные для оценки этих запросов.");
+  }
+  if (spend?.unassigned > 0) spendText.push(`Запросов без подтверждённого месяца: ${spend.unassigned}.`);
+  openCodeMonthlySpend.textContent = spendText.join(" ");
   if (openCodeEditor.dataset.provider !== provider?.id || provider?.available === false) openCodeKey.value = "";
   openCodeEditor.hidden = !provider;
   openCodeEditor.dataset.provider = provider?.id ?? "";

@@ -46,7 +46,11 @@ The local estimate for OpenAI through OpenCode covers observed, priced model
 steps in the current UTC month for the current saved credential generation.
 Reobserving an exact native step does not count it twice. Missing pricing,
 usage, account identity or step evidence does not imply zero spend. The panel
-shows the observed coverage alongside the estimate. This projection does not
+shows the observed coverage alongside the estimate. The pinned OpenCode
+step ID supplies the time when the assistant's lifetime proves a unique
+timestamp, identically for live events and terminal reads. An undated
+observation does not enter a month and can be dated later by stronger evidence.
+This projection does not
 state a provider billing total, configured limit or credit balance. It does
 not participate in Usage Sync or affect turn admission or terminal delivery.
 

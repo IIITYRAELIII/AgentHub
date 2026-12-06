@@ -83,6 +83,20 @@ function isAssistantForTurn(info, threadId, turnId) {
   return info?.role === "assistant" && info.sessionID === threadId && info.parentID === turnId;
 }
 
+function nativeStepTime(part, assistantStartedAt, upperBound) {
+  // OpenCode 1.17.13 creates a step-finish PartID at the end of each model call.
+  // Its 48-bit prefix contains milliseconds * 4096 plus a counter, modulo 2^48.
+  const timestampPeriod = 2 ** 36;
+  const encoded = /^prt_([a-f0-9]{12})[0-9A-Za-z]{14}$/u.exec(part?.id ?? "")?.[1];
+  if (!encoded || !Number.isSafeInteger(assistantStartedAt) || assistantStartedAt <= 0
+    || !Number.isSafeInteger(upperBound) || upperBound < assistantStartedAt
+    || upperBound - assistantStartedAt >= timestampPeriod) return null;
+  const withinPeriod = Math.floor(Number.parseInt(encoded, 16) / 4096);
+  const inStartPeriod = assistantStartedAt - assistantStartedAt % timestampPeriod + withinPeriod;
+  const timestamp = inStartPeriod < assistantStartedAt ? inStartPeriod + timestampPeriod : inStartPeriod;
+  return timestamp <= upperBound ? timestamp : null;
+}
+
 function finishFromMessage(message, threadId, turnId) {
   const info = message?.info;
   const parts = message?.parts ?? [];
@@ -105,8 +119,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
 
-  function recordSpend(state, part, finishedAt) {
-    const write = server.spend?.record(state.spendGeneration, part, finishedAt);
+  function recordSpend(state, part, assistantStartedAt, upperBound) {
+    if (!state.spendGeneration || part?.type !== "step-finish") return;
+    const write = server.spend?.record(state.spendGeneration, part, nativeStepTime(part, assistantStartedAt, upperBound));
     write?.catch(() => warn("OpenCode observed spend could not be saved"));
   }
 
@@ -114,7 +129,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const info = message?.info;
     if (!isAssistantForTurn(info, state.run.threadId, state.turnId) || info.providerID !== "openai") return;
     for (const part of Array.isArray(message.parts) ? message.parts : []) {
-      if (part.sessionID === info.sessionID && part.messageID === info.id) recordSpend(state, part, info.time?.completed);
+      if (part.sessionID === info.sessionID && part.messageID === info.id) {
+        recordSpend(state, part, info.time?.created, info.time?.completed);
+      }
     }
   }
 
@@ -219,14 +236,14 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
       if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
       if (isAssistantForTurn(info, run.threadId, turnId) && info.providerID === "openai") {
-        state.spendAssistantIds?.add(info.id);
+        state.spendAssistantStarts?.set(info.id, info.time?.created);
       }
       return;
     }
     const part = props?.part ?? props;
     if (part?.sessionID !== run.threadId || !assistantIds.has(part.messageID)) return;
-    if (event.type === "message.part.updated" && state.spendAssistantIds?.has(part.messageID)) {
-      recordSpend(state, part, props.time);
+    if (event.type === "message.part.updated" && state.spendAssistantStarts?.has(part.messageID)) {
+      recordSpend(state, part, state.spendAssistantStarts.get(part.messageID), props.time);
     }
     if (!state.accepted) state.accept();
     markProviderFirstEvent(run, { turnId, method: event.type });
@@ -300,7 +317,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const spendGeneration = model.providerID === "openai" ? connection.credentialGenerations?.get(model.providerID) : null;
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
-      spendGeneration, spendAssistantIds: spendGeneration ? new Set() : null,
+      spendGeneration, spendAssistantStarts: spendGeneration ? new Map() : null,
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;

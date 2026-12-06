@@ -33,7 +33,7 @@ export class OpenCodeAccountSpend {
         CREATE TABLE IF NOT EXISTS step_estimate (
           credential_generation TEXT NOT NULL,
           step_id TEXT NOT NULL,
-          utc_month TEXT NOT NULL,
+          utc_month TEXT,
           usd REAL,
           PRIMARY KEY (credential_generation, step_id)
         );
@@ -50,13 +50,16 @@ export class OpenCodeAccountSpend {
   record(generation, part, finishedAt) {
     if (!generation || part?.type !== "step-finish" || !/^prt_[\w-]{1,120}$/u.test(part.id ?? "")) return;
     const usd = stepCost(part);
-    const month = utcMonth(Number.isSafeInteger(finishedAt) && finishedAt > 0 && finishedAt <= 8_640_000_000_000_000
-      ? finishedAt : this.now());
+    const month = Number.isSafeInteger(finishedAt) && finishedAt > 0 && finishedAt <= 8_640_000_000_000_000
+      ? utcMonth(finishedAt) : null;
     return this.#queue.run(async () => {
       const database = await this.#open();
       database.prepare(`
-        INSERT OR IGNORE INTO step_estimate (credential_generation, step_id, utc_month, usd)
+        INSERT INTO step_estimate (credential_generation, step_id, utc_month, usd)
         VALUES (?, ?, ?, ?)
+        ON CONFLICT(credential_generation, step_id) DO UPDATE
+          SET utc_month = excluded.utc_month, usd = excluded.usd
+        WHERE step_estimate.utc_month IS NULL AND excluded.utc_month IS NOT NULL
       `).run(generation, part.id, month, usd);
     }, { yieldBeforeExecute: true });
   }
@@ -69,7 +72,11 @@ export class OpenCodeAccountSpend {
         SELECT COUNT(*) AS observed, COUNT(usd) AS priced, SUM(usd) AS usd
         FROM step_estimate WHERE credential_generation = ? AND utc_month = ?
       `);
-      return { month, source: "opencode-observed", ...summary.get(generation, month) };
+      const { count: unassigned } = database.prepare(`
+        SELECT COUNT(*) AS count FROM step_estimate
+        WHERE credential_generation = ? AND utc_month IS NULL
+      `).get(generation);
+      return { month, source: "opencode-observed", ...summary.get(generation, month), unassigned };
     }, { yieldBeforeExecute: true });
   }
 
