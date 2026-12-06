@@ -9,7 +9,9 @@ import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnReque
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
 import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
-import { DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf } from "./opencode-document-input.mjs";
+import {
+  DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf, validateNativeOpenCodePdf,
+} from "./opencode-document-input.mjs";
 
 function turnIdFor(run, newest) {
   // OpenCode sorts message IDs. The prefix is time-ordered and the suffix
@@ -76,13 +78,18 @@ async function messageParts(input) {
   return parts;
 }
 
-async function convertOpenCodePdfParts(parts) {
+async function prepareOpenCodePdfParts(parts, native) {
   const converted = [];
   for (const part of parts) {
     if (part.type !== "file" || part.mime !== PDF_MIME) converted.push(part);
     else {
       const bytes = Buffer.from(part.url.slice(PDF_DATA_PREFIX.length), "base64");
-      converted.push(filePart(await openCodePdfText(bytes), "text/plain", part.filename));
+      if (native) {
+        await validateNativeOpenCodePdf(bytes);
+        converted.push(part);
+      } else {
+        converted.push(filePart(await openCodePdfText(bytes), "text/plain", part.filename));
+      }
     }
   }
   return converted;
@@ -336,6 +343,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     try {
       const originalParts = await messageParts(input);
       const hasPdf = originalParts.some(part => part.type === "file" && part.mime === PDF_MIME);
+      let nativeParts;
       let textParts;
       route = endpoint(run.threadId);
       if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
@@ -351,9 +359,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         try {
           model = await resolveModel(prepared.connection, run);
           if (!server.ownsConnection(prepared.connection)) continue;
-          parts = hasPdf && model.acceptsPdf !== true
-            ? (textParts ??= await convertOpenCodePdfParts(originalParts))
-            : originalParts;
+          if (!hasPdf) parts = originalParts;
+          else if (model.acceptsPdf === true) parts = nativeParts ??= await prepareOpenCodePdfParts(originalParts, true);
+          else parts = textParts ??= await prepareOpenCodePdfParts(originalParts, false);
         } catch (error) {
           if (server.ownsConnection(prepared.connection)) throw error;
           continue;

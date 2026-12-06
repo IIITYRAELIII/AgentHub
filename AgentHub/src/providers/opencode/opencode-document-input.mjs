@@ -24,6 +24,8 @@ const sizeError = format => attachmentError("ERR_OPENCODE_DOCUMENT_SIZE",
 
 export function requireOpenCodePdf(bytes) {
   if (!bytes?.subarray(0, 1024).includes("%PDF-")) throw readError("PDF");
+  const eof = bytes.lastIndexOf("%%EOF");
+  if (eof < 0 || !/^[\x00\t\n\f\r ]*$/u.test(bytes.toString("latin1", eof + 5))) throw readError("PDF");
 }
 
 function boundedText(value, format) {
@@ -120,19 +122,37 @@ export async function openCodeArchiveText(bytes, mime) {
   }
 }
 
-export async function openCodePdfText(bytes) {
-  let document;
+async function readPdf(bytes, readDocument) {
+  let loadingTask;
   try {
-    const { extractText, getDocumentProxy } = await import("unpdf");
-    document = await getDocumentProxy(new Uint8Array(bytes), { isEvalSupported: false, stopAtErrors: true });
-    const { text } = await extractText(document, { mergePages: true });
-    if (!text.trim()) throw attachmentError("ERR_OPENCODE_PDF_NO_TEXT",
-      "В PDF нет текстового слоя. Для скана выбери модель OpenCode с поддержкой PDF.");
-    return Buffer.from(boundedText(text, "PDF"));
+    requireOpenCodePdf(bytes);
+    const { getResolvedPDFJS } = await import("unpdf");
+    const { getDocument } = await getResolvedPDFJS();
+    loadingTask = getDocument({ data: new Uint8Array(bytes), stopAtErrors: true, isEvalSupported: false,
+      useSystemFonts: true, verbosity: 0 });
+    const document = await loadingTask.promise;
+    if (!document.numPages) throw readError("PDF");
+    return await readDocument(document);
   } catch (error) {
     if (error.code === "ERR_OPENCODE_PDF_NO_TEXT" || error.code?.startsWith("ERR_OPENCODE_DOCUMENT_")) throw error;
     throw readError("PDF");
   } finally {
-    await document?.loadingTask.destroy();
+    await loadingTask?.destroy();
   }
+}
+
+export async function validateNativeOpenCodePdf(bytes) {
+  await readPdf(bytes, async document => {
+    for (let page = 1; page <= document.numPages; page++) await document.getPage(page);
+  });
+}
+
+export function openCodePdfText(bytes) {
+  return readPdf(bytes, async document => {
+    const { extractText } = await import("unpdf");
+    const { text } = await extractText(document, { mergePages: true });
+    if (!text.trim()) throw attachmentError("ERR_OPENCODE_PDF_NO_TEXT",
+      "В PDF нет текстового слоя. Для скана выбери модель OpenCode с поддержкой PDF.");
+    return Buffer.from(boundedText(text, "PDF"));
+  });
 }

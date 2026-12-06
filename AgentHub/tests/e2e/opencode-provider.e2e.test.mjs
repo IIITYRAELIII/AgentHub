@@ -438,6 +438,10 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
         assert.ok(pdf, "the native PDF-capable model receives an actual PDF file");
         const bytes = Buffer.from(pdf.file_data.replace(/^data:application\/pdf;base64,/u, ""), "base64");
         assert.deepEqual(bytes, pdfFixture());
+        const scan = parts.find(part => part.type === "input_file" && part.filename === "скан.pdf");
+        assert.ok(scan, "the native PDF-capable model receives an image-only PDF");
+        assert.deepEqual(Buffer.from(scan.file_data.replace(/^data:application\/pdf;base64,/u, ""), "base64"),
+          pdfFixture({ scanned: true }));
         const { extractText } = await import("unpdf");
         const { text } = await extractText(new Uint8Array(bytes), { mergePages: true });
         assert.equal(text, pdfControl);
@@ -809,13 +813,15 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     const ignoredFile = path.join(attachmentRoot, "retained-fixture.zip");
     const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
     const pdf = path.join(attachmentRoot, createAttachmentStorageName("отчёт.pdf"));
+    const scan = path.join(attachmentRoot, createAttachmentStorageName("скан.pdf"));
     const docx = path.join(attachmentRoot, createAttachmentStorageName("документ.docx"));
     const zip = path.join(attachmentRoot, createAttachmentStorageName("архив.zip"));
     const text = path.join(attachmentRoot, createAttachmentStorageName("заметка.md"));
-    attachedPaths = [image, pdf, docx, zip, text];
+    attachedPaths = [image, pdf, docx, zip, text, scan];
     await writeFile(ignoredFile, "this attachment must remain available");
     await writeFile(image, Buffer.from(imageBase64, "base64"));
     await writeFile(pdf, pdfFixture());
+    await writeFile(scan, pdfFixture({ scanned: true }));
     await writeFile(docx, docxFixture());
     await writeFile(zip, zipFixture([["nested/папка.txt", zipControl]]));
     await writeFile(text, textControl);

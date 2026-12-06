@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { pdfFixture } from "../../fixtures/document-fixtures.mjs";
 import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
 
 const run = (id, threadId) => ({
@@ -30,6 +34,43 @@ function providerFor(server, overrides = {}) {
     ...overrides,
   });
 }
+
+test("native PDF preflight refuses a damaged object graph and sends a valid scan byte for byte", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "opencode-pdf-preflight-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const broken = path.join(root, "broken.pdf");
+  const scan = path.join(root, "scan.pdf");
+  const bytes = pdfFixture({ scanned: true });
+  await writeFile(broken, "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 999 0 R >>\nendobj\n%%EOF\n");
+  await writeFile(scan, bytes);
+  const posts = [];
+  const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+    if (isSessionRead(route)) return sessionInfo(route);
+    if (route.endsWith("?limit=1")) return [];
+    if (route === "/global/event") return emptyFeed();
+    assert.equal(method, "POST");
+    posts.push(body);
+    return Response.json(assistant(route.split("/")[2], body.messageID, "read"));
+  } };
+  let acceptsPdf = false;
+  const provider = providerFor({ connect: () => connection, ownsConnection: value => value === connection }, {
+    resolveModel: async () => ({ providerID: "openai", modelID: "fixture", label: "Fixture", acceptsPdf }),
+  });
+  for (const native of [false, true]) {
+    acceptsPdf = native;
+    await assert.rejects(provider.launchTurn(run("broken", "ses_broken"), [{ type: "localFile", path: broken }]),
+      { code: "ERR_OPENCODE_DOCUMENT_READ", deliveryOutcome: "not-sent" });
+    assert.equal(posts.length, 0);
+  }
+  await provider.launchTurn(run("native", "ses_scan"), [{ type: "localFile", path: scan }]);
+  assert.deepEqual(posts[0].parts, [{
+    type: "file", mime: "application/pdf", filename: "scan.pdf", url: "data:application/pdf;base64," + bytes.toString("base64"),
+  }]);
+  acceptsPdf = false;
+  await assert.rejects(provider.launchTurn(run("fallback", "ses_fallback"), [{ type: "localFile", path: scan }]),
+    { code: "ERR_OPENCODE_PDF_NO_TEXT", deliveryOutcome: "not-sent" });
+  assert.equal(posts.length, 1);
+});
 
 test("recovery repeats a concurrent preflight on the new server before reserving the POST", { timeout: 5_000 }, async t => {
   const firstThread = "ses_followup";

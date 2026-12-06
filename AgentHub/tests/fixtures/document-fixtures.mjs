@@ -51,14 +51,19 @@ export function zipFixture(parts) {
   return Buffer.concat([...payloads, directory, end]);
 }
 
-export function pdfFixture() {
-  const text = "BT /F1 20 Tf 50 125 Td (PDF document in Hub) Tj ET\n";
+export function pdfFixture({ scanned = false } = {}) {
+  const contents = scanned ? "q 300 0 0 150 0 0 cm /Im0 Do Q\n"
+    : "BT /F1 20 Tf 50 125 Td (PDF document in Hub) Tj ET\n";
+  const resources = scanned ? "<< /XObject << /Im0 5 0 R >> >>" : "<< /Font << /F1 5 0 R >> >>";
+  const pageResource = scanned
+    ? "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 8 >>\nstream\nFF0000>\nendstream"
+    : "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 180] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-    `<< /Length ${text.length} >>\nstream\n${text}endstream`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 180] /Resources ${resources} /Contents 4 0 R >>`,
+    `<< /Length ${contents.length} >>\nstream\n${contents}endstream`,
+    pageResource,
   ];
   let pdf = "%PDF-1.4\n";
   const offsets = [];
