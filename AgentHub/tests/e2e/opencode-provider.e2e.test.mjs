@@ -124,7 +124,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       }
       if (id === 5) {
         startResponse(res, id);
-        held.resolve();
+        held.resolve(res);
         return;
       }
       return textResponse(res, id, "next turn verified");
@@ -198,11 +198,14 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     assert.notEqual(second.turnId, first.turnId);
     assert.equal((await completion(second)).answer, "same session verified");
     const third = await start("hold this turn");
-    await held.promise;
+    const heldResponse = await held.promise;
     assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "205,25" })).monthlyBudget,
       { source: "manual", cents: 20_525 });
     assert.equal((await providers.call("opencode", "cancelRun", third)).stopRequested, true);
     assert.equal((await completion(third)).status, "aborted");
+    // The cancellation assertion precedes releasing the synthetic upstream.
+    // It must not hold an open model socket for the independent following turn.
+    heldResponse.end();
     const fourth = await start("run after stop");
     assert.equal((await completion(fourth)).answer, "next turn verified");
     assert.equal(requests.length, 6);
