@@ -1,5 +1,12 @@
 export const CONTEXT_MAINTENANCE_ACTIVE_ERROR_CODE = "ERR_CONTEXT_MAINTENANCE_ACTIVE";
 export const RUNTIME_RESTART_PENDING_ERROR_CODE = "ERR_RUNTIME_RESTART_PENDING";
+export const PROVIDER_STEER_UNSUPPORTED_ERROR_CODE = "ERR_PROVIDER_STEER_UNSUPPORTED";
+export const PROVIDER_STEER_UNSUPPORTED_MESSAGE = "Выбранный провайдер не поддерживает уточнения в текущем ходе.";
+
+export function providerSteerUnsupported(error) {
+  return error?.code === PROVIDER_STEER_UNSUPPORTED_ERROR_CODE
+    && error.deliveryOutcome !== "unknown" && error.uncertain !== true;
+}
 
 export function streamMessageDelivery(item) {
   return Boolean(String(item?.streamId ?? "").trim()) && (item?.conflictKind === "message-steer"

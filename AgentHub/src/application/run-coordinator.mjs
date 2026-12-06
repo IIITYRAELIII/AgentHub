@@ -9,6 +9,8 @@ import {
 } from "../domain/interstream-message.mjs";
 import {
   contextMaintenanceActiveError,
+  providerSteerUnsupported,
+  PROVIDER_STEER_UNSUPPORTED_MESSAGE,
   runtimeRestartPendingError,
   streamMessageDelivery,
 } from "../domain/deferred-input.mjs";
@@ -501,6 +503,8 @@ export class RunCoordinator {
         ? "Сообщение принято Hub и сохранено в очереди; ход провайдера ещё не запущен."
         : reason === "steer-unavailable"
         ? "Текущий ход уже нельзя изменить; сообщение сохранено в очереди."
+        : reason === "provider-steer-unsupported"
+        ? `${PROVIDER_STEER_UNSUPPORTED_MESSAGE} Сообщение сохранено в очереди.`
         : reason === "final-answer-active"
         ? "Финальный ответ уже формируется; сообщение сохранено в очереди для следующего хода."
         : reason === "context-maintenance"
@@ -552,7 +556,7 @@ export class RunCoordinator {
       ...(clientProjectionIntent ? { clientProjectionIntent } : {}),
       message: deferred.duplicate === true
         ? "Уточнение уже принято Hub и не было отправлено повторно."
-        : existingRun ? "Уточнение принято Hub и будет добавлено в текущий ход."
+        : existingRun ? "Уточнение сохранено Hub. Доставка в текущий ход ещё не подтверждена."
           : "Сообщение принято Hub и сохранено в обычной очереди потока.",
     };
   }
@@ -809,7 +813,8 @@ export class RunCoordinator {
         try {
           return await this.steerUnlocked({ input, target, clientUserMessageId });
         } catch (error) {
-          if (!activeTurnNotSteerable(error)) throw error;
+          const unsupported = providerSteerUnsupported(error);
+          if (!unsupported && !activeTurnNotSteerable(error)) throw error;
           return this.queue(input, attachments, {
             target,
             executionOwner: existingRun?.executionOwner
@@ -817,7 +822,7 @@ export class RunCoordinator {
               ?? TASK_EXECUTION_OWNERS.EXTERNAL,
             clientUserMessageId,
             clientProjectionIntent,
-            reason: "steer-unavailable",
+            reason: unsupported ? "provider-steer-unsupported" : "steer-unavailable",
           });
         }
       }

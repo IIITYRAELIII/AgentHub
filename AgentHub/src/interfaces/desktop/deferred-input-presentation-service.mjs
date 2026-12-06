@@ -1,5 +1,5 @@
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
-import { deferredInputText } from "../../domain/deferred-input.mjs";
+import { deferredInputText, PROVIDER_STEER_UNSUPPORTED_MESSAGE } from "../../domain/deferred-input.mjs";
 import { providerTurnAcceptance } from "../../domain/task-runs.mjs";
 
 export function deferredInputAttachments(item, describeAttachments) {
@@ -89,17 +89,20 @@ export class DeferredInputPresentationService {
       });
     }
     const queued = ["queued", "dispatching", "retrying", "reconciling"].includes(state);
+    const unsupportedSteer = state === "queued" && item.steerUnsupportedProvider
+      && item.steerUnsupportedProvider === (item.deliveryTarget?.provider ?? item.provider);
     return this.receipts.updateResult(identity, {
       ...base,
       deferred: true,
       queued,
       dispatching: ["dispatching", "reconciling"].includes(state),
-      reason: state === "pending"
+      ...(unsupportedSteer ? { steerPending: false } : {}),
+      reason: unsupportedSteer ? "provider-steer-unsupported" : state === "pending"
         ? "launch-failed"
         : state === "reconciling"
           ? "provider-start-unconfirmed"
           : item.conflictKind ?? "task-running",
-      message: state === "dispatching"
+      message: unsupportedSteer ? `${PROVIDER_STEER_UNSUPPORTED_MESSAGE} Сообщение сохранено в очереди потока.` : state === "dispatching"
         ? "Сообщение отправляется в поток."
         : state === "reconciling"
           ? "Сообщение принято Hub; уточняется точный запуск Codex без повторной отправки."

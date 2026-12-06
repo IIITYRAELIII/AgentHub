@@ -10,15 +10,18 @@ import path from "node:path";
 import { TaskRunRegistry, markProviderTurnAccepted, createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 import { DeferredInputService } from "../../src/application/deferred-input-service.mjs";
+import { DeferredInputController } from "../../src/application/deferred-input-controller.mjs";
 import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
 import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
 import { DeferredInputPresentationService } from "../../src/interfaces/desktop/deferred-input-presentation-service.mjs";
+import { deferredPendingInputSnapshot } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { createDesktopMessageController } from "../../src/interfaces/desktop/desktop-message-controller.mjs";
 import { createRunAdmissionComposition } from "../../src/composition/run-admission-composition.mjs";
 import { createDesktopRunRouterWiring } from "../../src/composition/desktop-run-router-wiring-composition.mjs";
 import { interstreamAuditContentHash, interstreamMessageDetails } from "../../src/domain/interstream-message.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
+import { unsupportedProviderSteer } from "../../src/providers/provider-turn-services.mjs";
 
 const noop = async () => {};
 const gate = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
@@ -123,7 +126,7 @@ test("browser send intent crosses Desktop intake and resolves the current Stream
   } finally { await browser.close(); }
 });
 
-async function fixture(t, { desktopWiring = false } = {}) {
+async function fixture(t, { desktopWiring = false, provider = "codex" } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-stream-routing-"));
   let store = new RuntimeStateStore({ dataDir: directory });
   let controller;
@@ -136,7 +139,7 @@ async function fixture(t, { desktopWiring = false } = {}) {
   await store.load();
   const deferred = new DeferredInputStore(), receipts = new MessageReceiptRegistry();
   const taskRuns = new TaskRunRegistry();
-  const target = { provider: "codex", streamId: "stream", threadId: "thread-A", projectRoot: directory,
+  const target = { provider, streamId: "stream", threadId: "thread-A", projectRoot: directory,
     taskTitle: "Fixture", clientSource: "desktop-control", telegramDeliveryRequested: false };
   const state = { threadId: target.threadId, barrier: false, readback: null, provider: null };
   const effects = [], traces = [], timers = new Map(); let nextTimer = 0;
@@ -211,7 +214,7 @@ async function fixture(t, { desktopWiring = false } = {}) {
       deferredInputPresentation: presentation, stageLaunchAdmission: () => null, abortLaunchAdmission: () => {},
       workspaceCatalogStore: { stream: (id) => id === target.streamId ? { id } : null,
         mcpOperation: () => state.legacyOperation,
-        activeThread: (id) => ({ streamId: id, provider: "codex", threadId: state.threadId, projectRoot: directory }) },
+        activeThread: (id) => ({ streamId: id, provider, threadId: state.threadId, projectRoot: directory }) },
     }).deferredInputController;
     c.setTimeoutImpl = (callback) => { timers.set(++nextTimer, callback); return nextTimer; };
     c.clearTimeoutImpl = (id) => timers.delete(id);
@@ -351,6 +354,83 @@ test("a rejected still-active turn waits without repeated RPC, then idle launche
   assert.equal(attempts, 1); assert.equal(f.effects.length, 0); assert.equal(f.deferred.pending.size, 0);
   f.taskRuns.remove(a); await f.process(item);
   assert.equal(f.effects.length, 1); assert.equal(f.effects[0].operation, "start");
+});
+
+for (const mcp of [false, true]) test(`unsupported provider steer keeps one original for idle delivery (MCP=${mcp})`, async t => {
+  const f = await fixture(t, { provider: "opencode" });
+  const first = f.active();
+  const file = path.join(f.directory, "retained-attachment.bin");
+  await writeFile(file, Buffer.from([8, 3, 5]));
+  let attempts = 0;
+  f.state.provider = () => { attempts++; return unsupportedProviderSteer(); };
+  const { item, id } = await f.submit({ mcp, attachments: [file] });
+  assert.equal(f.receipts.get({ clientUserMessageId: id }).result.providerAccepted, false);
+  await f.process(item);
+  const queued = f.receipts.get({ clientUserMessageId: id }).result;
+  assert.equal(queued.providerAccepted, false);
+  assert.equal(queued.queued, true);
+  assert.equal(queued.steerPending, false);
+  assert.equal(queued.reason, "provider-steer-unsupported");
+  assert.equal(f.command(id).state, "queued");
+  assert.equal(item.dispatchingAt, undefined);
+  assert.equal(f.effects.length, 0);
+
+  f.taskRuns.remove(first);
+  const second = f.active("B");
+  await f.reopen();
+  const restored = f.deferred.get(item.id);
+  assert.deepEqual(restored.input, item.input);
+  assert.deepEqual(restored.temporaryFiles, [file]);
+  await f.process(restored);
+  assert.equal(attempts, 1, "another turn of the same provider cannot offer the missing capability");
+  assert.equal(f.effects.length, 0);
+  f.taskRuns.remove(second);
+  await f.process(restored);
+  await f.process(restored);
+  assert.equal(f.effects.length, 1);
+  assert.equal(f.effects[0].operation, "start");
+  assert.equal(f.effects[0].id, id);
+  assert.deepEqual(f.effects[0].input, item.input);
+  await f.submit({ mcp, attachments: [file] });
+  assert.equal(f.effects.length, 1);
+});
+
+test("Desktop can queue an exact legacy steer after definite unsupported, but not after unknown", async t => {
+  for (const unknown of [false, true]) {
+    const item = {
+      id: "legacy-item", clientUserMessageId: "legacy-original", provider: "opencode",
+      threadId: "legacy-thread", conflictKind: "message-steer",
+      steerTargetRunId: "legacy-run", steerTargetTurnId: "legacy-turn", input: "Уточнение",
+    };
+    const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+    let attempts = 0, starts = 0;
+    const controller = new DeferredInputController({
+      pendingInputs, queuedInputs,
+      occupancy: async () => ({ occupied: true, run: { id: "legacy-run", turnId: "legacy-turn" } }),
+      isBlocked: async () => true, persist: noop, updateMessage: noop, pendingKeyboard: () => [], notifyReturned: noop,
+      steer: async () => {
+        attempts++;
+        if (unknown) throw Object.assign(new Error("reply lost"), {
+          code: "ERR_PROVIDER_STEER_UNSUPPORTED", deliveryOutcome: "unknown",
+        });
+        unsupportedProviderSteer();
+      },
+      start: async () => { starts++; },
+    });
+    t.after(() => controller.stop());
+    await controller.process(item.id);
+    if (unknown) {
+      item.providerReconciliationStartedAt = new Date(Date.now() - 600_000).toISOString();
+      await controller.process(item.id);
+    }
+    assert.equal(pendingInputs.get(item.id), item);
+    const snapshot = deferredPendingInputSnapshot(item, { inputPreview: String }, {});
+    assert.equal(snapshot.clientUserMessageId, item.clientUserMessageId);
+    assert.equal(snapshot.queueAfterTurnAvailable, unknown ? undefined : true);
+    assert.equal(item.lastErrorCode, unknown ? "ERR_PROVIDER_STEER_UNCONFIRMED" : "ERR_PROVIDER_STEER_UNSUPPORTED");
+    assert.equal(attempts, 1);
+    assert.equal(starts, 0);
+  }
 });
 
 test("lost ACK pins original attempt across restart and rotation; exact readback retires without resend", async (t) => {

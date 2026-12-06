@@ -126,7 +126,7 @@ test("Codex turn service steers one exact active turn", async () => {
   });
   assert.deepEqual(await service.steer({ run: {}, target: { threadId: "thread-1" }, input: "More" }), { turnId: "turn-1" });
   assert.equal(calls.at(-1).method, "turn/steer");
-  assert.throws(() => unsupportedProviderSteer(), /недоступна/u);
+  assert.throws(() => unsupportedProviderSteer(), { code: "ERR_PROVIDER_STEER_UNSUPPORTED", deliveryOutcome: "rejected" });
 });
 
 test("Codex turn service refreshes a rejected registered turn before steering", async () => {
