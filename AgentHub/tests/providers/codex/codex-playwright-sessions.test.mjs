@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,7 +16,7 @@ const ok = text => ({ content: [{ type: "text", text }] });
 const fail = text => ({ ...ok(text), isError: true });
 
 async function fixture(t, { open = ["chrome"], configured = null, openStore = async () => true,
-  probe = () => ok("tabs"), action = () => ok("page") } = {}) {
+  probe = () => ok("tabs"), action = () => ok("page"), readChromeProfile, approval = {} } = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-playwright-"));
   const clients = [];
   const sessions = new CodexPlaywrightSessions({
@@ -24,9 +24,11 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
     listOpenChannels: () => open,
     readDefaultChannel: () => configured,
     openStore,
+    readChromeProfile,
+    ...approval,
     startClient: async (args, _signal, options) => {
       const client = {
-        args, cwd: options?.cwd, requests: [], closed: 0,
+        args, cwd: options?.cwd, environment: options?.environment, requests: [], closed: 0,
         async listTools() {
           return { tools: [{ name: "browser_tabs" }, { name: "browser_navigate" }, { name: "browser_run_code_unsafe" }] };
         },
@@ -54,8 +56,178 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
     }
     throw new Error("Browser did not reach " + expected);
   };
-  return { sessions, clients, state };
+  return { sessions, clients, state, dataDir };
 }
+
+test("guided Chrome approval asks for a copy and keeps the token out of every tool result", async t => {
+  const token = "A".repeat(43);
+  const launches = [];
+  let reads = 0;
+  let clipboard = null;
+  let stored = null;
+  const { sessions, clients, state } = await fixture(t, {
+    open: ["chrome", "msedge"],
+    readChromeProfile: async () => stored,
+    approval: {
+      platform: "win32",
+      openTokenPage: async (browser, url, _signal, directory) => {
+        launches.push({ browser, url, directory });
+        return false;
+      },
+      readClipboardToken: async () => {
+        reads++;
+        return clipboard;
+      },
+      writeChromeProfile: async settings => { stored = settings; },
+      clearChromeProfile: async () => { stored = null; },
+    },
+  });
+  const save = { action: "save_copied_token", confirmed: true };
+  const revoke = { action: "revoke_token", confirmed: true };
+  await assert.rejects(sessions.manage(a, save), /open the Playwright token page/i);
+  await assert.rejects(sessions.manage(a, { action: "open_token_page", profile_directory: "../Profile 4" }),
+    /profile directory must be a directory name/i);
+  const setup = await sessions.manage(a, { action: "open_token_page", profile_directory: "Profile 4" });
+  assert.equal(setup.state, "awaiting_token_copy");
+  assert.equal(setup.launchRequested, false);
+  assert.equal(setup.url, "chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html");
+  assert.deepEqual(launches, [{ browser: "chrome", url: setup.url, directory: "Profile 4" }]);
+  await assert.rejects(sessions.manage(a, { action: save.action }), /confirm/i);
+  await assert.rejects(sessions.manage(b, save), /open the Playwright token page/i);
+  assert.equal(reads, 0);
+  await assert.rejects(sessions.manage(a, save), /Copy to clipboard/u);
+  assert.equal(stored, null);
+  clipboard = token;
+  const saved = await sessions.manage(a, save);
+  assert.deepEqual(saved, { state: "token_saved", browser: "chrome", profileDirectory: "Profile 4" });
+  await assert.rejects(sessions.manage(a, save), /open the Playwright token page/i);
+  assert.equal(reads, 2);
+
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  await sessions.manage(b, { action: "connect", browser: "msedge" });
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.equal((await state(b, "ready")).route, "extension");
+  const chrome = clients.find(client => client.args.includes("--browser=chrome"));
+  const edge = clients.find(client => client.args.includes("--browser=msedge"));
+  assert.equal(clients.filter(client => client.args.includes("--browser=chrome")).length, 1);
+  assert.ok(chrome.args.includes("--profile-dir-name=Profile 4"));
+  assert.equal(chrome.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
+  assert.equal(edge.environment, undefined);
+  await assert.rejects(sessions.manage(a, { action: revoke.action }), /confirm/i);
+  assert.equal((await sessions.manage(a, revoke)).state, "token_revoked");
+  assert.equal(stored, null);
+  assert.equal(chrome.closed, 1);
+  assert.equal(edge.closed, 0);
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await state(a, "ready")).approval, undefined);
+});
+
+test("a later Copy from another Chrome profile cannot replace the saved approval", async t => {
+  const token2 = "C".repeat(43);
+  const token3 = "D".repeat(43);
+  const original = { directory: "Profile 2", token: token2 };
+  let stored = original;
+  const writes = [];
+  let clipboard = token2;
+  const readStarted = Promise.withResolvers();
+  const completeFirstRead = Promise.withResolvers();
+  let firstRead = true;
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => stored,
+    probe: client => {
+      const directory = client.args.includes("--profile-dir-name=Profile 2") ? "Profile 2" : "Profile 3";
+      const candidate = client.environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+      return candidate === (directory === "Profile 2" ? token2 : token3)
+        ? ok("agent tab")
+        : fail("Invalid token " + candidate);
+    },
+    approval: {
+      platform: "win32",
+      openTokenPage: async () => true,
+      readClipboardToken: async () => {
+        if (firstRead) {
+          firstRead = false;
+          readStarted.resolve();
+          await completeFirstRead.promise;
+        }
+        return clipboard;
+      },
+      writeChromeProfile: async settings => {
+        stored = settings;
+        writes.push(settings);
+      },
+    },
+  });
+  const save = { action: "save_copied_token", confirmed: true };
+  await sessions.manage(a, { action: "open_token_page", profile_directory: "Profile 2" });
+  await sessions.manage(b, { action: "open_token_page", profile_directory: "Profile 3" });
+
+  const attempted = sessions.manage(a, save);
+  await readStarted.promise;
+  clipboard = token3;
+  completeFirstRead.resolve();
+  await assert.rejects(attempted, error => /did not verify the copied token in the selected profile/u.test(error.message)
+    && !error.message.includes(token3));
+  assert.equal(stored, original);
+  assert.deepEqual(writes, []);
+  assert.equal(clients[0].closed, 1);
+  assert.deepEqual(await sessions.manage(a, { action: "status" }), { state: "disconnected" });
+
+  clipboard = token2;
+  assert.equal((await sessions.manage(a, save)).state, "token_saved");
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  clipboard = token3;
+  assert.equal((await sessions.manage(b, save)).state, "token_saved");
+  assert.equal((await state(b, "ready")).approval, "profile-token");
+  assert.deepEqual(writes, [original, { directory: "Profile 3", token: token3 }]);
+  assert.equal(clients.length, 3);
+  assert.equal(clients[1].closed, 0);
+});
+
+test("stopping Hub aborts an unverified clipboard approval without a vault write", async t => {
+  const entered = Promise.withResolvers();
+  let writes = 0;
+  const { sessions, clients } = await fixture(t, {
+    probe: (_client, signal) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      entered.resolve();
+    }),
+    approval: {
+      platform: "win32",
+      openTokenPage: async () => true,
+      readClipboardToken: async () => "E".repeat(43),
+      writeChromeProfile: async () => { writes++; },
+    },
+  });
+  await sessions.manage(a, { action: "open_token_page" });
+  const rejected = assert.rejects(sessions.manage(a, { action: "save_copied_token", confirmed: true }),
+    { name: "AbortError" });
+  await entered.promise;
+  await sessions.stop();
+  await rejected;
+  assert.equal(clients[0].closed, 1);
+  assert.equal(writes, 0);
+});
+
+test("copied approval survives reconstruction in the real Windows vault until revocation", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const token = "B".repeat(43);
+  const approval = { openTokenPage: async () => true, readClipboardToken: async () => token };
+  const { sessions, dataDir } = await fixture(t, { approval });
+  assert.equal((await sessions.manage(a, { action: "open_token_page" })).profileDirectory, "Default");
+  assert.equal((await sessions.manage(a, { action: "save_copied_token", confirmed: true })).state, "token_saved");
+  const vault = path.join(dataDir, "playwright-credentials", "chrome.dpapi");
+  assert.equal((await readFile(vault, "ascii")).includes(token), false);
+  await sessions.stop();
+
+  const second = await fixture(t, { approval: { ...approval, dataDir } });
+  await second.sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await second.state(a, "ready")).approval, "profile-token");
+  assert.equal(second.clients[0].environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
+  await second.sessions.manage(a, { action: "revoke_token", confirmed: true });
+  await assert.rejects(readFile(vault), { code: "ENOENT" });
+});
 
 test("same Stream reuses its connection across Threads, concurrent Streams own different native clients", async t => {
   const { sessions, clients, state } = await fixture(t);
@@ -323,4 +495,67 @@ test("shutdown aborts pending approval and allows clean admission after restart"
   await assert.rejects(sessions.manage(b, { action: "connect" }), /stopping/);
   await sessions.resume();
   assert.deepEqual(await sessions.manage(a, { action: "status" }), { state: "disconnected" });
+});
+
+test("Chrome opt-in binds its local profile and token to extension launches only", async t => {
+  const token = "A".repeat(43);
+  const { sessions, clients, state } = await fixture(t, {
+    open: ["chrome", "msedge"], readChromeProfile: async () => ({ directory: "Profile 2", token }),
+    action: () => ({ ...ok("https://test.example/?token=" + token), structuredContent: { value: token } }),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.ok(clients[0].args.includes("--profile-dir-name=Profile 2"));
+  assert.ok(clients[0].args.includes("--redact-url-params=token"));
+  assert.ok(!clients[0].args.some(arg => arg.includes(token)));
+  assert.deepEqual(clients[0].environment, { PLAYWRIGHT_MCP_EXTENSION_TOKEN: token });
+  const result = await sessions.call(a, list);
+  assert.equal(result.structuredContent.value, "[redacted]");
+  assert.ok(!JSON.stringify(result).includes(token));
+  await sessions.manage(a, { action: "disconnect" });
+  await sessions.manage(a, { action: "connect", browser: "separate" });
+  assert.equal((await state(a, "ready")).route, "separate");
+  await sessions.manage(b, { action: "connect", browser: "msedge" });
+  assert.equal((await state(b, "ready")).approval, undefined);
+  for (const client of clients.slice(1)) {
+    assert.equal(client.environment, undefined);
+    assert.ok(!client.args.some(arg => arg.startsWith("--profile-dir-name=")));
+  }
+});
+
+test("a rejected configured Chrome token does not prompt in another profile", async t => {
+  const token = "A".repeat(43);
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => ({ directory: "Default", token }),
+    probe: () => fail("Invalid token " + token),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  const result = await state(a, "failed");
+  assert.match(result.error, /configured Chrome profile/);
+  assert.ok(!JSON.stringify(result).includes(token));
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0].closed, 1);
+});
+
+test("Chrome onboarding opens the official store in the configured profile", async t => {
+  const token = "A".repeat(43);
+  const launches = [];
+  let missing = true;
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => ({ directory: "Profile 2", token }),
+    openStore: (browser, url, _signal, profileDirectory) => { launches.push({ browser, url, profileDirectory }); return true; },
+    probe: () => missing ? fail('Playwright Extension not found in "fixture"') : ok("tabs"),
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  const required = await state(a, "extension_required");
+  assert.equal(launches.length, 1);
+  assert.deepEqual(launches[0], { browser: "chrome", url: required.installation.url, profileDirectory: "Profile 2" });
+  assert.match(required.installation.url, /^https:\/\/chromewebstore\.google\.com\//u);
+  assert.equal(required.installation.launchRequested, true);
+  assert.match(required.installation.message, /configured Chrome profile/);
+  assert.equal(clients[0].closed, 1);
+  missing = false;
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.equal(launches.length, 1);
 });
