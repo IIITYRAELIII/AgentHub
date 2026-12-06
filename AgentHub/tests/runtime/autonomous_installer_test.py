@@ -1271,7 +1271,9 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "native.json"
             code = "import pathlib,json,os; pathlib.Path(" + repr(str(output)) + ").write_text(json.dumps({'pid':os.getpid(),'hub':[k for k in os.environ if k.startswith('AGENT_HUB_')]}))"
-            proof = installer.independent_worker([sys.executable, "-c", code], Path(temp), installer.clean_installer_environment())
+            with patch.dict(os.environ, {"AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON": "untrusted.exe"}):
+                environment = installer.clean_installer_environment()
+            proof = installer.independent_worker([sys.executable, "-c", code], Path(temp), environment)
             c, w, k = installer.native_api()
             handle = k.OpenProcess(0x1000 | 0x100000, False, proof["pid"])
             if handle:
@@ -1281,6 +1283,13 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 finally: k.CloseHandle(handle)
             self.assertEqual(json.loads(output.read_text())["hub"], [])
             self.assertTrue(proof["outsideAllJobs"])
+            for action in ("package-preflight", "package-install"):
+                package_environment = installer.package_step_environment(action, environment)
+                self.assertEqual(package_environment["AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON"], sys.executable)
+            for action in ("wait-probe", "restore", "ready"):
+                self.assertNotIn("AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON",
+                                 installer.package_step_environment(action, environment))
+            self.assertNotIn("AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON", environment)
 
     @unittest.skipUnless(shutil.which("node"), "Node process fixture")
     def test_detached_worker_preserves_codex_home_for_replacement(self):

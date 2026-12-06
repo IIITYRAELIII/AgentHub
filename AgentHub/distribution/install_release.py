@@ -876,7 +876,8 @@ def install_recipient_package(args, *, offline=None):
                     input_file = scratch/("input-"+action+".json")
                     _write_record(input_file, value)
                     command.append(node_path(input_file))
-                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",env=environment)
+                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",
+                                        env=package_step_environment(action, environment))
                 if result.returncode:
                     raise RuntimeError("Installation owner "+action+" failed: "+result.stderr.strip())
                 return json.loads(result.stdout)
@@ -2847,8 +2848,13 @@ def clean_installer_environment():
     if os.name == "nt":
         result["USERDOMAIN"], result["USERNAME"] = windows_logon_account()
     result.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-    result["AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON"] = sys.executable
     return result
+
+
+def package_step_environment(action, environment):
+    if action in ("package-preflight", "package-install"):
+        return dict(environment, AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON=sys.executable)
+    return environment
 
 
 def continuation_cache(scratch, root, operation_id, installer_sha256):
@@ -2904,7 +2910,8 @@ def autonomous_worker(request_file):
         before = time.monotonic()
         result = subprocess.run([node,str(cache/"installer-owner.mjs"),node_path(package),str(root),request["operationId"],action,
                                  *([str(data)] if value is not None or action == "package-preflight" else [])],
-                                check=False, capture_output=True,encoding="utf-8",env=environment,creationflags=0x08000000)
+                                check=False, capture_output=True,encoding="utf-8",
+                                env=package_step_environment(action, environment),creationflags=0x08000000)
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
         if result.returncode:
             (cache/("owner-"+action+".stderr")).write_text(result.stderr,encoding="utf-8")

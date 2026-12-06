@@ -59,6 +59,10 @@ shipped with the exact package:
 python <recipient>/install_release.py --archive <archive.zip> --sha256 <archive-SHA256> --runtime-root <existing-runtime> --scratch-root <private-scratch> --mode force
 ```
 
+For the first upgrade from a panel that predates required dependency
+preflight, use the package installer. The installed panel owns branch
+preparation and gains this preflight after the package upgrade.
+
 For a first installation, provide the selected `--project-root` as required by
 the existing installer. Existing configuration/data are preserved. Scratch is
 private and on the intended volume; archives and extracted package roots are
