@@ -40,6 +40,16 @@ A local launch uses the selected ref and commit. The displayed checkpoint
 does not validate the candidate for publication. A selected branch is recorded in the
 verified runtime manifest closure and kept through normal restart.
 Existing installation ownership publishes the candidate.
+For a package declaring an essential runtime dependency, the recipient and
+branch preparation owners verify or provision it before the retirement boundary.
+Installation checks the same requirements before pointer publication. Failure
+names the dependency and leaves the previous runtime and its settings in place.
+The existing dependency-free capability of historical packages is unchanged.
+Source installation submits its configuration to the runtime installation owner.
+The owner prepares dependencies before writing settings, carries the saved usage
+sync address into the new configuration, and publishes the pointer only after
+the configuration and required secret are ready. Failed pointer publication
+restores the original configuration when the installer still owns its writes.
 
 The standalone and embedded panel render the same two control groups: Hub
 management and branch launch. Feedback and reconciliation for those actions
@@ -1092,6 +1102,10 @@ proof. Fresh process birth/image/exact command, live retained process handle,
 same user/logon/session/elevation, absence of every Job and the single native
 thread's process binding are verified before Resume, except for the explicitly
 proved selected-runtime Job scope below. The resumed worker rechecks the proof.
+Before resuming the suspended worker, the initiator removes privileges that WMI
+enabled above the initiator's effective set and verifies the resulting set.
+An unprovable set refuses the launch. This keeps the replacement Host
+compatible with the interactive panel's existing strict native owner check.
 Unavailable, changed or unproved creation refuses before
 selected-Hub retirement; there is one creation attempt and no launch fallback.
 Only the positively bound new worker may be cleaned up, and its exit is joined.

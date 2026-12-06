@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import json
+import subprocess
 import sys
 import tempfile
 from argparse import Namespace
@@ -101,6 +102,7 @@ class RolloutImageCleanupChoiceTests(unittest.TestCase):
 
         self.assertFalse(result["components"]["codexContextCleanup"])
         self.assertNotIn("codexRolloutContext", result)
+
 
     def test_enabled_legacy_choice_is_forced_off(self) -> None:
         result = apply_rollout_image_cleanup_choice({}, "enabled")
@@ -242,6 +244,39 @@ class SecureInstallationTests(unittest.TestCase):
 
             self.assertEqual('{"telegramBotToken":"old"}\n', config.read_text(encoding="utf-8"))
             self.assertEqual([], list(Path(temp).glob("*.tmp")))
+
+    def test_refused_deploy_preserves_existing_config_and_does_not_create_new_config(self) -> None:
+        saved = b'{ "components": {"telegram": false}, "ttsSpeaker": "custom", "dataDir":"data" }\r\n'
+        for existing in (True, False):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                config = root / "config.json"
+                if existing:
+                    config.write_bytes(saved)
+                failure = subprocess.CalledProcessError(1, ["node", "runtime-manager.mjs", "deploy"])
+
+                def refuse_deploy(arguments, **_options):
+                    staged = json.loads(Path(arguments[-1]).read_text(encoding="utf-8"))
+                    self.assertEqual(staged["config"]["ttsSpeaker"], "custom" if existing else "xenia")
+                    raise failure
+
+                with (
+                    mock.patch.object(sys, "argv", ["install.py", "--disable-component", "telegram"]),
+                    mock.patch.object(install, "require_embedded_sqlite"),
+                    mock.patch.object(install, "runtime_root", return_value=root),
+                    mock.patch.object(install, "secure_runtime_root"),
+                    mock.patch.object(install.subprocess, "run", side_effect=refuse_deploy) as deploy,
+                    self.assertRaises(subprocess.CalledProcessError),
+                ):
+                    install.main()
+                deploy.assert_called_once()
+                invocation = deploy.call_args.args[0]
+                self.assertEqual(["deploy", "--source-configuration"], invocation[-3:-1])
+                self.assertFalse(Path(invocation[-1]).exists())
+                if existing:
+                    self.assertEqual(saved, config.read_bytes())
+                else:
+                    self.assertFalse(config.exists())
 
 
 

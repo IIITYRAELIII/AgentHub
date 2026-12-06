@@ -58,8 +58,18 @@ export async function migrateUsageSyncServerSetting({ layout, previousReleaseId,
   });
   if (rawText === null) return { migrated: false, reason: "no-config" };
   const raw = await optionalJson(layout.configFile);
-  if (Object.hasOwn(raw, "usageSyncServerUrl")) return { migrated: false, reason: "configured" };
-  const dataDir = path.resolve(path.dirname(layout.configFile), raw.dataDir ?? "data");
+  const { config, reason } = await planUsageSyncServerSetting({ layout, previousReleaseId, environment, config: raw });
+  if (config === raw) return { migrated: false, reason };
+  // Do not overwrite a concurrent explicit edit or any unrelated config change.
+  if (await readFile(layout.configFile, "utf8") !== rawText) throw new Error("Configuration changed during usage sync migration");
+  await writeTextAtomic(layout.configFile, `${JSON.stringify(config, null, 2)}\n`);
+  await protectRuntimeConfig(layout.configFile, { environment });
+  return { migrated: true, reason };
+}
+
+export async function planUsageSyncServerSetting({ layout, previousReleaseId, environment = process.env, config }) {
+  if (Object.hasOwn(config, "usageSyncServerUrl")) return { config, reason: "configured" };
+  const dataDir = path.resolve(path.dirname(layout.configFile), config.dataDir ?? "data");
   const remote = await optionalJson(path.join(dataDir, "usage-sync-remote.json"));
   const identity = await optionalJson(path.join(dataDir, "usage-sync-identity.json"));
   // Preserve the OLD effective precedence, including an enrolled/custom URL.
@@ -70,9 +80,6 @@ export async function migrateUsageSyncServerSetting({ layout, previousReleaseId,
   if (!serverUrl && (remote?.deviceId || identity?.deviceId)) {
     throw new Error("Existing usage sync enrollment requires its previous server setting");
   }
-  // Do not overwrite a concurrent explicit edit or any unrelated config change.
-  if (await readFile(layout.configFile, "utf8") !== rawText) throw new Error("Configuration changed during usage sync migration");
-  await writeTextAtomic(layout.configFile, `${JSON.stringify({ ...raw, usageSyncServerUrl: serverUrl }, null, 2)}\n`);
-  await protectRuntimeConfig(layout.configFile, { environment });
-  return { migrated: true, reason: serverUrl ? "preserved-previous-address" : "unconfigured" };
+  return { config: { ...config, usageSyncServerUrl: serverUrl },
+    reason: serverUrl ? "preserved-previous-address" : "unconfigured" };
 }

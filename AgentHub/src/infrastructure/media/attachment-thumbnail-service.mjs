@@ -17,8 +17,8 @@ const THUMBNAIL_FORMAT_VERSION = 1;
 const DEFAULT_MAX_EDGE = 480;
 const THUMBNAIL_GENERATORS = 2;
 
-async function generateWithPillow({ pythonExe, script, source, target, maxEdge }) {
-  const candidates = [...new Set([
+async function generateWithPillow({ pythonExe, preparedPython, script, source, target, maxEdge }) {
+  const candidates = preparedPython ? [preparedPython] : [...new Set([
     String(pythonExe ?? "").trim(),
     String(process.env.PYTHON ?? "").trim(),
     process.platform === "win32" ? "python" : "python3",
@@ -27,7 +27,8 @@ async function generateWithPillow({ pythonExe, script, source, target, maxEdge }
   let lastError = null;
   for (const candidate of candidates) {
     try {
-      await execFileAsync(candidate, [script, source, target, String(maxEdge)], {
+      await execFileAsync(candidate, [...(preparedPython ? ["-I", "-B"] : []),
+        script, source, target, String(maxEdge)], {
         encoding: "utf8",
         env: { ...process.env, PYTHONUTF8: "1" },
         maxBuffer: 64 * 1024,
@@ -61,6 +62,7 @@ export class AttachmentThumbnailService {
   constructor({
     attachmentRoot,
     pythonExe = "",
+    preparedPython = null,
     script = path.resolve(import.meta.dirname, "../../..", "attachment_thumbnail.py"),
     maxEdge = DEFAULT_MAX_EDGE,
     generateThumbnail = null,
@@ -72,6 +74,7 @@ export class AttachmentThumbnailService {
       ? generateThumbnail
       : ({ source, target }) => generateWithPillow({
         pythonExe: String(pythonExe ?? "").trim(),
+        preparedPython,
         script: path.resolve(script),
         source,
         target,

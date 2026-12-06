@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -876,7 +877,8 @@ def install_recipient_package(args, *, offline=None):
                     input_file = scratch/("input-"+action+".json")
                     _write_record(input_file, value)
                     command.append(node_path(input_file))
-                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",env=environment)
+                result = subprocess.run(command,check=False,capture_output=True,encoding="utf-8",
+                                        env=package_step_environment(action, environment))
                 if result.returncode:
                     raise RuntimeError("Installation owner "+action+" failed: "+result.stderr.strip())
                 return json.loads(result.stdout)
@@ -998,6 +1000,63 @@ def process_security(handle):
                     elevationType=w.DWORD.from_buffer(info(18)).value)
     finally:
         k.CloseHandle(token)
+
+
+@contextmanager
+def process_privilege_token(handle, access):
+    c, w, k = native_api()
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)]
+    adv.GetTokenInformation.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
+    adv.AdjustTokenPrivileges.argtypes = [w.HANDLE, w.BOOL, c.c_void_p, w.DWORD, c.c_void_p, c.c_void_p]
+    token = w.HANDLE()
+    if not adv.OpenProcessToken(handle, access, c.byref(token)):
+        raise c.WinError(c.get_last_error())
+    try:
+        yield c, w, adv, token
+    finally:
+        k.CloseHandle(token)
+
+
+def enabled_token_privileges(c, w, adv, token):
+    size = w.DWORD()
+    adv.GetTokenInformation(token, 3, None, 0, c.byref(size))  # TokenPrivileges
+    if not 4 <= size.value <= 64 * 1024:
+        raise RuntimeError("Installer token privilege size is invalid")
+    data = c.create_string_buffer(size.value)
+    if not adv.GetTokenInformation(token, 3, data, size, c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    count, = struct.unpack_from("<I", data)
+    if 4 + count * 12 != size.value:
+        raise RuntimeError("Installer token privileges are malformed")
+    return {(low, high) for low, high, attributes in struct.iter_unpack("<IiI", data.raw[4:size.value])
+            if attributes & 2}  # SE_PRIVILEGE_ENABLED
+
+
+def process_enabled_privileges(handle):
+    with process_privilege_token(handle, 8) as token:
+        return enabled_token_privileges(*token)
+
+
+def match_suspended_worker_privileges(caller, worker):
+    # WMI can enable rights that are disabled in the requesting desktop token.
+    # Remove that difference before any worker code or child Host can run.
+    expected = process_enabled_privileges(caller)
+    actual = process_enabled_privileges(worker)
+    if not expected.issubset(actual):
+        raise RuntimeError("Installer worker is missing an enabled initiator privilege")
+    extra = actual - expected
+    if not extra:
+        return
+    state = struct.pack("<I", len(extra)) + b"".join(struct.pack("<IiI", low, high, 0) for low, high in sorted(extra))
+    with process_privilege_token(worker, 0x28) as (c, w, adv, token):
+        c.set_last_error(0)
+        if not adv.AdjustTokenPrivileges(token, False, c.create_string_buffer(state), 0, None, None):
+            raise c.WinError(c.get_last_error())
+        if c.get_last_error():
+            raise c.WinError(c.get_last_error())
+        if enabled_token_privileges(c, w, adv, token) != expected:
+            raise RuntimeError("Installer worker privileges differ from initiator after restriction")
 
 
 def suspended_worker_thread(pid):
@@ -1186,6 +1245,7 @@ try {$b=[Text.UTF8Encoding]::new($false).GetBytes($v);$f.Write($b,0,$b.Length);$
         security = process_security(process)
         if security != process_security(k.GetCurrentProcess()):
             raise RuntimeError("Installer worker security context differs from initiator")
+        match_suspended_worker_privileges(k.GetCurrentProcess(), process)
         checks["stage"] = "worker-job-check"
         checks["workerOutsideAllJobs"] = outside_jobs(process)
         scope = {}
@@ -2410,6 +2470,7 @@ if (["previous", "package-preflight", "package-install"].includes(action)) {
   if(await statOrMissing(source)) await verifyRuntimeManifest(source,selected.releaseId);
   await verifyTargetIfPresent();
   if(action==='package-preflight') {
+    await manager.prepareRequiredRuntimeDependencies?.({runtimeRoot:root,releaseRoot:packageBody,manifest:selected});
     // Calendar-version distributions predate the autonomous wait protocol.
     // Use the verified installed manifest, never the request or the ZIP name.
     const legacyCalendar=/^(2026\.\d{2}\.\d{2})(?:\.[1-9]\d*)?$/u.exec(previous?.artifactVersion ?? '');
@@ -2849,6 +2910,12 @@ def clean_installer_environment():
     return result
 
 
+def package_step_environment(action, environment):
+    if action in ("package-preflight", "package-install"):
+        return dict(environment, AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON=sys.executable)
+    return environment
+
+
 def continuation_cache(scratch, root, operation_id, installer_sha256):
     # Canonical whole-row history and priorCache retain preceding attempts.
     # Recursively nesting their directories breaks SQLite's sidecar paths.
@@ -2902,10 +2969,17 @@ def autonomous_worker(request_file):
         before = time.monotonic()
         result = subprocess.run([node,str(cache/"installer-owner.mjs"),node_path(package),str(root),request["operationId"],action,
                                  *([str(data)] if value is not None or action == "package-preflight" else [])],
-                                check=False, capture_output=True,encoding="utf-8",env=environment,creationflags=0x08000000)
+                                check=False, capture_output=True,encoding="utf-8",
+                                env=package_step_environment(action, environment),creationflags=0x08000000)
         stop_trace(dict(stage="owner-"+action,elapsedMs=(time.monotonic()-before)*1000,exitCode=result.returncode))
         if result.returncode:
             (cache/("owner-"+action+".stderr")).write_text(result.stderr,encoding="utf-8")
+            dependency_failure = re.search(
+                r"^Error: (Required runtime dependency Pillow(?:==[0-9.]+)?: [^\r\n]+)$",
+                result.stderr, re.MULTILINE,
+            )
+            if dependency_failure:
+                raise RuntimeError(dependency_failure.group(1))
             raise RuntimeError("Installer owner "+action+" exited "+str(result.returncode))
         return json.loads(result.stdout)
 
