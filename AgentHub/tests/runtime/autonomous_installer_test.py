@@ -1480,18 +1480,17 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
     @unittest.skipUnless(shutil.which("node"), "Real installer owner and maintenance SQLite")
     def test_installer_negotiates_legacy_wait_or_force_before_native_retirement(self):
         run = subprocess.run
-        native_refusals = ("native-cas-rejected", "native-ack-lost", "refusal-store-unavailable")
-        fence_changes = {
-            "changed-fence-bytes": "src/application/installer-cutover.mjs",
-            "changed-maintenance-counter": "src/application/stream-maintenance-registry.mjs",
-            "changed-maintenance-gate": "src/composition/provider-application-composition.mjs",
-        }
+        force_refusals = ("native-cas-rejected", "native-ack-lost", "refusal-store-unavailable")
+        legacy_refusals = ("legacy-cas-rejected", "legacy-ack-lost")
+        final_changes = ("pending-at-stop", "active-at-stop", "revision-at-stop", "changed-at-stop")
+        pre_admission_refusals = ("missing-counts", "malformed-health", "probe-timeout",
+                                  "calendar-without-wait", "missing-capability", "foreign-no-capability")
         for scenario in ("drained", "renamed-build", "wrong-original", "unknown", "still-open", "stale-revision",
-                         "create-lost-ack", "unproven-fence", *fence_changes, "malformed-health", "probe-timeout",
-                         "calendar-force", "missing-capability-force",
-                         "foreign-no-capability", *native_refusals):
+                         "create-lost-ack", *pre_admission_refusals, *final_changes,
+                         *force_refusals, *legacy_refusals):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
-                calendar_force = scenario == "calendar-force" or scenario in native_refusals
+                force = scenario in force_refusals
+                native_refusal = force or scenario in legacy_refusals
                 root, scratch = Path(temp)/"hub", Path(temp)/"scratch"
                 cache = installer.autonomous_cache(scratch, root, "same-original")
                 (root/"data").mkdir(parents=True)
@@ -1504,42 +1503,22 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                             encoding="utf-8")
                 old = root/"releases/legacy"
                 old.mkdir(parents=True)
-                fence_hashes = {}
-                fence_records = []
-                for relative in fence_changes.values():
-                    fence_file = old/relative
-                    fence_file.parent.mkdir(parents=True, exist_ok=True)
-                    fence_file.write_text("// fixture " + relative, encoding="utf-8")
-                    digest = installer.file_hash(fence_file)
-                    fence_hashes[relative] = digest
-                    fence_records.append(dict(path=relative, sha256=digest, bytes=fence_file.stat().st_size))
-                    if relative == fence_changes.get(scenario):
-                        fence_file.write_text("// unreviewed " + relative, encoding="utf-8")
-                        if scenario != "changed-fence-bytes":
-                            # A consistent manifest does not approve different owner bytes.
-                            fence_records[-1].update(sha256=installer.file_hash(fence_file), bytes=fence_file.stat().st_size)
                 manifest = old/"runtime-manifest.json"
                 installer._write_record(manifest, dict(
-                    releaseVersion={"renamed-build": "2.1.25+build.29930000"}.get(scenario,
-                        "2026.10.12.1" if calendar_force else "2.1.31+build.29931213"),
-                    publicationRevision="0"*40,
-                    files=[] if scenario == "unproven-fence" else fence_records))
+                    releaseVersion={"renamed-build": "2.1.25+build.29930000",
+                        "calendar-without-wait": "2026.10.12.1"}.get(scenario, "2.1.31+build.29931213"),
+                    publicationRevision="0"*40, files=[]))
                 previous = dict(releaseId="legacy", manifestSha256=installer.file_hash(manifest))
                 archive, request = Path(temp)/"package.zip", cache/"request.json"
                 archive.touch()
                 installer._write_record(request, dict(
                     runtimeRoot=str(root), runtimeIdentity=installer._directory_identity(root),
-                    archive=str(archive), release=None, operationId="same-original", mode="wait",
+                    archive=str(archive), release=None, operationId="same-original", mode="force" if force else "wait",
                     installerSha256=installer.file_hash(SOURCE), sha256=installer.file_hash(archive)))
                 process = dict(pid=102, releaseId="legacy", instanceId="installed-instance")
                 processes = [dict(pid=101), dict(pid=102)]
                 calls = []
                 counts = iter((1, 0))
-                force_reason = {
-                    "calendar-force": "calendar-runtime-predates-wait",
-                    "missing-capability-force": "authenticated-runtime-has-no-wait",
-                }.get("calendar-force" if calendar_force else scenario)
-
                 def owner(args, **options):
                     if args[1] == "-e":
                         return subprocess.CompletedProcess(args, 0, "", "")
@@ -1557,13 +1536,19 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                             state.update(operationId="foreign" if scenario == "wrong-original" else "same-original",
                                          revision=original["revision"] + int(scenario == "stale-revision"),
                                          mode="wait", admissionClosed=scenario != "still-open",
-                                         activeCount=next(counts), unknownCount=int(scenario == "unknown"))
+                                         activeCount=next(counts, 0), unknownCount=int(scenario == "unknown"))
+                            if original["phase"] == "installer-stopping":
+                                if scenario == "pending-at-stop": state["pendingAdmission"] = True
+                                if scenario == "active-at-stop": state["activeCount"] = 1
+                                if scenario == "revision-at-stop": state["revision"] -= 1
                         result = dict(live=True, ready=True, process=process, installerCutover=state)
                         if scenario == "malformed-health":
                             result = []
                         if scenario == "probe-timeout":
                             result = dict(observation="timeout")
-                        if scenario in ("missing-capability-force", "foreign-no-capability"):
+                        if scenario == "missing-counts":
+                            del state["pendingAdmission"]
+                        if scenario in ("calendar-without-wait", "missing-capability", "foreign-no-capability"):
                             del result["installerCutover"]
                             if scenario == "foreign-no-capability":
                                 result["process"] = {**process, "pid": 999}
@@ -1571,12 +1556,9 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         result = run(args, **options)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         saved_binding = json.loads(result.stdout)["metadata"]["autonomousInstaller"]
-                        if force_reason:
-                            self.assertEqual((saved_binding["requestedMode"], saved_binding["mode"], saved_binding["forceReason"]),
-                                             ("wait", "force", force_reason))
-                            self.assertNotIn("waitAdmissionProtocol", saved_binding)
-                        else:
-                            self.assertEqual(saved_binding["waitAdmissionProtocol"], 1)
+                        self.assertEqual(saved_binding["mode"], "force" if force else "wait")
+                        self.assertNotIn("forceReason", saved_binding)
+                        self.assertEqual(saved_binding.get("waitAdmissionProtocol"), None if force else 1)
                         if scenario == "create-lost-ack":
                             return subprocess.CompletedProcess(args, 1, "", "injected lost create response")
                         return result
@@ -1587,11 +1569,12 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         self.assertTrue(proof["state"]["admissionClosed"])
                         return run(args, **options)
                     elif action == "native-stop-begin":
-                        self.assertIn(scenario, native_refusals)
-                        if scenario != "native-cas-rejected":
+                        if not scenario.endswith("cas-rejected"):
                             result = run(args, **options)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             self.assertEqual(json.loads(result.stdout)["phase"], "installer-retiring")
+                            if not native_refusal:
+                                return result
                         return subprocess.CompletedProcess(args, 1, "", "injected native fence failure")
                     elif action == "force-begin-refused" and scenario == "refusal-store-unavailable":
                         return subprocess.CompletedProcess(args, 1, "", "injected refusal store failure")
@@ -1602,8 +1585,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     else:
                         result = {
                             "previous": previous,
-                            "package-preflight": {**previous, **(
-                                {"previousCalendarVersion": "2026.10.12.1"} if calendar_force else {})},
+                            "package-preflight": previous,
                             "codex-preflight": dict(status="eligible"),
                         }[action]
                     return subprocess.CompletedProcess(args, 0, json.dumps(result), "")
@@ -1614,18 +1596,19 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     receipt = installer.read_update_original(root, "same-original")
                     self.assertEqual(receipt["phase"], "installer-stopping")
                     scope["refusedBeforeNativeStop"] = True
-                    if scenario in native_refusals:
-                        before_effect()
-                        self.fail("Cannot cross a rejected native fence")
+                    before_effect()
+                    self.assertFalse(native_refusal or scenario in final_changes,
+                                     "Cannot cross a rejected native fence")
                     raise installer.RetirementScopeChanged("fixture holds at the native stop boundary")
 
                 def ready(*_args, **_kwargs):
                     if "native-stop-begin" in calls:
                         raise RuntimeError("The old Ready endpoint is now unavailable")
+                    if scenario == "changed-at-stop" and "wait-complete" in calls:
+                        return [dict(pid=201), dict(pid=202)], (root, root)
                     return processes, (root, root)
 
                 with ExitStack() as mocks:
-                    mocks.enter_context(patch.dict(installer.LEGACY_WAIT_FENCE_FILES, fence_hashes, clear=True))
                     for name, result in (
                         ("extract_verified", dict(releaseId="target")),
                         ("verified_worker_scope", dict(pid=os.getpid())),
@@ -1635,22 +1618,26 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=owner))
                     mocks.enter_context(patch.object(installer.time, "sleep", return_value=None))
                     stop = mocks.enter_context(patch.object(installer, "stop_selected", side_effect=retire))
-                    if scenario in native_refusals:
-                        with self.assertRaisesRegex(RuntimeError, "native-stop-begin exited 1"):
+                    if native_refusal or scenario in final_changes:
+                        pattern = ("native-stop-begin exited 1" if native_refusal else
+                                   "Waiting Hub changed|Legacy wait drain changed")
+                        with self.assertRaisesRegex(RuntimeError, pattern):
                             installer.autonomous_worker(request)
                         stop.assert_called_once()
-                        self.assertEqual(calls.count("native-stop-begin"), 1)
+                        self.assertEqual(calls.count("native-stop-begin"), int(native_refusal))
                         self.assertNotIn("unknown", calls)
-                    elif scenario in ("drained", "renamed-build") or force_reason:
+                    elif scenario in ("drained", "renamed-build"):
                         with self.assertRaisesRegex(installer.RetirementScopeChanged, "native stop boundary"):
                             installer.autonomous_worker(request)
                         stop.assert_called_once()
-                        self.assertEqual(calls.count("wait-complete"), int(not force_reason))
+                        self.assertEqual(calls.count("wait-complete"), 1)
+                        self.assertEqual(calls.count("native-stop-begin"), 1)
                     else:
                         with self.assertRaisesRegex(RuntimeError, {
                             "wrong-original": "identity/admission", "unknown": "activity is unknown",
-                            "still-open": "identity/admission", "unproven-fence": "cannot confirm wait-current",
-                            **dict.fromkeys(fence_changes, "cannot confirm wait-current"),
+                            "still-open": "identity/admission", "missing-counts": "cannot confirm wait-current",
+                            "calendar-without-wait": "cannot confirm wait-current",
+                            "missing-capability": "cannot confirm wait-current",
                             "malformed-health": "Invalid waiting Hub health", "probe-timeout": "health timed out",
                             "stale-revision": "wait-complete exited", "create-lost-ack": "create exited",
                             "foreign-no-capability": "not the selected native Hub",
@@ -1659,15 +1646,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         stop.assert_not_called()
                         self.assertEqual(calls.count("wait-complete"), int(scenario == "stale-revision"))
                 self.assertNotIn("wait-close", calls)
-                self.assertEqual(calls.count("force-begin"), int(bool(force_reason)))
-                if calendar_force:
-                    self.assertNotIn("wait-probe", calls)
+                self.assertEqual(calls.count("force-begin"), int(force))
                 receipt = installer.read_update_original(root, "same-original")
-                if force_reason:
-                    summary = installer.original_status("same-original", receipt)
-                    self.assertEqual((summary["requestedMode"], summary["effectiveMode"], summary["forceReason"]),
-                                     ("wait", "force", force_reason))
-                    self.assertEqual(receipt["metadata"]["autonomousInstaller"]["selectedOldProcesses"], processes)
+                if force:
+                    self.assertNotIn("wait-probe", calls)
                     self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
                     if scenario == "refusal-store-unavailable":
                         self.assertEqual((receipt["status"], receipt["phase"]), ("running", "installer-retiring"))
@@ -1675,8 +1657,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     else:
                         self.assertEqual((receipt["status"], receipt["phase"]), ("failed", "installer-force-refused-before-stop"))
                         self.assertFalse(receipt["metadata"]["autonomousError"]["nativeStopAttempted"])
-                elif scenario in ("unproven-fence", *fence_changes, "malformed-health", "probe-timeout",
-                                   "foreign-no-capability"):
+                elif scenario in pre_admission_refusals:
                     self.assertIsNone(receipt)
                     self.assertNotIn("create", calls)
                     result = installer._read_record(cache/"result.json")
@@ -1684,7 +1665,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                      ("failed", "installer-refused-before-admission", "refused"))
                     self.assertFalse(result["effectsAdmitted"])
                     self.assertFalse(result["effectsReplayed"])
-                    if scenario == "unproven-fence":
+                    if scenario == "missing-counts":
                         self.assertIn("2.1.31+build.29931213, cutover protocol 1", result["diagnostic"])
                         self.assertIn("--mode force", result["diagnostic"])
                     if scenario == "probe-timeout":
@@ -1850,57 +1831,65 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                 self.assertEqual([sample["nativeStopAttempted"] for sample in retirement],
                                  [] if trace_failure == "native" else [change_after_attempt])
 
-    def test_recovery_refuses_a_launch_address_for_a_host_discovered_only_at_retirement(self):
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp).resolve()
-            root, cache = base/"hub", base/"cache"
-            root.mkdir()
-            (cache/"verified").mkdir(parents=True)
-            (cache/"verified/package-manifest.json").touch()
-            archive, request = base/"archive.zip", cache/"request.json"
-            archive.touch()
-            installer._write_record(request, dict(
-                runtimeRoot=str(root), runtimeIdentity=installer._directory_identity(root),
-                archive=str(archive), operationId="fixture-retirement", mode="force",
-                installerSha256="a"*64, sha256="b"*64))
-            actions = []
+    def test_recovery_does_not_readopt_a_host_after_completed_retirement(self):
+        for independent_writer in (False, True):
+            with self.subTest(independent_writer=independent_writer):
+                with tempfile.TemporaryDirectory() as temp:
+                    base = Path(temp).resolve()
+                    root, cache = base/"hub", base/"cache"
+                    root.mkdir()
+                    (cache/"verified").mkdir(parents=True)
+                    (cache/"verified/package-manifest.json").touch()
+                    archive, request = base/"archive.zip", cache/"request.json"
+                    archive.touch()
+                    installer._write_record(request, dict(
+                        runtimeRoot=str(root), runtimeIdentity=installer._directory_identity(root),
+                        archive=str(archive), operationId="fixture-retirement", mode="force",
+                        installerSha256="a"*64, sha256="b"*64))
+                    actions = []
 
-            def run(args, **kwargs):
-                if args[1] == "-e":
-                    return subprocess.CompletedProcess(args, 0, "", "")
-                action = args[5]
-                actions.append(action)
-                if action == "package-install":
-                    return subprocess.CompletedProcess(args, 1, "", "stopped owner refused")
-                replies = {
-                    "previous": dict(releaseId="old", manifestSha256="a"*64),
-                    "package-preflight": {}, "codex-preflight": dict(status="eligible"), "force-begin": {},
-                    "apply-begin": {}, "unknown": {}, "wait-wake": {},
-                }
-                response = (dict(metadata=dict(autonomousInstaller=installer._read_record(Path(args[6]))))
-                            if action == "create" else replies[action])
-                return subprocess.CompletedProcess(args, 0, json.dumps(response), "")
+                    def run(args, **kwargs):
+                        if args[1] == "-e":
+                            return subprocess.CompletedProcess(args, 0, "", "")
+                        action = args[5]
+                        actions.append(action)
+                        if action == "package-install":
+                            return subprocess.CompletedProcess(args, 1, "", "stopped owner refused")
+                        replies = {
+                            "previous": dict(releaseId="old", manifestSha256="a"*64),
+                            "package-preflight": {}, "codex-preflight": dict(status="eligible"), "force-begin": {},
+                            "apply-begin": {}, "unknown": {}, "wait-wake": {},
+                        }
+                        response = (dict(metadata=dict(autonomousInstaller=installer._read_record(Path(args[6]))))
+                                    if action == "create" else replies[action])
+                        return subprocess.CompletedProcess(args, 0, json.dumps(response), "")
 
-            late_host = dict(pid=123, created="12345", image=str(root/"AgentHub.RuntimeHost.exe"))
-            with ExitStack() as mocks:
-                for name, kwargs in {
-                    "verified_worker_scope": dict(return_value=dict(pid=os.getpid(), outsideAllJobs=True)),
-                    "read_update_original": dict(return_value=None),
-                    "ready_process_proof": dict(side_effect=RuntimeError("No Ready owner")),
-                    "extract_verified": dict(side_effect=lambda *args, **kwargs: fixture_extract(
-                        *args, release_id="new", **kwargs)),
-                    "stop_selected": dict(side_effect=[[], [late_host], [], [], []]),
-                }.items():
-                    mocks.enter_context(patch.object(installer, name, **kwargs))
-                mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=run))
-                launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
-                with self.assertRaisesRegex(RuntimeError, "Installer owner package-install exited 1"):
-                    installer.autonomous_worker(request)
-                launch.assert_not_called()
-            self.assertEqual(actions, ["previous", "package-preflight", "package-preflight", "create", "codex-preflight", "force-begin",
-                                       "apply-begin", "package-install", "unknown", "wait-wake"])
-            self.assertIn("Previous runtime lexical launch root could not be verified",
-                          (cache/"worker.log").read_text(encoding="utf-8"))
+                    late_host = dict(pid=123, created="12345", image=str(root/"AgentHub.RuntimeHost.exe"))
+                    with ExitStack() as mocks:
+                        for name, kwargs in {
+                            "verified_worker_scope": dict(return_value=dict(pid=os.getpid(), outsideAllJobs=True)),
+                            "read_update_original": dict(return_value=None),
+                            "ready_process_proof": dict(side_effect=RuntimeError("No Ready owner")),
+                            "extract_verified": dict(side_effect=lambda *args, **kwargs: fixture_extract(
+                                *args, release_id="new", **kwargs)),
+                            "stop_selected": dict(side_effect=[[], [late_host], [],
+                                RuntimeError("Independent writer appeared") if independent_writer else []]),
+                        }.items():
+                            mocks.enter_context(patch.object(installer, name, **kwargs))
+                        mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=run))
+                        launch = mocks.enter_context(patch.object(installer.subprocess, "Popen"))
+                        with self.assertRaisesRegex(RuntimeError, "Installer owner package-install exited 1"):
+                            installer.autonomous_worker(request)
+                        launch.assert_not_called()
+                        retire_calls = [call for call in installer.stop_selected.call_args_list
+                                        if not call.kwargs.get("inspect_only")]
+                        self.assertEqual(len(retire_calls), 1)
+                        self.assertTrue(installer.stop_selected.call_args.kwargs["inspect_only"])
+                    self.assertEqual(actions, ["previous", "package-preflight", "package-preflight", "create", "codex-preflight", "force-begin",
+                                               "apply-begin", "package-install", "unknown", "wait-wake"])
+                    self.assertIn("Independent writer appeared" if independent_writer else
+                                  "Previous runtime lexical launch root could not be verified",
+                                  (cache/"worker.log").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(os.environ.get("AGENT_HUB_LEGACY_PACKAGE_FIXTURE") and
                          os.environ.get("AGENT_HUB_LEGACY_PACKAGE_SHA256"), "exact legacy ZIP and SHA-256 required")
@@ -1973,7 +1962,6 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                                                   ("2.2.0", 29934326, True, "2026.10.99"),
                                                   ("2.2.0", 29934326, True, "2026.11.18")]:
             with self.subTest(public=public, build=build, calendar=calendar), tempfile.TemporaryDirectory() as temp:
-                legacy_force = calendar == "2026.10.12"
                 base = Path(temp)
                 root, cache = base/"hub", base/"scratch"
                 previous, runtime = root/"releases/temporary", cache/"verified/runtime"
@@ -2020,17 +2008,7 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                         return subprocess.CompletedProcess(args, 0, json.dumps(dict(
                             live=True, ready=True, process=dict(pid=102, releaseId="temporary", instanceId="fixture"),
                             installerCutover=dict(protocol=1))), "")
-                    if args[5] == "create":
-                        binding = installer._read_record(Path(args[6]))
-                        self.assertEqual(binding["forceReason"], "calendar-runtime-predates-wait")
-                        self.assertEqual(binding["mode"], "force")
-                        return subprocess.CompletedProcess(args, 1, "", "verified calendar path stopped at admission")
-                    result = run(args, **options)
-                    if calendar and args[5] == "package-preflight":
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(json.loads(result.stdout).get("previousCalendarVersion"),
-                                         "2026.10.12.1" if legacy_force else None)
-                    return result
+                    return run(args, **options)
 
                 def extract_fixture(_archive, _checksum, destination, **_options):
                     shutil.move(runtime.parent, destination)
@@ -2046,17 +2024,10 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
                     mocks.enter_context(patch.object(installer.subprocess, "run", side_effect=real_owner))
                     retire = mocks.enter_context(patch.object(installer, "stop_selected"))
                     launch = mocks.enter_context(patch.object(installer.subprocess, "Popen", wraps=subprocess.Popen))
-                    pattern = "create exited" if legacy_force else ("cannot confirm wait-current" if eligible else "package-preflight exited")
+                    pattern = "cannot confirm wait-current" if eligible else "package-preflight exited"
                     with self.assertRaisesRegex(RuntimeError, pattern):
                         installer.autonomous_worker(request)
                     retire.assert_not_called()
-                    if legacy_force:
-                        self.assertEqual(stages, ["previous", "package-preflight", "package-preflight", "create"])
-                        self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
-                                            for call in launch.call_args_list))
-                        self.assertFalse(installer._read_record(cache/"failure.json")["effectsAdmitted"])
-                        self.assertFalse((cache/"backup").exists())
-                        continue
                     self.assertTrue(all(Path(call.args[0][0]).name.lower() in ("node", "node.exe")
                                         for call in launch.call_args_list))
                 self.assertEqual(stages, ["previous", "package-preflight"]

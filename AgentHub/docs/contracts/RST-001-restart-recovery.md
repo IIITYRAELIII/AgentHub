@@ -1021,12 +1021,10 @@ security context are explicit v1 bounds; other layouts/authority refuse.
 ### Autonomous explicitly requested recipient update (ADR-HUB-467)
 
 The common recipient entry offers "Дождаться ходов, если Hub умеет ждать"
-(`--mode wait`) and "Завершить все ходы" (`--mode force`). The selected mode is
-part of the immutable request through independent worker dispatch. The
-maintenance binding retains both requested and effective modes when an
-unsupported predecessor requires the selected-runtime force path. Without an
-explicit CLI mode an interactive entry offers both
-buttons; cancellation and noninteractive missing choice admit no dispatch.
+(`--mode wait`) and "Завершить все ходы" (`--mode force`). The selected
+mode is part of the immutable request through independent worker dispatch.
+Without an explicit CLI mode an interactive entry offers both buttons;
+cancellation and noninteractive missing choice admit no dispatch.
 
 Wait requires a live authenticated selected runtime with fenced drain. With
 wait admission protocol 2, the waiting original leaves normal user admission
@@ -1036,30 +1034,33 @@ admissions and commits the same original's stopping phase in one synchronous
 idle decision. An earlier admission keeps the original waiting. Admission
 after the fence uses the existing durable queue and original message identity.
 A pre-stop refusal settles the same original, reopens admission and wakes that
-queue on protocol 2. Legacy protocol 1 can wait when the exact selected
-Ready runtime has the verified installed journal/admission fence shared by
-manual 2.1.24 and published 2.1.31. Compatibility follows the fence and its
-wiring. Its waiting original closes admission
-to new turns and leaves input in the durable queue. The installer observes the
-same Ready process and original with admission closed and no active, unknown
-or pending work, then commits stopping at the observed revision before native
-retirement. A joined refusal releases that original. This predecessor path
-is defined in ADR-HUB-639. A verified calendar runtime predating the wait
-protocol, or the exact live authenticated runtime explicitly lacking the
-capability in its health response, uses the existing selected-runtime force
-path. It records why it cannot wait before native stop. Ambiguous identity,
-malformed capability and unknown activity during an admitted wait refuse before
-native retirement. Once wait is negotiated there is no escalation. A proven
-refusal before the first maintenance admission attempt is terminal in the
-dispatch cache's declared `resultFile`. `--update-status` returns the same
+queue on protocol 2.
+
+Legacy protocol 1 compatibility is defined by
+[ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md). The verified,
+authenticated predecessor must expose an open unclaimed gate and observe the
+new durable original with closed admission. The installer observes the same
+Ready process until active and unknown work and pending admissions have
+drained. It binds that observation to the stopping revision, then rechecks
+that the gate is still closed and drained against that exact revision at
+native-stop admission. Input behind the closed gate uses the existing durable
+queue. A joined refusal releases the same original. Unknown or absent
+capability, malformed observations and a changed owner refuse before
+retirement. Wait remains wait; a predecessor without fenced drain needs an
+explicit force request or an offline installation after the user stops Hub.
+
+A proven refusal before the first maintenance admission attempt is terminal in
+the dispatch cache's declared `resultFile`. `--update-status` returns the same
 refusal for the exact retained request when the canonical journal has no
 original. An attempted admission with a lost response still reconciles
 through the canonical original.
-Calendar eligibility requires a valid date. In force mode a joined refusal
-before the first native stop keeps the original process selection and settles
-only that operation by CAS. This also covers a lost reply after the retiring
-checkpoint commits. An unconfirmed settlement leaves the original for
-readback. Neither outcome enters process retirement again.
+In force mode a joined refusal before the first native stop keeps the original
+process selection and settles only that operation by CAS. This also covers a
+lost reply after the retiring checkpoint commits. An unconfirmed settlement
+leaves the original for readback. Neither outcome enters retirement again.
+When retirement has already completed and no installer replacement was born,
+recovery may prove absence of a live writer or preserve a separately proven
+prior Ready. It has no authority to retire an independently started Host.
 See ADR-HUB-464-wait-admission.
 If the verified old Host uses a junction to the selected installation, wait
 uses the running Hub's config-based admission key. The physical installation

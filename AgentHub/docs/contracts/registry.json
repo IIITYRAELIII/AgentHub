@@ -381,6 +381,7 @@
         "tests/fixtures/runtime-host-independent-parent.cs",
         "distribution/install_release.py",
         "docs/decisions/ADR-HUB-639-published-legacy-wait.md",
+        "docs/decisions/ADR-HUB-674-behavioral-legacy-wait.md",
         "distribution/package_update_test.py",
         "docs/decisions/ADR-HUB-376-public-package-handoff.md",
         "src/infrastructure/persistence/runtime-update-backup-retention.mjs",

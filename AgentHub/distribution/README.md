@@ -130,22 +130,25 @@ Choose "Дождаться текущих ходов" (`--mode wait`) or "Зав
 picker. Background callers must pass the explicit mode; closing the picker
 does not start an update.
 
-Wait closes new provider admission through the existing maintenance original
-and preserves new inputs in the durable queue while current work finishes. It
-requires a runtime supporting fenced drain. An old API without that capability,
-unknown activity or changed process refuses before stopping; choose force
-explicitly if interruption is wanted. Wait never escalates itself. Force works
-without the old API, retains native ownership guards and interrupts selected
-work. Neither mode resumes old provider turns. The interrupted turn's terminal
-accounting belongs to the existing startup owner, while history and queued
-input remain retained.
+Wait requires fenced draining on the selected live installation. A protocol 2
+runtime closes admission when its own run owner confirms idle. An original
+protocol 1 runtime closes admission on the durable waiting original. The
+installer verifies that exact gate, waits for current work, and verifies the
+closed and drained gate again at the retirement boundary. New input behind
+either closed gate stays in the durable queue.
+
+An old API without the fence, unknown activity or a changed process refuses
+before stopping. For installations without fenced drain, stop Hub normally
+and use `--offline`, or explicitly choose `--mode force` to interrupt the
+selected installation. Both autonomous modes preserve history and queued input;
+terminal accounting for an interrupted turn belongs to the startup owner.
 
 `install_release.py` is the single-file recipient entry. It needs Windows,
 Python and Node.js with `node:sqlite` (22.5 or newer). It verifies the public
-package, starts an independent worker, force stops only the selected installation,
-backs up durable state, installs and starts the new version, and checks real
-Ready. A failed replacement restores verified prior code and checks old Ready.
-The update authorizes interruption of active work in that installation.
+package, starts an independent worker, retires the selected installation under
+the requested mode, backs up durable state, installs and starts the new
+version, and verifies Ready. A failed replacement restores verified prior code
+when the recovery owner can establish a stopped writer window.
 
 The recipient uses local `Win32_Process.Create` with `CREATE_SUSPENDED` and
 `CREATE_BREAKAWAY_FROM_JOB`. It does not select Explorer or assume that a shell

@@ -308,6 +308,12 @@ reuse. Read back the new Ready state or the verified previous runtime.
 When WMI reports a stable image name for a surviving independent panel, check
 the displaced live image and panel entry against the exact installed release.
 Exercise both path reports and a replacement image with the wrong digest.
+For historical updates, check fenced wait on distinct manifest-verified builds
+with held work and durable queued input. Bind the drain to the exact original
+again before native stop. A predecessor without that fence must stay running
+on a wait refusal. A Host that starts after proven retirement does not belong
+to the installer; keep the stopped-writer check and preserve the original
+receipt when recovery cannot prove the outcome.
 
 ### R25. Immutable receipt rules are reused for mutable diagnostics
 Keep receipts immutable. Use the intended streaming reader for large pinned
