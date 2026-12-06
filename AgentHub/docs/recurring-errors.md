@@ -339,7 +339,16 @@ For historical upgrades, check authenticated fenced wait with held work and
 durable queued input. Exercise manual compaction and rotation arriving after
 the closed-idle snapshot and before native stop. A counter sampled at the
 stopping revision cannot prove safety if a new reservation bypasses that
-fence. Reject historical runtimes that cannot prove it before admission.
+fence. For an unfenced runtime, ordinary shutdown can interrupt provider work
+before persistence drains. Verify that the interactive first upgrade retains
+one original, rejects confirmation while either old process is live, and
+applies only after the user stops the selected cohort and the stopped-writer
+check succeeds. Reject historical runtimes that cannot prove it before admission.
+Drop the owner reply on both sides of the create and manual-stop CAS. Verify
+the exact original resumes after a committed checkpoint and that the console
+reports fresh state if the worker has exited. In local branch wait, prove the
+native retirement refusal before resuming the old Hub's queue; a timeout
+alone leaves admission closed.
 After proven retirement, keep the stopped-writer check if another Host starts;
 recovery cannot adopt that process as a stop target.
 

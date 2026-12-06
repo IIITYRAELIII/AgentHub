@@ -11,8 +11,13 @@ import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 import { LocalWindowControl, observeLocalRuntime } from "../../src/runtime/local-window-control.mjs";
 import { LocalWindowBranchWait } from "../../src/runtime/local-window-branch-wait.mjs";
 import { upgradePanelAfterLocalLaunch } from "../../src/runtime/local-window-panel-upgrade.mjs";
-import { claimInstallerWaitCutover, installerCutoverOperation, installerCutoverSnapshot } from "../../src/application/installer-cutover.mjs";
+import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation, installerCutoverSnapshot, wakeRefusedInstallerWait } from "../../src/application/installer-cutover.mjs";
 import { MaintenanceOperationStore } from "../../src/infrastructure/persistence/maintenance-operation-store.mjs";
+
+import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
+import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
+import { DeferredInputService } from "../../src/application/deferred-input-service.mjs";
 
 const root = () => mkdtemp(path.join(os.tmpdir(), "local-window-"));
 const original = "11111111-1111-4111-8111-111111111111";
@@ -351,6 +356,89 @@ test("branch selection is grounded in a connected Git checkout and shows exact l
   assert.equal(git("symbolic-ref", "HEAD"), "refs/heads/main");
   assert.equal((await readFile(path.join(repo, ".git", "HEAD"), "utf8")).trim(), "ref: refs/heads/main");
 });
+
+for (const nativeStatus of ["refused", "unknown"]) {
+  test(`branch wait reconciles an interrupted retirement in the first request: ${nativeStatus}`, async t => {
+    const runtimeRoot = await root();
+    const dataDir = path.join(runtimeRoot, "data");
+    await mkdir(dataDir);
+    const store = new MaintenanceOperationStore({ dataDir });
+    const runtimeStore = new RuntimeStateStore({ dataDir });
+    t.after(async () => { await runtimeStore.close(); await rm(runtimeRoot, { recursive: true, force: true }); });
+    await runtimeStore.load();
+    const state = { state: "ready", pid: 42, instanceToken: instance, release: "old", commit: "b".repeat(40) };
+    const process = { pid: state.pid, instanceId: "old-ready", releaseId: state.release };
+    const operation = () => installerCutoverOperation(store, dataDir);
+    const observe = () => ({ live: true, ready: true, process, installerCutover: installerCutoverSnapshot({ operation: operation(), runs: [] }) });
+    const target = { provider: "codex", threadId: "thread", streamId: "stream" };
+    const queued = new DeferredInputStore();
+    const intake = new DeferredInputService({ store: queued, removeFiles: async () => {}, notify: async () => {},
+      persist: async () => assert.fail("Queue admission must use the durable point-write owner"),
+      persistIntake: (item, destination, receipt) => runtimeStore.saveDeferredIntake({ item, destination, receipt }),
+    });
+    const delivered = [];
+    const coordinator = new RunCoordinator({
+      taskRuns: { forTask: () => null }, providers: { call: async () => {} },
+      externalActivity: async () => ({ state: "inactive" }), repositoryConflict: async () => null,
+      isRuntimeStopping: () => installerAdmissionClosed(operation()),
+      beginRun: async (_input, options) => ({ ...target, ...options, id: "run", status: "running" }),
+      deferInput: (...args) => intake.defer(...args),
+      rollbackAdmission: async () => {},
+      launchTurn: async (run, input) => delivered.push([run.clientUserMessageId, input, state.pid]),
+    });
+    const command = { input: "queued input", target, clientUserMessageId: "original-message", messageFingerprint: "original-payload" };
+    let dispatch;
+    const branchWait = new LocalWindowBranchWait({ root: runtimeRoot, dataDir,
+      control: async (action, params) => {
+        if (action === "runtime-health") return observe();
+        if (action === "installer-wait-cutover") {
+          return claimInstallerWaitCutover({ store, dataDir, observe, isStopping: () => false }, params);
+        }
+        assert.equal(action, "installer-wait-wake");
+        return wakeRefusedInstallerWait({ store, dataDir, wake: () => {
+          assert.equal(dispatch, undefined);
+          const [item] = queued.values();
+          dispatch = coordinator.startDeferred(item).then(() => queued.delete(item.id));
+        } }, params.operationId);
+      },
+    });
+    const nativeCalls = [];
+    const controller = new LocalWindowControl({ runtimeRoot, branchWait, observe: async () => state,
+      build: async () => ({ releaseId: "exact", commit }),
+      install: async () => assert.fail("Cannot install without a successful retirement"),
+      runHost: async (...args) => {
+        nativeCalls.push(args);
+        if (args[0] === "--local-window-retire") {
+          assert.equal(observe().installerCutover.admissionClosed, true);
+          const receipt = await coordinator.acceptClientInput(command);
+          assert.equal(receipt.reason, "runtime-restart");
+          assert.equal((await runtimeStore.load()).value.queuedInputs[0].clientUserMessageId, command.clientUserMessageId);
+          throw new Error("Desktop control request timed out before native intent");
+        }
+        assert.deepEqual(args, ["--local-window-retirement-status", original, "old"]);
+        throw Object.assign(new Error("Native status"), { code: nativeStatus === "refused" ? 2 : 1 });
+      },
+    });
+    const result = await controller.request({ action: "launch-branch-after-turns", id: original,
+      branch: { repository: runtimeRoot, ref: "refs/heads/feature", commit } });
+    const refused = nativeStatus === "refused";
+    assert.equal(result.operation.id, original);
+    assert.equal(result.operation.phase, refused ? "failed" : "unknown");
+    assert.equal(result.state, "ready");
+    assert.equal(result.pid, state.pid);
+    assert.equal(observe().installerCutover.admissionClosed, !refused);
+    assert.equal(store.getReadonly(original).phase, refused ? "installer-wait-refused" : "installer-stopping");
+    assert.equal((await controller.readOriginal(original)).phase, result.operation.phase);
+    assert.equal((await controller.status()).operation.phase, result.operation.phase);
+    assert.equal(nativeCalls.length, 2);
+    await dispatch;
+    assert.deepEqual(delivered, refused ? [[command.clientUserMessageId, command.input, state.pid]] : []);
+    assert.equal(queued.size, refused ? 0 : 1);
+    assert.equal((await controller.request({ action: "reconcile", id: original })).operation.phase, result.operation.phase);
+    assert.equal(nativeCalls.length, refused ? 2 : 3);
+    assert.equal(delivered.length, refused ? 1 : 0);
+  });
+}
 
 test("Stop retries the original retirement receipt without launching or installing", async (t) => {
   const runtimeRoot = await root();

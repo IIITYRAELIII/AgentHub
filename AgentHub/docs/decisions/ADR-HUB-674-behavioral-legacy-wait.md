@@ -19,12 +19,24 @@ standalone worker verifies that capability before creating a wait original.
 Its native-stop checkpoint requires the protected idle proof at the exact
 stopping revision. This uses the existing runtime and installer owners.
 
-A v1 reply or an earlier v2 reply alone cannot prove this invariant. The
-standalone wait refuses safely before admission on those installations,
-without choosing force, irrespective of version or hash. Users can finish
-work, stop Hub normally and install through the existing offline owner. The
-next wait update uses the new fence. A deliberate force request remains
-available and historical receipts retain their original semantics.
+A v1 reply or an earlier v2 reply alone cannot prove this invariant. Both
+2.1.26 and the unfenced protocol 2 predecessor can start a manual maintenance
+operation outside their installer message gate. Their ordinary shutdown also
+calls provider shutdown hooks before draining writers. Calling that shutdown
+between a read-only idle observation and the stop could interrupt new work.
+
+For an interactive first upgrade, continue in the same invocation using the
+existing installer worker and maintenance original. Prompt only after exact
+package preflight and retention of the old Host and Node handles. The
+operator finishes work, stops Hub normally, and confirms after the stop.
+The current revision and request digest bind the confirmation. The worker
+requires both original handles to signal and checks again for a live writer
+before the owner's stopped-only CAS. This path grants no native stop authority
+for the old processes. Apply and checked Ready, including recovery, use the
+same verified package path as guarded wait. Noninteractive wait requires the
+automatic fence. A deliberate force request remains available.
+Remove the interactive bridge when supported predecessor runtimes all provide
+the common drain fence.
 
 After confirmed retirement, recovery may preserve a separately verified
 prior Ready or inspect for an absent writer. It cannot adopt an externally
