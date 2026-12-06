@@ -140,6 +140,31 @@ function promptFileName(value) {
   return cleanDisplayName(value).replace(/[:\r\n]+/gu, " ").trim().slice(0, 180) || "Вложение";
 }
 
+function attachmentPathPrompt(attachments, metadata) {
+  return [
+    "# Files mentioned by the user:",
+    "",
+    ...attachments.flatMap((file, index) => [
+      `## ${promptFileName(metadata[index]?.name)}: ${path.resolve(file)}`,
+      "",
+    ]),
+    "## My request for Codex:",
+    "",
+  ].join("\n");
+}
+
+export function nativeAttachmentInput(input) {
+  const first = input[0];
+  if (first?.type !== "text" || typeof first.text !== "string"
+    || !input.some(item => item?.type === "localFile")) return input;
+  const files = input.filter(item => ["localImage", "localFile"].includes(item?.type)).map(item => item.path);
+  if (!files.every(file => typeof file === "string")) return input;
+  const prefix = attachmentPathPrompt(files, files.map(attachmentDescriptor));
+  return first.text.startsWith(prefix)
+    ? [{ ...first, text: first.text.slice(prefix.length) }, ...input.slice(1)]
+    : input;
+}
+
 export function messageInputWithAttachments(text, files, descriptors) {
   const attachments = Array.isArray(files) ? files : [];
   const metadata = Array.isArray(descriptors) ? descriptors : [];
@@ -148,18 +173,7 @@ export function messageInputWithAttachments(text, files, descriptors) {
     ? "Проанализируй приложенные файлы."
     : "Проанализируй приложенные изображения.";
   const request = String(text ?? "").trim() || defaultText;
-  const prompt = hasFiles
-    ? [
-      "# Files mentioned by the user:",
-      "",
-      ...attachments.flatMap((file, index) => [
-        `## ${promptFileName(metadata[index]?.name)}: ${path.resolve(file)}`,
-        "",
-      ]),
-      "## My request for Codex:",
-      request,
-    ].join("\n")
-    : request;
+  const prompt = hasFiles ? attachmentPathPrompt(attachments, metadata) + request : request;
   return [
     { type: "text", text: prompt },
     ...attachments.map((file, index) => ({

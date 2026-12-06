@@ -13,7 +13,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
-import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
+import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
@@ -75,6 +75,9 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   await mkdir(workingDirectory);
   assert.equal(spawnSync("git", ["init", "-q"], { cwd: workingDirectory, windowsHide: true }).status, 0);
   const requests = [];
+  const textAttachment = path.join(root, createAttachmentStorageName("заметка.md"));
+  const attachmentText = "Проверка точного UTF-8 вложения в OpenCode.";
+  await writeFile(textAttachment, attachmentText, "utf8");
   const completions = new Map();
   const live = [];
   const held = Promise.withResolvers();
@@ -112,6 +115,11 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       if (id === 4) {
         assert.ok(/first fixture prompt/u.test(JSON.stringify(input.input)) || input.previous_response_id,
           "repeat request contains preceding session context or its Responses reference");
+        const wireInput = JSON.stringify(input.input);
+        assert.equal(wireInput.split(attachmentText).length, 2, "the native model received the attached text once");
+        assert.ok(wireInput.includes("read the previous turn"), "the request is present alongside the attachment");
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false, "no storage ID is sent to the model");
+        assert.ok(wireInput.includes("заметка.md"), "the native part uses the public attachment name");
         return textResponse(res, id, "same session verified");
       }
       if (id === 5) {
@@ -173,7 +181,19 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     assert.match(await readFile(path.join(workingDirectory, "pilot.txt"), "utf8"), /^verified\r?\n$/u);
     assert.ok(live.some(([turnId, text]) => turnId === first.turnId && text === "fixture "));
     assert.ok(live.some(([, , count]) => count >= 2));
-    const second = await start("read the previous turn");
+    const invalidText = path.join(root, "bad.txt");
+    const archive = path.join(root, "archive.zip");
+    await writeFile(invalidText, Buffer.from([0xff, 0x00]));
+    await writeFile(archive, Buffer.from("synthetic archive"));
+    for (const [file, code] of [[invalidText, "ERR_OPENCODE_TEXT_READ"], [archive, "ERR_OPENCODE_ATTACHMENT_TYPE"]]) {
+      await assert.rejects(start(messageInputWithAttachments(
+        "read the file", [file], [attachmentDescriptor(file)],
+      )), { code, deliveryOutcome: "not-sent" });
+    }
+    assert.equal(requests.length, 3);
+    const second = await start(messageInputWithAttachments(
+      "read the previous turn", [textAttachment], [attachmentDescriptor(textAttachment)],
+    ));
     assert.equal(second.threadId, first.threadId);
     assert.notEqual(second.turnId, first.turnId);
     assert.equal((await completion(second)).answer, "same session verified");
@@ -680,7 +700,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
     const attachmentRoot = path.join(root, "attachments");
     await mkdir(attachmentRoot, { recursive: true });
-    const ignoredFile = path.join(attachmentRoot, "retained-fixture.txt");
+    const ignoredFile = path.join(attachmentRoot, "retained-fixture.zip");
     const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
     await writeFile(ignoredFile, "this attachment must remain available");
     await writeFile(image, Buffer.from(imageBase64, "base64"));

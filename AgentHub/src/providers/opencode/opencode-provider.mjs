@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { attachmentContentType, attachmentDescriptor, imageMatchesContentType } from "../../domain/attachment-files.mjs";
+import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
@@ -21,6 +22,8 @@ function turnIdFor(run, newest) {
 }
 
 const OPEN_CODE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const OPEN_CODE_TEXT_TYPES = new Set(["text/plain", "text/markdown", "text/csv", "application/json", "application/xml"]);
+const OPEN_CODE_ATTACHMENT_FORMATS = "OpenCode принимает PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml).";
 
 function unsentTurn(error) {
   return Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
@@ -37,23 +40,29 @@ async function messageParts(input) {
   if (typeof input === "string") return [{ type: "text", text: input }];
   if (!Array.isArray(input)) throw new TypeError("Invalid OpenCode message input");
   const parts = [];
-  for (const item of input) {
+  for (const item of nativeAttachmentInput(input)) {
     if (item?.type === "text") {
       parts.push({ type: "text", text: String(item.text ?? "") });
       continue;
     }
     const file = item?.path;
     const mime = typeof file === "string" ? attachmentContentType(file) : "";
-    if (item?.type !== "localImage" || !OPEN_CODE_IMAGE_TYPES.has(mime)) {
-      throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", "OpenCode принимает вложения PNG, JPEG, GIF и WebP.");
-    }
+    const image = item?.type === "localImage" && OPEN_CODE_IMAGE_TYPES.has(mime);
+    const text = item?.type === "localFile" && OPEN_CODE_TEXT_TYPES.has(mime);
+    if (!image && !text) throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", OPEN_CODE_ATTACHMENT_FORMATS);
     const bytes = await readFile(file).catch(() => null);
-    if (!bytes || !imageMatchesContentType(bytes, mime)) {
+    if (image && (!bytes || !imageMatchesContentType(bytes, mime))) {
       throw attachmentError("ERR_OPENCODE_IMAGE_READ", "OpenCode не удалось прочитать изображение.");
     }
-    parts.push({ type: "file", mime,
+    if (text && (!bytes || !isUtf8(bytes) || bytes.includes(0))) {
+      throw attachmentError("ERR_OPENCODE_TEXT_READ", "OpenCode не удалось прочитать файл как текст UTF-8.");
+    }
+    // The pinned OpenCode version expands text/plain data URLs directly into
+    // the model input without opening a filesystem path or requesting tool access.
+    const nativeMime = text ? "text/plain" : mime;
+    parts.push({ type: "file", mime: nativeMime,
       filename: attachmentDescriptor(file)?.name ?? path.basename(file),
-      url: `data:${mime};base64,${bytes.toString("base64")}`,
+      url: `data:${nativeMime};base64,${bytes.toString("base64")}`,
     });
   }
   return parts;
@@ -292,7 +301,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         }
         if (server.ownsConnection(prepared.connection)) break;
       } while (true);
-      if (parts.some(part => part.type === "file") && model.acceptsImages !== true) {
+      if (parts.some(part => part.type === "file" && OPEN_CODE_IMAGE_TYPES.has(part.mime)) && model.acceptsImages !== true) {
         throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
       }
       if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
