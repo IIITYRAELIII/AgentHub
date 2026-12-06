@@ -457,6 +457,26 @@ if (localWindowAction && ["localhost", "127.0.0.1", "[::1]"].includes(window.loc
 const serverComponents = document.querySelector("[data-server-components]");
 const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");
+const openCodeAccount = document.querySelector("[data-opencode-account]");
+const openCodeToggle = openCodeAccount?.querySelector("[data-opencode-providers-toggle]");
+const openCodeSummary = openCodeAccount?.querySelector("[data-opencode-saved-summary]");
+const openCodeSummaryStatus = openCodeAccount?.querySelector("[data-opencode-summary-status]");
+const openCodeDialog = document.querySelector("[data-opencode-providers]");
+const openCodeSavedList = openCodeDialog?.querySelector("[data-opencode-saved-list]");
+const openCodeSearch = openCodeDialog?.querySelector("[data-opencode-provider-search]");
+const openCodeResults = openCodeDialog?.querySelector("[data-opencode-provider-results]");
+const openCodeEditor = openCodeDialog?.querySelector("[data-opencode-provider-editor]");
+const openCodeKey = openCodeEditor?.querySelector("[data-opencode-key]");
+const openCodeKeyField = openCodeEditor?.querySelector("[data-opencode-key-field]");
+const openCodeKeyLabel = openCodeEditor?.querySelector("[data-opencode-key-label]");
+const openCodeProviderName = openCodeEditor?.querySelector("[data-opencode-provider-name]");
+const openCodeSaveKey = openCodeEditor?.querySelector("[data-opencode-key-save]");
+const openCodeRemoveKey = openCodeEditor?.querySelector("[data-opencode-key-remove]");
+const openCodeStatus = openCodeDialog?.querySelector("[data-opencode-credentials-status]");
+let changeOpenCodeCredential = null;
+let openCodeProviders = null;
+let openCodeSelectedId = null;
+let openCodeBusy = false;
 const serverConfig = document.querySelector("[data-server-config]");
 
 const dialog = document.querySelector("[data-text-dialog]");
@@ -1261,15 +1281,17 @@ function enhanceThemedSelect(select) {
     if (menu.hidden) return;
     const rect = button.getBoundingClientRect();
     const margin = 8;
-    const below = window.innerHeight - rect.bottom - margin;
-    const above = rect.top - margin;
-    const maxHeight = Math.max(128, Math.min(320, Math.max(below, above)));
-    menu.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - rect.width - margin))}px`;
-    menu.style.width = `${rect.width}px`;
+    const gap = 5;
+    const below = window.innerHeight - rect.bottom - margin - gap;
+    const above = rect.top - margin - gap;
+    const width = Math.min(rect.width, window.innerWidth - 2 * margin);
+    menu.style.width = `${width}px`;
+    menu.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin))}px`;
+    const contentHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+    const opensBelow = below >= Math.min(320, contentHeight) || below >= above;
+    const maxHeight = Math.max(0, Math.min(320, opensBelow ? below : above));
     menu.style.maxHeight = `${maxHeight}px`;
-    menu.style.top = below >= Math.min(menu.scrollHeight, maxHeight) || below >= above
-      ? `${rect.bottom + 5}px`
-      : `${Math.max(margin, rect.top - Math.min(menu.scrollHeight, maxHeight) - 5)}px`;
+    menu.style.top = opensBelow ? `${rect.bottom + gap}px` : `${rect.top - gap - menu.offsetHeight}px`;
   };
   const close = ({ restoreFocus = false } = {}) => {
     if (menu.hidden) return;
@@ -1300,6 +1322,9 @@ function enhanceThemedSelect(select) {
     const focused = menu.contains(document.activeElement) ? document.activeElement : null;
     const focusedAction = focused?.dataset.selectAction;
     const focusedValue = focused?.dataset.value;
+    const wrapLabels = select.dataset.openCodeModelCatalog === "true";
+    shell.toggleAttribute("data-wrap-labels", wrapLabels);
+    menu.toggleAttribute("data-wrap-labels", wrapLabels);
     const items = options();
     const hasActions = items.some((item) => item.action);
     if (hasActions) menu.removeAttribute("aria-activedescendant");
@@ -1346,6 +1371,7 @@ function enhanceThemedSelect(select) {
     }
   };
   const open = () => {
+    if (select.dataset.openCodeModelCatalog === "true") emit("opencode:models");
     if (button.disabled) return;
     if (openThemedSelect && openThemedSelect !== state) {
       openThemedSelect.close();
@@ -3748,6 +3774,7 @@ function activateView(view) {
   }
   if (view === "server") {
     if (lastServerPayload) renderServerStatus(lastServerPayload);
+    if (openCodeAccount && !openCodeAccount.hidden) emit("opencode:credentials");
     emit("devices:refresh");
   }
 }
@@ -4014,7 +4041,7 @@ telegram?.onEvent?.("fullscreenFailed", (event) => {
 
 /* ============================================================ список задач */
 
-const providerLabels = { codex: "Codex", claude: "Claude" };
+const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 
 function streamProviderModelTitle({ provider = "", agentLabel = "", modelLabel = "" } = {}) {
   const normalizedProvider = String(provider ?? "").trim();
@@ -5314,7 +5341,7 @@ function renderWorkspaceMessageSearch() {
         title: "Открыть сообщение",
       }, [
         el("span", { class: "workspace-message-search-hit-meta" }, [
-          el("strong", { text: result.author || (result.role === "user" ? "Вы" : result.provider === "claude" ? "Claude" : "Codex") }),
+          el("strong", { text: result.author || (result.role === "user" ? "Вы" : providerLabels[result.provider] ?? "Codex") }),
           el("span", { text: occurred && Number.isFinite(occurred.getTime())
             ? occurred.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" })
             : "" }),
@@ -12139,6 +12166,7 @@ function setDialogSettingsOpen(open) {
   if (visible) {
     streamCardReturnFocus = document.activeElement;
     renderDialogSettings();
+    if (task?.provider === "opencode") emit("opencode:models");
     dialogSettings.hidden = false;
     if (!dialogSettings.open) dialogSettings.showModal();
     dialogStreamName?.focus();
@@ -12736,16 +12764,21 @@ function renderDialogSettings() {
       ? state.options.provider
       : [{ value: task?.provider ?? "", label: task?.agentLabel || providerLabels[task?.provider] || "—" }],
     model: state.options.modelOptionsByProvider?.[effectiveProvider] ?? state.options.model,
-    reasoning: state.options.reasoningOptionsByProvider?.[effectiveProvider]
-      ?? state.options.reasoning,
-    mode: state.options.mode,
+    reasoning: effectiveProvider === "opencode" ? []
+      : state.options.reasoningOptionsByProvider?.[effectiveProvider] ?? state.options.reasoning,
+    mode: effectiveProvider === "opencode" ? [] : state.options.mode,
   };
   for (const [group, values] of Object.entries(optionGroups)) {
     const container = dialogSettings.querySelector(`[data-dialog-options='${group}']`);
     if (!container) continue;
-    if (group === "model") container.dataset.modelCatalogRefresh = String(effectiveProvider === "codex");
+    if (group === "model") {
+      container.dataset.modelCatalogRefresh = String(effectiveProvider === "codex");
+      container.dataset.openCodeModelCatalog = String(effectiveProvider === "opencode");
+    }
     container.replaceChildren();
-    const saved = String(selection?.[group] ?? "").trim();
+    const configured = String(selection?.[group] ?? "").trim();
+    const saved = group === "model" && effectiveProvider === "opencode" && configured && !configured.includes("/")
+      ? `openai/${configured}` : configured;
     if (!Array.isArray(values) || values.length === 0) {
       if (container instanceof HTMLSelectElement) {
         container.append(el("option", { value: "", selected: true,
@@ -12768,7 +12801,7 @@ function renderDialogSettings() {
     for (const option of values) {
       const value = typeof option === "string" ? option : option.value;
       const label = typeof option === "string" ? option : (option.label ?? option.value);
-      const active = selection?.[group] === value;
+      const active = saved === value;
       container.append(container instanceof HTMLSelectElement
         ? el("option", { value, selected: active, text: label })
         : el("button", {
@@ -12867,6 +12900,7 @@ function selectDialogSetting(group, value) {
     if (group === "provider") {
       task.provider = value;
       task.agentLabel = providerLabels[value] ?? value;
+      if (value === "opencode") emit("opencode:models");
       const models = state.options.modelOptionsByProvider?.[value] ?? [];
       if (!models.some((option) => option.value === task.streamSettings.model)) {
         task.streamSettings.model = models[0]?.value ?? "";
@@ -13140,6 +13174,107 @@ const SERVER_CONFIG_ADVANCED_COLUMNS = Object.freeze([
   Object.freeze(["deferredInputTtlHours", "progressStartDelayMs"]),
   Object.freeze(["deliveryRetryIntervalSeconds", "logMaxFiles"]),
 ]);
+
+const openCodeHasSavedKey = provider => provider.saved ?? provider.connected;
+
+function selectedOpenCodeProvider() {
+  return openCodeProviders?.find(provider => provider.id === openCodeSelectedId);
+}
+
+function renderOpenCodeProviderList(container, providers, empty, select = false) {
+  if (!providers.length) {
+    container.replaceChildren(el("span", { class: "setting-empty", text: empty }));
+    return;
+  }
+  container.replaceChildren(el("ul", { class: "opencode-provider-list" }, providers.map(provider => {
+    const name = select ? el("button", { type: "button", class: "chip-button ghost", text: provider.name,
+      "data-opencode-provider-choice": provider.id,
+      "aria-pressed": String(provider.id === openCodeSelectedId) }) : el("span", { text: provider.name });
+    return el("li", {}, [name, ...(provider.available === false
+      ? [el("small", { class: "setting-empty", text: "Вне каталога" })] : [])]);
+  })));
+}
+
+function renderOpenCodeProviderSearch() {
+  const query = openCodeSearch.value.trim().toLowerCase();
+  openCodeResults.hidden = !query;
+  if (!query) {
+    openCodeResults.replaceChildren();
+    return;
+  }
+  const matches = (openCodeProviders ?? []).filter(provider => provider.available !== false
+    && (provider.name.toLowerCase().includes(query) || provider.id.toLowerCase().includes(query)));
+  renderOpenCodeProviderList(openCodeResults, matches, openCodeBusy ? "Загрузка…" : "Провайдеры не найдены", true);
+}
+
+function renderOpenCodeProviderEditor() {
+  const provider = selectedOpenCodeProvider();
+  if (openCodeEditor.dataset.provider !== provider?.id || provider?.available === false) openCodeKey.value = "";
+  openCodeEditor.hidden = !provider;
+  openCodeEditor.dataset.provider = provider?.id ?? "";
+  if (!provider) return;
+  const available = provider.available !== false;
+  const saved = openCodeHasSavedKey(provider);
+  const label = `${saved ? "Заменить" : "Сохранить"} ключ`;
+  openCodeProviderName.textContent = provider.name;
+  openCodeKeyLabel.textContent = `API-ключ ${provider.name}`;
+  openCodeKeyField.hidden = !available;
+  openCodeKey.disabled = !available || openCodeBusy;
+  openCodeSaveKey.hidden = !available;
+  openCodeSaveKey.disabled = openCodeBusy;
+  openCodeSaveKey.textContent = label;
+  openCodeSaveKey.setAttribute("aria-label", `${label} ${provider.name}`);
+  openCodeRemoveKey.hidden = !saved;
+  openCodeRemoveKey.disabled = openCodeBusy;
+  openCodeRemoveKey.setAttribute("aria-label", `Удалить ключ ${provider.name}`);
+}
+
+function renderOpenCodeProviderDialog() {
+  if (!openCodeDialog?.open) return;
+  const saved = (openCodeProviders ?? []).filter(openCodeHasSavedKey);
+  const focusWasInEditor = openCodeEditor.contains(document.activeElement);
+  renderOpenCodeProviderList(openCodeSavedList, saved, "Ключи пока не добавлены", true);
+  renderOpenCodeProviderSearch();
+  renderOpenCodeProviderEditor();
+  if (focusWasInEditor && openCodeEditor.hidden) openCodeSearch.focus();
+}
+
+openCodeToggle?.addEventListener("click", () => {
+  openCodeDialog.showModal();
+  renderOpenCodeProviderDialog();
+  openCodeSearch.focus();
+  emit("opencode:credentials");
+});
+openCodeDialog?.querySelector("[data-opencode-providers-close]")?.addEventListener("click", () => openCodeDialog.close());
+openCodeDialog?.addEventListener("close", () => {
+  openCodeKey.value = "";
+  openCodeSearch.value = "";
+  openCodeSelectedId = null;
+  openCodeEditor.hidden = true;
+});
+openCodeSearch?.addEventListener("input", renderOpenCodeProviderSearch);
+openCodeDialog?.addEventListener("click", event => {
+  const choice = event.target.closest("[data-opencode-provider-choice]");
+  if (!choice) return;
+  openCodeSelectedId = choice.dataset.opencodeProviderChoice;
+  renderOpenCodeProviderDialog();
+  const field = openCodeKeyField.hidden ? openCodeRemoveKey : openCodeKey;
+  (field.disabled ? openCodeSearch : field).focus();
+});
+openCodeEditor?.addEventListener("submit", event => {
+  event.preventDefault();
+  const provider = selectedOpenCodeProvider();
+  if (!provider || provider.available === false || openCodeBusy) return;
+  const key = openCodeKey.value.trim();
+  openCodeKey.value = "";
+  if (key) void changeOpenCodeCredential?.({ operation: "save", provider: provider.id, key });
+});
+openCodeRemoveKey?.addEventListener("click", () => {
+  const provider = selectedOpenCodeProvider();
+  if (!provider || !openCodeHasSavedKey(provider) || openCodeBusy) return;
+  openCodeKey.value = "";
+  void changeOpenCodeCredential?.({ operation: "remove", provider: provider.id });
+});
 
 function renderServerStatus(payload = {}) {
   if (!serverState || !serverFacts || !serverComponents || !serverConfig) return;
@@ -13636,7 +13771,7 @@ async function handleAction(action, trigger, event) {
       openNewWorkspaceCard();
       break;
     case "task-new": {
-      const provider = ["codex", "claude"].includes(trigger?.dataset?.provider)
+      const provider = state.options.provider.some(entry => entry.value === trigger?.dataset?.provider)
         ? trigger.dataset.provider
         : (currentTask()?.provider ?? "codex");
       const title = await askText({ title: "Название новой задачи" });
@@ -14485,6 +14620,27 @@ const AgentHub = {
     lastServerPayload = payload ?? {};
     renderBugReportAccount();
     if (root.dataset.view === "server") renderServerStatus(lastServerPayload);
+  },
+  bindOpenCodeCredentialHandler(handler) {
+    changeOpenCodeCredential = handler;
+  },
+  setOpenCodeAvailable(available) {
+    if (!openCodeAccount || openCodeAccount.hidden === !available) return;
+    openCodeAccount.hidden = !available;
+    if (!available && openCodeDialog?.open) openCodeDialog.close();
+    if (available && root.dataset.view === "server") emit("opencode:credentials");
+  },
+  setOpenCodeProviders(providers, status, busy = false) {
+    if (!openCodeSummary) return;
+    openCodeBusy = busy;
+    openCodeSummaryStatus.textContent = status ?? "";
+    openCodeStatus.textContent = status ?? "";
+    if (providers) {
+      openCodeProviders = providers;
+      if (!selectedOpenCodeProvider()) openCodeSelectedId = null;
+      renderOpenCodeProviderList(openCodeSummary, providers.filter(openCodeHasSavedKey), "Ключи пока не добавлены");
+    }
+    renderOpenCodeProviderDialog();
   },
   setGitHubAccount(payload, error = "") {
     if (payload) lastServerPayload = { ...(lastServerPayload ?? {}), githubAccount: payload };

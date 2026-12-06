@@ -1875,6 +1875,13 @@
             <div class="server-component-grid" data-server-accounts>
               <span class="setting-empty">Загрузка…</span>
             </div>
+            <div class="server-component" data-opencode-account hidden>
+              <span class="server-component-name">OpenCode</span>
+              <button type="button" class="chip-button" data-opencode-providers-toggle
+                aria-haspopup="dialog" aria-controls="opencode-providers">API-провайдеры</button>
+              <div data-opencode-saved-summary></div>
+              <small data-opencode-summary-status></small>
+            </div>
             <div class="server-component github-account" data-github-account></div>
           </section>
 
@@ -1911,6 +1918,37 @@
 
     </div>
   </main>
+
+  <dialog id="opencode-providers" class="opencode-providers-modal" data-opencode-providers
+    aria-labelledby="opencode-providers-title">
+    <header>
+      <h2 id="opencode-providers-title">API-провайдеры OpenCode</h2>
+      <button type="button" class="chip-button ghost" data-opencode-providers-close>Закрыть</button>
+    </header>
+    <div class="opencode-providers-body">
+      <section aria-labelledby="opencode-saved-title">
+        <h3 id="opencode-saved-title">Сохранённые провайдеры</h3>
+        <div data-opencode-saved-list></div>
+      </section>
+      <label class="opencode-provider-field">
+        <span>Поиск по названию или ID</span>
+        <input type="search" data-opencode-provider-search autocomplete="off" spellcheck="false">
+      </label>
+      <div data-opencode-provider-results hidden></div>
+      <form class="opencode-provider-key" data-opencode-provider-editor hidden>
+        <strong data-opencode-provider-name></strong>
+        <label class="opencode-provider-field" data-opencode-key-field hidden>
+          <span data-opencode-key-label>API-ключ</span>
+          <input type="password" data-opencode-key autocomplete="off" spellcheck="false" maxlength="1024" required>
+        </label>
+        <div class="server-account-actions">
+          <button type="submit" class="chip-button" data-opencode-key-save></button>
+          <button type="button" class="chip-button ghost" data-opencode-key-remove>Удалить ключ</button>
+        </div>
+      </form>
+      <small data-opencode-credentials-status role="status"></small>
+    </div>
+  </dialog>
 
   <!-- Мобильная нижняя навигация: задачи · чат · журнал без горизонтальной прокрутки. -->
   <nav class="mobile-nav" data-mobile-nav aria-label="Навигация">

@@ -22,40 +22,43 @@ export function createDesktopTaskCreationPreparation({
     taskId = null,
     taskNumber = null,
   } = {}) {
-    const normalizedProvider = targetProvider === "claude" ? "claude" : "codex";
+    const normalizedProvider = ["claude", "opencode"].includes(targetProvider) ? targetProvider : "codex";
     const requestedDirectory = [workingDirectory, project, selectedProjectRoot()]
       .map((value) => String(value ?? "").trim())
       .find(Boolean) ?? "";
-    const selectedProject = await configuredProjectForTaskWorkingDirectory({
+    const selectedProject = normalizedProvider === "opencode" ? null : await configuredProjectForTaskWorkingDirectory({
       workingDirectory: requestedDirectory,
       findProject,
       taskGitWorkspaces,
       taskId,
       taskNumber,
     });
-    if (!selectedProject) {
+    if (normalizedProvider !== "opencode" && !selectedProject) {
       throw new Error("Рабочая директория должна находиться внутри настроенного репозитория");
     }
+    const projectRoot = requestedDirectory || selectedProject?.path;
+    const threadTitle = String(title ?? "").trim();
     selectionStore.selectTask({
-      activeProjectRoot: requestedDirectory || selectedProject.path,
+      activeProjectRoot: projectRoot,
       activeProvider: normalizedProvider,
       threadId: null,
       streamId,
-      activeThreadTitle: String(title ?? "").trim(),
+      activeThreadTitle: threadTitle,
     });
-    if (model) {
+    if (model && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexModel(model);
       else agentPreferences.setClaudeModel(model);
     }
-    if (reasoning) {
+    if (reasoning && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexReasoning(reasoning);
       else agentPreferences.setClaudeReasoning(reasoning);
     }
-    if (mode) {
+    if (mode && normalizedProvider !== "opencode") {
       if (normalizedProvider === "codex") agentPreferences.setCodexMode(mode);
       else agentPreferences.setClaudeMode(mode);
     }
-    if (typeof targetAutoApprove === "boolean") hostState.setAutoApprove(targetAutoApprove);
+    if (normalizedProvider !== "opencode" && typeof targetAutoApprove === "boolean") hostState.setAutoApprove(targetAutoApprove);
     await saveState();
+    return { provider: normalizedProvider, projectRoot, title: threadTitle };
   };
 }
