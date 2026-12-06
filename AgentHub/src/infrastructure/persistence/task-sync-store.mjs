@@ -1,4 +1,5 @@
-import { userDisplayText } from "../../domain/user-message-display.mjs";
+import { receiptUserDisplay, userDisplayText } from "../../domain/user-message-display.mjs";
+import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, unlink } from "node:fs/promises";
@@ -83,6 +84,20 @@ function cleanAttachments(attachments) {
 
 function cleanResponseAnnotations(annotations) {
   return normalizedResponseAnnotations(annotations);
+}
+
+function storedUserAnnotationFields(row, provider, clientUserMessageId) {
+  let stored;
+  try { stored = JSON.parse(row.response_annotations_json); } catch { /* Corrupt metadata is omitted. */ }
+  const explicit = stored?.version === 1 && Array.isArray(stored.annotations);
+  // Old rows encoded both omission and an empty array as []. Only a complete
+  // container in this exact user row can restore the old unstamped projection.
+  // Retire this compatibility when pre-versioned rows no longer need to open.
+  const annotations = explicit ? stored.annotations : Array.isArray(stored) && stored.length ? stored : undefined;
+  return responseAnnotationFields({
+    responseAnnotations: annotations,
+    responseAnnotationRequest: row.response_annotation_request || undefined,
+  }, provider === "codex" && clientUserMessageId ? row.text : "");
 }
 
 function cleanResponseAnnotationReferences(references) {
@@ -294,7 +309,8 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
               : {}),
             ...(message?.phase ? { phase: cleanText(message.phase, 40) } : {}),
             ...(message?.time ? { time: cleanText(message.time, 80) } : {}),
-            responseAnnotations: cleanResponseAnnotations(message?.responseAnnotations),
+            ...(role === "user" ? responseAnnotationFields(message,
+              provider === "codex" && message.clientUserMessageId ? message.text : "") : { responseAnnotations: [] }),
             ...(Array.isArray(message?.responseAnnotationReferences)
               ? {
                 responseAnnotationReferences: cleanResponseAnnotationReferences(
@@ -407,7 +423,7 @@ function canonicalTerminalAgentSource(existingMessages, turnId, incomingMessage)
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-function preserveDurableResponseAnnotationReferences(existingHistory, incomingHistory) {
+function preserveDurableResponseAnnotations(existingHistory, incomingHistory) {
   const existingTurns = new Map((Array.isArray(existingHistory) ? existingHistory : []).flatMap((turn) => {
     const id = String(turn?.id ?? "").trim();
     return id ? [[id, turn]] : [];
@@ -439,6 +455,17 @@ function preserveDurableResponseAnnotationReferences(existingHistory, incomingHi
       next.messages = turn.messages.map((message) => {
         const itemId = String(message?.itemId ?? "").trim();
         const existingMessage = itemId ? byItemId.get(itemId) : null;
+        if (message.role === "user") {
+          const id = message.clientUserMessageId;
+          if (!id || Array.isArray(message.responseAnnotations) || !Array.isArray(existingMessage?.responseAnnotations)
+            || existingMessage.role !== "user" || existingMessage.clientUserMessageId !== id
+            || ![existingTurn.messages, turn.messages].every(messages =>
+              messages.filter(candidate => candidate.role === "user" && candidate.clientUserMessageId === id).length === 1)) {
+            return message;
+          }
+          return { ...message, responseAnnotations: existingMessage.responseAnnotations,
+            responseAnnotationRequest: message.responseAnnotationRequest ?? existingMessage.responseAnnotationRequest };
+        }
         const terminalSource = existingMessage ?? canonicalTerminalAgentSource(
           Array.isArray(existingTurn.messages) ? existingTurn.messages : [],
           String(turn?.id ?? "").trim(),
@@ -682,7 +709,14 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
       attachments = [message.attachments, current?.attachments, rootAttachments]
         .find((value) => Array.isArray(value) && value.length) ?? [];
     }
-    return { ...structuredClone(message), attachments: cleanAttachments(attachments) };
+    const display = receiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
+    const metadata = responseAnnotationFields({
+      responseAnnotations: receiptResult.responseAnnotations ?? message.responseAnnotations ?? current?.responseAnnotations,
+      responseAnnotationRequest: receiptResult.responseAnnotationRequest
+        ?? current?.responseAnnotationRequest ?? message.responseAnnotationRequest,
+    }, provider === "codex" ? message.text : "");
+    return { ...structuredClone(message), ...metadata, ...(display ? { userDisplay: display } : {}),
+      attachments: cleanAttachments(attachments) };
   });
   return {
     ...turn,
@@ -1627,7 +1661,8 @@ export class LocalTaskSyncStore {
         ...(row.model ? { model: String(row.model) } : {}),
         ...(row.phase ? { phase: String(row.phase) } : {}),
         ...(row.time ? { time: String(row.time) } : {}),
-        responseAnnotations: cleanResponseAnnotations(parseJsonArray(row.response_annotations_json)),
+        ...(row.role === "user" ? storedUserAnnotationFields(row, row.provider, row.client_user_message_id)
+          : { responseAnnotations: [] }),
         ...(Array.isArray(responseAnnotationReferences)
           ? { responseAnnotationReferences }
           : {}),
@@ -2152,7 +2187,8 @@ export class LocalTaskSyncStore {
           message.phase ?? null,
           message.time ?? null,
           JSON.stringify(message.origin ?? {}),
-          JSON.stringify(message.responseAnnotations),
+          JSON.stringify(message.role === "user" && Array.isArray(message.responseAnnotations)
+            && !message.responseAnnotations.length ? { version: 1, annotations: [] } : message.responseAnnotations ?? []),
           message.responseAnnotationRequest ?? "",
           JSON.stringify(Array.isArray(message.responseAnnotationReferences) && !message.responseAnnotationReferences.length
             ? { version: 1, references: [] } : message.responseAnnotationReferences ?? []),
@@ -2823,7 +2859,7 @@ export class LocalTaskSyncStore {
     const durableAttachments = preserveDurableAttachments(existing.history, reconciledHistory);
     const durableHistory = preserveDurableChronology(existing.history, durableAttachments);
     const enrichedHistory = this.#withJournalSubagentModels(task, durableHistory);
-    const durableMetadataHistory = preserveDurableResponseAnnotationReferences(existing.history, enrichedHistory);
+    const durableMetadataHistory = preserveDurableResponseAnnotations(existing.history, enrichedHistory);
     const displayHistory = preserveUserDisplay(existing.history, durableMetadataHistory, task);
     const cleanedHistory = cleanHistory(displayHistory, this.#historyLimit, { provider: task.provider });
     const effectiveSnapshot = terminalSafeSnapshot(existing, snapshot?.historyOnly ? null : snapshot, terminals);
@@ -3162,12 +3198,12 @@ export class LocalTaskSyncStore {
     if (rows.length > 1) return { ambiguous: true };
     const row = rows[0];
     if (!row || row.turn_position >= quoting[0].position) return null;
-    const annotations = cleanResponseAnnotations(parseJsonArray(row.response_annotations_json));
-    if (!annotations.length || !row.id || !row.item_id) return null;
+    const fields = storedUserAnnotationFields(row, provider, clientUserMessageId);
+    if (!fields.responseAnnotations?.length || !row.id || !row.item_id) return null;
     return {
       provider, threadId, turnId: row.id, clientUserMessageId, itemId: row.item_id,
-      text: row.response_annotation_request || row.display_text || row.text,
-      responseAnnotations: annotations,
+      text: fields.responseAnnotationRequest ?? (row.display_text || row.text),
+      responseAnnotations: fields.responseAnnotations,
     };
   }
 

@@ -3550,7 +3550,7 @@ test("provisional exact final skips the terminal read when no exact annotation i
   for (const { projected, users, receiptAnnotations, expectedAnnotations } of [
     { projected: [], users: [thin] },
     { projected: references, users: [{ ...thin, responseAnnotations: annotations }], expectedAnnotations: annotations },
-    { projected: references, users: [{ ...thin, responseAnnotations: [] }] },
+    { projected: references, users: [{ ...thin, responseAnnotations: [] }], expectedAnnotations: [] },
     { projected: references, users: [thin, { ...thin, itemId: "ambiguous" }] },
     { projected: references, users: [thin], receiptAnnotations: annotations, expectedAnnotations: annotations },
   ]) {

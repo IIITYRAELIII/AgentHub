@@ -60,11 +60,8 @@ function mergeOwnedMessage(current, observed) {
   );
   if (attachments.length) merged.attachments = attachments;
   for (const field of ["responseAnnotations", "responseAnnotationReferences"]) {
-    const owned = Array.isArray(current?.[field]) ? current[field] : [];
-    const provider = Array.isArray(observed?.[field]) ? observed[field] : [];
-    if (owned.length || provider.length) {
-      merged[field] = structuredClone(owned.length ? owned : provider);
-    }
+    const annotations = Array.isArray(current?.[field]) ? current[field] : observed?.[field];
+    if (Array.isArray(annotations)) merged[field] = structuredClone(annotations);
   }
   if (!String(current?.responseAnnotationRequest ?? "").trim()
     && String(observed?.responseAnnotationRequest ?? "").trim()) {

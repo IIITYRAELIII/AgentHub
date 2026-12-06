@@ -175,6 +175,19 @@ final and a browser frame with working cards are separate observations.
   identified packet. Keep projected references and explicit annotation
   arrays, including empty arrays. Skip the terminal read when the projected
   references are empty or their source annotations are already available.
+- **Terminal history and retained source rows.** The first ordinary history
+  read can arrive after the terminal snapshot and before that revision is
+  projected into SQLite. Carry the exact revision in that same request and
+  reuse the committed final and its addressed packets. A synthesized final
+  without reference metadata is provisional even if its turn is completed.
+  Terminal identity repair can retain the original user container while an
+  older SQLite row represents missing annotations as a bare []. Recover the
+  container from that exact user row, using the same projection as live and
+  history. Newly stored explicit [] stays a clear through SQL reopen and
+  subsequent omitted fields. Compare the first history paint, direct open
+  and reload with two different command IDs that both use index 1. Count
+  history and exact terminal reads and verify that the resolved source is
+  the addressed user's own annotation.
 - **Batch identity.** Citation indices are local to a batch. Two steers can
   both contain citation 1. Carry the exact address through command intake,
   provider input, parsing, storage and rendering. Decode a valid compact
