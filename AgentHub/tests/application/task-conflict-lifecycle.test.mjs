@@ -86,6 +86,16 @@ test("Close follows an installation-root junction registered by Windows Git", { 
   await git(f.primary, "worktree", "add", "-b", taskBranchName(task.id, f.primary), owned.root, "main");
   const sibling = { root: path.join(f.root, "data", "task-worktrees", randomUUID(), taskRepositoryKey(f.primary)) };
   await git(f.primary, "worktree", "add", "--detach", sibling.root, "main");
+  const external = path.join(f.root, "external-sibling");
+  await git(f.primary, "worktree", "add", "--detach", external, "main");
+  const externalGit = path.join(external, ".git");
+  const externalAdmin = await git(external, "rev-parse", "--absolute-git-dir");
+  const externalBackPointer = path.join(externalAdmin, "gitdir");
+  const previousBackPointer = await readFile(externalBackPointer);
+  const staleAdmin = path.join(f.root, "old-primary", ".git", "worktrees", path.basename(externalAdmin));
+  const stalePointer = Buffer.from("gitdir: " + staleAdmin.replaceAll(path.sep, "/") + "\n");
+  await exec("attrib.exe", ["-h", "-s", externalGit], { windowsHide: true });
+  await writeFile(externalGit, stalePointer);
   const oldData = path.join(f.root, "data");
   const newData = path.join(f.root, "physical");
   await rename(oldData, newData);
@@ -104,6 +114,8 @@ test("Close follows an installation-root junction registered by Windows Git", { 
   assert.equal(await list(), before.split("\n\n").filter(record => !record.startsWith("worktree " + ownedRegistration + "\n")).join("\n\n"));
   await assert.rejects(lstat(path.join(newData, path.relative(oldData, owned.root))), { code: "ENOENT" });
   assert.deepEqual(await readFile(path.join(sibling.root, "app.txt")), siblingBody);
+  assert.deepEqual(await readFile(externalGit), stalePointer);
+  assert.deepEqual(await readFile(externalBackPointer), previousBackPointer);
   assert.ok((await lstat(oldData)).isSymbolicLink());
 });
 

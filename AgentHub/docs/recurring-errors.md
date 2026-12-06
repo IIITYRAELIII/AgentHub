@@ -422,10 +422,11 @@ Confirm that unrelated roots and dirty files retain their contents.
 After a Windows installation move, a linked Task worktree can still be
 registered through the old installation junction. Match the exact managed
 suffix and both physical paths, then check the checkout's Git admin directory
-and its back-pointer under the repository lease. Repair the registration with
-Git before removing the physical checkout. Exercise repeated Close and a
-foreign installation with the same suffix. This recovery applies while Git
-still holds legacy registrations through the old junction.
+and its back-pointer under the repository lease. Remove by the exact Git
+registration path. Git's worktree repair can rewrite pointers in unrelated
+checkouts. Exercise repeated Close, a foreign installation with the same
+suffix and an unrelated checkout with a stale pointer. This recovery applies
+while Git still holds legacy registrations through the old junction.
 
 ### R51. A portable installation is rejected for missing a local source path
 Verify the installed manifest against its retained prepared provenance and the

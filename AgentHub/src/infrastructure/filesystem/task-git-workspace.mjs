@@ -8607,7 +8607,7 @@ export class TaskGitWorkspaceService {
     return { repositories: [...repositories], legacyIntegrateCaptures: await this.#legacyCloseIntegrateCaptures(id, repositories) };
   }
 
-  async #repairCloseWorktreeAlias({ linked, checkout, repository, lease }) {
+  async #isOwnedCloseWorktreeAlias({ linked, checkout, repository, lease }) {
     // Older Git registrations can retain an installation-root junction above the managed suffix.
     const suffix = path.relative(this.dataDir, checkout);
     const aliasRoot = path.resolve(linked, ...suffix.split(path.sep).map(() => ".."));
@@ -8617,10 +8617,9 @@ export class TaskGitWorkspaceService {
       throw Error("Registered Task worktree belongs to another installation path");
     }
     await assertPlainIsolationPath(checkout);
-    const pointer = path.join(checkout, ".git");
     const git = (cwd, args) => this.#runOwned(args, { cwd, lease });
     if (path.relative(checkout, await realpath(linked)) !== ""
-        || !(await lstat(pointer)).isFile()) {
+        || !(await lstat(path.join(checkout, ".git"))).isFile()) {
       throw Error("Registered Task worktree no longer matches its physical checkout");
     }
     const common = (await git(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
@@ -8633,10 +8632,6 @@ export class TaskGitWorkspaceService {
     if (!(await lstat(registration)).isFile()
         || path.relative(path.join(linked, ".git"), (await readFile(registration, "utf8")).trim()) !== "") {
       throw Error("Task checkout does not own the registered Git worktree");
-    }
-    await git(repository, ["worktree", "repair", "--", checkout]);
-    if (path.relative(pointer, (await readFile(registration, "utf8")).trim()) !== "") {
-      throw Error("Git did not repair the Task worktree registration");
     }
     return true;
   }
@@ -8680,10 +8675,11 @@ export class TaskGitWorkspaceService {
           }
           if (path.relative(checkout, linked) === "") {
             await assertPlainIsolationPath(checkout);
-          } else if (!await this.#repairCloseWorktreeAlias({ linked, checkout, repository, lease: owner })) {
+          } else if (!await this.#isOwnedCloseWorktreeAlias({ linked, checkout, repository, lease: owner })) {
             continue;
           }
-          await this.#runOwned(["worktree", "remove", "--force", "--force", "--", checkout], {
+          // Use the verified registration path. Git's repair command also visits unrelated worktrees.
+          await this.#runOwned(["worktree", "remove", "--force", "--force", "--", linked], {
             cwd: repository, lease: owner, timeoutMs: 120_000,
           });
           removed.worktrees.push(checkout);
