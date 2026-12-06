@@ -105,6 +105,31 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
 
+  function recordSpend(state, part, finishedAt) {
+    const write = server.spend?.record(state.spendGeneration, part, finishedAt);
+    write?.catch(() => warn("OpenCode observed spend could not be saved"));
+  }
+
+  function readMessageSpend(state, message) {
+    const info = message?.info;
+    if (!isAssistantForTurn(info, state.run.threadId, state.turnId) || info.providerID !== "openai") return;
+    for (const part of Array.isArray(message.parts) ? message.parts : []) {
+      if (part.sessionID === info.sessionID && part.messageID === info.id) recordSpend(state, part, info.time?.completed);
+    }
+  }
+
+  async function accountDetails(connection, providers) {
+    const configured = await server.budgets.withBudgets(providers);
+    const generation = connection.credentialGenerations?.get("openai");
+    const estimate = generation && await server.spend.estimate(generation).catch(() => {
+      warn("OpenCode observed spend could not be read");
+      return null;
+    });
+    return configured.map(provider => {
+      return { ...provider, monthlySpend: provider.id === "openai" ? estimate ?? null : null };
+    });
+  }
+
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
     const signal = afterAbort === connection && !active.size && !creating ? AbortSignal.timeout(2_000) : undefined;
@@ -193,10 +218,16 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (event?.type === "message.updated" && info?.sessionID === run.threadId) {
       if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
       if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
+      if (isAssistantForTurn(info, run.threadId, turnId) && info.providerID === "openai") {
+        state.spendAssistantIds?.add(info.id);
+      }
       return;
     }
     const part = props?.part ?? props;
     if (part?.sessionID !== run.threadId || !assistantIds.has(part.messageID)) return;
+    if (event.type === "message.part.updated" && state.spendAssistantIds?.has(part.messageID)) {
+      recordSpend(state, part, props.time);
+    }
     if (!state.accepted) state.accept();
     markProviderFirstEvent(run, { turnId, method: event.type });
     if (event.type === "message.part.delta" && part.field === "text") {
@@ -266,8 +297,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // The settle path owns every failure, even when launch returns early
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
+    const spendGeneration = model.providerID === "openai" ? connection.credentialGenerations?.get(model.providerID) : null;
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
+      spendGeneration, spendAssistantIds: spendGeneration ? new Set() : null,
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -298,6 +331,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           });
           terminal = finishFromMessage(result, run.threadId, turnId);
           if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
+          readMessageSpend(state, result);
           state.accept();
         } catch (error) {
           if (!dispatched) {
@@ -306,6 +340,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           }
           // An exact read can prove completion after the terminal reply was lost.
           const history = await request(`${route}/message?limit=32`, { directory }).catch(() => []);
+          if (Array.isArray(history)) for (const message of history) readMessageSpend(state, message);
           const settled = Array.isArray(history) && history.findLast(item =>
             isAssistantForTurn(item?.info, run.threadId, turnId)
             && item.info.time?.completed && item.info.finish !== "tool-calls");
@@ -367,10 +402,20 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun,
-    async credentials({ operation = "list", provider, key } = {}) {
+    async credentials({ operation = "list", provider, key, amount } = {}) {
       const connection = await server.connect();
       if (operation === "list") {
-        return { providers: await server.refreshProviders(connection, canConfigureServer) };
+        const providers = await server.refreshProviders(connection, canConfigureServer);
+        const current = await server.connect();
+        return { providers: await accountDetails(current, current === connection ? providers : await server.providers(current)) };
+      }
+      if (operation === "set-budget") {
+        const providers = await server.providers(connection);
+        if (!providers.some(item => item.id === provider && (item.saved || item.connected))) {
+          throw new Error("Выберите сохранённое подключение OpenCode");
+        }
+        await server.budgets.set(provider, amount);
+        return { providers: await accountDetails(connection, providers) };
       }
       const valid = operation === "remove" ? connection.configured.has(provider)
         : operation === "save" && typeof key === "string"
@@ -378,7 +423,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (!valid) throw new Error("Укажите API-провайдера и ключ");
       if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
       await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
-      return { providers: await server.providers(await server.connect()) };
+      const replacement = await server.connect();
+      return { providers: await accountDetails(replacement, await server.providers(replacement)) };
     },
     steerTurn: unsupportedProviderSteer,
     findTurnByClientMessage: async (target, clientUserMessageId) => {

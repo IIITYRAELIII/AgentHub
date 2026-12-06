@@ -7557,10 +7557,12 @@ function requestOpenCodeCredentials(params) {
         ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
       } });
       agentHub.setOpenCodeProviders(providers, params.operation === "remove" ? "Ключ удалён"
+        : params.operation === "set-budget" ? "Месячный ориентир сохранён"
         : params.operation === "save" ? "Ключ сохранён" : "");
     } catch (error) {
       agentHub.setOpenCodeProviders(null,
-        error?.message?.startsWith("Завершите активные ходы OpenCode") ? error.message : "Подключение OpenCode не обновилось");
+        /^(?:Завершите активные ходы OpenCode|Введите сумму в USD)/u.test(error?.message ?? "")
+          ? error.message : "Подключение OpenCode не обновилось");
     }
   })().finally(() => { openCodeRequest = null; });
   return openCodeRequest;

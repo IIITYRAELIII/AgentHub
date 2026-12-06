@@ -82,7 +82,13 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     void (async () => {
       if (req.url === "/api.json" && req.method === "GET") {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {
+            [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
+              reasoning: true, attachment: true, tool_call: true, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+            },
+          } },
         }));
         return;
       }
@@ -130,6 +136,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     modelsURL: `http://127.0.0.1:${upstream.address().port}`,
   });
   try {
+    await server.vault.update("openai", "isolated-fixture");
     const adapter = createOpenCodeProvider({
       server, creationTarget: () => ({ projectRoot: workingDirectory, title: "OpenCode fixture" }),
       saveState: async () => {}, reindexRun() {},
@@ -138,6 +145,12 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       warn: message => t.diagnostic(message),
     });
     const providers = new AgentProviderRegistry([adapter]);
+    const account = async (params = {}) => (await adapter.credentials(params)).providers.find(row => row.id === "openai");
+    const initial = await account();
+    assert.equal(initial.monthlyBudget, null);
+    assert.equal(initial.monthlySpend.usd, null);
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "200" })).monthlyBudget,
+      { source: "manual", cents: 20_000 });
     const task = await providers.call("opencode", "createTask");
     await assert.rejects(providers.call("opencode", "launchTurn",
       createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
@@ -151,6 +164,12 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     const completion = run => waitFor(() => completions.get(run.turnId), "exact OpenCode terminal", 12_000);
     const first = await start("first fixture prompt");
     assert.equal((await completion(first)).answer, "fixture edit verified");
+    const priced = await waitFor(async () => {
+      const { monthlySpend } = await account();
+      return monthlySpend?.priced === 3 ? monthlySpend : null;
+    }, "three observed OpenCode model calls", 5_000);
+    assert.equal(priced.observed, 3);
+    assert.ok(Math.abs(priced.usd - 0.000174) < 1e-10);
     assert.match(await readFile(path.join(workingDirectory, "pilot.txt"), "utf8"), /^verified\r?\n$/u);
     assert.ok(live.some(([turnId, text]) => turnId === first.turnId && text === "fixture "));
     assert.ok(live.some(([, , count]) => count >= 2));
@@ -160,11 +179,23 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     assert.equal((await completion(second)).answer, "same session verified");
     const third = await start("hold this turn");
     await held.promise;
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "205,25" })).monthlyBudget,
+      { source: "manual", cents: 20_525 });
     assert.equal((await providers.call("opencode", "cancelRun", third)).stopRequested, true);
     assert.equal((await completion(third)).status, "aborted");
     const fourth = await start("run after stop");
     assert.equal((await completion(fourth)).answer, "next turn verified");
     assert.equal(requests.length, 6);
+    await server.close();
+    server.resume();
+    assert.equal((await account()).monthlySpend.priced, 5);
+    assert.equal((await account()).monthlyBudget.cents, 20_525);
+    const replacement = await account({ operation: "save", provider: "openai", key: "replacement-fixture" });
+    assert.equal(replacement.monthlyBudget.cents, 20_525);
+    assert.equal(replacement.monthlySpend.usd, null);
+    t.diagnostic(JSON.stringify({ observedFirstTurn: priced.observed, pricedFirstTurn: priced.priced,
+      firstTurnEstimatedUsd: priced.usd, monthlyBudgetCents: replacement.monthlyBudget.cents,
+      requestCount: requests.length, replacementSpendUnknown: replacement.monthlySpend.usd === null }));
   } finally {
     await server.close();
     upstream.closeAllConnections();

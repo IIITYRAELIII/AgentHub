@@ -472,6 +472,10 @@ const openCodeKeyLabel = openCodeEditor?.querySelector("[data-opencode-key-label
 const openCodeProviderName = openCodeEditor?.querySelector("[data-opencode-provider-name]");
 const openCodeSaveKey = openCodeEditor?.querySelector("[data-opencode-key-save]");
 const openCodeRemoveKey = openCodeEditor?.querySelector("[data-opencode-key-remove]");
+const openCodeBudgetEditor = openCodeDialog?.querySelector("[data-opencode-budget-editor]");
+const openCodeBudget = openCodeBudgetEditor?.querySelector("[data-opencode-budget]");
+const openCodeBudgetSave = openCodeBudgetEditor?.querySelector("[data-opencode-budget-save]");
+const openCodeMonthlySpend = openCodeBudgetEditor?.querySelector("[data-opencode-month-spend]");
 const openCodeStatus = openCodeDialog?.querySelector("[data-opencode-credentials-status]");
 let changeOpenCodeCredential = null;
 let openCodeProviders = null;
@@ -13209,6 +13213,23 @@ function renderOpenCodeProviderSearch() {
 
 function renderOpenCodeProviderEditor() {
   const provider = selectedOpenCodeProvider();
+  const budgetVisible = Boolean(provider && openCodeHasSavedKey(provider));
+  openCodeBudgetEditor.hidden = !budgetVisible;
+  openCodeBudget.disabled = openCodeBudgetSave.disabled = openCodeBusy || Boolean(provider?.monthlyBudgetUnavailable);
+  if (!openCodeBusy) {
+    const cents = provider?.monthlyBudget?.cents;
+    openCodeBudget.value = Number.isSafeInteger(cents) ? (cents / 100).toFixed(2) : "";
+  }
+  const spend = provider?.monthlySpend;
+  const estimate = spend?.usd > 0 && spend?.priced > 0
+    ? (spend.usd < 0.000001 ? "менее 0,000001 USD" : new Intl.NumberFormat("ru-RU", {
+      style: "currency", currency: "USD", maximumFractionDigits: 6,
+    }).format(spend.usd))
+    : null;
+  const coverage = estimate
+    ? `Оценка Hub за ${spend.month} (UTC): ${estimate}. Учтено ${spend.priced} из ${spend.observed} наблюдавшихся запросов.`
+    : "Оценка расхода за месяц недоступна.";
+  openCodeMonthlySpend.textContent = provider?.monthlyBudgetUnavailable ? `Ориентир недоступен. ${coverage}` : coverage;
   if (openCodeEditor.dataset.provider !== provider?.id || provider?.available === false) openCodeKey.value = "";
   openCodeEditor.hidden = !provider;
   openCodeEditor.dataset.provider = provider?.id ?? "";
@@ -13251,6 +13272,7 @@ openCodeDialog?.addEventListener("close", () => {
   openCodeSearch.value = "";
   openCodeSelectedId = null;
   openCodeEditor.hidden = true;
+  openCodeBudgetEditor.hidden = true;
 });
 openCodeSearch?.addEventListener("input", renderOpenCodeProviderSearch);
 openCodeDialog?.addEventListener("click", event => {
@@ -13274,6 +13296,12 @@ openCodeRemoveKey?.addEventListener("click", () => {
   if (!provider || !openCodeHasSavedKey(provider) || openCodeBusy) return;
   openCodeKey.value = "";
   void changeOpenCodeCredential?.({ operation: "remove", provider: provider.id });
+});
+openCodeBudgetEditor?.addEventListener("submit", event => {
+  event.preventDefault();
+  const provider = selectedOpenCodeProvider();
+  if (!provider || !openCodeHasSavedKey(provider) || openCodeBusy || provider.monthlyBudgetUnavailable) return;
+  void changeOpenCodeCredential?.({ operation: "set-budget", provider: provider.id, amount: openCodeBudget.value });
 });
 
 function renderServerStatus(payload = {}) {

@@ -35,6 +35,21 @@ Decision: [ADR-0013](../decisions/ADR-0013-interval-account-attribution.md).
 Limit sample conflict semantics: [ADR-0014](../decisions/ADR-0014-lossless-limit-sample-merge.md).
 Claude plan normalization: [ADR-0018](../decisions/ADR-0018-claude-account-plan-normalization.md).
 
+## Local API account estimates
+
+The OpenCode account panel keeps a user-entered monthly USD budget per
+configured provider in the local Hub profile. It is an informational setting.
+Changing it does not change credentials, restart the provider, enforce a
+limit, or require billing permissions.
+
+The local estimate for OpenAI through OpenCode covers observed, priced model
+steps in the current UTC month for the current saved credential generation.
+Reobserving an exact native step does not count it twice. Missing pricing,
+usage, account identity or step evidence does not imply zero spend. The panel
+shows the observed coverage alongside the estimate. This projection does not
+state a provider billing total, configured limit or credit balance. It does
+not participate in Usage Sync or affect turn admission or terminal delivery.
+
 ## Identity and owner
 
 A usage fact is owned by the device that observed it. The owning device is the

@@ -1946,6 +1946,18 @@
           <button type="button" class="chip-button ghost" data-opencode-key-remove>Удалить ключ</button>
         </div>
       </form>
+      <form class="opencode-provider-key" data-opencode-budget-editor hidden>
+        <label class="opencode-provider-field">
+          <span>Месячный ориентир в USD, заданный в Hub</span>
+          <input type="text" inputmode="decimal" maxlength="12" data-opencode-budget autocomplete="off"
+            aria-describedby="opencode-budget-scope">
+        </label>
+        <small id="opencode-budget-scope">Пустое поле сбрасывает ориентир. Hub не ограничивает запросы.</small>
+        <small data-opencode-month-spend>Оценка расхода за месяц недоступна.</small>
+        <div class="server-account-actions">
+          <button type="submit" class="chip-button" data-opencode-budget-save>Сохранить ориентир</button>
+        </div>
+      </form>
       <small data-opencode-credentials-status role="status"></small>
     </div>
   </dialog>
