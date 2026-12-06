@@ -7,6 +7,8 @@ import path from "node:path";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
 import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
 import { OpenCodeCredentialVault, openCodeProviderId } from "../../infrastructure/filesystem/opencode-credential-vault.mjs";
+import { OpenCodeBudgetSettings } from "../../infrastructure/filesystem/opencode-budget-settings.mjs";
+import { OpenCodeAccountSpend } from "../../infrastructure/persistence/opencode-account-spend.mjs";
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
@@ -108,6 +110,8 @@ export class OpenCodeServer {
     const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
     this.catalogFile = path.join(profileDirectory, "cache", "opencode", cacheName);
     this.vault = new OpenCodeCredentialVault(path.join(profileDirectory, "vault"));
+    this.budgets = new OpenCodeBudgetSettings(this.vault.directory);
+    this.spend = new OpenCodeAccountSpend(this.vault.directory);
     this.nativeAuthFile = path.join(profileDirectory, "data", "opencode", "auth.json");
   }
 
@@ -217,7 +221,13 @@ export class OpenCodeServer {
         await request(`/auth/${encodeURIComponent(id)}`, { method: "PUT", body: { type: "api", key } });
       }
       if (this.#closing) throw new Error("OpenCode is shutting down");
-      this.#connection = { request, lifetime: lifetime.signal, configured: new Set(credentials.keys()), catalogVersion };
+      // The vault ciphertext is stable across server restarts and changes when
+      // the connection is replaced. Never use or persist a hash of the raw key.
+      const credentialGenerations = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
+        .map(([id, encrypted]) => [id, createHash("sha256").update(id).update("\0").update(encrypted).digest("hex")]));
+      this.#connection = {
+        request, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
+      };
       return this.#connection;
     } catch (error) {
       if (child.pid && child.exitCode === null && child.signalCode === null) await stopProcessTree(child.pid);
@@ -337,6 +347,7 @@ export class OpenCodeServer {
     this.#closing = true;
     await this.#stop();
     await this.#reconnecting?.catch(() => {});
+    await this.spend.close();
     await this.#starting?.catch(() => {});
     await this.#changingCredential?.catch(() => {});
     await this.#keepLegacyOpenAI(await this.vault.read());

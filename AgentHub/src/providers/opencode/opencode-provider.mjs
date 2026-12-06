@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { attachmentContentType, attachmentDescriptor, imageMatchesContentType } from "../../domain/attachment-files.mjs";
+import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
@@ -21,6 +22,8 @@ function turnIdFor(run, newest) {
 }
 
 const OPEN_CODE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const OPEN_CODE_TEXT_TYPES = new Set(["text/plain", "text/markdown", "text/csv", "application/json", "application/xml"]);
+const OPEN_CODE_ATTACHMENT_FORMATS = "OpenCode принимает PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml).";
 
 function unsentTurn(error) {
   return Object.assign(new Error(error?.message ?? String(error), { cause: error }), {
@@ -37,23 +40,29 @@ async function messageParts(input) {
   if (typeof input === "string") return [{ type: "text", text: input }];
   if (!Array.isArray(input)) throw new TypeError("Invalid OpenCode message input");
   const parts = [];
-  for (const item of input) {
+  for (const item of nativeAttachmentInput(input)) {
     if (item?.type === "text") {
       parts.push({ type: "text", text: String(item.text ?? "") });
       continue;
     }
     const file = item?.path;
     const mime = typeof file === "string" ? attachmentContentType(file) : "";
-    if (item?.type !== "localImage" || !OPEN_CODE_IMAGE_TYPES.has(mime)) {
-      throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", "OpenCode принимает вложения PNG, JPEG, GIF и WebP.");
-    }
+    const image = item?.type === "localImage" && OPEN_CODE_IMAGE_TYPES.has(mime);
+    const text = item?.type === "localFile" && OPEN_CODE_TEXT_TYPES.has(mime);
+    if (!image && !text) throw attachmentError("ERR_OPENCODE_ATTACHMENT_TYPE", OPEN_CODE_ATTACHMENT_FORMATS);
     const bytes = await readFile(file).catch(() => null);
-    if (!bytes || !imageMatchesContentType(bytes, mime)) {
+    if (image && (!bytes || !imageMatchesContentType(bytes, mime))) {
       throw attachmentError("ERR_OPENCODE_IMAGE_READ", "OpenCode не удалось прочитать изображение.");
     }
-    parts.push({ type: "file", mime,
+    if (text && (!bytes || !isUtf8(bytes) || bytes.includes(0))) {
+      throw attachmentError("ERR_OPENCODE_TEXT_READ", "OpenCode не удалось прочитать файл как текст UTF-8.");
+    }
+    // The pinned OpenCode version expands text/plain data URLs directly into
+    // the model input without opening a filesystem path or requesting tool access.
+    const nativeMime = text ? "text/plain" : mime;
+    parts.push({ type: "file", mime: nativeMime,
       filename: attachmentDescriptor(file)?.name ?? path.basename(file),
-      url: `data:${mime};base64,${bytes.toString("base64")}`,
+      url: `data:${nativeMime};base64,${bytes.toString("base64")}`,
     });
   }
   return parts;
@@ -83,6 +92,20 @@ function isAssistantForTurn(info, threadId, turnId) {
   return info?.role === "assistant" && info.sessionID === threadId && info.parentID === turnId;
 }
 
+function nativeStepTime(part, assistantStartedAt, upperBound) {
+  // OpenCode 1.17.13 creates a step-finish PartID at the end of each model call.
+  // Its 48-bit prefix contains milliseconds * 4096 plus a counter, modulo 2^48.
+  const timestampPeriod = 2 ** 36;
+  const encoded = /^prt_([a-f0-9]{12})[0-9A-Za-z]{14}$/u.exec(part?.id ?? "")?.[1];
+  if (!encoded || !Number.isSafeInteger(assistantStartedAt) || assistantStartedAt <= 0
+    || !Number.isSafeInteger(upperBound) || upperBound < assistantStartedAt
+    || upperBound - assistantStartedAt >= timestampPeriod) return null;
+  const withinPeriod = Math.floor(Number.parseInt(encoded, 16) / 4096);
+  const inStartPeriod = assistantStartedAt - assistantStartedAt % timestampPeriod + withinPeriod;
+  const timestamp = inStartPeriod < assistantStartedAt ? inStartPeriod + timestampPeriod : inStartPeriod;
+  return timestamp <= upperBound ? timestamp : null;
+}
+
 function finishFromMessage(message, threadId, turnId) {
   const info = message?.info;
   const parts = message?.parts ?? [];
@@ -104,6 +127,34 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let afterAbort;
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
+
+  function recordSpend(state, part, assistantStartedAt, upperBound) {
+    if (!state.spendGeneration || part?.type !== "step-finish") return;
+    const write = server.spend?.record(state.spendGeneration, part, nativeStepTime(part, assistantStartedAt, upperBound));
+    write?.catch(() => warn("OpenCode observed spend could not be saved"));
+  }
+
+  function readMessageSpend(state, message) {
+    const info = message?.info;
+    if (!isAssistantForTurn(info, state.run.threadId, state.turnId) || info.providerID !== "openai") return;
+    for (const part of Array.isArray(message.parts) ? message.parts : []) {
+      if (part.sessionID === info.sessionID && part.messageID === info.id) {
+        recordSpend(state, part, info.time?.created, info.time?.completed);
+      }
+    }
+  }
+
+  async function accountDetails(connection, providers) {
+    const configured = await server.budgets.withBudgets(providers);
+    const generation = connection.credentialGenerations?.get("openai");
+    const estimate = generation && await server.spend.estimate(generation).catch(() => {
+      warn("OpenCode observed spend could not be read");
+      return null;
+    });
+    return configured.map(provider => {
+      return { ...provider, monthlySpend: provider.id === "openai" ? estimate ?? null : null };
+    });
+  }
 
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
@@ -193,10 +244,16 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (event?.type === "message.updated" && info?.sessionID === run.threadId) {
       if (info.id === turnId && info.role === "user") state.accept(info.time?.created);
       if (info.parentID === turnId && info.role === "assistant") assistantIds.add(info.id);
+      if (isAssistantForTurn(info, run.threadId, turnId) && info.providerID === "openai") {
+        state.spendAssistantStarts?.set(info.id, info.time?.created);
+      }
       return;
     }
     const part = props?.part ?? props;
     if (part?.sessionID !== run.threadId || !assistantIds.has(part.messageID)) return;
+    if (event.type === "message.part.updated" && state.spendAssistantStarts?.has(part.messageID)) {
+      recordSpend(state, part, state.spendAssistantStarts.get(part.messageID), props.time);
+    }
     if (!state.accepted) state.accept();
     markProviderFirstEvent(run, { turnId, method: event.type });
     if (event.type === "message.part.delta" && part.field === "text") {
@@ -244,7 +301,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         }
         if (server.ownsConnection(prepared.connection)) break;
       } while (true);
-      if (parts.some(part => part.type === "file") && model.acceptsImages !== true) {
+      if (parts.some(part => part.type === "file" && OPEN_CODE_IMAGE_TYPES.has(part.mime)) && model.acceptsImages !== true) {
         throw attachmentError("ERR_OPENCODE_MODEL_NO_IMAGE", "Выбранная модель OpenCode не принимает изображения.");
       }
       if (active.has(run.threadId)) throw new Error("OpenCode session already has a managed turn");
@@ -266,8 +323,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // The settle path owns every failure, even when launch returns early
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
+    const spendGeneration = model.providerID === "openai" ? connection.credentialGenerations?.get(model.providerID) : null;
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
+      spendGeneration, spendAssistantStarts: spendGeneration ? new Map() : null,
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -298,6 +357,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           });
           terminal = finishFromMessage(result, run.threadId, turnId);
           if (!terminal) throw new Error("OpenCode terminal message does not match the original turn");
+          readMessageSpend(state, result);
           state.accept();
         } catch (error) {
           if (!dispatched) {
@@ -306,6 +366,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           }
           // An exact read can prove completion after the terminal reply was lost.
           const history = await request(`${route}/message?limit=32`, { directory }).catch(() => []);
+          if (Array.isArray(history)) for (const message of history) readMessageSpend(state, message);
           const settled = Array.isArray(history) && history.findLast(item =>
             isAssistantForTurn(item?.info, run.threadId, turnId)
             && item.info.time?.completed && item.info.finish !== "tool-calls");
@@ -367,10 +428,20 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun,
-    async credentials({ operation = "list", provider, key } = {}) {
+    async credentials({ operation = "list", provider, key, amount } = {}) {
       const connection = await server.connect();
       if (operation === "list") {
-        return { providers: await server.refreshProviders(connection, canConfigureServer) };
+        const providers = await server.refreshProviders(connection, canConfigureServer);
+        const current = await server.connect();
+        return { providers: await accountDetails(current, current === connection ? providers : await server.providers(current)) };
+      }
+      if (operation === "set-budget") {
+        const providers = await server.providers(connection);
+        if (!providers.some(item => item.id === provider && (item.saved || item.connected))) {
+          throw new Error("Выберите сохранённое подключение OpenCode");
+        }
+        await server.budgets.set(provider, amount);
+        return { providers: await accountDetails(connection, providers) };
       }
       const valid = operation === "remove" ? connection.configured.has(provider)
         : operation === "save" && typeof key === "string"
@@ -378,7 +449,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (!valid) throw new Error("Укажите API-провайдера и ключ");
       if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
       await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
-      return { providers: await server.providers(await server.connect()) };
+      const replacement = await server.connect();
+      return { providers: await accountDetails(replacement, await server.providers(replacement)) };
     },
     steerTurn: unsupportedProviderSteer,
     findTurnByClientMessage: async (target, clientUserMessageId) => {

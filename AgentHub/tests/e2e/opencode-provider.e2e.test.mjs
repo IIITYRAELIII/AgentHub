@@ -13,8 +13,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
 import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
-import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
+import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
+import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
@@ -75,6 +76,10 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
   await mkdir(workingDirectory);
   assert.equal(spawnSync("git", ["init", "-q"], { cwd: workingDirectory, windowsHide: true }).status, 0);
   const requests = [];
+  const textAttachment = path.join(root, createAttachmentStorageName("заметка.md"));
+  const attachmentText = "Проверка точного UTF-8 вложения в OpenCode.";
+  const handoff = "Сохранённые решения предыдущего потока.";
+  await writeFile(textAttachment, attachmentText, "utf8");
   const completions = new Map();
   const live = [];
   const held = Promise.withResolvers();
@@ -82,7 +87,13 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     void (async () => {
       if (req.url === "/api.json" && req.method === "GET") {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {} },
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {
+            [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
+              reasoning: true, attachment: true, tool_call: true, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+            },
+          } },
         }));
         return;
       }
@@ -93,9 +104,16 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       assert.equal(req.headers.authorization, "Bearer isolated-fixture");
       requests.push(input);
       const id = requests.length;
-      if (id === 1) return toolResponse(res, id, "apply_patch", {
-        patchText: "*** Begin Patch\n*** Add File: pilot.txt\n+verified\n*** End Patch",
-      });
+      if (id === 1) {
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
+        assert.ok(wireInput.includes(handoff), "the separate handoff has been retained");
+        assert.ok(wireInput.includes("first fixture prompt"));
+        assert.equal(wireInput.split(attachmentText).length, 2);
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false);
+        return toolResponse(res, id, "apply_patch", {
+          patchText: "*** Begin Patch\n*** Add File: pilot.txt\n+verified\n*** End Patch",
+        });
+      }
       if (id === 2) return toolResponse(res, id, "bash", {
         command: "git status --short", description: "Verify the fixture edit", workdir: workingDirectory,
       });
@@ -106,11 +124,16 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       if (id === 4) {
         assert.ok(/first fixture prompt/u.test(JSON.stringify(input.input)) || input.previous_response_id,
           "repeat request contains preceding session context or its Responses reference");
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
+        assert.equal(wireInput.split(attachmentText).length, 2, "the native model received the attached text once");
+        assert.ok(wireInput.includes("read the previous turn"), "the request is present alongside the attachment");
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false, "no storage ID is sent to the model");
+        assert.ok(wireInput.includes("заметка.md"), "the native part uses the public attachment name");
         return textResponse(res, id, "same session verified");
       }
       if (id === 5) {
         startResponse(res, id);
-        held.resolve();
+        held.resolve(res);
         return;
       }
       return textResponse(res, id, "next turn verified");
@@ -130,6 +153,7 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
     modelsURL: `http://127.0.0.1:${upstream.address().port}`,
   });
   try {
+    await server.vault.update("openai", "isolated-fixture");
     const adapter = createOpenCodeProvider({
       server, creationTarget: () => ({ projectRoot: workingDirectory, title: "OpenCode fixture" }),
       saveState: async () => {}, reindexRun() {},
@@ -138,6 +162,13 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       warn: message => t.diagnostic(message),
     });
     const providers = new AgentProviderRegistry([adapter]);
+    const account = async (params = {}) => (await adapter.credentials(params)).providers.find(row => row.id === "openai");
+    const initial = await account();
+    assert.equal(initial.monthlyBudget, null);
+    assert.equal(initial.monthlySpend.usd, null);
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "200" })).monthlyBudget,
+      { source: "manual", cents: 20_000 });
+    const previousTask = await providers.call("opencode", "createTask");
     const task = await providers.call("opencode", "createTask");
     await assert.rejects(providers.call("opencode", "launchTurn",
       createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
@@ -149,22 +180,59 @@ test("official OpenCode serves one Hub session, tools, streaming, cancellation a
       return run;
     };
     const completion = run => waitFor(() => completions.get(run.turnId), "exact OpenCode terminal", 12_000);
-    const first = await start("first fixture prompt");
+    const firstInput = messageInputWithAttachments(
+      "first fixture prompt", [textAttachment], [attachmentDescriptor(textAttachment)],
+    );
+    const first = await start(prependStreamHandoff(firstInput, handoff));
+    assert.notEqual(first.threadId, previousTask.threadId);
     assert.equal((await completion(first)).answer, "fixture edit verified");
+    const priced = await waitFor(async () => {
+      const { monthlySpend } = await account();
+      return monthlySpend?.priced === 3 ? monthlySpend : null;
+    }, "three observed OpenCode model calls", 5_000);
+    assert.equal(priced.observed, 3);
+    assert.ok(Math.abs(priced.usd - 0.000174) < 1e-10);
     assert.match(await readFile(path.join(workingDirectory, "pilot.txt"), "utf8"), /^verified\r?\n$/u);
     assert.ok(live.some(([turnId, text]) => turnId === first.turnId && text === "fixture "));
     assert.ok(live.some(([, , count]) => count >= 2));
-    const second = await start("read the previous turn");
+    const invalidText = path.join(root, "bad.txt");
+    const archive = path.join(root, "archive.zip");
+    await writeFile(invalidText, Buffer.from([0xff, 0x00]));
+    await writeFile(archive, Buffer.from("synthetic archive"));
+    for (const [file, code] of [[invalidText, "ERR_OPENCODE_TEXT_READ"], [archive, "ERR_OPENCODE_ATTACHMENT_TYPE"]]) {
+      await assert.rejects(start(messageInputWithAttachments(
+        "read the file", [file], [attachmentDescriptor(file)],
+      )), { code, deliveryOutcome: "not-sent" });
+    }
+    assert.equal(requests.length, 3);
+    const second = await start(messageInputWithAttachments(
+      "read the previous turn", [textAttachment], [attachmentDescriptor(textAttachment)],
+    ));
     assert.equal(second.threadId, first.threadId);
     assert.notEqual(second.turnId, first.turnId);
     assert.equal((await completion(second)).answer, "same session verified");
     const third = await start("hold this turn");
-    await held.promise;
+    const heldResponse = await held.promise;
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "205,25" })).monthlyBudget,
+      { source: "manual", cents: 20_525 });
     assert.equal((await providers.call("opencode", "cancelRun", third)).stopRequested, true);
     assert.equal((await completion(third)).status, "aborted");
+    // The cancellation assertion precedes releasing the synthetic upstream.
+    // It must not hold an open model socket for the independent following turn.
+    heldResponse.end();
     const fourth = await start("run after stop");
     assert.equal((await completion(fourth)).answer, "next turn verified");
     assert.equal(requests.length, 6);
+    await server.close();
+    server.resume();
+    assert.equal((await account()).monthlySpend.priced, 5);
+    assert.equal((await account()).monthlyBudget.cents, 20_525);
+    const replacement = await account({ operation: "save", provider: "openai", key: "replacement-fixture" });
+    assert.equal(replacement.monthlyBudget.cents, 20_525);
+    assert.equal(replacement.monthlySpend.usd, null);
+    t.diagnostic(JSON.stringify({ observedFirstTurn: priced.observed, pricedFirstTurn: priced.priced,
+      firstTurnEstimatedUsd: priced.usd, monthlyBudgetCents: replacement.monthlyBudget.cents,
+      requestCount: requests.length, replacementSpendUnknown: replacement.monthlySpend.usd === null }));
   } finally {
     await server.close();
     upstream.closeAllConnections();
@@ -649,7 +717,7 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
     const attachmentRoot = path.join(root, "attachments");
     await mkdir(attachmentRoot, { recursive: true });
-    const ignoredFile = path.join(attachmentRoot, "retained-fixture.txt");
+    const ignoredFile = path.join(attachmentRoot, "retained-fixture.zip");
     const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
     await writeFile(ignoredFile, "this attachment must remain available");
     await writeFile(image, Buffer.from(imageBase64, "base64"));
@@ -687,7 +755,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     await orphanRemove.waitFor();
     assert.equal(await keyInput.isVisible(), false);
     const orphan = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
-    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false, models: [] });
+    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
     await assert.rejects(control("opencode-credentials", { operation: "save", provider: "anthropic", key: anthropicKey }),
       /Укажите API-провайдера и ключ/u);
     await orphanRemove.click();
@@ -717,7 +786,8 @@ test("a started Hub manages OpenCode API keys in Accounts and routes each select
     startHub();
     await waitReady();
     const restored = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
-    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false, models: [] });
+    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
     const finalVault = await readFile(vaultPath, "utf8");
     assert.equal(JSON.parse(finalVault).keys.openai, null);
     assert.equal(JSON.parse(finalVault).keys.anthropic, null);

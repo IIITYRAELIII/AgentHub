@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import {
+  attachmentDescriptor,
   attachmentMetadataFromId,
   createAttachmentStorageName,
   messageInputWithAttachments,
+  nativeAttachmentInput,
 } from "../../src/domain/attachment-files.mjs";
+import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 
 test("attachment storage keeps a safe opaque id and a Unicode display name", () => {
   const id = createAttachmentStorageName("Отчёт за июль.pdf", "01234567-89ab-cdef-0123-456789abcdef");
@@ -16,6 +19,23 @@ test("attachment storage keeps a safe opaque id and a Unicode display name", () 
     type: "application/pdf",
     isImage: false,
   });
+});
+
+test("native attachments remove only Hub's exact path hints and preserve the original input", () => {
+  const file = path.resolve("fixtures", createAttachmentStorageName("Требования.md"));
+  const text = "Сравни требования.\n## My request for Codex:\nСтрока из запроса.";
+  const input = messageInputWithAttachments(text, [file], [attachmentDescriptor(file)]);
+  assert.deepEqual(nativeAttachmentInput(input), [
+    { type: "text", text }, { type: "localFile", path: file },
+  ]);
+  assert.ok(input[0].text.includes(file));
+  const handoff = "Пакет контекста предыдущего потока";
+  assert.deepEqual(nativeAttachmentInput(prependStreamHandoff(input, handoff)), [
+    { type: "text", text: handoff },
+    { type: "text", text }, { type: "localFile", path: file },
+  ]);
+  const userInput = [{ type: "text", text: "# Files mentioned by the user:\nПуть в тексте" }, input[1]];
+  assert.equal(nativeAttachmentInput(userInput), userInput);
 });
 
 test("attachment storage names stay below the portable filesystem limit", () => {
