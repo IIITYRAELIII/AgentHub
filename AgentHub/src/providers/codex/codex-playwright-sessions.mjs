@@ -21,11 +21,8 @@ const tabTools = new Set([
 
 async function openChannels() {
   try {
-    const windows = process.platform === "win32";
-    const windowNames = "Get-Process -Name chrome,msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty ProcessName";
-    const { stdout } = windows
-      ? await run(windowsSystemFile("WindowsPowerShell", "v1.0", "powershell.exe"),
-        ["-NoProfile", "-NonInteractive", "-Command", windowNames], { timeout: 3_000, windowsHide: true })
+    const { stdout } = process.platform === "win32"
+      ? await runWindowsPowerShell("Get-Process | Where-Object { $_.ProcessName -in 'chrome', 'msedge' -and $_.MainWindowHandle -ne 0 } | Select-Object -ExpandProperty ProcessName")
       : await run("ps", ["-A", "-o", "comm="], { timeout: 3_000 });
     const names = stdout.split(/\r?\n/u).map(line => path.basename(line.trim()).toLowerCase());
     return channels.filter(channel => names.includes(channel));
@@ -36,6 +33,23 @@ async function openChannels() {
 
 function windowsSystemFile(...segments) {
   return path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", ...segments);
+}
+
+function runWindowsPowerShell(script) {
+  const command = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script;
+  return run(windowsSystemFile("WindowsPowerShell", "v1.0", "powershell.exe"),
+    ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: 3_000, windowsHide: true });
+}
+
+async function windowsProgramFiles() {
+  try {
+    const { stdout } = await runWindowsPowerShell(
+      "[Environment]::GetFolderPath('ProgramFiles'); [Environment]::GetFolderPath('ProgramFilesX86')",
+    );
+    return stdout.split(/\r?\n/u);
+  } catch {
+    return [];
+  }
 }
 
 async function registryString(key, ...value) {
@@ -90,16 +104,25 @@ async function openExtensionStore(browser, url, signal) {
   return true;
 }
 
-function browserEnvironment() {
-  const allowed = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)",
+export async function browserEnvironment(environment = process.env, {
+  platform = process.platform, readWindowsProgramFiles = windowsProgramFiles,
+} = {}) {
+  const allowed = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "PROGRAMFILES", "PROGRAMFILES(X86)",
     "ProgramW6432", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
-  return Object.fromEntries(allowed.flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
+  const result = Object.fromEntries(allowed.flatMap(key => environment[key] ? [[key, environment[key]]] : []));
+  if (platform === "win32" && (!result.PROGRAMFILES || !result["PROGRAMFILES(X86)"])) {
+    const [native, x86] = await readWindowsProgramFiles();
+    if (!result.PROGRAMFILES && path.win32.isAbsolute(native ?? "")) result.PROGRAMFILES = native;
+    if (!result["PROGRAMFILES(X86)"] && path.win32.isAbsolute(x86 ?? "")) result["PROGRAMFILES(X86)"] = x86;
+  }
+  return result;
 }
 
 export async function startOfficialPlaywrightClient(args, signal, { cwd, environment = {} }) {
-  const [{ Client }, { StdioClientTransport }] = await Promise.all([
+  const [{ Client }, { StdioClientTransport }, browserEnv] = await Promise.all([
     import("@modelcontextprotocol/sdk/client/index.js"),
     import("@modelcontextprotocol/sdk/client/stdio.js"),
+    browserEnvironment(),
   ]);
   signal.throwIfAborted();
   const entry = path.join(path.dirname(require.resolve("@playwright/mcp/package.json")), "cli.js");
@@ -107,7 +130,7 @@ export async function startOfficialPlaywrightClient(args, signal, { cwd, environ
     command: process.execPath,
     args: [entry, ...args],
     cwd,
-    env: { ...browserEnvironment(), ...environment },
+    env: { ...browserEnv, ...environment },
     stderr: "ignore",
   });
   const client = new Client({ name: "Agent Hub", version: "1.0.0" });

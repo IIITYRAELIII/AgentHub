@@ -5,7 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { setImmediate as flushTurn, setTimeout as delay } from "node:timers/promises";
 
-import { CodexPlaywrightSessions, windowsDefaultChannel } from "../../../src/providers/codex/codex-playwright-sessions.mjs";
+import {
+  browserEnvironment, CodexPlaywrightSessions, windowsDefaultChannel,
+} from "../../../src/providers/codex/codex-playwright-sessions.mjs";
 
 const a = { provider: "codex", streamId: "stream-a", threadId: "old-thread", streamName: "A" };
 const b = { provider: "codex", streamId: "stream-b", threadId: "thread-b", streamName: "B" };
@@ -94,6 +96,26 @@ test("Windows reads HTTPS UserChoice first and uses HTTP when HTTPS has no choic
   assert.deepEqual(reads, ["https"]);
   assert.equal(await windowsDefaultChannel(scheme => scheme === "http" ? "MSEdgeHTM" : null), "msedge");
   assert.equal(await windowsDefaultChannel(scheme => scheme === "https" ? "FirefoxURL" : "ChromeHTML"), null);
+});
+
+test("Windows fills missing browser roots from known folders without inheriting unrelated settings", async () => {
+  const folders = ["D:\\Program Files", "D:\\Program Files (x86)"];
+  const environment = { LOCALAPPDATA: "D:\\Local", NODE_OPTIONS: "--require fixture", CODEX_HOME: "D:\\Codex" };
+  let probes = 0;
+  const options = { platform: "win32", readWindowsProgramFiles: () => { probes++; return folders; } };
+  assert.deepEqual(await browserEnvironment(environment, options), {
+    LOCALAPPDATA: environment.LOCALAPPDATA, PROGRAMFILES: folders[0], "PROGRAMFILES(X86)": folders[1],
+  });
+  assert.deepEqual(await browserEnvironment({ ...environment, PROGRAMFILES: "E:\\Native" }, options), {
+    LOCALAPPDATA: environment.LOCALAPPDATA, PROGRAMFILES: "E:\\Native", "PROGRAMFILES(X86)": folders[1],
+  });
+  assert.equal(probes, 2);
+  assert.deepEqual(await browserEnvironment({ PROGRAMFILES: folders[0], "PROGRAMFILES(X86)": folders[1] }, options), {
+    PROGRAMFILES: folders[0], "PROGRAMFILES(X86)": folders[1],
+  });
+  assert.deepEqual(await browserEnvironment(environment, { ...options, platform: "linux" }),
+    { LOCALAPPDATA: environment.LOCALAPPDATA });
+  assert.equal(probes, 2);
 });
 
 test("closed default Chrome uses its separate profile before an open Edge", async t => {
