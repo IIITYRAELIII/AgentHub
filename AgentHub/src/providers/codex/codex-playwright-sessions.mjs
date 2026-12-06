@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { access, mkdir, open, readFile, readdir, unlink } from "node:fs/promises";
+import { access, mkdir, open, readFile, readdir, rm, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -427,7 +427,14 @@ export class CodexPlaywrightSessions {
       shared.controller.abort();
       await shared.connecting.catch(() => {});
       await closeClient(shared);
-      if (this.#shared.get(shared.key) === shared) this.#shared.delete(shared.key);
+      if (this.#shared.get(shared.key) === shared) {
+        try {
+          // Only a successful close of the last known Page proves the group is gone.
+          if (shared.tabs?.empty) await rm(this.#groupHistory(shared.browser, shared.directory), { force: true });
+        } finally {
+          this.#shared.delete(shared.key);
+        }
+      }
     })();
   }
 
@@ -497,7 +504,10 @@ export class CodexPlaywrightSessions {
     const result = await this.#withProfile(async () => {
       if (!this.#accepting) throw new Error("Browser sessions are stopping");
       if (action === "open_token_page") {
-        const directory = requestedDirectory ?? (await this.readChromeProfile())?.directory ?? "Default";
+        const session = this.#sessions.get(streamId);
+        const installationDirectory = session?.browser === "chrome" && session.state === "extension_required"
+          ? session.installationDirectory : undefined;
+        const directory = requestedDirectory ?? installationDirectory ?? (await this.readChromeProfile())?.directory ?? "Default";
         const launchRequested = await this.openTokenPage("chrome", extensionManageUrl, undefined, directory).catch(() => false);
         if (!this.#accepting) throw new Error("Browser sessions are stopping");
         this.#profileSetups.set(streamId, directory);
@@ -755,6 +765,7 @@ export class CodexPlaywrightSessions {
       }
       if (route === "extension" && hasBrowserError(result, "Playwright Extension not found in ")) {
         session.installation = installation;
+        session.installationDirectory = directory;
         session.state = "extension_required";
         return;
       }

@@ -236,16 +236,17 @@ test("stopping Hub aborts an unverified clipboard approval without a vault write
   assert.equal(writes, 0);
 });
 
-test("saved Chrome approval survives restart while group recovery uses Allow", {
+test("saved Chrome approval survives restart and an unconfirmed group uses Allow", {
   skip: process.platform !== "win32",
 }, async t => {
   const token = "B".repeat(43);
   const approval = { openTokenPage: async () => true, readClipboardToken: async () => token };
-  const { sessions, dataDir } = await fixture(t, { approval });
+  const { sessions, clients, dataDir } = await fixture(t, { approval });
   assert.equal((await sessions.manage(a, { action: "open_token_page" })).profileDirectory, "Default");
   assert.equal((await sessions.manage(a, { action: "save_copied_token", confirmed: true })).state, "token_saved");
   const vault = path.join(dataDir, "playwright-credentials", "chrome.dpapi");
   assert.equal((await readFile(vault, "ascii")).includes(token), false);
+  clients[0].onclose();
   await sessions.stop();
 
   const second = await fixture(t, { approval: { ...approval, dataDir } });
@@ -256,6 +257,53 @@ test("saved Chrome approval survives restart while group recovery uses Allow", {
   assert.equal((await readFile(vault, "ascii")).includes(token), false);
   await second.sessions.manage(a, { action: "revoke_token", confirmed: true });
   await assert.rejects(readFile(vault), { code: "ENOENT" });
+});
+
+test("confirmed last-tab closure restores saved approval on reconnect", async t => {
+  const token = "R".repeat(43);
+  const { sessions, clients, state } = await fixture(t, {
+    readChromeProfile: async () => ({ directory: "Profile 6", token }),
+  });
+  const connect = { action: "connect", browser: "chrome" };
+  await sessions.manage(a, connect);
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  await sessions.call(a, list);
+  const closed = await sessions.call(a, { name: "browser_tabs", arguments: { action: "close", index: 0 } });
+  assert.equal(closed.content[0].text, "No open tabs.");
+  assert.equal(clients[0].closed, 1);
+
+  await sessions.manage(a, connect);
+  assert.equal((await state(a, "ready")).approval, "profile-token");
+  assert.equal(clients[1].environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
+  await sessions.manage(a, { action: "disconnect" });
+  assert.equal(clients[1].closed, 1);
+
+  await sessions.manage(b, connect);
+  assert.equal((await state(b, "ready")).approval, "profile-token");
+  assert.equal(clients[2].environment.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token);
+});
+
+test("Chrome token setup follows the Stream's store profile unless explicitly overridden", async t => {
+  const launches = [];
+  const { sessions, state, clients } = await fixture(t, {
+    probe: () => fail('Playwright Extension not found in "fixture"'),
+    openStore: async (_browser, _url, _signal, directory) => { launches.push(["store", directory]); return true; },
+    approval: {
+      platform: "win32",
+      readExtensionProfile: async () => "Profile 4",
+      openTokenPage: async (_browser, _url, _signal, directory) => { launches.push(["token-page", directory]); return true; },
+    },
+  });
+  await sessions.manage(a, { action: "connect", browser: "chrome" });
+  await state(a, "extension_required");
+  assert.ok(clients[0].args.includes("--profile-dir-name=Profile 4"));
+  const setup = { action: "open_token_page" };
+  assert.equal((await sessions.manage(a, setup)).profileDirectory, "Profile 4");
+  assert.equal((await sessions.manage(b, setup)).profileDirectory, "Default");
+  assert.equal((await sessions.manage(a, { ...setup, profile_directory: "Profile 7" })).profileDirectory, "Profile 7");
+  assert.deepEqual(launches, [
+    ["store", "Profile 4"], ["token-page", "Profile 4"], ["token-page", "Default"], ["token-page", "Profile 7"],
+  ]);
 });
 
 test("concurrent Streams share a profile client and can only close their own tabs", async t => {
