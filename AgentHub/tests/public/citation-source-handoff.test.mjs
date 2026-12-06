@@ -95,7 +95,13 @@ test("exact citation sources survive live, terminal history, direct open and rel
       },
       latestMessage: key => key.threadId === threadId ? latest : null,
       historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
-      receipts: { forMessage: () => null, forTurn: () => [] },
+      receipts: {
+        forMessage: key => key.provider === provider && key.threadId === threadId
+          && key.clientUserMessageId === oldUsers[0].clientUserMessageId
+          ? { ...key, result: { ...key, turnId: oldId, responseAnnotations: [annotations[0]] } }
+          : null,
+        forTurn: () => [],
+      },
       runs: { forTask: () => null },
       responseBudget: { fit: fitTaskHistoryPayload },
     });
@@ -260,6 +266,9 @@ test("exact citation sources survive live, terminal history, direct open and rel
       })()]);
     };
     await store.recordHistory(task, [cleared, published]);
+    const readback = await taskHistory({ provider, threadId, streamId });
+    const firstSource = readback.items.find(turn => turn.id === oldId).messages[0];
+    assert.deepEqual(firstSource.responseAnnotations, []);
     await refreshOld();
     await oldFinal.locator(quotes).filter({ hasText: "Comment A" }).waitFor({ state: "detached" });
     assert.deepEqual(await oldFinal.locator(quotes).allTextContents(), ["Comment B"]);

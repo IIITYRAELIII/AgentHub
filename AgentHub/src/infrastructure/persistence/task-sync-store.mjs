@@ -700,8 +700,9 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
     if (!id) return structuredClone(message);
     const receipt = parseJsonObject(ledgerRows.get(id)?.receipt_json);
     const receiptResult = parseJsonObject(receipt.result);
-    const current = currentMessages.find((item) => item.role === "user"
+    const matches = currentMessages.filter((item) => item.role === "user"
       && String(item.clientUserMessageId ?? "").trim() === id);
+    const current = matches.length === 1 ? matches[0] : null;
     const rootAttachments = id === String(history.clientUserMessageId ?? "").trim()
       ? history.messageAttachments : [];
     let attachments = receiptResult.attachments;
@@ -711,10 +712,10 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
     }
     const display = receiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
     const metadata = responseAnnotationFields({
-      responseAnnotations: receiptResult.responseAnnotations ?? message.responseAnnotations ?? current?.responseAnnotations,
-      responseAnnotationRequest: receiptResult.responseAnnotationRequest
-        ?? current?.responseAnnotationRequest ?? message.responseAnnotationRequest,
-    }, provider === "codex" ? message.text : "");
+      responseAnnotations: current?.responseAnnotations?.length === 0
+        ? current.responseAnnotations : message.responseAnnotations ?? current?.responseAnnotations,
+      responseAnnotationRequest: current?.responseAnnotationRequest ?? message.responseAnnotationRequest,
+    }, provider === "codex" ? message.text : "", receiptResult);
     return { ...structuredClone(message), ...metadata, ...(display ? { userDisplay: display } : {}),
       attachments: cleanAttachments(attachments) };
   });

@@ -81,10 +81,6 @@ function fitActivityPage(identity, request, activities, maxBytes) {
   return result;
 }
 
-function annotationRequest(message, receipt) {
-  return receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest;
-}
-
 function coalesceInterstreamRootAlias(messages, turn) {
   const values = Array.isArray(messages) ? messages : [];
   const turnOrigin = normalizeInterstreamOrigin(turn?.promptOrigin);
@@ -813,10 +809,12 @@ export function createDesktopTaskHistoryFactory({
         ? messages.slice(0, messages.indexOf(message))
           .filter(user => user.role === "user" && user.responseAnnotations?.length)
           .map(user => {
-            const text = user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())
-              ? displayUserPrompt(annotationRequest(user, receiptForUserMessage(provider, selectedThreadId, user))
-                ?? responseAnnotationDetails(user.text)?.request)
-              : "";
+            let text = "";
+            if (user.responseAnnotations.some(annotation => !String(annotation?.annotation ?? "").trim())) {
+              const receipt = receiptForUserMessage(provider, selectedThreadId, user);
+              const fields = responseAnnotationFields(user, user.text, receipt?.result);
+              text = displayUserPrompt(fields.responseAnnotationRequest ?? responseAnnotationDetails(user.text)?.request);
+            }
             return { provider, threadId: selectedThreadId, turnId: source.turnId, role: "user",
               itemId: user.itemId, clientUserMessageId: user.clientUserMessageId,
               sourceOccurrenceId: user.sourceOccurrenceId, responseAnnotations: user.responseAnnotations,
@@ -1215,9 +1213,7 @@ export function createDesktopTaskHistoryFactory({
           citationSourceReceipts.set(id, receiptForUserMessage(binding.provider, binding.threadId, source));
         }
         const receipt = citationSourceReceipts.get(id);
-        return !Array.isArray(responseAnnotationFields({
-          responseAnnotations: receipt?.result?.responseAnnotations,
-        }, source.text).responseAnnotations);
+        return !Array.isArray(responseAnnotationFields(source, source.text, receipt?.result).responseAnnotations);
       });
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
@@ -1589,10 +1585,8 @@ export function createDesktopTaskHistoryFactory({
                 ...(String(message?.model ?? "").trim()
                   ? { model: String(message.model).trim() }
                   : {}),
-                ...(role === "user" ? responseAnnotationFields({
-                  responseAnnotations: receipt?.result?.responseAnnotations ?? message.responseAnnotations,
-                  responseAnnotationRequest: annotationRequest(message, receipt),
-                }, interstream?.text ?? sourceText) : {}),
+                ...(role === "user"
+                  ? responseAnnotationFields(message, interstream?.text ?? sourceText, receipt?.result) : {}),
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
                   ? { responseAnnotationReferences: references } : {}),
                 ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),

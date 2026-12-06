@@ -566,10 +566,8 @@ export function createDesktopSnapshotFactory({
             ? { author: interstreamOriginAuthor(origin) || String(message.author).trim() }
             : {}),
           ...(origin ? { origin } : {}),
-          ...(role === "user" ? responseAnnotationFields({
-            responseAnnotations: receipt?.result?.responseAnnotations ?? message.responseAnnotations,
-            responseAnnotationRequest: receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest,
-          }, interstream?.text ?? rawText) : {}),
+          ...(role === "user"
+            ? responseAnnotationFields(message, interstream?.text ?? rawText, receipt?.result) : {}),
           ...(rootUserMessage ? {
             submittedAt: message.submittedAt ?? run.submittedAt ?? receipt?.createdAt ?? message.time ?? run.startedAt ?? null,
             startedAt: message.startedAt ?? run.startedAt ?? null,

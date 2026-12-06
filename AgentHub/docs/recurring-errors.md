@@ -184,8 +184,11 @@ final and a browser frame with working cards are separate observations.
   older SQLite row represents missing annotations as a bare []. Recover the
   container from that exact user row, using the same projection as live and
   history. Newly stored explicit [] stays a clear through SQL reopen and
-  subsequent omitted fields. Compare the first history paint, direct open
-  and reload with two different command IDs that both use index 1. Count
+  subsequent omitted fields. An admitted receipt can still hold the older
+  selection after an exact projected user row was cleared. Check omission
+  and clearing with the same receipt in the live snapshot, ordinary history
+  and terminal-ledger recovery on reopen. Compare first history paint, direct
+  open and reload with two different command IDs that both use index 1. Count
   history and exact terminal reads and verify that the resolved source is
   the addressed user's own annotation.
 - **Batch identity.** Citation indices are local to a batch. Two steers can

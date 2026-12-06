@@ -54,10 +54,13 @@ export function responseAnnotationDetails(value) {
 }
 
 // Callers bind the user message before projecting its own annotation container.
-// An explicit list, including [], is authoritative; only omission allows decoding.
-export function responseAnnotationFields(message, text = message?.text) {
-  const annotations = message?.responseAnnotations;
-  const request = message?.responseAnnotationRequest;
+// An explicit list, including [], wins over the admitted receipt and raw input.
+export function responseAnnotationFields(message, text = message?.text, receipt) {
+  const projected = message?.responseAnnotations;
+  const hasProjection = Array.isArray(projected);
+  const annotations = hasProjection ? projected : receipt?.responseAnnotations;
+  const request = message?.responseAnnotationRequest
+    ?? (hasProjection && !projected.length ? undefined : receipt?.responseAnnotationRequest);
   if (Array.isArray(annotations)) {
     return {
       responseAnnotations: normalizedResponseAnnotations(annotations),
