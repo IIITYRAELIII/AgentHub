@@ -1,5 +1,8 @@
 # Manual restart and selected-package authority
 
+The Desktop active-turn policy below is superseded by ADR-HUB-684. The
+launch and settlement authority in this decision still applies.
+
 The explicit Desktop action enters the existing restart controller without
 waiting for provider turns to finish. Telegram and package requests retain
 their configured waiting policy. The Desktop action still checks pending

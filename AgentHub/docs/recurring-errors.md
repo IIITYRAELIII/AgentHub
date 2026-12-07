@@ -329,6 +329,15 @@ remain available. Exercise a separate live helper, its lost reply, old live
 protocol and stopped-runtime custody using the same operation revision.
 
 ### R19. Process replacement leaves descendants or admission active
+Ordinary Desktop restart must wait for active and finishing Hub-managed
+turns. Hold a turn across its restart request, check that admission stays
+open while waiting, then verify its durable final and the original's Ready
+receipt after one replacement. Exercise the pending-intake race and keep
+explicit interruption on the independent panel.
+Read blockers again after saving the restart request before reporting its
+status. Exercise both admission during a held save and completion of the
+last blocker during that save. The controller still rechecks at cutover.
+
 The cutover owner coordinates admission and proves the old process tree retired
 before backup. Check new input at the boundary, caller exit, descendants and PID
 reuse. Read back the new Ready state or the verified previous runtime.
