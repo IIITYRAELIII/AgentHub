@@ -27,6 +27,7 @@
   let reporter = null;
   let timer = null;
   let flushing = false;
+  let collectorUnavailable = false;
   let droppedCount = 0;
   let reportedCount = 0;
   let failedBatches = 0;
@@ -65,6 +66,11 @@
   }
   const citedHistoryDiagnostic = (event) => historyCitationDiagnostic(event)
     && (event.metadata.historyCitationReferenceCount > 0 || citedHistoryFinals.has(historyCitationKey(event)));
+  const boardMoveDiagnostic = (event) => {
+    const metadata = event?.metadata;
+    return metadata?.trigger === "board-task-move" || (typeof metadata?.action === "string"
+      && (metadata.action.startsWith("board-move-") || metadata.action.startsWith("http-board-move-")));
+  };
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
@@ -102,7 +108,7 @@
     let cacheChanged = false;
     for (let index = pending.length - 1; index >= 0; index -= 1) {
       const event = pending[index];
-      if (event.stage === "client-ack") continue;
+      if (event.stage === "client-ack" && !boardMoveDiagnostic(event)) continue;
       const eventCutoff = event.stage === "ui-render-sample" ? current - RENDER_SAMPLE_TTL_MS : cutoff;
       if (Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= eventCutoff
         && event.observedAtMs <= current + 60_000) continue;
@@ -117,7 +123,8 @@
     const cutoff = Date.now() - UPLOAD_TRACE_TTL_MS;
     const saved = JSON.parse(global.localStorage?.getItem(UPLOAD_TRACE_KEY) || "[]");
     if (Array.isArray(saved)) for (const event of saved.slice(-MAX_PENDING)) {
-      if ((retainDiagnostic(event) || historyCitationDiagnostic(event)) && typeof event.traceEventId === "string"
+      if ((retainDiagnostic(event) || historyCitationDiagnostic(event) || boardMoveDiagnostic(event))
+        && typeof event.traceEventId === "string"
         && Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
         && event.observedAtMs <= Date.now() + 60_000) {
         if (historyCitationDiagnostic(event)) rememberCitedHistoryFinal(event);
@@ -140,20 +147,22 @@
     const events = pending.splice(0, BATCH_SIZE);
     try {
       await reporter({ events });
+      collectorUnavailable = false;
       reportedCount += events.length;
       retryDelayMs = 1_000;
       for (const event of events) retainedUploadEvents.delete(event.traceEventId);
       persistUploadEvents();
     } catch {
+      collectorUnavailable = true;
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
       const retryable = events.filter(event => retainDiagnostic(event)
-        || citedHistoryDiagnostic(event) || event.stage === "ui-render-sample");
+        || citedHistoryDiagnostic(event) || boardMoveDiagnostic(event) || event.stage === "ui-render-sample");
       let cacheChanged = false;
-      // Persist additional history evidence only after a failed transmission.
+      // Persist additional operation evidence only after a failed transmission.
       // The successful rendering and reporting path uses the original batch.
-      for (const event of retryable) {
-        if (event.traceEventId || !citedHistoryDiagnostic(event)) continue;
+      for (const event of [...retryable, ...pending.filter(boardMoveDiagnostic)]) {
+        if (event.traceEventId || (!citedHistoryDiagnostic(event) && !boardMoveDiagnostic(event))) continue;
         event.traceEventId = newId();
         retainedUploadEvents.set(event.traceEventId, event);
         cacheChanged = true;
@@ -174,13 +183,14 @@
 
   function enqueue(event) {
     pruneExpiredPending();
+    const shouldRetain = retainDiagnostic(event) || (collectorUnavailable && boardMoveDiagnostic(event));
     if (pending.length >= MAX_PENDING) {
-      if (!retainDiagnostic(event)) { droppedCount += 1; return; }
+      if (!shouldRetain) { droppedCount += 1; return; }
       const evicted = pending.shift();
       retainedUploadEvents.delete(evicted.traceEventId);
       droppedCount += 1;
     }
-    if (retainDiagnostic(event)) {
+    if (shouldRetain) {
       event.traceEventId = newId();
       retainedUploadEvents.set(event.traceEventId, event);
       if (retainedUploadEvents.size > MAX_PENDING) retainedUploadEvents.delete(retainedUploadEvents.keys().next().value);
@@ -275,14 +285,14 @@
     };
   }
 
-  function measure(stage, action, operation, commandId = activeId || newId(), describeResult) {
+  function measure(stage, action, operation, commandId = activeId || newId(), describeResult, metadata) {
     if (renderSampleStarted !== undefined) {
       if (action === "apply-snapshot") renderWork.snapshotApplyCount += 1;
       if (action === "message-projection") renderWork.messageProjectionCount += 1;
     }
     const previous = activeId;
     activeId = commandId;
-    const finish = begin(stage, action, commandId);
+    const finish = begin(stage, action, commandId, now(), metadata);
     const succeeded = (value) => {
       // Classification is diagnostic only; it cannot replace the result or
       // turn a successful application operation into an exception.
@@ -495,9 +505,10 @@
       if (object?.history && typeof object.history === "object") objectIds.set(object.history, commandId);
       return object;
     },
-    ack(commandId, timing, outcome) {
-      enqueue({ commandId, stage: "client-ack", outcome, surface: surface(), timing: {
-        ...timing, clientAckAtMs: Date.now(), clientAckMonotonicMs: now(),
+    ack(commandId, timing, outcome, metadata) {
+      const observedAtMs = Date.now();
+      enqueue({ commandId, stage: "client-ack", outcome, surface: surface(), observedAtMs, metadata, timing: {
+        ...timing, clientAckAtMs: observedAtMs, clientAckMonotonicMs: now(),
       } });
     },
     bindReporter(value) { reporter = value; schedule(); },

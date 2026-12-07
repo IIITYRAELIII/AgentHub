@@ -318,7 +318,7 @@ export function createDesktopRunRouterWiring({
       boardTaskChecklistLinkedAction: (params) => taskBoardController.checklistLinkedTaskAction(params),
       boardTaskAttachmentAdd: (params) => taskBoardController.addAttachments(params),
       boardTaskStatus: (params, context) => taskBoardController.status(params, { ...context, taskOperationReceipt: true }),
-      boardTaskMove: (params) => taskBoardController.move(params),
+      boardTaskMove: (params, context) => taskBoardController.move(params, context),
       boardTaskComplete: (params, context) => taskBoardController.complete(params, { ...context, taskOperationReceipt: true }),
       boardTaskRemove: (params, context) => taskBoardController.remove(params, { ...context, taskOperationReceipt: true }),
       boardTaskStart: (params, context) => taskBoardController.start(params, context),

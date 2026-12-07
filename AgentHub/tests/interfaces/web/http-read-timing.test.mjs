@@ -17,6 +17,114 @@ import { createHttpReadTiming } from "../../../src/interfaces/web/http-read-timi
 import { MiniAppServer, createJsonResponder } from "../../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
+import { DesktopTaskBoardController } from "../../../src/interfaces/desktop/desktop-task-board-controller.mjs";
+import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
+import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+
+test("trusted-device board move sends the compact board, keeps the exact receipt and persists phase timings", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-board-move-http-"));
+  const databaseFile = path.join(directory, "board.sqlite");
+  const traceFile = path.join(directory, "trace.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const store = new TaskBoardStore({ databaseFile });
+  const traceStore = new CommandTraceWorkerStore({ databaseFile: traceFile });
+  const trace = new CommandTraceService({ store: traceStore });
+  await catalog.load();
+  await traceStore.initialize();
+  for (const id of ["left", "right"]) catalog.createWorkspace({ id, name: id });
+  const description = "Private fixture description must stay on the card. ".repeat(1_000).trim();
+  const add = (title, workspaceId) => store.create({
+    text: `${title}\n${description}`, bucket: "workspace", workspaceId, triageStatus: "disabled",
+  });
+  const task = add("Moved Task", "left");
+  const neighbor = add("Left neighbor", "left");
+  const target = add("Right neighbor", "right");
+  const events = [];
+  const board = new TaskBoardService({ store, workspaceCatalog: catalog, recordEvent: event => events.push(event) });
+  const controller = new DesktopTaskBoardController({ taskBoard: board, taskLauncher: {},
+    snapshot: () => assert.fail("board response must not read the full app snapshot") });
+  const router = createDesktopControlRouter({ mutationActions: ["board-task-move"], commandTrace: trace,
+    receiptFile: path.join(directory, "receipts.sqlite"), handlers: {
+      "board-task-move": (params, context) => {
+        assert.equal(context.source, "trusted-device");
+        return controller.move(params, context);
+      },
+      "board-task-read": (...args) => controller.read(...args),
+    } });
+  const token = "z".repeat(43);
+  const server = new MiniAppServer({ host: "127.0.0.1", port: 0,
+    journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl,
+    recordCommandTrace: span => trace.recordBestEffort(span),
+    deviceStore: { async resolveSession(candidate) {
+      assert.equal(candidate, token);
+      return { id: "fixture-owner", deviceId: "fixture-device" };
+    } },
+  });
+  t.after(async () => {
+    await server.close();
+    await router.close();
+    await traceStore.close();
+    store.close();
+    catalog.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const { url } = await server.start();
+  const post = (action, commandId, wire, params) => fetch(new URL("api/control?controlTrace=" + wire, url), {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10",
+      cookie: "agent_hub_device=" + token },
+    body: JSON.stringify({ action, commandId, clientHttpRequestId: wire, params: { ...params, clientTraceId: commandId } }),
+  });
+  const move = (id, wire, workspaceId, beforeId) => post("board-task-move", id, wire, {
+    id: task.id, workspaceId, bucket: "workspace", beforeId, responseView: "task-board",
+  });
+  const first = await move("reorder", "reorder-first", "left", neighbor.id);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("server-timing"), 'hub-control;desc="reorder-first"');
+  const initial = await first.json();
+  assert.deepEqual(initial.result.boardTasks.filter(card => card.workspaceId === "left").map(card => card.id),
+    [task.id, neighbor.id]);
+  assert.ok(initial.result.boardTasks.every(card => card.presentationDeferred && !Object.hasOwn(card, "description")));
+  const moved = await move("transfer", "transfer-first", "right", target.id);
+  assert.equal(moved.status, 200);
+  const result = await moved.json();
+  assert.equal(result.receiptId, "transfer");
+  assert.deepEqual(result.result.boardTasks.filter(card => card.workspaceId === "right").map(card => card.id),
+    [task.id, target.id]);
+  // The first HTTP response was not acknowledged. A second attempt can use a
+  // different wire ID but must read the same receipt and leave placement alone.
+  const replay = await move("transfer", "transfer-retry", "right", target.id);
+  assert.deepEqual(await replay.json(), result);
+  assert.equal(events.filter(event => event.type === "task.moved").length, 2);
+  const rejected = await move("rejected", "rejected-first", "missing", target.id);
+  assert.equal(rejected.status, 400);
+  await rejected.json();
+  const detail = await post("board-task-read", "detail", "detail-first", { id: task.id });
+  assert.ok((await detail.json()).result.task.description === `Moved Task\n${description}`,
+    "addressed read returns the complete description");
+  assert.equal(board.card(task.id).workspaceId, "right");
+
+  await traceStore.close();
+  const reopened = new CommandTraceWorkerStore({ databaseFile: traceFile });
+  try {
+    const spans = await reopened.readCommandTimeline("transfer");
+    const done = spans.filter(span => span.outcome === "succeeded");
+    for (const stage of ["desktop-mutation-queue", "task-board-move-sqlite", "task-board-move-projection",
+      "desktop-receipt-return", "http-json-encode", "http-response-write", "http-control"]) {
+      assert.ok(done.some(span => span.stage === stage), stage);
+    }
+    assert.equal(done.filter(span => span.stage === "task-board-move-sqlite").length, 1);
+    assert.equal(done.find(span => span.stage === "task-board-move-sqlite").metadata.attempts, 1);
+    assert.deepEqual(done.filter(span => span.stage === "http-response-write").map(span => span.metadata.wireRequestId),
+      ["transfer-first", "transfer-retry"]);
+    assert.ok(done.find(span => span.stage === "http-response-write").metadata.jsonBytes < description.length);
+    assert.ok((await reopened.readCommandTimeline("rejected")).some(
+      span => span.stage === "http-control" && span.outcome === "failed"));
+    assert.doesNotMatch(JSON.stringify(spans), /Private fixture description/u);
+  } finally { await reopened.close(); }
+});
 
 test("read diagnostics keep original identity, errors, sync CPU and aborted outcome without request content", async () => {
   const response = Object.assign(new EventEmitter(), { statusCode: 200, writableFinished: false, setHeader() {} });

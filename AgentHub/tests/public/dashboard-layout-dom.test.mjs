@@ -708,6 +708,75 @@ test("Task details keep a compact scrollable description and expand it within th
   } finally { await browser.close(); }
 });
 
+test("Task modal adapts to long checklist text and expanded descriptions", { timeout: 30_000 }, async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.task-open", "modal"));
+    await openFixture(page);
+    const checklistText = "Check that the complete task details remain readable when the item contains an extended explanation. ".repeat(5).trim();
+    const description = "The expanded description uses the available dialog width to reduce line wrapping. ".repeat(45).trim();
+    const subjects = [
+      task("1", { checklist: [{ id: "long", text: checklistText, completed: true }] }),
+      task("2", { description }),
+      task("3", { checklist: Array.from({ length: 16 }, (_, index) => ({ id: String(index), text: "Short item" })) }),
+    ];
+    await page.evaluate(({ subjects, workspaces }) => {
+      document.documentElement.dataset.view = "dashboard";
+      window.AgentHubTaskBoard.setSnapshot({ tasks: subjects, workspaces });
+    }, { subjects, workspaces });
+    const card = page.locator("[data-task-card-modal]");
+    const toggle = card.locator("[data-task-card-description-toggle]");
+    const afterLayout = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const open = async id => {
+      await page.locator(`[data-task-board-columns] [data-board-task-id="${id}"]`).click();
+      await afterLayout();
+    };
+    const close = () => page.keyboard.press("Escape");
+    const geometry = () => card.evaluate(element => {
+      const { width, left, right, bottom } = element.getBoundingClientRect();
+      return { width, left, right, bottom, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
+    });
+
+    await open("2");
+    const compact = await geometry();
+    await toggle.click();
+    await afterLayout();
+    const expanded = await geometry();
+    await toggle.click();
+    await afterLayout();
+    assert.equal((await geometry()).width, compact.width);
+    await close();
+
+    await open("3");
+    assert.equal((await geometry()).width, compact.width, "many short items do not need a wider card");
+    await close();
+    await open("1");
+    const checklist = await geometry();
+    assert.equal(await card.locator(".task-checklist-text").textContent(), checklistText);
+    t.diagnostic(`Desktop card widths: compact ${compact.width}px, expanded description ${expanded.width}px, long checklist ${checklist.width}px`);
+    assert.ok(expanded.width > compact.width + 32, JSON.stringify(expanded));
+    assert.ok(checklist.width > compact.width + 32, JSON.stringify(checklist));
+    assert.equal(checklist.scrollWidth, checklist.clientWidth);
+
+    await page.setViewportSize({ width: 390, height: 600 });
+    await afterLayout();
+    for (const id of ["1", "2"]) {
+      if (id === "2") {
+        await close();
+        await open(id);
+        await toggle.click();
+        await afterLayout();
+      }
+      const mobile = await geometry();
+      assert.ok(mobile.left >= 0 && mobile.right <= 390 && mobile.bottom <= 600, JSON.stringify(mobile));
+      assert.equal(mobile.scrollWidth, mobile.clientWidth);
+    }
+  } finally { await browser.close(); }
+});
+
 test("the inert right panel keeps its compact description when the Task opens as a modal", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);

@@ -118,6 +118,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "open-turn",
   "workspace-message-open",
   "board-task-read",
+  "board-task-move",
   "open-task",
   "select-task",
   "cancel-run",
@@ -1435,7 +1436,7 @@ export class MiniAppServer {
             ...(commandId ? { commandId, transportReceivedAtMs } : {}),
             ...(timing && traceControl && wireRequestId ? { traceWireId: wireRequestId } : {}),
             ...(timing && traceSelection ? { selectionTiming: timing } : {}),
-            ...(timing && action === "board-task-read" ? { boardTiming: timing } : {}),
+            ...(timing && ["board-task-read", "board-task-move"].includes(action) ? { boardTiming: timing } : {}),
             ...(timing && (action === "task-history" || action === "open-turn" || action === "open-task"
               || action === "workspace-message-open") ? { historyTiming: timing } : {}),
           },

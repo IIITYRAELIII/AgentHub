@@ -1119,9 +1119,11 @@
   const COLUMN_MIME = "application/x-agent-hub-board-column";
   const COLUMN_TEXT_PREFIX = "agent-hub-column:";
   const TASK_CARD_MODAL_BASE_WIDTH_REM = 34;
+  const TASK_CARD_MODAL_EXPANDED_DESCRIPTION_WIDTH_REM = 44;
   const TASK_CARD_MODAL_MAX_WIDTH_REM = 64;
   const TASK_CARD_MODAL_MAX_HEIGHT_REM = 56;
   const TASK_CARD_MODAL_VIEWPORT_GAP_PX = 32;
+  const TASK_CARD_CHECKLIST_PREFERRED_LINES = 3;
   let taskCardEditorSizingFrame = null;
 
   function storedBoardPreference(name, values, fallback) {
@@ -1260,7 +1262,37 @@
       sizeExpandedTaskDescription(maxHeight - headerHeight);
       return headerHeight + taskCardContent.scrollHeight;
     };
-    const desiredWidth = editing ? fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight }) : baseWidth;
+    let desiredWidth = baseWidth;
+    if (maxWidth > baseWidth) {
+      const expandedDescription = !editing && taskCardModal.classList.contains("is-description-expanded")
+        ? taskPreviewDescription : null;
+      const checklistRows = editing ? [] : Array.from(taskCardContent.querySelectorAll(".task-checklist-text"), item => {
+        const style = window.getComputedStyle(item);
+        const lineHeight = numericCssValue(style.lineHeight) || numericCssValue(style.fontSize) * 1.2;
+        const lines = Math.max(TASK_CARD_CHECKLIST_PREFERRED_LINES, item.textContent.split("\n").length);
+        return { item, preferredHeight: lineHeight * lines };
+      });
+      if (editing || expandedDescription || checklistRows.length) {
+        const minimumWidth = expandedDescription
+          ? Math.min(maxWidth, Math.max(baseWidth, TASK_CARD_MODAL_EXPANDED_DESCRIPTION_WIDTH_REM * rootFontSize))
+          : baseWidth;
+        desiredWidth = fitTaskCardWidth({
+          baseWidth: minimumWidth,
+          maxWidth,
+          maxHeight,
+          measureHeight(width) {
+            const height = measureHeight(width);
+            if (editing) return height;
+            if (checklistRows.some(({ item, preferredHeight }) => item.offsetHeight > preferredHeight + 1)) {
+              return maxHeight + 1;
+            }
+            if (!expandedDescription) return 0;
+            // The scroll region is already capped at this width. Include the hidden lines when fitting.
+            return height + Math.max(0, expandedDescription.scrollHeight - expandedDescription.clientHeight);
+          },
+        });
+      }
+    }
     const desiredHeight = fitTaskCardHeight({
       contentHeight: measureHeight(desiredWidth),
       maxHeight,
@@ -1554,10 +1586,10 @@
     const params = destination.startsWith("workspace:")
       ? { bucket: "workspace", workspaceId: destination.slice(10) } : { bucket: destination };
     if (!["backlog", "notes", "workspace"].includes(params.bucket)) return;
-    const requestId = `board-move:${task.id}:${window.crypto?.randomUUID?.()
-      || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-    pendingBoardMoves.set(task.id, { requestId, destination, status, phase: "move" });
-    showBoardTaskPending(task.id);
+    const trace = window.AgentHubCommandTrace;
+    const requestId = trace.newId(), started = trace.now();
+    pendingBoardMoves.set(task.id, { requestId, destination, status, phase: "move", started });
+    trace.measure("ui-interaction", "board-move-drop", () => showBoardTaskPending(task.id), requestId);
     emit("move", { id: task.id, ...params, beforeId, requestId });
   }
 
@@ -3554,8 +3586,8 @@
       if (type === "status" && pendingMove?.phase === "status" && pendingMove.requestId !== requestId) return;
       if (pendingMove?.requestId === requestId && pendingMove.phase === type) {
         pendingBoardMoves.delete(id);
+        const task = state.tasks.find((item) => item.id === id);
         if (type === "move" && succeeded && pendingMove.status) {
-          const task = state.tasks.find((item) => item.id === id);
           if (task && task.status !== "done" && destinationValue(task) === pendingMove.destination
             && taskWorkflowStatus(task) !== pendingMove.status) {
             if (state.savingStatusTaskId == null) {
@@ -3571,8 +3603,25 @@
         if (type === "status" && !succeeded) {
           window.AgentHub?.toast("Задача перенесена, но изменить статус не удалось. Текущий статус сохранён.");
         }
-        renderBoard();
-        renderWorkspacePanel();
+        if (type === "status" && state.savingStatusTaskId === id) {
+          state.savingStatusTaskId = null;
+          renderOpenTaskCard();
+        }
+        const trace = window.AgentHubCommandTrace;
+        trace.measure("ui-render", "board-move-pending-dom", () => {
+          if (!task) return;
+          invalidateProjection(boardProjection, [task]);
+          invalidateWorkspacePanel([task]);
+          syncVisibleProjection();
+        }, requestId);
+        if (!pendingBoardMoves.has(id)) trace.afterPaint("ui-render", "board-move-settled-paint", pendingMove.started,
+          requestId, { render: succeeded ? "confirmed" : "rejected" }, () => {
+            const cards = document.querySelectorAll(`[data-board-task-id="${CSS.escape(id)}"]`);
+            const visible = [...cards].filter(card => card.checkVisibility());
+            if (!visible.length) return { outcome: "cancelled", metadata: { decision: "card-not-visible" } };
+            const pending = visible.some(card => card.querySelector("[data-board-task-pending]"));
+            return { outcome: pending ? "failed" : "succeeded" };
+          }, () => !boardTaskPending(id));
       }
       if (type === "update" && state.savingTaskId === id) {
         state.savingTaskId = null;

@@ -4,6 +4,7 @@
 
 const agentHub = window.AgentHub;
 const commandTrace = window.AgentHubCommandTrace;
+const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
@@ -176,6 +177,8 @@ const REMOTE_WAIT_MS = 0;
 const REMOTE_RESULT_FALLBACK_POLL_MS = 600;
 const DEFAULT_CONTROL_TIMEOUT_MS = 45_000;
 const LONG_CONTROL_TIMEOUT_MS = 180_000;
+const BOARD_MOVE_401_TRACE_TIMEOUT_MS = 250;
+const BOARD_MOVE_401_TRACE_MAX_BYTES = 16 * 1024;
 // Model discovery may use its separate 60s provider budget plus snapshot/persistence.
 const LONG_CONTROL_ACTIONS = new Set([
   "rotate-stream", "submit-bug-report", "browse-directory", "refresh-model-catalog",
@@ -2191,6 +2194,12 @@ async function hubFetchResponse(input, init, retrySession = true, traceId) {
       if (traceId?.exactTracePage && action !== "transport") {
         return commandTrace.measure("ui-control", `http-history-device-${action}`, operation, traceId.traceRequestId);
       }
+      if (traceId?.traceBoardMove) {
+        const stage = action === "transport" ? "headers" : action;
+        return commandTrace.measure("ui-control", `http-board-move-${stage}`, operation, traceId.traceRequestId,
+          response => response && ({ metadata: { statusCode: response.status } }),
+          { httpRequestId: traceId.wireRequestId });
+      }
       return operation();
     };
     // Refreshing the session re-issues the HttpOnly cookie that the request below
@@ -2218,23 +2227,29 @@ async function hubFetchResponse(input, init, retrySession = true, traceId) {
   }
 }
 
-async function hubFetchWithin(input, init, timeoutMs, traceId) {
+function controlTimeoutError(timeoutMs) {
+  const error = new Error(`Agent Hub не подтвердил команду за ${Math.ceil(timeoutMs / 1_000)} с.`);
+  error.name = "TimeoutError";
+  error.code = "AGENT_HUB_CONTROL_TIMEOUT";
+  return markConnectionFailure(error);
+}
+
+async function hubFetchWithin(input, init, timeoutMs, traceId, { retrySession = true, deadline } = {}) {
   const controller = new AbortController();
   const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
   const effectiveTimeoutMs = Math.max(1, Number(timeoutMs) || 1);
+  const remainingMs = deadline === undefined ? effectiveTimeoutMs : deadline - performance.now();
+  if (remainingMs <= 0) throw controlTimeoutError(effectiveTimeoutMs);
   let timedOut = false;
   const timer = window.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, effectiveTimeoutMs);
+  }, remainingMs);
   try {
-    return await hubFetch(input, { ...init, signal }, true, traceId);
+    return await hubFetch(input, { ...init, signal }, retrySession, traceId);
   } catch (error) {
     if (!timedOut) throw error;
-    const timeout = new Error(`Agent Hub не подтвердил команду за ${Math.ceil(effectiveTimeoutMs / 1_000)} с.`);
-    timeout.name = "TimeoutError";
-    timeout.code = "AGENT_HUB_CONTROL_TIMEOUT";
-    throw markConnectionFailure(timeout);
+    throw controlTimeoutError(effectiveTimeoutMs);
   } finally {
     window.clearTimeout(timer);
   }
@@ -2505,14 +2520,54 @@ async function readTracedHttpJson(response, traceId, requestId, surface, { recor
   }
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId, { recordResource = true } = {}) {
-  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
+async function readMeasuredHttpResponse(response, traceId, requestId, surface, { recordResource = true } = {}) {
+  const metadata = surface === "board-move" ? { httpRequestId: requestId, statusCode: response.status } : undefined;
+  const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId, undefined, metadata);
   try {
-    const text = await measure("http-history-body", () => response.text());
-    return measure("http-history-json-parse", () => JSON.parse(text));
+    const text = await measure(`http-${surface}-body`, () => response.text());
+    return measure(`http-${surface}-json-parse`, () => JSON.parse(text));
   } finally {
-    if (recordResource) recordHttpResource(response, traceId, requestId, "history");
+    if (recordResource) recordHttpResource(response, traceId, requestId, surface);
   }
+}
+
+async function traceBoardMoveUnauthorized(response, traceId, requestId, deadline) {
+  const metadata = { httpRequestId: requestId, statusCode: response.status };
+  const measure = (action, operation, describeResult) => commandTrace.measure(
+    "ui-control", action, operation, traceId, describeResult, metadata,
+  );
+  const body = await measure("http-board-move-body", async () => {
+    const reader = response.body?.getReader();
+    if (!reader) return { text: "" };
+    const stopReading = () => { void reader.cancel().catch(() => {}); };
+    let remainingBytes = BOARD_MOVE_401_TRACE_MAX_BYTES;
+    let reachedEnd = false;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      stopReading();
+    }, Math.min(BOARD_MOVE_401_TRACE_TIMEOUT_MS, Math.max(0, deadline - performance.now())));
+    try {
+      const decoder = new TextDecoder();
+      let text = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (timedOut) return { decision: "body-timeout" };
+        if (done) {
+          reachedEnd = true;
+          return { text: text + decoder.decode() };
+        }
+        remainingBytes -= value.byteLength;
+        if (remainingBytes < 0) return { decision: "body-limit" };
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (!reachedEnd && !timedOut) stopReading();
+      reader.releaseLock();
+    }
+  }, result => result.decision ? { outcome: "cancelled", metadata: { decision: result.decision } } : undefined);
+  if (body.text) measure("http-board-move-json-parse", () => JSON.parse(body.text));
 }
 
 function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, trigger, exactTracePage = false }) {
@@ -2523,7 +2578,7 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
   let fetchCount = 0;
   let fetchInvokedAtMs;
   return {
-    pathname, traceRequestId, exactTracePage,
+    pathname, traceRequestId, wireRequestId, exactTracePage, traceBoardMove: trigger === "board-task-move",
     onFetch() {
       fetchCount += 1;
       fetchInvokedAtMs = Date.now();
@@ -2546,7 +2601,9 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
-  const interactiveTrigger = action === "select-task" ? "stream-selection"
+  const boardMove = action === "board-task-move";
+  const interactiveTrigger = boardMove ? action
+    : action === "select-task" ? "stream-selection"
     : action === "cancel-run" ? "stop-run"
     : action === "move-stream" ? "move-stream"
     : action === "deferred-input" ? "deferred-input"
@@ -2556,7 +2613,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
   } else if (interactiveTraceId) {
     await commandTrace.measure("ui-control", "http-interactive-local-session", () => localSessionReady,
-      interactiveTraceId);
+      interactiveTraceId, undefined, boardMove ? boardMoveTrace : undefined);
   } else {
     await localSessionReady;
   }
@@ -2565,7 +2622,9 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
-  const payload = await retryConnectionFailure(async () => {
+  const timeoutMs = LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS;
+  const refreshDeviceSession = Symbol();
+  const sendAttempt = async (mayRefreshSession, deadline) => {
     signal?.throwIfAborted();
     const wireRequestId = tracedControl || historyTraceId ? crypto.randomUUID() : "";
     const requestParams = params.clientTiming
@@ -2588,6 +2647,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
     let outcome = "failed";
     let response;
+    let readingDiscardedBody = false;
     try {
       response = await hubFetchWithin(transportTrace?.pathname ?? "/api/control", {
         method: "POST",
@@ -2598,21 +2658,47 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
         signal,
         body: JSON.stringify({ action, params: requestParams, commandId,
           ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
-      }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
-      transportTrace);
-      const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !addressedAttempt })
-        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control",
-          { recordResource: !addressedAttempt })
-        : response.json()).catch(() => ({}));
+      }, timeoutMs, transportTrace, { retrySession: !boardMove, deadline });
       signal?.throwIfAborted();
-      if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
+      if (boardMove && mayRefreshSession && response.status === 401 && window.AgentHubBrowserDevice?.ensureSession) {
+        // Authentication can retry as soon as the headers arrive. Diagnostics
+        // own the discarded body independently and cannot delay the retry.
+        readingDiscardedBody = true;
+        void traceBoardMoveUnauthorized(response, controlTraceId, wireRequestId, deadline)
+          .catch(() => {}).finally(() => addressedAttempt?.finish(response, "failed"));
+        return refreshDeviceSession;
+      }
+      const readBody = () => {
+        const options = { recordResource: !addressedAttempt };
+        if (historyTraceId) return readMeasuredHttpResponse(response, historyTraceId, wireRequestId, "history", options);
+        if (boardMove && controlTraceId) return readMeasuredHttpResponse(response, controlTraceId, wireRequestId, "board-move", options);
+        if (controlTraceId) return readTracedHttpJson(response, controlTraceId, wireRequestId, "control", options);
+        return response.json();
+      };
+      const result = await readBody().catch(error => {
+        if (boardMove && response.ok) throw error;
+        return {};
+      });
+      signal?.throwIfAborted();
+      if (!response.ok || result?.ok === false) throw httpControlError(response.status, result);
+      if (boardMove && (!result?.result || typeof result.result !== "object" || Array.isArray(result.result))) {
+        throw new Error("Сервер не подтвердил перенос задачи.");
+      }
       outcome = "succeeded";
       return result;
     } finally {
       attempt?.finish(outcome, response?.status);
-      addressedAttempt?.finish(response, outcome);
+      if (!readingDiscardedBody) addressedAttempt?.finish(response, outcome);
     }
+  };
+  const payload = await retryConnectionFailure(async () => {
+    const deadline = boardMove ? performance.now() + timeoutMs : undefined;
+    const result = await sendAttempt(true, deadline);
+    if (result !== refreshDeviceSession) return result;
+    await commandTrace.measure("ui-control", "http-board-move-session-refresh", () => (
+      window.AgentHubBrowserDevice.ensureSession(true)
+    ), controlTraceId);
+    return sendAttempt(false, deadline);
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
@@ -2650,8 +2736,8 @@ function clientTraceSurface() {
   return "browser";
 }
 
-function reportClientCommandAck(commandId, clientTiming, outcome) {
-  commandTrace.ack(commandId, clientTiming, outcome);
+function reportClientCommandAck(commandId, clientTiming, outcome, metadata) {
+  commandTrace.ack(commandId, clientTiming, outcome, metadata);
 }
 
 commandTrace.bindReporter(async (batch) => {
@@ -2730,6 +2816,7 @@ async function control(action, params = {}, { signal } = {}) {
   const taskOperationId = ["board-task-create", "board-task-update", "board-task-status", "board-task-complete", "board-task-remove", "board-task-rebase"].includes(action)
     ? params.operationId || commandTrace.newId() : null;
   const started = performance.now();
+  const traceMetadata = action === "board-task-move" ? boardMoveTrace : undefined;
   const tracedParams = { ...params, ...(taskOperationId ? { operationId: taskOperationId } : {}), clientTraceId: commandId, clientTiming: params.clientTiming ?? {
     submittedAtMs: Date.now(), submittedMonotonicMs: started,
     controlStartedAtMs: Date.now(), controlStartedMonotonicMs: started,
@@ -2765,7 +2852,7 @@ async function control(action, params = {}, { signal } = {}) {
         throw Object.assign(new Error(`Не удалось принять запрос: хранилище занято. Проверь исходную операцию ${result.admission.requestId} перед повтором.`),
           { admission: result.admission });
       }
-      reportClientCommandAck(commandId, tracedParams.clientTiming, "succeeded");
+      reportClientCommandAck(commandId, tracedParams.clientTiming, "succeeded", traceMetadata);
       transportAcknowledged = true;
       if (result?.taskOperation) {
         commandTrace.record("ui-control", "task-operation-admitted", performance.now() - started,
@@ -2774,10 +2861,10 @@ async function control(action, params = {}, { signal } = {}) {
       }
       return bindSnapshotBaseline(commandTrace.associate(result, commandId), snapshotBaseline);
     } catch (error) {
-      if (!transportAcknowledged) reportClientCommandAck(commandId, tracedParams.clientTiming, "failed");
+      if (!transportAcknowledged) reportClientCommandAck(commandId, tracedParams.clientTiming, "failed", traceMetadata);
       throw error;
     }
-  }, commandId);
+  }, commandId, undefined, traceMetadata);
 }
 
 async function controlTransport(action, params = {}, signal) {
@@ -3461,14 +3548,14 @@ function materializeSnapshot(previous, response) {
   return snapshot;
 }
 
-function applySnapshot(snapshot, { materialized = false } = {}) {
+function applySnapshot(snapshot, { materialized = false, traceMetadata } = {}) {
   if (snapshotResponseIsStale(snapshot)) {
     void refresh();
     return;
   }
   return commandTrace.measure("ui-snapshot", "apply-snapshot", () => (
     applySnapshotContent(snapshot, { materialized })
-  ), commandTrace.objectId(snapshot));
+  ), commandTrace.objectId(snapshot), undefined, traceMetadata);
 }
 
 function applySnapshotContent(snapshot, { materialized = false } = {}) {
@@ -4515,9 +4602,9 @@ async function uploadAttachment(attachment, options) {
   return payload.path;
 }
 
-async function runAction(operation, onError = null) {
+async function runAction(operation, onError = null, commandId, traceMetadata) {
   try {
-    return await commandTrace.measure("ui-interaction", "intent-handler", operation);
+    return await commandTrace.measure("ui-interaction", "intent-handler", operation, commandId, undefined, traceMetadata);
   } catch (error) {
     onError?.(error);
     agentHub.toast(error?.agentHubComposerRecoveryFailed === true
@@ -5959,6 +6046,8 @@ document.addEventListener("agenthub:board-action", (event) => {
   let succeeded = false;
   let actionError = "";
   let cancelled = false;
+  const moveTraceId = detail.type === "move" ? detail.requestId : undefined;
+  const traceMetadata = moveTraceId ? boardMoveTrace : undefined;
   void runAction(async () => {
     if (!lastSnapshot?.boardLayout && ["move-column", "update-comment"].includes(detail.type)) {
       agentHub.toast("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -5989,6 +6078,7 @@ document.addEventListener("agenthub:board-action", (event) => {
     const action = actions[detail.type];
     if (!action) return;
     const { type: _type, ...params } = detail;
+    if (moveTraceId) params.clientTraceId = moveTraceId;
     if (detail.type === "status") params.statusMode = "manual";
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
     let result = await control(action, params);
@@ -6003,7 +6093,7 @@ document.addEventListener("agenthub:board-action", (event) => {
       result = decision.result;
     }
     succeeded = true;
-    applySnapshot(result);
+    applySnapshot(result, { traceMetadata });
     if (detail.type === "start" && result.startedBoardTask) agentHub.showSelectedTask();
     if (result.taskAssignment?.launchStatus === "separate-start") {
       agentHub.toast("Исполнитель изменён. Запуск в новом Stream выполняется отдельно.");
@@ -6013,7 +6103,7 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (detail.type === "update") agentHub.toast("Изменения сохранены");
     if (detail.type === "status") agentHub.toast("Статус задачи изменён");
     if (detail.type === "remove") agentHub.toast("Задача удалена");
-  }, error => { actionError = String(error?.message ?? error); }).finally(() => {
+  }, error => { actionError = String(error?.message ?? error); }, moveTraceId, traceMetadata).finally(() => {
     window.AgentHubTaskBoard?.finishAction?.({
       type: detail.type,
       id: detail.id,
