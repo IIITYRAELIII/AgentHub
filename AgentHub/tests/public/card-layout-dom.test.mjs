@@ -355,29 +355,91 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("архив и удаление отделены от основных действий карточки", async () => {
+test("действия идут в две колонки под логом, состояния открываются списком", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-    await openFixture(page);
-    await page.evaluate(() => {
-      window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
-        text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "new" }],
-        workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
-      document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
-    });
-    const layout = await page.evaluate(() => {
-      const footer = document.querySelector("[data-task-card-actions]");
-      const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
-      return { primary: rect(footer.querySelector(".task-primary-actions")),
-        lifecycle: rect(footer.querySelector(".task-lifecycle-actions")),
-        buttons: [...footer.querySelectorAll(".task-lifecycle-button")].map(n => ({ text: n.textContent, ...rect(n) })) };
-    });
-    assert.ok(layout.lifecycle.top > layout.primary.bottom);
-    assert.deepEqual(layout.buttons.map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
-    assert.ok(layout.buttons.every(n => n.height >= 44));
-    assert.ok(layout.buttons[1].top >= layout.buttons[0].bottom + 12);
+    for (const viewport of [{ width: 1600, height: 1000 }, { width: 390, height: 600 }]) {
+      const page = await browser.newPage({ viewport });
+      await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.task-open", "both"));
+      await openFixture(page);
+      await page.evaluate(() => {
+        document.documentElement.dataset.view = "dashboard";
+        window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
+          text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "open", revision: 1 }],
+          workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
+      });
+      const row = page.locator('[data-task-board-columns] [data-board-task-id="lifecycle"]');
+      await row.click();
+      const desktop = viewport.width >= 960;
+      if (desktop) await row.dblclick();
+      const layout = await page.locator("[data-task-card-modal]").evaluate(card => {
+        const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+        const details = card.querySelector(".task-card-release-details");
+        return { details: rect(details),
+          diff: rect(details.querySelector("[data-task-card-diff-open]")),
+          log: rect(details.querySelector("[data-task-card-work-log]")),
+          lifecycle: rect(card.querySelector(".task-lifecycle-actions")),
+          buttons: [...card.querySelectorAll(".task-card-action-grid button")].map(n => ({
+            text: n.textContent, x: n.getBoundingClientRect().x, ...rect(n),
+          })) };
+      });
+      assert.ok(layout.details.bottom < layout.lifecycle.top);
+      assert.ok(layout.diff.bottom < layout.log.top);
+      assert.equal(new Set(layout.buttons.map(n => n.x)).size, 2);
+      assert.deepEqual(layout.buttons.slice(-2).map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
+      assert.ok(layout.buttons.every(n => n.height >= 44));
+      const card = page.locator("[data-task-card-modal]");
+      const backdrop = page.locator(".task-card-backdrop");
+      const backdropOperations = backdrop.locator(".task-card-operations");
+      assert.equal(await card.evaluate(node => node.matches(":modal")), true);
+      assert.equal(await backdrop.count(), Number(desktop));
+      if (desktop) {
+        assert.equal(await backdrop.evaluate(node => node.inert), true);
+        assert.equal(await backdrop.getAttribute("aria-hidden"), "true");
+        assert.equal(await backdropOperations.isVisible(), false);
+      }
+      const archive = card.getByRole("button", { name: "Закрыть в архив", exact: true });
+      assert.match(await archive.getAttribute("title"), /сохранится в архиве/u);
+      assert.equal(await card.getByText("Карточка сохранится в архиве", { exact: false }).isVisible(), false);
+      const toggle = card.getByRole("button", { name: "Операции задачи" });
+      await page.evaluate(() => {
+        window.cardCommands = [];
+        document.addEventListener("agenthub:board-action", ({ detail }) => window.cardCommands.push(detail));
+        window.AgentHubTaskBoard.showOperations({ id: "lifecycle", result: {
+          task: { id: "lifecycle", revision: 1 }, taskOperations: [
+            { toolName: "hub_task_claim", status: "unknown", canCancel: true,
+              requestId: "original-claim", argumentsHash: "claim-arguments" },
+          ],
+        } });
+      });
+      const status = card.getByText("Подготовка задачи: результат неизвестен");
+      const interrupt = card.getByRole("button", { name: "Прервать операцию" });
+      assert.equal(await status.isVisible(), false);
+      assert.equal(await interrupt.isVisible(), false);
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      assert.equal(await status.isVisible(), true);
+      assert.equal(await interrupt.isVisible(), true);
+      if (desktop) {
+        assert.equal(await backdropOperations.isVisible(), true);
+        assert.match(await backdropOperations.textContent(), /Подготовка задачи: результат неизвестен/u);
+      }
+      await interrupt.click();
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await status.isVisible(), false);
+      assert.equal(await interrupt.isVisible(), false);
+      if (desktop) assert.equal(await backdropOperations.isVisible(), false);
+      const commands = await page.evaluate(() => window.cardCommands);
+      assert.deepEqual(commands.map(({ type }) => type), ["operation-read", "operation-cancel"]);
+      assert.equal(commands[1].id, "lifecycle");
+      assert.equal(commands[1].operationRequestId, "original-claim");
+      assert.equal(commands[1].argumentsHash, "claim-arguments");
+      assert.equal(commands[1].expectedRevision, 1);
+      assert.ok(commands[1].requestId);
+      await page.close();
+    }
   } finally {
     await browser.close();
   }

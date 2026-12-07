@@ -994,35 +994,44 @@
       </button>
     </header>
     <section class="task-card-content">
-      <section class="task-card-preview" aria-label="Детали задачи">
-        <div class="task-card-preview-meta">
-          <strong data-task-preview-number></strong>
-          <button type="button" class="board-task-quiet" data-task-card-edit-toggle>Изменить</button>
-        </div>
-        <h3 data-task-preview-title></h3>
-        <div class="task-card-preview-description">
-          <strong>Описание</strong>
-          <p data-task-preview-description></p>
-        </div>
-      </section>
       <form class="task-card-editor" data-task-card-editor>
-        <label>
+        <div class="task-card-preview">
+          <div class="task-card-preview-meta">
+            <strong data-task-preview-number></strong>
+            <button type="button" class="board-task-quiet" data-task-card-edit-toggle>Изменить</button>
+          </div>
+          <h3 data-task-preview-title></h3>
+        </div>
+        <label class="task-card-edit-field">
           <span>Заголовок</span>
           <span class="task-card-title-control">
             <output class="task-card-number" data-task-card-number aria-label="Номер задачи" hidden></output>
             <textarea rows="1" maxlength="160" required data-task-card-title></textarea>
           </span>
         </label>
-        <label>
+        <div class="task-card-metadata">
+          <div class="task-card-detail-row">
+            <span>Исполнитель</span>
+            <button type="button" class="task-card-executor" data-task-card-executor disabled>Не назначен</button>
+          </div>
+          <label class="task-card-status-field">
+            <span>Статус</span>
+            <select data-task-card-status aria-label="Статус задачи"></select>
+          </label>
+        </div>
+        <div class="task-card-preview-description">
+          <strong id="task-card-description-label">Описание</strong>
+          <div id="task-card-description-preview" class="task-card-description-text" data-task-preview-description tabindex="0"
+            role="region" aria-labelledby="task-card-description-label"></div>
+          <button type="button" class="board-task-quiet" data-task-card-description-toggle
+            aria-expanded="false" aria-controls="task-card-description-preview">Раскрыть</button>
+        </div>
+        <label class="task-card-edit-field">
           <span>Описание</span>
           <textarea rows="8" placeholder="Добавьте подробности задачи" data-task-card-description></textarea>
         </label>
         <button type="submit" class="board-task-primary">Сохранить изменения</button>
       </form>
-      <label class="task-card-status-field">
-        <span>Статус</span>
-        <select data-task-card-status aria-label="Статус задачи"></select>
-      </label>
       <section class="task-card-checklist" aria-label="Чек-лист задачи">
         <header>
           <strong>Чек-лист</strong>
@@ -1038,20 +1047,6 @@
         <header><strong>Родительская Task</strong></header>
         <p data-task-checklist-parent-item></p>
         <div data-task-checklist-parent-card></div>
-      </section>
-      <section class="task-card-release-details" aria-label="Исполнение и изменения">
-        <div class="task-card-detail-row">
-          <span>Исполнитель</span>
-          <button type="button" class="task-card-executor" data-task-card-executor disabled>Не назначен</button>
-        </div>
-        <div class="task-card-detail-row">
-          <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
-          <div class="task-card-diff" data-task-card-diff hidden></div>
-        </div>
-        <div class="task-card-work-log" data-task-card-work-log>
-          <span>Лог работы</span>
-          <div class="task-card-work-log-entries" data-task-card-work-log-entries></div>
-        </div>
       </section>
       <section class="board-task-card-attachments" aria-label="Вложения задачи">
         <div class="task-card-attachment-toolbar">
@@ -1074,8 +1069,26 @@
           aria-expanded="false" aria-controls="task-card-original-text">Показать исходный текст</button>
         <p id="task-card-original-text" data-task-card-original-text hidden></p>
       </div>
+      <section class="task-card-release-details" aria-label="Исполнение и изменения">
+        <div class="task-card-detail-row">
+          <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
+          <div class="task-card-diff" data-task-card-diff hidden></div>
+        </div>
+        <div class="task-card-work-log" data-task-card-work-log>
+          <span>Лог работы</span>
+          <div class="task-card-work-log-entries" data-task-card-work-log-entries></div>
+        </div>
+      </section>
+      <footer class="task-lifecycle-actions" data-task-card-actions role="group" aria-labelledby="task-lifecycle-title">
+        <h3 id="task-lifecycle-title">Действия с карточкой</h3>
+        <div class="task-card-action-grid">
+          <button type="button" class="task-card-action-button" data-task-card-operations-toggle
+            aria-expanded="false" aria-controls="task-card-operations" title="Показать состояния операций по задаче">Операции задачи</button>
+          <div class="task-card-action-buttons" data-task-card-action-buttons></div>
+        </div>
+        <ul class="task-card-operations" id="task-card-operations" data-task-card-operations hidden></ul>
+      </footer>
     </section>
-    <footer class="board-task-actions" data-task-card-actions></footer>
   </dialog>
 
   <div class="task-lifecycle-status" data-task-lifecycle-status role="status" aria-live="polite" aria-atomic="true"></div>

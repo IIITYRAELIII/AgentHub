@@ -9,12 +9,12 @@ import { TaskLifecycleService } from "../../src/application/task-lifecycle-servi
 import { DesktopTaskBoardController } from "../../src/interfaces/desktop/desktop-task-board-controller.mjs";
 
 for (const width of [1366, 390]) test(`Task card interrupts a held Test through the real user owner at ${width}px`, { timeout: 30_000 }, async t => {
-  const f = await claimCustodyFixture(t);
+  const f = await claimCustodyFixture(t, { emptyWip: true });
   const workspace = f.catalog.workspace(f.prior.workspaceId);
   await f.catalog.updateWorkspaceSettings(workspace.id, { ...workspace.settings, releaseWorkflowEnabled: true });
   let started;
   const entered = new Promise(resolve => { started = resolve; });
-  f.workspaces.snapshotAndMergeOwned = async ({ lease }) => {
+  f.workspaces.withOrdinaryTestRepository = async ({ lease }) => {
     started();
     await new Promise((_, reject) => lease.signal.addEventListener("abort", () => reject(lease.signal.reason), { once: true }));
   };
@@ -35,21 +35,19 @@ for (const width of [1366, 390]) test(`Task card interrupts a held Test through 
     data.workspaces.push({ id: workspace.id, name: "Cancellation fixture", streams: [] });
     data.boardTasks = f.tasks.snapshot();
     const diagnostics = await openFixture(page, { fixtureSnapshot: data });
-    const commands = []; let operationId;
+    const commands = [];
     await page.exposeFunction("__ownTaskOperation", async message => {
       commands.push(message.action);
-      if (message.action === "board-task-status") operationId = message.params.operationId;
       try {
         const result = message.action === "board-task-read" ? controller.read(message.params)
-          : message.action === "board-task-operation-cancel" ? await controller.cancelOperation(message.params)
-            : await controller.status(message.params, { commandId: "desktop-held-test" });
+          : await controller.cancelOperation(message.params);
         return { id: message.id, ok: true, result };
       } catch (error) { return { id: message.id, ok: false, error: error.message }; }
     });
     await page.evaluate(() => {
       const previous = window.__fixtureBridge.postMessage;
       window.__fixtureBridge.postMessage = message => {
-        if (!["board-task-read", "board-task-status", "board-task-operation-cancel"].includes(message.action)) return previous(message);
+        if (!["board-task-read", "board-task-operation-cancel"].includes(message.action)) return previous(message);
         void window.__ownTaskOperation(message).then(outcome => window.dispatchEvent(new MessageEvent("message", {
           data: { type: "agenthub:control-result", ...outcome },
         })));
@@ -58,15 +56,17 @@ for (const width of [1366, 390]) test(`Task card interrupts a held Test through 
     await page.locator(width < 960 ? '[data-mobile-button="dashboard"]' : '[data-view-button="dashboard"]').click();
     await page.locator(`[data-board-task-id="${f.prior.id}"]`).first().click();
     const panel = page.locator('[data-task-card-modal]');
-    const status = panel.locator('[data-task-card-status]').locator('..').getByRole('button');
-    await status.click();
-    const menuId = await status.getAttribute('aria-controls');
-    await page.locator(`#${menuId} [data-value="testing"]`).click();
+    const operationId = "desktop-held-test";
+    const admission = await controller.status({ id: f.prior.id, status: "testing", operationId },
+      { taskOperationReceipt: true });
+    assert.equal(admission.taskOperation?.requestId, operationId);
     await entered;
     await panel.getByRole('button', { name: "Операции задачи", exact: true }).click();
     await panel.getByText(/этап: зависимости проекта/u).waitFor();
     assert.equal(f.catalog.mcpOperation(operationId).status, "pending");
     liveProgress = false;
+    await panel.getByRole('button', { name: "Операции задачи", exact: true }).click();
+    assert.equal(await panel.getByRole('button', { name: "Прервать операцию", exact: true }).isVisible(), false);
     await panel.getByRole('button', { name: "Операции задачи", exact: true }).click();
     await panel.getByText(/последний известный этап: зависимости проекта/u).waitFor();
     if (process.env.HUB253_EVIDENCE_DIR) {
