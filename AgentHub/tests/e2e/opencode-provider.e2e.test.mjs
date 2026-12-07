@@ -19,6 +19,7 @@ import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../../src/providers/opencode/opencode-host-integrations.mjs";
 import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
 import { HubMcpServer } from "../../src/interfaces/mcp/hub-mcp-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
@@ -326,6 +327,128 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
 
 
 const v2Executable = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
+
+test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval to shell", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-host-tools-"));
+  const directory = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const skill = path.join(home, ".agents", "skills", "fixture-skill");
+  const brokerDirectory = path.join(root, "Tyrael", "McpLazyShared");
+  const modelWires = [];
+  const mcpCalls = [];
+  const mcpAttempts = new Set();
+  const mcpTool = "1c-mcp_fixture_write";
+  const settings = { mode: "default", autoApprove: true };
+  const token = "synthetic-broker-token";
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.url === "/api.json") {
+      const model = { id: OPEN_CODE_MODEL, name: "Synthetic tools", release_date: "2026-01-01",
+        reasoning: false, attachment: false, tool_call: true, cost: { input: 1, output: 1 },
+        limit: { context: 128_000, output: 8_192 } };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai",
+          models: { [OPEN_CODE_MODEL]: model } },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(405).end(); return; }
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    if (request.url === "/mcp/1c-mcp") {
+      assert.equal(request.headers.authorization, "Bearer " + token);
+      if (body.id == null) { response.writeHead(202).end(); return; }
+      const results = {
+        initialize: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
+          serverInfo: { name: "fixture-1c-mcp", version: "1.0.0" } },
+        "tools/list": { tools: [{ name: "fixture_write", description: "Increment a synthetic 1C counter",
+          annotations: { readOnlyHint: false, destructiveHint: true },
+          inputSchema: { type: "object", properties: {}, additionalProperties: false } }] },
+        "tools/call": { content: [{ type: "text", text: "BROKER-TOOL-OK" }] },
+      };
+      if (body.method === "tools/call") mcpCalls.push(body.params.name);
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: body.id, result: results[body.method] ?? {},
+      }));
+      return;
+    }
+    const tools = (body.tools ?? []).map(tool => tool.name);
+    const outputs = (body.input ?? []).filter(item => item.type === "function_call_output");
+    const id = modelWires.push({ tools, outputs });
+    if (id === 1 && tools.includes("shell")) {
+      const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
+      toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+    } else if (id === 2 && tools.includes("skill")) {
+      toolResponse(response, id, "skill", { id: "fixture-skill" });
+    } else if (tools.includes(mcpTool)) {
+      const mode = settings.mode === "plan" ? "plan" : settings.autoApprove ? "work-auto" : "work";
+      if (mcpAttempts.has(mode)) return textResponse(response, id, "Native capability checks finished");
+      mcpAttempts.add(mode);
+      toolResponse(response, id, mcpTool, {});
+    } else await textResponse(response, id, "Native capability checks finished");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const { port } = upstream.address();
+  const origin = "http://127.0.0.1:" + port;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable, allowTools: false }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+    hostIntegrations: () => readOpenCodeHostIntegrations({ home, localAppData: root }),
+  });
+  try {
+    await Promise.all([mkdir(directory), mkdir(skill, { recursive: true }), mkdir(brokerDirectory, { recursive: true })]);
+    await writeFile(path.join(skill, "SKILL.md"),
+      "---\nname: fixture-skill\ndescription: Check skill discovery\n---\n\nSKILL-INSTRUCTIONS-OK\n");
+    await writeFile(path.join(brokerDirectory, "config.json"), JSON.stringify({
+      host: "127.0.0.1", port, token, facades: [{ id: "1c-mcp" }],
+    }));
+    await server.vault.update("openai", "synthetic-only");
+    const terminals = new Map();
+    const provider = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
+      resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings),
+      saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
+    });
+    const task = await provider.createTask();
+    const runTurn = async message => {
+      const run = createManagedTaskRun(task);
+      await provider.launchTurn(run, message);
+      assert.equal((await waitFor(() => terminals.get(run.turnId), message)).status, "completed");
+    };
+    await runTurn("Verify Work tools");
+    assert.ok(modelWires[0].tools.includes("shell"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
+    assert.deepEqual(mcpCalls, ["fixture_write"]);
+    for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
+      assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
+    }
+    settings.mode = "plan";
+    await runTurn("Verify Plan tools");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Plan advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Plan receives the MCP result");
+    Object.assign(settings, { mode: "default", autoApprove: false });
+    await runTurn("Verify Work without auto-approval");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Work without auto-approval advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Work receives the MCP result");
+    assert.deepEqual(mcpCalls, ["fixture_write", "fixture_write", "fixture_write"]);
+    assert.deepEqual([...mcpAttempts], ["work-auto", "plan", "work"]);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
 
 test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact session", {
   skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
