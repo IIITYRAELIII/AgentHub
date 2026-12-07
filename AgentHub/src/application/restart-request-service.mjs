@@ -304,14 +304,17 @@ export class RestartRequestService {
 
     const request = this.#project(operation, notification);
     await this.saveState();
-    void this.announceDesktop(request, blockingCount);
-    // The last run can finish while the new request is being persisted.
-    if (!blockingCount || !this.blockingWorkCount(operation.metadata)) this.#schedule(operation);
+    const currentBlockingCount = this.blockingWorkCount(operation.metadata);
+    const waiting = currentBlockingCount > 0;
+    void this.announceDesktop(request, currentBlockingCount);
+    // Let the controller recheck a request initially admitted as ready.
+    // A request admitted as waiting can also become ready during the save.
+    if (!blockingCount || !waiting) this.#schedule(operation);
     return {
       accepted: true,
-      waiting: blockingCount > 0,
+      waiting,
       operationId: operation.operationId,
-      message: blockingCount > 0
+      message: waiting
         ? "Перезапуск запрошен. Hub дождётся завершения активных ходов."
         : "Agent Hub Server перезапускается",
     };
