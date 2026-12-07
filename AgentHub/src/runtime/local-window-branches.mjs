@@ -11,6 +11,7 @@ import { readRuntimeManifest } from "../infrastructure/filesystem/runtime-instal
 import { readReleaseToolPackage } from "../infrastructure/process/release-tool-package.mjs";
 import { materializeTaskPackageVersions, taskSourceVersionOwner } from "../infrastructure/filesystem/task-source-projection.mjs";
 import { verifyRuntimeManifest } from "../infrastructure/filesystem/runtime-manifest-verifier.mjs";
+import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
 
 const execute = promisify(execFile);
 const exactCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -167,6 +168,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
     assertVersionOwner(previous.manifest);
     await verifyRuntimeManifest(releaseRoot, releaseId);
     await assertLaunchSource(releaseRoot);
+    await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: previous.manifest });
     return { releaseId, commit: subject.commit };
   }
   if (previous) throw new Error("Существующая сборка не соответствует выбранному коммиту");
@@ -234,6 +236,7 @@ export async function prepareLocalBranch(runtimeRoot, subject, operationId) {
   assertVersionOwner(actual.manifest);
   await verifyRuntimeManifest(releaseRoot, releaseId);
   await assertLaunchSource(releaseRoot);
+  await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: actual.manifest });
   return { releaseId, commit: subject.commit };
 
   async function assertLaunchSource(directory) {

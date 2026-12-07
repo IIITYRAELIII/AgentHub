@@ -29,6 +29,10 @@ import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistenc
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
+import { withSourceInstallationConfiguration } from "./source-installation-configuration.mjs";
+
+export { prepareRequiredRuntimeDependencies };
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
@@ -228,6 +232,7 @@ export async function installPreparedRuntime(options = {}) {
 async function installPreparedRuntimeOwned({
   runtimeRoot = defaultRuntimeRoot(), releaseId, releaseRoot = runtimeReleaseDirectory(runtimeRoot, releaseId),
   expectedManifestSha256, beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
+  sourceConfiguration,
   writePointer = atomicJson, protectPointer = protectRuntimeConfig,
   restorePointer = async (target, priorText) => {
     if (priorText === null) await rm(target, { force: true });
@@ -240,7 +245,24 @@ async function installPreparedRuntimeOwned({
   }
   await verifyRuntimeManifest(releaseRoot, releaseId);
   const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
+  await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: targetManifest });
   const currentPointer = await readRuntimePointer(runtimeRoot);
+  const commit = () => commitPreparedRuntime({
+    runtimeRoot, layout, releaseId, releaseRoot, targetManifest, currentPointer, expectedManifestSha256,
+    beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
+    writePointer, protectPointer, restorePointer, configurationIncludesMigration: Boolean(sourceConfiguration),
+  });
+  if (!sourceConfiguration) return commit();
+  return withSourceInstallationConfiguration({
+    layout, sourceConfiguration, previousReleaseId: currentPointer.current, lease,
+  }, commit);
+}
+
+async function commitPreparedRuntime({
+  runtimeRoot, layout, releaseId, releaseRoot, targetManifest, currentPointer, expectedManifestSha256,
+  beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
+  writePointer, protectPointer, restorePointer, configurationIncludesMigration,
+}) {
   const installedPanelRelease = currentPointer.localWindowRelease ?? currentPointer.current;
   const priorPanel = process.platform === "win32" && installedPanelRelease
     ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, installedPanelRelease))
@@ -264,6 +286,14 @@ async function installPreparedRuntimeOwned({
   });
   const previousPointer = JSON.parse(priorPointerText ?? "{}");
   const supportsReferences = manifestSupportsTerminalPayloadReferences(targetManifest);
+  const protectConfigFiles = async () => {
+    for (const entry of await readdir(layout.root, { withFileTypes: true })) {
+      if (entry.isFile() && /^config(?:\\..+)?\\.json$/iu.test(entry.name)) {
+        await protectRuntimeConfig(path.join(layout.root, entry.name));
+      }
+    }
+  };
+  if (configurationIncludesMigration) await protectConfigFiles();
   if (!pinLocalWindow && !obsoleteControl && currentPointer.current === releaseId
       && await guardTerminalPayloadRollbackPair(runtimeRoot, currentPointer, supportsReferences) === currentPointer
       && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
@@ -279,7 +309,9 @@ async function installPreparedRuntimeOwned({
     }
     const transition = runtimePointerTransition({ pointer: previousPointer, installed });
     const pointer = await guardTerminalPayloadRollbackPair(runtimeRoot, transition.pointer, supportsReferences);
-    await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
+    if (!configurationIncludesMigration) {
+      await migrateUsageSyncServerSetting({ layout, previousReleaseId: previousPointer.current });
+    }
     const watchPriorPanel = upgradePanel && pinLocalWindow;
     let panelBinding;
     const stableFiles = await installStableRuntimeFiles(layout, releaseRoot, {
@@ -330,11 +362,7 @@ async function installPreparedRuntimeOwned({
     // Prepared, running, unpublished and legacy bodies are not disposable by
     // exclusion from two pointer IDs. The after-ready owner retires only exact
     // known bindings through its original durable maintenance operation.
-    for (const entry of await readdir(layout.root, { withFileTypes: true })) {
-      if (entry.isFile() && /^config(?:\\..+)?\\.json$/iu.test(entry.name)) {
-        await protectRuntimeConfig(path.join(layout.root, entry.name));
-      }
-    }
+    if (!configurationIncludesMigration) await protectConfigFiles();
     return {
       layout,
       releaseId,
@@ -566,10 +594,13 @@ export function parseRuntimeArguments(args) {
   const command = args[0] ?? "status";
   let runtimeRoot = defaultRuntimeRoot();
   let expectedReleaseVersion = null, publicationRevision = null;
+  let sourceConfigurationPath = null;
   for (let index = 1; index < args.length; index += 1) {
     if (args[index] === "--runtime-root" && args[index + 1]) runtimeRoot = path.resolve(args[++index]);
     else if (args[index] === "--expected-release-version" && args[index + 1] && expectedReleaseVersion === null) expectedReleaseVersion = args[++index];
     else if (args[index] === "--publication-revision" && args[index + 1] && publicationRevision === null) publicationRevision = args[++index];
+    else if (args[index] === "--source-configuration" && command === "deploy"
+        && args[index + 1] && sourceConfigurationPath === null) sourceConfigurationPath = path.resolve(args[++index]);
     else throw new Error(`Unknown argument: ${args[index]}`);
   }
   if (expectedReleaseVersion !== null || publicationRevision !== null) {
@@ -578,14 +609,23 @@ export function parseRuntimeArguments(args) {
     }
     artifactVersionIdentity(expectedReleaseVersion);
   }
-  return { command, runtimeRoot, expectedReleaseVersion, publicationRevision };
+  return { command, runtimeRoot, expectedReleaseVersion, publicationRevision, sourceConfigurationPath };
 }
 
 export async function main(args = process.argv.slice(2)) {
-  const { command, runtimeRoot, expectedReleaseVersion, publicationRevision } = parseRuntimeArguments(args);
+  const { command, runtimeRoot, expectedReleaseVersion, publicationRevision, sourceConfigurationPath } = parseRuntimeArguments(args);
   if (command === "deploy") {
-    const result = await deployRuntime({ runtimeRoot, expectedReleaseVersion, publicationRevision });
-    await prepareRuntimeConfig({ runtimeRoot });
+    let sourceConfiguration;
+    if (sourceConfigurationPath) {
+      try {
+        sourceConfiguration = JSON.parse(await readFile(sourceConfigurationPath, "utf8"));
+        if (!sourceConfiguration || typeof sourceConfiguration !== "object") throw new Error();
+      } catch {
+        throw new Error("Cannot read staged source installer configuration");
+      }
+    }
+    const result = await deployRuntime({ runtimeRoot, expectedReleaseVersion, publicationRevision, sourceConfiguration });
+    if (!sourceConfiguration) await prepareRuntimeConfig({ runtimeRoot });
     console.log(`Runtime release deployed: ${result.releaseId}`);
   } else if (command === "activate") {
     const result = await activateRuntime({ runtimeRoot });

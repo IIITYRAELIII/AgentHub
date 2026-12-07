@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import tempfile
@@ -168,29 +167,6 @@ def atomic_private_json(config_file: Path, value: dict) -> None:
         temporary = None
         if os.name != "nt":
             os.chmod(config_file, 0o600)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def atomic_private_text(target: Path, value: str) -> None:
-    """Replace a small secret file without exposing a partially written value."""
-    temporary: Path | None = None
-    try:
-        descriptor, raw_temporary = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-        )
-        temporary = Path(raw_temporary)
-        os.chmod(temporary, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(value.rstrip("\n"))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, target)
-        temporary = None
-        if os.name != "nt":
-            os.chmod(target, 0o600)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -496,7 +472,11 @@ def main() -> int:
     secure_runtime_root(target_root)
 
     config_file = target_root / "config.json"
-    fresh_install = not config_file.exists()
+    try:
+        previous_config_digest = hashlib.sha256(config_file.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        previous_config_digest = None
+    fresh_install = previous_config_digest is None
     existing = read_existing_config(config_file)
     try:
         components = resolve_components(
@@ -547,6 +527,7 @@ def main() -> int:
     if not isinstance(existing_shared_bot, dict):
         existing_shared_bot = {}
     shared_bot = dict(existing_shared_bot)
+    shared_secret_file = None
     if components["sharedDashboardBot"]:
         shared_bot.setdefault("publicUrl", "https://hub.darksanctuary.ru")
         shared_bot.setdefault("hubId", str(uuid4()))
@@ -556,8 +537,6 @@ def main() -> int:
         shared_secret_file = (target_root / str(shared_bot["secretFile"])).resolve()
         if not shared_secret_file.is_relative_to(target_root.resolve()):
             raise RuntimeError("Shared Dashboard bot secret file must stay inside the Agent Hub runtime")
-        if not shared_secret_file.exists():
-            atomic_private_text(shared_secret_file, secrets.token_urlsafe(48))
     config = {
         **existing,
         "components": components,
@@ -571,16 +550,16 @@ def main() -> int:
         "miniApp": existing_mini_app,
         "sharedDashboardBot": shared_bot,
         "voiceEnabled": bool(existing.get("voiceEnabled")) or args.with_voice or args.install_voice,
-        "whisperModel": "large-v3-turbo",
-        "whisperDevice": "cuda",
+        "whisperModel": existing.get("whisperModel", "large-v3-turbo"),
+        "whisperDevice": existing.get("whisperDevice", "cuda"),
         "ttsEnabled": bool(existing.get("ttsEnabled")) or args.with_voice or args.install_voice,
-        "ttsModel": "v5_5_ru",
-        "ttsSpeaker": "xenia",
-        "ttsIdleTimeoutSeconds": 900,
-        "pythonExe": str(
+        "ttsModel": existing.get("ttsModel", "v5_5_ru"),
+        "ttsSpeaker": existing.get("ttsSpeaker", "xenia"),
+        "ttsIdleTimeoutSeconds": existing.get("ttsIdleTimeoutSeconds", 900),
+        "pythonExe": existing.get("pythonExe") or str(
             target_root / "voice-venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         ),
-        "ttsPythonExe": str(
+        "ttsPythonExe": existing.get("ttsPythonExe") or str(
             target_root / "tts-venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
         ),
         "whisperModelDir": "data/models/whisper",
@@ -589,11 +568,22 @@ def main() -> int:
     }
     config.pop("profile", None)
     config = apply_rollout_image_cleanup_choice(config, args.rollout_image_cleanup)
-    atomic_private_json(config_file, config)
-    print(f"Created {config_file}")
     if args.install_voice:
         install_voice(target_root)
-    subprocess.run(["node", str(ROOT / "runtime-manager.mjs"), "deploy"], check=True)
+    with tempfile.TemporaryDirectory(prefix=".hub-install-", dir=target_root) as stage:
+        staged = Path(stage) / "configuration.json"
+        atomic_private_json(staged, {
+            "config": config,
+            "previousSha256": previous_config_digest,
+            "secretFile": shared_secret_file.relative_to(target_root.resolve()).as_posix()
+            if shared_secret_file is not None else None,
+        })
+        subprocess.run(
+            ["node", str(ROOT / "runtime-manager.mjs"), "deploy", "--source-configuration", str(staged)],
+            check=True,
+            env=dict(os.environ, AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON=sys.executable),
+        )
+    print(f"Created {config_file}")
     subprocess.run(["node", str(ROOT / "runtime-manager.mjs"), "activate"], check=True)
     subprocess.run(
         ["node", str(ROOT / "src" / "infrastructure" / "codex" / "codex-hook-config.mjs"), "install"],
