@@ -391,7 +391,14 @@ export async function createProviderApplicationComposition({
   const streamContextMaintenance = new StreamContextMaintenanceService({
     registry: runtimeData.streamMaintenance,
     provider: codexContextMaintenance,
-    providers: { claude: claudeContextMaintenance },
+    providers: {
+      claude: claudeContextMaintenance,
+      ...(config.openCode && { opencode: {
+        compactions: codexObservability.compactions,
+        measuresContextItself: true,
+        startManual: (target, options) => openCodeProvider.contextMaintenance.startManual(target, options),
+      } }),
+    },
     latestContextUsage: (threadId, provider = "codex") => {
       const usage = codexObservability.usageTracker.latestExactContext(threadId);
       if (!usage) return null;
@@ -586,6 +593,7 @@ export async function createProviderApplicationComposition({
   const openCodeTerminalProgress = new WeakMap();
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
+    compactions: codexObservability.compactions,
     resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
       threadId, streamId, workspaceCatalogStore, preTurnInstructions,
     }),

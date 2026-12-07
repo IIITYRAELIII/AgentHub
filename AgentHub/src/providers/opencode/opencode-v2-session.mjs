@@ -22,6 +22,21 @@ export async function readOpenCodeV2Message(request, route, directory, id, signa
   }
 }
 
+export async function readOpenCodeV2Compaction(request, route, directory, id, signal) {
+  try {
+    const { data } = await request(`${route}/message/${encodeURIComponent(id)}`, { directory, signal });
+    if (data?.id !== id || data.type !== "compaction" || data.reason !== "manual") return null;
+    if (data.status !== "completed" && data.status !== "failed") return null;
+    return {
+      status: data.status, completedAt: data.time?.completed,
+      providerID: data.model?.providerID, cost: data.cost, tokens: data.tokens,
+    };
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function readOpenCodeV2Turn(request, route, directory, original, signal) {
   const options = { directory, signal };
   const messages = [];

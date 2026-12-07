@@ -17,6 +17,7 @@ import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAtta
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
+import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
 import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
@@ -263,7 +264,8 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
     }
     const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
     wires.push({ effort: body.reasoning?.effort, tools: (body.tools ?? []).map(tool => tool.name) });
-    await textResponse(res, wires.length, "managed settings verified");
+    const text = wires.length === 3 ? "## Objective\n- Retain the fixture context." : "managed settings verified";
+    await textResponse(res, wires.length, text);
   })().catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); }));
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
@@ -275,9 +277,10 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
   try {
     await server.vault.update("openai", "synthetic-only");
     const terminal = new Map();
+    const compactions = new ContextCompactionTracker();
     const settings = { model: `openai/${OPEN_CODE_MODEL}`, reasoning: "high", mode: "plan" };
     const provider = createOpenCodeProvider({
-      server, creationTarget: () => ({ projectRoot: directory, title: "Synthetic agent settings" }),
+      server, compactions, creationTarget: () => ({ projectRoot: directory, title: "Synthetic agent settings" }),
       resolveModel: connection => server.modelFor(connection, settings.model, settings),
       saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminal.set(run.turnId, result),
     });
@@ -301,6 +304,16 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
       assert.equal(wire.tools.includes("apply_patch"), mode === "default");
     }
     assert.equal(wires.length, 2);
+    const compact = await provider.contextMaintenance.startManual({ ...task, streamId: "fixture-stream" });
+    assert.equal(compact.accepted, true);
+    const settled = await compactions.waitForSettlement(task.threadId, compact.compactionId);
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.id, compact.compactionId);
+    assert.equal(wires.length, 3);
+    await waitFor(async () => {
+      const { providers } = await provider.credentials();
+      return providers.find(row => row.id === "openai").monthlySpend.priced === 3;
+    }, "V1 compaction usage recorded");
   } finally {
     await server.close();
     upstream.closeAllConnections();
@@ -325,6 +338,9 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
   const cancelledModel = Promise.withResolvers();
   const raceModel = Promise.withResolvers();
   const raceStep = Promise.withResolvers();
+  const compactStarted = Promise.withResolvers();
+  const finishCompact = Promise.withResolvers();
+  const compactions = new ContextCompactionTracker();
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
   const connectionKey = "v2-isolated-fixture";
   let origin;
@@ -357,6 +373,10 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     const input = JSON.stringify(body.input);
     if (body.input.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
       return textResponse(response, "title", "Synthetic title");
+    }
+    if (input.includes("## Objective") && input.includes("## Requirements")) {
+      compactStarted.resolve();
+      return textResponse(response, "compact-summary", "## Objective\n- Retain the fixture context.", finishCompact.promise);
     }
     calls.push({ input, body, tools: (body.tools ?? []).map(tool => tool.name) });
     const id = calls.length;
@@ -402,7 +422,7 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     baseURL: origin + "/v1", modelsURL: origin,
   });
   const createProvider = () => createOpenCodeProvider({
-    server, creationTarget: () => ({ projectRoot: directory, title: "Native V2 test" }),
+    server, compactions, creationTarget: () => ({ projectRoot: directory, title: "Native V2 test" }),
     resolveSystemInstructions: run => routes.get(run.streamId).instructions,
     resolveModel: (connection, run) => {
       const settings = routes.get(run.streamId);
@@ -542,6 +562,31 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
       connection.request = request;
     }
 
+    let compactRequests = 0;
+    connection.request = async (endpoint, options) => {
+      if (endpoint !== route + "/compact") return request(endpoint, options);
+      compactRequests += 1;
+      await request(endpoint, options);
+      throw new Error("Discard the native admission response");
+    };
+    try {
+      const target = { ...main, streamId: "stream-one" };
+      const started = await provider.contextMaintenance.startManual(target);
+      assert.equal(started.accepted, true);
+      await compactStarted.promise;
+      assert.equal(compactions.get(main.threadId).status, "running");
+      assert.equal((await provider.contextMaintenance.startManual(target)).accepted, false);
+      assert.equal(compactRequests, 1);
+      assert.equal(compactions.get(neighbor.threadId), null);
+      finishCompact.resolve();
+      const settled = await compactions.waitForSettlement(main.threadId, started.compactionId);
+      assert.equal(settled.status, "completed");
+      assert.equal(settled.id, started.compactionId);
+    } finally {
+      finishCompact.resolve();
+      connection.request = request;
+    }
+
     await server.close();
     server.resume();
     const restored = (await provider.credentials()).providers.find(row => row.id === "openai");
@@ -554,6 +599,7 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
   } finally {
     firstStep.resolve();
     raceStep.resolve();
+    finishCompact.resolve();
     await server.close();
     upstream.closeAllConnections();
     upstream.close();
@@ -692,6 +738,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
   let page;
   let requests = 0;
   let anthropicRequests = 0;
+  let summaryRequests = 0;
   const globalRule = "fixture-global-rule";
   const workspaceRule = "fixture-workspace-rule";
   const originalRule = "fixture-stream-original";
@@ -793,6 +840,11 @@ async function openCodeBrowserFixture(executable, v2, t) {
       assert.equal(input.model, OPEN_CODE_MODEL);
       assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
       assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
+      const summaryInput = JSON.stringify(input.input);
+      if (v2 && summaryInput.includes("## Objective") && summaryInput.includes("## Requirements")) {
+        summaryRequests += 1;
+        return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
+      }
       const id = ++requests;
       if (v2) modelRequestedAt.set(id, Date.now());
       openAIWire.set(id, observeWire(input, [input.instructions,
@@ -1391,6 +1443,23 @@ async function openCodeBrowserFixture(executable, v2, t) {
     assert.equal(afterRemoval.anthropic, null);
     assert.equal(afterRemoval.openai, openAICiphertext);
     await sendAndProve(ref, "openai-after-anthropic-delete", "openai answer 7");
+
+    if (v2) {
+      await closeProviderDialog();
+      await page.locator('[data-view-button="chat"]').click();
+      const firstTab = page.locator(`[data-stream-tab-id="${ref.streamId}"]:visible`);
+      await firstTab.click();
+      await page.locator(`[data-stream-tab-id="${ref.streamId}"][data-current]:visible`).waitFor();
+      await page.locator('[data-action="slash-menu"]').click();
+      await page.locator('[data-slash-command="/compact"]').click();
+      await waitFor(async () => (await control("snapshot")).tasks?.some(task =>
+        task.threadId === ref.threadId && task.context?.compaction?.id?.startsWith("msg_hub_compact_")
+          && task.context.compaction.status === "completed"), "Hub saved native compaction completion");
+      assert.equal(summaryRequests, 1);
+      assert.equal(requests, 7);
+      await openAccounts();
+      await openProviderDialog();
+    }
 
     await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).click();
     await providerDialog.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
