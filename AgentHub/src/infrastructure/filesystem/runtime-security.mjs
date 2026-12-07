@@ -128,3 +128,30 @@ export async function protectRuntimeDirectory(directoryPath, {
   }
   await chmod(directoryPath, 0o700);
 }
+
+// Current-user DPAPI. Plaintext crosses private redirected stdin/stdout only;
+// never a command argument, environment variable, diagnostic or shell source.
+export function windowsCurrentUserCrypt(value, decrypt = false, label = "Local secure storage") {
+  if (process.platform !== "win32") throw new Error(label + " requires Windows DPAPI");
+  const script = "$ErrorActionPreference='Stop'; try { Add-Type -AssemblyName System.Security; "
+    + "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
+    + "$r=[Security.Cryptography.ProtectedData]::" + (decrypt ? "Unprotect" : "Protect")
+    + "($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); "
+    + "[Console]::Write([Convert]::ToBase64String($r)) } catch { exit 1 }";
+  return new Promise((resolve, reject) => {
+    const child = spawn(path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => { output += chunk; });
+    const timer = setTimeout(() => child.kill(), 15_000);
+    child.once("error", () => { clearTimeout(timer); reject(new Error(label + " is unavailable")); });
+    child.once("close", code => {
+      clearTimeout(timer);
+      if (code !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(output.trim())) reject(new Error(label + " is unavailable"));
+      else resolve(Buffer.from(output.trim(), "base64"));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(Buffer.from(value).toString("base64"));
+  });
+}

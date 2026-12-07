@@ -160,7 +160,9 @@ SDK без пользовательского сообщения и вызова
 
 Для локальной автоматизации Web UI в `devDependencies` закреплён
 `playwright@1.62.1`. Он запускает установленный Microsoft Edge через канал
-`msedge`; отдельный Chromium скачивать командой `playwright install` не нужно.
+`msedge`. Встроенный браузер Hub использует отдельный Chromium из версии
+Playwright, закреплённой официальным MCP. Hub скачивает его при первом
+открытии и хранит вместе со своим профилем в каталоге данных.
 
 Матрица `file-transfer-browser-feasibility.test.mjs` требует Edge и настоящий
 Google Chrome. Для изолированной QA-копии Chrome оператор может создать

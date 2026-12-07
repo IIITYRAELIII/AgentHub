@@ -10,6 +10,7 @@ import { preparedThumbnailPython } from "../runtime/required-python-dependencies
 import { RunJournalService } from "../application/run-journal-service.mjs";
 import { createClaimCustodyRuntime } from "../infrastructure/process/claim-custody-runtime.mjs";
 import { HubMcpService } from "../application/hub-mcp-service.mjs";
+import { CodexEmbeddedBrowser } from "../providers/codex/codex-embedded-browser.mjs";
 import { measureTaskOperation } from "../infrastructure/process/task-operation-timing.mjs";
 import { TaskLifecycleService } from "../application/task-lifecycle-service.mjs";
 import { McpAdmissionCoordinator } from "../application/mcp-admission-coordinator.mjs";
@@ -489,6 +490,7 @@ export async function createHubInfrastructure({
     releasePreflight: workspaceReleasePreflight,
   });
   const hubMcpService = new HubMcpService({
+    browserSessions: new CodexEmbeddedBrowser({ dataDir: config.dataDir }),
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),
     withLaunchMessageCommand: (id, operation) => runtimeStateStore.withMessageCommand(id, operation),
     measureOperation: measureTaskOperation,

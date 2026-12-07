@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedded-browser.mjs";
+import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
+
+const alpha = { provider: "codex", workspaceId: "workspace", streamId: "alpha" };
+const beta = { ...alpha, streamId: "beta" };
+const useBrowser = process.env.AGENT_HUB_TEST_CHROMIUM_CACHE;
+
+async function waitReady(owner) {
+  for (let i = 0; i < 80; i++) {
+    const status = await owner.manage(alpha, { action: "status" });
+    if (status.state === "ready") return;
+    assert.notEqual(status.state, "failed", status.error);
+    await delay(50);
+  }
+  assert.fail("Chromium did not reach ready state");
+}
+
+function call(owner, caller, name, args) {
+  return owner.call(caller, { name, arguments: args });
+}
+
+function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
+
+async function browserFixture(t) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-ownership-"));
+  const context = new EventEmitter();
+  const livePages = new Set();
+  const openPlans = [];
+  function publishPage({ opener = null, closeGate, published, openerGate } = {}) {
+    const page = new EventEmitter();
+    let address = "about:blank";
+    Object.assign(page, {
+      opener: async () => {
+        await openerGate;
+        return opener?.isClosed() ? null : opener;
+      },
+      isClosed: () => !livePages.has(page),
+      url: () => address,
+      goto: async url => { address = url; },
+      close: async () => {
+        page.emit("close-requested");
+        await closeGate;
+        page.finishClose();
+      },
+      finishClose: () => { if (livePages.delete(page)) page.emit("close"); },
+    });
+    livePages.add(page);
+    context.emit("page", page);
+    published?.resolve(page);
+    return page;
+  }
+  Object.assign(context, {
+    pages: () => [...livePages],
+    newPage: async () => {
+      const plan = openPlans.shift();
+      const page = publishPage(plan);
+      await plan?.returnGate;
+      return page;
+    },
+    setDefaultTimeout() {},
+    close: async () => {
+      for (const page of context.pages()) page.finishClose();
+      context.emit("close");
+    },
+  });
+  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async () => context, idleGraceMs: 250 });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await owner.manage(alpha, { action: "connect" });
+  await new Promise(setImmediate);
+  await waitReady(owner);
+  return { owner, context, openPlans, publishPage };
+}
+
+async function finishesWithGateHeld(pending) {
+  const timeout = Symbol("pending");
+  const controller = new AbortController();
+  const result = await Promise.race([
+    pending,
+    delay(1000, timeout, { signal: controller.signal }),
+  ]).finally(() => controller.abort());
+  assert.notEqual(result, timeout, "operation waited for work outside its Stream");
+  return result;
+}
+
+test("a popup registered after its opener closed is released without touching another Stream", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
+  const started = await Promise.all([
+    call(owner, alpha, "browser_tabs", { action: "new", url: "http://127.0.0.1/first" }),
+    call(owner, beta, "browser_tabs", { action: "new", url: "http://127.0.0.1/second" }),
+  ]);
+  assert(started.every(result => result.isError === undefined));
+  const parent = context.pages().find(page => page.url().endsWith("/first"));
+  const preserved = context.pages().find(page => page.url().endsWith("/second"));
+  assert(parent && preserved);
+  await owner.manage(alpha, { action: "disconnect" });
+  assert(parent.isClosed());
+  const orphan = publishPage({ opener: parent });
+  await orphan.goto("http://127.0.0.1/late");
+  await delay(0);
+  assert(orphan.isClosed(), "the late popup has no verifiable opener");
+  assert(!preserved.isClosed(), "an owned tab in another Stream stays open");
+  const listed = await call(owner, beta, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: \(current\) http:\/\/127\.0\.0\.1\/second/u);
+  assert.doesNotMatch(resultText(listed), /\/late/u);
+
+  const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+  await owner.manage(beta, { action: "disconnect" });
+  await retired;
+  assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+});
+
+test("close of an assigned tab completes while another Stream's newPage is pending", async t => {
+  const { owner, openPlans } = await browserFixture(t);
+  const ownPublished = Promise.withResolvers();
+  const ownOpener = Promise.withResolvers();
+  const ownReturned = Promise.withResolvers();
+  const foreignPublished = Promise.withResolvers();
+  const foreignReturned = Promise.withResolvers();
+  openPlans.push(
+    { published: ownPublished, openerGate: ownOpener.promise, returnGate: ownReturned.promise },
+    { published: foreignPublished, returnGate: foreignReturned.promise },
+  );
+  const first = call(owner, alpha, "browser_tabs", { action: "new" });
+  const own = await ownPublished.promise;
+  const second = call(owner, beta, "browser_tabs", { action: "new" });
+  const foreign = await foreignPublished.promise;
+  try {
+    ownOpener.resolve();
+    await delay(0);
+    ownReturned.resolve();
+    assert.equal((await first).isError, undefined);
+    const closed = await finishesWithGateHeld(call(owner, alpha, "browser_tabs", { action: "close" }));
+    assert.equal(closed.isError, undefined);
+    assert(own.isClosed());
+    assert(!foreign.isClosed());
+  } finally {
+    ownOpener.resolve();
+    ownReturned.resolve();
+    foreignReturned.resolve();
+    await Promise.all([first, second]);
+  }
+  const listed = await call(owner, alpha, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: about:blank/u);
+  assert.match(resultText(await call(owner, alpha, "browser_tabs", { action: "close", index: 0 })), /only tabs it opened/u);
+});
+
+test("disconnect and idle retirement proceed with an orphan page close still pending", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
+  await call(owner, alpha, "browser_tabs", { action: "new" });
+  const parent = context.pages()[0];
+  await call(owner, beta, "browser_tabs", { action: "new" });
+  const working = context.pages()[1];
+  await owner.manage(alpha, { action: "disconnect" });
+  const heldClose = Promise.withResolvers();
+  const orphan = publishPage({ opener: parent, closeGate: heldClose.promise });
+  try {
+    await once(orphan, "close-requested", { signal: AbortSignal.timeout(1000) });
+    assert(!working.isClosed());
+    assert(!orphan.isClosed());
+    const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+    const [disconnected] = await finishesWithGateHeld(Promise.all([
+      owner.manage(beta, { action: "disconnect" }),
+      retired,
+    ]));
+    assert(disconnected.disconnected);
+    assert(working.isClosed());
+    assert(orphan.isClosed());
+    assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+  } finally {
+    heldClose.resolve();
+  }
+});
+
+test("joining the ready mode renews time for a first tab", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { owner } = await browserFixture(t);
+
+  t.mock.timers.tick(240);
+  assert.equal((await owner.manage(beta, { action: "connect" })).state, "ready");
+  t.mock.timers.tick(20);
+  await new Promise(setImmediate);
+  const first = await call(owner, beta, "browser_tabs", { action: "new" });
+  assert.equal(first.isError, undefined, resultText(first));
+  assert.match(resultText(first), /\(current\) about:blank/u);
+});
+
+test("switches the shared profile only after its current working tabs close", {
+  skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
+  timeout: 65_000,
+}, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-mode-"));
+  const retained = [];
+  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async (directory, signal, { mode }) => {
+    // The test changes the requested Hub mode against real Chromium. Use an
+    // invisible test child for both launches; the installed Windows case tests
+    // desktop availability separately.
+    const context = await launchEmbeddedChromium(directory, signal, useBrowser);
+    retained.push({ mode, context, browser: context.browser() });
+    return context;
+  } });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await owner.manage(alpha, { action: "connect" });
+  await waitReady(owner);
+  assert.equal((await owner.manage(beta, { action: "connect" })).mode, "headless");
+  assert.equal((await call(owner, beta, "browser_tabs", { action: "new" })).isError, undefined);
+  const busy = await owner.manage(alpha, { action: "connect", mode: "headed" });
+  assert.equal(busy.busy, true);
+  assert.equal(busy.mode, "headless");
+  assert.equal(busy.requestedMode, "headed");
+  assert.equal(retained.length, 1);
+  assert.equal(retained[0].context.pages().length, 1);
+
+  await owner.manage(beta, { action: "disconnect" });
+  const changing = await owner.manage(alpha, { action: "connect", mode: "headed" });
+  assert.equal(changing.state, "starting");
+  assert.equal(changing.mode, "headed");
+  assert.equal((await owner.manage(beta, { action: "connect", mode: "headless" })).busy, true);
+  await waitReady(owner);
+  assert.equal(retained[0].browser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "connect" })).mode, "headed");
+  const firstTab = await call(owner, alpha, "browser_tabs", { action: "list" });
+  assert.match(resultText(firstTab), /\(current\) about:blank/u);
+  await retained[1].context.close();
+
+  const restarted = await owner.manage(alpha, { action: "connect", mode: "headless" });
+  assert.equal(restarted.state, "starting");
+  await waitReady(owner);
+  assert.equal(retained[1].browser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "status" })).mode, "headless");
+  assert.deepEqual(retained.map(child => child.mode), ["headless", "headed", "headless"]);
+});
+
+test("the agent browser protects other Streams, retires empty Chromium and retains the profile", {
+  skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
+  timeout: 65_000,
+}, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-embedded-browser-"));
+  const fixture = createServer((request, response) => {
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    const saved = request.headers.cookie?.includes("hubfixture=kept") ?? false;
+    if (request.url === "/remember") response.setHeader("Set-Cookie", "hubfixture=kept; Path=/; Max-Age=3600");
+    response.end(`<!doctype html><title>Shared browser fixture</title><p>${saved ? "Profile remembered" : "Fresh profile"}</p>
+      <label>Name <input></label><button onclick="this.textContent='Agent clicked'">Test button</button>
+      <a href="/popup" target="_blank">Open popup</a>`);
+  });
+  await new Promise(resolve => fixture.listen(0, "127.0.0.1", resolve));
+  const address = `http://127.0.0.1:${fixture.address().port}`;
+  let context;
+  let launches = 0;
+  const owner = new CodexEmbeddedBrowser({ dataDir, idleGraceMs: 1200, launch: async (directory, signal) => {
+    launches++;
+    context = await launchEmbeddedChromium(directory, signal, useBrowser);
+    return context;
+  } });
+  t.after(async () => {
+    await owner.stop();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
+  assert.equal((await owner.manage(alpha, { action: "tools" })).state, "idle");
+  assert.equal((await call(owner, alpha, "browser_snapshot", {})).isError, true);
+  assert.equal(launches, 0);
+  const [one, two] = await Promise.all([
+    owner.manage(alpha, { action: "connect" }), owner.manage(beta, { action: "connect" }),
+  ]);
+  assert.equal(one.state, "starting");
+  assert.equal(two.state, "starting");
+  await waitReady(owner);
+  assert.equal(launches, 1);
+
+  const firstBrowser = context.browser();
+  assert.equal((await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/remember" })).isError, undefined);
+  assert.equal((await call(owner, beta, "browser_tabs", { action: "new", url: address + "/work" })).isError, undefined);
+  const tools = await owner.manage(alpha, { action: "tools" });
+  assert(tools.tools.some(tool => tool.name === "browser_click"));
+  assert(!tools.tools.some(tool => tool.name === "browser_run_code_unsafe"));
+  const snapshot = await call(owner, alpha, "browser_snapshot", {});
+  const reference = resultText(snapshot).match(/button "Test button" \[ref=(\w+)\]/u)?.[1];
+  assert.ok(reference, resultText(snapshot));
+  assert.equal((await call(owner, alpha, "browser_click", { target: reference })).isError, undefined);
+  assert.equal(await context.pages()[0].getByRole("button").textContent(), "Agent clicked");
+
+  const [popup] = await Promise.all([
+    context.waitForEvent("page"),
+    call(owner, alpha, "browser_click", { target: 'a[target="_blank"]' }),
+  ]);
+  await popup.waitForURL(address + "/popup");
+  const tabs = await call(owner, beta, "browser_tabs", { action: "list" });
+  assert.match(resultText(tabs), /0: .+\/remember[\s\S]*1: \(current\) .+\/work[\s\S]*2: .+\/popup/u);
+  for (const index of [0, 2]) {
+    const denied = await call(owner, beta, "browser_tabs", { action: "close", index });
+    assert.equal(denied.isError, true);
+    assert.match(resultText(denied), /only tabs it opened/u);
+  }
+  await owner.manage(alpha, { action: "disconnect" });
+  assert.deepEqual(context.pages().map(page => page.url()), [address + "/work"]);
+  assert.match(resultText(await call(owner, beta, "browser_tabs", { action: "select", index: 0 })), /has closed/u);
+
+  assert.equal((await call(owner, beta, "browser_take_screenshot", { filename: "../elsewhere.png" })).isError, true);
+  const named = await call(owner, beta, "browser_take_screenshot", { filename: "shared.png" });
+  assert.equal(named.isError, undefined, resultText(named));
+  const output = path.join(owner.directory, "outputs", createHash("sha256").update(beta.streamId).digest("hex"));
+  assert.equal((await readFile(path.join(output, "shared.png"))).subarray(0, 4).toString("hex"), "89504e47");
+  assert.equal((await call(owner, beta, "browser_navigate", { url: "file:///C:/Windows/win.ini" })).isError, true);
+
+  const retired = new Promise(resolve => firstBrowser.once("disconnected", resolve));
+  const closed = await call(owner, beta, "browser_tabs", { action: "close" });
+  assert.match(resultText(closed), /No open tabs/u);
+  await retired;
+  assert.equal(firstBrowser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+
+  await owner.manage(alpha, { action: "connect" });
+  await waitReady(owner);
+  assert.equal(launches, 2);
+  assert.match(resultText(await call(owner, alpha, "browser_tabs", { action: "list" })), /No open tabs/u);
+  await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/read" });
+  assert.match(resultText(await call(owner, alpha, "browser_snapshot", {})), /Profile remembered/u);
+  const secondBrowser = context.browser();
+  await owner.stop();
+  assert.equal(secondBrowser.isConnected(), false);
+  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
+});

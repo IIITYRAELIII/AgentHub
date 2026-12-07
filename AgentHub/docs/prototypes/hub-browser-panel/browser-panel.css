@@ -1,0 +1,150 @@
+.browser-view {
+  display: none;
+}
+
+html[data-view="browser"] body {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+html[data-view="browser"] .workspace {
+  display: none;
+}
+
+html[data-view="browser"] .browser-view {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: .6rem max(.65rem, env(safe-area-inset-left));
+}
+
+.browser-panel {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: .45rem;
+  min-width: 0;
+  min-height: 0;
+}
+
+.activity-browser[hidden],
+.activity-browser-content[hidden],
+.activity-browser-resizer[hidden] {
+  display: none;
+}
+
+.activity-browser {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.activity-rail .activity-browser-head {
+  display: block;
+}
+
+.activity-browser [data-activity-browser-toggle][aria-expanded="false"] svg {
+  transform: rotate(180deg);
+}
+
+html[data-activity-browser-expanded] .activity-rail .workspace-task-panel,
+html[data-activity-browser-expanded] .activity-rail .activity-task-toggle {
+  display: none;
+}
+
+.activity-browser-content {
+  display: flex;
+  height: min(var(--activity-browser-height, 360px), 68dvh);
+  padding: .45rem;
+}
+
+.activity-browser-resizer {
+  border-bottom: 1px solid var(--line);
+}
+
+.browser-panel-tab-group {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: .35rem;
+}
+
+.browser-panel-tab-group + .browser-panel-tab-group {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: .45rem;
+}
+
+.browser-panel-group-name {
+  color: var(--text-muted);
+  font-size: .75rem;
+  white-space: nowrap;
+}
+
+.browser-panel-tabs,
+.browser-panel-address,
+.browser-panel-status,
+.browser-panel-tab-list,
+.browser-panel-tab {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  min-width: 0;
+}
+
+.browser-panel-tab-list {
+  overflow-x: auto;
+}
+
+.browser-panel-tab {
+  flex: 0 0 auto;
+  max-width: min(20rem, 55vw);
+  gap: .1rem;
+}
+
+.browser-panel-tab-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.browser-panel-address input {
+  flex: 1;
+  min-width: 0;
+}
+
+.browser-panel-tab-label[aria-pressed="true"] {
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+
+.browser-panel-status:has(span:empty):not(:has(button:not([hidden]))) {
+  display: none;
+}
+
+.browser-panel-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  place-items: start center;
+  overflow: hidden;
+}
+
+.browser-panel-viewport[hidden] {
+  display: none;
+}
+
+.browser-panel-viewport:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+
+.browser-panel-viewport img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  user-select: none;
+}
