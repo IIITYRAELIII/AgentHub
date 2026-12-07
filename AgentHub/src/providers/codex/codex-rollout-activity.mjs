@@ -359,22 +359,37 @@ function codexCompletedUserMessage(entry) {
 }
 
 function codexRolloutOrdinal(entry) {
-  const value = Number(entry?.ordinal);
+  const value = entry?.ordinal;
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-function bindCompletedCodexUserProjection(metadata, entry, completedUserMessage) {
-  // Codex emits one submitted user occurrence as an adjacent response_item /
-  // item_completed pair. Turn + raw ordinal adjacency is the protocol evidence;
-  // text, timestamps and provider item ids are deliberately not identity.
+function bindCompletedCodexUserProjection(metadata, entry, turnId, completedUserMessage, isUserResponse) {
+  // The provider can finish a running command between the two records of a
+  // user input. Only that known event can bridge the contiguous native sequence.
   const pending = metadata.pendingUserResponseProjection ?? null;
   metadata.pendingUserResponseProjection = null;
-  const clientUserMessageId = String(completedUserMessage?.clientUserMessageId ?? "").trim();
+  if (!pending) return "";
   const ordinal = codexRolloutOrdinal(entry);
-  const turnId = codexEntryTurnId(entry);
-  if (!pending || !clientUserMessageId || ordinal === null
-    || pending.role !== "user" || ordinal !== pending.ordinal + 1
-    || !turnId || turnId !== pending.turnId) return "";
+  const threadId = String(entry.payload?.thread_id ?? "").trim();
+  if (ordinal !== pending.ordinal + 1 || turnId !== pending.turnId
+    || (threadId && pending.threadId && threadId !== pending.threadId)) return "";
+
+  const isCommandCompletion = entry.type === "event_msg" && entry.payload?.type === "item_completed"
+    && entry.payload.item?.type === "CommandExecution"
+    && typeof entry.payload.item.id === "string" && entry.payload.item.id.trim() !== "";
+  if (isCommandCompletion || isUserResponse) {
+    metadata.pendingUserResponseProjection = {
+      ...pending,
+      ordinal,
+      threadId: pending.threadId || threadId,
+      ambiguous: pending.ambiguous || isUserResponse,
+    };
+    return "";
+  }
+
+  const clientUserMessageId = completedUserMessage?.clientUserMessageId;
+  if (!clientUserMessageId || pending.ambiguous
+    || (pending.declaredClientId && pending.declaredClientId !== clientUserMessageId)) return "";
 
   const messages = metadata.userMessages.get(turnId) ?? [];
   const index = messages.findLastIndex((message) => {
@@ -386,15 +401,16 @@ function bindCompletedCodexUserProjection(metadata, entry, completedUserMessage)
       ? occurrenceId === pending.sourceOccurrenceId
       : !occurrenceId && String(message?.itemId ?? "").trim() === pending.itemId;
   });
-  if (index < 0) return "";
+  if (index < 0 || messages.some((message, position) => (
+    position !== index && message.clientUserMessageId === clientUserMessageId
+  ))) return "";
 
   const sourceOccurrenceId = String(messages[index]?.sourceOccurrenceId ?? "").trim();
-  messages[index] = {
+  metadata.userMessages.set(turnId, messages.with(index, {
     ...messages[index],
     itemId: clientUserMessageId,
     clientUserMessageId,
-  };
-  metadata.userMessages.set(turnId, messages);
+  }));
   return sourceOccurrenceId;
 }
 
@@ -521,6 +537,7 @@ function rememberCodexUserMessage(metadata, turnId, {
       ...duplicate,
       ...message,
       itemId: clientId ? message.itemId : duplicate.itemId,
+      ...(clientId && duplicate.sourceOccurrenceId ? { sourceOccurrenceId: duplicate.sourceOccurrenceId } : {}),
     };
     metadata.userMessages.set(turnId, messages);
     return messages[duplicateIndex];
@@ -1118,11 +1135,15 @@ function observeCodexEntry(
   ) {
     activeTurnIds.add(turnId);
   }
+  const isUserResponse = entry?.type === "response_item" && entry.payload?.type === "message"
+    && entry.payload?.role === "user";
   const completedUserMessage = codexCompletedUserMessage(entry);
   const completedSourceOccurrenceId = bindCompletedCodexUserProjection(
     metadata,
     entry,
+    turnId,
     completedUserMessage,
+    isUserResponse,
   );
   const isUserMessage = (entry?.type === "event_msg" && entry.payload?.type === "user_message")
     || completedUserMessage !== null;
@@ -1156,44 +1177,25 @@ function observeCodexEntry(
   observeCodexGeneratedImageEntry(metadata, entry);
   if (turnId) rememberPendingViewImageCall(metadata, turnId, entry);
   completePendingViewImageCall(metadata, turnId, entry);
-  const responseItemUserContent = entry?.type === "response_item"
-    && entry.payload?.type === "message"
-    && entry.payload?.role === "user"
-    ? entry.payload?.content ?? []
-    : [];
+  const responseItemUserContent = isUserResponse ? entry.payload?.content ?? [] : [];
   const responseItemHasImage = responseItemUserContent.some((item) => (
     ["image", "input_image", "localImage"].includes(item?.type)
   ));
   const responseItemUserMessage = codexResponseItemMessage(entry, "user");
   const sourceProven = Boolean(sourceOccurrenceId) || metadata.requireSourceProvenance !== true;
-  if (turnId && responseItemUserMessage && sourceProven) {
+  if (turnId && (responseItemUserMessage || responseItemHasImage) && sourceProven) {
     const projected = rememberCodexUserMessage(metadata, turnId, {
       itemId: entry.payload?.id,
       sourceOccurrenceId,
-      text: responseItemUserMessage,
+      text: responseItemUserMessage || "Изображение",
     });
     const ordinal = codexRolloutOrdinal(entry);
-    if (projected?.role === "user" && ordinal !== null) {
+    if (!metadata.pendingUserResponseProjection && projected?.role === "user" && ordinal !== null) {
       metadata.pendingUserResponseProjection = {
         turnId,
         ordinal,
-        role: projected.role,
-        itemId: String(projected.itemId ?? "").trim(),
-        sourceOccurrenceId: String(projected.sourceOccurrenceId ?? "").trim(),
-      };
-    }
-  } else if (turnId && responseItemHasImage && sourceProven) {
-    const projected = rememberCodexUserMessage(metadata, turnId, {
-      itemId: entry.payload?.id,
-      sourceOccurrenceId,
-      text: "Изображение",
-    });
-    const ordinal = codexRolloutOrdinal(entry);
-    if (projected?.role === "user" && ordinal !== null) {
-      metadata.pendingUserResponseProjection = {
-        turnId,
-        ordinal,
-        role: projected.role,
+        threadId: String(entry.payload?.thread_id ?? "").trim(),
+        declaredClientId: String(entry.payload?.client_id ?? "").trim(),
         itemId: String(projected.itemId ?? "").trim(),
         sourceOccurrenceId: String(projected.sourceOccurrenceId ?? "").trim(),
       };

@@ -1197,6 +1197,7 @@ function liveUserMessagesSignature(run) {
     ...messages.map((message) => [
       String(message?.itemId ?? ""),
       String(message?.clientUserMessageId ?? ""),
+      String(message?.sourceOccurrenceId ?? ""),
       String(message?.text ?? "").length,
       String(message?.author ?? ""),
       String(message?.kind ?? ""),

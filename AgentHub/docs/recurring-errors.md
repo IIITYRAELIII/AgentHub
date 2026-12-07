@@ -55,6 +55,13 @@ rendering. Establish origin from verified durable metadata before normalizing
 text. Leave textual envelopes without proof literal and keep empty provider
 item IDs out of shared identity keys. Test identical messages with different
 IDs, missing item IDs, cross-Stream and native input, attachments and cold reload.
+Codex rollout can complete a running command between a user response item and
+its UserMessage completion. Check the original occurrence through an append and
+a cold read. Only a known CommandExecution completion may bridge continuous
+ordinals in the same turn and source. Test unknown events, a missing ordinal,
+and two separate equal inputs. Keep the same occurrence when the client ID
+arrives so an active history page can retire its earlier unkeyed row at the
+same time as the live view.
 
 ### R21. A rotated Stream still targets its old Thread
 Resolve the logical Stream to its current Thread at the routing owner. Rebind

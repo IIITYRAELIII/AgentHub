@@ -50,7 +50,8 @@ function mergeOwnedMessage(current, observed) {
     ...structuredClone(observed),
     ...structuredClone(current),
   };
-  if (String(observed?.itemId ?? "").trim()) {
+  if (String(observed?.itemId ?? "").trim()
+    && (!clientUserMessageId(current) || clientUserMessageId(observed))) {
     merged.itemId = observed.itemId;
   }
   const attachments = mergedArray(
@@ -145,14 +146,23 @@ export function mergeCanonicalUserMessages(currentMessages, observedMessages, {
   for (const message of observed) {
     const managedId = clientUserMessageId(message);
     const index = managedId ? managedPositions.get(managedId) : undefined;
-    if (index !== undefined) {
-      merged[index] = mergeOwnedMessage(merged[index], message);
-      continue;
-    }
     const occurrenceId = sourceOccurrenceId(message);
     const occurrenceIndex = occurrenceId && !conflictingOccurrences.has(occurrenceId)
       ? occurrencePositions.get(occurrenceId)
       : undefined;
+    if (index !== undefined) {
+      const currentOccurrence = sourceOccurrenceId(merged[index]);
+      if (occurrenceId && !conflictingOccurrences.has(occurrenceId)
+        && (!currentOccurrence || currentOccurrence === occurrenceId)) {
+        if (occurrenceIndex === undefined) occurrencePositions.set(occurrenceId, index);
+        else if (occurrenceIndex !== index && !clientUserMessageId(merged[occurrenceIndex])) {
+          merged[occurrenceIndex] = null;
+          occurrencePositions.set(occurrenceId, index);
+        }
+      }
+      merged[index] = mergeOwnedMessage(merged[index], message);
+      continue;
+    }
     if (occurrenceIndex !== undefined) {
       const occurrenceManagedId = clientUserMessageId(merged[occurrenceIndex]);
       if (managedId && occurrenceManagedId && occurrenceManagedId !== managedId) {
@@ -176,7 +186,7 @@ export function mergeCanonicalUserMessages(currentMessages, observedMessages, {
     }
     merged.push(structuredClone(message));
   }
-  return merged;
+  return merged.filter(Boolean);
 }
 
 export function rebaseActiveCodexUsers(existingHistory, incomingHistory) {

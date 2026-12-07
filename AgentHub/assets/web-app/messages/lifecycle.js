@@ -993,6 +993,18 @@ function conversationMessageAuthor(message, provider = "") {
   return String(provider ?? "").trim() === "claude" ? "Claude" : "Codex";
 }
 
+function exactLiveUserOccurrenceAlias(candidate, sameTurnUsers) {
+  const occurrence = candidate.sourceOccurrenceId;
+  if (candidate.provider !== "codex" || candidate.role !== "user"
+    || !/^codex-(?:rollout|app-server):[a-f0-9]{64}$/u.test(occurrence ?? "")) return null;
+  const clientKeys = submissionIdentityKeys(candidate);
+  const matches = sameTurnUsers.filter(message => message.sourceOccurrenceId === occurrence);
+  if (clientKeys.length && matches.some(message =>
+    submissionIdentityKeys(message).some(key => !clientKeys.includes(key)))) return null;
+  const aliases = matches.filter(message => Boolean(submissionIdentityKeys(message).length) !== Boolean(clientKeys.length));
+  return aliases.length === 1 ? aliases[0] : null;
+}
+
 function mergeLiveUserMessages(messages, {
   provider,
   threadId,
@@ -1082,8 +1094,17 @@ function mergeLiveUserMessages(messages, {
       (clientKey && clientIdentityKey(existing) === clientKey)
       || (itemKey && identityKey(existing) === itemKey)
     ));
-    let fallbackDuplicateIndex = duplicateIndex;
-    if (duplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
+    const sourceAlias = exactLiveUserOccurrenceAlias(candidate, sameTurnUsers);
+    if (sourceAlias && !clientKey) {
+      // Replaying the pre-binding item must not replace the proven command.
+      if (duplicateIndex >= 0 && !submissionIdentityKeys(values[duplicateIndex]).length) {
+        values.splice(duplicateIndex, 1);
+      }
+      continue;
+    }
+    const resolvingSourceAlias = sourceAlias && duplicateIndex < 0;
+    let fallbackDuplicateIndex = resolvingSourceAlias ? values.indexOf(sourceAlias) : duplicateIndex;
+    if (fallbackDuplicateIndex < 0 && role === "user" && turnUserSlot === "root") {
       if (text && !candidate.origin && sameTurnUsers.length > 0) {
         fallbackDuplicateIndex = values.indexOf(sameTurnUsers[0]);
       } else if (!hasLiveItems && originRequestId && resolvedClientUserMessageId === "mcp:" + originRequestId) {
@@ -1106,8 +1127,8 @@ function mergeLiveUserMessages(messages, {
     values[fallbackDuplicateIndex] = {
       ...existing,
       ...candidate,
-      id: existing.id ?? candidate.id,
-      itemId: existing.itemId || candidate.itemId,
+      id: resolvingSourceAlias ? candidate.id : existing.id ?? candidate.id,
+      itemId: resolvingSourceAlias ? candidate.itemId : existing.itemId || candidate.itemId,
       ...(duplicateIndex >= 0 && existing.turnUserSlot === "root" ? { turnUserSlot: "root" } : {}),
       clientUserMessageId: existing.clientUserMessageId || candidate.clientUserMessageId,
       author: candidate.author === "Вы" && String(existing.author ?? "").trim()
@@ -1122,6 +1143,10 @@ function mergeLiveUserMessages(messages, {
         ? candidate.attachments
         : existing.attachments ?? [],
     };
+    if (sourceAlias && existing !== sourceAlias && sameTurnUsers.includes(existing)
+      && (!existing.sourceOccurrenceId || existing.sourceOccurrenceId === candidate.sourceOccurrenceId)) {
+      values.splice(values.indexOf(sourceAlias), 1);
+    }
   }
   return values;
 }
