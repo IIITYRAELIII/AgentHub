@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { ProviderLoginService } from "../../src/application/provider-login-service.mjs";
 
 const WEB_APP = new URL("../../assets/web-app/", import.meta.url);
 const app = await readFile(new URL("app.js", WEB_APP), "utf8");
@@ -167,5 +169,98 @@ test("the page keeps the code local: memory-only draft, cleared on submit, never
   assert.match(app, /if \(!panel\.retainLocal\(account, providerLoginLocal\.get\(account\?\.provider\)\)\) \{/u);
   assert.doesNotMatch(app, /localStorage[^\n]*providerLogin|sessionStorage[^\n]*providerLogin/u);
   assert.match(hubClient, /control\("submit-provider-login-code", \{ provider, attemptId, code \}\)/u);
-  assert.match(hubClient, /if \(provider === "codex" && login\?\.authUrl\) await openProviderLoginPage\(login\.authUrl\);/u);
+  assert.match(hubClient, /if \(provider === "codex" && login\?\.authUrl\) await openExternalHttpsPage\(login\.authUrl\);/u);
+});
+
+test("gateway loss after a provider login effect leaves the original browser request single-shot", async () => {
+  const effects = [];
+  let loginSequence = 0;
+  let commandSequence = 0;
+  const worker = new EventEmitter();
+  worker.pid = 42;
+  worker.stdout = new EventEmitter();
+  worker.stderr = new EventEmitter();
+  worker.stdin = { write: (line, done) => { effects.push(["code", line]); done(); } };
+  const login = new ProviderLoginService({
+    sendRpc: async (method, params) => {
+      if (method === "account/login/start") {
+        const loginId = "codex-" + ++loginSequence;
+        effects.push(["start", loginId]);
+        return { loginId, verificationUrl: "https://auth.example.test/device", userCode: "TEST-CODE" };
+      }
+      if (method === "account/login/cancel") effects.push(["cancel", params.loginId]);
+      return {};
+    },
+    resolveClaudeInvocation: () => ({ command: "claude-fixture" }),
+    spawnProcess: () => worker,
+    stopProcessTree: async () => true,
+    readClaudeLoggedIn: async () => false,
+    claudeUrlWaitMs: 0,
+    timers: { setTimeout: () => null, clearTimeout() {} },
+    logger: { error() {} },
+  });
+  const window = { setTimeout: callback => callback() };
+  const lifecycleSource = await readFile(new URL("messages/lifecycle.js", WEB_APP), "utf8");
+  const lifecycle = vm.runInNewContext(lifecycleSource + "\nAgentHubMessageLifecycle", { window });
+  const requests = [];
+  let loseReply;
+  const actions = {
+    "start-provider-login": params => login.start(params.provider, { deviceCode: true }),
+    "cancel-provider-login": params => login.cancel(params.provider),
+    "submit-provider-login-code": params => login.submitCode(params.provider, params.code, params.attemptId),
+  };
+  const sandbox = vm.createContext({
+    window,
+    ...lifecycle,
+    crypto: { randomUUID: () => String(++commandSequence) },
+    localSessionReady: Promise.resolve(),
+    LONG_CONTROL_ACTIONS: new Set(),
+    DEFAULT_CONTROL_TIMEOUT_MS: 1_000,
+    authorizationHeaders: () => ({}),
+    async hubFetchWithin(_path, init) {
+      const { action, params, commandId } = JSON.parse(init.body);
+      requests.push({ action, commandId });
+      const result = await actions[action](params);
+      if (loseReply?.action === action) {
+        const { status, after } = loseReply;
+        loseReply = null;
+        await after?.();
+        return new Response("", { status });
+      }
+      return Response.json({ ok: true, result });
+    },
+  });
+  const options = hubClient.slice(hubClient.indexOf("const HTTP_CONTROL_RETRY_DELAYS_MS"),
+    hubClient.indexOf("const backgroundHttpScheduler"));
+  const transport = hubClient.slice(hubClient.indexOf("async function httpControl("),
+    hubClient.indexOf("function clientTraceSurface("));
+  const send = vm.runInContext(options + transport + "\nhttpControl", sandbox);
+  const gateway = { code: "AGENT_HUB_HTTP_GATEWAY" };
+
+  try {
+    loseReply = { action: "start-provider-login", status: 502 };
+    await assert.rejects(send("start-provider-login", { provider: "codex" }), gateway);
+    assert.deepEqual(effects, [["start", "codex-1"]]);
+
+    const explicit = await send("start-provider-login", { provider: "codex" });
+    assert.equal(explicit.userCode, "TEST-CODE");
+    assert.deepEqual(effects.slice(1), [["cancel", "codex-1"], ["start", "codex-2"]]);
+
+    let newerAttempt;
+    loseReply = { action: "cancel-provider-login", status: 503,
+      after: async () => { newerAttempt = await login.start("codex", { deviceCode: true }); } };
+    await assert.rejects(send("cancel-provider-login", { provider: "codex" }), gateway);
+    assert.deepEqual(effects.slice(3), [["cancel", "codex-2"], ["start", "codex-3"]]);
+    assert.equal(login.entry("codex").attemptId, newerAttempt.attemptId);
+    assert.equal(login.entry("codex").status, "pending");
+
+    const claude = await login.start("claude");
+    loseReply = { action: "submit-provider-login-code", status: 504 };
+    await assert.rejects(send("submit-provider-login-code", { provider: "claude", attemptId: claude.attemptId, code: CODE }),
+      gateway);
+    assert.deepEqual(effects.slice(5), [["code", CODE + "\n"]]);
+    assert.equal(requests.length, 4);
+    assert.equal(new Set(requests.map(request => request.commandId)).size, requests.length);
+    assert.doesNotMatch(JSON.stringify(login.snapshot()), /TEST-CODE|auth\.example\.test|Kc0de/u);
+  } finally { login.dispose(); }
 });

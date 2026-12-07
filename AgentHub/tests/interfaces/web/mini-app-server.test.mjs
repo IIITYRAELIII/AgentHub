@@ -193,7 +193,7 @@ test("local Web App accepts short-lived VS Code WebView CORS sessions", async ()
   }
 });
 
-test("the local VS Code webview session reaches local-only provider sign-in through the real /api/control authorizer", async () => {
+test("the local VS Code webview session reaches owner provider sign-in through the real /api/control authorizer", async () => {
   const secret = "w".repeat(43);
   const code = "Kc0de-AbC_123#sTaTe-456_xyz";
   const calls = [];
@@ -248,7 +248,7 @@ test("the local VS Code webview session reaches local-only provider sign-in thro
       assert.equal((await post(address, "", action, params)).status, 401);
       const remote = await post(address, `device ${"y".repeat(43)}`, action, params);
       assert.equal(remote.status, 400);
-      assert.match((await remote.json()).error, /только локальному Agent Hub/u);
+      assert.match((await remote.json()).error, /доступна владельцу Agent Hub/u);
     }
     assert.deepEqual(calls, [
       { handler: "startProviderLogin", provider: "claude" },

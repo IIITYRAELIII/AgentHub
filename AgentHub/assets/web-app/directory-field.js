@@ -128,7 +128,9 @@
       commitButton.disabled = disabled || busy;
       browseButton.disabled = disabled || busy || !browseAvailable;
       emptyBrowse.disabled = disabled || busy || !browseAvailable;
-      const browseTitle = browseAvailable ? "Выбрать каталог через Проводник" : "Доступно в локальном Agent Hub";
+      const browseTitle = browseAvailable ? options.browseMode === "server"
+        ? "Выбрать каталог на машине Hub" : "Выбрать каталог через Проводник"
+        : "Укажи путь вручную";
       browseButton.title = browseTitle;
       emptyBrowse.title = browseTitle;
       emptyValue.textContent = input.dataset.directoryEmptyLabel || "Каталог не выбран";
@@ -141,7 +143,7 @@
         status.removeAttribute("data-tone");
         status.textContent = value
           ? "Рабочая директория задана."
-          : input.dataset.directoryEmptyStatus || "Укажите каталог вручную или выберите через Проводник.";
+          : input.dataset.directoryEmptyStatus || "Укажите каталог вручную или выберите его.";
       }
     }
 

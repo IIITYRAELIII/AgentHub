@@ -11,7 +11,7 @@ import path from "node:path";
 
 const CODE = "Kc0de-AbC_123#sTaTe-456_xyz";
 
-test("OpenCode credentials use only authenticated local control and return safe provider metadata", async () => {
+test("OpenCode credentials require authenticated owner control and return safe provider metadata", async () => {
   let mutations = 0;
   const key = "synthetic-opencode-key";
   const providers = [{ id: "openai", name: "OpenAI", connected: true, models: [] }];
@@ -27,8 +27,8 @@ test("OpenCode credentials use only authenticated local control and return safe 
     action: "opencode-credentials", params: { operation: "save", provider: "openai", key },
     context: { source, commandId: "open-code-account-test" },
   });
-  for (const source of ["telegram-mini-app", "remote-worker"]) {
-    await assert.rejects(invoke(source), /только локальному Agent Hub/u);
+  for (const source of ["trusted-device", "telegram-mini-app", "remote-worker"]) {
+    await assert.rejects(invoke(source), /доступна владельцу Agent Hub/u);
   }
   assert.equal(mutations, 0);
   const result = await invoke("desktop-control");
@@ -128,7 +128,7 @@ test("server controller without a sign-in service reports it instead of failing 
   await assert.rejects(controller.submitProviderLoginCode({ provider: "claude", code: CODE }), /недоступен/u);
 });
 
-test("provider sign-in and its code are available only to the local Hub", async () => {
+test("provider sign-in and its code require Hub owner authority", async () => {
   const calls = [];
   const handlers = new Proxy({}, {
     get: (_target, name) => async (params) => {
@@ -144,7 +144,7 @@ test("provider sign-in and its code are available only to the local Hub", async 
     for (const source of ["trusted-device", "telegram-mini-app", "shared-dashboard-bot", ""]) {
       await assert.rejects(
         () => control.handleDesktopControl({ action, params: { provider: "claude", code: CODE }, context: { source, userId: "7" } }),
-        /только локальному Agent Hub/u,
+        /доступна владельцу Agent Hub/u,
       );
     }
     // The local VS Code panel reaches /api/control with its webview session.
@@ -161,4 +161,45 @@ test("provider sign-in and its code are available only to the local Hub", async 
     ["submitProviderLoginCode", "claude"], ["submitProviderLoginCode", "claude"], ["submitProviderLoginCode", "claude"],
     ["cancelProviderLogin", "claude"], ["cancelProviderLogin", "claude"], ["cancelProviderLogin", "claude"],
   ]);
+});
+
+
+test("paired owner gets Codex device confirmation only in the initiating reply", async () => {
+  const calls = [];
+  const login = new ProviderLoginService({
+    sendRpc: async (method, params) => {
+      calls.push([method, params]);
+      if (method === "account/login/start") {
+        return { loginId: "domain-device-login", verificationUrl: "https://auth.example.test/device", userCode: "TEST-CODE" };
+      }
+      return {};
+    },
+    resolveClaudeInvocation: () => assert.fail("Claude must remain idle"),
+    spawnProcess: () => assert.fail("Claude must remain idle"),
+    stopProcessTree: async () => assert.fail("Claude must remain idle"),
+    readClaudeLoggedIn: async () => false,
+    timers: { setTimeout: () => null, clearTimeout() {} },
+    logger: { error() {} },
+  });
+  const controller = createController({ providerLogin: login });
+  const handlers = new Proxy({}, { get: (_target, name) => controller[name]?.bind(controller) ?? (async () => null) });
+  const router = createDesktopApplicationRouter({
+    handlers,
+    commands: { dispatch: async () => assert.fail("Device login is not a Task mutation"), settingTarget: () => ({}) },
+  });
+  const invoke = context => router.handleDesktopControl({
+    action: "start-provider-login", params: { provider: "codex" }, context,
+  });
+  try {
+    await assert.rejects(invoke({ source: "trusted-device", userId: "42", deviceId: "not-owner" }), /владельцу/u);
+    const result = await invoke({ source: "trusted-device", userId: "42", deviceId: "owner-device", ownerAccess: true });
+    assert.equal(result.login.authUrl, "https://auth.example.test/device");
+    assert.equal(result.login.userCode, "TEST-CODE");
+    assert.deepEqual(calls[0], ["account/login/start", { type: "chatgptDeviceCode" }]);
+    for (const payload of [login.snapshot(), result.accounts, await controller.snapshot()]) {
+      assert.doesNotMatch(JSON.stringify(payload), /TEST-CODE|auth\.example\.test/u);
+    }
+    await login.cancel("codex");
+    assert.ok(calls.some(([method, params]) => method === "account/login/cancel" && params.loginId === "domain-device-login"));
+  } finally { login.dispose(); }
 });

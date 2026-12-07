@@ -534,6 +534,8 @@ export async function createHubInfrastructure({
   const serverOptions = {
     botToken: config.token,
     allowedUserIds: config.allowedUserIds,
+    ownerUserId: config.allowedUserIds.values().next().value
+      ?? (config.components.androidApp && !config.components.telegram ? "local" : ""),
     telegramRuntime: config.components.telegram === true,
     deviceStore: trustedDeviceStore,
     controlHandler: handleDesktopControl,
