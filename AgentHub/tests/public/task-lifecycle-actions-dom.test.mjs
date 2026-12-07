@@ -328,6 +328,7 @@ test("long delete confirmation fits a short mobile viewport and text zoom", { ti
     const diagnostics = await setup(page, { width: 320, surface: "web" });
     await openCard(page);
     await page.locator("[data-task-delete-trigger]").click();
+    await page.mouse.move(0, 0);
     assertMetrics(await metrics(page), 320);
     await mkdir(output, { recursive: true });
     await page.screenshot({ path: `${output}/mobile-320-short-delete.png` });

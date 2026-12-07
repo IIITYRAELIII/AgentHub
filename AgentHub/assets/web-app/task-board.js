@@ -3342,6 +3342,8 @@
     if (!taskCardOperationsToggle || !taskCardOperations) return;
     taskCardOperationsToggle.setAttribute("aria-expanded", String(expanded));
     taskCardOperations.hidden = !expanded;
+    const backdropOperations = taskCardBackdrop?.querySelector(".task-card-operations");
+    if (backdropOperations) backdropOperations.hidden = taskCardOperations.hidden;
     if (taskCardModal.open) scheduleTaskCardEditorSizing();
   }
   taskCardOperationsToggle?.addEventListener("click", () => {

@@ -361,13 +361,18 @@ test("действия идут в две колонки под логом, со
   try {
     for (const viewport of [{ width: 1600, height: 1000 }, { width: 390, height: 600 }]) {
       const page = await browser.newPage({ viewport });
+      await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.task-open", "both"));
       await openFixture(page);
       await page.evaluate(() => {
+        document.documentElement.dataset.view = "dashboard";
         window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
           text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "open", revision: 1 }],
           workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
-        document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
       });
+      const row = page.locator('[data-task-board-columns] [data-board-task-id="lifecycle"]');
+      await row.click();
+      const desktop = viewport.width >= 960;
+      if (desktop) await row.dblclick();
       const layout = await page.locator("[data-task-card-modal]").evaluate(card => {
         const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
         const details = card.querySelector(".task-card-release-details");
@@ -385,6 +390,15 @@ test("действия идут в две колонки под логом, со
       assert.deepEqual(layout.buttons.slice(-2).map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
       assert.ok(layout.buttons.every(n => n.height >= 44));
       const card = page.locator("[data-task-card-modal]");
+      const backdrop = page.locator(".task-card-backdrop");
+      const backdropOperations = backdrop.locator(".task-card-operations");
+      assert.equal(await card.evaluate(node => node.matches(":modal")), true);
+      assert.equal(await backdrop.count(), Number(desktop));
+      if (desktop) {
+        assert.equal(await backdrop.evaluate(node => node.inert), true);
+        assert.equal(await backdrop.getAttribute("aria-hidden"), "true");
+        assert.equal(await backdropOperations.isVisible(), false);
+      }
       const archive = card.getByRole("button", { name: "Закрыть в архив", exact: true });
       assert.match(await archive.getAttribute("title"), /сохранится в архиве/u);
       assert.equal(await card.getByText("Карточка сохранится в архиве", { exact: false }).isVisible(), false);
@@ -407,16 +421,23 @@ test("действия идут в две колонки под логом, со
       assert.equal(await toggle.getAttribute("aria-expanded"), "true");
       assert.equal(await status.isVisible(), true);
       assert.equal(await interrupt.isVisible(), true);
+      if (desktop) {
+        assert.equal(await backdropOperations.isVisible(), true);
+        assert.match(await backdropOperations.textContent(), /Подготовка задачи: результат неизвестен/u);
+      }
       await interrupt.click();
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await status.isVisible(), false);
+      assert.equal(await interrupt.isVisible(), false);
+      if (desktop) assert.equal(await backdropOperations.isVisible(), false);
       const commands = await page.evaluate(() => window.cardCommands);
       assert.deepEqual(commands.map(({ type }) => type), ["operation-read", "operation-cancel"]);
       assert.equal(commands[1].id, "lifecycle");
       assert.equal(commands[1].operationRequestId, "original-claim");
       assert.equal(commands[1].argumentsHash, "claim-arguments");
       assert.equal(commands[1].expectedRevision, 1);
-      await toggle.click();
-      assert.equal(await status.isVisible(), false);
-      assert.equal(await interrupt.isVisible(), false);
+      assert.ok(commands[1].requestId);
       await page.close();
     }
   } finally {
