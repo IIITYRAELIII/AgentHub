@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { invokeNativeHubTool, listNativeHubTools } from "./opencode-hub-tool-client.mjs";
 
 export default {
   id: "agent-hub-tools",
@@ -9,29 +9,22 @@ export default {
         if (/^(?:AGENT_HUB_KEY_.*|OPENCODE_CONFIG_CONTENT|OPENCODE_SERVER_PASSWORD)$/iu.test(name)) delete env[name];
       }
     });
-    const { endpoint, capability } = options ?? {};
-    if (!endpoint || !capability) return;
-    const read = (name, description, input) => ({
-      name, description, input,
-      options: { codemode: false },
-      async execute(args, context) {
-        const response = await fetch(endpoint, {
-          method: "POST",
-          headers: { authorization: `Bearer ${capability}`, "content-type": "application/json" },
-          signal: AbortSignal.any([context.signal, AbortSignal.timeout(10_000)]),
-          body: JSON.stringify({ tool: name, arguments: args, sessionID: context.sessionID, messageID: context.messageID, callID: context.id }),
-          redirect: "error",
-        });
-        if (!response.ok) {
-          await response.body?.cancel();
-          return { content: "Hub не подтвердил привязку вызова к активному ходу или не смог прочитать данные." };
-        }
-        return { content: await response.text() };
-      },
-    });
+    if (!options?.endpoint || !options?.capability) return;
+    const catalog = await listNativeHubTools(options);
     await tool.transform(editor => {
-      editor.add(read("hub_context_get", "Read the current Agent Hub Workspace, Stream and Thread context.", z.strictObject({})));
-      editor.add(read("hub_task_get", "Read an Agent Hub Dashboard task by ID.", z.strictObject({ task_id: z.uuid() })));
+      for (const definition of catalog) {
+        editor.add({
+          ...definition,
+          options: { codemode: false },
+          async execute(args, context) {
+            const content = await invokeNativeHubTool(options, {
+              tool: definition.name, arguments: args, sessionID: context.sessionID,
+              messageID: context.messageID, callID: context.id,
+            }, context.signal);
+            return { content };
+          },
+        });
+      }
     });
   },
 };

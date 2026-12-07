@@ -1,29 +1,16 @@
-import { z } from "zod";
+import { invokeNativeHubTool, listNativeHubTools } from "./opencode-hub-tool-client.mjs";
 
-export default async function hubTools(_native, { endpoint, capability } = {}) {
-  if (!endpoint || !capability) return {};
-  const read = (tool, description, args) => ({
+export default async function hubTools(_native, options = {}) {
+  if (!options.endpoint || !options.capability) return {};
+  const catalog = await listNativeHubTools(options);
+  return { tool: Object.fromEntries(catalog.map(({ name, description, input }) => [name, {
     description,
-    args,
-    async execute(input, context) {
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: { authorization: `Bearer ${capability}`, "content-type": "application/json" },
-        signal: AbortSignal.any([context.abort, AbortSignal.timeout(10_000)]),
-        body: JSON.stringify({ tool, arguments: input, sessionID: context.sessionID, messageID: context.messageID }),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        return "Hub не подтвердил привязку этого вызова к активному ходу или не смог прочитать данные.";
-      }
-      return response.text();
+    args: input.shape,
+    async execute(args, context) {
+      return invokeNativeHubTool(options, {
+        tool: name, arguments: args, sessionID: context.sessionID, messageID: context.messageID,
+        callID: context.callID,
+      }, context.abort);
     },
-  });
-  return { tool: {
-    hub_context_get: read("hub_context_get", "Read the current Agent Hub Workspace, Stream and Thread context.", {}),
-    hub_task_get: read("hub_task_get", "Read a Dashboard task by ID, including an attached Task.", {
-      task_id: z.uuid().describe("Dashboard task ID"),
-    }),
-  } };
+  }])) };
 }

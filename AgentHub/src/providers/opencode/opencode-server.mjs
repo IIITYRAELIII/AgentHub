@@ -7,7 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { backup, DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { OPEN_CODE_HUB_READ_TOOLS, prepareOpenCodeHubPluginConfig, startOpenCodeHubToolBridge } from "./opencode-hub-tool-bridge.mjs";
+import { prepareOpenCodeHubPluginConfig, startOpenCodeHubToolBridge } from "./opencode-hub-tool-bridge.mjs";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
 import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
 import { OpenCodeCredentialVault, openCodeProviderId } from "../../infrastructure/filesystem/opencode-credential-vault.mjs";
@@ -86,7 +86,7 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints, hubTools) {
       edit: allowTools ? "allow" : "deny",
       bash: allowTools ? "allow" : "deny",
       external_directory: "deny",
-      ...(hubTools ? Object.fromEntries(OPEN_CODE_HUB_READ_TOOLS.map(name => [name, "allow"])) : {}),
+      ...(hubTools ? Object.fromEntries(hubTools.names.map(name => [name, "allow"])) : {}),
     },
     provider: {
       ...Object.fromEntries(Object.entries(providerEndpoints).map(([id, url]) => [id, { options: { baseURL: url } }])),
@@ -347,11 +347,11 @@ export class OpenCodeServer {
       await writeTextAtomic(path.join(v2PluginDirectory, "index.js"),
         `export { default } from ${JSON.stringify(V2_HUB_PLUGIN_MODULE.href)};\n`);
     }
-    else if (this.readHubTool) {
+    else if (this.callHubTool) {
       env.XDG_CONFIG_HOME = path.join(this.profileDirectory, "hub-tool-config", version);
       await prepareOpenCodeHubPluginConfig(env.XDG_CONFIG_HOME);
     }
-    const hubTools = this.readHubTool && await startOpenCodeHubToolBridge(this.readHubTool);
+    const hubTools = this.callHubTool && await startOpenCodeHubToolBridge(this.listHubTools(), this.callHubTool);
     if (this.#closing) {
       hubTools?.close();
       throw new Error("OpenCode is shutting down");
@@ -363,7 +363,7 @@ export class OpenCodeServer {
         options: hubTools?.options,
       }];
       if (hubTools) {
-        for (const name of OPEN_CODE_HUB_READ_TOOLS) configuration.permission[name] = "allow";
+        for (const name of hubTools.names) configuration.permission[name] = "allow";
       }
       for (const [provider, key] of credentials) {
         const name = `AGENT_HUB_KEY_${Buffer.from(provider).toString("hex")}`;

@@ -5,17 +5,13 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 
-export const OPEN_CODE_HUB_READ_TOOLS = ["hub_context_get", "hub_task_get"];
-const MAX_REQUEST_BYTES = 4096;
+const MAX_REQUEST_BYTES = 1024 * 1024;
 
-export function openCodeHubReadArguments(name, args) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
-  if (name === "hub_context_get" && Object.keys(args).length === 0) return {};
-  if (name === "hub_task_get" && Object.keys(args).length === 1
-    && typeof args.task_id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(args.task_id)) {
-    return { task_id: args.task_id };
-  }
-  return null;
+function nativeToolDefinition({ name, description, inputSchema }) {
+  // The Hub derives this one argument from the verified native invocation.
+  const { context_token: _context, ...properties } = inputSchema.properties;
+  const required = inputSchema.required.filter(key => key !== "context_token");
+  return { name, description, inputSchema: { ...inputSchema, properties, required } };
 }
 
 function send(response, status, value) {
@@ -37,26 +33,32 @@ async function decode(request) {
   return JSON.parse(Buffer.concat(bytes).toString("utf8"));
 }
 
-export async function startOpenCodeHubToolBridge(invoke) {
+export async function startOpenCodeHubToolBridge(definitions, invoke) {
+  const catalog = definitions.map(nativeToolDefinition);
+  const toolByName = new Map(catalog.map(tool => [tool.name, tool]));
   const capability = randomBytes(32).toString("base64url");
   const authorization = Buffer.from(`Bearer ${capability}`);
   const server = createServer({ headersTimeout: 5000, requestTimeout: 5000 }, (request, response) => {
     void (async () => {
       const provided = Buffer.from(request.headers.authorization ?? "");
-      if (request.method !== "POST" || request.url !== "/hub-read"
-        || provided.length !== authorization.length || !timingSafeEqual(authorization, provided)) {
+      if (provided.length !== authorization.length || !timingSafeEqual(authorization, provided)) {
         return send(response, 403, {});
       }
+      if (request.method === "GET" && request.url === "/tools") return send(response, 200, catalog);
+      if (request.method !== "POST" || request.url !== "/tools") return send(response, 404, {});
       const payload = await decode(request);
-      const args = openCodeHubReadArguments(payload?.tool, payload?.arguments);
-      if (!args || !/^ses_[\w-]{1,120}$/u.test(payload?.sessionID ?? "")
+      const definition = toolByName.get(payload?.tool);
+      const args = payload?.arguments;
+      if (!definition || !args || typeof args !== "object" || Array.isArray(args)
+        || Object.keys(args).some(key => !Object.hasOwn(definition.inputSchema.properties, key))
+        || definition.inputSchema.required.some(key => !Object.hasOwn(args, key))
+        || !/^ses_[\w-]{1,120}$/u.test(payload?.sessionID ?? "")
         || !/^msg_[\w-]{1,120}$/u.test(payload?.messageID ?? "")) return send(response, 400, {});
       const { tool, sessionID, messageID, callID } = payload;
-      if (callID !== undefined && (typeof callID !== "string" || !callID || callID.length > 200)) {
+      if (typeof callID !== "string" || !callID || callID.length > 200) {
         return send(response, 400, {});
       }
-      const result = await invoke({ tool, arguments: args, sessionID, messageID,
-        ...(callID === undefined ? {} : { callID }) });
+      const result = await invoke({ tool, arguments: args, sessionID, messageID, callID });
       return result == null ? send(response, 403, {}) : send(response, 200, result);
     })().catch(() => {
       if (!response.headersSent && !response.destroyed) send(response, 400, {});
@@ -65,7 +67,8 @@ export async function startOpenCodeHubToolBridge(invoke) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {
-    options: { endpoint: `http://127.0.0.1:${server.address().port}/hub-read`, capability },
+    options: { endpoint: `http://127.0.0.1:${server.address().port}/tools`, capability },
+    names: [...toolByName.keys()],
     close() {
       server.close();
       server.closeAllConnections();

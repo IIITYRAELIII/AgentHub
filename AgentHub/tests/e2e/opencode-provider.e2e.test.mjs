@@ -19,6 +19,8 @@ import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
+import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
+import { HubMcpServer } from "../../src/interfaces/mcp/hub-mcp-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
 import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
 import { launchBrowser } from "../public/composer-production.fixture.mjs";
@@ -429,9 +431,10 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
       return server.modelFor(connection, "openai/" + (settings.model ?? OPEN_CODE_MODEL), settings);
     },
     resolveSpendScope: run => ({ workspaceId: "fixture-workspace", streamId: run.streamId }),
-    callHubRead: async (run, name, args) => {
+    listHubTools: () => HubMcpService.prototype.tools.call({}),
+    callHubTool: async (run, name, args) => {
       toolReads.push({ stream: run.streamId, name, args });
-      return { result: "task-probe-success" };
+      return { content: [{ type: "text", text: "task-probe-success" }], isError: false };
     },
     saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
   });
@@ -1567,14 +1570,13 @@ async function openCodeBrowserFixture(executable, v2, t) {
 }
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
-  test(`native Hub task tool reads from two managed OpenCode ${generation} Streams in the same directory`, {
-    skip: !toolExecutable || process.platform !== "win32", timeout: 45_000,
+  test(`native Hub catalog and durable tools work from two managed OpenCode ${generation} Streams in the same directory`, {
+    skip: !toolExecutable || process.platform !== "win32", timeout: 65_000,
   }, nativeHubToolFixture.bind(null, toolExecutable));
 }
 
 async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
-  const { HubMcpService } = await import("../../src/application/hub-mcp-service.mjs");
   const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
   const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
   const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
@@ -1591,6 +1593,7 @@ async function nativeHubToolFixture(toolExecutable, t) {
     workspaceCatalog: catalog, taskBoard: tasks, workLog: { threadTurns: () => [] },
     attachmentDirectory: root, secret: randomBytes(32).toString("base64url"), reconcilePendingOnStartup: false,
   });
+  const mcp = new HubMcpServer({ service: hub, secret: "synthetic-tool-endpoint" });
   const workspace = await catalog.createWorkspace({ name: "Synthetic workspace", settings: { workingDirectory: projectRoot } });
   const streams = await Promise.all(["First native Stream", "Second native Stream"].map(
     name => catalog.createStream({ workspaceId: workspace.id, name })));
@@ -1617,24 +1620,49 @@ async function nativeHubToolFixture(toolExecutable, t) {
     if (req.method !== "POST") { res.writeHead(404).end(); return; }
     assert.equal(req.url, "/v1/responses");
     const wire = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
-    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|context_token/u);
+    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"context_token"\s*:/u);
     if (wire.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
       return textResponse(res, "title", "Synthetic title");
     }
     requests++;
-    const step = requests % 3;
-    if (step === 1) {
-      const tools = wire.tools.map(item => item.name);
-      assert.ok(tools.includes("hub_context_get"));
-      assert.ok(tools.includes("hub_task_get"));
-      assert.ok(!tools.some(name => /hub_task_update|bash|apply_patch|shell|patch/u.test(name)));
+    const stepsPerStream = 8;
+    const index = Math.floor((requests - 1) / stepsPerStream);
+    const step = (requests - 1) % stepsPerStream;
+    const stream = streams[index];
+    const requestId = "fixture-native-task-update-" + index;
+    const updatedTitle = "Updated by native Hub tool " + index;
+    const result = () => wire.input.filter(item => item.type === "function_call_output").at(-1)?.output;
+    if (step === 0) {
+      const names = new Set(wire.tools.map(item => item.name));
+      assert.deepEqual([...names].filter(name => name.startsWith("hub_")).sort(),
+        hub.tools().map(tool => tool.name).sort());
+      assert.ok(!["bash", "apply_patch", "shell", "patch"].some(name => names.has(name)));
+      const update = wire.tools.find(tool => tool.name === "hub_task_update");
+      assert.ok(update.parameters.required.includes("request_id"));
       toolResponse(res, requests, "hub_context_get", {});
+    } else if (step === 1) {
+      assert.ok(JSON.stringify(result()).includes(stream.name ?? stream.displayName));
+      toolResponse(res, requests, "hub_tasks_list", {});
     } else if (step === 2) {
-      const stream = streams[Math.floor((requests - 1) / 3)];
-      assert.ok(JSON.stringify(wire.input).includes(stream.name ?? stream.displayName));
+      assert.ok(JSON.stringify(result()).includes(task.id));
+      toolResponse(res, requests, "hub_task_get", { task_id: "00000000-0000-0000-0000-000000000000" });
+    } else if (step === 3) {
+      assert.match(JSON.stringify(result()), /task not found|\u0417\u0430\u0434\u0430\u0447\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430/u);
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 4) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 5) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_operation_get", { operation_request_id: requestId });
+    } else if (step === 6) {
+      const receipt = JSON.parse(result());
+      assert.equal(receipt.taskOperation.status, "succeeded");
+      assert.equal(tasks.task(task.id).title, updatedTitle);
+      assert.equal(tasks.task(task.id).revision, task.revision + index + 1);
       toolResponse(res, requests, "hub_task_get", { task_id: task.id });
     } else {
-      assert.ok(JSON.stringify(wire.input).includes("Synthetic native Task"));
+      assert.equal(JSON.parse(result()).title, updatedTitle);
       await textResponse(res, requests, "Native tools completed");
     }
   })().catch(error => {
@@ -1652,18 +1680,30 @@ async function nativeHubToolFixture(toolExecutable, t) {
     const adapter = createOpenCodeProvider({
       server: providerServer, creationTarget: () => ({ projectRoot, title: "Native tool proof" }),
       saveState: async () => {}, reindexRun: () => {}, complete: async (run, value) => completed.set(run.id, value),
-      callHubRead: async (run, tool, args) => {
+      listHubTools: () => hub.tools(),
+      callHubTool: async (run, tool, args, callID) => {
         const owner = catalog.resolveThread({ provider: "opencode", threadId: run.threadId });
         assert.equal(owner.streamId, run.streamId);
         assert.equal(owner.workspaceId, workspace.id);
-        assert.equal(await providerServer.readHubTool({
-          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId,
+        assert.equal(await providerServer.callHubTool({
+          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId, callID,
         }), null, "the native user item cannot stand in for the invoking assistant item");
         observed.push([run.streamId, tool]);
         const context_token = hub.contextToken({ provider: "opencode", streamId: run.streamId, threadId: run.threadId });
-        return hub.call(tool, { ...args, context_token });
+        return mcp.callBoundTool(tool, { ...args, context_token }, callID);
       },
     });
+    const invokeNative = providerServer.callHubTool;
+    providerServer.callHubTool = async input => {
+      if (input.tool !== "hub_task_update") return invokeNative(input);
+      assert.equal(await invokeNative({ ...input, callID: "different-native-call" }), null);
+      assert.equal(await invokeNative({
+        ...input, arguments: { ...input.arguments, title: "Wrong native arguments" },
+      }), null);
+      const [original, duplicate] = await Promise.all([invokeNative(input), invokeNative(input)]);
+      assert.deepEqual(duplicate, original);
+      return original;
+    };
     if (toolExecutable === v2Executable) {
       const connection = await providerServer.connect();
       await waitFor(async () => (await providerServer.providers(connection, { refresh: true }))
@@ -1673,20 +1713,21 @@ async function nativeHubToolFixture(toolExecutable, t) {
       const native = await adapter.createTask();
       await catalog.bindThread({ streamId: stream.id, provider: "opencode", threadId: native.threadId, projectRoot });
       const run = createManagedTaskRun({ ...native, streamId: stream.id, clientUserMessageId: "native-tool-" + index });
-      assert.equal(await providerServer.readHubTool({
-        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running",
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null);
       await adapter.launchTurn(run, "Read context and the exact synthetic task");
       await waitFor(() => completed.has(run.id), "native tool terminal");
       assert.equal(completed.get(run.id).answer, "Native tools completed");
-      assert.equal(await providerServer.readHubTool({
-        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running",
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null, "terminal turns retire their read authority");
     }
-    assert.equal(requests, 6);
+    assert.equal(requests, 16);
     assert.deepEqual(observed, streams.flatMap(stream => [
-      [stream.id, "hub_context_get"], [stream.id, "hub_task_get"],
-    ]));
+      "hub_context_get", "hub_tasks_list", "hub_task_get", "hub_task_update", "hub_task_update",
+      "hub_task_operation_get", "hub_task_get",
+    ].map(tool => [stream.id, tool])));
   } finally {
     await providerServer?.close();
     upstream.closeAllConnections();

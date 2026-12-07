@@ -126,6 +126,7 @@ export async function createProviderApplicationComposition({
     workspaceCatalogStore,
     preTurnInstructions,
     hubMcpService,
+    hubMcpServer,
     mcpAdmissionCoordinator,
     codexRolloutContextSanitizer,
     providerTurnTelemetryStore,
@@ -601,11 +602,12 @@ export async function createProviderApplicationComposition({
       const settings = workspaceCatalogStore.stream(run.streamId)?.settings;
       return openCodeServer.modelFor(connection, settings?.model, settings);
     },
-    callHubRead: (run, tool, args) => {
+    listHubTools: () => hubMcpService.tools(),
+    callHubTool: (run, tool, args, callID) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
       if (!run.streamId || owner?.streamId !== run.streamId) return null;
       const context_token = hubMcpService.contextToken({ provider: "opencode", threadId: run.threadId, streamId: run.streamId });
-      return hubMcpService.call(tool, { ...args, context_token });
+      return hubMcpServer.callBoundTool(tool, { ...args, context_token }, callID);
     },
     resolveSpendScope: ({ threadId, streamId }) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId });
