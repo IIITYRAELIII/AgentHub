@@ -376,7 +376,7 @@ html[data-theme="verdant"][data-background-override="true"][data-background="ver
     position: relative;
   }
 
-  html[data-theme="verdant"]:not([data-surface="mobile"]) .task-rail-head {
+  html[data-theme="verdant"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-head {
     border: 0;
     min-height: 2.35rem;
     padding: 0;
@@ -386,7 +386,7 @@ html[data-theme="verdant"][data-background-override="true"][data-background="ver
     z-index: 2;
   }
 
-  html[data-theme="verdant"]:not([data-surface="mobile"]) .task-rail-title {
+  html[data-theme="verdant"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-title {
     display: none;
   }
 
@@ -399,7 +399,7 @@ html[data-theme="verdant"][data-background-override="true"][data-background="ver
     background: rgba(1, 13, 11, 0.48);
     border-color: rgba(131, 237, 165, 0.18);
     border-radius: 0;
-    margin: 1rem 4.15rem 0.9rem 1.2rem;
+    margin: 1rem 1.2rem 0.9rem;
     min-height: 2.35rem;
     padding-inline: 0.72rem;
   }

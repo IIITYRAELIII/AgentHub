@@ -40,6 +40,7 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     await page.waitForFunction(() => document.documentElement.dataset.theme === "nexus");
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "dark");
     await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForFunction(() => document.documentElement.dataset.surface === "desktop");
     assert.equal(await railHeader.evaluate(readBackground), darkHeaderBackground);
   } finally { await browser.close(); }
 });
