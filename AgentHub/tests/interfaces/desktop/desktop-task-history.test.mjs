@@ -3021,13 +3021,11 @@ test("desktop task history keeps turn attachments on the root user only", async 
   });
   state.history = [{
     id: "turn-with-one-screen",
-    clientUserMessageId: "root-receipt",
     prompt: "Проанализируй изображение",
     completed: true,
     attachments: [rootAttachment],
     messages: [{
       itemId: "turn-with-one-screen:rollout-user:0",
-      clientUserMessageId: "root-receipt",
       role: "user",
       text: "Проанализируй изображение",
     }, {

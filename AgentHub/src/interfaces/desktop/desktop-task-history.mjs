@@ -1501,10 +1501,18 @@ export function createDesktopTaskHistoryFactory({
                 : [];
               const ownsRootAttachments = role === "user" && clientUserMessageId
                 && clientUserMessageId === rootClientUserMessageId && message.turnUserSlot !== "steer";
-              const itemAttachments = ownsRootAttachments && Array.isArray(item.attachments) ? item.attachments : [];
-              // Terminal recovery v2 persisted the exact attachment membership.
+              let itemAttachments = [];
+              if (role === "user" && Array.isArray(item.attachments)) {
+                if (ownsRootAttachments) itemAttachments = item.attachments;
+                else if (!rootClientUserMessageId && messageIndex === rootUserIndex && message.turnUserSlot !== "steer") {
+                  // Older history stores ordinary root files on the turn.
+                  // This positional compatibility path cannot restore a Task card.
+                  itemAttachments = item.attachments.filter((attachment) => attachment?.kind !== "task");
+                }
+              }
+              // Keep recovered lists intact if the durable sources for a repair are unavailable.
               const recoveredAttachments = role === "user" && clientUserMessageId
-                && item.userMessageAuthority === "terminal-ledger" && item.userMessageRecoveryVersion === 2
+                && item.userMessageAuthority === "terminal-ledger" && item.userMessageRecoveryVersion >= 2
                 ? message.attachments : undefined;
               const receiptAttachments = receipt?.result?.attachments;
               const acceptedAttachments = Array.isArray(receiptAttachments) ? receiptAttachments : recoveredAttachments;
