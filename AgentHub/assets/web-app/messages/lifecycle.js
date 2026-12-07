@@ -1096,10 +1096,10 @@ function mergeLiveUserMessages(messages, {
     ));
     const sourceAlias = exactLiveUserOccurrenceAlias(candidate, sameTurnUsers);
     if (sourceAlias && !clientKey) {
-      // Replaying the pre-binding item must not replace the proven command.
-      if (duplicateIndex >= 0 && !submissionIdentityKeys(values[duplicateIndex]).length) {
-        values.splice(duplicateIndex, 1);
-      }
+      // The provider item ID can also belong to a different occurrence.
+      const staleRow = sameTurnUsers.find(message => message.sourceOccurrenceId === candidate.sourceOccurrenceId
+        && !submissionIdentityKeys(message).length);
+      if (staleRow) values.splice(values.indexOf(staleRow), 1);
       continue;
     }
     const resolvingSourceAlias = sourceAlias && duplicateIndex < 0;

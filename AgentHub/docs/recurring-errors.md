@@ -61,7 +61,8 @@ a cold read. Only a known CommandExecution completion may bridge continuous
 ordinals in the same turn and source. Test unknown events, a missing ordinal,
 and two separate equal inputs. Keep the same occurrence when the client ID
 arrives so an active history page can retire its earlier unkeyed row at the
-same time as the live view.
+same time as the live view. A stale echo can retire only its own occurrence in
+that turn, including when a separate input reuses the provider item ID.
 
 ### R21. A rotated Stream still targets its old Thread
 Resolve the logical Stream to its current Thread at the routing owner. Rebind

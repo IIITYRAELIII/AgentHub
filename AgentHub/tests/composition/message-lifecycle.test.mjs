@@ -1718,6 +1718,10 @@ test("live Codex replaces only the exact unkeyed occurrence when its command arr
   assert.deepEqual(ids(apply([echo, sameText], bound)), ["managed-command", "other-echo"]);
   assert.deepEqual(ids(apply([echo, bound, sameText], bound)), ["managed-command", "other-echo"]);
   assert.deepEqual(ids(apply([echo, bound, sameText], echo)), ["managed-command", "other-echo"]);
+  const reusedItemId = { ...sameText, itemId: echo.itemId };
+  const foreignEcho = { ...echo, threadId: "other-thread" };
+  assert.deepEqual(Array.from(apply([bound, reusedItemId], echo)), [bound, reusedItemId]);
+  assert.deepEqual(Array.from(apply([foreignEcho, bound, reusedItemId, echo], echo)), [foreignEcho, bound, reusedItemId]);
   assert.deepEqual(ids(apply([{ ...echo, turnId: "other-turn" }], bound)), ["native-echo", "managed-command"]);
   const conflicting = { ...bound, id: "other-command", itemId: "other-command", clientUserMessageId: "other-command" };
   assert.deepEqual(ids(apply([echo, conflicting], bound)), ["native-echo", "other-command", "managed-command"]);
