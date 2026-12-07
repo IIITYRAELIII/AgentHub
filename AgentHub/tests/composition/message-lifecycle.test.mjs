@@ -1705,6 +1705,28 @@ test("live VSC user messages do not duplicate official task history", () => {
   assert.equal(merged[0].itemId, "server-item");
 });
 
+test("live Codex replaces only the exact unkeyed occurrence when its command arrives", () => {
+  const scope = { provider: "codex", threadId: "thread-1", turnId: "turn-1" };
+  const sourceOccurrenceId = `codex-rollout:${"e".repeat(64)}`;
+  const echo = { ...message("native-echo", "Clarification"), ...scope,
+    clientUserMessageId: "", sourceOccurrenceId, turnUserSlot: "steer" };
+  const bound = { ...echo, id: "managed-command", itemId: "managed-command", clientUserMessageId: "managed-command" };
+  const sameText = { ...echo, id: "other-echo", itemId: "other-echo", sourceOccurrenceId: `codex-rollout:${"d".repeat(64)}` };
+  const apply = (history, user) => lifecycle.mergeLiveUserMessages(history, { ...scope, userMessages: [user] });
+  const ids = messages => messages.map(message => message.itemId);
+
+  assert.deepEqual(ids(apply([echo, sameText], bound)), ["managed-command", "other-echo"]);
+  assert.deepEqual(ids(apply([echo, bound, sameText], bound)), ["managed-command", "other-echo"]);
+  assert.deepEqual(ids(apply([echo, bound, sameText], echo)), ["managed-command", "other-echo"]);
+  const reusedItemId = { ...sameText, itemId: echo.itemId };
+  const foreignEcho = { ...echo, threadId: "other-thread" };
+  assert.deepEqual(Array.from(apply([bound, reusedItemId], echo)), [bound, reusedItemId]);
+  assert.deepEqual(Array.from(apply([foreignEcho, bound, reusedItemId, echo], echo)), [foreignEcho, bound, reusedItemId]);
+  assert.deepEqual(ids(apply([{ ...echo, turnId: "other-turn" }], bound)), ["native-echo", "managed-command"]);
+  const conflicting = { ...bound, id: "other-command", itemId: "other-command", clientUserMessageId: "other-command" };
+  assert.deepEqual(ids(apply([echo, conflicting], bound)), ["native-echo", "other-command", "managed-command"]);
+});
+
 test("live root does not duplicate history when App Server changed its client id", () => {
   const official = [{
     ...message("server-item", "Текущий вопрос"),

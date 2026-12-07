@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
 import os from "node:os";
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
@@ -11,7 +11,7 @@ import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { mergeCanonicalUserMessages } from "../../src/domain/canonical-user-messages.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
-import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { parseCodexRolloutActivity, readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
@@ -112,6 +112,146 @@ async function followCollapsedInterStreamCitation({ page, control, itemId }) {
   await report.locator('.msg-annotation-content.is-citation-target[data-response-annotation-index="1"]').waitFor();
   assert.equal(await report.getByRole("button", { name: "Свернуть", exact: true }).getAttribute("aria-expanded"), "true");
 }
+
+test("one Codex steer survives an interleaved command in live history and reload", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-interleaved-steer-"));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const filePath = path.join(directory, "tasks.json");
+  const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    projectRoot: directory, observer: true, exactTurnObserver: true, status: "running" };
+  const rootId = "root-command";
+  const steerId = "steer-command";
+  const nativeSteerId = "native-steer-echo";
+  const annotation = { text: "Selected source", annotation: "Correct this setting." };
+  const steer = `# Response annotations:\n<response-annotations>\n${JSON.stringify([annotation])}\n</response-annotations>`;
+  const png = { id: "00000000-0000-4000-8000-000000000044.png", name: "check.png", type: "image/png" };
+  const receipts = { forMessage: (message) => message.clientUserMessageId === steerId
+    ? { ...binding, clientUserMessageId: steerId, result: { attachments: [png] } } : null };
+  let ordinal = 2570;
+  const record = (type, payload) => JSON.stringify({ ordinal: ordinal++, type, payload }) + "\n";
+  const user = (id, text) => record("response_item", { type: "message", role: "user", id,
+    internal_chat_message_metadata_passthrough: { turn_id: turnId }, content: [{ type: "input_text", text }] });
+  const completed = (item) => record("event_msg", { type: "item_completed",
+    thread_id: binding.threadId, turn_id: turnId, item });
+  const userCompleted = (id, text) => completed({ type: "UserMessage", id: `provider:${id}`, client_id: id,
+    content: [{ type: "text", text }] });
+  const read = () => readCodexRolloutActivity(rollout, { freshnessMs: Number.POSITIVE_INFINITY });
+  const service = observer(read);
+  const { desktopRunSnapshot } = createDesktopSnapshotFactory({
+    runs: { titleFor: () => "Interleaved clarification" },
+    context: { latestUsage: () => null, compactionFor: () => null }, receipts,
+  });
+  const historyDTO = (items, version) => ({ ...binding, items, start: 0, end: 1, total: 1, version });
+  const htmlUser = (page, id) => page.locator(`[data-item-id="${id}"] .msg-user-bubble`).filter({ visible: true });
+  let store;
+  let browser;
+  try {
+    await writeFile(rollout, record("session_meta", { id: binding.threadId })
+      + record("event_msg", { type: "task_started", turn_id: turnId })
+      + user("native-root", "Check the setting.") + userCompleted(rootId, "Check the setting.")
+      + user(nativeSteerId, steer)
+      + completed({ type: "CommandExecution", id: "exec-in-flight", status: "completed" }));
+    const first = await service.read(binding);
+    const run = createObservedTaskRun(binding, first);
+    run.clientUserMessageId = rootId;
+    run.promptPreview = first.prompt;
+    const project = (observation, version) => {
+      service.applyObserved(run, observation);
+      run.userMessages = mergeCanonicalUserMessages(run.userMessages, observation.userMessages, {
+        currentSnapshotAuthority: run.userMessageSnapshotAuthority,
+        snapshotAuthority: observation.userMessageSnapshotAuthority,
+      });
+      run.userMessageSnapshotAuthority = observation.userMessageSnapshotAuthority;
+      const state = snapshot();
+      state.version = version;
+      Object.assign(state.tasks[0], { running: true,
+        run: { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" } });
+      return state;
+    };
+    const liveBefore = project(first, "before-user-completed");
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    await store.recordHistory(binding, codexRolloutHistory(await read()));
+    const activeHistory = historyDTO(store.history(binding), "active-before-user-completed");
+    const provisionalSource = first.userMessages[1].sourceOccurrenceId;
+    assert.ok(provisionalSource);
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(4_000);
+    const errors = await openFixture(page, { fixtureSnapshot: liveBefore, fixtureHistory: activeHistory });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    await htmlUser(page, nativeSteerId).waitFor();
+
+    await appendFile(rollout, userCompleted(steerId, steer));
+    const bound = await service.read(run);
+    const liveAfter = project(bound, "after-user-completed");
+    await store.recordHistory(binding, codexRolloutHistory(await read()));
+    const active = historyDTO(store.history(binding), "active-with-user-id");
+    assert.deepEqual(active.items[0].messages.filter(message => message.role === "user")
+      .map(message => message.clientUserMessageId), [rootId, steerId]);
+    await page.evaluate((value) => { window.__agentHubFixture.history = value; }, active);
+    await applyFixtureSnapshot(page, liveAfter);
+    await htmlUser(page, steerId).waitFor();
+    assert.equal(await htmlUser(page, steerId).count(), 1);
+    assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
+    assert.deepEqual(run.userMessages.map((user) => user.clientUserMessageId), [rootId, steerId]);
+    assert.equal(run.userMessages[1].sourceOccurrenceId, provisionalSource);
+    assert.deepEqual(liveAfter.tasks[0].run.userMessages[1].attachments, [png]);
+
+    const final = `Result.\n\n:agent-annotation{index="1" batch="${steerId}"}`;
+    await appendFile(rollout, record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: final }));
+    const cold = await readCodexRolloutActivity(rollout, { reparseTail: true });
+    const turns = codexRolloutHistory(cold);
+    assert.equal(turns[0].messages[1].sourceOccurrenceId, provisionalSource);
+    await store.recordHistory(binding, turns);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const historyApi = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => binding.provider, threadId: () => binding.threadId, chatId: () => 42 },
+      catalog: { entries: () => [{ ...binding, title: "Interleaved clarification" }] },
+      historyReader: { read: async () => ({ history: store.history(binding) }) },
+      runs: { forTask: () => null }, receipts,
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: value => value },
+    });
+    const saved = await historyApi({ ...binding, includeActive: false });
+    const savedUsers = saved.items[0].messages.filter(message => message.role === "user");
+    assert.deepEqual(savedUsers.map(message => message.clientUserMessageId), [rootId, steerId]);
+    assert.equal(savedUsers[1].sourceOccurrenceId, provisionalSource);
+    assert.deepEqual(savedUsers[1].attachments, [png]);
+
+    const assertSaved = async (view) => {
+      const answer = view.locator("[data-chat-log] article[data-role='agent']")
+        .filter({ hasText: "Result." });
+      await answer.locator("[data-response-citation-index='1']").waitFor();
+      const history = answer.locator("details[data-turn-history]");
+      if (!await history.evaluate(node => node.open)) await history.locator("summary").click();
+      await htmlUser(view, steerId).waitFor();
+      assert.equal(await htmlUser(view, steerId).count(), 1);
+      assert.equal(await htmlUser(view, nativeSteerId).count(), 0);
+      await answer.locator("[data-response-citation-index='1']").click();
+      await view.locator(`[data-item-id="${steerId}"] .is-citation-target`).waitFor();
+    };
+    await page.evaluate((value) => { window.__agentHubFixture.history = value; }, saved);
+    const idle = snapshot();
+    idle.version = "steer-terminal";
+    await applyFixtureSnapshot(page, idle);
+    await assertSaved(page);
+    const reloaded = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    reloaded.setDefaultTimeout(4_000);
+    const reloadErrors = await openFixture(reloaded, { fixtureHistory: saved });
+    await reloaded.reload({ waitUntil: "load" });
+    await reloaded.locator("[data-stream-task-id='stream-a']").first().click();
+    await assertSaved(reloaded);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reloadErrors, []);
+  } finally {
+    await browser?.close();
+    store?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("commentary citation reaches the quoted user through live and streaming final", { timeout: 30_000 }, async () => {
   const raw = 'The correction is ready. :agent-annotation{index="1"}';

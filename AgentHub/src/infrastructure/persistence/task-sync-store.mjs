@@ -6,7 +6,7 @@ import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
@@ -45,6 +45,9 @@ const TERMINAL_IDENTITY_RECOVERY_LIMIT = 200;
 const TERMINAL_IDENTITY_RECOVERY_PAYLOAD_MAX_BYTES = 2 * 1024 * 1024;
 const TERMINAL_IDENTITY_RECOVERY_TOTAL_BYTES = 4 * 1024 * 1024;
 const TERMINAL_IDENTITY_RECOVERY_INSPECTION_BYTES = 8 * 1024 * 1024;
+const RETAINED_ROLLOUT_LOOKUPS_PER_PAGE = 2;
+const RETAINED_ROLLOUT_RETRY_MS = 60_000;
+const RETAINED_ROLLOUT_RETRY_LIMIT = 128;
 
 function cleanText(value, limit) {
   return String(value ?? "").trim().slice(0, limit);
@@ -678,7 +681,48 @@ function exactLedgerTerminalBinding(row, {
     && allExact("runId", runId);
 }
 
-function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, identity) {
+function rolloutUserOccurrence(message) {
+  const occurrence = message?.sourceOccurrenceId;
+  return /^codex-rollout:[0-9a-f]{64}$/u.test(occurrence ?? "") ? occurrence : "";
+}
+
+function canRecoverRetainedRolloutUsers({ provider, turn }) {
+  if (provider !== "codex" || turn?.completed !== true || turn.active === true
+    || turn.userMessageAuthority !== "terminal-ledger") return false;
+  const users = turn.messages.filter(message => message.role === "user");
+  return users.some(message => !message.clientUserMessageId && rolloutUserOccurrence(message))
+    && users.some(message => message.clientUserMessageId && !message.sourceOccurrenceId);
+}
+
+function terminalRolloutUserBindings(users, observations) {
+  const bindings = new Map();
+  for (const observed of observations) {
+    const id = observed?.clientUserMessageId;
+    const occurrence = rolloutUserOccurrence(observed);
+    if (!id || !occurrence
+      || observations.filter(message => message?.clientUserMessageId === id).length !== 1
+      || observations.filter(message => rolloutUserOccurrence(message) === occurrence).length !== 1) continue;
+    const commands = users.filter(message => message?.clientUserMessageId === id);
+    const aliases = users.filter(message => rolloutUserOccurrence(message) === occurrence);
+    if (commands.length === 1 && !commands[0].sourceOccurrenceId
+      && aliases.length === 1 && !aliases[0].clientUserMessageId) {
+      bindings.set(id, occurrence);
+    }
+  }
+  return bindings;
+}
+
+function applyTerminalRolloutUserBindings(messages, bindings) {
+  const aliases = new Set(bindings.values());
+  return messages.flatMap(message => {
+    if (message.role === "agent") return [message];
+    const occurrence = bindings.get(message.clientUserMessageId);
+    if (occurrence) return [{ ...message, sourceOccurrenceId: occurrence }];
+    return !message.clientUserMessageId && aliases.has(rolloutUserOccurrence(message)) ? [] : [message];
+  });
+}
+
+function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, identity, rolloutUsers) {
   if (turn?.userMessageRecoveryVersion > TERMINAL_USER_RECOVERY_VERSION) return turn;
   const history = terminalPayload?.history ?? {};
   const provider = String(identity?.provider ?? "").trim().toLowerCase();
@@ -688,7 +732,7 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
   if (String(history?.provider ?? "").trim().toLowerCase() !== provider
     || String(history?.threadId ?? "").trim() !== threadId
     || String(history?.turnId ?? "").trim() !== turnId) return turn;
-  const authoritativeUsers = Array.isArray(history.userMessages)
+  let authoritativeUsers = Array.isArray(history.userMessages)
     ? history.userMessages.filter((message) => message?.role !== "agent")
     : [];
   const ids = authoritativeUsers
@@ -702,6 +746,26 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
   ))) return turn;
 
   const currentMessages = Array.isArray(turn?.messages) ? turn.messages : [];
+  const currentUsers = currentMessages.filter((message) => message.role === "user");
+  if (rolloutUsers) {
+    // Both retained projections must identify the same command and the same
+    // unkeyed occurrence. Recheck inside the writer and keep the Journal row's
+    // established metadata, position and revision. The original terminal is evidence.
+    const bindings = terminalRolloutUserBindings(authoritativeUsers, rolloutUsers);
+    const currentBindings = terminalRolloutUserBindings(currentUsers, rolloutUsers);
+    for (const [id, occurrence] of bindings) {
+      if (currentBindings.get(id) !== occurrence) bindings.delete(id);
+    }
+    return bindings.size
+      ? { ...turn, messages: applyTerminalRolloutUserBindings(currentMessages, bindings) }
+      : turn;
+  }
+  if (provider === "codex" && turn?.userMessageAuthority === "terminal-ledger") {
+    // Startup and page replay see the original terminal again. Retain an
+    // exact occurrence already linked durably to the same ledger command.
+    const bindings = terminalRolloutUserBindings(authoritativeUsers, currentUsers);
+    if (bindings.size) authoritativeUsers = applyTerminalRolloutUserBindings(authoritativeUsers, bindings);
+  }
   const currentAgents = currentMessages.filter((message) => message?.role !== "user");
   const recoveredUsers = authoritativeUsers.map((message) => {
     const id = String(message?.clientUserMessageId ?? "").trim();
@@ -1526,6 +1590,9 @@ export class LocalTaskSyncStore {
   #databaseFile;
   #terminalDatabaseFile;
   #messageCommandDatabaseFile;
+  #readCodexRolloutUsers;
+  #retainedRolloutRepairs = new Map();
+  #rolloutRetryAfter = new Map();
   #database = null;
   #orderBackfill = null;
   #historyLimit;
@@ -1549,6 +1616,7 @@ export class LocalTaskSyncStore {
     canonicalizeValue = (value) => value,
     mutationTimeoutMs = 2_000,
     writeHistoryInWorker = false,
+    readCodexRolloutUsers = null,
   }) {
     this.#filePath = path.resolve(filePath);
     this.#databaseFile = path.resolve(databaseFile);
@@ -1560,6 +1628,7 @@ export class LocalTaskSyncStore {
     this.#canonicalizeValue = canonicalizeValue;
     this.#mutationTimeoutMs = mutationTimeoutMs;
     this.#writeHistoryInWorker = writeHistoryInWorker;
+    this.#readCodexRolloutUsers = readCodexRolloutUsers;
   }
 
   static serveHistoryWriter(port, options) {
@@ -1933,9 +2002,11 @@ export class LocalTaskSyncStore {
         WHERE provider = ? AND thread_id = ? AND turn_id = ?
       `) : null;
       const candidates = references
-        ? references.map((reference) => candidateByIdentity.get(
-          reference.provider, reference.threadId, reference.turnId,
-        )).filter(Boolean)
+        ? references.flatMap((reference) => {
+          const candidate = candidateByIdentity.get(reference.provider, reference.threadId, reference.turnId);
+          return candidate ? [{ ...candidate, rolloutUsers: reference.rolloutUsers,
+            rolloutRevision: reference.rolloutRevision }] : [];
+        })
         : terminalDatabase.prepare(`
         SELECT provider, thread_id, turn_id,
           committed_at, payload_bytes
@@ -1997,10 +2068,15 @@ export class LocalTaskSyncStore {
           const rows = pageTurnByIdentity.all(provider, threadId, turnId);
           if (rows.length !== 1 || Number(rows[0].completed) !== 1
             || Number(rows[0].active) === 1
-            || Number(rows[0].user_message_recovery_version) >= TERMINAL_USER_RECOVERY_VERSION) continue;
+            || (candidate.rolloutUsers
+              && (rows[0].user_message_authority !== "terminal-ledger"
+                || Number(rows[0].user_message_recovery_version) > TERMINAL_USER_RECOVERY_VERSION
+                || Number(rows[0].completed_at_revision) !== candidate.rolloutRevision))
+            || (!candidate.rolloutUsers
+              && Number(rows[0].user_message_recovery_version) >= TERMINAL_USER_RECOVERY_VERSION)) continue;
           const [turn] = this.#hydrateHistoryRows(rows);
           const nextTurn = recoverTerminalTurnMessages(
-            turn, terminalPayload, ledger, { provider, threadId, turnId },
+            turn, terminalPayload, ledger, { provider, threadId, turnId }, candidate.rolloutUsers,
           );
           if (nextTurn === turn) continue;
           const task = { provider, threadId };
@@ -3220,6 +3296,68 @@ export class LocalTaskSyncStore {
     };
   }
 
+  #retainedRolloutKey({ provider, threadId, turn }) {
+    return JSON.stringify([provider, threadId, turn.id, turn.completedAtRevision ?? 0]);
+  }
+
+  #needsRetainedRolloutProof(item) {
+    return this.#readCodexRolloutUsers && canRecoverRetainedRolloutUsers(item)
+      && (this.#rolloutRetryAfter.get(this.#retainedRolloutKey(item)) ?? 0) <= Date.now();
+  }
+
+  #deferRetainedRolloutRetry(key) {
+    if (this.#rolloutRetryAfter.size >= RETAINED_ROLLOUT_RETRY_LIMIT) {
+      this.#rolloutRetryAfter.delete(this.#rolloutRetryAfter.keys().next().value);
+    }
+    this.#rolloutRetryAfter.set(key, Date.now() + RETAINED_ROLLOUT_RETRY_MS);
+  }
+
+  #repairHistoryIdentities(candidates, timing, { retryContention = true } = {}) {
+    const repair = () => this.#mutations.run(() => this.#transaction(() => (
+      this.#recoverTerminalCommandIdentities(candidates, timing)
+    ), timing), {
+      timeoutMs: this.#mutationTimeoutMs,
+      retryContention,
+      requestId: "task-sync:page-terminal-recovery",
+      onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
+    });
+    return timing ? timing.measure("history-terminal-identity-repair", repair) : repair();
+  }
+
+  #repairRetainedRolloutUsers(item, timing) {
+    if (!this.#needsRetainedRolloutProof(item)) return false;
+    const key = this.#retainedRolloutKey(item);
+    const inFlight = this.#retainedRolloutRepairs.get(key);
+    if (inFlight) return inFlight;
+    const { provider, threadId, turn } = item;
+    const { id: turnId, startedAt, completedAtRevision = 0 } = turn;
+    const read = () => this.#readCodexRolloutUsers({ provider, threadId, turnId, startedAt });
+    const operation = Promise.resolve().then(async () => {
+      const users = await (timing ? timing.measure("history-terminal-user-rollout", read) : read());
+      const retainedUsers = turn.messages.filter(message => message.role === "user");
+      if (Array.isArray(users) && terminalRolloutUserBindings(retainedUsers, users).size) {
+        const repaired = await this.#repairHistoryIdentities([{
+          provider, threadId, turnId, rolloutUsers: users, rolloutRevision: completedAtRevision,
+        }], timing, { retryContention: false });
+        if (repaired) return true;
+      }
+      this.#deferRetainedRolloutRetry(key);
+      return false;
+    }).catch(error => {
+      // The completed turn is already readable. A busy writer must not hide
+      // it or suppress another attempt after the lock is released.
+      if (!sqliteContention(error)) this.#deferRetainedRolloutRetry(key);
+      return false;
+    }).finally(() => this.#retainedRolloutRepairs.delete(key));
+    this.#retainedRolloutRepairs.set(key, operation);
+    return operation;
+  }
+
+  async repairRetainedHistoryTurn(identity, turn) {
+    const repaired = await this.#repairRetainedRolloutUsers({ ...identity, turn }, identity.timing);
+    return repaired ? this.historyTurn(identity) : turn;
+  }
+
   async readHistoryPage(references, { deferRecovery = false, reportRecovery = false, ...options } = {}) {
     const { timing } = options;
     const read = () => this.historyPage(references, options);
@@ -3228,7 +3366,7 @@ export class LocalTaskSyncStore {
       && (turn.userMessageRecoveryVersion ?? 0) < TERMINAL_USER_RECOVERY_VERSION;
     if (deferRecovery) {
       const page = readPage();
-      return !reportRecovery || page.items.some(needsIdentityRecovery)
+      return !reportRecovery || page.items.some(item => needsIdentityRecovery(item) || this.#needsRetainedRolloutProof(item))
         ? { ...page, recoveryDeferred: true } : page;
     }
     const database = this.#database;
@@ -3237,18 +3375,15 @@ export class LocalTaskSyncStore {
     );
     const before = readChanges?.get();
     const page = readPage();
+    const rolloutCandidates = page.items.filter(item => this.#needsRetainedRolloutProof(item))
+      .slice(0, RETAINED_ROLLOUT_LOOKUPS_PER_PAGE);
     const candidates = page.items.filter(needsIdentityRecovery)
       .map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
-    if (!candidates.length) return page;
-    const repair = () => this.#mutations.run(() => this.#transaction(() => (
-      this.#recoverTerminalCommandIdentities(candidates, timing)
-    ), timing), {
-      timeoutMs: this.#mutationTimeoutMs,
-      requestId: "task-sync:page-terminal-recovery",
-      onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
-    });
-    if (timing) await timing.measure("history-terminal-identity-repair", repair);
-    else await repair();
+    if (!candidates.length && !rolloutCandidates.length) return page;
+    if (candidates.length) await this.#repairHistoryIdentities(candidates, timing);
+    for (const item of rolloutCandidates) {
+      await this.#repairRetainedRolloutUsers(item, timing);
+    }
     // SQLite counts writes on this connection even outside #transaction.
     // data_version covers commits by other connections while recovery waits.
     if (this.#database === database) {

@@ -2146,7 +2146,7 @@ test("response_item and exact event_msg remain separate until exact projection b
   ]);
 });
 
-test("exact adjacent rollout completion binds two sequential user projections once", async () => {
+test("exact rollout completion binds adjacent and interleaved user projections once", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-rollout-user-binding-"));
   const rollout = path.join(directory, "rollout.jsonl");
   const threadId = "production-thread";
@@ -2163,7 +2163,7 @@ test("exact adjacent rollout completion binds two sequential user projections on
   }];
   let ordinal = 0;
   const entry = (type, payload) => JSON.stringify({ ordinal: ordinal++, type, payload });
-  const userEntries = ({ turnId, clientUserMessageId, responseItemId }) => [
+  const userEntries = ({ turnId, clientUserMessageId, responseItemId }, interleaved = false) => [
     entry("event_msg", { type: "task_started", turn_id: turnId }),
     entry("response_item", {
       id: responseItemId,
@@ -2175,6 +2175,12 @@ test("exact adjacent rollout completion binds two sequential user projections on
         content_item_kinds: ["user.text"],
       },
     }),
+    ...(interleaved ? [entry("event_msg", {
+      type: "item_completed",
+      thread_id: threadId,
+      turn_id: turnId,
+      item: { type: "CommandExecution", id: "exec-in-flight", status: "completed" },
+    })] : []),
     entry("event_msg", {
       type: "item_completed",
       thread_id: threadId,
@@ -2204,7 +2210,7 @@ test("exact adjacent rollout completion binds two sequential user projections on
       id: "production-rollout-generation",
       originator: "codex_vscode",
     });
-    const firstUser = userEntries(turns[0]);
+    const firstUser = userEntries(turns[0], true);
     await writeFile(rollout, `${[session, firstUser[0], firstUser[1]].join("\n")}\n`, "utf8");
 
     const beforeCompletion = await readCodexRolloutActivity(rollout, {
@@ -2214,18 +2220,24 @@ test("exact adjacent rollout completion binds two sequential user projections on
     assert.equal(provisional.clientUserMessageId, undefined);
     assert.ok(provisional.sourceOccurrenceId);
 
-    await appendFile(rollout, `${[firstUser[2], ...finalEntries(turns[0])].join("\n")}\n`, "utf8");
-    const firstCompleted = await readCodexRolloutActivity(rollout, {
+    await appendFile(rollout, `${firstUser[2]}\n`, "utf8");
+    const toolCompleted = await readCodexRolloutActivity(rollout, {
       freshnessMs: Number.POSITIVE_INFINITY,
     });
-    assert.deepEqual(firstCompleted.userMessages[turns[0].turnId], [{
+    assert.deepEqual(toolCompleted.userMessages[turns[0].turnId], [provisional]);
+    await appendFile(rollout, `${firstUser[3]}\n`, "utf8");
+    const firstBound = await readCodexRolloutActivity(rollout, {
+      freshnessMs: Number.POSITIVE_INFINITY,
+    });
+    assert.ok(firstBound.activeTurnIds.includes(turns[0].turnId));
+    assert.deepEqual(firstBound.userMessages[turns[0].turnId], [{
       itemId: turns[0].clientUserMessageId,
       clientUserMessageId: turns[0].clientUserMessageId,
       sourceOccurrenceId: provisional.sourceOccurrenceId,
       role: "user",
       text: "Одинаковый ввод",
     }]);
-    assert.equal(firstCompleted.finalMessages[turns[0].turnId], turns[0].answer);
+    await appendFile(rollout, `${finalEntries(turns[0]).join("\n")}\n`, "utf8");
 
     await appendFile(rollout, `${[
       ...userEntries(turns[1]),
@@ -2249,6 +2261,58 @@ test("exact adjacent rollout completion binds two sequential user projections on
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("interleaved rollout binding preserves independent and ambiguous equal inputs", () => {
+  const turn = "exchange-turn";
+  const thread = "exchange-thread";
+  const text = "Identical clarification";
+  const record = (ordinal, type, payload) => ({ ordinal, type, payload });
+  const raw = (ordinal, id, fields = {}) => record(ordinal, "response_item", {
+    type: "message", role: "user", id,
+    internal_chat_message_metadata_passthrough: { turn_id: turn },
+    content: [{ type: "input_text", text }], ...fields,
+  });
+  const tool = (ordinal, turnId = turn, threadId = thread) => record(ordinal, "event_msg", {
+    type: "item_completed", turn_id: turnId, thread_id: threadId,
+    item: { type: "CommandExecution", id: "command-" + ordinal },
+  });
+  const done = (ordinal, id) => record(ordinal, "event_msg", {
+    type: "item_completed", turn_id: turn, thread_id: thread,
+    item: { type: "UserMessage", client_id: id, content: [{ type: "text", text }] },
+  });
+  const read = records => parseCodexRolloutActivity(records.map(entry => JSON.stringify(entry)).join("\n"), {
+    sourceObservationGeneration: "exchange-source",
+  }).userMessages[turn];
+  const users = read([raw(1, "raw-a"), tool(2), done(3, "id-a"), raw(4, "raw-b"), tool(5), done(6, "id-b")]);
+  assert.deepEqual(users.map(user => user.clientUserMessageId), ["id-a", "id-b"]);
+  assert.notEqual(users[0].sourceOccurrenceId, users[1].sourceOccurrenceId);
+
+  for (const [label, middle, finalOrdinal = middle.length + 2] of [
+    ["unknown item type", [record(2, "event_msg", {
+      ...tool(2).payload, item: { id: "unfamiliar", type: "UnrecognizedItem" },
+    })]],
+    ["unidentified command", [record(2, "event_msg", {
+      ...tool(2).payload, item: { type: "CommandExecution" },
+    })]],
+    ["missing ordinal", [tool(3)], 4],
+    ["null ordinal", [tool(null)]],
+    ["foreign turn", [tool(2, "other-turn")]],
+    ["foreign thread", [tool(2, turn, "other-thread")]],
+    ["another raw user", [raw(2, "raw-b")]],
+    ["another raw user after a tool", [tool(2), raw(3, "raw-b"), tool(4)]],
+  ]) {
+    const users = read([raw(1, "raw-a"), ...middle, done(finalOrdinal, "id-a")]);
+    assert.equal(users[0].itemId, "raw-a", label);
+    assert.equal(users[0].clientUserMessageId, undefined, label);
+    assert.equal(users.at(-1).clientUserMessageId, "id-a", label);
+    assert.equal(users.length, middle.some(entry => entry.type === "response_item") ? 3 : 2, label);
+  }
+  const conflicting = read([raw(1, "raw-a", { client_id: "different-id" }), tool(2), done(3, "id-a")]);
+  assert.deepEqual(conflicting.map(user => user.itemId), ["raw-a", "id-a"]);
+  const repeated = read([raw(1, "raw-a"), done(2, "id-a"), raw(3, "raw-b"), tool(4), done(5, "id-a")]);
+  assert.deepEqual(repeated.map(user => user.itemId), ["id-a", "raw-b"]);
+  assert.equal(repeated[0].sourceOccurrenceId, users[0].sourceOccurrenceId);
 });
 
 test("non-adjacent exact completion cannot consume a provider-owned occurrence", () => {

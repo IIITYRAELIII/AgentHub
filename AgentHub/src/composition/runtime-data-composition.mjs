@@ -10,6 +10,8 @@ import { TaskDiffStore } from "../infrastructure/persistence/task-diff-store.mjs
 import { LocalTaskSyncStore } from "../infrastructure/persistence/task-sync-store.mjs";
 import { StreamMessagePinStore } from "../infrastructure/persistence/stream-message-pin-store.mjs";
 import { DeferredComposerTransferRegistry } from "../application/deferred-composer-transfer-registry.mjs";
+import { readCodexRolloutActivity } from "../providers/codex/codex-rollout-activity.mjs";
+import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 
 export async function createRuntimeDataComposition({
   config,
@@ -34,6 +36,17 @@ export async function createRuntimeDataComposition({
     filePath: taskSyncFile,
     databaseFile: path.join(config.dataDir, "journal.sqlite"),
     writeHistoryInWorker: true,
+    readCodexRolloutUsers: async ({ threadId, turnId, startedAt }) => {
+      const file = await findCodexRolloutPath(threadId, startedAt);
+      if (!file) return null;
+      const rollout = await readCodexRolloutActivity(file, {
+        exactTerminalTurnId: turnId,
+        freshnessMs: Infinity,
+        includeHistoricalImages: false,
+        readCaller: "historyTerminalUserRecovery",
+      });
+      return rollout.terminalStatusesByTurnId?.[turnId] ? rollout.userMessages?.[turnId] : null;
+    },
     canonicalizeProjectRoot: (projectRoot) => findProject(projectRoot)?.path ?? projectRoot,
     canonicalizeValue: (value) => canonicalizeProjectRoots(value, projects),
   });
