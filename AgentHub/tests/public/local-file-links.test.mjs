@@ -229,6 +229,8 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         `[single-source](vscode://file/${encodeURI(script.replaceAll("\\", "/")).replaceAll("#", "%23")}:5975)`,
         "[range-source](<Исходник #1.js:5975-5980>)",
         "[column-source](<Исходник #1.js:5975:10>)",
+        "[range-ending-blank](<Исходник #1.js:5976-5977>)",
+        "[after-blank](<Исходник #1.js:5978>)",
         "[markdown-source](markup.md:1-3)",
         "[html-source](page.html:3-4)",
         `[uri-gif](${pathToFileURL(gifFile).href}?download=1#image)`,
@@ -344,13 +346,16 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       await documentLink(label).click();
       await highlight.waitFor();
       assert.equal(await highlight.textContent(), expected);
-      assert.equal(await highlight.evaluate((node) => {
+      const geometry = await highlight.evaluate(node => {
         const container = node.closest("[data-attachment-viewer-document]");
         const hit = node.getBoundingClientRect();
         const view = container.getBoundingClientRect();
-        return hit.top >= view.top && hit.top < view.bottom
-          && getComputedStyle(node).backgroundColor !== "rgba(0, 0, 0, 0)";
-      }), true);
+        const band = getComputedStyle(node.parentElement, "::before");
+        return { top: hit.top, viewTop: view.top, viewBottom: view.bottom, background: band.backgroundColor,
+          bandHeight: parseFloat(band.blockSize) };
+      });
+      assert.ok(geometry.top >= geometry.viewTop && geometry.top < geometry.viewBottom
+        && geometry.background !== "rgba(0, 0, 0, 0)" && geometry.bandHeight > 0, JSON.stringify(geometry));
       if (shouldScroll) assert.ok(await preview.evaluate(node => node.scrollTop > 1000));
     }
     await openSource("single-source", sourceLines[5974], true);
@@ -364,6 +369,30 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.deepEqual(await readFile(await rangeFile.path()), Buffer.from(source));
     await closeDocument();
     await openSource("column-source", sourceLines[5974], true);
+    await closeDocument();
+    async function selectedSource() {
+      return preview.locator("pre").evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const text = selection.toString();
+        selection.removeAllRanges();
+        return text;
+      });
+    }
+    await openSource("range-ending-blank", sourceLines.slice(5975, 5977).join("\n"), true);
+    const lineHeights = await highlight.evaluate(node => {
+      const source = node.parentElement;
+      return { range: parseFloat(getComputedStyle(source, "::before").blockSize),
+        one: parseFloat(getComputedStyle(source).lineHeight) };
+    });
+    assert.ok(Math.abs(lineHeights.range - lineHeights.one * 2) < 0.1, JSON.stringify(lineHeights));
+    assert.ok(await selectedSource() === sourceLines.join("\n"), "selection retains the trailing blank highlighted line");
+    await closeDocument();
+    await openSource("after-blank", sourceLines[5977], true);
+    assert.ok(await selectedSource() === sourceLines.join("\n"), "selection retains the blank line before the highlight");
     await closeDocument();
     await openSource("markdown-source", markdown.split("\n").slice(0, 3).join("\n"));
     assert.equal(await preview.locator("h1").count(), 0);

@@ -249,23 +249,23 @@
       start = next + 1;
     }
     let end = source.indexOf("\n", start);
-    for (let line = location.line; end !== -1 && line < (location.endLine ?? location.line); line += 1) {
+    let lastLine = location.line;
+    while (end !== -1 && lastLine < (location.endLine ?? location.line)) {
       end = source.indexOf("\n", end + 1);
+      lastLine += 1;
     }
 
+    const firstLineOffset = location.line - 1;
     node.className = "attachment-viewer-source";
-    const append = (tag, value) => {
-      const part = document.createElement(tag);
-      part.textContent = value;
-      node.append(part);
-      return part;
-    };
-    // Two surrounding text blocks keep the whole file selectable without
-    // building a DOM node for every line of a long source file.
-    if (start > 0) append("span", source.slice(0, start - 1));
-    const highlight = append("mark", end === -1 ? source.slice(start) : source.slice(start, end));
-    if (end !== -1) append("span", source.slice(end + 1));
-    return { node, highlight };
+    node.style.setProperty("--source-line-offset", firstLineOffset);
+    node.style.setProperty("--source-line-count", lastLine - firstLineOffset);
+    const highlight = document.createElement("mark");
+    const stop = end === -1 ? source.length : end;
+    highlight.textContent = source.slice(start, stop);
+    // Keep every real newline in the same inline text flow, including at the
+    // highlight boundaries, so the source remains selectable verbatim.
+    node.append(source.slice(0, start), highlight, source.slice(stop));
+    return { node, firstLineOffset };
   }
 
   async function content(blob, format, location) {

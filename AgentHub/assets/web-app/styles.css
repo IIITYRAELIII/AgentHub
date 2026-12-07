@@ -9543,22 +9543,36 @@ button.attachment-preparing-label {
 }
 
 .attachment-viewer-source {
+  line-height: 20px;
   margin: 0;
   min-width: 100%;
-  width: max-content;
+  padding-inline: 0.4rem;
+  position: relative;
   white-space: pre;
+  width: max-content;
 }
 
-.attachment-viewer-source > :is(span, mark) {
-  display: block;
-  min-height: 1lh;
-  padding-inline: 0.4rem;
+.attachment-viewer-source::before {
+  background: var(--accent-soft);
+  block-size: calc(var(--source-line-count) * 1lh);
+  box-shadow: inset 3px 0 var(--accent);
+  content: "";
+  inset-block-start: calc(var(--source-line-offset) * 1lh);
+  inset-inline: 0;
+  pointer-events: none;
+  position: absolute;
+}
+
+/* The final newline can address a blank line. The generated marker keeps
+   that row visible without adding a character to copied source. */
+.attachment-viewer-source::after {
+  content: "\200b";
 }
 
 .attachment-viewer-source > mark {
-  background: var(--accent-soft);
-  box-shadow: inset 3px 0 var(--accent);
+  background: transparent;
   color: inherit;
+  position: relative;
 }
 
 .attachment-viewer-document.is-pdf {

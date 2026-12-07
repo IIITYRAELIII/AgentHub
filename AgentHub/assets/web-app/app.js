@@ -6988,8 +6988,12 @@ function showAttachmentViewerDocument({ content, generation, index = 0 }) {
   if (settled && !attachmentViewerDocument.hidden) {
     attachmentViewerDocument.scrollTop = 0;
     attachmentViewerDocument.scrollLeft = 0;
-    if (content.highlight) {
-      const top = content.highlight.getBoundingClientRect().top - attachmentViewerDocument.getBoundingClientRect().top;
+    if (content.firstLineOffset !== undefined) {
+      const source = content.node;
+      const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
+      const top = source.getBoundingClientRect().top
+        - attachmentViewerDocument.getBoundingClientRect().top
+        + lineHeight * content.firstLineOffset;
       attachmentViewerDocument.scrollTop = Math.max(0, top - attachmentViewerDocument.clientHeight / 3);
     }
   }
