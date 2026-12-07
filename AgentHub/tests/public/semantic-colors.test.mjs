@@ -15,6 +15,46 @@ const statuses = {
   done: 'rgb(46, 164, 79)',
 };
 
+function luminance([red, green, blue]) {
+  const linear = [red, green, blue].map(channel => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+async function checkSkyBadges(badges, width) {
+  const samples = await badges.evaluateAll(nodes => {
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    function rgba(cssColor) {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = cssColor;
+      ctx.fillRect(0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    }
+    return Object.fromEntries(nodes.map(node => {
+      const style = getComputedStyle(node);
+      return [node.dataset.workflowStatus, {
+        ink: rgba(style.color), fill: rgba(style.backgroundColor), rim: rgba(style.borderTopColor),
+      }];
+    }));
+  });
+  assert.deepEqual(Object.keys(samples).sort(), Object.keys(statuses).sort());
+  for (const [status, { ink, fill, rim }] of Object.entries(samples)) {
+    const label = 'Nexus Sky / ' + status + ' at ' + width;
+    const expected = statuses[status].match(/\d+/gu).map(Number);
+    // The translucent rim carries the canonical status hue. Canvas round-trips
+    // through premultiplied alpha, which can shift an RGB channel by one.
+    assert.ok(rim[3] > 0 && expected.every((value, i) => Math.abs(rim[i] - value) <= 1), label + ' rim: ' + rim);
+    assert.equal(ink[3], 255, label + ' text opacity');
+    assert.equal(fill[3], 255, label + ' badge opacity');
+    const low = Math.min(luminance(ink), luminance(fill));
+    const high = Math.max(luminance(ink), luminance(fill));
+    const contrast = (high + 0.05) / (low + 0.05);
+    assert.ok(contrast >= 4.5, label + ' contrast: ' + contrast);
+  }
+}
+
 test('Task status badges and provider dots retain their colors across every theme', { timeout: 60_000 }, async () => {
   const browser = await launchBrowser();
   try {
@@ -67,9 +107,14 @@ test('Task status badges and provider dots retain their colors across every them
           for (const asset of assets) document.documentElement.style.setProperty(
             '--' + id + '-' + asset.id + '-asset', 'url("/themes/' + id + '/' + asset.file + '")');
         }, theme);
-        const colors = await page.locator('[data-task-board] .board-task-status').evaluateAll(nodes =>
-          Object.fromEntries(nodes.map(node => [node.dataset.workflowStatus, getComputedStyle(node).color])));
-        assert.deepEqual(colors, statuses, theme.id + ' at ' + width);
+        const badges = page.locator('[data-task-board] .board-task-status');
+        if (theme.id === 'nexus-sky') {
+          await checkSkyBadges(badges, width);
+        } else {
+          const colors = await badges.evaluateAll(nodes =>
+            Object.fromEntries(nodes.map(node => [node.dataset.workflowStatus, getComputedStyle(node).color])));
+          assert.deepEqual(colors, statuses, theme.id + ' at ' + width);
+        }
         for (const [provider, color] of [['codex', 'rgb(108, 178, 255)'], ['claude', 'rgb(224, 138, 99)']]) {
           const dots = page.locator('.stream-tab .provider-dot[data-provider="' + provider + '"]');
           assert.ok(await dots.count(), provider + ' dot is rendered');
