@@ -67,7 +67,13 @@ test("chat headers have equal heights and center stream tabs in every theme", as
           const buttons = [...right.querySelectorAll("button")];
           const [first, second] = buttons.map(button => button.getBoundingClientRect());
           const stacked = right.parentElement.hasAttribute("data-activity-headings-stacked");
+          const labelStarts = buttons.map(button => {
+            const range = document.createRange();
+            range.selectNodeContents(button.querySelector("span"));
+            return range.getBoundingClientRect().left;
+          });
           return (visibleColumns !== 0 || stacked) && (!stacked || first.bottom <= second.top)
+            && (!stacked || Math.abs(labelStarts[0] - labelStarts[1]) <= 1)
             && [right, document.querySelector(".stream-tabs"), document.querySelector(".task-rail-head")]
               .every(node => node.getBoundingClientRect().height === height)
             && buttons.every(button => {
@@ -106,7 +112,7 @@ test("Gothic centers stream tabs when the activity headings stack", async () => 
           below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
         };
       });
-      assert.ok(above > 0 && Math.abs(above - below) <= 1, `${width}px: ${above}px above, ${below}px below`);
+      assert.ok(above >= 9 && Math.abs(above - below) <= 1, `${width}px: ${above}px above, ${below}px below`);
     }
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
