@@ -284,6 +284,7 @@ for (const target of ["after", "subject"]) {
         await page.waitForFunction(() => window.__lifecycleHeld.length === 1);
         await modal.locator("[data-task-card-close]").click();
         await openCard(page, target);
+        await modal.getByRole("button", { name: "Изменить" }).click();
         await editor.fill("Unsaved title for the new opening");
 
         const refusal = "Archive refused by server";

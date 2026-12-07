@@ -596,6 +596,118 @@ test("Task card opens exact journal links and fences on-demand Git previews", { 
   }
 });
 
+test("Task details keep a compact scrollable description and expand it within the card", { timeout: 30_000 }, async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 600 }]) {
+      const page = await browser.newPage({ viewport });
+      page.setDefaultTimeout(5_000);
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await openFixture(page);
+      const full = task("1", {
+        streamId: "stream", workflowStatus: "testing",
+        description: Array.from({ length: 100 }, (_, index) => `Paragraph ${index + 1}: full description.`).join("\n"),
+      });
+      const short = { ...full, id: "2", title: "Short task", description: "Short description.", streamId: null };
+      await page.evaluate(({ full, short, workspaces }) => {
+        document.documentElement.dataset.view = "dashboard";
+        window.AgentHubTaskBoard.setSnapshot({ tasks: [full, short], workspaces });
+        window.AgentHub.openStream = (workspaceId, streamId) => { window.__executorLink = [workspaceId, streamId]; };
+      }, { full, short, workspaces });
+      await page.locator('[data-task-board-columns] [data-board-task-id="1"]').click();
+      const card = page.locator("[data-task-card-modal]");
+      const title = card.locator("[data-task-preview-title]");
+      const executor = card.getByRole("button", { name: /Nova/u });
+      const status = card.getByRole("button", { name: "Статус задачи", exact: true });
+      const text = card.getByRole("region", { name: "Описание" });
+      const toggle = card.locator("[data-task-card-description-toggle]");
+      const editor = card.locator("[data-task-card-description]");
+      const measure = () => text.evaluate(element => {
+        const content = element.closest("[data-task-card-modal]");
+        const button = element.nextElementSibling;
+        const block = element.parentElement;
+        const region = element.getBoundingClientRect();
+        const control = button.getBoundingClientRect();
+        return {
+          height: region.height, scrollHeight: element.scrollHeight, scrollTop: element.scrollTop,
+          contentScrollTop: content.scrollTop, buttonTop: control.top, textBottom: region.bottom,
+          bottomRoom: content.getBoundingClientRect().bottom - control.bottom,
+          rightRoom: block.getBoundingClientRect().right - control.right,
+        };
+      });
+      await page.waitForFunction(() => document.querySelector("[data-task-card-modal]").open);
+      assert.equal(await editor.isVisible(), false);
+      const [titleBox, executorBox, statusBox] = await Promise.all([title.boundingBox(), executor.boundingBox(), status.boundingBox()]);
+      assert.ok(titleBox.y + titleBox.height <= executorBox.y && titleBox.y + titleBox.height <= statusBox.y);
+      assert.ok(executorBox.x + executorBox.width < statusBox.x);
+      assert.ok(Math.abs(executorBox.y - statusBox.y) < 14);
+      assert.equal(await text.textContent(), full.description);
+      const compact = await measure();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.ok(compact.height <= 128 && compact.scrollHeight > compact.height);
+      assert.ok(compact.buttonTop >= compact.textBottom && compact.bottomRoom >= -1 && compact.rightRoom < 15);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+        await card.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", `-${viewport.width}-compact.png`) });
+      }
+      await text.press("PageDown");
+      await page.waitForFunction(() => document.querySelector("[data-task-preview-description]").scrollTop > 0);
+      const scrolled = await measure();
+      assert.equal(scrolled.buttonTop, compact.buttonTop);
+      assert.equal(scrolled.contentScrollTop, compact.contentScrollTop);
+
+      await toggle.click();
+      await page.waitForFunction(height => document.querySelector("[data-task-preview-description]").clientHeight > height + 40, compact.height);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const expanded = await measure();
+      assert.equal(await toggle.textContent(), "Свернуть");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      assert.ok(expanded.bottomRoom >= -1 && expanded.bottomRoom < 32, JSON.stringify(expanded));
+      assert.ok(expanded.scrollHeight > expanded.height && expanded.buttonTop > scrolled.buttonTop);
+      t.diagnostic(`${viewport.width}×${viewport.height}: description ${compact.height}px → ${expanded.height}px; button ${expanded.bottomRoom.toFixed(1)}px from dialog bottom`);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT) {
+        await card.screenshot({ path: process.env.AGENT_HUB_QA_SCREENSHOT.replace(".png", `-${viewport.width}-expanded.png`) });
+      }
+      await status.click();
+      await page.getByRole("listbox", { name: "Статус задачи" }).getByRole("option", { name: "In progress" }).click();
+      assert.deepEqual(await page.evaluate(() => window.__boardActions.at(-1)), { id: "1", type: "status", status: "in_progress" });
+      await page.evaluate(({ full, short, workspaces }) => {
+        window.AgentHubTaskBoard.setSnapshot({
+          tasks: [{ ...full, revision: 2, workflowStatus: "in_progress" }, short], workspaces,
+        });
+        window.AgentHubTaskBoard.finishAction({ id: "1", type: "status", succeeded: true });
+      }, { full, short, workspaces });
+      assert.equal((await status.textContent()).trim(), "In progress");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+
+      await toggle.click();
+      await page.waitForFunction(height => document.querySelector("[data-task-preview-description]").clientHeight <= height, compact.height);
+      assert.equal(await toggle.textContent(), "Раскрыть");
+      await card.getByRole("button", { name: "Изменить" }).click();
+      assert.equal(await editor.inputValue(), full.description);
+      assert.equal(await toggle.isVisible(), false);
+      await editor.fill(full.description + "\nSaved tail.");
+      await card.getByRole("button", { name: "Сохранить изменения" }).click();
+      const update = await page.evaluate(() => window.__boardActions.at(-1));
+      assert.equal(update.type, "update");
+      assert.equal(update.description, full.description + "\nSaved tail.");
+      await page.evaluate(() => window.AgentHubTaskBoard.finishAction({ id: "1", type: "update", succeeded: true }));
+      await page.locator('[data-task-board-columns] [data-board-task-id="1"]').click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      await executor.click();
+      assert.deepEqual(await page.evaluate(() => window.__executorLink), ["one", "stream"]);
+      assert.equal(await card.isVisible(), false);
+      await page.locator('[data-task-board-columns] [data-board-task-id="2"]').click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await card.getByRole("button", { name: "Не назначен" }).isDisabled(), true);
+      assert.equal(await text.textContent(), "Short description.");
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
 test("deferred Task presentation cannot overwrite its description before an exact addressed read", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
@@ -1183,7 +1295,7 @@ test("Dashboard groups existing folders, selects their Workspaces and opens the 
     assert.equal(await dialog.evaluate((el) => el.matches(":modal")), false);
     await first.dblclick();
     assert.equal(await dialog.evaluate((el) => el.matches(":modal")), true);
-    assert.equal(await page.locator("[data-task-card-title]").isVisible(), true);
+    assert.equal(await dialog.locator("[data-task-preview-title]").isVisible(), true);
     const backdrop = page.locator('.task-card-backdrop');
     assert.equal(await backdrop.isVisible(), true, 'right panel remains visible beneath the modal');
     assert.equal(await backdrop.getAttribute('inert'), '');
@@ -1199,6 +1311,7 @@ test("Dashboard groups existing folders, selects their Workspaces and opens the 
     assert.equal(await dialog.isVisible(), false);
     await rows.locator('[data-board-task-id="2"]').dblclick();
     assert.equal(await dialog.evaluate((el) => el.matches(':modal')), true, 'double click from a later column with the panel closed');
+    await dialog.getByRole("button", { name: "Изменить" }).click();
     assert.equal(await page.locator('[data-task-card-title]').inputValue(), 'Задача 2');
     await page.locator('[data-task-card-title]').fill('Черновик в модальной карточке');
     await page.locator('[data-task-card-close]').click();

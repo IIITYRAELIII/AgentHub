@@ -4390,10 +4390,6 @@ html[data-view="dashboard"] .task-board-columns .board-task-attachments {
   grid-column: 1 / -1;
 }
 
-.task-card-preview {
-  display: none;
-}
-
 /* Status board: shared column headings and Workspace swimlanes. */
 .is-status-view { --task-rail-width: 15rem; column-gap: 0.6rem; }
 .is-status-view .task-board-status-columns { gap: 0.6rem; }
@@ -4519,39 +4515,6 @@ html[data-view="dashboard"] .task-board-view.is-workspace-view .board-task-works
 }
 
 @media (min-width: 960px) {
-  html[data-view="dashboard"] .task-board-view > .task-card-modal:not(.is-editing) .task-card-editor {
-    display: none;
-  }
-  html[data-view="dashboard"] .task-board-view > .task-card-modal:not(.is-editing) .task-card-preview {
-    display: grid;
-    gap: 1rem;
-  }
-  .task-card-preview-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-  }
-  .task-card-preview-meta strong {
-    font: 0.75rem var(--font-mono);
-  }
-  .task-card-preview h3 {
-    margin: 0;
-    font-size: 1rem;
-    line-height: 1.45;
-  }
-  .task-card-preview-description {
-    border-top: 1px solid var(--line);
-    padding-top: 1rem;
-    font-size: 0.8rem;
-  }
-  .task-card-preview-description p {
-    color: var(--text-muted);
-    line-height: 1.6;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    margin-top: 0.5rem;
-  }
   html[data-view="dashboard"] .task-board-view > .task-card-modal .task-card-checklist,
   html[data-view="dashboard"] .task-board-view > .task-card-modal .task-card-release-details {
     border: 0;
@@ -5178,7 +5141,7 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   min-height: 2.15rem;
 }
 
-.task-card-editor label {
+.task-card-edit-field {
   color: var(--text-muted);
   display: grid;
   font-size: var(--card-label-size);
