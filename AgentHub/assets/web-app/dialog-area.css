@@ -47,10 +47,22 @@ html[data-view="chat"][data-surface][data-theme] {
   --dialog-header-height: max(var(--dialog-tabs-full-height), 5.5rem);
 }
 
-&:not([data-surface="mobile"]) .activity-rail-head {
+&:not([data-surface="mobile"]) :is(.task-rail > .task-rail-head, .activity-rail-head) {
   align-content: center;
+  background: var(--dialog-header-fill, var(--dialog-chrome));
+  border-bottom: 1px solid var(--dialog-hairline);
+  flex-shrink: 0;
   height: var(--dialog-header-height);
   padding-block: 0;
+}
+
+&:not([data-surface="mobile"]) .task-rail > .task-rail-head {
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+}
+
+&:not([data-surface="mobile"]) .task-rail > .task-search {
+  margin-block-start: 6px;
 }
 
 .chat,
@@ -65,7 +77,7 @@ html[data-view="chat"][data-surface][data-theme] {
 /* Полоса потоков. */
 .stream-tabs {
   align-items: stretch;
-  background: var(--dialog-chrome) !important;
+  background: var(--dialog-header-fill, var(--dialog-chrome)) !important;
   border: 0 !important;
   border-bottom: 1px solid var(--dialog-hairline) !important;
   border-radius: 0 !important;

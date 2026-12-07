@@ -1028,7 +1028,7 @@ html[data-theme="gothic"] body::before {
     padding-right: var(--gothic-rail-content-inset) !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head {
+  html[data-theme="gothic"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-head {
     padding-top: var(--gothic-rail-content-inset) !important;
   }
 

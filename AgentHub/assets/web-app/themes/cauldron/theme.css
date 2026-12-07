@@ -46,6 +46,7 @@ html[data-theme="cauldron"] {
   --star-opacity: 0;
   --dialog-canvas: #090c0e;
   --dialog-chrome: #101416;
+  --dialog-header-fill: var(--cauldron-header-metal);
   --dialog-raised: #101416;
   --dialog-stream-tabs-inset-top: 10px;
   --dialog-stream-tabs-inset-inline: 12px;
@@ -253,8 +254,6 @@ html[data-theme="cauldron"] .stream-tabs::after {
   border: 8px solid transparent;
   border-bottom: 0;
   border-image: var(--shell-stream-tabs-border-image);
-  background: var(--cauldron-header-metal);
-  background-clip: padding-box;
   pointer-events: none;
   z-index: -1;
 }

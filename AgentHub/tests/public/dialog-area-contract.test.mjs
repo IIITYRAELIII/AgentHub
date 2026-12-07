@@ -23,26 +23,51 @@ test("chat headers have equal heights and center stream tabs in every theme", as
     await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
     for (const { id } of themeRegistry.themes) {
       await themeSelect.selectOption(id, { force: true });
+      await page.reload();
       await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
-      const { tabs, rail, offset, above, below } = await page.evaluate(async () => {
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await page.locator(".stream-tabs .stream-tab[data-current]").waitFor({ state: "visible" });
+      await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
+      const { headers, searchGap, controlsReachable, above, below } = await page.evaluate(() => {
         const strip = document.querySelector(".stream-tabs");
         const bounds = strip.getBoundingClientRect();
         const card = strip.querySelector(".stream-tab[data-current]").getBoundingClientRect();
         const style = getComputedStyle(strip);
-        const heading = document.querySelector(".activity-rail-head").getBoundingClientRect();
+        const workspace = document.querySelector(".task-rail > .task-rail-head");
+        const search = document.querySelector(".task-rail > .task-search");
+        const headers = [strip, workspace, document.querySelector(".activity-rail-head")].map(node => {
+          const { top, height } = node.getBoundingClientRect();
+          const { backgroundColor, backgroundImage } = getComputedStyle(node);
+          return { top, height, backgroundColor, backgroundImage };
+        });
         return {
-          tabs: bounds.height,
-          rail: heading.height,
-          offset: heading.top - bounds.top,
+          headers,
+          searchGap: search.getBoundingClientRect().top - workspace.getBoundingClientRect().bottom,
+          controlsReachable: [...workspace.querySelectorAll("button"), search.querySelector("input")].every(control => {
+            const rect = control.getBoundingClientRect();
+            return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }),
           above: card.top - bounds.top - parseFloat(style.borderTopWidth),
           below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
         };
       });
-      assert.equal(rail, tabs, id);
-      assert.equal(offset, 0, id);
+      assert.deepEqual(headers[1], headers[0], id + " Workspaces header");
+      assert.deepEqual(headers[2], headers[0], id + " activity header");
+      assert.equal(searchGap, 6, id + " Workspace search gap");
+      assert.ok(controlsReachable, id + " Workspace buttons and search must receive clicks");
       assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
     }
+    await page.locator("[data-activity-task-toggle]").click();
+    await page.locator("[data-activity-rail-toggle]").click();
+    await page.waitForFunction(() => {
+      const rail = document.querySelector(".activity-rail[data-activity-headings-stacked]");
+      if (!rail) return false;
+      const header = rail.querySelector(".activity-rail-head").getBoundingClientRect();
+      const tasks = rail.querySelector("[data-activity-task-toggle]").getBoundingClientRect();
+      const streams = rail.querySelector("[data-activity-rail-toggle]").getBoundingClientRect();
+      return header.top <= tasks.top && tasks.bottom <= streams.top && streams.bottom <= header.bottom
+        && [".stream-tabs", ".task-rail > .task-rail-head"].every(selector =>
+          document.querySelector(selector).getBoundingClientRect().height === header.height);
+    });
   } finally { await browser.close(); }
 });
 
