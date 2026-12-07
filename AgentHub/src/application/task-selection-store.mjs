@@ -1,4 +1,6 @@
-const PROVIDERS = new Set(["codex", "claude"]);
+import { AGENT_PROVIDER_IDS } from "../domain/workspace-stream-identity.mjs";
+
+const PROVIDERS = new Set(AGENT_PROVIDER_IDS);
 
 function provider(value) {
   const normalized = String(value ?? "").trim().toLowerCase();
@@ -25,10 +27,7 @@ export class TaskSelectionStore {
     this.#activeProvider = provider(activeProvider);
     this.#activeProjectRoot = String(activeProjectRoot ?? "").trim();
     this.#streamId = optionalText(streamId);
-    this.#threadIdsByProvider = {
-      codex: optionalText(threadIds.codex),
-      claude: optionalText(threadIds.claude),
-    };
+    this.#threadIdsByProvider = Object.fromEntries(AGENT_PROVIDER_IDS.map(id => [id, optionalText(threadIds[id])]));
     this.#threadId = optionalText(threadId) ?? this.#threadIdsByProvider[this.#activeProvider];
     this.#threadIdsByProvider[this.#activeProvider] = this.#threadId;
     this.#activeThreadTitle = String(activeThreadTitle ?? "").trim();
@@ -42,13 +41,14 @@ export class TaskSelectionStore {
   get activeThreadTitle() { return this.#activeThreadTitle; }
 
   snapshot() {
+    const { opencode, ...threadIds } = this.#threadIdsByProvider;
     return {
       activeProvider: this.#activeProvider,
       activeProjectRoot: this.#activeProjectRoot,
       streamId: this.#streamId,
       threadId: this.#threadId,
       activeThreadTitle: this.#activeThreadTitle,
-      threadIds: { ...this.#threadIdsByProvider },
+      threadIds: opencode ? { ...threadIds, opencode } : threadIds,
       revision: this.#revision,
     };
   }
@@ -72,8 +72,7 @@ export class TaskSelectionStore {
       || previous.streamId !== current.streamId
       || previous.threadId !== current.threadId
       || previous.activeThreadTitle !== current.activeThreadTitle
-      || previous.threadIds.codex !== current.threadIds.codex
-      || previous.threadIds.claude !== current.threadIds.claude;
+      || AGENT_PROVIDER_IDS.some(id => previous.threadIds[id] !== current.threadIds[id]);
     if (!changed) return false;
     this.#revision += 1;
     const next = this.snapshot();
@@ -88,8 +87,7 @@ export class TaskSelectionStore {
     this.#activeProvider = selectedProvider;
     this.#activeProjectRoot = String(snapshot?.activeProjectRoot ?? "").trim();
     this.#streamId = optionalText(snapshot?.streamId);
-    this.#threadIdsByProvider.codex = optionalText(threadIds.codex);
-    this.#threadIdsByProvider.claude = optionalText(threadIds.claude);
+    for (const id of AGENT_PROVIDER_IDS) this.#threadIdsByProvider[id] = optionalText(threadIds[id]);
     this.#threadId = optionalText(snapshot?.threadId) ?? this.#threadIdsByProvider[selectedProvider];
     this.#threadIdsByProvider[selectedProvider] = this.#threadId;
     this.#activeThreadTitle = String(snapshot?.activeThreadTitle ?? "").trim();
@@ -147,8 +145,7 @@ export class TaskSelectionStore {
     this.#activeProjectRoot = String(projectRoot ?? "").trim();
     if (clearThreads) {
       this.#streamId = null;
-      this.#threadIdsByProvider.codex = null;
-      this.#threadIdsByProvider.claude = null;
+      for (const id of AGENT_PROVIDER_IDS) this.#threadIdsByProvider[id] = null;
       this.#threadId = null;
       this.#activeThreadTitle = "";
     }

@@ -1,5 +1,8 @@
 import {
   CONTEXT_MAINTENANCE_ACTIVE_ERROR_CODE,
+  providerSteerUnsupported,
+  PROVIDER_STEER_UNSUPPORTED_ERROR_CODE,
+  PROVIDER_STEER_UNSUPPORTED_MESSAGE,
   RUNTIME_RESTART_PENDING_ERROR_CODE,
   streamMessageDelivery as streamMessage,
 } from "../domain/deferred-input.mjs";
@@ -110,7 +113,16 @@ const DEFERRED_ERROR_MESSAGES = Object.freeze({
   ERR_CODEX_TURN_START_UNCONFIRMED: "Codex не подтвердил запуск; автоматический повтор не выполнялся.",
   ERR_DEFERRED_INPUT_PROCESSING: "Не удалось обработать сохранённое сообщение.",
   ERR_DEFERRED_INPUT_START: "Не удалось запустить сохранённое сообщение.",
+  ERR_OPENCODE_ATTACHMENT_TYPE: "OpenCode принимает PDF, DOCX, ZIP с текстом UTF-8, PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml). Сообщение и вложения сохранены.",
+  ERR_OPENCODE_IMAGE_READ: "Не удалось прочитать изображение для OpenCode. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_TEXT_READ: "Не удалось прочитать файл как текст UTF-8 для OpenCode. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_DOCUMENT_READ: "OpenCode не удалось прочитать PDF, DOCX или ZIP. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_DOCUMENT_SIZE: "Текст после обработки вложения OpenCode превышает допустимый размер. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_DOCUMENT_NO_TEXT: "В документе или архиве OpenCode нет читаемого текста. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_PDF_NO_TEXT: "В PDF нет читаемого текстового слоя. Для скана выбери модель OpenCode с поддержкой PDF. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_MODEL_NO_IMAGE: "Выбранная модель OpenCode не принимает изображения. Сообщение и вложения сохранены.",
   ERR_PROVIDER_STEER_NOT_DELIVERED: "Уточнение не доставлено в исходный ход; выберите дальнейшее действие.",
+  [PROVIDER_STEER_UNSUPPORTED_ERROR_CODE]: PROVIDER_STEER_UNSUPPORTED_MESSAGE,
   ERR_PROVIDER_STEER_UNCONFIRMED: "Провайдер не подтвердил уточнение; автоматический повтор не выполнялся.",
 });
 
@@ -379,7 +391,10 @@ export class DeferredInputController {
         if (intentionallyPaused(item)) return;
         if (streamMessage(item)) {
           const run = occupancy?.run;
+          const unsupportedSteer = item.steerUnsupportedProvider
+            && item.steerUnsupportedProvider === item.deliveryTarget?.provider;
           activeSteer = Boolean(occupancy?.occupied && run?.turnId)
+            && !unsupportedSteer
             && !(item.steerRejectedRunId === run.id && item.steerRejectedTurnId === run.turnId);
           if (activeSteer) {
             item.steerTargetRunId = run.id;
@@ -761,6 +776,28 @@ export class DeferredInputController {
       });
       await this.finishSteer(item, steered);
     } catch (error) {
+      if (providerSteerUnsupported(error)) {
+        dispatchSpan?.finish({
+          outcome: "failed",
+          queueDepth: this.queuedInputs.size,
+          metadata: { errorCode: PROVIDER_STEER_UNSUPPORTED_ERROR_CODE },
+        });
+        if (streamMessage(item)) {
+          await this.queueStreamMessage(item, { unsupportedProvider: item.deliveryTarget?.provider ?? item.provider });
+        } else {
+          await this.requireSteerDecision(item, error);
+        }
+        return;
+      }
+      if (error?.deliveryOutcome === "not-sent") {
+        const detail = safeDeferredError(error);
+        dispatchSpan?.finish({
+          outcome: "failed", queueDepth: this.queuedInputs.size,
+          metadata: { errorCode: detail.code },
+        });
+        await this.requireSteerDecision(item, error);
+        return;
+      }
       dispatchSpan?.finish({
         outcome: "unknown",
         queueDepth: this.queuedInputs.size,
@@ -778,13 +815,14 @@ export class DeferredInputController {
     }
   }
 
-  async queueStreamMessage(item, { rejected = false } = {}) {
+  async queueStreamMessage(item, { rejected = false, unsupportedProvider = null } = {}) {
     const previous = Object.getOwnPropertyDescriptors(item);
     const wasPending = this.pendingInputs.has(item.id);
     if (rejected) {
       item.steerRejectedRunId = item.steerTargetRunId;
       item.steerRejectedTurnId = item.steerTargetTurnId;
     }
+    if (unsupportedProvider) item.steerUnsupportedProvider = unsupportedProvider;
     for (const key of ["dispatchingAt", "lastError", "lastErrorCode", "laneReleased",
       "waitReason", "blockedChecks", "providerReconciliationStartedAt", "providerReconciliationChecks"]) {
       delete item[key];
@@ -801,14 +839,16 @@ export class DeferredInputController {
       }
       throw error;
     }
-    await this.updateMessage(item, "Сообщение сохранено для текущего потока; доставка продолжится штатно.");
+    await this.updateMessage(item, unsupportedProvider
+      ? `${PROVIDER_STEER_UNSUPPORTED_MESSAGE} Сообщение сохранено в очереди потока.`
+      : "Сообщение сохранено для текущего потока; доставка продолжится в обычном режиме.");
     // Re-resolve once on the next ordinary wake. A rejected still-active turn
     // waits for its terminal/new-turn event instead of spinning on turn/steer.
     this.schedule(item, this.retryDelayMs);
   }
 
-  async requireSteerDecision(item) {
-    const detail = safeDeferredError({ code: "ERR_PROVIDER_STEER_NOT_DELIVERED" });
+  async requireSteerDecision(item, error = { code: "ERR_PROVIDER_STEER_NOT_DELIVERED" }) {
+    const detail = safeDeferredError(error);
     const previous = Object.getOwnPropertyDescriptors(item);
     delete item.dispatchingAt;
     delete item.waitReason;

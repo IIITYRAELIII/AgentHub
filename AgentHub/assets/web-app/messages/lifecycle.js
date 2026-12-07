@@ -990,7 +990,8 @@ function conversationMessageAuthor(message, provider = "") {
   if (author) return author;
   if (message?.role === "user") return "Вы";
   if (message?.kind === "subagent") return "Субагент (модель неизвестна)";
-  return String(provider ?? "").trim() === "claude" ? "Claude" : "Codex";
+  const identity = String(message?.provider || provider || "").trim();
+  return identity === "opencode" ? "OpenCode" : identity === "claude" ? "Claude" : "Codex";
 }
 
 function mergeLiveUserMessages(messages, {
@@ -2083,7 +2084,7 @@ function createHistoryMessageProjection({
       turnId: focusedTurn.turnId,
       itemId: `${focusedTurn.turnId}:focused:agent`,
       role: "agent",
-      author: focusedTurn.provider === "claude" ? "Claude" : "Codex",
+      author: focusedTurn.provider === "opencode" ? "OpenCode" : focusedTurn.provider === "claude" ? "Claude" : "Codex",
       text: focusedTurn.answer || focusedTurn.title || "Ход завершён",
       ...(focusedTurn.answer && focusedTurn.terminalRevision > 0 ? {
         terminalRevision: focusedTurn.terminalRevision, semanticSlot: "final", phase: "final",

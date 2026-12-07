@@ -71,6 +71,7 @@ export function createExecutionBootstrapPhase({
       queuedInputs: provider.queuedInputs,
       scheduleQueuedInput: api.scheduleQueuedInput,
       scheduleDeliveryOutboxFlush: clients.scheduleDeliveryOutboxFlush,
+      turnEndDelivery: provider.turnEndDelivery,
       scheduleCodexTerminalAudit: api.scheduleCodexTerminalAudit,
       rateLimitTelemetry: clients.rateLimitTelemetry,
       providerLogin: clients.providerLogin,
@@ -342,6 +343,16 @@ export function createExecutionBootstrapPhase({
     ports: { telegramShell: ports.telegramShell },
   });
 
+  if (provider.openCodeServer) {
+    runtime.runtimeResources.register("close", {
+      name: "OpenCode pilot server",
+      run: () => provider.openCodeServer.close(),
+    });
+    runtime.runtimeResources.register("recover", {
+      name: "OpenCode pilot server",
+      run: () => provider.openCodeServer.resume(),
+    });
+  }
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,

@@ -1,5 +1,6 @@
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
+import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
 import {
@@ -22,6 +23,7 @@ import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
 import { presentContextUsageBreakdown } from "../../domain/context-usage-breakdown.mjs";
 import { restartUiProjection } from "../../domain/maintenance-operation.mjs";
 import { deferredLaunchWaitReason } from "../../application/deferred-input-controller.mjs";
+import { PROVIDER_STEER_UNSUPPORTED_ERROR_CODE } from "../../domain/deferred-input.mjs";
 import { createSnapshotCollectionDelta } from "./snapshot-collection-delta.mjs";
 import { deferredInputAttachments } from "./deferred-input-presentation-service.mjs";
 
@@ -150,7 +152,8 @@ export function deferredPendingInputSnapshot(item, deferred, receipts, taskTitle
     allowForce: item.allowForce === true,
     conflictKind: item.conflictKind ?? null,
     ...(item.conflictKind === "message-steer"
-      && item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
+      && (item.lastErrorCode === "ERR_PROVIDER_STEER_NOT_DELIVERED"
+        || item.lastErrorCode === PROVIDER_STEER_UNSUPPORTED_ERROR_CODE)
       ? { queueAfterTurnAvailable: true }
       : {}),
     ...waitProjection,
@@ -475,6 +478,7 @@ export function createDesktopSnapshotFactory({
       threadId: run.threadId,
       taskTitle: runs.titleFor(run),
       status: run.status,
+      ...(run.activeSteerAvailable === true ? { activeSteerAvailable: true } : {}),
       ...(run.activityUnknown === true ? { activityUnknown: true } : {}),
       ...(operationKind ? { operationKind } : {}),
       observer: run.observer === true,
@@ -920,6 +924,12 @@ export function createDesktopSnapshotFactory({
     const selectedIdentity = selected;
     const current = settings.current();
     const activeProvider = current.activeProvider;
+    const selectedStreamId = selectedTaskSnapshot?.streamId ?? selectedIdentity.streamId;
+    const openCodeSelection = activeProvider === "opencode"
+      ? workspaces.map(workspace => workspace.streams?.find(stream => stream.id === selectedStreamId)).find(Boolean)?.settings
+      : null;
+    const savedOpenCodeModel = String(openCodeSelection?.model ?? "").trim();
+    const openCodeModel = savedOpenCodeModel.includes("/") ? savedOpenCodeModel : `openai/${savedOpenCodeModel || OPEN_CODE_MODEL}`;
     const claudeReasoningEfforts = current.claudeReasoningEfforts ?? current.reasoningEfforts;
     const claudeReasoningLabels = current.claudeReasoningLabels ?? current.reasoningLabels;
     const claudeLabel = current.claudeModelLabel
@@ -982,25 +992,26 @@ export function createDesktopSnapshotFactory({
         title: selectedTaskSnapshot?.displayTitle
           ?? taskDisplayTitle(selectedTaskSnapshot, selection.activeThreadTitle()),
         projectName: selection.activeProject().name,
-        model: activeProvider === "codex"
-          ? current.codexModelLabel(current.codexModel)
-          : claudeLabel(current.claudeModel),
-        reasoning: reasoningLabels[activeProvider === "codex"
+        model: activeProvider === "opencode"
+          ? (openCodeModel === `openai/${OPEN_CODE_MODEL}` ? OPEN_CODE_MODEL_LABEL : openCodeModel)
+          : activeProvider === "codex" ? current.codexModelLabel(current.codexModel) : claudeLabel(current.claudeModel),
+        reasoning: activeProvider === "opencode" ? openCodeSelection?.reasoning || null : reasoningLabels[activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort],
         mode: current.collaborationModeLabels[
           activeProvider === "codex"
             ? current.codexCollaborationMode
-            : current.claudeCollaborationMode
+            : activeProvider === "opencode" ? openCodeSelection?.mode || "default" : current.claudeCollaborationMode
         ],
       },
       settings: {
         provider: activeProvider,
-        model: activeProvider === "codex" ? current.codexModel : current.claudeModel,
-        reasoning: activeProvider === "codex"
+        ...(current.openCodeEnabled ? { openCodeEnabled: true, openCodeDefaultModel: `openai/${OPEN_CODE_MODEL}` } : {}),
+        model: activeProvider === "opencode" ? openCodeModel : activeProvider === "codex" ? current.codexModel : current.claudeModel,
+        reasoning: activeProvider === "opencode" ? openCodeSelection?.reasoning || null : activeProvider === "codex"
           ? current.codexReasoningEffort
           : current.claudeReasoningEffort,
-        mode: activeProvider === "codex"
+        mode: activeProvider === "opencode" ? openCodeSelection?.mode || "default" : activeProvider === "codex"
           ? current.codexCollaborationMode
           : current.claudeCollaborationMode,
         approvalMode: current.autoApprove ? "auto" : "manual",
@@ -1013,10 +1024,12 @@ export function createDesktopSnapshotFactory({
         pinnedWorkspaceStreams: current.pinnedWorkspaceStreams ?? {},
         quickMessages: current.quickMessages ?? { global: [], streams: {}, workspaces: {} },
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
-        models: activeProvider === "codex" ? codexModelOptions : claudeOptions,
+        models: activeProvider === "opencode" ? []
+          : activeProvider === "codex" ? codexModelOptions : claudeOptions,
         modelOptionsByProvider: {
           codex: codexModelOptions,
           claude: claudeOptions,
+          ...(current.openCodeEnabled ? { opencode: [] } : {}),
         },
         reasoningOptions: reasoningEfforts.map((value) => ({
           value,

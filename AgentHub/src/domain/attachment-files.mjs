@@ -140,6 +140,31 @@ function promptFileName(value) {
   return cleanDisplayName(value).replace(/[:\r\n]+/gu, " ").trim().slice(0, 180) || "Вложение";
 }
 
+function attachmentPathPrompt(attachments, metadata) {
+  return [
+    "# Files mentioned by the user:",
+    "",
+    ...attachments.flatMap((file, index) => [
+      `## ${promptFileName(metadata[index]?.name)}: ${path.resolve(file)}`,
+      "",
+    ]),
+    "## My request for Codex:",
+    "",
+  ].join("\n");
+}
+
+export function nativeAttachmentInput(input) {
+  if (!input.some(item => item?.type === "localFile")) return input;
+  const files = input.filter(item => ["localImage", "localFile"].includes(item?.type)).map(item => item.path);
+  if (!files.every(file => typeof file === "string")) return input;
+  const prefix = attachmentPathPrompt(files, files.map(attachmentDescriptor));
+  const index = input.findIndex(item => item?.type === "text"
+    && typeof item.text === "string" && item.text.startsWith(prefix));
+  if (index < 0) return input;
+  const request = input[index];
+  return input.with(index, { ...request, text: request.text.slice(prefix.length) });
+}
+
 export function messageInputWithAttachments(text, files, descriptors) {
   const attachments = Array.isArray(files) ? files : [];
   const metadata = Array.isArray(descriptors) ? descriptors : [];
@@ -148,18 +173,7 @@ export function messageInputWithAttachments(text, files, descriptors) {
     ? "Проанализируй приложенные файлы."
     : "Проанализируй приложенные изображения.";
   const request = String(text ?? "").trim() || defaultText;
-  const prompt = hasFiles
-    ? [
-      "# Files mentioned by the user:",
-      "",
-      ...attachments.flatMap((file, index) => [
-        `## ${promptFileName(metadata[index]?.name)}: ${path.resolve(file)}`,
-        "",
-      ]),
-      "## My request for Codex:",
-      request,
-    ].join("\n")
-    : request;
+  const prompt = hasFiles ? attachmentPathPrompt(attachments, metadata) + request : request;
   return [
     { type: "text", text: prompt },
     ...attachments.map((file, index) => ({

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rapidDeferredInputDuplicate } from "../domain/deferred-input.mjs";
+import { AGENT_PROVIDER_IDS } from "../domain/workspace-stream-identity.mjs";
 
 const SLOW_SYNC_SAVE_MS = 100;
 const SLOW_SAVE_MS = 1_000;
@@ -206,11 +207,12 @@ export async function restoreHubRuntimeSnapshot(saved, context) {
     if (savedProject) restoredSelection.activeProjectRoot = savedProject.path;
   }
   const savedProvider = saved.activeProvider ?? saved.provider;
-  if (savedProvider === "codex" || savedProvider === "claude") restoredSelection.activeProvider = savedProvider;
+  if (AGENT_PROVIDER_IDS.includes(savedProvider)) restoredSelection.activeProvider = savedProvider;
   if (saved.threadIds && typeof saved.threadIds === "object") {
-    if (typeof saved.threadIds.codex === "string") restoredSelection.threadIds.codex = saved.threadIds.codex;
-    if (typeof saved.threadIds.claude === "string") restoredSelection.threadIds.claude = saved.threadIds.claude;
-  } else if (typeof saved.threadId === "string" && ["codex", "claude"].includes(saved.provider)) {
+    for (const provider of AGENT_PROVIDER_IDS) {
+      if (typeof saved.threadIds[provider] === "string") restoredSelection.threadIds[provider] = saved.threadIds[provider];
+    }
+  } else if (typeof saved.threadId === "string" && AGENT_PROVIDER_IDS.includes(saved.provider)) {
     restoredSelection.threadIds[saved.provider] = saved.threadId;
   }
   restoredSelection.threadId = restoredSelection.threadIds[restoredSelection.activeProvider] ?? null;

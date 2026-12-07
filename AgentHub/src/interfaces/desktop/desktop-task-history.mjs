@@ -714,7 +714,7 @@ export function createDesktopTaskHistoryFactory({
     const provider = String(params.provider ?? selection.activeProvider()).trim();
     const selectedStreamId = String(params.streamId ?? "").trim();
     const selectedThreadId = String(params.threadId ?? selection.threadId() ?? "").trim();
-    if (!["codex", "claude"].includes(provider) || !selectedThreadId) {
+    if (!["codex", "claude", "opencode"].includes(provider) || !selectedThreadId) {
       throw new Error("Укажите корректный поток");
     }
     const limit = Math.max(1, Math.min(Number(params.limit) || 10, 30));

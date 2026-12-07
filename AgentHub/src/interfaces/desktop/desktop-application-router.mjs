@@ -40,6 +40,7 @@ const LOCAL_ONLY_ACTIONS = Object.freeze([
   "update-server-configuration",
   "start-provider-login",
   "submit-provider-login-code",
+  "opencode-credentials",
   "refresh-model-catalog",
   "cancel-provider-login",
   "command-trace-timeline",
@@ -162,6 +163,11 @@ export function createDesktopApplicationRouter({
       "start-provider-login": (params) => {
         if (!handlers.startProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.startProviderLogin(params);
+      },
+      // API keys cross local control only and never enter durable receipts.
+      "opencode-credentials": (params) => {
+        if (!handlers.openCodeCredentials) throw new Error("OpenCode выключен");
+        return handlers.openCodeCredentials(params);
       },
       // GitHub browser OAuth uses authenticated Hub control and no durable receipts.
       "connect-github-account": (params) => {

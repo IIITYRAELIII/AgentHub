@@ -116,6 +116,7 @@ export function createInteractionShellPhase({
     providerLogin: clients.providerLogin,
     githubAccount: infrastructure.githubAccount,
     controllerOptions: {
+      openCodeCredentials: provider.openCodeCredentials,
       setJournalSyncEnabled: (enabled) => {
         provider.usageSyncAuto?.setBackgroundSyncEnabled?.(enabled);
         clients.miniAppLifecycle?.publisher?.setBackgroundSyncEnabled?.(enabled);
@@ -186,6 +187,7 @@ export function createInteractionShellPhase({
       taskRunIsActive,
       backgroundJobs: provider.backgroundJobs,
       rateLimitTelemetry: clients.rateLimitTelemetry,
+      currentOpenCodeLimit: provider.currentOpenCodeLimit,
       rateLimitHistoryStore: infrastructure.rateLimitHistoryStore,
       providerTurnTelemetryStore: infrastructure.providerTurnTelemetryStore,
       commandTraceService: infrastructure.commandTraceService,

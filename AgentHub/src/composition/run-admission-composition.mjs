@@ -152,6 +152,9 @@ export function createRunAdmissionComposition({
     const launchAdmission = stageLaunchAdmission(run);
     try {
       const preparedInput = prependStreamHandoff(input, await streamHandoffPrefix(run));
+      if (run.provider === "opencode") {
+        return await agentProviders.call(run.provider, "launchTurn", run, preparedInput, temporaryFiles, { forceSpeechButton });
+      }
       if (run.provider === "codex") {
         return agentProviders.call(run.provider, "launchTurn", run, preparedInput, temporaryFiles, { forceSpeechButton });
       }
@@ -185,6 +188,9 @@ export function createRunAdmissionComposition({
       }
     } catch (error) {
       abortLaunchAdmission(run, launchAdmission);
+      if (run.provider === "opencode" && error?.deliveryOutcome === "not-sent") {
+        await managedRunLifecycle.releaseAdmission(run);
+      }
       throw error;
     }
   }

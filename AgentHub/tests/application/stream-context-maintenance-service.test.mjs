@@ -523,7 +523,7 @@ test("Claude reports its own context after compaction without extra requests", a
 
 test("thread rebirth stays unavailable for Claude", async () => {
   const { service, target } = claudeFixture();
-  await assert.rejects(() => service.rotate(target), /недоступно для этого провайдера/u);
+  await assert.rejects(() => service.rotate(target), { message: "Ротация потока недоступна для этого провайдера" });
 });
 
 test("an active Claude compaction blocks new input for that Stream", async () => {

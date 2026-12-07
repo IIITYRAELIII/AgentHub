@@ -247,7 +247,7 @@ export class ManagedRunHistoryService {
         prepareMs = failedAt - traceStartedAt;
       }
       this.logger.error(`Cannot persist managed task history ${run.threadId}:`, error.message);
-      return { absorbed: false, failed: true, error: error.message };
+      return { absorbed: false, failed: true, error: error.message, code: error.code, errcode: error.errcode };
     } finally {
       if (traceStartedAt !== null && outcome !== "absorbed") {
         const finishedAt = performance.now();

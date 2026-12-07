@@ -4,6 +4,14 @@ export function taskProjectRoot({ workspace, stream = null } = {}) {
     || null;
 }
 
+export function projectRootForTaskSelection(binding, findProject) {
+  // An OpenCode session keeps the directory recorded in its binding, even
+  // when that directory is inside a registered project or has no Git root.
+  return binding?.provider === "opencode"
+    ? String(binding.projectRoot ?? "").trim()
+    : findProject(binding?.projectRoot)?.path;
+}
+
 export async function configuredProjectForTaskWorkingDirectory({
   workingDirectory,
   findProject,

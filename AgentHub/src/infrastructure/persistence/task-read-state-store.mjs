@@ -18,7 +18,7 @@ function normalizedText(value, maxChars, name) {
 
 function normalizedIdentity(value) {
   const provider = String(value?.provider ?? "").trim().toLowerCase();
-  if (!['codex', 'claude'].includes(provider)) throw new Error("invalid read-state provider");
+  if (!["codex", "claude", "opencode"].includes(provider)) throw new Error("invalid read-state provider");
   return {
     accountId: normalizedText(value?.accountId, ACCOUNT_ID_MAX_CHARS, "read-state account"),
     provider,
