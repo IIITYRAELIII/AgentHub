@@ -29,14 +29,14 @@ export class DesktopTaskBoardController {
     return this.snapshot({ refresh: true });
   }
 
-  #boardMutationSnapshot(params) {
+  #boardMutationSnapshot(params, { compactPresentation = false } = {}) {
     // Opt-in response for the shared UI. Older clients retain the full snapshot.
     // The durable mutation has finished; unrelated conversation/server reads
     // must not delay acknowledgement of the new Dashboard state.
     if (params.responseView !== "task-board") return this.snapshot({ refresh: true });
     return {
       view: "task-board",
-      boardTasks: this.taskBoard.snapshot(),
+      boardTasks: this.taskBoard.snapshot({ compactPresentation }),
       workspaces: this.taskBoard.workspaces(),
       boardLayout: this.taskBoard.layout(),
     };
@@ -168,9 +168,13 @@ export class DesktopTaskBoardController {
     return { text: combined, failures };
   }
 
-  async move(params) {
-    await this.taskBoard.move(params);
-    return this.#boardMutationSnapshot(params);
+  async move(params, context = {}) {
+    const timing = context?.boardTiming;
+    await this.taskBoard.move(params, timing?.sqliteMutation("task-board-move-sqlite"));
+    const project = () => this.#boardMutationSnapshot(params, { compactPresentation: true });
+    if (!timing) return project();
+    return params.responseView === "task-board" ? timing.sync("task-board-move-projection", project)
+      : timing.measure("task-board-move-projection", project);
   }
 
   update(params, context = {}) {

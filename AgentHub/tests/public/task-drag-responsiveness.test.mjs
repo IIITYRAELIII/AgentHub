@@ -54,6 +54,10 @@ for (const accepted of [true, false]) {
       await openFixture(page, { fixtureSnapshot: initial });
       await page.evaluate(() => {
         document.documentElement.dataset.view = "dashboard";
+        const columns = document.querySelector("[data-task-board-status-columns]");
+        window.__boardRebuilds = 0;
+        const observer = new MutationObserver(records => { window.__boardRebuilds += records.length; });
+        observer.observe(columns, { childList: true });
         const send = window.__agentHubVscode.postMessage;
         window.__heldBoardMoves = [];
         window.__agentHubVscode.postMessage = (message) => {
@@ -67,6 +71,7 @@ for (const accepted of [true, false]) {
       assert.equal(await card.getAttribute("aria-busy"), "true");
       assert.equal(await card.locator("[data-board-task-pending]").textContent(), "Сохраняется…");
       assert.equal(await card.getAttribute("data-board-task-movable"), null);
+      await page.evaluate(() => { window.__boardRebuilds = 0; });
       await dropTask(page, '[data-board-destination="notes"]');
       assert.equal(await page.evaluate(() => window.__heldBoardMoves.length), 1);
       const next = { ...initial, version: "confirmed-move", boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }] };
@@ -91,6 +96,142 @@ for (const accepted of [true, false]) {
         })));
       assert.equal(await page.locator('[data-board-task-id="board-drag"] [data-board-task-pending]').count(), 0);
       assert.equal(await page.evaluate(() => window.__heldBoardMoves.length), 1);
+      assert.equal(await page.evaluate(() => window.__boardRebuilds), accepted ? 1 : 0,
+        "clearing pending does not rebuild the board after applying the result");
+    } finally { await browser.close(); }
+  });
+}
+
+test("Dashboard move traces survive a collector outage and distinguish the session retry", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.view", "workspaces"));
+    const initial = { ...snapshot(), boardTasks: [movedTask] };
+    await openFixture(page, { surface: "web", fixtureSnapshot: initial });
+    const attempts = [];
+    await page.route(/\/api\/control(?:\?|$)/u, async route => {
+      const request = route.request();
+      const payload = request.postDataJSON();
+      if (payload?.action !== "board-task-move") return route.fallback();
+      attempts.push({ commandId: payload.commandId, traceId: payload.params.clientTraceId,
+        wire: payload.clientHttpRequestId, query: new URL(request.url()).searchParams.get("controlTrace") });
+      if (attempts.length === 1) return route.fulfill({ status: 401, json: { ok: false } });
+      await route.fulfill({ json: { ok: true, result: { view: "task-board", workspaces: initial.workspaces,
+        boardLayout: initial.boardLayout, boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }],
+      } } });
+    });
+    const restored = [];
+    await page.route("**/api/command-trace/client-events", async route => {
+      restored.push(...route.request().postDataJSON().events);
+      await route.fulfill({ json: { ok: true } });
+    });
+    await page.evaluate(async () => {
+      const trace = window.AgentHubCommandTrace;
+      trace.bindReporter(async () => {});
+      document.querySelector('[data-view-button="dashboard"]').click();
+      for (let n = 0; n < 20 && trace.diagnostics().pending; n++) await trace.flush();
+      window.refreshCount = 0;
+      window.AgentHubBrowserDevice = { ...window.AgentHubBrowserDevice,
+        async ensureSession(force) { if (force) window.refreshCount++; } };
+      trace.bindReporter(async () => { throw new Error("Fixture collector unavailable"); });
+    });
+    await dropTask(page, '[data-board-destination="notes"]');
+    await page.locator('[data-board-destination="notes"] [data-board-task-id="board-drag"]:not([aria-busy])').waitFor();
+    assert.equal(attempts.length, 2);
+    assert.equal(await page.evaluate(() => window.refreshCount), 1);
+    const [first, retry] = attempts;
+    assert.equal(first.commandId, retry.commandId);
+    assert.equal(first.traceId, retry.traceId);
+    assert.notEqual(first.wire, retry.wire);
+    for (const attempt of attempts) assert.equal(attempt.query, attempt.wire);
+
+    await page.waitForFunction(({ id, firstWire }) => {
+      void window.AgentHubCommandTrace.flush();
+      const saved = JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]");
+      const completed = saved.filter(event => event.commandId === id && event.outcome === "succeeded");
+      return completed.some(event => event.metadata?.action === "board-move-settled-paint")
+        && completed.some(event => event.metadata?.action === "http-board-move-json-parse"
+          && event.metadata?.httpRequestId === firstWire);
+    }, { id: first.traceId, firstWire: first.wire });
+    await page.reload({ waitUntil: "load" });
+    restored.push(...await page.evaluate(async () => {
+      const events = [];
+      const trace = window.AgentHubCommandTrace;
+      trace.bindReporter(async batch => events.push(...batch.events));
+      for (let n = 0; n < 20 && trace.diagnostics().pending; n++) await trace.flush();
+      return events;
+    }));
+    const events = restored.filter(event => event.commandId === first.traceId && event.outcome === "succeeded");
+    for (const action of ["board-move-drop", "client-ack", "apply-snapshot", "intent-handler",
+      "board-move-pending-dom", "board-move-settled-paint"]) {
+      assert.ok(events.some(event => (event.metadata?.action ?? event.stage) === action), action);
+    }
+    for (const [index, attempt] of attempts.entries()) {
+      for (const action of ["http-board-move-headers", "http-board-move-body", "http-board-move-json-parse"]) {
+        assert.ok(events.some(event => event.metadata?.action === action && event.metadata?.httpRequestId === attempt.wire
+          && event.metadata?.statusCode === (index === 0 ? 401 : 200)), `${action} for attempt ${index + 1}`);
+      }
+    }
+    assert.equal(attempts.length, 2, "reloading telemetry does not replay the move");
+  } finally { await browser.close(); }
+});
+
+for (const body of ["held", "oversized"]) {
+  test(`Dashboard retries after 401 with the response body ${body}`, { timeout: 20_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.view", "workspaces"));
+      const initial = { ...snapshot(), boardTasks: [movedTask] };
+      await openFixture(page, { surface: "web", fixtureSnapshot: initial });
+      await page.evaluate(({ body, result }) => {
+        const probe = window.board401 = { attempts: [], events: [], cancelled: false, refreshes: 0 };
+        window.AgentHubCommandTrace.bindReporter(async ({ events }) => probe.events.push(...events));
+        window.AgentHubBrowserDevice = { ...window.AgentHubBrowserDevice,
+          async ensureSession(force) {
+            if (force) {
+              probe.refreshes++;
+              probe.refreshBeforeCancellation = !probe.cancelled;
+            }
+          } };
+        const originalFetch = window.fetch;
+        window.fetch = function(input, init) {
+          const command = typeof input === "string" && input.startsWith("/api/control") && init?.method === "POST"
+            ? JSON.parse(init.body ?? "{}") : null;
+          if (command?.action !== "board-task-move") return originalFetch.apply(this, arguments);
+          probe.attempts.push({ id: command.commandId, wire: command.clientHttpRequestId, traceId: command.params.clientTraceId });
+          if (probe.attempts.length > 1) return Promise.resolve(Response.json({ ok: true, result }));
+          const stream = new ReadableStream({
+            start(controller) { if (body === "oversized") controller.enqueue(new Uint8Array(32 * 1024)); },
+            cancel() { probe.cancelled = true; },
+          });
+          return Promise.resolve(new Response(stream, { status: 401 }));
+        };
+        document.querySelector('[data-view-button="dashboard"]').click();
+      }, { body, result: { view: "task-board", workspaces: initial.workspaces, boardLayout: initial.boardLayout,
+        boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }],
+      } });
+      await dropTask(page, '[data-board-destination="notes"]');
+      await page.locator('[data-board-destination="notes"] [data-board-task-id="board-drag"]:not([aria-busy])')
+        .waitFor({ timeout: 5_000 });
+      await page.waitForFunction(() => {
+        void window.AgentHubCommandTrace.flush();
+        return window.board401.cancelled && window.board401.events.some(row =>
+          row.metadata?.action === "http-board-move-body" && row.outcome === "cancelled");
+      });
+      const probe = await page.evaluate(() => window.board401);
+      assert.equal(probe.refreshes, 1);
+      if (body === "held") assert.equal(probe.refreshBeforeCancellation, true);
+      assert.equal(probe.attempts.length, 2);
+      const [first, retry] = probe.attempts;
+      assert.equal(first.id, retry.id);
+      assert.notEqual(first.wire, retry.wire);
+      const rejectedBody = probe.events.find(row => row.commandId === first.traceId && row.metadata?.httpRequestId === first.wire
+        && row.metadata?.action === "http-board-move-body" && row.outcome === "cancelled");
+      assert.equal(rejectedBody?.metadata?.decision, body === "held" ? "body-timeout" : "body-limit");
+      assert.ok(!probe.events.some(row => row.metadata?.httpRequestId === first.wire
+        && row.metadata?.action === "http-board-move-json-parse"));
     } finally { await browser.close(); }
   });
 }

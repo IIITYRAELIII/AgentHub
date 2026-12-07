@@ -198,16 +198,17 @@ export class TaskBoardService {
     });
   }
 
-  move({ id, bucket, workspaceId = null, beforeId = null } = {}) {
+  move({ id, bucket, workspaceId = null, beforeId = null } = {}, onTiming) {
     const normalizedBucket = normalizedTaskBucket(bucket);
     if (normalizedBucket === "workspace" && !this.workspaceCatalog.workspace(workspaceId)) {
       throw new Error("Workspace не найден");
     }
     const previous = this.task(id);
     const workspace = normalizedBucket === "workspace" ? this.workspaceCatalog.workspace(workspaceId) : null;
-    const result = this.store.move(id, {
+    const placement = {
       bucket: normalizedBucket, workspaceId, beforeId, taskPrefix: workspaceTaskPrefix(workspace?.settings),
-    });
+    };
+    const result = onTiming ? this.store.move(id, placement, onTiming) : this.store.move(id, placement);
     return this.#resolved(result, (task) => {
       const eventTask = task.workspaceId ? task : { ...task, workspaceId: previous.workspaceId };
       const event = this.#event("task.moved", eventTask);
