@@ -8,7 +8,7 @@
 
 .task-card-modal[open] {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .task-card-modal .task-card-content {
@@ -19,7 +19,7 @@
 
 .task-card-modal[open]:not(.is-editing) {
   align-content: start;
-  grid-template-rows: max-content max-content max-content;
+  grid-template-rows: max-content max-content;
   overflow-y: auto;
   scroll-padding-block-start: 5rem;
 }

@@ -1069,7 +1069,6 @@
           aria-expanded="false" aria-controls="task-card-original-text">Показать исходный текст</button>
         <p id="task-card-original-text" data-task-card-original-text hidden></p>
       </div>
-      <div class="task-primary-actions" data-task-card-primary-actions></div>
       <section class="task-card-release-details" aria-label="Исполнение и изменения">
         <div class="task-card-detail-row">
           <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
@@ -1080,8 +1079,16 @@
           <div class="task-card-work-log-entries" data-task-card-work-log-entries></div>
         </div>
       </section>
+      <footer class="task-lifecycle-actions" data-task-card-actions role="group" aria-labelledby="task-lifecycle-title">
+        <h3 id="task-lifecycle-title">Действия с карточкой</h3>
+        <div class="task-card-action-grid">
+          <button type="button" class="task-card-action-button" data-task-card-operations-toggle
+            aria-expanded="false" aria-controls="task-card-operations" title="Показать состояния операций по задаче">Операции задачи</button>
+          <div class="task-card-action-buttons" data-task-card-action-buttons></div>
+        </div>
+        <ul class="task-card-operations" id="task-card-operations" data-task-card-operations hidden></ul>
+      </footer>
     </section>
-    <footer class="board-task-actions" data-task-card-actions></footer>
   </dialog>
 
   <div class="task-lifecycle-status" data-task-lifecycle-status role="status" aria-live="polite" aria-atomic="true"></div>

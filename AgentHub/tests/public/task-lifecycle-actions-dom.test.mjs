@@ -78,10 +78,8 @@ async function metrics(page) {
     const zone = document.querySelector(".task-lifecycle-actions");
     const dialog = document.querySelector("[data-task-delete-modal]");
     const visible = n => n.checkVisibility() && n.getBoundingClientRect().height > 0;
-    const buttons = [...document.querySelectorAll(".task-lifecycle-button, [data-task-delete-modal] button")].filter(visible);
-    const rows = [...zone.querySelectorAll(".task-lifecycle-row")].map(n => ({
-      helper: rect(n.querySelector("p")), button: rect(n.querySelector("button")),
-    }));
+    const buttons = [...document.querySelectorAll(".task-card-action-grid button, [data-task-delete-modal] button")].filter(visible);
+    const columns = [...zone.querySelectorAll(".task-card-action-grid button")].filter(visible).map(n => rect(n).x);
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 1;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -119,16 +117,14 @@ async function metrics(page) {
         .map(n => ratio(getComputedStyle(n).borderTopColor, bg(n))),
       taskLifecycleDanger,
       accentColor,
-      zone: rect(zone), rows, dialog: dialog.open ? rect(dialog) : null,
+      zone: rect(zone), columns, dialog: dialog.open ? rect(dialog) : null,
       overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth),
       dialogOverflow: dialog.open ? dialog.scrollWidth - dialog.clientWidth : 0,
-      primaryBackground: getComputedStyle(document.querySelector(".task-primary-actions .board-task-primary")).backgroundColor,
       deleteBackground: getComputedStyle(zone.querySelector(".is-danger")).backgroundColor,
       dangerColor: getComputedStyle(zone.querySelector(".is-danger")).color,
       focusColor: getComputedStyle(zone.querySelector(".is-danger")).outlineColor,
       viewport: { width: innerWidth, height: innerHeight },
-      copy: [...zone.querySelectorAll("button")].map(n => ({ text: n.textContent,
-        describedBy: n.getAttribute("aria-describedby"), helper: document.getElementById(n.getAttribute("aria-describedby")).textContent })),
+      copy: [...zone.querySelectorAll(".task-card-action-grid button")].map(n => ({ text: n.textContent, title: n.title })),
     };
   });
 }
@@ -136,12 +132,7 @@ async function metrics(page) {
 function assertMetrics(m, width) {
   assert.ok(m.targets.every(r => r.width >= 44 && r.height >= 44), JSON.stringify(m.targets));
   assert.equal(m.overflow, 0);
-  for (const row of m.rows) {
-    if (width <= 600) {
-      assert.ok(row.helper.bottom <= row.button.y);
-      assert.ok(Math.abs(row.button.width - m.zone.width) <= 1);
-    } else assert.ok(row.helper.right <= row.button.x);
-  }
+  assert.equal(new Set(m.columns).size, 2);
   assert.equal(m.deleteBackground, "rgba(0, 0, 0, 0)");
   assert.ok(m.contrast.every(n => n.ratio >= 4.5), JSON.stringify(m.contrast));
   assert.ok(m.focusContrast >= 3);
@@ -169,9 +160,11 @@ for (const surface of surfaces) test(`lifecycle actions preserve archive/delete 
       }, theme);
       await openCard(page);
       const group = page.getByRole("group", { name: "Действия с карточкой" });
-      assert.equal(await group.getByRole("button").count(), 2);
+      assert.equal(await group.getByRole("button", { name: "Операции задачи", exact: true }).count(), 1);
+      assert.match(await group.getByRole("button", { name: "Закрыть в архив", exact: true }).getAttribute("title"), /сохранится в архиве/u);
       assert.equal(await page.getByRole("button", { name: "Закрыть в архив", exact: true }).count(), 1);
       const trigger = page.locator("[data-task-delete-trigger]");
+      assert.match(await trigger.getAttribute("title"), /без возможности восстановления/u);
       await trigger.focus();
       await trigger.press("Shift+Tab");
       assert.equal(await page.locator("[data-task-archive-trigger]").evaluate(n => n === document.activeElement), true);

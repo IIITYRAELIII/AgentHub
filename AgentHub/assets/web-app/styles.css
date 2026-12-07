@@ -4907,8 +4907,7 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 .task-card-modal > header,
-.task-card-modal > section,
-.task-card-modal > footer {
+.task-card-modal > section {
   padding: 0.85rem 1rem;
 }
 
@@ -4920,47 +4919,14 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   justify-content: space-between;
 }
 
-.task-card-modal > footer {
-  border-top: 1px solid var(--line);
-  gap: 0.5rem;
-  margin-top: 0;
-}
-
-.task-primary-actions .board-task-quiet,
-.task-primary-actions .board-task-remove {
-  border-radius: var(--radius-md);
-  font-size: 0.76rem;
-  padding: 0.48rem 0.6rem;
-}
-
-.task-primary-actions .board-task-remove {
-  margin-inline-start: auto;
-}
-
-.task-card-modal > footer > * {
-  min-height: 2.15rem;
-}
-
-.task-primary-actions .board-task-destination {
-  flex: 0 1 11rem;
-}
-
-/* Card lifecycle is separate from launch/destination, on every host surface. */
-.task-card-modal > [data-task-card-actions] {
+.task-card-action-grid {
   display: grid;
-  align-items: stretch;
-}
-
-.task-primary-actions {
-  align-items: center;
-  display: flex;
-  flex-wrap: wrap;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.5rem;
 }
 
-.task-primary-actions > button,
-.task-primary-actions > select {
-  min-height: 44px;
+.task-card-action-buttons {
+  display: contents;
 }
 
 .task-lifecycle-actions {
@@ -4978,23 +4944,33 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   margin: 0;
 }
 
-.task-lifecycle-row {
-  align-items: center;
+.task-card-operations {
   display: grid;
-  gap: 12px;
-  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 
-.task-lifecycle-row p {
+.task-card-operations[hidden] {
+  display: none;
+}
+
+.task-card-operations > li {
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 0.6rem;
   color: var(--text-soft);
   font-size: 0.78rem;
   line-height: 1.5;
-  margin: 0;
   overflow-wrap: anywhere;
 }
 
-.task-lifecycle-button {
-  background: transparent;
+.task-card-action-button {
+  background: var(--surface-2);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
   color: var(--text);
@@ -5002,8 +4978,15 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   font: inherit;
   font-size: 0.76rem;
   min-height: 44px;
-  min-inline-size: 144px;
-  padding: 0.5rem 0.75rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding: 0.5rem;
+}
+
+.task-card-action-grid .themed-select-button,
+.task-card-action-grid .board-task-destination {
+  min-height: 44px;
+  width: 100%;
 }
 
 .task-lifecycle-actions,
@@ -5013,15 +4996,16 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   --task-lifecycle-danger: oklch(from var(--danger, var(--dialog-danger)) l c 25);
 }
 
-.task-lifecycle-button.is-danger {
+.task-card-action-button.is-danger {
+  background: transparent;
   border-color: var(--task-lifecycle-danger);
   color: color-mix(in srgb, var(--task-lifecycle-danger) 80%, var(--text));
 }
 
-.task-lifecycle-button:hover { background: var(--surface-2); }
-.task-lifecycle-button:disabled { cursor: default; opacity: 0.6; }
+.task-card-action-button:hover { background: var(--accent-soft); }
+.task-card-action-button:disabled { cursor: default; opacity: 0.6; }
 
-.task-lifecycle-button:focus-visible,
+.task-card-action-button:focus-visible,
 :is([data-task-delete-modal], [data-task-cleanup-modal]) button:focus-visible,
 .task-cleanup-technical > summary:focus-visible {
   outline: 2px solid var(--accent);
@@ -5104,8 +5088,6 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 @media (max-width: 600px) {
-  .task-lifecycle-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .task-lifecycle-button { width: 100%; }
   :is([data-task-delete-modal], [data-task-cleanup-modal]) > footer { align-items: stretch; flex-direction: column; }
   :is([data-task-delete-modal], [data-task-cleanup-modal]) > footer > button { width: 100%; }
 }

@@ -1091,7 +1091,9 @@
   const taskCardOriginalToggle = document.querySelector("[data-task-card-original-toggle]");
   const taskCardOriginalText = document.querySelector("[data-task-card-original-text]");
   const taskCardActions = document.querySelector("[data-task-card-actions]");
-  const taskCardPrimaryActions = document.querySelector("[data-task-card-primary-actions]");
+  const taskCardActionButtons = document.querySelector("[data-task-card-action-buttons]");
+  const taskCardOperationsToggle = document.querySelector("[data-task-card-operations-toggle]");
+  const taskCardOperations = document.querySelector("[data-task-card-operations]");
   const taskDeleteModal = document.querySelector("[data-task-delete-modal]");
   const taskDeleteCancel = document.querySelector("[data-task-delete-cancel]");
   const taskDeleteConfirm = document.querySelector("[data-task-delete-confirm]");
@@ -1247,7 +1249,6 @@
       TASK_CARD_MODAL_MAX_HEIGHT_REM * rootFontSize,
       viewportHeight - TASK_CARD_MODAL_VIEWPORT_GAP_PX,
     ));
-    const footer = taskCardModal.querySelector(":scope > footer");
     const modalStyle = window.getComputedStyle(taskCardModal);
     const modalBorders = numericCssValue(modalStyle.borderTopWidth)
       + numericCssValue(modalStyle.borderBottomWidth);
@@ -1257,7 +1258,7 @@
       taskCardDescriptionSizer.resize();
       const headerHeight = (header?.offsetHeight ?? 0) + modalBorders;
       sizeExpandedTaskDescription(maxHeight - headerHeight);
-      return headerHeight + taskCardContent.scrollHeight + (footer?.offsetHeight ?? 0);
+      return headerHeight + taskCardContent.scrollHeight;
     };
     const desiredWidth = editing ? fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight }) : baseWidth;
     const desiredHeight = fitTaskCardHeight({
@@ -1736,6 +1737,7 @@
     taskDeleteDialog.close({ force: true, restoreFocus: false });
     diffGeneration += 1;
     state.openTaskId = null;
+    setTaskCardOperationsExpanded(false);
     state.taskCardModalRequested = false;
     state.editingTaskId = null;
     state.editDirty = false;
@@ -2166,33 +2168,35 @@
         : [node("p", { class: "task-card-detail-empty",
           text: task.detailsDeferred ? (detail?.error || "Загружаю историю задачи…") : "Пока нет записей о выполненной работе." })]));
     }
-    const actions = [node("button", { type: "button", class: "board-task-quiet",
-      text: "Операции задачи", onclick: () => emit("operation-read", { id: task.id }) })];
+    const actions = [];
+    const operations = [];
     if (task.bucket === "workspace" && task.status !== "done"
         && ["in_progress", "testing", "awaiting_implementation"].includes(taskWorkflowStatus(task))) {
       const rebase = detail?.taskRebase;
-      const button = (text, action) => node("button", { type: "button", class: "board-task-quiet", text,
+      const button = (text, action) => node("button", { type: "button", class: "task-card-action-button", text,
         onclick(event) {
           event.currentTarget.disabled = true;
+          setTaskCardOperationsExpanded(true);
           emit("rebase", { id: task.id, action, expectedRevision: action === "start" ? task.revision : rebase.taskRevision,
             ...(action !== "start" ? { operationRequestId: rebase.operationRequestId, argumentsHash: rebase.argumentsHash } : {}) });
         } });
-      if (rebase?.status === "running") actions.push(node("span", { role: "status", text: "Перебазирую на main…" }));
+      if (rebase?.status === "running") operations.push(node("li", { role: "status", text: "Перебазирую на main…" }));
       else if (["conflict", "worktree_dirty", "prepared", "pending"].includes(rebase?.status)) {
         const status = rebase.status === "conflict" ? "Разреши конфликт и добавь файлы в индекс выданной копии."
           : rebase.status === "worktree_dirty" ? "Результат готов. В рабочей папке задачи есть локальные изменения."
             : "Перебазирование ждёт продолжения.";
-        actions.push(node("p", { role: "status", text: status }));
-        if (rebase.blockingPath) actions.push(node("code", { text: rebase.blockingPath }));
-        if (rebase.conflictRoot) actions.push(node("code", { text: rebase.conflictRoot }),
+        const info = [node("p", { role: "status", text: status })];
+        if (rebase.blockingPath) info.push(node("code", { text: rebase.blockingPath }));
+        if (rebase.conflictRoot) info.push(node("code", { text: rebase.conflictRoot }),
           node("ul", {}, rebase.conflicts.map(file => node("li", { text: file }))));
+        operations.push(node("li", {}, info));
         if (rebase.taskRevision === task.revision) actions.push(button("Продолжить ребейз", "continue"));
         actions.push(button("Отменить ребейз", "cancel"));
       } else {
         actions.push(button("Перебазировать на main", "start"));
-        if (rebase?.status === "succeeded") actions.push(node("p", { role: "status",
+        if (rebase?.status === "succeeded") operations.push(node("li", { role: "status",
           text: `Новый HEAD ${rebase.headCommit}, база main ${rebase.baseCommit}` }));
-        if (rebase?.status === "cancelled") actions.push(node("p", { role: "status", text: "Ребейз отменён." }));
+        if (rebase?.status === "cancelled") operations.push(node("li", { role: "status", text: "Ребейз отменён." }));
       }
     }
     for (const operation of detail?.taskOperations ?? []) {
@@ -2213,20 +2217,21 @@
         "dependency-npm": "установка зависимостей", "task-binding": "назначение исполнителя",
         "mcp:receipt": "сохранение результата" })[operation.progress?.stage];
       const diagnostic = stage ? `; ${operation.progress.live ? "этап" : "последний известный этап"}: ${stage}` : "";
-      actions.push(node("span", { role: "status", text: stopped
+      const entry = [node("span", { role: "status", text: stopped
         ? "Операция прервана. Уже выполненные действия сохранены."
-        : `${label}: ${phase}${diagnostic}` }));
-      if (!stopped && operation.canCancel !== false) actions.push(node("button", { type: "button", class: "board-task-quiet",
+        : `${label}: ${phase}${diagnostic}` })];
+      if (!stopped && operation.canCancel !== false) entry.push(node("button", { type: "button", class: "task-card-action-button",
         text: operation.cancellation ? "Проверить остановку" : "Прервать операцию",
         onclick: () => emit("operation-cancel", { id: task.id,
           operationRequestId: operation.requestId, argumentsHash: operation.argumentsHash,
-          expectedRevision: task.revision, requestId: crypto.randomUUID() }),
+          expectedRevision: task.revision, requestId: window.AgentHubCommandTrace.newId() }),
       }));
+      operations.push(node("li", {}, entry));
     }
     if (task.bucket === "workspace") {
       if (task.assignedStartPending && task.streamId && task.status !== "done" && task.workflowStatus !== "done") {
         actions.push(node("button", {
-          type: "button", class: "board-task-primary", text: "Запустить в назначенном Stream",
+          type: "button", class: "task-card-action-button", text: "Запустить в назначенном Stream",
           onclick: () => {
             closeTaskCard();
             emit("start", {
@@ -2242,46 +2247,36 @@
       }
       actions.push(node("button", {
         type: "button",
-        class: "board-task-primary",
+        class: "task-card-action-button",
         text: taskUsesReassignment(task) ? "Переназначить…" : "Начать работу",
         onclick: () => { closeTaskCard(); openStart(task); },
       }));
     }
     if (task.status !== "done") actions.push(destinationSelect(task));
     const lifecycleBusy = state.removingTaskId === task.id || state.completingTaskId === task.id;
-    const lifecycleRows = [];
-    if (task.status !== "done") lifecycleRows.push(node("div", { class: "task-lifecycle-row" }, [
-      node("p", { id: "task-archive-help", text: "Карточка сохранится в архиве и исчезнет с активной доски." }),
-      node("button", {
-        type: "button", class: "task-lifecycle-button", "data-task-archive-trigger": "",
-        text: state.completingTaskId === task.id ? "Закрываю…" : "Закрыть в архив",
-        "aria-describedby": "task-archive-help", disabled: lifecycleBusy ? "" : null,
-        onclick: () => {
-          if (state.completingTaskId || state.removingTaskId) return;
-          rememberLifecycleFocus(task.id);
-          state.completingTaskId = task.id;
-          renderOpenTaskCard();
-          emit("complete", { id: task.id });
-        },
+    if (task.status !== "done") actions.push(node("button", {
+      type: "button", class: "task-card-action-button", "data-task-archive-trigger": "",
+      text: state.completingTaskId === task.id ? "Закрываю…" : "Закрыть в архив",
+      title: "Карточка сохранится в архиве и исчезнет с активной доски.",
+      disabled: lifecycleBusy ? "" : null,
+      onclick: () => {
+        if (state.completingTaskId || state.removingTaskId) return;
+        rememberLifecycleFocus(task.id);
+        state.completingTaskId = task.id;
+        renderOpenTaskCard();
+        emit("complete", { id: task.id });
+      },
+    }));
+    actions.push(node("button", {
+      type: "button", class: "task-card-action-button is-danger", "data-task-delete-trigger": "",
+      text: "Удалить задачу", title: "Карточка будет удалена без возможности восстановления.",
+      disabled: lifecycleBusy ? "" : null,
+      onclick: event => taskDeleteDialog.request(task.id, {
+        title: task.title || task.text, returnFocus: event.currentTarget,
       }),
-    ]));
-    lifecycleRows.push(node("div", { class: "task-lifecycle-row" }, [
-      node("p", { id: "task-remove-help", text: "Карточка будет удалена без возможности восстановления." }),
-      node("button", {
-        type: "button", class: "task-lifecycle-button is-danger", "data-task-delete-trigger": "",
-        text: "Удалить задачу", "aria-describedby": "task-remove-help", disabled: lifecycleBusy ? "" : null,
-        onclick: event => taskDeleteDialog.request(task.id, {
-          title: task.title || task.text, returnFocus: event.currentTarget,
-        }),
-      }),
-    ]));
-    const lifecycle = node("section", { class: "task-lifecycle-actions", role: "group",
-      "aria-labelledby": "task-lifecycle-title" }, [
-      node("h3", { id: "task-lifecycle-title", text: "Действия с карточкой" }),
-      ...lifecycleRows,
-    ]);
-    taskCardPrimaryActions?.replaceChildren(...actions);
-    taskCardActions.replaceChildren(lifecycle);
+    }));
+    taskCardActionButtons?.replaceChildren(...actions);
+    taskCardOperations?.replaceChildren(...(operations.length ? operations : [node("li", { text: "Нет операций." })]));
     syncTaskCardBackdrop();
     traceFirstTaskCardFrame(task);
   }
@@ -2305,6 +2300,7 @@
     if (taskCardDiff) { taskCardDiff.hidden = true; taskCardDiff.replaceChildren(); }
     if (state.openTaskId !== task.id) {
       setTaskCardDescriptionExpanded(false);
+      setTaskCardOperationsExpanded(false);
       if (taskPreviewDescription) taskPreviewDescription.scrollTop = 0;
     }
     state.openTaskId = task.id;
@@ -3342,6 +3338,18 @@
     } else closeTaskCard();
   }
   document.querySelector("[data-task-card-close]")?.addEventListener("click", dismissTaskCard);
+  function setTaskCardOperationsExpanded(expanded) {
+    if (!taskCardOperationsToggle || !taskCardOperations) return;
+    taskCardOperationsToggle.setAttribute("aria-expanded", String(expanded));
+    taskCardOperations.hidden = !expanded;
+    if (taskCardModal.open) scheduleTaskCardEditorSizing();
+  }
+  taskCardOperationsToggle?.addEventListener("click", () => {
+    if (!state.openTaskId) return;
+    const expanded = taskCardOperations.hidden;
+    setTaskCardOperationsExpanded(expanded);
+    if (expanded) emit("operation-read", { id: state.openTaskId });
+  });
   document.querySelector("[data-task-card-edit-toggle]")?.addEventListener("click", () => {
     taskCardModal.classList.add("is-editing");
     scheduleTaskCardEditorSizing();

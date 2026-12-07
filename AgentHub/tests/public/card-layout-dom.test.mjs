@@ -355,7 +355,7 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("Git Diff и лог работы расположены над действиями с карточкой", async () => {
+test("действия идут в две колонки под логом, состояния открываются списком", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
@@ -364,24 +364,59 @@ test("Git Diff и лог работы расположены над действ
       await openFixture(page);
       await page.evaluate(() => {
         window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
-          text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "new" }],
+          text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "open", revision: 1 }],
           workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
         document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
       });
       const layout = await page.locator("[data-task-card-modal]").evaluate(card => {
         const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
         const details = card.querySelector(".task-card-release-details");
-        return { primary: rect(card.querySelector(".task-primary-actions")), details: rect(details),
+        return { details: rect(details),
           diff: rect(details.querySelector("[data-task-card-diff-open]")),
           log: rect(details.querySelector("[data-task-card-work-log]")),
           lifecycle: rect(card.querySelector(".task-lifecycle-actions")),
-          buttons: [...card.querySelectorAll(".task-lifecycle-button")].map(n => ({ text: n.textContent, ...rect(n) })) };
+          buttons: [...card.querySelectorAll(".task-card-action-grid button")].map(n => ({
+            text: n.textContent, x: n.getBoundingClientRect().x, ...rect(n),
+          })) };
       });
-      assert.ok(layout.primary.bottom <= layout.details.top && layout.details.bottom < layout.lifecycle.top);
+      assert.ok(layout.details.bottom < layout.lifecycle.top);
       assert.ok(layout.diff.bottom < layout.log.top);
-      assert.deepEqual(layout.buttons.map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
+      assert.equal(new Set(layout.buttons.map(n => n.x)).size, 2);
+      assert.deepEqual(layout.buttons.slice(-2).map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
       assert.ok(layout.buttons.every(n => n.height >= 44));
-      assert.ok(layout.buttons[1].top >= layout.buttons[0].bottom + 12);
+      const card = page.locator("[data-task-card-modal]");
+      const archive = card.getByRole("button", { name: "Закрыть в архив", exact: true });
+      assert.match(await archive.getAttribute("title"), /сохранится в архиве/u);
+      assert.equal(await card.getByText("Карточка сохранится в архиве", { exact: false }).isVisible(), false);
+      const toggle = card.getByRole("button", { name: "Операции задачи" });
+      await page.evaluate(() => {
+        window.cardCommands = [];
+        document.addEventListener("agenthub:board-action", ({ detail }) => window.cardCommands.push(detail));
+        window.AgentHubTaskBoard.showOperations({ id: "lifecycle", result: {
+          task: { id: "lifecycle", revision: 1 }, taskOperations: [
+            { toolName: "hub_task_claim", status: "unknown", canCancel: true,
+              requestId: "original-claim", argumentsHash: "claim-arguments" },
+          ],
+        } });
+      });
+      const status = card.getByText("Подготовка задачи: результат неизвестен");
+      const interrupt = card.getByRole("button", { name: "Прервать операцию" });
+      assert.equal(await status.isVisible(), false);
+      assert.equal(await interrupt.isVisible(), false);
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      assert.equal(await status.isVisible(), true);
+      assert.equal(await interrupt.isVisible(), true);
+      await interrupt.click();
+      const commands = await page.evaluate(() => window.cardCommands);
+      assert.deepEqual(commands.map(({ type }) => type), ["operation-read", "operation-cancel"]);
+      assert.equal(commands[1].id, "lifecycle");
+      assert.equal(commands[1].operationRequestId, "original-claim");
+      assert.equal(commands[1].argumentsHash, "claim-arguments");
+      assert.equal(commands[1].expectedRevision, 1);
+      await toggle.click();
+      assert.equal(await status.isVisible(), false);
+      assert.equal(await interrupt.isVisible(), false);
       await page.close();
     }
   } finally {

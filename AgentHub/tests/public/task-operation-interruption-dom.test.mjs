@@ -68,6 +68,8 @@ for (const width of [1366, 390]) test(`Task card interrupts a held Test through 
     assert.equal(f.catalog.mcpOperation(operationId).status, "pending");
     liveProgress = false;
     await panel.getByRole('button', { name: "Операции задачи", exact: true }).click();
+    assert.equal(await panel.getByRole('button', { name: "Прервать операцию", exact: true }).isVisible(), false);
+    await panel.getByRole('button', { name: "Операции задачи", exact: true }).click();
     await panel.getByText(/последний известный этап: зависимости проекта/u).waitFor();
     if (process.env.HUB253_EVIDENCE_DIR) {
       await mkdir(process.env.HUB253_EVIDENCE_DIR, { recursive: true });
