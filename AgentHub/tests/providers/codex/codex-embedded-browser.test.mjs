@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -28,7 +30,159 @@ function call(owner, caller, name, args) {
 
 function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
 
-test("one embedded Chromium shares human and agent tabs and keeps the Hub profile", {
+async function browserFixture(t) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-ownership-"));
+  const context = new EventEmitter();
+  const livePages = new Set();
+  const openPlans = [];
+  function publishPage({ opener = null, closeGate, published, openerGate } = {}) {
+    const page = new EventEmitter();
+    let address = "about:blank";
+    Object.assign(page, {
+      opener: async () => {
+        await openerGate;
+        return opener?.isClosed() ? null : opener;
+      },
+      isClosed: () => !livePages.has(page),
+      url: () => address,
+      goto: async url => { address = url; },
+      close: async () => {
+        page.emit("close-requested");
+        await closeGate;
+        page.finishClose();
+      },
+      finishClose: () => { if (livePages.delete(page)) page.emit("close"); },
+    });
+    livePages.add(page);
+    context.emit("page", page);
+    published?.resolve(page);
+    return page;
+  }
+  Object.assign(context, {
+    pages: () => [...livePages],
+    newPage: async () => {
+      const plan = openPlans.shift();
+      const page = publishPage(plan);
+      await plan?.returnGate;
+      return page;
+    },
+    setDefaultTimeout() {},
+    close: async () => {
+      for (const page of context.pages()) page.finishClose();
+      context.emit("close");
+    },
+  });
+  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async () => context, idleGraceMs: 250 });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await owner.manage(alpha, { action: "connect" });
+  await waitReady(owner);
+  return { owner, context, openPlans, publishPage };
+}
+
+async function finishesWithGateHeld(pending) {
+  const timeout = Symbol("pending");
+  const controller = new AbortController();
+  const result = await Promise.race([
+    pending,
+    delay(1000, timeout, { signal: controller.signal }),
+  ]).finally(() => controller.abort());
+  assert.notEqual(result, timeout, "operation waited for work outside its Stream");
+  return result;
+}
+
+test("a popup registered after its opener closed is released without touching another Stream", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
+  const started = await Promise.all([
+    call(owner, alpha, "browser_tabs", { action: "new", url: "http://127.0.0.1/first" }),
+    call(owner, beta, "browser_tabs", { action: "new", url: "http://127.0.0.1/second" }),
+  ]);
+  assert(started.every(result => result.isError === undefined));
+  const parent = context.pages().find(page => page.url().endsWith("/first"));
+  const preserved = context.pages().find(page => page.url().endsWith("/second"));
+  assert(parent && preserved);
+  await owner.manage(alpha, { action: "disconnect" });
+  assert(parent.isClosed());
+  const orphan = publishPage({ opener: parent });
+  await orphan.goto("http://127.0.0.1/late");
+  await delay(0);
+  assert(orphan.isClosed(), "the late popup has no verifiable opener");
+  assert(!preserved.isClosed(), "an owned tab in another Stream stays open");
+  const listed = await call(owner, beta, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: \(current\) http:\/\/127\.0\.0\.1\/second/u);
+  assert.doesNotMatch(resultText(listed), /\/late/u);
+
+  const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+  await owner.manage(beta, { action: "disconnect" });
+  await retired;
+  assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+});
+
+test("close of an assigned tab completes while another Stream's newPage is pending", async t => {
+  const { owner, openPlans } = await browserFixture(t);
+  const ownPublished = Promise.withResolvers();
+  const ownOpener = Promise.withResolvers();
+  const ownReturned = Promise.withResolvers();
+  const foreignPublished = Promise.withResolvers();
+  const foreignReturned = Promise.withResolvers();
+  openPlans.push(
+    { published: ownPublished, openerGate: ownOpener.promise, returnGate: ownReturned.promise },
+    { published: foreignPublished, returnGate: foreignReturned.promise },
+  );
+  const first = call(owner, alpha, "browser_tabs", { action: "new" });
+  const own = await ownPublished.promise;
+  const second = call(owner, beta, "browser_tabs", { action: "new" });
+  const foreign = await foreignPublished.promise;
+  try {
+    ownOpener.resolve();
+    await delay(0);
+    ownReturned.resolve();
+    assert.equal((await first).isError, undefined);
+    const closed = await finishesWithGateHeld(call(owner, alpha, "browser_tabs", { action: "close" }));
+    assert.equal(closed.isError, undefined);
+    assert(own.isClosed());
+    assert(!foreign.isClosed());
+  } finally {
+    ownOpener.resolve();
+    ownReturned.resolve();
+    foreignReturned.resolve();
+    await Promise.all([first, second]);
+  }
+  const listed = await call(owner, alpha, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: about:blank/u);
+  assert.match(resultText(await call(owner, alpha, "browser_tabs", { action: "close", index: 0 })), /only tabs it opened/u);
+});
+
+test("disconnect and idle retirement proceed with an orphan page close still pending", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
+  await call(owner, alpha, "browser_tabs", { action: "new" });
+  const parent = context.pages()[0];
+  await call(owner, beta, "browser_tabs", { action: "new" });
+  const working = context.pages()[1];
+  await owner.manage(alpha, { action: "disconnect" });
+  const heldClose = Promise.withResolvers();
+  const orphan = publishPage({ opener: parent, closeGate: heldClose.promise });
+  try {
+    await once(orphan, "close-requested", { signal: AbortSignal.timeout(1000) });
+    assert(!working.isClosed());
+    assert(!orphan.isClosed());
+    const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+    const [disconnected] = await finishesWithGateHeld(Promise.all([
+      owner.manage(beta, { action: "disconnect" }),
+      retired,
+    ]));
+    assert(disconnected.disconnected);
+    assert(working.isClosed());
+    assert(orphan.isClosed());
+    assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+  } finally {
+    heldClose.resolve();
+  }
+});
+
+test("the agent browser protects other Streams, retires empty Chromium and retains the profile", {
   skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
   timeout: 65_000,
 }, async t => {
@@ -45,7 +199,7 @@ test("one embedded Chromium shares human and agent tabs and keeps the Hub profil
   const address = `http://127.0.0.1:${fixture.address().port}`;
   let context;
   let launches = 0;
-  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async (directory, signal) => {
+  const owner = new CodexEmbeddedBrowser({ dataDir, idleGraceMs: 1200, launch: async (directory, signal) => {
     launches++;
     context = await launchEmbeddedChromium(directory, signal, useBrowser);
     return context;
@@ -56,79 +210,68 @@ test("one embedded Chromium shares human and agent tabs and keeps the Hub profil
     await new Promise(resolve => fixture.close(resolve));
     await rm(dataDir, { recursive: true, force: true });
   });
+  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
+  assert.equal((await owner.manage(alpha, { action: "tools" })).state, "idle");
+  assert.equal((await call(owner, alpha, "browser_snapshot", {})).isError, true);
+  assert.equal(launches, 0);
   const [one, two] = await Promise.all([
-    owner.manage(alpha, { action: "connect" }), owner.panel({ action: "start" }),
+    owner.manage(alpha, { action: "connect" }), owner.manage(beta, { action: "connect" }),
   ]);
   assert.equal(one.state, "starting");
   assert.equal(two.state, "starting");
   await waitReady(owner);
   assert.equal(launches, 1);
-  assert.equal((await owner.manage(beta, { action: "connect" })).state, "ready");
-  assert.equal(launches, 1);
-  assert.deepEqual((await owner.panel({ action: "view" })).tabs, []);
 
-  const human = (await owner.panel({ action: "new", url: address + "/remember", streamId: alpha.streamId })).selected;
-  const agent = await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/work" });
-  assert.equal(agent.isError, undefined, resultText(agent));
-  const { tabs } = await owner.panel({ action: "view" });
-  assert.deepEqual(tabs.map(tab => tab.url), [address + "/remember", address + "/work"]);
-  assert.deepEqual(tabs.map(tab => tab.streamId), [alpha.streamId, alpha.streamId]);
-  const { frame } = await owner.panel({ action: "view", tabId: tabs[1].id });
-  assert.equal(Buffer.from(frame.jpeg, "base64").subarray(0, 3).toString("hex"), "ffd8ff");
-  assert.equal((await owner.panel({ action: "view", tabId: tabs[1].id, frameId: frame.id })).frame, undefined);
-  const controls = await context.pages()[1].locator("input").boundingBox();
-  await owner.panel({ action: "click", tabId: tabs[1].id, x: controls.x + 5, y: controls.y + 5 });
-  await owner.panel({ action: "text", tabId: tabs[1].id, text: "Ввёл пользователь" });
-  const agentsTools = await owner.manage(alpha, { action: "tools" });
-  assert(agentsTools.tools.some(tool => tool.name === "browser_click"));
-  assert(!agentsTools.tools.some(tool => tool.name === "browser_run_code_unsafe"));
+  const firstBrowser = context.browser();
+  assert.equal((await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/remember" })).isError, undefined);
+  assert.equal((await call(owner, beta, "browser_tabs", { action: "new", url: address + "/work" })).isError, undefined);
+  const tools = await owner.manage(alpha, { action: "tools" });
+  assert(tools.tools.some(tool => tool.name === "browser_click"));
+  assert(!tools.tools.some(tool => tool.name === "browser_run_code_unsafe"));
   const snapshot = await call(owner, alpha, "browser_snapshot", {});
-  assert.match(resultText(snapshot), /Ввёл пользователь/u);
   const reference = resultText(snapshot).match(/button "Test button" \[ref=(\w+)\]/u)?.[1];
   assert.ok(reference, resultText(snapshot));
-  const clicked = await call(owner, alpha, "browser_click", { target: reference, element: "Test button" });
-  assert.equal(clicked.isError, undefined, resultText(clicked));
-  assert.equal(await context.pages()[1].getByRole("button").textContent(), "Agent clicked");
+  assert.equal((await call(owner, alpha, "browser_click", { target: reference })).isError, undefined);
+  assert.equal(await context.pages()[0].getByRole("button").textContent(), "Agent clicked");
+
   const [popup] = await Promise.all([
     context.waitForEvent("page"),
-    context.pages()[1].getByRole("link", { name: "Open popup" }).click(),
+    call(owner, alpha, "browser_click", { target: 'a[target="_blank"]' }),
   ]);
   await popup.waitForURL(address + "/popup");
-  const popupTab = (await owner.panel({ action: "view" })).tabs.find(tab => tab.url === address + "/popup");
-  assert.equal(popupTab?.streamId, alpha.streamId);
-
-  await call(owner, beta, "browser_tabs", { action: "list" });
-  assert.match(resultText(await call(owner, beta, "browser_tabs", { action: "close", index: 1 })), /only tabs it opened/u);
+  const tabs = await call(owner, beta, "browser_tabs", { action: "list" });
+  assert.match(resultText(tabs), /0: .+\/remember[\s\S]*1: \(current\) .+\/work[\s\S]*2: .+\/popup/u);
+  for (const index of [0, 2]) {
+    const denied = await call(owner, beta, "browser_tabs", { action: "close", index });
+    assert.equal(denied.isError, true);
+    assert.match(resultText(denied), /only tabs it opened/u);
+  }
   await owner.manage(alpha, { action: "disconnect" });
-  assert.deepEqual((await owner.panel({ action: "view" })).tabs.map(tab => tab.id), [human]);
-  // The earlier index pointed to the closed page, even after a new tab uses
-  // its numeric position.
-  await owner.panel({ action: "new", url: address + "/other" });
-  assert.match(resultText(await call(owner, beta, "browser_tabs", { action: "select", index: 1 })), /has closed/u);
-  await call(owner, beta, "browser_tabs", { action: "list" });
-  await call(owner, beta, "browser_tabs", { action: "select", index: 0 });
-  const rejected = await call(owner, beta, "browser_take_screenshot", { filename: "../elsewhere.png" });
-  assert.equal(rejected.isError, true);
+  assert.deepEqual(context.pages().map(page => page.url()), [address + "/work"]);
+  assert.match(resultText(await call(owner, beta, "browser_tabs", { action: "select", index: 0 })), /has closed/u);
+
+  assert.equal((await call(owner, beta, "browser_take_screenshot", { filename: "../elsewhere.png" })).isError, true);
   const named = await call(owner, beta, "browser_take_screenshot", { filename: "shared.png" });
   assert.equal(named.isError, undefined, resultText(named));
-  const outputs = path.join(owner.directory, "outputs");
-  const directories = await readdir(outputs);
-  const files = await Promise.all(directories.map(base => readdir(path.join(outputs, base))));
-  assert.equal(files.flat().filter(name => name === "shared.png").length, 1);
-  assert.equal((await readFile(path.join(outputs, directories[files.findIndex(names => names.includes("shared.png"))], "shared.png")))
-    .subarray(0, 4).toString("hex"), "89504e47");
+  const output = path.join(owner.directory, "outputs", createHash("sha256").update(beta.streamId).digest("hex"));
+  assert.equal((await readFile(path.join(output, "shared.png"))).subarray(0, 4).toString("hex"), "89504e47");
   assert.equal((await call(owner, beta, "browser_navigate", { url: "file:///C:/Windows/win.ini" })).isError, true);
 
-  const closed = new Promise(resolve => context.once("close", resolve));
-  await owner.stop();
-  await closed;
-  assert.equal(context.browser().isConnected(), false);
-  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
-  owner.resume();
+  const retired = new Promise(resolve => firstBrowser.once("disconnected", resolve));
+  const closed = await call(owner, beta, "browser_tabs", { action: "close" });
+  assert.match(resultText(closed), /No open tabs/u);
+  await retired;
+  assert.equal(firstBrowser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+
   await owner.manage(alpha, { action: "connect" });
   await waitReady(owner);
   assert.equal(launches, 2);
-  assert.deepEqual((await owner.panel({ action: "view" })).tabs, []);
+  assert.match(resultText(await call(owner, alpha, "browser_tabs", { action: "list" })), /No open tabs/u);
   await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/read" });
   assert.match(resultText(await call(owner, alpha, "browser_snapshot", {})), /Profile remembered/u);
+  const secondBrowser = context.browser();
+  await owner.stop();
+  assert.equal(secondBrowser.isConnected(), false);
+  assert.equal((await owner.manage(alpha, { action: "status" })).state, "idle");
 });

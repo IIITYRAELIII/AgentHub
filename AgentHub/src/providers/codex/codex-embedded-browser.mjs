@@ -82,7 +82,7 @@ async function openOfficialClient(context, page, output) {
 
 async function outputArguments(directory, name, args) {
   if (name !== "browser_take_screenshot" && (name !== "browser_snapshot" || args.filename === undefined)) return args;
-  const filename = args.filename ?? `screenshot-${randomUUID()}.${args.type === "jpeg" ? "jpeg" : "png"}`;
+  const filename = args.filename ?? `screenshot-${randomUUID()}.${["jpeg", "webp"].includes(args.type) ? args.type : "png"}`;
   if (typeof filename !== "string" || !filename || path.basename(filename) !== filename || /[:\\/]/u.test(filename)
     || filename === "." || filename === "..") {
     throw new Error("Use a filename in the Stream's browser output directory");
@@ -101,41 +101,84 @@ export class CodexEmbeddedBrowser {
   #work = new Map();
   #streams = new Map();
   #tabs = new Map();
+  #pageTabs = new WeakMap();
+  #opening = new Set();
   #context;
   #starting;
+  #closing;
+  #idleTimer;
+  #idleGraceMs;
   #abort;
   #error;
   #accepting = true;
 
-  constructor({ dataDir, launch = launchEmbeddedChromium }) {
+  constructor({ dataDir, launch = launchEmbeddedChromium, idleGraceMs = 15_000 }) {
     this.directory = path.resolve(dataDir, "embedded-browser");
     this.launch = launch;
+    this.#idleGraceMs = idleGraceMs;
   }
 
   resume() { this.#accepting = true; }
 
   async stop() {
     this.#accepting = false;
+    this.#cancelIdle();
     this.#abort?.abort();
     await this.#starting;
     // Closing the context also releases pending page operations and the process.
-    const context = this.#context;
-    await context?.close();
+    await (this.#closing ?? this.#context?.close());
     await Promise.allSettled(this.#work.values());
-    await Promise.allSettled([...this.#streams.values()].map(({ client }) => client?.close()));
-    this.#streams.clear();
+    await this.#closeClients();
     this.#tabs.clear();
     this.#context = null;
     this.#error = null;
   }
 
+  async #closeClients() {
+    const streams = [...this.#streams.values()];
+    this.#streams.clear();
+    await Promise.allSettled(streams.map(({ client }) => client?.close()));
+  }
+
+  #cancelIdle() {
+    clearTimeout(this.#idleTimer);
+    this.#idleTimer = null;
+  }
+
+  #scheduleIdle() {
+    if (!this.#accepting || !this.#context || this.#starting || this.#closing
+        || this.#work.size || this.#tabs.size || this.#idleTimer) return;
+    const context = this.#context;
+    // A caller can discover readiness and open its first tab after connect.
+    // Once there are no pages or admitted commands, this is a one-shot grace.
+    this.#idleTimer = setTimeout(() => {
+      this.#idleTimer = null;
+      if (!this.#accepting || this.#context !== context || this.#work.size || this.#tabs.size) return;
+      this.#closing = Promise.resolve().then(async () => {
+        await context.close();
+        await this.#closeClients();
+      }).catch(() => {
+        this.#error = "Could not release the idle Hub browser";
+      }).finally(() => { this.#closing = null; });
+    }, this.#idleGraceMs);
+    this.#idleTimer.unref();
+  }
+
   #start() {
     if (!this.#accepting) throw new Error("The Hub browser is stopping");
-    if (this.#context || this.#starting) return;
+    if (this.#starting) return;
+    this.#cancelIdle();
+    if (this.#context && !this.#closing) {
+      this.#scheduleIdle();
+      return;
+    }
     this.#error = null;
     const controller = new AbortController();
     this.#abort = controller;
     this.#starting = (async () => {
+      await this.#closing;
+      controller.signal.throwIfAborted();
+      if (this.#context) return;
       const context = await this.launch(this.directory, controller.signal);
       try {
         controller.signal.throwIfAborted();
@@ -144,12 +187,15 @@ export class CodexEmbeddedBrowser {
         // the Hub session, including reopened session work after joining.
         await Promise.all(context.pages().map(page => page.close()));
         controller.signal.throwIfAborted();
-        context.on("page", page => this.#register(page));
+        context.on("page", page => this.#register(context, page));
         context.once("close", () => {
           if (this.#context !== context) return;
           this.#context = null;
+          this.#cancelIdle();
           this.#tabs.clear();
-          this.#error = "Chromium disconnected. Reconnect to restart the Hub browser.";
+          if (!this.#closing && this.#accepting) {
+            this.#error = "Chromium disconnected. Reconnect to restart the Hub browser.";
+          }
         });
         this.#context = context;
       } catch (error) {
@@ -161,37 +207,71 @@ export class CodexEmbeddedBrowser {
     }).finally(() => {
       this.#abort = null;
       this.#starting = null;
+      this.#scheduleIdle();
     });
   }
 
   #status() {
-    return { route: "embedded", state: this.#context ? "ready" : this.#starting ? "starting" : this.#error ? "failed" : "idle",
-      ...(this.#error && { error: this.#error }) };
+    const state = this.#starting ? "starting" : this.#closing ? "idle"
+      : this.#context ? "ready" : this.#error ? "failed" : "idle";
+    return { route: "embedded", state, ...(this.#error && { error: this.#error }) };
   }
 
-  #register(page) {
-    const tab = { id: randomUUID(), page, owner: null, streamId: null, frame: null, capture: null };
-    this.#tabs.set(tab.id, tab);
-    page.once("close", () => this.#tabs.delete(tab.id));
-    tab.opener = page.opener().then(async opener => {
-      if (!opener) return;
-      const parent = [...this.#tabs.values()].find(candidate => candidate.page === opener);
-      await parent?.opener;
-      tab.owner ??= parent?.owner ?? null;
-      tab.streamId ??= parent?.streamId ?? null;
-    }).catch(() => {});
-    return tab;
+  #register(context, page) {
+    const tab = { id: randomUUID(), page, owner: null, ownership: Promise.withResolvers() };
+    this.#pageTabs.set(page, tab);
+    page.once("close", () => {
+      tab.ownership.resolve(null);
+      this.#tabs.delete(tab.id);
+      this.#scheduleIdle();
+    });
+    void this.#inheritPopup(context, tab);
   }
 
-  async #open(owner, streamId = owner) {
-    const context = this.#context;
-    if (!context) throw unavailable();
-    const page = await context.newPage();
-    const tab = [...this.#tabs.values()].find(candidate => candidate.page === page);
-    if (!tab) throw noPage();
+  #assignTab(tab, owner) {
     tab.owner = owner;
-    tab.streamId = streamId;
-    return tab;
+    this.#tabs.set(tab.id, tab);
+    tab.ownership.resolve(owner);
+    this.#cancelIdle();
+  }
+
+  async #inheritPopup(context, tab) {
+    const { page } = tab;
+    const opener = await page.opener().catch(() => null);
+    const parent = this.#pageTabs.get(opener);
+    const owner = await parent?.ownership.promise;
+    if (tab.owner || this.#context !== context || page.isClosed() || this.#closing) return;
+    if (owner && !owner.retiring) {
+      this.#assignTab(tab, owner);
+      return;
+    }
+    if (!parent) {
+      // Playwright may publish an explicit open before returning its exact Page.
+      // Only orphan cleanup waits for unassigned opens; those opens own no tabs yet.
+      await Promise.allSettled(this.#opening);
+    }
+    if (tab.owner || this.#context !== context || page.isClosed() || this.#closing) return;
+    tab.ownership.resolve(null);
+    // Unverified pages never enter the working tab list. Context retirement
+    // releases them even when an individual close is still pending.
+    void page.close().catch(() => {});
+  }
+
+  async #open(owner) {
+    const context = this.#context;
+    if (!context || this.#closing) throw unavailable();
+    const opening = context.newPage().then(page => {
+      const tab = this.#pageTabs.get(page);
+      if (!tab || page.isClosed() || this.#context !== context || !this.#accepting) throw noPage();
+      this.#assignTab(tab, owner);
+      return tab;
+    });
+    this.#opening.add(opening);
+    try {
+      return await opening;
+    } finally {
+      this.#opening.delete(opening);
+    }
   }
 
   #tab(id) {
@@ -201,13 +281,18 @@ export class CodexEmbeddedBrowser {
   }
 
   #inStream(id, fn) {
+    this.#cancelIdle();
     const result = (this.#work.get(id) ?? Promise.resolve()).then(() => {
       if (!this.#accepting) throw new Error("The Hub browser is stopping");
       return fn();
     });
     const tail = result.catch(() => {});
     this.#work.set(id, tail);
-    void tail.then(() => { if (this.#work.get(id) === tail) this.#work.delete(id); });
+    void tail.then(() => {
+      if (this.#work.get(id) !== tail) return;
+      this.#work.delete(id);
+      this.#scheduleIdle();
+    });
     return result;
   }
 
@@ -220,17 +305,24 @@ export class CodexEmbeddedBrowser {
       return this.#status();
     }
     if (action === "disconnect") return this.#inStream(id, async () => {
-      await Promise.all([...this.#tabs.values()].map(async tab => {
-        await tab.opener;
-        if (tab.owner === id && !tab.page.isClosed()) await tab.page.close();
-      }));
+      await this.#closing;
       const stream = this.#streams.get(id);
-      await stream?.client?.close();
-      this.#streams.delete(id);
+      if (stream) {
+        stream.retiring = true;
+        try {
+          const tabs = [...this.#tabs.values()].filter(tab => tab.owner === stream);
+          await Promise.all(tabs.map(tab => tab.page.close()));
+          await stream.client?.close();
+          this.#streams.delete(id);
+        } catch (error) {
+          stream.retiring = false;
+          throw error;
+        }
+      }
       return { ...this.#status(), disconnected: true };
     });
     if (action === "tools") return this.#inStream(id, async () => {
-      if (!this.#context) return this.#status();
+      if (!this.#context || this.#closing) return this.#status();
       const stream = await this.#stream(id);
       const selected = this.#tabs.get(stream.selected)?.page ?? null;
       const { tools } = await (await this.#client(stream, selected)).listTools();
@@ -244,7 +336,7 @@ export class CodexEmbeddedBrowser {
     if (!stream) {
       const output = path.join(this.directory, "outputs", createHash("sha256").update(id).digest("hex"));
       await mkdir(output, { recursive: true });
-      stream = { id, output, listed: [], selected: null, client: null, clientPage: null };
+      stream = { id, output, listed: [], selected: null, client: null, clientPage: null, retiring: false };
       this.#streams.set(id, stream);
     }
     return stream;
@@ -267,7 +359,7 @@ export class CodexEmbeddedBrowser {
     if (!tabActions.has(action)) throw new Error("Unknown browser tab action");
     if (action === "new") {
       const address = url === undefined ? null : navigationUrl(url);
-      const tab = await this.#open(stream.id);
+      const tab = await this.#open(stream);
       stream.selected = tab.id;
       if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
     }
@@ -276,8 +368,7 @@ export class CodexEmbeddedBrowser {
       const tab = this.#tab(id);
       if (action === "select") stream.selected = tab.id;
       else {
-        await tab.opener;
-        if (tab.owner !== stream.id) throw new Error("A Stream may close only tabs it opened");
+        if (tab.owner !== stream) throw new Error("A Stream may close only tabs it opened");
         await tab.page.close();
         if (stream.selected === id) stream.selected = null;
       }
@@ -291,12 +382,12 @@ export class CodexEmbeddedBrowser {
     assertCaller(context);
     return this.#inStream(context.streamId, async () => {
       try {
-        if (!this.#context) throw unavailable();
+        if (!this.#context || this.#closing) throw unavailable();
         const stream = await this.#stream(context.streamId);
         if (name === "browser_tabs") return await this.#manageTabs(stream, args);
         if (!pageTools.has(name)) throw new Error("Unknown Hub browser tool");
         if (name === "browser_navigate") navigationUrl(args.url);
-        const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream.id);
+        const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream);
         stream.selected = tab.id;
         const client = await this.#client(stream, tab.page);
         const toolArgs = await outputArguments(stream.output, name, args);
@@ -307,64 +398,5 @@ export class CodexEmbeddedBrowser {
         return inputError(error);
       }
     });
-  }
-
-  async panel({ action, tabId, frameId, url, streamId, x, y, deltaX, deltaY, key, text }) {
-    if (!this.#accepting && action !== "view") throw new Error("The Hub browser is stopping");
-    if (action === "start") this.#start();
-    else if (action === "new") {
-      const address = url === undefined ? null : navigationUrl(url);
-      const projectionStream = typeof streamId === "string" && streamId ? streamId : null;
-      const tab = await this.#open(null, projectionStream);
-      if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
-      return { selected: tab.id };
-    } else if (action === "view") {
-      const tabs = [...this.#tabs.values()];
-      const tab = tabId === undefined ? null : this.#tabs.get(tabId);
-      const [frame] = await Promise.all([
-        tab ? this.#capture(tab) : null,
-        ...tabs.map(item => item.opener),
-      ]);
-      return { ...this.#status(),
-        tabs: tabs.filter(item => this.#tabs.has(item.id)).map(({ id, page, streamId }) => ({ id, url: page.url(), streamId })),
-        ...(frame && frame.id !== frameId && { frame }) };
-    } else {
-      const { page } = this.#tab(tabId);
-      if (action === "close") await page.close();
-      else if (action === "navigate") await page.goto(navigationUrl(url), { waitUntil: "domcontentloaded" });
-      else if (action === "back") await page.goBack({ waitUntil: "domcontentloaded" });
-      else if (action === "reload") await page.reload({ waitUntil: "domcontentloaded" });
-      else if (action === "click" || action === "scroll") {
-        const size = page.viewportSize();
-        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= size.width || y >= size.height) {
-          throw new Error("Invalid browser viewport coordinates");
-        }
-        if (action === "click") await page.mouse.click(x, y);
-        else {
-          if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) throw new Error("Invalid browser scroll");
-          await page.mouse.move(x, y);
-          await page.mouse.wheel(deltaX, deltaY);
-        }
-      } else if (action === "key" && typeof key === "string" && key.length <= 60) await page.keyboard.press(key);
-      else if (action === "text" && typeof text === "string" && text.length <= 20_000) await page.keyboard.insertText(text);
-      else throw new Error("Unknown Hub browser panel action");
-    }
-    return this.#status();
-  }
-
-  #capture(tab) {
-    if (tab.capture) return tab.capture;
-    if (tab.frame && Date.now() - tab.frame.at < 125) return tab.frame;
-    tab.capture = (async () => {
-      const jpeg = await tab.page.screenshot({ type: "jpeg", quality: 65, timeout: 2_500 });
-      const { width, height } = tab.page.viewportSize();
-      tab.frame = { id: createHash("sha256").update(jpeg).digest("base64url"), at: Date.now(),
-        width, height, jpeg: jpeg.toString("base64") };
-      return tab.frame;
-    })().catch(error => {
-      if (!tab.page.isClosed()) throw error;
-      return null;
-    }).finally(() => { tab.capture = null; });
-    return tab.capture;
   }
 }

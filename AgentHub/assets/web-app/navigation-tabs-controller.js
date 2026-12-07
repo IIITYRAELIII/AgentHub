@@ -7,7 +7,6 @@
     "dashboard",
     "journal",
     "statistics",
-    "browser",
     "background",
     "server",
   ]);
@@ -15,7 +14,6 @@
     "dashboard",
     "journal",
     "statistics",
-    "browser",
     "background",
     "server",
   ]);

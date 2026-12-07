@@ -52,11 +52,11 @@ Start every inter-stream message with a descriptive plain-text title of no more 
 - After requesting review, continue independent work if available; otherwise end the turn. Do not poll the reviewer unnecessarily.
 - Send Inter-Stream replies through `hub_stream_message_send` with `mode=steer`. The Hub may queue them when steering is unavailable. Use `mode=queue` for replies only when the user explicitly requests delivery after the current turn.
 
-## Browser in Hub
+## Agent browser
 
 - Connect with `hub_browser_session` (`action: "connect"`). If it reports `starting`, check `action: "status"` for `ready`.
 - Get Playwright schemas with `action: "tools"`. Use `hub_browser_call` with `browser_tabs` to list and select tabs. Reuse an existing working tab when possible.
-- To hand a page to the user, ask them to open it in Hub's **Browser** tab. When finished, close the tabs you opened or use `action: "disconnect"` to close this Stream's working tabs.
+- When finished, close the tabs you opened or use `action: "disconnect"` to close this Stream’s tabs.
 
 ## Final responses
 
