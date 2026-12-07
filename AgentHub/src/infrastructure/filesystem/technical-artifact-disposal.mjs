@@ -200,7 +200,7 @@ export class TechnicalArtifactDisposal {
             const effect = async () => {
               if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
               return this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial,
-                explicitDisposal: true, batchKind: kind,
+                explicitDisposal: true, batchKind: kind, dataDir: this.dataDir,
                 onProducerClose: value => recordTaskOperationTiming("native-retire:producer-close", value) });
             };
             if (kind !== "shared-git") return effect();

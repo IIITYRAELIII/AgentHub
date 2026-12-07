@@ -677,7 +677,9 @@ For managed dev and Task linked worktrees, an absent external repository and abs
 named registration are recorded separately from reachable object storage.
 Restoring either changes the dependency proof before the next batch.
 Explicit disposal and native object provisioning share the native Git object
-store lease only while an effect batch unlinks shared Git object names.
+store lease only while an effect batch unlinks hardlinks to pool files.
+The native executor identifies these aliases by the file's volume-relative
+hardlink names under the owned pool, regardless of the name in the disposal plan.
 The native executor separates ordinary files and directory cleanup from those
 batches. Existing process and repository custody checks precede the pool
 lease, and unlink keeps the original inventory and file identity checks.

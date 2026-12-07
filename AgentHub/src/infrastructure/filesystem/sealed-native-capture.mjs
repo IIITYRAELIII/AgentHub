@@ -35,10 +35,11 @@ function run(mode, input) {
   });
 }
 export async function retireSealedNativeCapture(root, plan, sha256, {
-  allowPartial = false, onProducerClose, explicitDisposal = false, batchKind = "",
+  allowPartial = false, onProducerClose, explicitDisposal = false, batchKind = "", dataDir,
 } = {}) {
   if (!path.isAbsolute(root) || !path.isAbsolute(plan) || !/^[a-f0-9]{64}$/u.test(sha256) || typeof allowPartial !== "boolean" || typeof explicitDisposal !== "boolean") throw new TypeError("Exact native capture proof required");
-  if (!["", "ordinary", "shared-git"].includes(batchKind) || (batchKind && !explicitDisposal)) throw new TypeError("Invalid disposal batch kind");
+  if (!["", "ordinary", "shared-git"].includes(batchKind)
+      || (batchKind && (!explicitDisposal || !path.isAbsolute(dataDir ?? "")))) throw new TypeError("Invalid disposal batch kind");
   const validate = raw => {
     const result = JSON.parse(raw);
     if (!["complete", "partial"].includes(result.status) || !Number.isSafeInteger(result.files) || result.files < 0 || result.files > 64
@@ -51,7 +52,7 @@ export async function retireSealedNativeCapture(root, plan, sha256, {
     try {
       const result = await executeScopedCaptureRetirement(source, trustedWindowsPowerShellPath(process.env), {
         SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial, explicitDisposal, batchKind }),
+        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial, explicitDisposal, batchKind, dataDir }),
       }, validate, onProducerClose);
       recordTaskOperationTiming("native-retire:native-phases", { ...result.nativeTelemetry, owningBatch: Boolean(onProducerClose) });
       return result;

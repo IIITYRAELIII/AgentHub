@@ -21,6 +21,7 @@ import { captureRuntimeReleaseBinding } from "../../../src/infrastructure/filesy
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const absent = async root => lstat(root).catch(error => { if (error.code === "ENOENT") return null; throw error; });
@@ -165,13 +166,15 @@ test("native Integrate and technical disposal share the lease only for shared Gi
   const gitAt = (cwd, args, options) => runTaskGitCommand(args, { ...options, cwd });
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   const objects = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store, gitAt });
+  let inventoryReady = false, held = false;
   const heldObjects = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store,
-    async gitAt(cwd, args, options) {
-      if (cwd === f.primary && args.includes("rev-list")) {
+    gitAt,
+    async assertCurrent() {
+      if (inventoryReady && !held) {
+        held = true;
         entered.resolve();
         await release.promise;
       }
-      return gitAt(cwd, args, options);
     },
   });
   const compose = (root, taskId, owner) => mergeSelectedResults({
@@ -194,18 +197,27 @@ test("native Integrate and technical disposal share the lease only for shared Gi
     .find(file => file.endsWith(".pack")));
   const pool = path.join(objects.repository, packRelative), alias = path.join(target, ".git", packRelative);
   const nestedAlias = path.join(target, "nested.git", packRelative);
+  const opaqueAlias = path.join(target, ".git", "d-retained-pack.snapshot");
+  const unrelatedAlias = path.join(target, ".git", "c-archive.git", packRelative);
   await mkdir(path.dirname(nestedAlias), { recursive: true });
+  await mkdir(path.dirname(unrelatedAlias), { recursive: true });
   await link(pool, nestedAlias);
+  await link(pool, opaqueAlias);
+  await link(f.shared, unrelatedAlias);
   const before = await lstat(pool, { bigint: true });
   assert.equal((await lstat(alias, { bigint: true })).ino, before.ino);
+  assert.equal((await lstat(opaqueAlias, { bigint: true })).ino, before.ino);
   assert.ok(before.nlink >= 2n);
   const operationId = "shared-alias-disposal";
   let stopAfterSharedBatch = true;
   const createOwner = store => new TaskGitWorkspaceService({
     dataDir: f.dataDir, readClaimCustodyNamespace: () => null, recordTiming: () => {},
   }).artifactRetentionOwner({ taskBoard: { retentionTasks: () => f.tasks, task: () => f.tasks[0] },
-    store, readGeneration: () => null, isStopping: () => stopAfterSharedBatch
-      && store.getReadonly(operationId)?.metadata.technicalDisposalLastResult?.sharedObjectsUnlinked > 0 });
+    store, readGeneration: () => null, isStopping: () => {
+      const progress = store.getReadonly(operationId)?.metadata;
+      return stopAfterSharedBatch && progress?.technicalDisposalBatchSequence > 1
+        && progress.technicalDisposalLastResult?.sharedObjectsUnlinked > 0;
+    } });
   const owner = createOwner(f.store);
   const candidate = { ...f.candidate, root: target, cursor: target, id: sha(JSON.stringify([f.candidate.category, target])) };
   const preview = await owner.preview({ candidate });
@@ -214,14 +226,17 @@ test("native Integrate and technical disposal share the lease only for shared Gi
     status: "running", metadata: { owner: owner.id, candidate, binding: preview.binding, admitted: true } });
   const competing = path.join(f.root, "competing-integrate");
   await mkdir(competing);
-  const integrated = compose(competing, "second-integrate", heldObjects);
+  const integrated = withTaskOperationTiming({ operationId: "fixture-pool-link",
+    record(event) { if (event.stage === "native:object-inventory-size") inventoryReady = true; },
+  }, () => compose(competing, "second-integrate", heldObjects));
   await Promise.race([entered.promise, integrated.then(() => assert.fail("Integrate never held the pool lease"))]);
   const input = { operationId, candidate, binding: preview.binding };
   const deleting = owner.prune(input);
   try {
-    const config = path.join(target, ".git", "config");
-    for (let tries = 0; await absent(config) && tries < 120; tries++) await wait(100);
-    assert.equal(await absent(config), null, "regular files progress while Integrate holds the pool lease");
+    for (let tries = 0; !f.store.getReadonly(operationId).metadata.technicalDisposalBatchSequence && tries < 120; tries++) await wait(100);
+    assert.equal(await absent(path.join(target, ".git", "config")), null, "regular files progress while Integrate holds the pool lease");
+    assert.equal(await absent(unrelatedAlias), null, "a Git-shaped hardlink outside the pool does not wait");
+    assert.equal((await lstat(opaqueAlias, { bigint: true })).ino, before.ino, "a renamed pool alias waits for the lease");
     assert.equal((await lstat(alias, { bigint: true })).ino, before.ino, "shared alias waits for that lease");
     assert.equal((await lstat(nestedAlias, { bigint: true })).ino, before.ino);
     assert.equal((await lstat(pool, { bigint: true })).ctimeNs, before.ctimeNs);
@@ -231,7 +246,7 @@ test("native Integrate and technical disposal share the lease only for shared Gi
   assert.match(interrupted.reason, /owner stopping/u);
   const checkpoint = f.store.getReadonly(operationId);
   assert.ok(checkpoint.metadata.technicalDisposalLastResult.sharedObjectsUnlinked > 0);
-  assert.equal(await absent(alias), null);
+  assert.equal(await absent(opaqueAlias), null);
   assert.ok(await lstat(target));
   stopAfterSharedBatch = false;
   const disposal = await createOwner(new MaintenanceOperationStore({ dataDir: f.dataDir })).reconcile(input);

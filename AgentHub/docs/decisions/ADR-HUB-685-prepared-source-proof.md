@@ -30,7 +30,8 @@ binding.
 
 Windows unlink of a hardlink can change the change time of the shared file
 without changing its bytes. The explicit disposal owner joins the existing
-object pool lease for the bounded native batch that can unlink shared Git
-names. Other files and directory removal use the ordinary batch. This keeps
+object pool lease for the bounded native batch that can unlink a file with
+another hardlink under the pool, even when its disposal name has changed.
+Other files and directory removal use the ordinary batch. This keeps
 provisioning's file identity and time checks in force and leaves the original
 disposal plan and cursor under the same receipt.
