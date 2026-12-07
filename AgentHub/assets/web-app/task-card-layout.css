@@ -8,13 +8,31 @@
 
 .task-card-modal[open] {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .task-card-modal .task-card-content {
   max-height: none;
   min-height: 0;
   overflow-y: auto;
+}
+
+.task-card-modal[open]:not(.is-editing) {
+  align-content: start;
+  grid-template-rows: max-content max-content;
+  overflow-y: auto;
+  scroll-padding-block-start: 5rem;
+}
+
+.task-card-modal:not(.is-editing) > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-1);
+}
+
+.task-card-modal:not(.is-editing) > .task-card-content {
+  overflow: visible;
 }
 
 .task-card-modal .task-card-editor textarea {
@@ -24,6 +42,73 @@
 .task-card-modal .task-card-editor [data-task-card-description] {
   overflow-y: hidden;
   resize: none;
+}
+
+.task-card-preview {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.task-card-preview-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.task-card-preview-meta strong {
+  font: 0.75rem var(--font-mono);
+}
+
+.task-card-preview h3 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.task-card-metadata {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 0.65rem;
+}
+
+.task-card-metadata .task-card-executor {
+  overflow-wrap: anywhere;
+}
+
+.task-card-preview-description {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 0.6rem;
+  font-size: 0.8rem;
+}
+
+.task-card-description-text {
+  color: var(--text-muted);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  max-block-size: min(8rem, 24dvh);
+}
+
+.is-description-expanded .task-card-description-text {
+  max-block-size: var(--task-card-description-room, min(30rem, 50dvh));
+}
+
+.task-card-preview-description .board-task-quiet {
+  justify-self: end;
+}
+
+.task-card-modal.is-editing :is(.task-card-preview, .task-card-preview-description),
+.task-card-modal:not(.is-editing) :is(.task-card-edit-field, .task-card-editor > button[type="submit"]) {
+  display: none;
 }
 
 .task-card-checklist {
