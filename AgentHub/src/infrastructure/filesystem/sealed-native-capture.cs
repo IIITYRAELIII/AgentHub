@@ -22,6 +22,10 @@ public static class AgentHubSealedNativeCapture {
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int c,IntPtr b,uint n);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool SetFileInformationByHandle(SafeFileHandle h,int c,ref uint d,uint n);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder name,uint size,uint flags);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern IntPtr FindFirstFileNameW(string path,uint flags,ref uint size,StringBuilder name);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern bool FindNextFileNameW(IntPtr search,ref uint size,StringBuilder name);
+  [DllImport("kernel32.dll")] private static extern bool FindClose(IntPtr search);
   private const uint Read=0x80000000, Delete=0x10000, Attr=0x80, Reparse=0x400, DirBit=0x10;
   private static readonly StringComparer Case=StringComparer.OrdinalIgnoreCase;
   private sealed class Dir { public string Path,Relative; public SafeFileHandle Handle; }
@@ -58,6 +62,43 @@ public static class AgentHubSealedNativeCapture {
   }
   private static string Hash(Stream stream) {using(SHA256 h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(stream)).Replace("-","").ToLowerInvariant();}
   private static void DisposeEntry(SafeFileHandle h) {uint f=0x13;if(!SetFileInformationByHandle(h,21,ref f,4))throw new IOException("capture-disposition-refused:"+Marshal.GetLastWin32Error());}
+  // NTFS link names are relative to the file's volume. Anchor the pool prefix
+  // to the opened data directory so drive aliases do not change classification.
+  private sealed class PoolAliases : IDisposable {
+    private readonly SafeFileHandle data;
+    private readonly uint volume;
+    private readonly string prefix;
+    private readonly StringBuilder name=new StringBuilder(32768);
+    public PoolAliases(string dataDir) {
+      data=CreateFileW(Full(dataDir),Attr,3,IntPtr.Zero,3,0x2200000,IntPtr.Zero);
+      try {
+        Info i=Information(data);
+        if((i.Attributes&DirBit)==0)throw new IOException("capture-pool-anchor-refused");
+        volume=i.Volume;
+        const uint volumeNameNone=4;
+        uint length=GetFinalPathNameByHandleW(data,name,(uint)name.Capacity,volumeNameNone);
+        if(length==0||length>=name.Capacity||name[0]!='\\')throw new IOException("capture-pool-anchor-unavailable");
+        prefix=name.ToString().TrimEnd('\\')+@"\native-git-objects\sha1\";
+      }catch{data.Dispose();throw;}
+    }
+    public bool Contains(string target,Info file) {
+      if(file.Links<2||file.Volume!=volume)return false;
+      uint size=(uint)name.Capacity;
+      IntPtr search=FindFirstFileNameW(target,0,ref size,name);
+      if(search==new IntPtr(-1))throw new IOException("capture-hardlink-names-unavailable:"+Marshal.GetLastWin32Error());
+      try {
+        uint count=0;
+        do {
+          if(name.ToString().StartsWith(prefix,StringComparison.OrdinalIgnoreCase))return true;
+          if(++count>file.Links)throw new IOException("capture-hardlink-names-changed");
+          size=(uint)name.Capacity;
+        }while(FindNextFileNameW(search,ref size,name));
+        if(Marshal.GetLastWin32Error()!=38||count!=file.Links)throw new IOException("capture-hardlink-names-changed");
+        return false;
+      }finally{FindClose(search);}
+    }
+    public void Dispose(){data.Dispose();}
+  }
   private static string Full(string value) {
     string full=Path.GetFullPath(value).TrimEnd('\\','/');
     if(!Path.IsPathRooted(value)||Case.Equals(full,Path.GetPathRoot(full).TrimEnd('\\','/')))throw new IOException("capture-root-refused");return Long(full);
@@ -115,12 +156,16 @@ public static class AgentHubSealedNativeCapture {
     try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,false);}
     finally{lastRetirementTimings=timing.Finish();}
   }
-  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial) {
+  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial,string batchKind,string dataDir) {
     var timing=new RetirementTiming();lastRetirementTimings="{}";
-    try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true);}
+    try {
+      if(batchKind!=""&&batchKind!="ordinary"&&batchKind!="shared-git")throw new IOException("capture-disposal-batch-kind");
+      using(var pool=batchKind==""?null:new PoolAliases(dataDir))
+        return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true,batchKind,pool);
+    }
     finally{lastRetirementTimings=timing.Finish();}
   }
-  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal) {
+  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal,string batchKind="",PoolAliases pool=null) {
     Mode();string root=Full(selectedRoot);var ancestors=Ancestors(root);var dirs=new List<Dir>();
     try {
       Dictionary<string,object> plan;
@@ -166,24 +211,43 @@ public static class AgentHubSealedNativeCapture {
         var ordered=new List<string>(files.Keys);ordered.Sort(Case);
         timing.Next("hashUnlinkMs");
         int removed=0,sharedRemoved=0;long bytes=0,allocation=0;var clock=System.Diagnostics.Stopwatch.StartNew();
+        string nextBatch=null;
         foreach(string relative in ordered) {
           Asset a=files[relative];string target=root+"\\"+relative.Replace('/','\\');
           if(!File.Exists(target)){if(allowPartial)continue;throw new IOException("capture-file-disappeared");}
-          if(removed>=64||(removed>0&&(bytes+a.Bytes>256L*1024*1024||clock.ElapsedMilliseconds>=10000)))break;
+          if(removed>=64||(removed>0&&(bytes+a.Bytes>256L*1024*1024||clock.ElapsedMilliseconds>=10000))){
+            if(batchKind=="shared-git")nextBatch=batchKind;
+            break;
+          }
           using(var h=Open(target,false,true,a.Shared))using(var stream=new FileStream(h,FileAccess.Read)) {
-            Match(h,a);string digest=Hash(stream);timing.Increment("hashedFiles");timing.Values["hashedBytes"]=Convert.ToInt64(timing.Values["hashedBytes"])+a.Bytes;
+            Match(h,a);
+            if(batchKind!=""){
+              string kind=pool.Contains(target,Information(h))?"shared-git":"ordinary";
+              if(kind!=batchKind){nextBatch=kind;break;}
+            }
+            string digest=Hash(stream);timing.Increment("hashedFiles");timing.Values["hashedBytes"]=Convert.ToInt64(timing.Values["hashedBytes"])+a.Bytes;
             if(digest!=a.Hash)throw new IOException("capture-file-hash-changed");Match(h,a);
-            Info i=Information(h);if(i.Links==1)allocation+=Allocated(h);else sharedRemoved++;
+            Info i=Information(h);
+            if(batchKind=="ordinary"&&pool.Contains(target,i)){nextBatch="shared-git";break;}
+            if(i.Links==1)allocation+=Allocated(h);else sharedRemoved++;
             DisposeEntry(h);
             timing.Increment("unlinkedFiles");
           }
           removed++;bytes+=a.Bytes;
         }
         timing.Next("directoryCleanupMs");
-        for(int n=dirs.Count-1;n>0;n--)if(Empty(dirs[n].Path)){Streams(dirs[n].Handle,true);DisposeEntry(dirs[n].Handle);dirs[n].Handle.Dispose();}
-        bool complete=Empty(root);
+        // A shared Git batch owns only names in the pool's effect window.
+        // Ordinary batches finish empty-directory removal outside its lease.
+        bool complete=false;
+        if(batchKind!="shared-git"&&(removed>0||nextBatch==null)){
+          for(int n=dirs.Count-1;n>0;n--)if(Empty(dirs[n].Path)){Streams(dirs[n].Handle,true);DisposeEntry(dirs[n].Handle);dirs[n].Handle.Dispose();}
+          complete=Empty(root);
+        }
+        if(batchKind=="shared-git"&&nextBatch==null)nextBatch="ordinary";
         if(complete){Streams(rh,true);Match(Information(rh),Map(plan["root"]));DisposeEntry(rh);}
-        return Serializer().Serialize(new Dictionary<string,object>{{"status",complete?"complete":"partial"},{"files",removed},{"logicalBytes",bytes},{"allocatedBytesUnlinked",allocation},{"sharedObjectsUnlinked",sharedRemoved}});
+        var result=new Dictionary<string,object>{{"status",complete?"complete":"partial"},{"files",removed},{"logicalBytes",bytes},{"allocatedBytesUnlinked",allocation},{"sharedObjectsUnlinked",sharedRemoved}};
+        if(nextBatch!=null)result.Add("nextBatch",nextBatch);
+        return Serializer().Serialize(result);
       }
     }finally{for(int n=dirs.Count-1;n>=0;n--)dirs[n].Handle.Dispose();for(int n=ancestors.Count-1;n>=0;n--)ancestors[n].Dispose();}
   }

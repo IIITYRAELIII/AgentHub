@@ -1677,6 +1677,10 @@ export class TaskGitWorkspaceService {
               await this.#assertRepositoryProcessTreeClear(target);
               await assertTechnicalGroupProcessQuiescent(target);
             },
+            withSharedGitLease: effect => scope.objects.withLease(async () => {
+              await scope.lease.assertOwned(); await installation.assertOwned();
+              return effect();
+            }),
             assertOpenCaptureClean: async () => {
               if (await scope.gitAt(target, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"])) {
                 throw Error("Open Task native copy has uncommitted work");

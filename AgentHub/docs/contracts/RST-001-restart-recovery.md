@@ -1257,3 +1257,9 @@ physical-ID/net accounting remain mandatory. No new archive of disposable bodies
 is required; no background discovery, ordinary Task completion bypass, generic
 user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
 applicability keeps a group; other positive groups remain independent.
+The native executor can stop at the boundary between ordinary files and
+hardlinks to the owned Git pool, including renamed aliases. A batch that only
+reports this boundary leaves the original cursor unchanged. Actual shared Git
+effects use the existing pool lease. Ordinary batches exclude pool publication
+through the membership lease, including while the native effect is joined.
+The existing SQLite checkpoint follows the completed or joined native effect.

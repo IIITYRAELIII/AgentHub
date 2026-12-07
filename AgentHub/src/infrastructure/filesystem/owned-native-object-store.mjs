@@ -12,6 +12,8 @@ export const NATIVE_OBJECT_STORAGE = "owned-immutable-git-objects-v1";
 const digest = value => createHash("sha256").update(value).digest("hex");
 export const nativeObjectStorageDescriptor = () => ({ kind: NATIVE_OBJECT_STORAGE,
   storeId: digest(NATIVE_OBJECT_STORAGE + ":sha1") });
+export const withNativeObjectPoolMembership = (dataDir, operation) =>
+  withInterprocessLocks([path.join(dataDir, "native-git-objects-membership")], operation);
 const oid = value => /^[a-f0-9]{40}$/u.test(value);
 const fail = message => Object.assign(new Error(message), { code: "NATIVE_OBJECT_STORAGE_UNPROVEN" });
 const absent = async file => lstat(file).then(() => false, e => { if (e.code === "ENOENT") return true; throw e; });
@@ -146,14 +148,14 @@ async function readInventory(items, read) {
   return output;
 }
 
-async function immutableLink(source, destination, assertCurrent = null) {
+async function immutableLink(source, destination, assertCurrent = null, publish = link) {
   const [parent, sourceParent, before] = await readGroup([
     () => plain(path.dirname(destination), true).then(physical),
     () => plain(path.dirname(source), true).then(physical),
     () => hashFile(source),
   ], read => read());
   if (assertCurrent) await assertCurrent();
-  try { await link(source, destination); }
+  try { await publish(source, destination); }
   catch (e) { if (e.code !== "EEXIST") throw e; }
 
   // The post-link hash belongs to the shared inode. Both names must freshly
@@ -201,14 +203,25 @@ async function linkVerifiedObject(source, destination, identity, destinationPare
 // Same maintenance-operation owner as retention. Consumers own their HEAD,
 // index, config, refs and worktree, and link immutable objects from the pool.
 export class OwnedNativeObjectStore {
+  #withPoolLease;
+
   constructor({ dataDir, gitAt, store = new MaintenanceOperationStore({ dataDir }),
     withLease = fn => withInterprocessLocks([path.join(dataDir, "native-git-objects")], fn),
     assertCurrent = async () => {}, afterCheckpoint = async () => {} }) {
     this.dataDir = path.resolve(dataDir); this.gitAt = gitAt; this.store = store;
-    this.withLease = withLease; this.assertCurrent = assertCurrent; this.afterCheckpoint = afterCheckpoint;
+    this.#withPoolLease = withLease; this.assertCurrent = assertCurrent; this.afterCheckpoint = afterCheckpoint;
     this.root = path.join(this.dataDir, "native-git-objects", "sha1");
     this.repository = path.join(this.root, "objects.git");
     this.id = digest(NATIVE_OBJECT_STORAGE + ":sha1");
+  }
+
+  // An opaque caller can publish a name into the pool. Concrete owners below
+  // keep this second lease limited to their publication step.
+  withLease(operation) {
+    return this.#withPoolLease(() => withNativeObjectPoolMembership(this.dataDir, async membership => {
+      await membership.assertOwned();
+      return operation();
+    }));
   }
 
   descriptor() { return { kind: NATIVE_OBJECT_STORAGE, storeId: this.id }; }
@@ -355,8 +368,13 @@ export class OwnedNativeObjectStore {
         finally { await h.close(); }
         const stem = "pack-" + trailer.toString("hex");
         const packDir = path.join(this.repository, "objects", "pack");
-        await immutableLink(pack, path.join(packDir, stem + ".pack"));
-        await immutableLink(idx, path.join(packDir, stem + ".idx"));
+        const publish = (name, destination) => withNativeObjectPoolMembership(this.dataDir, async membership => {
+          await this.assertCurrent();
+          await membership.assertOwned();
+          return link(name, destination);
+        });
+        await immutableLink(pack, path.join(packDir, stem + ".pack"), null, publish);
+        await immutableLink(idx, path.join(packDir, stem + ".idx"), null, publish);
       }
       if (missing.length && (await this.#missingImportObjects(objects)).length) {
         throw fail("Transferred object set is incomplete");
@@ -829,7 +847,7 @@ export class OwnedNativeObjectStore {
 
   async provision({ sourceRoot, repository, inputs, identityHash, assertOriginalProvisioning = null, recordCheckoutCustody = false }) {
     if (!/^[a-f0-9]{64}$/u.test(identityHash)) throw fail("Exact native consumer identity required");
-    return this.withLease(async () => {
+    return this.#withPoolLease(async () => {
       await measureTaskOperation("native:object-pool", () => this.#pool());
       const { row: imported, objects, shallow } = await measureTaskOperation("native:object-import",
         () => this.#import(sourceRoot, inputs));
@@ -905,7 +923,7 @@ export class OwnedNativeObjectStore {
   }
 
   async archive({ sourceRoot, binding, inventory, assertCurrent }) {
-    return this.withLease(async () => {
+    return this.#withPoolLease(async () => {
       await this.#pool(); await assertCurrent();
       const { operationId: id, objectStorage: archiveBinding } = this.archiveIntent({ binding, inventory });
       let row = await this.#create(id, archiveBinding);
@@ -1210,7 +1228,7 @@ export class OwnedNativeObjectStore {
   }
 
   async withInputMath({ sourceRoot, inputs, sources = [{ sourceRoot, inputs }] }, verify) {
-    return this.withLease(async () => {
+    return this.#withPoolLease(async () => {
       await this.#pool();
       const allInputs = [];
       for (const source of sources) {

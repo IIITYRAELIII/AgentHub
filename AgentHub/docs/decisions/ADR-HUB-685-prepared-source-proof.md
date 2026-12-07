@@ -27,3 +27,18 @@ there is no reachable Git object store through that marker. Missing custody
 under a still present repository refuses. The marker and absence are checked
 again before every batch, and restoration invalidates the admitted disposal
 binding.
+
+Windows unlink of a hardlink can change the change time of the shared file
+without changing its bytes. The explicit disposal owner joins the existing
+object pool lease for the bounded native batch that can unlink a file with
+another hardlink under the pool, even when its disposal name has changed.
+Other files and directory removal use the ordinary batch. This keeps
+provisioning's file identity and time checks in force and leaves the original
+disposal plan and cursor under the same receipt.
+
+NTFS also permits a new hardlink to be added while a verified unlink handle is
+open. Pool publishers and ordinary deletion batches therefore share a
+membership lease from classification through unlink and producer join.
+Publishing a name acquires this lease inside the pool lease. Provisioning
+already published objects requires only the pool lease. Ordinary deletion
+releases membership before it waits for the pool lease.

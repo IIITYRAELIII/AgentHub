@@ -9,7 +9,10 @@ import { TechnicalArtifactDisposal, TECHNICAL_DISPOSAL_KIND } from "../../../src
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { inventoryNativeCapture } from "../../../src/infrastructure/filesystem/native-capture-inventory.mjs";
 import { retireSealedNativeCapture } from "../../../src/infrastructure/filesystem/sealed-native-capture.mjs";
-import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { runTaskGitCommand, TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/task-git-workspace.mjs";
+import { mergeSelectedResults } from "../../../src/infrastructure/filesystem/native-release-merge.mjs";
+import { nativeObjectStorageDescriptor, OwnedNativeObjectStore } from "../../../src/infrastructure/filesystem/owned-native-object-store.mjs";
+import { setTimeout as wait } from "node:timers/promises";
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { assertDisposalUnreachable } from "../../../src/infrastructure/filesystem/technical-disposal-live-set.mjs";
@@ -18,6 +21,8 @@ import { captureRuntimeReleaseBinding } from "../../../src/infrastructure/filesy
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
+import { withInterprocessLocks } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const absent = async root => lstat(root).catch(error => { if (error.code === "ENOENT") return null; throw error; });
@@ -96,6 +101,46 @@ test("explicit disposal removes whole consumable group without archive, preservi
   assert.ok(result.allocatedBytesUnlinked > 0);
 });
 
+test("publishing an ordinary disposal inode into the pool waits for the native batch", { skip: process.platform !== "win32" }, async t => {
+  const enteredNative = Promise.withResolvers(), releaseNative = Promise.withResolvers();
+  const acquiredPool = Promise.withResolvers();
+  const f = await fixture(t, { async retire(...args) {
+    enteredNative.resolve();
+    await releaseNative.promise;
+    return retireSealedNativeCapture(...args);
+  } });
+  const pool = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store,
+    withLease: operation => withInterprocessLocks([path.join(f.dataDir, "native-git-objects")], () => {
+      acquiredPool.resolve();
+      return operation();
+    }),
+  });
+  const pack = path.join(pool.repository, "objects", "pack", "pack-" + "0".repeat(40) + ".pack");
+  await mkdir(path.dirname(pack), { recursive: true });
+  const alias = path.join(f.group, "linked-a"), before = await lstat(alias, { bigint: true });
+  const input = await f.admit();
+  const disposal = f.owner.prune(input);
+  await Promise.race([enteredNative.promise, disposal.then(result => assert.fail(result.reason))]);
+  const publication = pool.withLease(async () => {
+    const retiredBeforePublication = await absent(alias) === null;
+    await link(f.shared, pack);
+    return retiredBeforePublication;
+  });
+  try {
+    await acquiredPool.promise;
+    await wait(100);
+    assert.equal(await absent(pack), null, "pool admission stays blocked while the ordinary batch owns membership");
+    assert.equal((await lstat(alias, { bigint: true })).ctimeNs, before.ctimeNs);
+  } finally { releaseNative.resolve(); }
+  const [result, retiredBeforePublication] = await Promise.all([disposal, publication]);
+  assert.equal(result.status, "removed", result.reason);
+  assert.equal(retiredBeforePublication, true);
+  const published = await lstat(pack, { bigint: true });
+  assert.equal(published.ino, before.ino);
+  assert.equal(published.nlink, 2n);
+  assert.equal(await readFile(pack, "utf8"), "shared bytes\n");
+});
+
 test("exact prepared source evidence fences borrowers and supports SAME disposal after a stop", { skip: process.platform !== "win32" }, async t => {
   let stopping = false, stopAfterBatch = false;
   const f = await fixture(t, {
@@ -148,6 +193,131 @@ test("exact prepared source evidence fences borrowers and supports SAME disposal
   assert.deepEqual(await readFile(proof), correctProof);
   assert.equal(await readFile(f.shared, "utf8"), "shared bytes\n");
   assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, f.stats().calls);
+});
+
+test("native Integrate and technical disposal share the lease only for shared Git batches", { skip: process.platform !== "win32", timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  const commit = async text => {
+    await writeFile(path.join(f.primary, "file.txt"), text);
+    await git(f.primary, ["add", "file.txt"]);
+    await git(f.primary, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", text]);
+    return git(f.primary, ["rev-parse", "HEAD"]);
+  };
+  const base = await commit("base"), result = await commit("task result");
+  const gitAt = (cwd, args, options) => runTaskGitCommand(args, { ...options, cwd });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const objects = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store, gitAt });
+  let inventoryReady = false, held = false;
+  const heldObjects = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store,
+    gitAt,
+    async assertCurrent() {
+      if (inventoryReady && !held) {
+        held = true;
+        entered.resolve();
+        await release.promise;
+      }
+    },
+  });
+  const compose = (root, taskId, owner) => mergeSelectedResults({
+    root, sourceRoot: f.primary, baseCommit: base, gitAt,
+    tasks: [{ taskId, baseCommit: base, resultCommit: result }],
+    identity: { policy: "native-dev-merge-v1", taskId, resultCommit: result, before: base,
+      mainCommit: base, objectStorage: nativeObjectStorageDescriptor() },
+    provisionNativeObjects: input => owner.provision(input),
+    readJson: async file => (await readFile(file, "utf8").then(JSON.parse, error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })),
+    writeJson: (file, value) => writeFile(file, JSON.stringify(value)),
+  });
+  const capture = path.join(f.dataDir, "task-native-merges", "b".repeat(24));
+  const target = path.join(capture, "repository");
+  await mkdir(capture, { recursive: true });
+  await compose(capture, f.tasks[0].id, objects);
+  const packRelative = path.join("objects", "pack", (await readdir(path.join(target, ".git", "objects", "pack")))
+    .find(file => file.endsWith(".pack")));
+  const pool = path.join(objects.repository, packRelative), alias = path.join(target, ".git", packRelative);
+  const nestedAlias = path.join(target, "nested.git", packRelative);
+  const opaqueAlias = path.join(target, ".git", "d-retained-pack.snapshot");
+  const unrelatedAlias = path.join(target, ".git", "c-archive.git", packRelative);
+  await mkdir(path.dirname(nestedAlias), { recursive: true });
+  await mkdir(path.dirname(unrelatedAlias), { recursive: true });
+  await link(pool, nestedAlias);
+  await link(pool, opaqueAlias);
+  await link(f.shared, unrelatedAlias);
+  const before = await lstat(pool, { bigint: true });
+  assert.equal((await lstat(alias, { bigint: true })).ino, before.ino);
+  assert.equal((await lstat(opaqueAlias, { bigint: true })).ino, before.ino);
+  assert.ok(before.nlink >= 2n);
+  const operationId = "shared-alias-disposal";
+  let stopAfterSharedBatch = true;
+  const createOwner = store => new TaskGitWorkspaceService({
+    dataDir: f.dataDir, readClaimCustodyNamespace: () => null, recordTiming: () => {},
+  }).artifactRetentionOwner({ taskBoard: { retentionTasks: () => f.tasks, task: () => f.tasks[0] },
+    store, readGeneration: () => null, isStopping: () => {
+      const progress = store.getReadonly(operationId)?.metadata;
+      return stopAfterSharedBatch && progress?.technicalDisposalBatchSequence > 1
+        && progress.technicalDisposalLastResult?.sharedObjectsUnlinked > 0;
+    } });
+  const owner = createOwner(f.store);
+  const candidate = { ...f.candidate, root: target, cursor: target, id: sha(JSON.stringify([f.candidate.category, target])) };
+  const preview = await owner.preview({ candidate });
+  assert.equal(preview.status, "eligible", preview.reason);
+  f.store.create({ operationId, kind: "storage-retention", streamId: "agent-hub-runtime", threadId: "fixture",
+    status: "running", metadata: { owner: owner.id, candidate, binding: preview.binding, admitted: true } });
+  const competing = path.join(f.root, "competing-integrate");
+  await mkdir(competing);
+  const integrated = withTaskOperationTiming({ operationId: "fixture-pool-link",
+    record(event) { if (event.stage === "native:object-inventory-size") inventoryReady = true; },
+  }, () => compose(competing, "second-integrate", heldObjects));
+  await Promise.race([entered.promise, integrated.then(() => assert.fail("Integrate never held the pool lease"))]);
+  const input = { operationId, candidate, binding: preview.binding };
+  const deleting = owner.prune(input);
+  try {
+    for (let tries = 0; !f.store.getReadonly(operationId).metadata.technicalDisposalBatchSequence && tries < 120; tries++) await wait(100);
+    assert.equal(await absent(path.join(target, ".git", "config")), null, "regular files progress while Integrate holds the pool lease");
+    assert.equal(await absent(unrelatedAlias), null, "a Git-shaped hardlink outside the pool does not wait");
+    assert.equal((await lstat(opaqueAlias, { bigint: true })).ino, before.ino, "a renamed pool alias waits for the lease");
+    assert.equal((await lstat(alias, { bigint: true })).ino, before.ino, "shared alias waits for that lease");
+    assert.equal((await lstat(nestedAlias, { bigint: true })).ino, before.ino);
+    assert.equal((await lstat(pool, { bigint: true })).ctimeNs, before.ctimeNs);
+  } finally { release.resolve(); }
+  const [interrupted] = await Promise.all([deleting, integrated]);
+  assert.equal(interrupted.status, "unknown");
+  assert.match(interrupted.reason, /owner stopping/u);
+  const checkpoint = f.store.getReadonly(operationId);
+  assert.ok(checkpoint.metadata.technicalDisposalLastResult.sharedObjectsUnlinked > 0);
+  assert.equal(await absent(opaqueAlias), null);
+  assert.ok(await lstat(target));
+  stopAfterSharedBatch = false;
+  const disposal = await createOwner(new MaintenanceOperationStore({ dataDir: f.dataDir })).reconcile(input);
+  assert.equal(disposal.status, "removed", disposal.reason);
+  assert.equal(await absent(target), null);
+  assert.equal(await git(path.join(competing, "repository"), ["show", `${result}:file.txt`]), "task result");
+  assert.equal((await lstat(pool, { bigint: true })).ino, before.ino);
+  assert.equal(disposal.logicalBytes, preview.binding.allocation.logicalBytes);
+  const resumed = f.store.getReadonly(operationId);
+  assert.equal(resumed.metadata.technicalDisposalIntent, checkpoint.metadata.technicalDisposalIntent);
+  assert.ok(resumed.metadata.technicalDisposalBatchSequence > checkpoint.metadata.technicalDisposalBatchSequence);
+});
+
+test("the sealed ordinary batch still refuses a replaced file after intent", { skip: process.platform !== "win32" }, async t => {
+  let f, mutate = false, original;
+  f = await fixture(t, { async quiescent() {
+    if (!mutate || !f.store.getReadonly("disposal-original")?.metadata.technicalDisposalIntent) return;
+    mutate = false;
+    const target = path.join(f.group, "value-000.txt");
+    original = await readFile(target);
+    await rename(target, path.join(f.root, "original-identity.txt"));
+    await writeFile(target, original);
+  } });
+  const input = await f.admit();
+  mutate = true;
+  const result = await f.owner.prune(input);
+  assert.equal(result.status, "unknown");
+  assert.match(result.reason, /capture-.*(?:identity|file).*changed/u);
+  assert.deepEqual(await readFile(path.join(f.group, "value-000.txt")), original);
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, undefined);
 });
 
 test("absent fixture registrations allow proof and a restored borrower stops the original", async t => {
