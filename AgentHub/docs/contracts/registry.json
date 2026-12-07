@@ -197,6 +197,7 @@
       "document": "SYS-002-workspace-lifecycle.md",
       "paths": [
         "docs/decisions/ADR-HUB-447-local-file-location.md",
+        "docs/decisions/ADR-HUB-683-owner-access.md",
         "docs/decisions/ADR-HUB-604-trusted-device-image-preview.md",
         "tests/public/local-file-links.test.mjs",
         "docs/decisions/ADR-0073-durable-thread-naming.md",

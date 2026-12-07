@@ -24,7 +24,7 @@ export function createDesktopShellComposition({
   runtime, provider, clients, presentation, repositories,
   serverControlController, desktopCommandsPort,
 }) {
-  const desktopDirectoryPicker = new DesktopDirectoryPickerService();
+  const desktopDirectoryPicker = new DesktopDirectoryPickerService({ projectRoot: config.projectRoot });
   const { projects, maxSpeechJobs, maxDeferredInputs, taskExecutionOwners,
     globalWorkLogProjectRoots } = limits;
   const {
@@ -672,7 +672,7 @@ export function createDesktopShellComposition({
       runForTask: (target) => taskRuns.forTask(target),
       setAutostart: (params) => serverControlController.setAutostart(params),
       updateServerConfiguration: (params) => serverControlController.updateConfiguration(params),
-      startProviderLogin: (params) => serverControlController.startProviderLogin(params),
+      startProviderLogin: (params, options) => serverControlController.startProviderLogin(params, options),
       connectGitHub: (params) => serverControlController.connectGitHub(params),
       pollGitHubLogin: (params) => serverControlController.pollGitHubLogin(params),
       cancelGitHubLogin: (params) => serverControlController.cancelGitHubLogin(params),

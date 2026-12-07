@@ -1161,11 +1161,14 @@ async function openCodeBrowserFixture(executable, v2, t) {
         const credentials = await trusted.request.post(url, {
           data: { action: "opencode-credentials", params: { operation: "list" } },
         });
-        assert.equal(credentials.ok(), false);
+        assert.equal(credentials.status(), 200);
+        const accountMetadata = await credentials.text();
+        assert.equal(JSON.parse(accountMetadata).result.providers.find(account => account.id === "openai").connected, true);
+        assert.equal(accountMetadata.includes(initialOpenAIKey), false);
       } finally {
         await trusted.context().close();
       }
-      t.diagnostic("Trusted-device rate-limit history omits account details and provider access credentials.");
+      t.diagnostic("Owner device gets account metadata; neither the limit nor the account response exposes stored keys.");
       const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
       try {
         assert.equal((await control("send-message", { ...ref, clientUserMessageId: queuePredecessor,

@@ -27,11 +27,19 @@ import {
 } from "./mini-app-journal-data.mjs";
 import { JournalDatabase } from "../../infrastructure/persistence/journal-database.mjs";
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
+import { hasHubOwnerAccess } from "../desktop/desktop-control-router.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
+
+function projectOwnerAccess(snapshot, authorization) {
+  if (authorization.source === "trusted-device" && snapshot && typeof snapshot === "object") {
+    return { ...snapshot, ownerAccess: hasHubOwnerAccess(authorization) };
+  }
+  return snapshot;
+}
 
 const require = createRequire(import.meta.url);
 const { loadThemeRegistry, renderThemeHtml } = require("../../../theme-registry.cjs");
@@ -622,6 +630,7 @@ export class MiniAppServer {
   #runtimeConfigured;
   #activeHandlers = new Set();
   #allowedUserIds;
+  #ownerUserId;
   #assetBundle;
   #assetBundleProvider;
   #assetBundleRefreshAfter = 0;
@@ -678,6 +687,7 @@ export class MiniAppServer {
     port = 8787,
     botToken = "",
     allowedUserIds = new Set(),
+    ownerUserId,
     requireTelegramAuth = false,
     telegramRuntime = true,
     localAccessSecret = "",
@@ -715,6 +725,7 @@ export class MiniAppServer {
     this.#port = Number(port);
     this.#botToken = String(botToken);
     this.#allowedUserIds = new Set(allowedUserIds);
+    this.#ownerUserId = String(ownerUserId ?? this.#allowedUserIds.values().next().value ?? "");
     this.#requireTelegramAuth = requireTelegramAuth === true;
     this.#telegramRuntime = telegramRuntime !== false;
     this.#localAccessSecret = String(localAccessSecret);
@@ -991,10 +1002,13 @@ export class MiniAppServer {
     if (deviceToken && this.#deviceStore) {
       try {
         const session = await this.#deviceStore.resolveSession(deviceToken);
+        const userId = String(session.id);
+        const deviceId = String(session.deviceId ?? "");
         return {
           source: "trusted-device",
-          userId: String(session.id),
-          deviceId: String(session.deviceId ?? ""),
+          userId,
+          deviceId,
+          ...(deviceId && userId === this.#ownerUserId ? { ownerAccess: true } : {}),
         };
       } catch {
         json(response, 403, { error: "Авторизация устройства недействительна." });
@@ -1238,7 +1252,7 @@ export class MiniAppServer {
           context: { ...authorization, ...(timing ? { commandId: timing.commandId, transportReceivedAtMs } : {}) },
         });
         const result = timing ? await timing.measure("http-snapshot-read", read) : await read();
-        json(response, 200, result, method, {
+        json(response, 200, projectOwnerAccess(result, authorization), method, {
           acceptEncoding: request.headers["accept-encoding"],
           timing, headers: traceHeaders,
           interactive: compactSnapshot,
@@ -1441,9 +1455,15 @@ export class MiniAppServer {
           },
         });
         const loopback = loopbackRequest(request);
+        let resultWithAccess = result;
+        if (action === "snapshot" || Array.isArray(result?.tasks) && result.settings) {
+          resultWithAccess = projectOwnerAccess(result, authorization);
+        } else if (authorization.source === "trusted-device" && result?.snapshot) {
+          resultWithAccess = { ...result, snapshot: projectOwnerAccess(result.snapshot, authorization) };
+        }
         json(response, 200, {
           ok: true,
-          result,
+          result: resultWithAccess,
           ...(commandId ? { receiptId: commandId } : {}),
         }, method, {
           acceptEncoding: request.headers["accept-encoding"],
@@ -1638,9 +1658,16 @@ export class MiniAppServer {
       }
       const authorization = await this.#authorize(request, response);
       if (!authorization) return;
-      if (authorization.source !== "local-mini-app"
-        || !this.#copyWorkspaceFile) {
-        json(response, 403, { error: "Копирование файлов Workspace доступно только локальному Agent Hub." }, method);
+      if (authorization.source !== "local-mini-app" || !loopbackRequest(request)) {
+        json(response, 403, { error: "Буфер машины Agent Hub доступен через защищённый локальный вход." }, method);
+        return;
+      }
+      if (!this.#copyWorkspaceFile) {
+        json(response, 503, {
+          code: "workspace-file-copy-unavailable",
+          reason: "clipboard-unavailable",
+          error: "Системный буфер обмена на машине Agent Hub недоступен.",
+        }, method);
         return;
       }
       try {

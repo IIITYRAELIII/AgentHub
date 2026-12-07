@@ -3765,7 +3765,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
   });
-  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && localWorkspaceFilesAvailable);
+  agentHub.setOwnerAccess?.(snapshot.ownerAccess === true);
+  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true
+    && (snapshot.ownerAccess ?? localWorkspaceFilesAvailable));
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
   agentHub.setSelection(window.AgentHubSnapshotTransport.selectionFromSnapshotSettings(
     settings,
@@ -5928,8 +5930,79 @@ agentHub.on("workspace:update", ({
     }, { workspaceId, workspaceName: name, targetId: moveTarget?.id ?? null, targetName: String(folderName ?? ""), keyboard: true });
   }
 }));
+function browseHostDirectory(initialPath) {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "hub-host-directory-picker";
+    dialog.setAttribute("aria-label", "Папка на машине Hub");
+    const address = document.createElement("input");
+    address.type = "text";
+    address.setAttribute("aria-label", "Путь к папке на машине Hub");
+    address.value = initialPath;
+    const files = document.createElement("div");
+    files.className = "hub-host-directory-list";
+    const status = document.createElement("p");
+    status.setAttribute("role", "status");
+    let requested = 0;
+    let current = null;
+    const button = (label, action) => {
+      const element = document.createElement("button");
+      element.type = "button";
+      element.textContent = label;
+      element.addEventListener("click", action);
+      return element;
+    };
+    const close = button("Отмена", () => dialog.close());
+    const select = button("Выбрать папку", () => {
+      if (current) { resolve({ path: current }); dialog.close(); }
+    });
+    async function readDirectory(directory, offset = 0) {
+      const request = ++requested;
+      select.disabled = true;
+      status.textContent = "Загрузка…";
+      try {
+        const result = await control("browse-directory", { list: true, initialPath: directory, offset });
+        if (request !== requested || !dialog.open) return;
+        current = result.current;
+        address.value = current;
+        select.disabled = false;
+        status.textContent = "";
+        const folders = result.directories.map(folder => button(folder.name, () => readDirectory(folder.path)));
+        if (result.parent) folders.unshift(button("На уровень выше", () => readDirectory(result.parent)));
+        if (offset > 0) folders.push(button("Предыдущие папки", () => readDirectory(current, Math.max(0, offset - 100))));
+        if (result.nextOffset != null) folders.push(button("Следующие папки", () => readDirectory(current, result.nextOffset)));
+        files.replaceChildren(...folders);
+      } catch {
+        if (request !== requested || !dialog.open) return;
+        files.replaceChildren();
+        status.textContent = "Не удалось открыть папку. Проверьте путь на машине Hub.";
+      }
+    }
+    const form = document.createElement("form");
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.textContent = "Открыть";
+    form.append(address, submit);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      void readDirectory(address.value);
+    });
+    dialog.addEventListener("close", () => { resolve(null); dialog.remove(); }, { once: true });
+    dialog.append(form, files, status, select, close);
+    document.body.append(dialog);
+    dialog.showModal();
+    void readDirectory(initialPath);
+  });
+}
+
 agentHub.on("directory:browse", ({ initialPath, resolve, reject }) => {
-  void control("browse-directory", { initialPath }).then(resolve, reject);
+  async function browse() {
+    if (lastSnapshot?.ownerAccess === true && !await hasLocalWorkspaceFileAccess()) {
+      return browseHostDirectory(initialPath);
+    }
+    return control("browse-directory", { initialPath });
+  }
+  void browse().then(resolve, reject);
 });
 document.addEventListener("agenthub:board-action", (event) => {
   const detail = event.detail ?? {};
@@ -7544,13 +7617,17 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   else applySnapshot(await control("snapshot"));
   agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
 }));
+async function openCodeOwnerAccess() {
+  return lastSnapshot?.ownerAccess ?? await hasLocalWorkspaceFileAccess();
+}
+
 let openCodeRequest = null;
 function requestOpenCodeCredentials(params) {
   if (openCodeRequest) return openCodeRequest;
   agentHub.setOpenCodeProviders(null, "Загрузка…", true);
   openCodeRequest = (async () => {
     try {
-      if (!await hasLocalWorkspaceFileAccess()) throw new Error();
+      if (!await openCodeOwnerAccess()) throw new Error();
       const { providers } = await controlTransport("opencode-credentials", params);
       openCodeModels = window.AgentHubStreamTabs.openCodeModelOptions(providers);
       agentHub.setOptions({ modelOptionsByProvider: {
@@ -7574,7 +7651,7 @@ let openCodeUsageRequest = 0;
 agentHub.on("opencode:usage", async params => {
   const request = ++openCodeUsageRequest;
   try {
-    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Статистика OpenCode доступна в локальном Hub.");
+    if (!await openCodeOwnerAccess()) throw new Error("Статистика OpenCode доступна владельцу Hub.");
     const payload = await controlTransport("opencode-credentials", { ...params, operation: "usage" });
     if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage(payload);
   } catch (error) {
@@ -7589,8 +7666,6 @@ function applyProviderLoginReply(result) {
   agentHub.setServerStatus(server);
 }
 
-/* Страница входа провайдера открывается во внешнем браузере Hub-машины: туда
-   же возвращается OAuth callback. */
 async function openExternalHttpsPage(value) {
   const href = String(value ?? "");
   if (!/^https:\/\//u.test(href)) return;
@@ -7602,7 +7677,8 @@ agentHub.on("server:provider-login", ({ provider }) => runAction(async () => {
   const login = result?.login;
   /* Сначала состояние новой попытки, затем её локальная привязка. */
   applyProviderLoginReply(result);
-  agentHub.setProviderLoginUrl?.(provider, { attemptId: login?.attemptId ?? null, authUrl: login?.authUrl ?? null });
+  agentHub.setProviderLoginUrl?.(provider, { attemptId: login?.attemptId ?? null,
+    authUrl: login?.authUrl ?? null, userCode: login?.userCode ?? null });
   /* Claude Code сам открывает браузер со своим callback; его печатная ссылка —
      ручной путь с кодом, поэтому она открывается только кнопкой. */
   if (provider === "codex" && login?.authUrl) await openExternalHttpsPage(login.authUrl);

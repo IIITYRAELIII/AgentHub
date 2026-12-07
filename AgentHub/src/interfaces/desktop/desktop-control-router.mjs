@@ -19,10 +19,10 @@ const DEFAULT_DESKTOP_MAX_RESPONSE_BYTES = 3_500_000;
  * named pipe guarded by the ACL-protected secret, the loopback Web session, and
  * the loopback VS Code webview session. The last two are assigned only by the
  * loopback server after verifying a token derived from the local web secret,
- * never taken from request parameters. Every other source is remote and must
- * not execute local-only commands, such as rewriting server configuration.
+ * never taken from request parameters. These sources also identify the local
+ * owner for operations that act directly on this client or transport.
  */
-const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
+export const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
 const FEEDBACK_ACTION = "submit-bug-report";
 const FEEDBACK_RECEIPT_PREFIX = "github-issue:";
 const FEEDBACK_RECEIPTS = Object.freeze({
@@ -61,11 +61,18 @@ function projectDesktopReceiptResult(value) {
   return projected;
 }
 
+export function hasHubOwnerAccess(context) {
+  return PRIVILEGED_CONTROL_SOURCES.includes(context?.source)
+    || (context?.source === "trusted-device" && context.ownerAccess === true
+      && Boolean(context.userId) && Boolean(context.deviceId));
+}
+
 export function createDesktopControlRouter({
   handlers,
   mutationActions,
   concurrentMutationActions = [],
   receiptActions = mutationActions,
+  ownerActions = [],
   localOnlyActions = [],
   privilegedSources = PRIVILEGED_CONTROL_SOURCES,
   miniAppLimits = DEFAULT_MINI_APP_LIMITS,
@@ -75,6 +82,7 @@ export function createDesktopControlRouter({
   reconcileMutation = null,
   commandTrace = null,
 }) {
+  const ownerOnly = new Set(ownerActions);
   const localOnly = new Set(localOnlyActions);
   const privileged = new Set(privilegedSources);
   const mutations = new Set(mutationActions);
@@ -169,6 +177,9 @@ export function createDesktopControlRouter({
     const handler = handlers[action];
     if (typeof handler !== "function") {
       throw new Error(`Неизвестная desktop-команда: ${action}`);
+    }
+    if (ownerOnly.has(action) && !hasHubOwnerAccess(context)) {
+      throw new Error("Команда доступна владельцу Agent Hub");
     }
     if (localOnly.has(action) && !privileged.has(String(context?.source ?? ""))) {
       throw new Error("Команда доступна только локальному Agent Hub на этом компьютере");
