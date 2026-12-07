@@ -3,13 +3,13 @@ import { isUtf8 } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
 import { appendRunActivity } from "../../domain/run-activity.mjs";
 import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../domain/opencode-billing-cycle.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
-import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
 import { openCodeV2Final, openCodeV2Input, openCodeV2Route, readOpenCodeV2Compaction,
   readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
 import {
@@ -169,7 +169,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
-  callHubRead,
+  listHubTools, callHubTool,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   const transientCompactionBilling = new Map();
@@ -188,37 +188,48 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
     && !hasNativeCompaction();
 
-  if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID, callID }) => {
-    const state = active.get(sessionID);
-    if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return null;
-    if (state.connection.v2) {
-      if (!callID) return null;
-      const view = await readV2Turn(state);
-      if (active.get(sessionID) !== state || state.settling || view?.terminal
-        || !server.ownsConnection(state.connection)) return null;
-      const message = view?.steps.find(item => item.id === messageID);
-      const matching = message?.content?.some(part => {
-        if (part.type !== "tool" || part.id !== callID || part.name !== tool || part.state?.status !== "running") return false;
-        const nativeArgs = openCodeHubReadArguments(tool, part.state.input);
-        return nativeArgs && nativeArgs.task_id === args.task_id;
+  if (listHubTools && callHubTool) {
+    server.listHubTools = listHubTools;
+    server.callHubTool = async ({ tool, arguments: args, sessionID, messageID, callID }) => {
+      const state = active.get(sessionID);
+      if (!callID || !state?.posting || state.settling || !server.ownsConnection(state.connection)) return null;
+      const dispatch = () => {
+        const calls = state.hubToolCalls ??= new Map();
+        const key = JSON.stringify([messageID, callID]);
+        if (!calls.has(key)) {
+          calls.set(key, Promise.resolve().then(() => {
+            if (active.get(sessionID) !== state || state.settling || !server.ownsConnection(state.connection)) return null;
+            return callHubTool(state.run, tool, args, callID);
+          }));
+        }
+        return calls.get(key);
+      };
+      if (state.connection.v2) {
+        const view = await readV2Turn(state);
+        if (active.get(sessionID) !== state || state.settling || view?.terminal
+          || !server.ownsConnection(state.connection)) return null;
+        const message = view?.steps.find(item => item.id === messageID);
+        const matching = message?.content?.some(part => {
+          if (part.type !== "tool" || part.id !== callID || part.name !== tool || part.state?.status !== "running") return false;
+          return isDeepStrictEqual(part.state.input, args);
+        });
+        return matching ? dispatch() : null;
+      }
+      const route = endpoint(sessionID) + "/message/" + encodeURIComponent(messageID);
+      const message = await state.connection.request(route, {
+        directory: state.directory, signal: AbortSignal.timeout(6000),
       });
-      return matching ? callHubRead(state.run, tool, args) : null;
-    }
-    const route = endpoint(sessionID) + "/message/" + encodeURIComponent(messageID);
-    const message = await state.connection.request(route, {
-      directory: state.directory, signal: AbortSignal.timeout(6000),
-    });
-    if (active.get(sessionID) !== state || state.settling || !server.ownsConnection(state.connection)
-      || message?.info?.id !== messageID || !isAssistantForTurn(message.info, sessionID, state.turnId)) return null;
-    const parts = Array.isArray(message.parts) ? message.parts : [];
-    const matching = parts.find(part => {
-      if (part.type !== "tool" || part.tool !== tool || part.sessionID !== sessionID
-        || part.messageID !== messageID || part.state?.status !== "running") return false;
-      const nativeArgs = openCodeHubReadArguments(tool, part.state.input);
-      return nativeArgs && nativeArgs.task_id === args.task_id;
-    });
-    return matching ? callHubRead(state.run, tool, args) : null;
-  };
+      if (active.get(sessionID) !== state || state.settling || !server.ownsConnection(state.connection)
+        || message?.info?.id !== messageID || !isAssistantForTurn(message.info, sessionID, state.turnId)) return null;
+      const parts = Array.isArray(message.parts) ? message.parts : [];
+      const matching = parts.find(part => {
+        if (part.type !== "tool" || part.callID !== callID || part.tool !== tool || part.sessionID !== sessionID
+          || part.messageID !== messageID || part.state?.status !== "running") return false;
+        return isDeepStrictEqual(part.state.input, args);
+      });
+      return matching ? dispatch() : null;
+    };
+  }
 
   function openAISpendState(connection, target) {
     const spendGeneration = connection.credentialGenerations?.get("openai");

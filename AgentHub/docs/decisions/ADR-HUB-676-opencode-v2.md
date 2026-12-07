@@ -37,14 +37,15 @@ writer does not occupy the provider slot. Native external work keeps the queue b
 the existing command trace records the native activity read with the queued
 command ID.
 
-Both native Hub read tools retain the same Workspace, Stream, Thread and active
-invocation checks. The V2 plugin is release-owned and uses the existing private
-loopback bridge. OpenCode reads only the two registered tools. The plugin
-cannot broaden Hub tool permissions. It receives credentials for the private
-bridge from the server configuration, outside the message and model payload.
-The module strips private server and provider environment values before
-ordinary shell execution. A fresh managed turn requires the release-owned
-module to be active in that working directory.
+OpenCode V1 and V2 discover tools from the same Hub MCP catalog as other
+managed providers. The private loopback bridge removes the context token
+argument from the native schemas. Hub supplies that token only after exact
+Stream, session, turn, assistant item, native call ID and argument validation.
+A repeated delivery of the same active native call joins its original dispatch.
+Hub tool authorization and durable mutation receipts use the normal MCP handler.
+The V2 plugin is release-owned and strips private server and provider
+environment values before ordinary shell execution. A fresh managed V2 turn
+requires the module to be active in that working directory.
 
 The OpenCode selector measures the menu's natural width, caps it to the
 viewport, and wraps labels only when the available width runs out. The

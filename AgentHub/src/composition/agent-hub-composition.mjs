@@ -292,7 +292,7 @@ async function composeAfterInfrastructure() {
       runJournal,
       taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
       turnEndNotifications,
-      workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, hubMcpService,
+      workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, hubMcpService, hubMcpServer,
       providerTurnTelemetryStore, commandTraceService, codexRolloutContextSanitizer, runtimeStateStore,
     },
     taskServices: {

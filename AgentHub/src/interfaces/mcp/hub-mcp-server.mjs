@@ -213,6 +213,17 @@ export class HubMcpServer {
     }
   }
 
+  async callBoundTool(name, args, rpcRequestId) {
+    try {
+      return await withRequestTimeout(
+        this.#dispatch("tools/call", { name, arguments: args }, { rpcRequestId }),
+        this.requestTimeoutMs,
+      );
+    } catch (error) {
+      return { content: [{ type: "text", text: error.message }], isError: true };
+    }
+  }
+
   async #dispatch(method, params, { rpcRequestId = null } = {}) {
     if (method === "initialize") {
       const requested = String(params?.protocolVersion ?? "");
