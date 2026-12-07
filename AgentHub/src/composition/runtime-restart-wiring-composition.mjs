@@ -1,5 +1,6 @@
 import process from "node:process";
 
+import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { createRuntimeRestartComposition } from "./runtime-restart-composition.mjs";
 
 export function createRuntimeRestartWiring({
@@ -21,34 +22,36 @@ export function createRuntimeRestartWiring({
   let restartScheduled = false;
   let lastReadinessTrace = "";
 
-  function restartBlockingRuns() {
-    return taskRuns.values().filter((run) => (
-      agentProviders.call(run.provider, "blocksRuntimeRestart", run)
-    ));
+  function restartBlockingRuns(metadata = getRestartRequest()?.metadata) {
+    // Older Desktop receipts used the manualCutover marker. The marker now
+    // identifies the same Desktop surface, without granting interruption.
+    const desktopRestart = metadata?.restartSource === "desktop" || metadata?.manualCutover === true;
+    return taskRuns.values().filter(desktopRestart
+      ? (run) => !run.observer && taskRunIsActive(run)
+      : (run) => agentProviders.call(run.provider, "blocksRuntimeRestart", run));
   }
 
   function restartHasBlockingWork(request = getRestartRequest()) {
-    return restartBlockingWorkCount({ manualCutover: request?.metadata?.manualCutover === true }) > 0;
+    return restartBlockingWorkCount(request?.metadata ?? null) > 0;
   }
 
-  function restartBlockingWorkCount({ manualCutover = false } = {}) {
-    const runs = restartBlockingRuns();
+  function restartBlockingWorkCount(metadata = null) {
+    const runs = restartBlockingRuns(metadata);
     const backgroundCount = backgroundJobs.activeSize ?? backgroundJobs.size;
     const maintenanceCount = streamMaintenance.activeCount();
     const admissionPending = runCoordinator.hasPendingAdmission(() => true) === true;
-    // Finishing means the provider has ended and its final is being committed.
-    const blockingCount = manualCutover ? runs.filter(run => run.status === "finishing").length : runs.length;
+    const blockingCount = runs.length;
     const count = blockingCount + backgroundCount + maintenanceCount + Number(admissionPending);
     const request = getRestartRequest();
     const blockingRunIds = runs.slice(0, 20).map((run) => String(run.id ?? "").slice(0, 200));
     const key = JSON.stringify([request?.operationId, blockingRunIds, count,
-      backgroundCount, maintenanceCount, admissionPending, manualCutover, isStopping()]);
+      backgroundCount, maintenanceCount, admissionPending, isStopping()]);
     if (request?.operationId && key !== lastReadinessTrace) {
       try {
         const recorded = traceService?.recordBestEffort?.({
           commandId: request.operationId, stage: "restart-readiness", transport: "runtime",
           outcome: count ? "waiting" : isStopping() ? "stopping" : "ready",
-          metadata: { manualCutover, blockingRunIds, blockersTruncated: runs.length > 20,
+          metadata: { restartSource: metadata?.restartSource ?? null, blockingRunIds, blockersTruncated: runs.length > 20,
             blockingRunCount: blockingCount, backgroundCount, maintenanceCount, admissionPending,
             requestedAt: request.requestedAt ?? null },
         });

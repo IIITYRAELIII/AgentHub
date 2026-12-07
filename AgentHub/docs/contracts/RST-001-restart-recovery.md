@@ -617,13 +617,14 @@ measure local disposition and Ready/new input without message content.
   gain this ordinary-steer exception (MSG-001, ADR-0136).
 - A restart requested with no selected Stream and Thread is persisted under the
   explicit runtime scope; a target naming only one of them is rejected.
-- Telegram and package restart wait for active turns and the existing safety
-  barriers. An explicit Desktop restart bypasses the active-turn wait, enters
-  the same stopping fence and closes its exact provider/runtime resources. It
-  still observes pending intake, background work and maintenance guards and
-  joins in-flight durable writes and delivery. A pending request leaves normal
-  intake open until the stopping fence. See ADR-0127 and
-  ADR-HUB-464-manual-restart-launch-authority.
+- The Desktop configuration button, `restart-server` and `requestSafeRestart`
+  wait for Hub-managed turns of every provider to finish naturally, including
+  their finishing phase. The panel retains explicit emergency interruption.
+  Telegram and package restart retain their existing provider policies.
+  The ordinary Desktop path observes pending intake, background work and
+  maintenance before the stopping fence, then joins in-flight durable writes
+  and delivery. A pending request leaves normal intake open until the fence.
+  See ADR-0127, ADR-HUB-684 and ADR-HUB-464-manual-restart-launch-authority.
 - One durable restart launches one owned RuntimeHost tree. Windows restart never
   submits an escaping WMI start, retries an ownership timeout or adds a fallback
   launch. The controlled Windows path uses the existing Host's pipe-connected
