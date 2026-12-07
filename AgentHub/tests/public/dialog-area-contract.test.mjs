@@ -71,6 +71,37 @@ test("chat headers have equal heights and center stream tabs in every theme", as
   } finally { await browser.close(); }
 });
 
+test("Gothic centers stream tabs when the activity headings stack", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1040, height: 900 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => {
+      localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
+    });
+    const themeRegistry = loadThemeRegistry(fileURLToPath(assets));
+    const diagnostics = await openFixture(page, { themeRegistry });
+    await page.locator("[data-theme-select]").selectOption("gothic", { force: true });
+    await page.reload();
+    for (const width of [1040, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.locator('html[data-theme="gothic"] .activity-rail[data-activity-headings-stacked]')
+        .waitFor({ state: "visible" });
+      const { above, below } = await page.locator(".stream-tabs .stream-tab[data-current]").evaluate(tab => {
+        const strip = tab.closest(".stream-tabs");
+        const bounds = strip.getBoundingClientRect();
+        const card = tab.getBoundingClientRect();
+        const style = getComputedStyle(strip);
+        return {
+          above: card.top - bounds.top - parseFloat(style.borderTopWidth),
+          below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
+        };
+      });
+      assert.ok(above > 0 && Math.abs(above - below) <= 1, `${width}px: ${above}px above, ${below}px below`);
+    }
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 test("packaged dialog stylesheet follows every shipped theme stylesheet", async () => {
   const registry = loadThemeRegistry(fileURLToPath(assets));
   const html = renderThemeHtml(await readFile(new URL("index.html", assets), "utf8"), registry);
