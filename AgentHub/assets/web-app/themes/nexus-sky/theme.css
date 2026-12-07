@@ -75,6 +75,7 @@ html[data-theme="nexus-sky"] {
 }
 
 html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
+  .activity-rail-head { background: #fff; }
   .task-rail, .activity-rail { background: rgb(238 248 255 / 48%); }
   .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
     color: var(--text);
