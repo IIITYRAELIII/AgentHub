@@ -12,10 +12,14 @@ Android WebView requests the same one-time ticket using its HttpOnly device
 session, fetches the bytes from the same origin, and passes them to the
 existing Android document picker within its 20 MiB save limit. The native
 save port selects the destination flow; it grants no server authority.
-Path syntax, real-file/size checks and operating-system errors retain their
-existing behavior. Workspace roots may still resolve relative link text; they
-are not an access boundary for these actions. Creating a public external share
-is a separate action with its existing owner and publication policy.
+Content transfer retains its existing real-file and size checks. Reveal
+resolves the existing path, opens a directory or selects a file, and reports a
+missing path. It reads no file contents and accepts empty and oversized files.
+The VS Code bridge uses the same folder and file behavior for local links.
+Path syntax and authentication are preserved. Workspace roots may still
+resolve relative link text; they are not an access boundary for these actions.
+Creating a public external share is a separate action with its existing owner
+and publication policy. See [ADR-HUB-689](../decisions/ADR-HUB-689-reveal-local-path.md).
 See [ADR-HUB-447](../decisions/ADR-HUB-447-local-file-location.md).
 
 Chat previews for image files share the existing GET path resolver.

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { webcrypto } from "node:crypto";
 import { createServer, request } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -15,6 +16,7 @@ import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { deviceSessionMessage, TrustedDeviceStore } from "../../src/infrastructure/persistence/trusted-device-store.mjs";
+import { revealWindowsFile } from "../../src/infrastructure/process/windows-file-clipboard.mjs";
 import { AgentHubBridge, webviewHttpMessages } from "../../VSCodeExtension/agent-hub-bridge.js";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
@@ -108,6 +110,65 @@ test("local file APIs retain authentication and file errors without configured r
   } finally { await server.close(); await rm(root, { recursive: true, force: true }); }
 });
 
+test("local Web reveal opens folders and selects files independently of transfer size", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-reveal-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const folder = path.join(root, "Папка с пробелами");
+  const empty = path.join(folder, "empty.txt");
+  const large = path.join(folder, "large.bin");
+  const missing = path.join(folder, "missing.txt");
+  await mkdir(folder);
+  await writeFile(empty, "");
+  await writeFile(large, "");
+  await truncate(large, 512 * 1024 * 1024 + 1);
+  const invocations = [];
+  const secret = "e".repeat(43);
+  const server = new MiniAppServer({
+    port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret,
+    copyWorkspaceFile: async () => assert.fail("non-transferable paths must not reach clipboard"),
+    revealWorkspaceFile: target => revealWindowsFile(target, {
+      platform: "win32",
+      spawnImpl: (program, args) => {
+        invocations.push([program, args]);
+        const child = new EventEmitter();
+        child.unref = () => {};
+        queueMicrotask(() => child.emit("spawn"));
+        return child;
+      },
+    }),
+  });
+  const { url } = await server.start();
+  t.after(() => server.close());
+  const session = await fetch(`${url}api/local-session`, { method: "POST",
+    headers: { Authorization: `local ${secret}`, "Content-Type": "application/json" }, body: "{}" });
+  assert.equal(session.status, 200);
+  const auth = { Cookie: session.headers.get("set-cookie").split(";", 1)[0] };
+  const submit = (action, target, headers = auth) => fetch(`${url}api/workspace-file/${action}`, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ path: target }),
+  });
+
+  assert.equal((await submit("reveal", folder, {})).status, 401);
+  for (const target of [folder, empty, `${large}:12:3`]) {
+    const response = await submit("reveal", target);
+    assert.equal(response.status, 200, await response.text());
+  }
+  const rejected = await submit("reveal", missing);
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(await rejected.json(), {
+    ok: false, code: "workspace-file-reveal-failed", error: "Путь не найден",
+  });
+  assert.deepEqual(invocations, [
+    ["explorer.exe", [await realpath(folder)]],
+    ["explorer.exe", [`/select,${await realpath(empty)}`]],
+    ["explorer.exe", [`/select,${await realpath(large)}`]],
+  ]);
+  for (const target of [folder, empty, large]) {
+    assert.equal((await fetch(`${url}api/workspace-file?path=${encodeURIComponent(target)}`,
+      { method: "HEAD", headers: auth })).status, 404);
+    assert.equal((await submit("copy", target)).status, 400);
+  }
+});
+
 test("real Edge opens chat images and keeps file commands on explicit actions", { timeout: 40_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-local-file-ui-"));
   const workspace = path.join(root, "workspace");
@@ -157,6 +218,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     items: [{ id: "file-links-turn", completed: true, status: "completed", terminalRevision: 1,
       answer: [
         ...targets.map((file, index) => `[file-${index}](<${file.replaceAll("\\", "/")}>)`),
+        `[local-folder](<${workspace.replaceAll("\\", "/")}>)`,
         "[relative-vector](Vector.SVG)",
         "[ordinary-tiff-file](photo.TIFF)",
         ...documents.map(([name]) => `[${name}](${name})`),
@@ -403,8 +465,13 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     await page.getByRole("button", { name: "Действия с файлом file-1" }).click();
     assert.equal(await page.locator('[data-resource-action="save"]').isVisible(), true);
     assert.equal(await viewer.isVisible(), false);
-    assert.deepEqual(revealed, await Promise.all(targets.map(file => realpath(file))));
-    assert.deepEqual(copied, revealed);
+    await page.getByRole("link", { name: "local-folder", exact: true }).click({ button: "right" });
+    const openingFolder = page.waitForResponse(response => response.url().endsWith("/api/workspace-file/reveal"));
+    await page.locator('[data-resource-action="reveal"]').click();
+    assert.equal((await openingFolder).status(), 200);
+    const canonicalFiles = await Promise.all(targets.map(file => realpath(file)));
+    assert.deepEqual(revealed, [...canonicalFiles, await realpath(workspace)]);
+    assert.deepEqual(copied, canonicalFiles);
     assert.ok(calls.includes("snapshot"));
     assert.deepEqual(errors, []);
   } finally {

@@ -37,16 +37,18 @@ export function copyWindowsFileObject(file, {
 
 export function revealWindowsFile(file, {
   platform = process.platform,
-  existsSyncImpl = fs.existsSync,
+  statSyncImpl = fs.statSync,
   spawnImpl = spawn,
 } = {}) {
   if (platform !== "win32") {
     throw new Error("Показ файла в проводнике поддерживается только в Windows");
   }
   const target = path.resolve(String(file ?? ""));
-  if (!existsSyncImpl(target)) {
-    throw new Error(`Файл не найден: ${target}`);
-  }
+  const info = statSyncImpl(target, { throwIfNoEntry: false });
+  if (!info) throw new Error("Путь не найден");
+  const directory = info.isDirectory();
+  if (!directory && !info.isFile()) throw new Error("Путь не указывает на файл или папку");
+  const argument = directory ? target : `/select,${target}`;
   return new Promise((resolve, reject) => {
     let settled = false;
     const settle = (callback, value) => {
@@ -54,7 +56,7 @@ export function revealWindowsFile(file, {
       settled = true;
       callback(value);
     };
-    const child = spawnImpl("explorer.exe", [`/select,${target}`], {
+    const child = spawnImpl("explorer.exe", [argument], {
       detached: true,
       stdio: "ignore",
       windowsHide: false,

@@ -225,6 +225,17 @@ test("workspace file actions are available only in VS Code and local web", () =>
   }), false);
 });
 
+test("VS Code receives the resolved Reveal path with literal percent escapes", async () => {
+  const { localPath } = interactions.resolveFileReference("file:///D:/work/Literal%2520Space");
+  const calls = [];
+  const result = await interactions.revealWorkspaceFileResource({
+    target: localPath, vscode: true,
+    bridgeCall: async (action, params) => calls.push([action, { ...params }]),
+  });
+  assert.equal(result, "vscode");
+  assert.deepEqual(calls, [["reveal-link", { localPath: "D:/work/Literal%20Space" }]]);
+});
+
 test("workspace file reveal tries the runtime before paired device bridge", async () => {
   const calls = [];
   const result = await interactions.revealWorkspaceFileResource({
