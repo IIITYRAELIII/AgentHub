@@ -301,7 +301,7 @@
     const localPath = String(target ?? "").trim();
     if (!localPath) throw new Error("Локальный путь не указан");
     if (vscode) {
-      await bridgeCall("reveal-link", { href: localPath });
+      await bridgeCall("reveal-link", { localPath });
       return "vscode";
     }
 

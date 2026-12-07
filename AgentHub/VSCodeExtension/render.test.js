@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { pathToFileURL } = require("node:url");
 const vm = require("node:vm");
 
 const { renderWorkLog, sanitizeWorkLogHtml } = require("./render.js");
@@ -282,13 +283,21 @@ test("VS Code Reveal opens the linked folder and selects an empty file", async (
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const folder = path.join(root, "Папка с пробелами");
   const empty = path.join(folder, "empty.txt");
+  const percent = path.join(root, "Literal%20Space");
+  const trailingPercent = path.join(root, "100%");
   fs.mkdirSync(folder);
+  fs.mkdirSync(path.join(root, "Literal Space"));
+  fs.mkdirSync(percent);
+  fs.mkdirSync(trailingPercent);
   fs.writeFileSync(empty, "");
   const effects = [];
   const harness = panelHarness();
   const vscode = {
     FileType: { File: 1, Directory: 2 },
-    Uri: { joinPath: (base, ...parts) => ({ scheme: base.scheme, fsPath: path.join(base.fsPath, ...parts) }) },
+    Uri: {
+      file: fsPath => ({ scheme: "file", fsPath }),
+      joinPath: (base, ...parts) => ({ scheme: base.scheme, fsPath: path.join(base.fsPath, ...parts) }),
+    },
     workspace: {
       workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
       fs: { stat: async (uri) => {
@@ -303,15 +312,26 @@ test("VS Code Reveal opens the linked folder and selects an empty file", async (
   const provider = new WorkLogViewProvider(providerContext());
   provider.panel = harness.panel;
   provider.currentBridge = async () => ({});
-  const reveal = (id, href) => provider.handleControlMessage({ id, action: "reveal-link", params: { href } });
-  await reveal("folder", path.basename(folder));
-  await reveal("file", `${path.basename(folder)}/empty.txt:7`);
-  await reveal("missing", "missing.txt");
-  await reveal("empty-link", "");
-  assert.deepEqual(effects, [["open", folder], ["revealFileInOS", empty]]);
+  const reveal = (id, params) => provider.handleControlMessage({ id, action: "reveal-link", params });
+  await reveal("folder", { localPath: path.basename(folder) });
+  await reveal("file", { href: `${path.basename(folder)}/empty.txt:7` });
+  await reveal("literal", { localPath: "Literal%20Space" });
+  await reveal("legacy-literal", { href: "Literal%20Space" });
+  await reveal("uri", { href: pathToFileURL(percent).href });
+  await reveal("trailing-percent", { localPath: "100%" });
+  await reveal("missing", { localPath: "missing.txt" });
+  await reveal("empty-link", { localPath: "" });
+  assert.deepEqual(effects, [
+    ["open", folder], ["revealFileInOS", empty],
+    ["open", percent], ["open", percent], ["open", percent], ["open", trailingPercent],
+  ]);
   assert.deepEqual(harness.messages.map(({ id, ok, error }) => [id, ok, error]), [
     ["folder", true, undefined],
     ["file", true, undefined],
+    ["literal", true, undefined],
+    ["legacy-literal", true, undefined],
+    ["uri", true, undefined],
+    ["trailing-percent", true, undefined],
     ["missing", false, "Путь не найден"],
     ["empty-link", false, "Локальный путь не указан"],
   ]);

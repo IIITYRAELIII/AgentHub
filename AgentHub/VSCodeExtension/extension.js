@@ -5,6 +5,7 @@ const { runtimeReloadAction } = require("./runtime-reload-policy");
 const { execFile } = require("node:child_process");
 const path = require("node:path");
 const os = require("node:os");
+const { fileURLToPath } = require("node:url");
 
 const {
   AgentHubBridge,
@@ -58,11 +59,14 @@ function relativeSegments(value) {
 }
 
 function editorFileTarget(value) {
-  const decoded = decodeURIComponent(String(value ?? "").trim());
-  const positioned = decoded.match(/^(?<file>.+):(?<line>[1-9][0-9]*):(?<column>[1-9][0-9]*)$/u)
-    ?? decoded.match(/^(?<file>.+):(?<line>[1-9][0-9]*)$/u);
+  return filePathPosition(decodeURIComponent(String(value ?? "").trim()));
+}
+
+function filePathPosition(localPath) {
+  const positioned = localPath.match(/^(?<file>.+):(?<line>[1-9][0-9]*):(?<column>[1-9][0-9]*)$/u)
+    ?? localPath.match(/^(?<file>.+):(?<line>[1-9][0-9]*)$/u);
   return {
-    file: String(positioned?.groups?.file ?? decoded),
+    file: String(positioned?.groups?.file ?? localPath),
     line: Number(positioned?.groups?.line) || 0,
     column: Number(positioned?.groups?.column) || 0,
   };
@@ -123,19 +127,18 @@ async function resolveAbsoluteWorkspaceFile(file, workspaceFolders) {
   return unique.length === 1 ? unique[0] : null;
 }
 
-function fileLinkCandidates(rawHref, workspaceFolders) {
-  const fileTarget = editorFileTarget(rawHref);
-  if (/^[A-Za-z]:[\\/]/u.test(fileTarget.file)) {
-    return [vscode.Uri.file(path.resolve(fileTarget.file))];
+function fileLinkCandidates(file, workspaceFolders) {
+  if (/^[A-Za-z]:[\\/]/u.test(file)) {
+    return [vscode.Uri.file(path.resolve(file))];
   }
   return workspaceFolders.map((folder) => vscode.Uri.joinPath(
     folder.uri,
-    ...relativeSegments(fileTarget.file),
+    ...relativeSegments(file),
   ));
 }
 
 async function resolveFileLink(rawHref, workspaceFolders) {
-  return firstExisting(fileLinkCandidates(rawHref, workspaceFolders));
+  return firstExisting(fileLinkCandidates(editorFileTarget(rawHref).file, workspaceFolders));
 }
 
 class WorkLogViewProvider {
@@ -386,7 +389,11 @@ class WorkLogViewProvider {
         if (action === "open-link") await this.openLink(href);
         else if (action === "reveal-link") {
           if (!href) throw new Error("Локальный путь не указан");
-          const target = await firstExistingEntry(fileLinkCandidates(href, this.workspaceFolders()), true);
+          // Older webviews put their already resolved path in href.
+          const fileUri = !message.params?.localPath && /^file:/iu.test(href);
+          const { file } = filePathPosition(fileUri ? fileURLToPath(href) : href);
+          const candidates = fileUri ? [vscode.Uri.file(file)] : fileLinkCandidates(file, this.workspaceFolders());
+          const target = await firstExistingEntry(candidates, true);
           if (!target) throw new Error("Путь не найден");
           if (target.directory) {
             if (!await vscode.env.openExternal(target.uri)) throw new Error("Не удалось открыть папку");
