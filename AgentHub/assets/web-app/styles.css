@@ -9557,7 +9557,7 @@ button.attachment-preparing-label {
   block-size: calc(var(--source-line-count) * 1lh);
   box-shadow: inset 3px 0 var(--accent);
   content: "";
-  inset-block-start: calc(var(--source-line-offset) * 1lh);
+  inset-block-start: calc(var(--source-line-offset) * 1lh + var(--source-block-padding, 0px));
   inset-inline: 0;
   pointer-events: none;
   position: absolute;

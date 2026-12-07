@@ -348,14 +348,19 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       assert.equal(await highlight.textContent(), expected);
       const geometry = await highlight.evaluate(node => {
         const container = node.closest("[data-attachment-viewer-document]");
-        const hit = node.getBoundingClientRect();
+        const source = node.parentElement;
+        const hit = node.getClientRects()[0];
         const view = container.getBoundingClientRect();
-        const band = getComputedStyle(node.parentElement, "::before");
-        return { top: hit.top, viewTop: view.top, viewBottom: view.bottom, background: band.backgroundColor,
-          bandHeight: parseFloat(band.blockSize) };
+        const band = getComputedStyle(source, "::before");
+        const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
+        const bandTop = source.getBoundingClientRect().top + source.clientTop + parseFloat(band.top);
+        return { top: hit.top, bottom: hit.bottom, viewTop: view.top, viewBottom: view.bottom,
+          background: band.backgroundColor, bandHeight: parseFloat(band.blockSize), bandTop, lineHeight };
       });
       assert.ok(geometry.top >= geometry.viewTop && geometry.top < geometry.viewBottom
-        && geometry.background !== "rgba(0, 0, 0, 0)" && geometry.bandHeight > 0, JSON.stringify(geometry));
+        && geometry.background !== "rgba(0, 0, 0, 0)" && geometry.bandHeight > 0
+        && geometry.top >= geometry.bandTop && geometry.bottom <= geometry.bandTop + geometry.lineHeight,
+      JSON.stringify(geometry));
       if (shouldScroll) assert.ok(await preview.evaluate(node => node.scrollTop > 1000));
     }
     await openSource("single-source", sourceLines[5974], true);

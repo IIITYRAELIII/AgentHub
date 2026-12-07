@@ -6990,10 +6990,11 @@ function showAttachmentViewerDocument({ content, generation, index = 0 }) {
     attachmentViewerDocument.scrollLeft = 0;
     if (content.firstLineOffset !== undefined) {
       const source = content.node;
-      const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
-      const top = source.getBoundingClientRect().top
-        - attachmentViewerDocument.getBoundingClientRect().top
-        + lineHeight * content.firstLineOffset;
+      const style = getComputedStyle(source);
+      const padding = style.paddingBlockStart;
+      source.style.setProperty("--source-block-padding", padding);
+      const top = source.getBoundingClientRect().top - attachmentViewerDocument.getBoundingClientRect().top
+        + source.clientTop + parseFloat(padding) + parseFloat(style.lineHeight) * content.firstLineOffset;
       attachmentViewerDocument.scrollTop = Math.max(0, top - attachmentViewerDocument.clientHeight / 3);
     }
   }
