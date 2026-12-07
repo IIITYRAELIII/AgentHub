@@ -99,7 +99,7 @@ export class RestartRequestService {
         ?? (legacy ? this.operationStore.migrateLegacyRestart(legacy, target) : null)
         ?? this.operationStore.activeFor({ kind: MAINTENANCE_OPERATION_KINDS.RESTART, ...target });
       const expectedReleaseId = existing?.metadata?.expectedReleaseId;
-      const previousRelease = notification.manualCutover && !this.getRequest()
+      const previousRelease = notification.restartSource === "desktop" && !this.getRequest()
         && existing?.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING
         && currentReleaseId && expectedReleaseId && expectedReleaseId !== currentReleaseId;
       if (existing && !previousRelease) return { operation: existing, created: false };
@@ -192,8 +192,8 @@ export class RestartRequestService {
 
   async setWaiting(waiting) {
     const request = this.getRequest();
-    const blockingCount = this.blockingWorkCount({ manualCutover: request?.metadata?.manualCutover === true });
     if (!request?.operationId) return false;
+    const blockingCount = this.blockingWorkCount(request.metadata ?? null);
     const operation = await this.#transition(request.operationId, (current) => {
       if (current.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING) return null;
       return {
@@ -271,46 +271,51 @@ export class RestartRequestService {
 
   async fromDesktop() {
     const target = normalizedTarget(this.desktopTarget());
-    const blockingCount = this.blockingWorkCount({ manualCutover: true });
+    const origin = { restartSource: "desktop" };
+    const blockingCount = this.blockingWorkCount(origin);
     const notification = { ...this.#notification({
       messageId: null,
       minimumUpdateOffset: this.updateOffset(),
       notifyTelegram: false,
       blockingCount,
-    }), manualCutover: true };
+    }), ...origin };
     const acquired = await this.#acquire(target, notification);
     const operation = acquired.operation;
     const existing = acquired.created ? null : operation;
     if (existing) {
-      const blockingCount = this.blockingWorkCount({ manualCutover: existing.metadata?.manualCutover === true });
+      const blockingCount = this.blockingWorkCount(existing.metadata ?? null);
       const stopping = this.isStopping();
       this.#project(existing);
       const needsReconciliation = existing.status === MAINTENANCE_OPERATION_STATUSES.RECONCILING;
       if (!blockingCount && !stopping && !needsReconciliation) this.#schedule(existing);
       return {
         accepted: false,
-        waiting: existing.blockers.includes("active-work"),
+        waiting: blockingCount > 0 && !stopping && !needsReconciliation,
         operationId: existing.operationId,
         message: needsReconciliation
           ? "Исход перезапуска уточняется"
           : stopping
           ? "Перезапуск уже выполняется"
           : blockingCount > 0
-            ? "Перезапуск уже ожидает завершения потоков"
+            ? "Перезапуск уже запрошен. Hub дождётся завершения активных ходов."
             : "Перезапуск уже запрошен и запущен повторно",
       };
     }
 
     const request = this.#project(operation, notification);
     await this.saveState();
-    void this.announceDesktop(request, blockingCount);
-    if (!blockingCount) this.#schedule(operation);
+    const currentBlockingCount = this.blockingWorkCount(operation.metadata);
+    const waiting = currentBlockingCount > 0;
+    void this.announceDesktop(request, currentBlockingCount);
+    // Let the controller recheck a request initially admitted as ready.
+    // A request admitted as waiting can also become ready during the save.
+    if (!blockingCount || !waiting) this.#schedule(operation);
     return {
       accepted: true,
-      waiting: blockingCount > 0,
+      waiting,
       operationId: operation.operationId,
-      message: blockingCount > 0
-        ? "Перезапуск ожидает завершения потоков"
+      message: waiting
+        ? "Перезапуск запрошен. Hub дождётся завершения активных ходов."
         : "Agent Hub Server перезапускается",
     };
   }

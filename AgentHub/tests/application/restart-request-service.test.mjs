@@ -106,6 +106,61 @@ test("desktop restart persists before scheduling replacement", async () => {
   assert.equal(state.events.includes("schedule"), true);
 });
 
+test("Desktop restart reports active turns as waiting under one original", async () => {
+  const state = fixture({ blockingCount: 2 });
+  const admitted = await state.service.fromDesktop();
+  assert.equal(admitted.waiting, true);
+  assert.match(admitted.message, /дождётся завершения активных ходов/u);
+  assert.equal(state.operationStore.get(admitted.operationId).phase, "waiting-for-work");
+  assert.equal(state.operationStore.get(admitted.operationId).metadata.restartSource, "desktop");
+
+  const repeated = await state.service.fromDesktop();
+  assert.equal(repeated.accepted, false);
+  assert.equal(repeated.waiting, true);
+  assert.equal(repeated.operationId, admitted.operationId);
+  assert.equal(state.events.includes("schedule"), false);
+});
+
+test("Desktop restart reports a turn admitted while saving the request", async () => {
+  const state = fixture();
+  const enteredSave = Promise.withResolvers();
+  const finishSave = Promise.withResolvers();
+  let blockingCount = 0;
+  state.service.blockingWorkCount = () => blockingCount;
+  state.service.saveState = async () => {
+    enteredSave.resolve();
+    await finishSave.promise;
+  };
+  state.service.announceDesktop = (_request, count) => state.events.push(["announce", count]);
+  // The controller decides whether the scheduled attempt can enter cutover.
+  state.service.scheduleRestart = () => state.events.push("schedule");
+
+  const pending = state.service.fromDesktop();
+  await enteredSave.promise;
+  const original = state.request().operationId;
+  blockingCount = 1;
+  finishSave.resolve();
+
+  const result = await pending;
+  assert.equal(result.operationId, original);
+  assert.equal(result.waiting, true);
+  assert.match(result.message, /дождётся завершения активных ходов/u);
+  assert.deepEqual(state.events, ["persist-operation", ["announce", 1], "schedule"]);
+});
+
+test("Desktop restart schedules when the last run finishes before state save returns", async () => {
+  const state = fixture();
+  let blockingCount = 1;
+  state.service.blockingWorkCount = () => blockingCount;
+  state.service.saveState = async () => { blockingCount = 0; };
+  state.service.announceDesktop = (_request, count) => state.events.push(["announce", count]);
+  const result = await state.service.fromDesktop();
+  assert.equal(result.waiting, false);
+  assert.equal(result.message, "Agent Hub Server перезапускается");
+  assert.deepEqual(state.events.find(Array.isArray), ["announce", 0]);
+  assert.equal(state.events.filter(event => event === "restart").length, 1);
+});
+
 test("repeated desktop restart re-arms a pending request after work becomes idle", async () => {
   const state = fixture();
   await state.service.fromDesktop();

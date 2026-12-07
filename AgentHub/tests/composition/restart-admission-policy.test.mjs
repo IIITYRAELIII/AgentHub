@@ -27,7 +27,7 @@ function fixture(overrides = {}, restartOverrides = {}) {
   const active = (r) => ["running", "finishing"].includes(r?.status);
   const taskRuns = { values: () => [...runs.values()], forTask: (t) => [...runs.values()].find((r) => r.threadId === t.threadId && active(r)) };
   const providers = { call: (provider, action, value) => {
-    if (action === "blocksRuntimeRestart") return active(value);
+    if (action === "blocksRuntimeRestart") return provider === "codex" && !value.observer && active(value);
     assert.equal(action, "steerTurn"); events.push("steer"); return { turnId: value.run.turnId };
   } };
   const coordinator = new RunCoordinator({
@@ -78,26 +78,34 @@ test("pending restart with a long foreign run permits ordinary intake and queued
   assert.equal(f.runs.get("foreign").status, "running");
 });
 
-test("explicit Desktop restart cuts over with an active turn and retains later input", async () => {
+test("Desktop restart waits for running and finishing turns across providers", async () => {
+  const f = fixture();
+  f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { restartSource: "desktop" } });
+  const codex = { ...target, id: "codex-run", status: "running" };
+  const claude = { ...target, id: "claude-run", provider: "claude", status: "running" };
+  f.runs.set(codex.id, codex);
+  f.runs.set(claude.id, claude);
+  f.runs.set("observer", { ...target, id: "observer", status: "running", observer: true });
+
+  assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
+  assert.deepEqual(f.trace.at(-1).metadata.blockingRunIds, [codex.id, claude.id]);
+  assert.equal(f.host.stopping, false);
+  codex.status = "completed";
+  claude.status = "finishing";
+  assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
+  assert.equal(f.host.stopping, false);
+  assert.deepEqual(f.events, []);
+  claude.status = "completed";
+  assert.equal((await f.wiring.performRestart()).status, "replaced");
+  assert.deepEqual(f.events, ["replacement"]);
+});
+
+test("an older Desktop restart marker still waits for a running turn", async () => {
   const f = fixture();
   f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { manualCutover: true } });
-  const active = { ...target, id: "active", status: "finishing" };
-  f.runs.set("active", active);
+  f.runs.set("active", { ...target, id: "active", status: "running" });
   assert.equal((await f.wiring.performRestart()).status, "waiting-for-work");
-  active.status = "running";
-  const closed = gate(); const drain = gate();
-  f.controller.resources.close = async () => { closed.release(); await drain.promise; return { ok: true }; };
-  const restart = f.wiring.performRestart();
-  try {
-    assert.equal(f.host.stopping, true);
-    await closed.promise;
-    assert.equal(f.runs.get("active").status, "running");
-    const receipt = await f.coordinator.acceptClientInput({ input: "held input", target, clientUserMessageId: "held" });
-    assert.equal(receipt.reason, "runtime-restart");
-    assert.equal(receipt.providerAccepted, false);
-  } finally { drain.release(); }
-  assert.equal((await restart).status, "replaced");
-  assert.deepEqual(f.events, ["replacement"]);
+  assert.equal(f.host.stopping, false);
 });
 
 test("pending restart permits exact steering without another turn", async () => {
@@ -118,6 +126,7 @@ test("real restart owner waits for in-flight admission before registration and n
     entered.release(); await held.promise;
     const run = { ...t, id: "admitted-run", status: "running" }; f.runs.set(run.id, run); return run;
   } });
+  f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { restartSource: "desktop" } });
   const admission = f.coordinator.startDeferred(item("racing-command"));
   try {
     await entered.promise;
@@ -135,6 +144,7 @@ test("real restart owner waits for in-flight admission before registration and n
 
 test("cutover wins atomically: every admission surface retains input and dispatch cannot start", async () => {
   const f = fixture();
+  f.host.setRestartRequest({ ...f.host.restartRequest, metadata: { restartSource: "desktop" } });
   const held = gate(); const entered = gate();
   f.controller.setWaiting = async () => { entered.release(); await held.promise; return true; };
   const restart = f.wiring.performRestart();
