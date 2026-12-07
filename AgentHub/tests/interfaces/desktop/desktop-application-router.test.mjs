@@ -4,15 +4,12 @@ import { createServer, request } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createDesktopApplicationRouter } from "../../../src/interfaces/desktop/desktop-application-router.mjs";
 import { createRuntimeHealth } from "../../../src/application/runtime-health.mjs";
 import { deviceSessionMessage, TrustedDeviceStore } from "../../../src/infrastructure/persistence/trusted-device-store.mjs";
-import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
 import { MiniAppServer } from "../../../src/interfaces/web/mini-app-server.mjs";
 import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
-import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedded-browser.mjs";
 
 function router(calls, { omit = [], overrides = {} } = {}) {
   const handler = async (params) => ({ params });
@@ -638,65 +635,36 @@ test("trusted devices may delegate enrollment while server configuration stays l
   }
 });
 
-test("Browser panel admits verified local and paired sources only", async () => {
-  const sources = [];
-  const control = router([], { overrides: {
-    browserPanel: async (params, context) => {
-      sources.push(context.source);
-      return params;
-    },
-  } });
-  const call = (source) => control.handleDesktopControl({
-    action: "browser-panel", params: { action: "view", source: "local-mini-app" }, context: { source },
-  });
-  for (const source of ["desktop-control", "local-mini-app", "local-vscode-webview", "trusted-device"]) {
-    assert.equal((await call(source)).action, "view");
+test("the browser panel command is unavailable to each desktop and web source", async () => {
+  const control = router([]);
+  for (const source of ["desktop-control", "local-mini-app", "local-vscode-webview",
+    "trusted-device", "telegram-mini-app", undefined]) {
+    await assert.rejects(control.handleDesktopControl({
+      action: "browser-panel", params: { action: "start" }, context: { source },
+    }), /Неизвестная desktop-команда/u);
   }
-  for (const source of ["telegram-mini-app", "shared-dashboard-bot", undefined]) {
-    await assert.rejects(call(source), /локальному Agent Hub или доверенному устройству/u);
-  }
-  assert.deepEqual(sources, ["desktop-control", "local-mini-app", "local-vscode-webview", "trusted-device"]);
 });
 
-const chromiumCache = process.env.AGENT_HUB_TEST_CHROMIUM_CACHE;
-test("paired domain Browser controls the same Chromium as local WebView and MCP", {
-  skip: !chromiumCache && "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
-  timeout: 45_000,
-}, async t => {
+test("paired domain, local Web and VS Code reject old browser commands", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-domain-browser-"));
   const secret = "b".repeat(43);
   const devices = new TrustedDeviceStore({ filePath: path.join(root, "devices.json") });
   const health = createRuntimeHealth();
   health.begin();
   health.complete();
-  const owner = new CodexEmbeddedBrowser({ dataDir: root,
-    launch: (directory, signal) => launchEmbeddedChromium(directory, signal, chromiumCache) });
-  const sources = [];
-  const control = router([], { overrides: { browserPanel: (params, context) => {
-    sources.push(context.source);
-    return owner.panel(params);
-  } } });
+  const control = router([]);
   const service = new MiniAppServer({ port: 0, health, localAccessSecret: secret, deviceStore: devices,
     journalDatabase: { subscribe: () => () => {}, version: "browser-fixture", html: () => "" },
     controlHandler: control.handleDesktopControl });
-  const fixture = createServer((_incoming, response) => {
-    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
-      .end('<!doctype html><title>Shared domain browser</title><input aria-label="Name" style="height:40px"><button onclick="this.textContent=&quot;MCP clicked&quot;">Click fixture</button>');
-  });
   let proxy;
   t.after(async () => {
-    await owner.stop();
-    for (const server of [proxy, fixture].filter(Boolean)) {
-      server.closeAllConnections();
-      if (server.listening) await new Promise(resolve => server.close(resolve));
-    }
+    proxy?.closeAllConnections();
+    if (proxy?.listening) await new Promise(resolve => proxy.close(resolve));
     await service.close();
     await rm(root, { recursive: true, force: true });
   });
   await devices.load();
   const { url } = await service.start();
-  await new Promise(resolve => fixture.listen(0, "127.0.0.1", resolve));
-  const target = `http://127.0.0.1:${fixture.address().port}/site`;
   proxy = createServer((incoming, outgoing) => {
     const upstream = request(new URL(incoming.url, url), { method: incoming.method, headers: {
       ...incoming.headers, host: "hub-browser.test", "x-forwarded-for": "203.0.113.42", "x-forwarded-proto": "https",
@@ -714,7 +682,6 @@ test("paired domain Browser controls the same Chromium as local WebView and MCP"
     method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ action, params }),
   });
   assert.equal((await controlAt(domain, {}, { action: "start", source: "local-mini-app" })).status, 401);
-  assert.deepEqual(sources, []);
   const origin = "https://hub-browser.test";
   const keys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const pairing = await devices.createPairing("42");
@@ -727,57 +694,22 @@ test("paired domain Browser controls the same Chromium as local WebView and MCP"
   )).toString("base64url");
   const session = await devices.createSession({ deviceId: device.id, challengeId: challenge.challengeId, signature });
   const headers = { Cookie: `agent_hub_device=${session.token}` };
-  const panel = async params => {
-    const response = await controlAt(domain, headers, params);
-    const message = await response.json();
-    assert.equal(response.status, 200, message.error);
-    return message.result;
-  };
-
-  assert.equal((await panel({ action: "start" })).state, "starting");
-  const caller = { provider: "codex", workspaceId: "workspace", streamId: "domain-fixture" };
-  let state;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    ({ state } = await owner.manage(caller, { action: "status" }));
-    if (state !== "starting") break;
-    await delay(50);
-  }
-  assert.equal(state, "ready");
-  const { selected: tabId } = await panel({ action: "new" });
-  await panel({ action: "navigate", tabId, url: target });
-  const { frame, tabs } = await panel({ action: "view", tabId });
-  assert.equal(tabs.find(tab => tab.id === tabId).url, target);
-  assert.equal(Buffer.from(frame.jpeg, "base64").subarray(0, 3).toString("hex"), "ffd8ff");
-  await panel({ action: "click", tabId, x: 20, y: 20 });
-  await panel({ action: "text", tabId, text: "Entered from domain" });
-  const mcp = async (name, args) => (await owner.call(caller, { name, arguments: args })).content
-    .map(part => part.text ?? "").join("\n");
-  assert.match(await mcp("browser_tabs", { action: "list" }), /\/site/u);
-  await mcp("browser_tabs", { action: "select", index: 0 });
-  const observed = await mcp("browser_snapshot", {});
-  assert.match(observed, /Entered from domain/u);
-  const clickRef = observed.match(/button "Click fixture" \[ref=(\w+)\]/u)?.[1];
-  assert.ok(clickRef);
-  await mcp("browser_click", { target: clickRef, element: "Click fixture" });
-  assert.match(await mcp("browser_snapshot", {}), /MCP clicked/u);
-
   const local = await fetch(new URL("/api/local-session", url), {
     method: "POST", headers: { Authorization: `local ${secret}`, "Content-Type": "application/json" }, body: "{}",
   });
   const auth = { Cookie: local.headers.get("set-cookie").split(";", 1)[0] };
   const webview = { Authorization: `webview ${createLocalWebviewSession(secret).token}` };
-  for (const localHeaders of [auth, webview]) {
-    const response = await controlAt(url, localHeaders, { action: "view", tabId });
-    assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).result.tabs, tabs);
+  for (const [base, sessionHeaders] of [[url, auth], [url, webview], [domain, headers]]) {
+    assert.equal((await controlAt(base, sessionHeaders, {}, "snapshot")).status, 200);
+    for (const action of ["start", "view", "new", "navigate", "close"]) {
+      const response = await controlAt(base, sessionHeaders, { action });
+      assert.equal(response.status, 400);
+      assert.match((await response.json()).error, /Неизвестная desktop-команда/u);
+    }
   }
   assert.equal((await controlAt(domain, headers, {}, "update-server-configuration")).status, 400);
-  const admitted = sources.length;
   await devices.revoke("42", device.id);
-  assert.equal((await controlAt(domain, headers, { action: "view", tabId })).status, 403);
-  assert.equal(sources.length, admitted);
-  assert.ok(sources.includes("trusted-device") && sources.includes("local-mini-app")
-    && sources.includes("local-vscode-webview"));
+  assert.equal((await controlAt(domain, headers, { action: "view" })).status, 403);
 });
 
 test("remote sources keep listing and revoking trusted devices", async () => {

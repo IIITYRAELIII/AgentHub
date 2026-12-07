@@ -3923,7 +3923,6 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
-  window.AgentHubBrowserPanel?.setActive(next === "browser", next === "chat");
   if (leavingJournal) unmountJournal();
   resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
@@ -3939,8 +3938,6 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
         ? "Stats"
         : next === "background"
           ? "Null"
-          : next === "browser"
-            ? "Браузер"
           : next === "server"
             ? "Server"
             : "Диалоги";
@@ -4457,24 +4454,11 @@ function renderStreamStatusCard(task, title, presentation) {
   ]);
 }
 
-const BROWSER_STREAMS_COLLAPSED_KEY = "agent-hub:browser-streams-collapsed:v1";
+let activityStreamsCollapsed = false;
+try {
+  activityStreamsCollapsed = localStorage.getItem(ACTIVITY_RAIL_COLLAPSED_KEY) === "true";
+} catch {}
 
-function savedActivityRailCollapsed(key) {
-  try {
-    return localStorage.getItem(key) === "true";
-  } catch {
-    return false;
-  }
-}
-
-const activityStreamsCollapsed = {
-  tasks: savedActivityRailCollapsed(ACTIVITY_RAIL_COLLAPSED_KEY),
-  browser: savedActivityRailCollapsed(BROWSER_STREAMS_COLLAPSED_KEY),
-};
-
-function activityRailMode() {
-  return root.hasAttribute("data-activity-browser-expanded") ? "browser" : "tasks";
-}
 let activityRailTraceContext = null;
 let observedRailCards = new Map();
 
@@ -4511,19 +4495,16 @@ function traceActivityRail() {
 }
 
 function applyActivityRailState({ persist = false } = {}) {
-  const mode = activityRailMode();
-  const activityRailCollapsed = activityStreamsCollapsed[mode];
-  activityRail?.toggleAttribute("data-collapsed", activityRailCollapsed);
-  activityRailToggle?.setAttribute("aria-expanded", String(!activityRailCollapsed));
+  activityRail?.toggleAttribute("data-collapsed", activityStreamsCollapsed);
+  activityRailToggle?.setAttribute("aria-expanded", String(!activityStreamsCollapsed));
   if (activityRailToggle) {
-    activityRailToggle.title = activityRailCollapsed
+    activityRailToggle.title = activityStreamsCollapsed
       ? "Развернуть активные потоки"
       : "Свернуть активные потоки";
   }
   if (!persist) return;
   try {
-    const key = mode === "browser" ? BROWSER_STREAMS_COLLAPSED_KEY : ACTIVITY_RAIL_COLLAPSED_KEY;
-    localStorage.setItem(key, String(activityRailCollapsed));
+    localStorage.setItem(ACTIVITY_RAIL_COLLAPSED_KEY, String(activityStreamsCollapsed));
   } catch {
     // Недоступный localStorage не мешает сворачивать панель в текущей сессии.
   }
@@ -4538,7 +4519,6 @@ function renderActivityRail() {
     || !activityRecentEmpty
   ) return;
   const selectedTask = currentTask();
-  window.AgentHubBrowserPanel?.setStream(selectedTask?.streamId ?? null, state.tasks, state.workspaces);
   window.AgentHubTaskBoard?.setSelectedContext({
     workspaceId: String(selectedTask?.workspaceId ?? "").trim() || null,
     streamId: String(selectedTask?.streamId ?? "").trim() || null,
@@ -5267,10 +5247,8 @@ taskList.addEventListener("toggle", (event) => {
   persistCollapsedWorkspaceFolders();
 }, true);
 
-document.addEventListener("agenthub:activity-browser-layout", () => applyActivityRailState());
 activityRailToggle?.addEventListener("click", () => {
-  const mode = activityRailMode();
-  activityStreamsCollapsed[mode] = !activityStreamsCollapsed[mode];
+  activityStreamsCollapsed = !activityStreamsCollapsed;
   applyActivityRailState({ persist: true });
 });
 const selectActivityTask = (event) => {

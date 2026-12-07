@@ -1,5 +1,5 @@
 import { commandClientContext, commandTaskTarget } from "../../application/application-command-service.mjs";
-import { createDesktopControlRouter, PRIVILEGED_CONTROL_SOURCES } from "./desktop-control-router.mjs";
+import { createDesktopControlRouter } from "./desktop-control-router.mjs";
 
 const MUTATION_ACTIONS = Object.freeze([
   "mutate-workspace-folder",
@@ -46,7 +46,6 @@ const LOCAL_ONLY_ACTIONS = Object.freeze([
   "command-trace-percentiles",
   "command-trace-stats",
 ]);
-const BROWSER_PANEL_SOURCES = new Set([...PRIVILEGED_CONTROL_SOURCES, "trusted-device"]);
 const DEVICE_PAIRING_SOURCES = new Set(["desktop-control", "local-mini-app", "trusted-device"]);
 
 function requiredFunction(value, name) {
@@ -192,12 +191,6 @@ export function createDesktopApplicationRouter({
       "open-attachment": handlers.openAttachment,
       "attachment-upload": handlers.uploadAttachment,
       "browse-directory": handlers.browseDirectory,
-      "browser-panel": (params, context) => {
-        if (!BROWSER_PANEL_SOURCES.has(context?.source)) {
-          throw new Error("Панель браузера доступна локальному Agent Hub или доверенному устройству");
-        }
-        return handlers.browserPanel(params, context);
-      },
       "submit-bug-report": handlers.submitBugReport,
       "report-diagnostic": handlers.reportDiagnostic,
       "trusted-devices": handlers.trustedDevices,

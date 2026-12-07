@@ -732,7 +732,6 @@ export function createDesktopShellComposition({
       openAttachment: desktopOpenAttachment,
       uploadAttachment: desktopUploadAttachment,
       browseDirectory: (params, context) => desktopDirectoryPicker.browse(params, context),
-      browserPanel: params => hubMcpService.browserSessions.panel(params),
       submitBugReport: desktopSubmitBugReport,
       reportDiagnostic: diagnostics.reportClientError,
       trustedDevices: desktopReadSystem.desktopTrustedDevices,

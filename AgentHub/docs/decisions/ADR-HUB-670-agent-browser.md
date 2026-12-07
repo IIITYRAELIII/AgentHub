@@ -1,0 +1,17 @@
+# ADR-HUB-670 — Agent-only headless browser
+
+An authenticated Codex Stream connects through the Hub MCP tool. Agent Hub
+still owns one headless Chromium and profile in its data directory. Existing
+Stream tab ownership, stable selections and per-Stream artifact directories
+remain in effect. The shared lifecycle counts admitted commands and live tabs.
+After 15 seconds with neither, it closes the context and disposes its official
+MCP clients. The interval gives a caller time to await readiness and open a tab.
+A request can start again after close finishes. Shutdown cancels startup and
+closes the context even while tabs remain.
+
+The Browser view and Desktop command are retired for all user surfaces. The
+previous implementation is recorded in ADR-HUB-670-embedded-browser and
+ADR-HUB-670-trusted-browser-panel. The previous panel script and CSS are in
+`docs/prototypes/hub-browser-panel`. Its markup, wiring and original tests remain
+in Git history. Earlier persisted navigation falls back to the existing Tasks
+view. The active Tasks and Streams layout continues using its own settings.

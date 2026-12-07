@@ -2560,8 +2560,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   } else {
     await localSessionReady;
   }
-  const ephemeralBrowser = action === "browser-panel";
-  const commandId = ephemeralBrowser ? "" : previewAccess?.commandId
+  const commandId = previewAccess?.commandId
     ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
@@ -2615,7 +2614,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
       addressedAttempt?.finish(response, outcome);
     }
   }, {
-    delaysMs: ephemeralBrowser ? [] : HTTP_CONTROL_RETRY_DELAYS_MS,
+    delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
     shouldRetry: (error) => !signal?.aborted && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
@@ -2806,7 +2805,6 @@ async function controlTransport(action, params = {}, signal) {
 }
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
-window.AgentHubBrowserPanel?.bind((params, signal) => controlTransport("browser-panel", params, signal));
 
 function unreadAnswerQueue(task) {
   if (!Array.isArray(task?.readyAnswers)) return null;

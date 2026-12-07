@@ -37,8 +37,6 @@
   <script src="/activity-rail-preference.js" defer></script>
   <script src="/background-image-resolver.js" defer></script>
   <script src="/navigation-tabs-controller.js" defer></script>
-  <script src="/browser-panel.js" defer></script>
-  <link rel="stylesheet" href="/browser-panel.css">
   <script src="/stream-tabs-controller.js" defer></script>
   <script src="/mobile-dialogs-controller.js" defer></script>
   <link rel="stylesheet" href="/mobile-dialogs.css">
@@ -186,14 +184,6 @@
               stroke-width="16"></polyline>
           </svg>
           <span>Статистика</span>
-        </button>
-        <button type="button" class="view-tab" data-view-button="browser" aria-pressed="false">
-          <svg data-phosphor-icon="globe" viewBox="0 0 256 256" aria-hidden="true">
-            <circle cx="128" cy="128" r="96" fill="none" stroke="currentColor" stroke-width="16"></circle>
-            <ellipse cx="128" cy="128" rx="44" ry="96" fill="none" stroke="currentColor" stroke-width="16"></ellipse>
-            <path d="M32 128h192" fill="none" stroke="currentColor" stroke-width="16"></path>
-          </svg>
-          <span>Браузер</span>
         </button>
         <button type="button" class="view-tab" data-view-button="background" aria-pressed="false">
           <svg data-phosphor-icon="image-square" viewBox="0 0 256 256" aria-hidden="true">
@@ -757,22 +747,6 @@
       <span class="reliquary-panel-corner reliquary-panel-corner--tr" aria-hidden="true"></span>
       <span class="reliquary-panel-corner reliquary-panel-corner--bl" aria-hidden="true"></span>
       <span class="reliquary-panel-corner reliquary-panel-corner--br" aria-hidden="true"></span>
-      <section class="activity-browser" data-activity-browser hidden aria-label="Браузер потока">
-        <header class="activity-rail-head activity-browser-head">
-          <button type="button" class="activity-rail-toggle" data-activity-browser-toggle
-            aria-expanded="false" aria-controls="activity-browser-content" title="Развернуть браузер">
-            <span>Браузер</span>
-            <svg data-phosphor-icon="caret-up" viewBox="0 0 256 256" aria-hidden="true">
-              <polyline points="48 160 128 80 208 160" fill="none" stroke="currentColor"
-                stroke-linecap="round" stroke-linejoin="round" stroke-width="16"></polyline>
-            </svg>
-          </button>
-        </header>
-        <div id="activity-browser-content" class="activity-browser-content" data-browser-side-host hidden></div>
-        <div class="workspace-task-resizer activity-browser-resizer" data-activity-browser-resizer
-          role="separator" aria-label="Изменить высоту браузера" aria-orientation="horizontal"
-          aria-valuemin="180" aria-valuemax="1200" aria-valuenow="360" tabindex="0" hidden></div>
-      </section>
       <header class="activity-rail-head">
         <button type="button" class="activity-rail-toggle activity-task-toggle"
           data-activity-task-toggle aria-expanded="true" title="Свернуть задачи" hidden>
@@ -1794,28 +1768,6 @@
     </div>
   </main>
 
-  <main class="browser-view" data-browser-full-host aria-label="Браузер">
-    <div class="browser-panel" data-browser-panel>
-      <div class="browser-panel-tabs">
-        <div class="browser-panel-tab-list" data-browser-tabs role="group" aria-label="Вкладки браузера"></div>
-        <button type="button" data-browser-action="new" title="Новая вкладка" aria-label="Новая вкладка" disabled>+</button>
-      </div>
-      <form class="browser-panel-address" data-browser-address-bar>
-        <button type="button" data-browser-action="back" title="Назад" aria-label="Назад" disabled>←</button>
-        <button type="button" data-browser-action="reload" title="Обновить" aria-label="Обновить" disabled>↻</button>
-        <input type="text" inputmode="url" autocomplete="off" spellcheck="false" aria-label="Адрес" placeholder="Адрес сайта" data-browser-address disabled>
-        <button type="submit" data-browser-action="navigate" disabled>Открыть</button>
-      </form>
-      <div class="browser-panel-status">
-        <span data-browser-status role="status"></span>
-        <button type="button" data-browser-action="retry" hidden>Повторить запуск</button>
-      </div>
-      <div class="browser-panel-viewport" data-browser-viewport tabindex="0" aria-label="Страница браузера" hidden>
-        <img data-browser-frame alt="" draggable="false">
-      </div>
-    </div>
-  </main>
-
   <main class="background-view" data-background-view aria-label="Фон"></main>
 
   <!-- ===================================================== Agent Hub Server === -->
@@ -2028,14 +1980,6 @@
           stroke-width="16"></polyline>
       </svg>
       <span>Статистика</span>
-    </button>
-    <button type="button" class="mobile-tab" data-mobile-button="browser" aria-pressed="false">
-      <svg data-phosphor-icon="globe" viewBox="0 0 256 256" aria-hidden="true">
-        <circle cx="128" cy="128" r="96" fill="none" stroke="currentColor" stroke-width="16"></circle>
-        <ellipse cx="128" cy="128" rx="44" ry="96" fill="none" stroke="currentColor" stroke-width="16"></ellipse>
-        <path d="M32 128h192" fill="none" stroke="currentColor" stroke-width="16"></path>
-      </svg>
-      <span>Браузер</span>
     </button>
     <button type="button" class="mobile-tab" data-mobile-button="background" aria-pressed="false">
       <svg data-phosphor-icon="image-square" viewBox="0 0 256 256" aria-hidden="true">

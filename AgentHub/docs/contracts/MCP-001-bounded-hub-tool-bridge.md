@@ -35,33 +35,24 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-One Hub-owned headless Chromium and persistent profile serve the Browser view
-and Codex. The local web app, VS Code and a Hub domain browser with a verified
-trusted-device session use the same authenticated control and exact tab IDs.
-Frames are JPEG bytes and the view sends bounded mouse and keyboard input to
-the selected tab. No website document executes in the Hub shell. Background
-views do not request frames. Telegram and unverified callers cannot control
-the Browser panel. Trusted-device access applies only to the Browser panel
-command and does not grant local-only desktop permissions. Browser tabs carry
-a stable Stream association for the chat rail and the full Browser groups.
-An association assigned by a human does not grant agent-side tab ownership.
-See [ADR-HUB-670-trusted-browser-panel](../decisions/ADR-HUB-670-trusted-browser-panel.md).
+An authenticated Codex Stream starts the Hub-owned headless Chromium through
+`hub_browser_session connect`. Its persistent profile and the shared browser
+belong to the Hub runtime. Status and schema discovery cannot start it.
+The user shells carry no Browser view, frame polling or browser-control command.
+An idle grace permits the first tab to open after startup. With no pages or
+admitted browser commands the context closes after that grace, once. A later
+connect uses the same profile. Hub shutdown closes the context even with
+working tabs, and the RuntimeHost Job owns its Windows process tree.
 
-The authenticated Codex Stream uses the official Playwright MCP programmatic
-connection. Selection and last-listed indices belong to the Stream across
-turns and Thread rotation. The bridge gives the tool the selected Page from
-the shared context. A closed Page cannot redirect a command to another tab.
-Agent close and disconnect close only exact tabs opened by that Stream.
-Named snapshots and screenshots are written to the Stream's output directory.
-Callers cannot provide a debugger endpoint, executable, profile path, or
-arbitrary host-side Playwright code. An authenticated Browser panel can manage all Hub tabs.
-
+The official Playwright MCP programmatic connection receives the selected
+Page from the shared context. Selection and last-listed indices belong to
+the Stream across turns and Thread rotation. A closed Page cannot redirect
+a command to another tab. Agent close and disconnect close only exact tabs
+opened by that Stream, including its popups. Named snapshots and screenshots
+stay in the Stream's output directory. Callers cannot choose a debugger
+endpoint, executable, profile path, or arbitrary host-side Playwright code.
 First use lazily installs the Chromium version pinned by the official MCP.
-Hub shutdown closes the BrowserContext. Its Windows process tree is part
-of the RuntimeHost Job and the data profile survives shutdown. The prior
-Chrome/Edge attachment, approval and token routes are superseded. Their
-history is retained and Hub does not read or modify their saved credentials.
-See ADR-HUB-670-embedded-browser.
+See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
 
 ## Bounded Task intake before a durable receipt
 

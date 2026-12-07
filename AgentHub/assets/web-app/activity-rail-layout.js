@@ -8,7 +8,6 @@
   const TASK_SECTION_RATIO_STORAGE_PREFIX = "agent-hub:task-section-ratio:v1:";
   const WORKSPACE_TASKS_COLLAPSED_STORAGE_KEY = "agent-hub:workspace-tasks-collapsed:v1";
   const RECENT_STREAMS_COLLAPSED_STORAGE_KEY = "agent-hub:recent-streams-collapsed:v1";
-  const BROWSER_RECENT_STREAMS_COLLAPSED_KEY = "agent-hub:browser-recent-streams-collapsed:v1";
   const COLUMN_RATIO_STORAGE_KEY = "agent-hub:activity-task-column-ratio:v1";
   const VIEW_SETTINGS_CHANGE_EVENT = "agenthub:stream-view-settings-change";
   const DEFAULT_COLUMN_RATIO = 0.5;
@@ -85,7 +84,6 @@
       setWorkspace(id) {
         return workspaceScoped ? setPreferenceKey(id ? `${key}:${id}` : null) : false;
       },
-      setPreferenceKey,
       sync,
     });
   }
@@ -443,11 +441,6 @@
     };
 
     const syncVisibleRailWidth = (state = currentState) => {
-      if (root.hasAttribute("data-activity-browser-expanded")) {
-        delete rail.dataset.sidePanelWidthScale;
-        workspace.style.removeProperty("--activity-rail-visible-width");
-        return;
-      }
       if (!state) return;
       const autoCombined = autoSeparate && !alwaysSeparate && !state.separate;
       const factor = activityRailWidthFactor(state, columnRatio, { autoCombined });
@@ -486,16 +479,6 @@
     };
 
     const sync = () => {
-      if (root.hasAttribute("data-activity-browser-expanded")) {
-        delete root.dataset.activityTaskColumn;
-        delete root.dataset.activityColumnCount;
-        rail.removeAttribute("data-activity-headings-stacked");
-        rail.setAttribute("data-task-column-collapsed", "");
-        taskToggle.hidden = true;
-        resizer.hidden = true;
-        syncVisibleRailWidth();
-        return;
-      }
       const tasksAvailable = !taskPanel.hidden;
       const tasksPresent = taskPanelHasCards(taskPanel);
       const columnCollapsed = tasksCollapsed || rail.hasAttribute("data-collapsed");
@@ -630,7 +613,7 @@
       expandedTitle: "Свернуть задачи Workspace",
       onChange: syncTaskSections,
     });
-    const recentStreamCollapse = installCollapsibleSection({
+    installCollapsibleSection({
       section: recentStreamSection,
       toggle: recentStreamToggle,
       trigger: recentStreamSection.querySelector(":scope > header"),
@@ -641,11 +624,6 @@
       onChange: sync,
     });
 
-    documentRef.addEventListener("agenthub:activity-browser-layout", () => {
-      recentStreamCollapse.setPreferenceKey(root.hasAttribute("data-activity-browser-expanded")
-        ? BROWSER_RECENT_STREAMS_COLLAPSED_KEY : RECENT_STREAMS_COLLAPSED_STORAGE_KEY);
-      sync();
-    });
     if (typeof windowRef.MutationObserver === "function") {
       const observer = new windowRef.MutationObserver(sync);
       observer.observe(rail, { attributes: true, attributeFilter: ["data-collapsed"] });
