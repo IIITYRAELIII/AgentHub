@@ -15,7 +15,6 @@ const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const missing = error => { if (error.code === "ENOENT") return null; throw error; };
 const categories = new Set(["selected-merge-copy", "native-merge-copy", "task-ignored-wip", "obsolete-audit", "synthetic-private-fixture"]);
 const signedAuthority = ({ dependenciesSha256, liveRoots, ...authority }) => authority;
-const fileBytes = files => files.reduce((total, file) => total + BigInt(file.identity.bytes), 0n);
 
 // Explicit consumable disposition in the canonical Task artifact owner. It
 // does NOT adopt/settle an old native capture or certify its generated code.
@@ -166,12 +165,14 @@ export class TechnicalArtifactDisposal {
       const authority = owned.authority;
       const graphChanged = !equal(authority, originalAuthority);
       const { technicalDisposalBatchSequence: cursor, technicalDisposalLogicalBytes: removedBytes,
-        technicalDisposalLastResult: lastBatch } = row.metadata;
+        technicalDisposalLastResult: lastBatch, technicalDisposalRemovedPrefix: savedPrefix } = row.metadata;
+      const proveRemainder = graphChanged || savedPrefix !== undefined;
+      const completedRemainder = savedPrefix !== undefined && lastBatch?.status === "complete";
       // Revalidate the live graph for this attempt. Keep the original signed
       // inputs, plan and checkpoint as the durable admission.
-      if (graphChanged && (!wasIntent || input.candidate.category !== "native-merge-copy"
+      if (proveRemainder && (!wasIntent || input.candidate.category !== "native-merge-copy"
         || originalAuthority?.capture?.open !== false || !equal(signedAuthority(authority), signedAuthority(originalAuthority))
-        || !Number.isSafeInteger(cursor) || cursor <= 0 || lastBatch?.status !== "partial"
+        || !Number.isSafeInteger(cursor) || cursor <= 0 || (lastBatch?.status !== "partial" && !completedRemainder)
         || !Number.isSafeInteger(removedBytes) || removedBytes < 0)) throw Error("Technical disposal live proof changed");
       const directory = path.join(this.dataDir, "native-git-objects", "proofs");
       // Do not even create a derivative proof through an existing redirected
@@ -206,19 +207,9 @@ export class TechnicalArtifactDisposal {
       if (plan.deadDependencyJunction && plan.deadDependencyJunction.target !== owned.deadDependencyTarget) {
         throw Error("Disposal dependency junction authority changed");
       }
-      if (graphChanged) {
-        const remaining = await measureTaskOperation("native-retire:resume-remainder-proof", () =>
+      if (proveRemainder && !completedRemainder) {
+        await measureTaskOperation("native-retire:resume-remainder-proof", () =>
           inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget, remainingOf: plan }));
-        const remainingPaths = new Set(remaining.files.map(file => file.path));
-        const removedFiles = plan.files.filter(file => !remainingPaths.has(file.path));
-        const removedJunction = Boolean(plan.deadDependencyJunction && !remaining.deadDependencyJunction);
-        // Legacy rows store a file count for the last batch and total bytes.
-        // Only a single batch can account for absent zero-byte files by count.
-        const unaccounted = cursor === 1 ? removedFiles.length + Number(removedJunction) !== lastBatch.files
-          : removedFiles.some(file => file.identity.bytes === "0");
-        if (unaccounted || fileBytes(removedFiles) !== BigInt(removedBytes)) {
-          throw Error("Disposal remainder differs from recorded progress");
-        }
       }
       return withSealedRuntimeExecutor(async () => {
         let partial = wasIntent, batchKind = "ordinary";
@@ -226,19 +217,24 @@ export class TechnicalArtifactDisposal {
           if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
           const present = await lstat(owned.target, { bigint: true }).catch(missing);
           if (!present) {
-            if (graphChanged || !equal(await owned.current(), authority)) throw Error("Technical disposal live proof changed");
+            if ((proveRemainder && (!completedRemainder || savedPrefix !== plan.files.length))
+              || !equal(await owned.current(), authority)) throw Error("Technical disposal live proof changed");
             if (!partial) throw Error("Disposal target absent without positive original progress");
             return { status: "already-removed", files: 0, logicalBytes: row.metadata.technicalDisposalLogicalBytes ?? 0,
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes ?? 0 };
           }
+          if (completedRemainder) throw Error("Disposal completion still present");
           if (!equal(nativePhysicalIdentity(present), input.binding.root)) throw Error("Disposal root replaced");
           const dispatch = async kind => {
             const effect = async membership => {
               if (!equal(await owned.current(), authority)) throw Error("Technical disposal live proof changed");
               await membership?.assertOwned();
               if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
+              const { technicalDisposalBatchSequence: batches, technicalDisposalLogicalBytes: logicalBytes,
+                technicalDisposalLastResult: last, technicalDisposalRemovedPrefix: removedPrefix } = row.metadata;
               return this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial,
                 explicitDisposal: true, batchKind: kind, dataDir: this.dataDir,
+                remainder: proveRemainder ? { batches, logicalBytes, lastFiles: last.files, lastBytes: last.logicalBytes, removedPrefix } : undefined,
                 onProducerClose: value => recordTaskOperationTiming("native-retire:producer-close", value) });
             };
             if (kind !== "shared-git") return withNativeObjectPoolMembership(this.dataDir, effect);
@@ -258,6 +254,7 @@ export class TechnicalArtifactDisposal {
             technicalDisposalLastResult: result,
             technicalDisposalLogicalBytes: (row.metadata.technicalDisposalLogicalBytes ?? 0) + result.logicalBytes,
             technicalDisposalAllocatedBytes: (row.metadata.technicalDisposalAllocatedBytes ?? 0) + result.allocatedBytesUnlinked,
+            ...(proveRemainder ? { technicalDisposalRemovedPrefix: result.removedPrefix } : {}),
           } });
           if (result.status === "complete") {
             if (await lstat(owned.target).catch(missing)) throw Error("Disposal completion still present");
