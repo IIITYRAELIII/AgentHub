@@ -697,14 +697,14 @@ export class HubMcpService {
     return [
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
       ...(this.browserSessions ? [
-        tool("hub_browser_session", "Manage this Codex Stream's official Playwright connection. For persistent Windows Chrome approval, open_token_page opens the official extension's Token section. After the user confirms copying from that page, save_copied_token verifies the selected Chrome profile before saving locally and starts its Stream connection. Use revoke_token only at the user's explicit request. See Browser in Hub in the Guide.", {
+        tool("hub_browser_session", "Connect this Codex Stream to the official Playwright client shared by the browser profile. On reconnect, choose the existing Agent Hub group in Allow. Disconnect closes only tabs this Stream opened. For Windows Chrome token setup, follow Browser in Hub in the Guide.", {
           action: { type: "string", enum: ["connect", "status", "tools", "disconnect", "open_token_page", "save_copied_token", "revoke_token"] },
           browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
             description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If extension_required, ask the user to install from the returned store URL. On Windows Chrome, follow the Guide's token setup after they confirm installation." },
           profile_directory: { type: "string", description: "Optional for open_token_page. Exact Chrome profile directory name, such as Profile 1, provided by the user. Defaults to the saved profile or Default." },
           confirmed: { type: "boolean", description: "Required for save_copied_token after the user confirms using the extension's Copy button, or for revoke_token after explicit user revocation." },
         }, ["action"]),
-        tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read the exact Playwright input schema. List existing tabs with browser_tabs before creating another.", {
+        tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read its input schema. List group tabs before selecting an index or closing a tab. A Stream can close only tabs it opened.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },
           arguments: { type: "object", description: "Arguments accepted by that Playwright tool." },
         }, ["name"]),
