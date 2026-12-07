@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
@@ -24,8 +25,9 @@ public static class AgentHubSealedNativeCapture {
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool SetFileInformationByHandle(SafeFileHandle h,int c,ref uint d,uint n);
   private const uint Read=0x80000000, Delete=0x10000, Attr=0x80, Reparse=0x400, DirBit=0x10;
   private static readonly StringComparer Case=StringComparer.OrdinalIgnoreCase;
+  private static readonly Regex GitStorageName=new Regex(@"(?:^|/)objects/(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:pack|idx|rev|bitmap))$",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
   private sealed class Dir { public string Path,Relative; public SafeFileHandle Handle; }
-  private sealed class Asset { public string Path,Hash; public ulong Volume,Index,Birth,Write,Change; public long Bytes; public bool Shared,EnforceTimes; }
+  private sealed class Asset { public string Path,Hash; public ulong Volume,Index,Birth,Write,Change; public long Bytes; public bool Shared,GitObject,EnforceTimes; }
   private static ulong Number(uint hi,uint lo) { return ((ulong)hi<<32)|lo; }
   private static string Long(string p) { return p.StartsWith(@"\\?\",StringComparison.Ordinal)?p:p.StartsWith(@"\\",StringComparison.Ordinal)?@"\\?\UNC\"+p.Substring(2):@"\\?\"+p; }
   private static Info Information(SafeFileHandle h) {
@@ -115,12 +117,15 @@ public static class AgentHubSealedNativeCapture {
     try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,false);}
     finally{lastRetirementTimings=timing.Finish();}
   }
-  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial) {
+  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial,string batchKind) {
     var timing=new RetirementTiming();lastRetirementTimings="{}";
-    try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true);}
+    try {
+      if(batchKind!=""&&batchKind!="ordinary"&&batchKind!="shared-git")throw new IOException("capture-disposal-batch-kind");
+      return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true,batchKind);
+    }
     finally{lastRetirementTimings=timing.Finish();}
   }
-  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal) {
+  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal,string batchKind="") {
     Mode();string root=Full(selectedRoot);var ancestors=Ancestors(root);var dirs=new List<Dir>();
     try {
       Dictionary<string,object> plan;
@@ -146,6 +151,7 @@ public static class AgentHubSealedNativeCapture {
           if(shared&&(!f.ContainsKey("objectFile")||!Convert.ToBoolean(f["objectFile"])||!relative.StartsWith(".git/objects/",StringComparison.Ordinal)))throw new IOException("capture-shared-object-refused");
           bool objectFile=f.ContainsKey("objectFile")&&Convert.ToBoolean(f["objectFile"]);
           files.Add(relative,new Asset{Path=relative,Hash=hash,Volume=U(id["dev"]),Index=U(id["ino"]),Birth=Birth(id),Bytes=L(id["bytes"]),Shared=shared||disposableLink,
+            GitObject=objectFile||(batchKind!=""&&GitStorageName.IsMatch(relative)),
             EnforceTimes=disposal?!disposableLink:!objectFile,Write=objectFile&&!disposal?0:Time(f["writeTimeNs"]),Change=objectFile&&!disposal?0:Time(f["changeTimeNs"])});
         }
         foreach(object value in (object[])plan["directories"]){var d=Map(value);string relative=(string)d["path"];if(relative!="")expectedDirs.Add(Relative(relative),Map(d["identity"]));}
@@ -166,12 +172,21 @@ public static class AgentHubSealedNativeCapture {
         var ordered=new List<string>(files.Keys);ordered.Sort(Case);
         timing.Next("hashUnlinkMs");
         int removed=0,sharedRemoved=0;long bytes=0,allocation=0;var clock=System.Diagnostics.Stopwatch.StartNew();
+        string nextBatch=null;
         foreach(string relative in ordered) {
           Asset a=files[relative];string target=root+"\\"+relative.Replace('/','\\');
           if(!File.Exists(target)){if(allowPartial)continue;throw new IOException("capture-file-disappeared");}
-          if(removed>=64||(removed>0&&(bytes+a.Bytes>256L*1024*1024||clock.ElapsedMilliseconds>=10000)))break;
+          if(removed>=64||(removed>0&&(bytes+a.Bytes>256L*1024*1024||clock.ElapsedMilliseconds>=10000))){
+            if(batchKind=="shared-git")nextBatch=batchKind;
+            break;
+          }
           using(var h=Open(target,false,true,a.Shared))using(var stream=new FileStream(h,FileAccess.Read)) {
-            Match(h,a);string digest=Hash(stream);timing.Increment("hashedFiles");timing.Values["hashedBytes"]=Convert.ToInt64(timing.Values["hashedBytes"])+a.Bytes;
+            Match(h,a);
+            if(batchKind!=""){
+              string kind=a.GitObject&&(a.Shared||Information(h).Links>1)?"shared-git":"ordinary";
+              if(kind!=batchKind){nextBatch=kind;break;}
+            }
+            string digest=Hash(stream);timing.Increment("hashedFiles");timing.Values["hashedBytes"]=Convert.ToInt64(timing.Values["hashedBytes"])+a.Bytes;
             if(digest!=a.Hash)throw new IOException("capture-file-hash-changed");Match(h,a);
             Info i=Information(h);if(i.Links==1)allocation+=Allocated(h);else sharedRemoved++;
             DisposeEntry(h);
@@ -180,10 +195,18 @@ public static class AgentHubSealedNativeCapture {
           removed++;bytes+=a.Bytes;
         }
         timing.Next("directoryCleanupMs");
-        for(int n=dirs.Count-1;n>0;n--)if(Empty(dirs[n].Path)){Streams(dirs[n].Handle,true);DisposeEntry(dirs[n].Handle);dirs[n].Handle.Dispose();}
-        bool complete=Empty(root);
+        // A shared Git batch owns only names in the pool's effect window.
+        // Ordinary batches finish empty-directory removal outside its lease.
+        bool complete=false;
+        if(batchKind!="shared-git"&&(removed>0||nextBatch==null)){
+          for(int n=dirs.Count-1;n>0;n--)if(Empty(dirs[n].Path)){Streams(dirs[n].Handle,true);DisposeEntry(dirs[n].Handle);dirs[n].Handle.Dispose();}
+          complete=Empty(root);
+        }
+        if(batchKind=="shared-git"&&nextBatch==null)nextBatch="ordinary";
         if(complete){Streams(rh,true);Match(Information(rh),Map(plan["root"]));DisposeEntry(rh);}
-        return Serializer().Serialize(new Dictionary<string,object>{{"status",complete?"complete":"partial"},{"files",removed},{"logicalBytes",bytes},{"allocatedBytesUnlinked",allocation},{"sharedObjectsUnlinked",sharedRemoved}});
+        var result=new Dictionary<string,object>{{"status",complete?"complete":"partial"},{"files",removed},{"logicalBytes",bytes},{"allocatedBytesUnlinked",allocation},{"sharedObjectsUnlinked",sharedRemoved}};
+        if(nextBatch!=null)result.Add("nextBatch",nextBatch);
+        return Serializer().Serialize(result);
       }
     }finally{for(int n=dirs.Count-1;n>=0;n--)dirs[n].Handle.Dispose();for(int n=ancestors.Count-1;n>=0;n--)ancestors[n].Dispose();}
   }

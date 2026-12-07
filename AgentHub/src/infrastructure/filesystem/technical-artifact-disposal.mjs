@@ -122,7 +122,7 @@ export class TechnicalArtifactDisposal {
         await scope.lease.assertOwned();
         return { ...authority, capture: await capture(), ...(taskDisposition ? { taskDisposition } : {}) };
       };
-      return action({ target, current, authority: await current() });
+      return action({ target, current, authority: await current(), withSharedGitLease: scope.withSharedGitLease });
     });
   }
 
@@ -185,7 +185,7 @@ export class TechnicalArtifactDisposal {
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || hash(bytes) !== input.binding.inventorySha256
         || !equal(plan.root, input.binding.root) || plan.kind !== "explicit-consumable-disposal-plan-v1") throw Error("Disposal plan unavailable");
       return withSealedRuntimeExecutor(async () => {
-        let partial = wasIntent;
+        let partial = wasIntent, batchKind = "ordinary";
         for (let batch = 0; batch <= plan.files.length + plan.directories.length; batch++) {
           if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
           if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
@@ -196,10 +196,28 @@ export class TechnicalArtifactDisposal {
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes ?? 0 };
           }
           if (!equal(nativePhysicalIdentity(present), input.binding.root)) throw Error("Disposal root replaced");
-          const result = await this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial, explicitDisposal: true,
-            onProducerClose: value => recordTaskOperationTiming("native-retire:producer-close", value) });
+          const dispatch = async kind => {
+            const effect = async () => {
+              if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
+              return this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial,
+                explicitDisposal: true, batchKind: kind,
+                onProducerClose: value => recordTaskOperationTiming("native-retire:producer-close", value) });
+            };
+            if (kind !== "shared-git") return effect();
+            if (typeof owned.withSharedGitLease !== "function") throw Error("Shared Git disposal lease unavailable");
+            return owned.withSharedGitLease(async () => {
+              if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
+              return effect();
+            });
+          };
+          let result = await dispatch(batchKind);
+          if (result.status === "partial" && !result.files && result.nextBatch && result.nextBatch !== batchKind) {
+            batchKind = result.nextBatch;
+            result = await dispatch(batchKind);
+          }
           if (!["complete", "partial"].includes(result.status) || !Number.isSafeInteger(result.files) || result.files < 0 || result.files > 64
             || !["logicalBytes", "allocatedBytesUnlinked", "sharedObjectsUnlinked"].every(key => Number.isSafeInteger(result[key]) && result[key] >= 0)) throw Error("Technical disposal native outcome unknown");
+          if (result.status === "partial" && !result.files) throw Error("Disposal made no positive progress");
           row = await this.#patch(row, { phase: "explicit-disposal-pruning", metadata: {
             technicalDisposalBatchSequence: (row.metadata.technicalDisposalBatchSequence ?? 0) + 1,
             technicalDisposalLastResult: result,
@@ -211,7 +229,7 @@ export class TechnicalArtifactDisposal {
             return { status: "removed", files: result.files, logicalBytes: row.metadata.technicalDisposalLogicalBytes,
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes };
           }
-          if (!result.files) throw Error("Disposal made no positive progress");
+          batchKind = result.nextBatch ?? "ordinary";
           partial = true;
         }
         throw Error("Disposal exceeded original finite inventory");

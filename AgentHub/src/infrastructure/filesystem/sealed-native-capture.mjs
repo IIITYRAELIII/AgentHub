@@ -34,19 +34,24 @@ function run(mode, input) {
     });
   });
 }
-export async function retireSealedNativeCapture(root, plan, sha256, { allowPartial = false, onProducerClose, explicitDisposal = false } = {}) {
+export async function retireSealedNativeCapture(root, plan, sha256, {
+  allowPartial = false, onProducerClose, explicitDisposal = false, batchKind = "",
+} = {}) {
   if (!path.isAbsolute(root) || !path.isAbsolute(plan) || !/^[a-f0-9]{64}$/u.test(sha256) || typeof allowPartial !== "boolean" || typeof explicitDisposal !== "boolean") throw new TypeError("Exact native capture proof required");
+  if (!["", "ordinary", "shared-git"].includes(batchKind) || (batchKind && !explicitDisposal)) throw new TypeError("Invalid disposal batch kind");
   const validate = raw => {
     const result = JSON.parse(raw);
     if (!["complete", "partial"].includes(result.status) || !Number.isSafeInteger(result.files) || result.files < 0 || result.files > 64
-        || !["logicalBytes", "allocatedBytesUnlinked", "sharedObjectsUnlinked"].every(k => Number.isSafeInteger(result[k]) && result[k] >= 0)) throw new Error("native-capture-outcome-unknown:invalid-metrics");
+        || !["logicalBytes", "allocatedBytesUnlinked", "sharedObjectsUnlinked"].every(k => Number.isSafeInteger(result[k]) && result[k] >= 0)
+        || (result.nextBatch !== undefined && (!batchKind || result.status !== "partial"
+          || !["ordinary", "shared-git"].includes(result.nextBatch)))) throw new Error("native-capture-outcome-unknown:invalid-metrics");
     return result;
   };
   return measureTaskOperation("native-retire:native-call", () => withSealedRuntimeExecutor(async () => {
     try {
       const result = await executeScopedCaptureRetirement(source, trustedWindowsPowerShellPath(process.env), {
         SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
-        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial, explicitDisposal }),
+        AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify({ root, plan, sha256, allowPartial, explicitDisposal, batchKind }),
       }, validate, onProducerClose);
       recordTaskOperationTiming("native-retire:native-phases", { ...result.nativeTelemetry, owningBatch: Boolean(onProducerClose) });
       return result;

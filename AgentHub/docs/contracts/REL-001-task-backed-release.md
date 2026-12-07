@@ -676,6 +676,11 @@ stores are checked with the same reachability rules as ordinary runtime sources.
 For managed dev and Task linked worktrees, an absent external repository and absent
 named registration are recorded separately from reachable object storage.
 Restoring either changes the dependency proof before the next batch.
+Explicit disposal and native object provisioning share the native Git object
+store lease only while an effect batch unlinks shared Git object names.
+The native executor separates ordinary files and directory cleanup from those
+batches. Existing process and repository custody checks precede the pool
+lease, and unlink keeps the original inventory and file identity checks.
 
 ## Retained Task maintenance after main-to-dev compatibility
 
