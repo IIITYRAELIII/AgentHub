@@ -1,4 +1,5 @@
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
 import { receiptUserDisplay, receiptUserOrigin, userDisplayText } from "../../domain/user-message-display.mjs";
 import { createHash } from "node:crypto";
@@ -565,16 +566,8 @@ export function createDesktopSnapshotFactory({
             ? { author: interstreamOriginAuthor(origin) || String(message.author).trim() }
             : {}),
           ...(origin ? { origin } : {}),
-          ...(role === "user" && Array.isArray(
-            receipt?.result?.responseAnnotations ?? message.responseAnnotations,
-          ) ? {
-            responseAnnotations: (
-              receipt?.result?.responseAnnotations ?? message.responseAnnotations
-            ).map((item) => ({ ...item })),
-            responseAnnotationRequest: displayUserPrompt(
-              receipt?.result?.responseAnnotationRequest ?? message.responseAnnotationRequest,
-            ),
-          } : {}),
+          ...(role === "user"
+            ? responseAnnotationFields(message, interstream?.text ?? rawText, receipt?.result) : {}),
           ...(rootUserMessage ? {
             submittedAt: message.submittedAt ?? run.submittedAt ?? receipt?.createdAt ?? message.time ?? run.startedAt ?? null,
             startedAt: message.startedAt ?? run.startedAt ?? null,

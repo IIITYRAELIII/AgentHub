@@ -2346,11 +2346,13 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
     provider: "codex",
     requestId: "source-request",
   };
+  const sourceAnnotations = [{ text: "Selected text", annotation: "Exact comment" }];
+  const rawSource = "<response-annotations>" + JSON.stringify(sourceAnnotations) + "</response-annotations>";
   const canonicalUsers = Array.from({ length: 6 }, (_, index) => ({
     itemId: `owned-${index}`,
     clientUserMessageId: `accepted-${index}`,
     role: "user",
-    text: index < 2 ? "Одинаковый текст" : `Сообщение ${index}`,
+    text: index < 2 ? "Одинаковый текст" : index < 5 ? rawSource : `Сообщение ${index}`,
     submittedAt: `2026-09-03T20:0${index}:00.000Z`,
     ...(index === 2 ? { origin: exactOrigin } : {}),
   }));
@@ -2382,6 +2384,7 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
     active: false,
     completed: true,
     messages: [
+      { ...canonicalUsers[3], responseAnnotations: [] },
       { itemId: `${turnId}:rollout-user:0`, role: "user", text: "Сообщение 5" },
       { itemId: "provider-final", role: "agent", text: "Финал" },
     ],
@@ -2570,7 +2573,9 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
     insertLedger.run(
       user.clientUserMessageId,
       JSON.stringify(exact),
-      JSON.stringify({ ...exact, result: exact }),
+      JSON.stringify({ ...exact, result: { ...exact,
+        ...(user === canonicalUsers[3] ? { responseAnnotations: sourceAnnotations } : {}),
+        ...(user === canonicalUsers[4] ? { responseAnnotations: [] } : {}) } }),
       JSON.stringify(exact),
     );
   }
@@ -2657,6 +2662,10 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
       authoritativeUsers.map((message) => message.text),
     );
     assert.deepEqual(history[0].messages[2].origin, exactOrigin);
+    assert.deepEqual(history[0].messages[2].responseAnnotations, sourceAnnotations);
+    assert.deepEqual(history[0].messages[3].responseAnnotations, []);
+    assert.deepEqual(history[0].messages[4].responseAnnotations, []);
+    assert.equal(history[0].messages[5].responseAnnotations, undefined);
     assert.equal(history[0].messages.filter((message) => message.role === "agent").length, 1);
     const page = recoveredStore.historyPage([recoveryTask], { limit: 10 });
     assert.equal(page.items.length, 1);
@@ -2668,14 +2677,12 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
       itemId: "conflict-tail",
       role: "user",
       text: "Tail",
-      responseAnnotations: [],
       attachments: [],
     }]);
     assert.deepEqual(recoveredStore.history(duplicateTask)[0].messages, [{
       itemId: "duplicate-tail",
       role: "user",
       text: "Tail",
-      responseAnnotations: [],
       attachments: [],
     }]);
     assert.equal(
@@ -2689,7 +2696,6 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
       itemId: "oversized-tail",
       role: "user",
       text: "Tail",
-      responseAnnotations: [],
       attachments: [],
     }]);
     for (const invalid of invalidEvidence) {
@@ -2700,7 +2706,6 @@ test("startup reprojects a corrupted terminal read model from exact terminal and
         itemId: `${invalid.field}-tail`,
         role: "user",
         text: "Tail",
-        responseAnnotations: [],
         attachments: [],
       }]);
     }

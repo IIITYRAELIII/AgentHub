@@ -4781,6 +4781,7 @@ function mergeHistoryLoadRequest(previous, next) {
     queuedAt: previous.queuedAt,
     snapshotTraceId: previous.snapshotTraceId || next.snapshotTraceId,
     terminalSnapshotTraceId: next.terminalSnapshotTraceId || previous.terminalSnapshotTraceId,
+    knownFinal: next.knownFinal ?? previous.knownFinal,
     refreshSource: previous.refreshSource || next.refreshSource,
     recoveryReadback: previous.recoveryReadback || next.recoveryReadback,
     preserveScroll: previous.preserveScroll || next.preserveScroll,
@@ -4866,6 +4867,7 @@ function enqueueTaskHistoryLoad(id, identity, {
   traceId = commandTrace.newId(),
   snapshotTraceId = "",
   terminalSnapshotTraceId = "",
+  knownFinal = null,
   addressedNavigation = null,
 } = {}) {
   let state = historyLoadStates.get(id);
@@ -4880,6 +4882,7 @@ function enqueueTaskHistoryLoad(id, identity, {
     queuedAt: performance.now(),
     snapshotTraceId,
     terminalSnapshotTraceId,
+    knownFinal,
     refreshSource,
     recoveryReadback,
     preserveScroll,
@@ -4929,6 +4932,7 @@ function enqueueTaskHistoryLoad(id, identity, {
               limit: 30,
               includeActive: true,
               refreshSource,
+              ...(pending.knownFinal ? { knownFinal: pending.knownFinal } : {}),
               ...(pending.recoveryReadback ? { recoveryReadback: true } : {}),
               ...(refreshSource ? { preferLocalHistory: true, sourceRefreshId } : {}),
               knownVersion: page?.version ?? "",
@@ -8103,7 +8107,13 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotT
       provider: currentTask.provider,
       threadId: currentTask.threadId,
     };
+    const final = currentTask.latestFinal;
+    const knownFinal = answerTransition && final?.provider === "codex" && final.provider === identity.provider
+      && final.threadId === identity.threadId
+      ? { provider: final.provider, threadId: final.threadId, turnId: final.turnId, revision: final.revision }
+      : null;
     await enqueueTaskHistoryLoad(id, identity, {
+      knownFinal,
       refreshSource: historyRefreshSourceRequired({ answerTransition, catchUpPending }),
       preserveScroll: true,
       snapshotTraceId,
