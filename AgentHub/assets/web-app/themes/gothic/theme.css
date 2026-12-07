@@ -958,7 +958,8 @@ html[data-theme="gothic"] body::before {
     isolation: isolate;
     overflow: visible;
     /* The blade across the top extends below the frame's side edges. */
-    padding: 25px 14px 14px !important;
+    --gothic-frame-top-clearance: 11px;
+    padding: calc(14px + var(--gothic-frame-top-clearance)) 14px 14px !important;
   }
 
   html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"]) body > .workspace::before {
@@ -1450,7 +1451,7 @@ html[data-theme="gothic"] body::before {
     content: "";
     pointer-events: none;
     position: absolute;
-    top: 0;
+    top: calc(0px - var(--gothic-frame-top-clearance, 0px));
     width: 11px;
     z-index: 22;
   }
@@ -1469,7 +1470,7 @@ html[data-theme="gothic"] body::before {
     content: "";
     pointer-events: none;
     position: absolute;
-    top: -26px;
+    top: calc(-26px - var(--gothic-frame-top-clearance, 0px));
     width: 148px;
     z-index: 23;
   }

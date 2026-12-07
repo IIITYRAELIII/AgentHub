@@ -113,6 +113,17 @@ test("Gothic centers stream tabs when the activity headings stack", async () => 
         };
       });
       assert.ok(above >= 9 && Math.abs(above - below) <= 1, `${width}px: ${above}px above, ${below}px below`);
+      // The top and bottom blade joints extend equally beyond the outer frame.
+      const jointOverhangs = await page.evaluate(() => {
+        const frame = document.querySelector("body > .workspace").getBoundingClientRect();
+        return [[".task-rail", "::before"], [".activity-rail", "::after"]].map(([selector, pseudo]) => {
+          const rail = document.querySelector(selector);
+          const bounds = rail.getBoundingClientRect();
+          const joint = getComputedStyle(rail, pseudo);
+          return [frame.top - bounds.top - parseFloat(joint.top), bounds.bottom - frame.bottom - parseFloat(joint.bottom)];
+        });
+      });
+      for (const [top, bottom] of jointOverhangs) assert.ok(top > 0 && Math.abs(top - bottom) <= 1);
     }
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
