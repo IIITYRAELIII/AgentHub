@@ -9,6 +9,9 @@ import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 
+import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
+import { MAX_MESSAGE_ATTACHMENTS } from "../../domain/attachment-files.mjs";
+import { projectUserMessageAttachments } from "../../domain/task-board-task.mjs";
 import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { catalogTaskKey } from "../../domain/task-catalog-identity.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
@@ -34,7 +37,7 @@ const MODEL_BACKFILL_VERSION = "1";
 const SUBAGENT_MODEL_BACKFILL_VERSION = "1";
 const SEARCH_BACKFILL_VERSION = "5";
 const TERMINAL_HISTORY_BACKFILL_VERSION = "4";
-const TERMINAL_USER_RECOVERY_VERSION = 2;
+const TERMINAL_USER_RECOVERY_VERSION = 3;
 const DEFAULT_HISTORY_LIMIT = 50;
 const DEFAULT_RUNNING_FRESHNESS_MS = 10 * 60 * 1000;
 const DEFAULT_TASK_LIMIT = 1_000;
@@ -58,8 +61,12 @@ function persistedCodexSubagentAuthor(model) {
 }
 
 function cleanAttachments(attachments) {
-  return (Array.isArray(attachments) ? attachments : [])
-    .slice(-8)
+  let files = 0;
+  let taskReferences = 0;
+  return (Array.isArray(attachments) ? attachments.slice() : [])
+    .reverse()
+    .filter((attachment) => attachment?.kind === "task" ? ++taskReferences <= 8 : ++files <= MAX_MESSAGE_ATTACHMENTS)
+    .reverse()
     .flatMap((attachment) => {
       if (attachment?.kind === "task") {
         const taskId = cleanText(attachment.taskId, 300);
@@ -237,8 +244,8 @@ function cleanHistory(history, limit, { provider = "" } = {}) {
           ? { userMessageAuthority: "terminal-ledger" }
           : {}),
         ...(item?.userMessageAuthority === "terminal-ledger"
-          && item?.userMessageRecoveryVersion === TERMINAL_USER_RECOVERY_VERSION
-          ? { userMessageRecoveryVersion: TERMINAL_USER_RECOVERY_VERSION }
+          && Number.isSafeInteger(item?.userMessageRecoveryVersion) && item.userMessageRecoveryVersion >= 2
+          ? { userMessageRecoveryVersion: item.userMessageRecoveryVersion }
           : {}),
         ...(item?.userMessageSnapshotAuthority === "complete" && !messagesTruncated
           ? { userMessageSnapshotAuthority: "complete" }
@@ -672,6 +679,7 @@ function exactLedgerTerminalBinding(row, {
 }
 
 function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, identity) {
+  if (turn?.userMessageRecoveryVersion > TERMINAL_USER_RECOVERY_VERSION) return turn;
   const history = terminalPayload?.history ?? {};
   const provider = String(identity?.provider ?? "").trim().toLowerCase();
   const threadId = String(identity?.threadId ?? "").trim();
@@ -703,12 +711,16 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
     const matches = currentMessages.filter((item) => item.role === "user"
       && String(item.clientUserMessageId ?? "").trim() === id);
     const current = matches.length === 1 ? matches[0] : null;
-    const rootAttachments = id === String(history.clientUserMessageId ?? "").trim()
-      ? history.messageAttachments : [];
+    const isRoot = id === String(history.clientUserMessageId ?? "").trim();
     let attachments = receiptResult.attachments;
     if (!Array.isArray(attachments)) {
-      attachments = [message.attachments, current?.attachments, rootAttachments]
-        .find((value) => Array.isArray(value) && value.length) ?? [];
+      const sources = [message.attachments, current?.attachments, isRoot ? history.messageAttachments : undefined]
+        .filter(Array.isArray);
+      const prompt = userTaskReferencePromptDetails(message.text)
+        ?? (isRoot ? userTaskReferencePromptDetails(history.promptPreview) : null);
+      attachments = projectUserMessageAttachments(
+        undefined, sources.find((source) => source.length) ?? [], ...sources, prompt?.references ?? [],
+      );
     }
     const display = receiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
     const metadata = responseAnnotationFields({
@@ -1690,8 +1702,8 @@ export class LocalTaskSyncStore {
           ? { userMessageAuthority: "terminal-ledger" }
           : {}),
         ...(row.user_message_authority === "terminal-ledger"
-          && Number(row.user_message_recovery_version) === TERMINAL_USER_RECOVERY_VERSION
-          ? { userMessageRecoveryVersion: TERMINAL_USER_RECOVERY_VERSION }
+          && Number(row.user_message_recovery_version) >= 2
+          ? { userMessageRecoveryVersion: Number(row.user_message_recovery_version) }
           : {}),
         ...(row.user_message_snapshot_authority === "complete"
           ? { userMessageSnapshotAuthority: "complete" }
@@ -1985,7 +1997,7 @@ export class LocalTaskSyncStore {
           const rows = pageTurnByIdentity.all(provider, threadId, turnId);
           if (rows.length !== 1 || Number(rows[0].completed) !== 1
             || Number(rows[0].active) === 1
-            || Number(rows[0].user_message_recovery_version) === TERMINAL_USER_RECOVERY_VERSION) continue;
+            || Number(rows[0].user_message_recovery_version) >= TERMINAL_USER_RECOVERY_VERSION) continue;
           const [turn] = this.#hydrateHistoryRows(rows);
           const nextTurn = recoverTerminalTurnMessages(
             turn, terminalPayload, ledger, { provider, threadId, turnId },
@@ -3213,7 +3225,7 @@ export class LocalTaskSyncStore {
     const read = () => this.historyPage(references, options);
     const readPage = () => timing ? timing.sync("history-sqlite-page", read) : read();
     const needsIdentityRecovery = ({ turn }) => turn.completed === true && turn.active !== true
-      && turn.userMessageRecoveryVersion !== TERMINAL_USER_RECOVERY_VERSION;
+      && (turn.userMessageRecoveryVersion ?? 0) < TERMINAL_USER_RECOVERY_VERSION;
     if (deferRecovery) {
       const page = readPage();
       return !reportRecovery || page.items.some(needsIdentityRecovery)

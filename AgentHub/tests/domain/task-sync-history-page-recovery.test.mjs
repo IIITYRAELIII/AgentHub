@@ -12,6 +12,7 @@ import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../s
 import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
+import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
@@ -471,7 +472,7 @@ test("terminal recovery preserves accepted attachments and repairs the prior rec
   const first = await f.store.readHistoryPage([task], { limit: 2 });
   for (const { turn } of first.items) {
     assert.equal(turn.userMessageAuthority, "terminal-ledger");
-    assert.equal(turn.userMessageRecoveryVersion, 2);
+    assert.equal(turn.userMessageRecoveryVersion, 3);
     assert.deepEqual(turn.messages.find((message) => message.role === "user").attachments, [image]);
   }
   const observer = new DatabaseSync(f.options.databaseFile, { readOnly: true });
@@ -485,17 +486,7 @@ test("terminal recovery preserves accepted attachments and repairs the prior rec
   await f.store.recordHistory(task, turns);
   assert.deepEqual(await f.store.readHistoryPage([task], { limit: 2 }), first);
   // A fresh Desktop owner has no receipt/cache fallback after reopening.
-  const desktopHistory = createDesktopTaskHistoryFactory({
-    selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
-    catalog: { entries: () => [{ ...task, streamId: "attachment-stream" }] },
-    historyReader: { readPage: (references, options) => f.store.readHistoryPage(references, options) },
-    runs: { forTask: () => null },
-    historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
-    receipts: { forMessage: () => null, forTurn: () => [] },
-    responseBudget: { fit: (payload) => payload },
-    attachmentImporter: async () => { assert.fail("accepted attachments need no provider reimport"); },
-  });
-  const projected = await desktopHistory({ ...task, streamId: "attachment-stream", includeActive: false, limit: 2 });
+  const projected = await desktopHistoryForStore(f);
   for (const turn of projected.items) {
     assert.deepEqual(turn.messages.find((message) => message.role === "user").attachments, [image]);
   }
@@ -540,6 +531,99 @@ test("legacy root attachments require the exact root command identity", async (t
   }]);
   const page = await f.store.readHistoryPage([task], { limit: 1 });
   assert.deepEqual(page.items[0].turn.messages.find((message) => message.role === "user").attachments, []);
+});
+
+function desktopHistoryForStore(f) {
+  return createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => null },
+    catalog: { entries: () => [{ ...task, streamId: "attachment-stream" }] },
+    historyReader: { readPage: (references, options) => f.store.readHistoryPage(references, options) },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+    receipts: { forMessage: () => null, forTurn: () => [] },
+    responseBudget: { fit: (payload) => payload },
+    attachmentImporter: async () => { assert.fail("accepted attachments need no provider reimport"); },
+  })({ ...task, streamId: "attachment-stream", includeActive: false });
+}
+
+test("legacy turn files stay on the opening message after SQLite reopen", async (t) => {
+  const image = { id: "legacy-screen.png", name: "screen.png", type: "image/png" };
+  const card = { kind: "task", taskId: "unbound-card", title: "Unbound card" };
+  const turns = ["without-id", "with-id"].map((id, index) => {
+    const turn = legacyTurn(id, `0${index}`);
+    const rootId = index ? "legacy-root-command" : "";
+    return {
+      ...turn,
+      ...(rootId ? { clientUserMessageId: rootId } : {}),
+      attachments: [image, card],
+      messages: [
+        { role: "user", itemId: `${id}-root`, text: "Check the image", ...(rootId ? { clientUserMessageId: rootId } : {}) },
+        { role: "user", itemId: `${id}-steer`, text: "Clarification", clientUserMessageId: `${id}-steer-command` },
+        turn.messages.at(-1),
+      ],
+    };
+  });
+  const f = await fixture(t, [[task, turns]], []);
+  await f.reopen();
+  const projected = await desktopHistoryForStore(f);
+  assert.equal(projected.items.length, turns.length);
+  for (const turn of projected.items) {
+    assert.deepEqual(turn.messages.filter(({ role }) => role === "user").map(({ attachments }) => attachments), [[image], []]);
+  }
+});
+
+test("SQLite repairs omitted Task references and keeps explicit attachment lists", async (t) => {
+  const files = Array.from({ length: 8 }, (_, index) => ({
+    id: `original-${index}.png`, name: `original-${index}.png`, type: "image/png",
+  }));
+  const card = {
+    kind: "task", taskId: "root-card", title: "Root card", workflowStatus: "new", workspaceId: null, intent: "context",
+  };
+  const raw = messageWithTaskReferences("Check the screenshots.", [card]);
+  const cases = [
+    { id: "omission", before: files, expected: [...files, card] },
+    { id: "empty", accepted: [], before: [], expected: [] },
+    { id: "mixed", accepted: [files[0], card], before: [files[0], card], expected: [files[0], card] },
+    { id: "no-proof", before: [], expected: [] },
+  ];
+  const turns = cases.map(({ id, before }, index) => {
+    const turn = legacyTurn(id, `0${index}`);
+    return {
+      ...turn,
+      userMessageAuthority: "terminal-ledger",
+      userMessageRecoveryVersion: 2,
+      messages: [
+        { role: "user", clientUserMessageId: `${id}-root-command`, text: raw, attachments: before },
+        turn.messages.at(-1),
+      ],
+    };
+  });
+  const terminals = cases.filter(({ id }) => id !== "no-proof").map(({ id, accepted }) => {
+    const clientUserMessageId = `${id}-root-command`;
+    return {
+      turnId: id,
+      rootClientUserMessageId: clientUserMessageId,
+      users: [{ role: "user", clientUserMessageId, text: raw, attachments: files }],
+      ...(accepted ? { attachmentsByCommand: { [clientUserMessageId]: accepted } } : {}),
+    };
+  });
+  const f = await fixture(t, [[task, turns]], terminals);
+  const version = (id) => f.store.historyTurn({ ...task, turnId: id }).userMessageRecoveryVersion;
+  assert.equal(version("omission"), 2);
+  const first = await desktopHistoryForStore(f);
+  const observed = (history, id) => history.items.find((turn) => turn.id === id).messages
+    .find((message) => message.role === "user").attachments;
+  for (const { id, expected } of cases) {
+    assert.deepEqual(observed(first, id), expected, id);
+    assert.equal(version(id), id === "no-proof" ? 2 : 3);
+  }
+
+  const ledger = new DatabaseSync(f.options.messageCommandDatabaseFile);
+  try { ledger.exec("DELETE FROM message_commands"); }
+  finally { ledger.close(); }
+  await f.reopen();
+  const reopened = await desktopHistoryForStore(f);
+  for (const { id, expected } of cases) assert.deepEqual(observed(reopened, id), expected, id);
 });
 
 test("attachment upgrade repairs recent custody without repeating the completed global journal backfill", async (t) => {
@@ -588,6 +672,6 @@ test("attachment upgrade repairs recent custody without repeating the completed 
   } finally { observer.close(); }
   assert.deepEqual(f.store.history(unrelated), before);
   const recovered = f.store.history(task)[0];
-  assert.equal(recovered.userMessageRecoveryVersion, 2);
+  assert.equal(recovered.userMessageRecoveryVersion, 3);
   assert.deepEqual(recovered.messages.find((message) => message.clientUserMessageId === "recent-command").attachments, [image]);
 });

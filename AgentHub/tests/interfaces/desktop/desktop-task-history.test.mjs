@@ -3307,7 +3307,7 @@ test("desktop task history renders a Task-only message without a service label",
       }],
     }],
     receipts: {
-      forMessage: () => ({ result: { attachments: [] } }),
+      forMessage: () => ({ result: {} }),
       forTurn: () => null,
     },
   });
