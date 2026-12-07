@@ -206,7 +206,7 @@ function snapshotCompletionReplacement(existing, completion, { bindInitialRevisi
   // The first canonical revision binds a final already promoted from this exact
   // live turn. A body-only confirmation carries no authority to clear its refs.
   if (bindInitialRevision && completion.revision === 1 && !previousRevision
-    && !completion.references && existing.liveFinalItemId && existing.liveFinalItemId === final?.itemId
+    && !completion.references && existing?.liveFinalItemId && existing.liveFinalItemId === final?.itemId
     && final.kind !== "subagent" && final.phase === "final"
     && final.provider === completion.provider && final.threadId === completion.threadId
     && final.turnId === completion.turnId && final.text === answer
