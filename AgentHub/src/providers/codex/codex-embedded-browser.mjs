@@ -305,6 +305,7 @@ export class CodexEmbeddedBrowser {
   }
 
   async panel({ action, tabId, frameId, url, x, y, deltaX, deltaY, key, text }) {
+    if (!this.#accepting && action !== "view") throw new Error("The Hub browser is stopping");
     if (action === "start") this.#start();
     else if (action === "new") {
       const address = url === undefined ? null : navigationUrl(url);

@@ -27,7 +27,11 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
     ...options, timeout: 10_000,
   });
   const executablePath = stdout.trim();
-  const installedMarker = path.join(path.dirname(path.dirname(executablePath)), "INSTALLATION_COMPLETE");
+  const browserBuild = path.relative(browserDirectory, executablePath).split(path.sep)[0];
+  if (!browserBuild || browserBuild === ".." || path.isAbsolute(path.relative(browserDirectory, executablePath))) {
+    throw new Error("The Chromium executable is outside the Hub browser directory");
+  }
+  const installedMarker = path.join(browserDirectory, browserBuild, "INSTALLATION_COMPLETE");
   if (!await Promise.all([access(executablePath), access(installedMarker)]).then(() => true, () => false)) {
     await execute(process.execPath, [cli, "install", "chromium", "--no-shell"], {
       ...options, timeout: 10 * 60_000,
