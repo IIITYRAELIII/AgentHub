@@ -1216,3 +1216,7 @@ reports this boundary leaves the original cursor unchanged. Actual shared Git
 effects use the existing pool lease. Ordinary batches exclude pool publication
 through the membership lease, including while the native effect is joined.
 The existing SQLite checkpoint follows the completed or joined native effect.
+The obsolete dependency junction allowed by REL-001 is an ordinary native
+entry under that same checkpoint. Its absence is reusable only under the
+original intent and inventory. The target's contents contribute no allocation
+or removal counts.

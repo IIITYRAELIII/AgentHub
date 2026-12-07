@@ -42,3 +42,12 @@ membership lease from classification through unlink and producer join.
 Publishing a name acquires this lease inside the pool lease. Provisioning
 already published objects requires only the pool lease. Ordinary deletion
 releases membership before it waits for the pool lease.
+
+A complete native capture of a closed Task can also contain a dangling
+`AgentHub/node_modules` dependency junction to that Task's former managed
+worktree. The explicit owner may remove this name under the same plan and
+cursor. The inventory binds its physical identity and canonical target.
+The native executor verifies the mount-point tag and absence of the literal
+target, then sets disposition on the verified entry handle. It never reads or
+charges dependency payloads. Other reparse names and active or unrecognized
+targets remain retained.

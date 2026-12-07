@@ -101,6 +101,76 @@ test("explicit disposal removes whole consumable group without archive, preservi
   assert.ok(result.allocatedBytesUnlinked > 0);
 });
 
+async function dependencyJunction(f) {
+  const target = path.join(f.dataDir, "task-worktrees", f.tasks[0].id, taskRepositoryKey(f.primary), "AgentHub", "node_modules");
+  const name = path.join(f.group, "AgentHub", "node_modules");
+  await mkdir(target, { recursive: true });
+  await mkdir(path.dirname(name));
+  await writeFile(path.join(target, "retained.txt"), "retained dependency");
+  await symlink(target, name, "junction");
+  const detached = path.join(f.root, "old-dependency");
+  await rename(target, detached);
+  return { target, name, detached };
+}
+
+test("the explicit owner unlinks a dead dependency junction by name and resumes the same inventory", { skip: process.platform !== "win32" }, async t => {
+  let stop = false, firstBatch = true;
+  const f = await fixture(t, {
+    quiescent: async () => { if (stop) throw Error("fixture disposal stopped"); },
+    retire: async (...args) => {
+      const result = await retireSealedNativeCapture(...args);
+      if (firstBatch) { firstBatch = false; stop = true; }
+      return result;
+    },
+  });
+  const j = await dependencyJunction(f);
+  await assert.rejects(inventoryNativeCapture(path.dirname(j.name)), /Native capture reparse retained/u);
+  const input = await f.admit();
+  const paused = await f.owner.prune(input);
+  assert.match(paused.reason, /fixture disposal stopped/u);
+  assert.equal(await absent(j.name), null);
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, 1);
+  stop = false;
+  const result = await f.reopenOwner().reconcile(input);
+  assert.equal(result.status, "removed", result.reason);
+  assert.equal(await absent(f.group), null);
+  assert.equal(await absent(j.target), null);
+  assert.equal(await readFile(path.join(j.detached, "retained.txt"), "utf8"), "retained dependency");
+});
+
+test("the native owner rejects a replacement junction with the same missing target", { skip: process.platform !== "win32" }, async t => {
+  let j;
+  const f = await fixture(t, { retire: async (...args) => {
+    await rename(j.name, path.join(f.root, "original-junction"));
+    await symlink(j.target, j.name, "junction");
+    return retireSealedNativeCapture(...args);
+  } });
+  j = await dependencyJunction(f);
+  const input = await f.admit();
+  const result = await f.owner.prune(input);
+  assert.match(result.reason, /capture-physical-identity-changed/u);
+  assert.equal((await lstat(j.name)).isSymbolicLink(), true);
+  assert.ok(await absent(path.join(f.group, "value-000.txt")));
+});
+
+test("the native owner retains the junction and files if the dependency returns after intent", { skip: process.platform !== "win32" }, async t => {
+  let j;
+  const f = await fixture(t, { retire: async (...args) => {
+    await rename(j.detached, j.target);
+    return retireSealedNativeCapture(...args);
+  } });
+  j = await dependencyJunction(f);
+  const input = await f.admit();
+  const result = await f.owner.prune(input);
+  assert.match(result.reason, /capture-dependency-junction-target-present-or-unknown/u);
+  assert.equal((await lstat(j.name)).isSymbolicLink(), true);
+  assert.equal(await readFile(path.join(j.target, "retained.txt"), "utf8"), "retained dependency");
+  assert.ok(await absent(path.join(f.group, "value-000.txt")));
+  const row = f.store.getReadonly(input.operationId);
+  assert.ok(row.metadata.technicalDisposalIntent);
+  assert.equal(row.metadata.technicalDisposalBatchSequence ?? 0, 0);
+});
+
 test("publishing an ordinary disposal inode into the pool waits for the native batch", { skip: process.platform !== "win32" }, async t => {
   const enteredNative = Promise.withResolvers(), releaseNative = Promise.withResolvers();
   const acquiredPool = Promise.withResolvers();
