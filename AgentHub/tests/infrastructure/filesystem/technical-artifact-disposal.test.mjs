@@ -456,6 +456,86 @@ test("late live borrower stops SAME disposal after durable positive native progr
   assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, 1);
 });
 
+test("a stopped native disposal revalidates the old remainder against a fresh live graph", { skip: process.platform !== "win32" }, async t => {
+  for (const [name, refusal] of [
+    ["unrelated store", null],
+    ["added path", /Disposal remainder file changed/u],
+    ["changed shared bytes", /Disposal remainder file changed/u],
+    ["missing unrecorded file", /Disposal remainder differs from recorded progress/u],
+    ["missing empty file", /Disposal remainder differs from recorded progress/u],
+    ["live borrower", /live dependency/u],
+  ]) await t.test(name, async t => {
+    let stop = false;
+    const nativeBatches = [];
+    const f = await fixture(t, {
+      quiescent: async () => { if (stop) throw Error("fixture disposal stopped"); },
+      retire: async (...args) => {
+        const result = await retireSealedNativeCapture(...args);
+        nativeBatches.push(result);
+        stop = nativeBatches.length === 1;
+        return result;
+      },
+    });
+    const survivor = path.join(f.group, "value-065.txt");
+    // The existing native plan allows a shared inode's link count and ctime
+    // to change. Its bytes still have to match before any resumed effect.
+    const alias = path.join(f.root, "survivor-alias");
+    await link(survivor, alias);
+    const empty = path.join(f.group, "z-empty.txt");
+    await writeFile(empty, "");
+    const input = await f.admit();
+    assert.match((await f.owner.prune(input)).reason, /fixture disposal stopped/u);
+    const first = f.store.getReadonly(input.operationId);
+    assert.equal(first.metadata.technicalDisposalBatchSequence, 1);
+    assert.equal(first.metadata.technicalDisposalLastResult.status, "partial");
+    assert.equal(first.metadata.technicalDisposalLogicalBytes, nativeBatches[0].logicalBytes);
+    assert.equal(await absent(path.join(f.group, "value-000.txt")), null);
+    const planFile = path.join(f.dataDir, "native-git-objects", "proofs", input.binding.inventorySha256 + ".disposal.json");
+    const planBytes = await readFile(planFile);
+    assert.equal(sha(planBytes), input.binding.inventorySha256);
+
+    const unrelated = path.join(f.root, "unrelated-objects");
+    await mkdir(unrelated);
+    const target = name === "live borrower" ? f.group : unrelated;
+    await writeFile(path.join(f.primary, ".git", "objects", "info", "alternates"), target + "\n");
+    if (name === "added path") await writeFile(path.join(f.group, "new.txt"), "keep me\n");
+    if (name === "changed shared bytes") await writeFile(alias, "obsolete audit XX\n");
+    if (name === "missing unrecorded file") await rm(survivor);
+    if (name === "missing empty file") await rm(empty);
+    if (name !== "live borrower") {
+      const authority = await assertDisposalUnreachable({ target: f.group, dataDir: f.dataDir, runtimeRoot: f.runtimeRoot,
+        taskBoard: { list: () => f.tasks }, liveSet: input.candidate.liveSet, readClaimCustodyNamespace: () => null });
+      assert.notEqual(authority.dependenciesSha256, input.binding.authority.dependenciesSha256);
+    }
+
+    const transition = f.store.transition(first.operationId, { status: "reconciling" }, { expectedRevision: first.revision });
+    assert.equal(transition.applied, true);
+    const checkpoint = f.store.getReadonly(first.operationId);
+    stop = false;
+    const resumed = await f.reopenOwner().reconcile(input);
+    const latest = f.store.getReadonly(first.operationId);
+    assert.equal(latest.operationId, first.operationId);
+    assert.deepEqual(latest.metadata.candidate, first.metadata.candidate);
+    assert.deepEqual(latest.metadata.binding, first.metadata.binding);
+    assert.equal(latest.metadata.technicalDisposalIntent, first.metadata.technicalDisposalIntent);
+    assert.deepEqual(await readFile(planFile), planBytes);
+    if (refusal) {
+      assert.equal(resumed.status, "unknown");
+      assert.match(resumed.reason, refusal);
+      assert.deepEqual(latest, checkpoint);
+      assert.equal(f.stats().calls, 1);
+      if (name !== "missing unrecorded file") assert.ok(await absent(survivor));
+    } else {
+      assert.equal(resumed.status, "removed", resumed.reason);
+      assert.equal(await absent(f.group), null);
+      assert.equal(latest.metadata.technicalDisposalBatchSequence, nativeBatches.length);
+      assert.equal(resumed.logicalBytes, input.binding.allocation.logicalBytes);
+      assert.equal(resumed.allocatedBytesUnlinked, nativeBatches.reduce((total, batch) => total + batch.allocatedBytesUnlinked, 0));
+      assert.equal(await readFile(alias, "utf8"), "obsolete audit 65\n");
+    }
+  });
+});
+
 test("lost progress persistence stops before another native call", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t), input = await f.admit(), transition = f.store.transition.bind(f.store);
   f.store.transition = (id, patch, options) => patch.metadata?.technicalDisposalBatchSequence ? { applied: false } : transition(id, patch, options);

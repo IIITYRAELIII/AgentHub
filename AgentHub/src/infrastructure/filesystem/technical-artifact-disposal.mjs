@@ -6,7 +6,7 @@ import { measureNativeCaptureAllocation, retireSealedNativeCapture } from "./sea
 import { withNativeObjectPoolMembership } from "./owned-native-object-store.mjs";
 import { withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
 import { assertDisposalUnreachable, disposalContains, readDisposalLiveSet } from "./technical-disposal-live-set.mjs";
-import { withTaskOperationTiming, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
+import { measureTaskOperation, withTaskOperationTiming, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
 
 export const TECHNICAL_DISPOSAL_KIND = "explicit-technical-artifact-disposal-v1";
@@ -14,6 +14,8 @@ const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const missing = error => { if (error.code === "ENOENT") return null; throw error; };
 const categories = new Set(["selected-merge-copy", "native-merge-copy", "task-ignored-wip", "obsolete-audit", "synthetic-private-fixture"]);
+const signedAuthority = ({ dependenciesSha256, liveRoots, ...authority }) => authority;
+const fileBytes = files => files.reduce((total, file) => total + BigInt(file.identity.bytes), 0n);
 
 // Explicit consumable disposition in the canonical Task artifact owner. It
 // does NOT adopt/settle an old native capture or certify its generated code.
@@ -160,7 +162,17 @@ export class TechnicalArtifactDisposal {
       || !equal(row.metadata.binding, input.binding) || input.binding.kind !== TECHNICAL_DISPOSAL_KIND) throw Error("Exact technical disposal original required");
     const wasIntent = Boolean(row.metadata.technicalDisposalIntent);
     return this.#owned(input.candidate, async owned => {
-      if (!equal(owned.authority, input.binding.authority)) throw Error("Technical disposal live proof changed");
+      const originalAuthority = input.binding.authority;
+      const authority = owned.authority;
+      const graphChanged = !equal(authority, originalAuthority);
+      const { technicalDisposalBatchSequence: cursor, technicalDisposalLogicalBytes: removedBytes,
+        technicalDisposalLastResult: lastBatch } = row.metadata;
+      // Revalidate the live graph for this attempt. Keep the original signed
+      // inputs, plan and checkpoint as the durable admission.
+      if (graphChanged && (!wasIntent || input.candidate.category !== "native-merge-copy"
+        || originalAuthority?.capture?.open !== false || !equal(signedAuthority(authority), signedAuthority(originalAuthority))
+        || !Number.isSafeInteger(cursor) || cursor <= 0 || lastBatch?.status !== "partial"
+        || !Number.isSafeInteger(removedBytes) || removedBytes < 0)) throw Error("Technical disposal live proof changed");
       const directory = path.join(this.dataDir, "native-git-objects", "proofs");
       // Do not even create a derivative proof through an existing redirected
       // ancestor. This is an owned metadata write, not an arbitrary file sink.
@@ -194,13 +206,27 @@ export class TechnicalArtifactDisposal {
       if (plan.deadDependencyJunction && plan.deadDependencyJunction.target !== owned.deadDependencyTarget) {
         throw Error("Disposal dependency junction authority changed");
       }
+      if (graphChanged) {
+        const remaining = await measureTaskOperation("native-retire:resume-remainder-proof", () =>
+          inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget, remainingOf: plan }));
+        const remainingPaths = new Set(remaining.files.map(file => file.path));
+        const removedFiles = plan.files.filter(file => !remainingPaths.has(file.path));
+        const removedJunction = Boolean(plan.deadDependencyJunction && !remaining.deadDependencyJunction);
+        // Legacy rows store a file count for the last batch and total bytes.
+        // Only a single batch can account for absent zero-byte files by count.
+        const unaccounted = cursor === 1 ? removedFiles.length + Number(removedJunction) !== lastBatch.files
+          : removedFiles.some(file => file.identity.bytes === "0");
+        if (unaccounted || fileBytes(removedFiles) !== BigInt(removedBytes)) {
+          throw Error("Disposal remainder differs from recorded progress");
+        }
+      }
       return withSealedRuntimeExecutor(async () => {
         let partial = wasIntent, batchKind = "ordinary";
         for (let batch = 0; batch <= plan.files.length + plan.directories.length; batch++) {
           if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
           const present = await lstat(owned.target, { bigint: true }).catch(missing);
           if (!present) {
-            if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
+            if (graphChanged || !equal(await owned.current(), authority)) throw Error("Technical disposal live proof changed");
             if (!partial) throw Error("Disposal target absent without positive original progress");
             return { status: "already-removed", files: 0, logicalBytes: row.metadata.technicalDisposalLogicalBytes ?? 0,
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes ?? 0 };
@@ -208,7 +234,7 @@ export class TechnicalArtifactDisposal {
           if (!equal(nativePhysicalIdentity(present), input.binding.root)) throw Error("Disposal root replaced");
           const dispatch = async kind => {
             const effect = async membership => {
-              if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
+              if (!equal(await owned.current(), authority)) throw Error("Technical disposal live proof changed");
               await membership?.assertOwned();
               if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
               return this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial,
