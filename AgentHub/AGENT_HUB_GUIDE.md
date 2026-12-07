@@ -54,11 +54,9 @@ Start every inter-stream message with a descriptive plain-text title of no more 
 
 ## Browser in Hub
 
-- Use `hub_browser_session` with `action: "connect"` to start or reuse Hub's Chromium. If it returns `starting`, wait for `action: "status"` to report `ready`. Hub downloads the pinned Chromium on first use and retains its own profile.
-- Open the **Browser** tab in Agent Hub to hand a page to the user. The local browser and VS Code webview show the same Hub tabs. Users can click, type, or sign in there. This flow uses Hub's own browser profile and requires no browser extension, token, or debugging consent.
-- Use `action: "tools"` to get the supported official Playwright MCP schemas. Use `hub_browser_call` with `browser_tabs` to list and select an existing tab by index before acting. Reuse an available working tab. Create a new tab only when work needs one.
-- When the work is done, close the tabs you opened using `browser_tabs`. Use `action: "disconnect"` to close all working tabs owned by the current Stream. Other Streams and the user's tabs in Hub stay open.
-- Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
+- Connect with `hub_browser_session` (`action: "connect"`). If it reports `starting`, check `action: "status"` for `ready`.
+- Get Playwright schemas with `action: "tools"`. Use `hub_browser_call` with `browser_tabs` to list and select tabs. Reuse an existing working tab when possible.
+- To hand a page to the user, ask them to open it in Hub's **Browser** tab. When finished, close the tabs you opened or use `action: "disconnect"` to close this Stream's working tabs.
 
 ## Final responses
 
