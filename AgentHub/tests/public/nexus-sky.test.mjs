@@ -15,6 +15,8 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     assert.equal(await theme.inputValue(), "nexus");
     await theme.selectOption("nexus-sky", { force: true });
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "light");
+    const railHeader = page.locator(".activity-rail-head");
+    assert.equal(await railHeader.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
     for (const [scene, filename] of [["nexus-sky", "interweave"], ["nexus-sky-refraction", "refraction"], ["nexus-sky-field", "field"]]) {
       await background.selectOption(scene, { force: true });
       await page.waitForFunction(id => document.documentElement.dataset.background === id, scene);
@@ -31,5 +33,6 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     assert.ok(mobileImage.startsWith("url(") && mobileImage.includes("/themes/nexus-sky/field.png"), mobileImage);
     await theme.selectOption("nexus", { force: true });
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "dark");
+    assert.notEqual(await railHeader.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
   } finally { await browser.close(); }
 });
