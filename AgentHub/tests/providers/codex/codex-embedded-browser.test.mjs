@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -28,6 +29,71 @@ function call(owner, caller, name, args) {
 }
 
 function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
+
+test("a popup registered after its opener closed is released without touching another Stream", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-late-browser-popup-"));
+  const context = new EventEmitter();
+  const livePages = new Set();
+  const publishPage = (opener = null) => {
+    const page = new EventEmitter();
+    let address = "about:blank";
+    Object.assign(page, {
+      opener: async () => opener?.isClosed() ? null : opener,
+      isClosed: () => !livePages.has(page),
+      url: () => address,
+      goto: async url => { address = url; },
+      close: async () => { if (livePages.delete(page)) page.emit("close"); },
+    });
+    livePages.add(page);
+    context.emit("page", page);
+    return page;
+  };
+  Object.assign(context, {
+    pages: () => [...livePages],
+    newPage: async () => {
+      const page = publishPage();
+      // Playwright publishes the page before resolving newPage().
+      await delay(5);
+      return page;
+    },
+    setDefaultTimeout() {},
+    close: async () => {
+      await Promise.all(context.pages().map(page => page.close()));
+      context.emit("close");
+    },
+  });
+  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async () => context, idleGraceMs: 250 });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await owner.manage(alpha, { action: "connect" });
+  await waitReady(owner);
+  const started = await Promise.all([
+    call(owner, alpha, "browser_tabs", { action: "new", url: "http://127.0.0.1/first" }),
+    call(owner, beta, "browser_tabs", { action: "new", url: "http://127.0.0.1/second" }),
+  ]);
+  assert(started.every(result => result.isError === undefined));
+  const parent = context.pages().find(page => page.url().endsWith("/first"));
+  const preserved = context.pages().find(page => page.url().endsWith("/second"));
+  assert(parent && preserved);
+  await owner.manage(alpha, { action: "disconnect" });
+  assert(parent.isClosed());
+  const orphan = publishPage(parent);
+  await orphan.goto("http://127.0.0.1/late");
+  await delay(0);
+  assert(orphan.isClosed(), "the late popup has no verifiable opener");
+  assert(!preserved.isClosed(), "an owned tab in another Stream stays open");
+  const listed = await call(owner, beta, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: \(current\) http:\/\/127\.0\.0\.1\/second/u);
+  assert.doesNotMatch(resultText(listed), /\/late/u);
+
+  const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+  await owner.manage(beta, { action: "disconnect" });
+  await retired;
+  assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+});
 
 test("the agent browser protects other Streams, retires empty Chromium and retains the profile", {
   skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",

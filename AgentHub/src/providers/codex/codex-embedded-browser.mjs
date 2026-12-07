@@ -102,6 +102,7 @@ export class CodexEmbeddedBrowser {
   #streams = new Map();
   #tabs = new Map();
   #pageTabs = new WeakMap();
+  #opening = new Set();
   #context;
   #starting;
   #closing;
@@ -225,21 +226,43 @@ export class CodexEmbeddedBrowser {
       this.#tabs.delete(tab.id);
       this.#scheduleIdle();
     });
-    tab.opener = page.opener().then(async opener => {
+    tab.ownership = (async () => {
+      const opener = await page.opener().catch(() => null);
       const parent = this.#pageTabs.get(opener);
-      await parent?.opener;
+      await parent?.ownership;
       tab.owner ??= parent?.owner ?? null;
-    }).catch(() => {});
+      if (tab.owner) return;
+
+      // Playwright publishes a new page before returning it to its caller.
+      // Let explicit opens assign their owners before discarding an orphan.
+      await Promise.allSettled(this.#opening);
+      if (tab.owner || page.isClosed()) return;
+      try {
+        await page.close();
+      } catch {
+        // The context still owns this page and retires it with the profile.
+      } finally {
+        this.#tabs.delete(tab.id);
+        this.#scheduleIdle();
+      }
+    })();
   }
 
   async #open(owner) {
     const context = this.#context;
     if (!context || this.#closing) throw unavailable();
-    const page = await context.newPage();
-    const tab = this.#pageTabs.get(page);
-    if (!tab) throw noPage();
-    tab.owner = owner;
-    return tab;
+    const opening = context.newPage().then(page => {
+      const tab = this.#pageTabs.get(page);
+      if (!tab || page.isClosed()) throw noPage();
+      tab.owner = owner;
+      return tab;
+    });
+    this.#opening.add(opening);
+    try {
+      return await opening;
+    } finally {
+      this.#opening.delete(opening);
+    }
   }
 
   #tab(id) {
@@ -275,7 +298,7 @@ export class CodexEmbeddedBrowser {
     if (action === "disconnect") return this.#inStream(id, async () => {
       await this.#closing;
       await Promise.all([...this.#tabs.values()].map(async tab => {
-        await tab.opener;
+        await tab.ownership;
         if (tab.owner === id && !tab.page.isClosed()) await tab.page.close();
       }));
       const stream = this.#streams.get(id);
@@ -330,13 +353,13 @@ export class CodexEmbeddedBrowser {
       const tab = this.#tab(id);
       if (action === "select") stream.selected = tab.id;
       else {
-        await tab.opener;
+        await tab.ownership;
         if (tab.owner !== stream.id) throw new Error("A Stream may close only tabs it opened");
         await tab.page.close();
         if (stream.selected === id) stream.selected = null;
       }
     }
-    stream.listed = [...this.#tabs.keys()];
+    stream.listed = [...this.#tabs.values()].filter(tab => tab.owner).map(tab => tab.id);
     const lines = stream.listed.map((id, i) => `- ${i}: ${id === stream.selected ? "(current) " : ""}${this.#tab(id).page.url()}`);
     return { content: [{ type: "text", text: lines.length ? "### Open tabs\n" + lines.join("\n") : "No open tabs." }] };
   }
