@@ -9,6 +9,43 @@ const assets = new URL("../../assets/web-app/", import.meta.url);
 const require = createRequire(import.meta.url);
 const { loadThemeRegistry, renderThemeHtml } = require("../../theme-registry.cjs");
 
+test("chat headers have equal heights and center stream tabs in every theme", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1000 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => {
+      localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
+      localStorage.setItem("agent-hub:side-panel-widths:v1", JSON.stringify({ activity: 580 }));
+    });
+    const themeRegistry = loadThemeRegistry(fileURLToPath(assets));
+    await openFixture(page, { themeRegistry });
+    const themeSelect = page.locator("[data-theme-select]");
+    await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
+    for (const { id } of themeRegistry.themes) {
+      await themeSelect.selectOption(id, { force: true });
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
+      const { tabs, rail, offset, above, below } = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const strip = document.querySelector(".stream-tabs");
+        const bounds = strip.getBoundingClientRect();
+        const card = strip.querySelector(".stream-tab[data-current]").getBoundingClientRect();
+        const style = getComputedStyle(strip);
+        const heading = document.querySelector(".activity-rail-head").getBoundingClientRect();
+        return {
+          tabs: bounds.height,
+          rail: heading.height,
+          offset: heading.top - bounds.top,
+          above: card.top - bounds.top - parseFloat(style.borderTopWidth),
+          below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
+        };
+      });
+      assert.equal(rail, tabs, id);
+      assert.equal(offset, 0, id);
+      assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
+    }
+  } finally { await browser.close(); }
+});
+
 test("packaged dialog stylesheet follows every shipped theme stylesheet", async () => {
   const registry = loadThemeRegistry(fileURLToPath(assets));
   const html = renderThemeHtml(await readFile(new URL("index.html", assets), "utf8"), registry);

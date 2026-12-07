@@ -1017,6 +1017,8 @@ html[data-theme="gothic"] body::before {
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) {
     --gothic-rail-content-inset: 1rem;
+    --dialog-stream-tabs-inset-top: 6px;
+    --dialog-stream-tabs-inset-inline: 10px;
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head,
@@ -1026,8 +1028,7 @@ html[data-theme="gothic"] body::before {
     padding-right: var(--gothic-rail-content-inset) !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head,
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .activity-rail-head {
+  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head {
     padding-top: var(--gothic-rail-content-inset) !important;
   }
 
@@ -1115,13 +1116,6 @@ html[data-theme="gothic"] body::before {
     border-image: none !important;
     padding: var(--gothic-rail-content-inset) !important;
     padding-bottom: 4px !important;
-  }
-
-  html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"]) .stream-tabs {
-    flex-basis: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    height: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    min-height: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    padding: 6px 10px 0 !important;
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .composer {

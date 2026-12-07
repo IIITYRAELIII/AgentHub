@@ -38,6 +38,20 @@
 html[data-view="chat"][data-surface][data-theme] {
 --task-rail-width: clamp(230px, 16vw, 280px);
 --activity-rail-width: clamp(300px, 19vw, 340px);
+--dialog-tabs-block-padding: var(--dialog-stream-tabs-inset-top, 3px);
+--dialog-tabs-full-height: calc(var(--dialog-stream-tabs-height) + 2 * var(--dialog-tabs-block-padding));
+--dialog-header-height: var(--dialog-tabs-full-height);
+
+&:not([data-surface="mobile"]):not([data-activity-rail-visibility="hidden"]):has(.activity-rail[data-activity-headings-stacked]) {
+  /* Fit both heading buttons when the right column is too narrow for one row. */
+  --dialog-header-height: max(var(--dialog-tabs-full-height), 5.5rem);
+}
+
+&:not([data-surface="mobile"]) .activity-rail-head {
+  align-content: center;
+  height: var(--dialog-header-height);
+  padding-block: 0;
+}
 
 .chat,
 .stream-chat-columns,
@@ -56,12 +70,12 @@ html[data-view="chat"][data-surface][data-theme] {
   border-bottom: 1px solid var(--dialog-hairline) !important;
   border-radius: 0 !important;
   display: flex;
-  flex: 0 0 calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px));
+  flex: 0 0 var(--dialog-header-height);
   gap: 0 !important;
-  height: calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px));
-  min-height: calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px)) !important;
+  height: var(--dialog-header-height);
+  min-height: var(--dialog-header-height) !important;
   overflow: visible;
-  padding: var(--dialog-stream-tabs-inset-top, 0px) var(--dialog-stream-tabs-inset-inline, 0px) 0 !important;
+  padding: var(--dialog-tabs-block-padding) var(--dialog-stream-tabs-inset-inline, 0px) !important;
   position: relative;
   scrollbar-width: none;
   z-index: 50;
@@ -151,6 +165,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs-track {
+  align-self: center;
   align-items: stretch;
   display: flex;
   flex: 1 1 auto;
