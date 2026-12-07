@@ -35,63 +35,28 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-The authenticated caller's Stream joins one official Playwright extension
-client per selected browser profile. Streams retain their tab selection
-across turns and Thread rotation. Operations serialize on the shared client.
-Tab indices are resolved from that Stream's last list. Hub records tabs
-opened by each Stream and closes only those exact Page instances. A recovered
-group stays accessible after Allow. Tabs whose ownership cannot be proven
-after a transport loss stay open. Tool requests cannot address another Stream
-or pass a browser executable, debugger endpoint, or browser profile path.
-Named snapshots and screenshots use the requesting Stream's output directory
-within the shared client's directory. Standalone browser clients remain
-separate per Stream.
+One Hub-owned headless Chromium and persistent profile serve the local Browser
+view and Codex. The local browser and VS Code use the same authenticated
+control and exact tab IDs. Frames are JPEG bytes and the view sends bounded
+mouse and keyboard input to the selected tab. No website document executes
+in the Hub shell. Background views do not request frames. Remote mini-app and
+trusted-device commands do not acquire this local browser control.
 
-Chrome and Edge attachment uses the official extension's approval and tab
-selection. The extension owns the native group and its tabs. Hub never
-selects a browser tab or group on the user's behalf. On Windows the user can
-locally opt in for a named Chrome profile with that profile's official extension
-token. The opt-in is encrypted with current-user DPAPI, has no Hub expiration,
-and is consumed only by the Chrome extension route. The setup action opens
-the official token page in a new tab in the profile used for installation,
-unless the user names another profile. An explicitly
-confirmed import in that Stream accepts only the extension's Copy format
-through the local Windows clipboard. The chosen profile must accept the
-copied token over the official Playwright connection before the vault is
-written. Failure preserves the previous approval. Successful token verification
-can become the initial shared connection. If a browser profile may already
-have a Hub group, token verification is ungrouped and the user reclaims the
-group through Allow. Tool arguments, results and Hub logs
-carry no token. Explicit revocation clears the saved opt-in and disconnects
-Hub clients using it. Token-based approval starts with a new agent tab after a
-client restart with the pinned extension when no prior group may remain.
-Hub clears the recovery marker when it confirms the last group tab closed.
-Pre-existing tabs and inactive groups require ordinary approval. A confirmed unavailable
-attachment can open a separate installed browser session without grouping.
-Windows auto selection reads the user's web association and tries the supported
-default browser first, then an open supported browser, then separate Edge. An
-explicit supported browser is tried first independently of the association.
-Confirmed missing extension pauses that attachment and offers the official
-store link in the same browser. The next connect for this Stream retries that
-browser unless the caller explicitly chooses another browser or separate mode.
-Separate mode during installation starts with that browser's isolated session.
-A pending approval or an ambiguous operation does not trigger automatic
-fallback or replay. Hub shutdown disconnects only its exact clients. Selecting
-the prior free native group after reconnect restores its existing tabs.
+The authenticated Codex Stream uses the official Playwright MCP programmatic
+connection. Selection and last-listed indices belong to the Stream across
+turns and Thread rotation. The bridge gives the tool the selected Page from
+the shared context. A closed Page cannot redirect a command to another tab.
+Agent close and disconnect close only exact tabs opened by that Stream.
+Named snapshots and screenshots are written to the Stream's output directory.
+Callers cannot provide a debugger endpoint, executable, profile path, or
+arbitrary host-side Playwright code. The local human can manage all Hub tabs.
 
-On Windows, a ready Chrome extension group can anchor a separate opt-in
-to existing tabs. The Stream must explicitly request profile access and Chrome
-must admit the loopback connection through its approval-only debugging listener.
-Hub proves the profile's native context using an ephemeral tab in the exact
-Extension group. The group serializes its creation and cleanup, and remains
-available to other Streams while Chrome supplies the proof. The approved scope lists that context's tabs across windows
-and rechecks native identity for each selected action. Playwright receives a
-transport attached to a single approved Page and its own child sessions.
-There is no raw CDP tool, browser-wide auto-attach or cross-profile action.
-Playwright Extension's own connection and token UI stays outside the profile
-tools. Group scope retains exclusive control of agent tab creation and cleanup.
-Denial, cancellation or loss of the profile connection leaves the group usable.
-See ADR-HUB-670.
+First use lazily installs the Chromium version pinned by the official MCP.
+Hub shutdown closes the BrowserContext. Its Windows process tree is part
+of the RuntimeHost Job and the data profile survives shutdown. The prior
+Chrome/Edge attachment, approval and token routes are superseded. Their
+history is retained and Hub does not read or modify their saved credentials.
+See ADR-HUB-670-embedded-browser.
 
 ## Bounded Task intake before a durable receipt
 
