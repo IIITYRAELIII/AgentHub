@@ -92,6 +92,11 @@ the verified binary side by side before publishing the new Hub pointer.
 Failure preserves the previous pointer and executable. Rollback selects the
 previous release's OpenCode pin through the same configuration. An absent,
 disabled or independently configured OpenCode requires no download.
+The first release carrying the incoming-manager handoff retains the existing
+OpenCode 2.4.5 pin. A Hub-hosted stopped handoff can change that pin once this
+handoff is installed. The public recipient installer uses the incoming runtime
+directly and can prepare a different pin when updating from a predecessor
+without the handoff.
 
 Terminal outbox cleanup and its reverse pass operate on a staged SQLite copy.
 Rollback to a runtime that predates payload references refuses before changing

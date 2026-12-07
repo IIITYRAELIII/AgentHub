@@ -61,6 +61,13 @@ The recipient installer uses the incoming runtime's pin before switching the
 Hub pointer. A retained relative path therefore also works after rollback.
 An external configured executable remains an explicit choice.
 
+The first release with the new installer keeps OpenCode 2.4.5 so a predecessor's
+Hub-hosted stopped handoff can install it with the existing binary. Later pin
+changes use the new handoff, which selects the incoming manager even after
+the verified package tree has already moved. The public recipient installer
+already loads the incoming manager and supports a direct update from earlier
+versions.
+
 The 2.4.5 OpenCode data lives in a versioned private directory under the Hub
 OpenCode profile. On first startup Hub uses SQLite backup to seed the new
 database atomically from the 1.17.13 database if present. The old database stays

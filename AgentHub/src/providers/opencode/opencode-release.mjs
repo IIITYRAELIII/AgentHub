@@ -9,6 +9,8 @@ const releases = {
   }),
 };
 
+// Ship the incoming-manager handoff with the existing 2.4.5 pin first.
+// A preceding Hub's stopped handoff still runs its own installer.
 export const OPEN_CODE_MANAGED_RELEASE = releases["2.4.5"];
 export const OPEN_CODE_V2_VERSION = OPEN_CODE_MANAGED_RELEASE.version;
 export const OPEN_CODE_EXECUTABLE_NAME = "opencode.exe";
