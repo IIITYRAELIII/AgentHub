@@ -598,7 +598,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       id: model.modelID, providerID: model.providerID, variant: model.variant ?? "default",
     } } });
     await request(`${route}/agent`, { directory, method: "POST", body: { agent: model.agent ?? "build" } });
-    await connection.assertHubPlugin(directory);
+    await measure(run, "opencode-hub-plugin", () => connection.assertHubPlugin(directory));
   }
 
   function readV2Turn(state, signal) {

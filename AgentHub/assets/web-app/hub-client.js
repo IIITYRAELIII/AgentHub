@@ -3766,7 +3766,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
   });
-  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && localWorkspaceFilesAvailable);
+  const openCodeOwner = snapshot.ownerAccess ?? localWorkspaceFilesAvailable;
+  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && openCodeOwner,
+    Boolean(snapshot.server?.openCodeInstallation) && openCodeOwner);
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
   agentHub.setSelection(window.AgentHubSnapshotTransport.selectionFromSnapshotSettings(
     settings,
@@ -7647,11 +7649,22 @@ function requestOpenCodeCredentials(params) {
     }
   })().finally(() => {
     openCodeMutation = null;
-    if (changesKey) void readOpenCodeSection("catalog", { clientTraceId });
+    if (changesKey) {
+      ++openCodeCatalogVersion;
+      void readOpenCodeSection("catalog", { clientTraceId });
+    }
   });
   return openCodeMutation;
 }
 agentHub.bindOpenCodeCredentialHandler(requestOpenCodeCredentials);
+agentHub.on("opencode:install", async () => {
+  try {
+    const result = await controlTransport("opencode-install");
+    agentHub.setOpenCodeInstallResult(result.status);
+  } catch {
+    agentHub.setOpenCodeInstallResult("failed");
+  }
+});
 agentHub.on("opencode:credentials", (options = {}) => {
   if (!openCodeMutation) void readOpenCodeSection("saved", options);
   if (options.dialog) void readOpenCodeSection("catalog", options);

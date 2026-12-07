@@ -1,0 +1,2 @@
+export const OPEN_CODE_V2_VERSION = "2.4.5";
+export const WINDOWS_V2_X64_SHA256 = "860f7170dc786f96d56538b6983da4fd1c5b52bece8e2ecc302a5fd94760d3c6";

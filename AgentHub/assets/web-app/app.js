@@ -459,6 +459,11 @@ const serverAccounts = document.querySelector("[data-server-accounts]");
 const githubAccountPanel = document.querySelector("[data-github-account]");
 const openCodeAccount = document.querySelector("[data-opencode-account]");
 const openCodeToggle = openCodeAccount?.querySelector("[data-opencode-providers-toggle]");
+const openCodeInstall = openCodeAccount?.querySelector("[data-opencode-install]");
+const openCodeInstallStatus = openCodeAccount?.querySelector("[data-opencode-install-status]");
+let openCodeAccountAvailable = false;
+let openCodeInstallAvailable = false;
+let pendingOpenCodeInstall = false;
 const openCodeSummary = openCodeAccount?.querySelector("[data-opencode-saved-summary]");
 const openCodeSummaryStatus = openCodeAccount?.querySelector("[data-opencode-summary-status]");
 const openCodeDialog = document.querySelector("[data-opencode-providers]");
@@ -3784,7 +3789,7 @@ function persistNavigationTab() {
 }
 
 function requestOpenCodeAccounts() {
-  if (openCodeAccount && !openCodeAccount.hidden) emit("opencode:credentials");
+  if (openCodeAccountAvailable) emit("opencode:credentials");
 }
 
 function activateView(view) {
@@ -13331,6 +13336,23 @@ function renderOpenCodeProviderDialog() {
   if (focusWasInEditor && openCodeEditor.hidden) openCodeSearch.focus();
 }
 
+function renderOpenCodeInstallation(state) {
+  if (!openCodeInstall) return;
+  openCodeInstall.hidden = !openCodeInstallAvailable || openCodeAccountAvailable;
+  openCodeInstall.disabled = pendingOpenCodeInstall || state === "installing" || state === "restarting";
+  openCodeInstallStatus.textContent = pendingOpenCodeInstall || state === "installing"
+    ? "Загрузка и установка OpenCode 2.4.5…"
+    : state === "restarting" ? "OpenCode 2.4.5 установлен. Hub применит его при безопасном перезапуске."
+      : state === "failed" ? "Не удалось установить и подключить OpenCode. Попробуй ещё раз." : "";
+  openCodeInstallStatus.hidden = openCodeInstall.hidden || !openCodeInstallStatus.textContent;
+}
+
+openCodeInstall?.addEventListener("click", () => {
+  if (openCodeInstall.disabled || openCodeInstall.hidden) return;
+  pendingOpenCodeInstall = true;
+  renderOpenCodeInstallation();
+  emit("opencode:install");
+});
 openCodeToggle?.addEventListener("click", (event) => {
   const trace = window.AgentHubCommandTrace;
   const { commandId = trace.newId(), started = trace.now() } = trace.interactionFor(event) ?? {};
@@ -13388,6 +13410,7 @@ openCodeBudgetEditor?.addEventListener("submit", event => {
 function renderServerStatus(payload = {}) {
   if (!serverState || !serverFacts || !serverComponents || !serverConfig) return;
   lastServerPayload = payload;
+  renderOpenCodeInstallation(payload.openCodeInstallation);
   const processInfo = payload.process ?? {};
   const restart = payload.restart ?? {};
   const autostart = payload.autostart ?? {};
@@ -14737,14 +14760,27 @@ const AgentHub = {
     openCodeCatalogStatus = status;
     if (openCodeDialog?.open) renderOpenCodeProviderSearch();
   },
-  setOpenCodeAvailable(available) {
+  setOpenCodeInstallResult(state) {
+    pendingOpenCodeInstall = false;
+    renderOpenCodeInstallation(state);
+  },
+  setOpenCodeAvailable(available, installAvailable = false) {
+    const changed = openCodeAccountAvailable !== available;
+    openCodeAccountAvailable = available;
+    openCodeInstallAvailable = installAvailable;
+    if (openCodeAccount) {
+      openCodeAccount.hidden = !available && !installAvailable;
+      openCodeToggle.hidden = !available;
+      openCodeSummary.hidden = !available;
+      openCodeSummaryStatus.hidden = !available;
+      renderOpenCodeInstallation(lastServerPayload?.openCodeInstallation);
+    }
     if (usageSourceField) usageSourceField.hidden = !available;
     if (!available && usageSource?.value === "opencode") {
       usageSource.value = "journal";
       selectUsageSource();
     }
-    if (!openCodeAccount || openCodeAccount.hidden === !available) return;
-    openCodeAccount.hidden = !available;
+    if (!changed) return;
     if (!available && openCodeDialog?.open) openCodeDialog.close();
     renderCurrentLimits();
     if (available && (["server", "statistics"].includes(root.dataset.view) || !settingsPanel.hidden)) {
@@ -15426,7 +15462,7 @@ function renderCurrentLimit({ provider, label, remaining, point, status = "" }) 
 }
 
 function openCodeCurrentLimit() {
-  const hasLocalAccounts = openCodeAccount && !openCodeAccount.hidden && Array.isArray(openCodeProviders);
+  const hasLocalAccounts = openCodeAccountAvailable && Array.isArray(openCodeProviders);
   const account = hasLocalAccounts
     ? openCodeProviders.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider)) : null;
   const summary = hasLocalAccounts ? null : limitsState.payload?.openCodeLimit;

@@ -1,5 +1,5 @@
 import { commandClientContext, commandTaskTarget } from "../../application/application-command-service.mjs";
-import { createDesktopControlRouter } from "./desktop-control-router.mjs";
+import { createDesktopControlRouter, hasHubOwnerAccess } from "./desktop-control-router.mjs";
 
 const MUTATION_ACTIONS = Object.freeze([
   "mutate-workspace-folder",
@@ -168,6 +168,10 @@ export function createDesktopApplicationRouter({
       "opencode-credentials": (params, context) => {
         if (!handlers.openCodeCredentials) throw new Error("OpenCode выключен");
         return handlers.openCodeCredentials(params, context);
+      },
+      "opencode-install": (_params, context) => {
+        if (!hasHubOwnerAccess(context)) throw new Error("Установка OpenCode требует доступа владельца Hub");
+        return handlers.startOpenCodeInstallation();
       },
       // GitHub browser OAuth uses authenticated Hub control and no durable receipts.
       "connect-github-account": (params) => {

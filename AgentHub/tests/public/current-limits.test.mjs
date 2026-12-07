@@ -60,6 +60,99 @@ test("current limits select Codex and Spark points for the current account", () 
   ]);
 });
 
+test("the OpenCode account offers installation and shows restart progress", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 360, height: 760 } });
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.ownerAccess = true;
+  fixtureSnapshot.server = { ...fixtureSnapshot.server, openCodeInstallation: "available" };
+  const installResponse = Promise.withResolvers();
+  t.after(() => installResponse.resolve());
+  let submissions = 0;
+  const errors = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action } = route.request().postDataJSON();
+      if (action !== "opencode-install") return route.fallback();
+      submissions++;
+      await installResponse.promise;
+      return route.fulfill({ json: { ok: true, result: { status: "restarting" } } });
+    }),
+  });
+  await page.locator('[data-mobile-dialogs-tab="more"]').click();
+  await page.locator('[data-mobile-more-sheet]').getByRole("button", { name: "Сервер", exact: true }).click();
+  const account = page.locator("[data-opencode-account]");
+  const button = account.getByRole("button", { name: "Установить", exact: true });
+  await button.click();
+  await account.getByRole("status").filter({ hasText: "Загрузка и установка OpenCode 2.4.5…" }).waitFor();
+  assert.equal(await button.isDisabled(), true);
+  assert.equal(await account.getByRole("button", { name: "API-провайдеры" }).isVisible(), false);
+  installResponse.resolve();
+  await account.getByRole("status").filter({ hasText: /OpenCode 2.4.5 установлен/u }).waitFor();
+  assert.equal(submissions, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("reopening during OpenCode key replacement cannot restore the retired catalog", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const startedSave = Promise.withResolvers(), releaseSave = Promise.withResolvers();
+  const startedOld = Promise.withResolvers(), releaseOld = Promise.withResolvers();
+  t.after(() => {
+    releaseSave.resolve();
+    releaseOld.resolve();
+    return browser.close();
+  });
+  let reads = 0;
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  const account = { ...openCodeAccount(50), id: "openai", available: true, connected: true, saved: true };
+  const errors = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "opencode-credentials") return route.fallback();
+      const reply = (name = "OpenAI") => route.fulfill({ json: { ok: true, result: {
+        providers: [{ ...account, name, models: [] }],
+      } } });
+      if (params.operation === "save") {
+        startedSave.resolve();
+        await releaseSave.promise;
+      }
+      if (params.view === "catalog") {
+        if (++reads === 1) return reply("Initial catalog");
+        if (reads === 2) {
+          startedOld.resolve();
+          await releaseOld.promise;
+          return reply("Retired catalog");
+        }
+        return reply("Replacement catalog");
+      }
+      return reply();
+    }),
+  });
+  const toggle = page.locator("[data-opencode-providers-toggle]");
+  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const saved = dialog.locator("[data-opencode-saved-list]");
+  await page.locator('[data-view-button="server"]').click();
+  await toggle.click();
+  await saved.getByRole("button", { name: "Initial catalog", exact: true }).click();
+  await dialog.getByLabel("API-ключ Initial catalog").fill("fixture-key");
+  await dialog.getByRole("button", { name: "Заменить ключ Initial catalog" }).click();
+  await startedSave.promise;
+  await page.keyboard.press("Escape");
+  await toggle.click();
+  await startedOld.promise;
+  releaseSave.resolve();
+  await dialog.getByText("Ключ сохранён", { exact: true }).waitFor();
+  await saved.getByRole("button", { name: "Replacement catalog", exact: true }).waitFor();
+  const retiredResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.view === "catalog");
+  releaseOld.resolve();
+  await (await retiredResponse).finished();
+  assert.equal(await saved.getByRole("button", { name: "Retired catalog", exact: true }).isVisible(), false);
+  assert.equal(reads, 3);
+  assert.deepEqual(errors, []);
+});
+
 test("current limits preserve legacy series-level account metadata", () => {
   const result = selectCurrentLimits({
     currentAccount: { key: "dark" },
