@@ -11,6 +11,7 @@ import {
 } from "./server-page.mjs";
 import { bindInstalledOpenCode, updateServerConfiguration } from "./server-configuration.mjs";
 import { provisionOpenCode, supportsOpenCodeInstallation } from "../../providers/opencode/opencode-installation.mjs";
+import { OPEN_CODE_MANAGED_RELEASE } from "../../providers/opencode/opencode-release.mjs";
 
 export class ServerControlController {
   #pendingConfiguration = {};
@@ -127,7 +128,8 @@ export class ServerControlController {
       githubAccount: this.#settings.githubAccount,
     });
     return this.canInstallOpenCode && !this.config.openCode
-      ? { ...snapshot, openCodeInstallation: this.#openCodeInstallation } : snapshot;
+      ? { ...snapshot, openCodeInstallation: this.#openCodeInstallation,
+        openCodeInstallationVersion: OPEN_CODE_MANAGED_RELEASE.version } : snapshot;
   }
 
   startOpenCodeInstallation(restartServer) {

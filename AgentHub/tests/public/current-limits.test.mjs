@@ -66,7 +66,8 @@ test("the OpenCode account offers installation and shows restart progress", asyn
   const page = await browser.newPage({ viewport: { width: 360, height: 760 } });
   const fixtureSnapshot = snapshot();
   fixtureSnapshot.ownerAccess = true;
-  fixtureSnapshot.server = { ...fixtureSnapshot.server, openCodeInstallation: "available" };
+  fixtureSnapshot.server = { ...fixtureSnapshot.server, openCodeInstallation: "available",
+    openCodeInstallationVersion: "2.5.0" };
   const installResponse = Promise.withResolvers();
   t.after(() => installResponse.resolve());
   let submissions = 0;
@@ -84,11 +85,11 @@ test("the OpenCode account offers installation and shows restart progress", asyn
   const account = page.locator("[data-opencode-account]");
   const button = account.getByRole("button", { name: "Установить", exact: true });
   await button.click();
-  await account.getByRole("status").filter({ hasText: "Загрузка и установка OpenCode 2.4.5…" }).waitFor();
+  await account.getByRole("status").filter({ hasText: "Загрузка и установка OpenCode 2.5.0…" }).waitFor();
   assert.equal(await button.isDisabled(), true);
   assert.equal(await account.getByRole("button", { name: "API-провайдеры" }).isVisible(), false);
   installResponse.resolve();
-  await account.getByRole("status").filter({ hasText: /OpenCode 2.4.5 установлен/u }).waitFor();
+  await account.getByRole("status").filter({ hasText: /OpenCode 2\.5\.0 установлен/u }).waitFor();
   assert.equal(submissions, 1);
   assert.deepEqual(errors, []);
 });

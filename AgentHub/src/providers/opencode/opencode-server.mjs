@@ -15,7 +15,9 @@ import { OpenCodeBudgetSettings } from "../../infrastructure/filesystem/opencode
 import { OpenCodeAccountSpend } from "../../infrastructure/persistence/opencode-account-spend.mjs";
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 import { writeTextAtomic } from "../../infrastructure/persistence/state-store.mjs";
-import { OPEN_CODE_V2_VERSION, WINDOWS_V2_X64_SHA256 } from "./opencode-release.mjs";
+import {
+  managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_V2_VERSION, usesManagedOpenCode,
+} from "./opencode-release.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
 export { OPEN_CODE_V2_VERSION };
@@ -56,7 +58,7 @@ export function openCodeSettings(value, configDirectory) {
     throw new Error("OpenCode requires an executable");
   }
   return {
-    executable: path.resolve(configDirectory, value.executable),
+    executable: path.resolve(configDirectory, usesManagedOpenCode(value) ? managedOpenCodeExecutable() : value.executable),
     allowTools: value.allowTools === true,
   };
 }
@@ -313,11 +315,12 @@ export class OpenCodeServer {
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(this.config.executable)) hash.update(chunk);
     const digest = hash.digest("hex");
-    const version = digest === WINDOWS_V2_X64_SHA256 ? OPEN_CODE_V2_VERSION : OPEN_CODE_VERSION;
-    if (version === OPEN_CODE_VERSION && digest !== WINDOWS_X64_SHA256) {
+    const v2Release = openCodeV2ReleaseForDigest(digest);
+    if (!v2Release && digest !== WINDOWS_X64_SHA256) {
       throw new Error(`Expected official OpenCode ${OPEN_CODE_V2_VERSION} or ${OPEN_CODE_VERSION} for Windows x64`);
     }
-    const v2 = version === OPEN_CODE_V2_VERSION;
+    const version = v2Release?.version ?? OPEN_CODE_VERSION;
+    const v2 = Boolean(v2Release);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PROCESS_ENV.test(name)));
     const password = randomBytes(32).toString("hex");
     Object.assign(env, {

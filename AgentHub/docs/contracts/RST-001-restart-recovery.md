@@ -86,6 +86,13 @@ Historical records remain unchanged. RuntimeHost/process/pointer, UNKNOWN,
 backup/restore and Ready invariants below remain mandatory. `publication-lock`
 and its Windows native publisher remain installation mutual exclusion.
 
+On Windows x64, a Hub-managed OpenCode installation follows the version and
+SHA-256 checksums in the selected Hub runtime. The installation owner prepares
+the verified binary side by side before publishing the new Hub pointer.
+Failure preserves the previous pointer and executable. Rollback selects the
+previous release's OpenCode pin through the same configuration. An absent,
+disabled or independently configured OpenCode requires no download.
+
 Terminal outbox cleanup and its reverse pass operate on a staged SQLite copy.
 Rollback to a runtime that predates payload references refuses before changing
 the pointer while the database has references or a capable writer is live.

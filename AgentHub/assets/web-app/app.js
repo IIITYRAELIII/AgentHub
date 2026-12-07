@@ -13336,13 +13336,14 @@ function renderOpenCodeProviderDialog() {
   if (focusWasInEditor && openCodeEditor.hidden) openCodeSearch.focus();
 }
 
-function renderOpenCodeInstallation(state) {
+function renderOpenCodeInstallation(state, version = lastServerPayload?.openCodeInstallationVersion) {
   if (!openCodeInstall) return;
+  const provider = version ? `OpenCode ${version}` : "OpenCode";
   openCodeInstall.hidden = !openCodeInstallAvailable || openCodeAccountAvailable;
   openCodeInstall.disabled = pendingOpenCodeInstall || state === "installing" || state === "restarting";
   openCodeInstallStatus.textContent = pendingOpenCodeInstall || state === "installing"
-    ? "Загрузка и установка OpenCode 2.4.5…"
-    : state === "restarting" ? "OpenCode 2.4.5 установлен. Hub применит его при безопасном перезапуске."
+    ? `Загрузка и установка ${provider}…`
+    : state === "restarting" ? `${provider} установлен. Hub применит его при безопасном перезапуске.`
       : state === "failed" ? "Не удалось установить и подключить OpenCode. Попробуй ещё раз." : "";
   openCodeInstallStatus.hidden = openCodeInstall.hidden || !openCodeInstallStatus.textContent;
 }
