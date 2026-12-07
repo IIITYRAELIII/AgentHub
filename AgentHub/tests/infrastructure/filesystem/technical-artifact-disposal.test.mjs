@@ -32,7 +32,12 @@ const git = (cwd, args) => new Promise((resolve, reject) => {
   child.on("error", reject); child.on("close", code => code ? reject(Error(err)) : resolve(out.trim()));
 });
 
-async function fixture(t, { retire, quiescent = async () => {}, verifyRuntimePins = false } = {}) {
+function assertRemainderFence(original, current) {
+  assert.deepEqual(current, { ...original, revision: original.revision + 1, updatedAt: current.updatedAt,
+    metadata: { ...original.metadata, technicalDisposalRemainderRequired: true } });
+}
+
+async function fixture(t, { retire, quiescent = async () => {}, verifyRuntimePins = false, checkCheckpoint = true } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-disposal-")), runtimeRoot = path.join(root, "runtime"), dataDir = path.join(runtimeRoot, "data");
   const store = new MaintenanceOperationStore({ dataDir });
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
@@ -71,7 +76,7 @@ async function fixture(t, { retire, quiescent = async () => {}, verifyRuntimePin
       try { return await action({ lease: { assertOwned: async () => assert.equal(active, true) }, assertQuiescent: quiescent }); }
       finally { active = false; }
     }, retire: async (...args) => {
-      if (calls) assert.equal(store.getReadonly("disposal-original").metadata.technicalDisposalBatchSequence, calls);
+      if (checkCheckpoint && calls) assert.equal(store.getReadonly("disposal-original").metadata.technicalDisposalBatchSequence, calls);
       calls++; return retire ? retire(...args) : retireSealedNativeCapture(...args);
     },
   });
@@ -522,8 +527,13 @@ test("a stopped native disposal revalidates the old remainder against a fresh li
     if (refusal) {
       assert.equal(resumed.status, "unknown");
       assert.match(resumed.reason, refusal);
-      assert.deepEqual(latest, checkpoint);
-      assert.equal(f.stats().calls, name.startsWith("missing ") ? 2 : 1);
+      if (name.startsWith("missing ")) {
+        assertRemainderFence(checkpoint, latest);
+        assert.equal(f.stats().calls, 2);
+      } else {
+        assert.deepEqual(latest, checkpoint);
+        assert.equal(f.stats().calls, 1);
+      }
       if (name !== "missing unrecorded file") assert.ok(await absent(survivor));
     } else {
       assert.equal(resumed.status, "removed", resumed.reason);
@@ -585,7 +595,7 @@ test("an original partial disposal must identify the exact removed set after liv
     assert.equal(result.status, "unknown", "unproved disappearance may not complete the original");
     assert.ok(await absent(path.join(f.group, "value-065.txt")), "the surviving file must not be deleted");
     if (cut === "equal-byte substitution") assert.ok(await absent(earlier), "the restored name must not be deleted again");
-    assert.deepEqual(terminal, checkpoint);
+    assertRemainderFence(checkpoint, terminal);
   });
 });
 
@@ -625,7 +635,7 @@ test("legacy multi-batch receipts require a unique native prefix", { skip: proce
     if (ambiguous) {
       assert.equal(resumed.status, "unknown");
       assert.match(resumed.reason, /capture-remainder-checkpoint-ambiguous/u);
-      assert.deepEqual(checkpoint, original);
+      assertRemainderFence(original, checkpoint);
       assert.ok(await absent(path.join(f.group, names[128])));
       return;
     }
@@ -643,6 +653,67 @@ test("legacy multi-batch receipts require a unique native prefix", { skip: proce
     assert.equal(terminal.metadata.technicalDisposalRemovedPrefix, names.length);
     assert.equal((await f.reopenOwner().reconcile(input)).status, "already-removed");
     assert.deepEqual(f.store.getReadonly(input.operationId), terminal);
+  });
+});
+
+test("the strict native resume fence survives a lost batch checkpoint", { skip: process.platform !== "win32" }, async t => {
+  for (const cut of ["restored graph", "changed graph", "lost fence CAS"]) await t.test(cut, async t => {
+    let stop = true;
+    const batches = [];
+    const f = await fixture(t, {
+      checkCheckpoint: false,
+      quiescent: async () => { if (stop && batches.length === 1) throw Error("isolated stop"); },
+      retire: async (...args) => {
+        if (args[3].remainder) {
+          assert.equal(f.store.getReadonly("disposal-original").metadata.technicalDisposalRemainderRequired, true);
+        }
+        const result = await retireSealedNativeCapture(...args);
+        batches.push(result);
+        return result;
+      },
+    });
+    for (let i = 0; i < 140; i++) await writeFile(path.join(f.group, `z-${String(i).padStart(3, "0")}.txt`), "suffix\n");
+    const input = await f.admit();
+    assert.match((await f.owner.prune(input)).reason, /isolated stop/u);
+    const original = f.store.getReadonly(input.operationId);
+    assert.equal(original.metadata.technicalDisposalBatchSequence, 1);
+    assert.equal(original.metadata.technicalDisposalRemovedPrefix, undefined);
+    const alternate = path.join(f.primary, ".git", "objects", "info", "alternates");
+    const unrelated = path.join(f.root, "unrelated-objects");
+    await mkdir(unrelated);
+    await writeFile(alternate, unrelated + "\n");
+    const transition = f.store.transition.bind(f.store);
+    f.store.transition = (id, patch, options) => {
+      const lose = cut === "lost fence CAS" ? patch.metadata?.technicalDisposalRemainderRequired
+        : patch.metadata?.technicalDisposalBatchSequence === 2;
+      return lose ? { applied: false } : transition(id, patch, options);
+    };
+    stop = false;
+    const interrupted = await f.owner.reconcile(input);
+    assert.equal(interrupted.status, "unknown");
+    assert.match(interrupted.reason, /original CAS changed/u);
+    const checkpoint = f.store.getReadonly(input.operationId);
+    const lastSurvivor = path.join(f.group, "z-139.txt");
+    if (cut === "lost fence CAS") {
+      assert.deepEqual(checkpoint, original);
+      assert.equal(f.stats().calls, 1);
+      assert.ok(await absent(path.join(f.group, "value-065.txt")));
+      assert.ok(await absent(lastSurvivor));
+      return;
+    }
+
+    assertRemainderFence(original, checkpoint);
+    assert.equal(batches.length, 2);
+    assert.ok(batches[1].logicalBytes > 0);
+    assert.equal(await absent(path.join(f.group, "value-065.txt")), null);
+    if (cut === "restored graph") await rm(alternate);
+    const resumed = await f.reopenOwner().reconcile(input);
+    assert.equal(resumed.status, "unknown");
+    assert.match(resumed.reason, /capture-remainder-file-missing/u);
+    assert.equal(batches.length, 2);
+    assert.equal(f.stats().calls, 3);
+    assert.ok(await absent(lastSurvivor));
+    assert.deepEqual(f.store.getReadonly(input.operationId), checkpoint);
   });
 });
 

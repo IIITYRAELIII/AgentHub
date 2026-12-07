@@ -165,8 +165,9 @@ export class TechnicalArtifactDisposal {
       const authority = owned.authority;
       const graphChanged = !equal(authority, originalAuthority);
       const { technicalDisposalBatchSequence: cursor, technicalDisposalLogicalBytes: removedBytes,
-        technicalDisposalLastResult: lastBatch, technicalDisposalRemovedPrefix: savedPrefix } = row.metadata;
-      const proveRemainder = graphChanged || savedPrefix !== undefined;
+        technicalDisposalLastResult: lastBatch, technicalDisposalRemovedPrefix: savedPrefix,
+        technicalDisposalRemainderRequired: remainderRequired } = row.metadata;
+      const proveRemainder = graphChanged || savedPrefix !== undefined || remainderRequired === true;
       const completedRemainder = savedPrefix !== undefined && lastBatch?.status === "complete";
       // Revalidate the live graph for this attempt. Keep the original signed
       // inputs, plan and checkpoint as the durable admission.
@@ -210,6 +211,11 @@ export class TechnicalArtifactDisposal {
       if (proveRemainder && !completedRemainder) {
         await measureTaskOperation("native-retire:resume-remainder-proof", () =>
           inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget, remainingOf: plan }));
+        // A lost batch checkpoint must still require the exact remainder after
+        // the live graph returns to its original digest.
+        if (savedPrefix === undefined && remainderRequired !== true) {
+          row = await this.#patch(row, { metadata: { technicalDisposalRemainderRequired: true } });
+        }
       }
       return withSealedRuntimeExecutor(async () => {
         let partial = wasIntent, batchKind = "ordinary";
