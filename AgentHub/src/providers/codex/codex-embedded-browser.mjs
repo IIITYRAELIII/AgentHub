@@ -170,22 +170,27 @@ export class CodexEmbeddedBrowser {
   }
 
   #register(page) {
-    const tab = { id: randomUUID(), page, owner: null, frame: null, capture: null };
+    const tab = { id: randomUUID(), page, owner: null, streamId: null, frame: null, capture: null };
     this.#tabs.set(tab.id, tab);
     page.once("close", () => this.#tabs.delete(tab.id));
-    tab.opener = page.opener().then(opener => {
-      if (opener) tab.owner ??= [...this.#tabs.values()].find(candidate => candidate.page === opener)?.owner ?? null;
+    tab.opener = page.opener().then(async opener => {
+      if (!opener) return;
+      const parent = [...this.#tabs.values()].find(candidate => candidate.page === opener);
+      await parent?.opener;
+      tab.owner ??= parent?.owner ?? null;
+      tab.streamId ??= parent?.streamId ?? null;
     }).catch(() => {});
     return tab;
   }
 
-  async #open(owner) {
+  async #open(owner, streamId = owner) {
     const context = this.#context;
     if (!context) throw unavailable();
     const page = await context.newPage();
     const tab = [...this.#tabs.values()].find(candidate => candidate.page === page);
     if (!tab) throw noPage();
     tab.owner = owner;
+    tab.streamId = streamId;
     return tab;
   }
 
@@ -304,20 +309,24 @@ export class CodexEmbeddedBrowser {
     });
   }
 
-  async panel({ action, tabId, frameId, url, x, y, deltaX, deltaY, key, text }) {
+  async panel({ action, tabId, frameId, url, streamId, x, y, deltaX, deltaY, key, text }) {
     if (!this.#accepting && action !== "view") throw new Error("The Hub browser is stopping");
     if (action === "start") this.#start();
     else if (action === "new") {
       const address = url === undefined ? null : navigationUrl(url);
-      const tab = await this.#open(null);
+      const projectionStream = typeof streamId === "string" && streamId ? streamId : null;
+      const tab = await this.#open(null, projectionStream);
       if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
       return { selected: tab.id };
     } else if (action === "view") {
       const tabs = [...this.#tabs.values()];
       const tab = tabId === undefined ? null : this.#tabs.get(tabId);
-      const frame = tab ? await this.#capture(tab) : null;
+      const [frame] = await Promise.all([
+        tab ? this.#capture(tab) : null,
+        ...tabs.map(item => item.opener),
+      ]);
       return { ...this.#status(),
-        tabs: tabs.filter(item => this.#tabs.has(item.id)).map(({ id, page }) => ({ id, url: page.url() })),
+        tabs: tabs.filter(item => this.#tabs.has(item.id)).map(({ id, page, streamId }) => ({ id, url: page.url(), streamId })),
         ...(frame && frame.id !== frameId && { frame }) };
     } else {
       const { page } = this.#tab(tabId);

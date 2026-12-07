@@ -22,7 +22,7 @@ const DEFAULT_DESKTOP_MAX_RESPONSE_BYTES = 3_500_000;
  * never taken from request parameters. Every other source is remote and must
  * not execute local-only commands, such as rewriting server configuration.
  */
-const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
+export const PRIVILEGED_CONTROL_SOURCES = Object.freeze(["desktop-control", "local-mini-app", "local-vscode-webview"]);
 const FEEDBACK_ACTION = "submit-bug-report";
 const FEEDBACK_RECEIPT_PREFIX = "github-issue:";
 const FEEDBACK_RECEIPTS = Object.freeze({

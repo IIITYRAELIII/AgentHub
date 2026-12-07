@@ -16,11 +16,70 @@ html[data-view="browser"] .workspace {
 html[data-view="browser"] .browser-view {
   display: flex;
   flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: .6rem max(.65rem, env(safe-area-inset-left));
+}
+
+.browser-panel {
+  display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: .45rem;
   min-width: 0;
   min-height: 0;
-  padding: .6rem max(.65rem, env(safe-area-inset-left));
+}
+
+.activity-browser[hidden],
+.activity-browser-content[hidden],
+.activity-browser-resizer[hidden] {
+  display: none;
+}
+
+.activity-browser {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.activity-rail .activity-browser-head {
+  display: block;
+}
+
+.activity-browser [data-activity-browser-toggle][aria-expanded="false"] svg {
+  transform: rotate(180deg);
+}
+
+html[data-activity-browser-expanded] .activity-rail .workspace-task-panel,
+html[data-activity-browser-expanded] .activity-rail .activity-task-toggle {
+  display: none;
+}
+
+.activity-browser-content {
+  display: flex;
+  height: min(var(--activity-browser-height, 360px), 68dvh);
+  padding: .45rem;
+}
+
+.activity-browser-resizer {
+  border-bottom: 1px solid var(--line);
+}
+
+.browser-panel-tab-group {
+  align-items: center;
+  display: flex;
+  flex: 0 0 auto;
+  gap: .35rem;
+}
+
+.browser-panel-tab-group + .browser-panel-tab-group {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: .45rem;
+}
+
+.browser-panel-group-name {
+  color: var(--text-muted);
+  font-size: .75rem;
+  white-space: nowrap;
 }
 
 .browser-panel-tabs,

@@ -11,6 +11,9 @@ function fixture() {
     if (!elements.has(selector)) elements.set(selector, {
       listeners: new Map(),
       querySelector: element,
+      contains() { return false; },
+      append(child) { child.parentElement = this; },
+      replaceChildren() {},
       querySelectorAll(selector) {
         return selector.startsWith("button[data-browser-action]") ? [element('[data-browser-action="retry"]')] : [];
       },
@@ -24,7 +27,10 @@ function fixture() {
   let state = "idle";
   let scheduled;
   let loseStart = false;
-  const document = { querySelector: element, addEventListener() {}, hidden: false };
+  const document = {
+    querySelector: selector => selector === "[data-activity-browser]" ? null : element(selector),
+    addEventListener() {}, hidden: false,
+  };
   element('[data-browser-action="retry"]').dataset = { browserAction: "retry" };
   runInNewContext(source, {
     AbortController, document, window,

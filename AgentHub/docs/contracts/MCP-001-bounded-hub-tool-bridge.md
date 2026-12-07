@@ -35,12 +35,17 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-One Hub-owned headless Chromium and persistent profile serve the local Browser
-view and Codex. The local browser and VS Code use the same authenticated
-control and exact tab IDs. Frames are JPEG bytes and the view sends bounded
-mouse and keyboard input to the selected tab. No website document executes
-in the Hub shell. Background views do not request frames. Remote mini-app and
-trusted-device commands do not acquire this local browser control.
+One Hub-owned headless Chromium and persistent profile serve the Browser view
+and Codex. The local web app, VS Code and a Hub domain browser with a verified
+trusted-device session use the same authenticated control and exact tab IDs.
+Frames are JPEG bytes and the view sends bounded mouse and keyboard input to
+the selected tab. No website document executes in the Hub shell. Background
+views do not request frames. Telegram and unverified callers cannot control
+the Browser panel. Trusted-device access applies only to the Browser panel
+command and does not grant local-only desktop permissions. Browser tabs carry
+a stable Stream association for the chat rail and the full Browser groups.
+An association assigned by a human does not grant agent-side tab ownership.
+See [ADR-HUB-670-trusted-browser-panel](../decisions/ADR-HUB-670-trusted-browser-panel.md).
 
 The authenticated Codex Stream uses the official Playwright MCP programmatic
 connection. Selection and last-listed indices belong to the Stream across
@@ -49,7 +54,7 @@ the shared context. A closed Page cannot redirect a command to another tab.
 Agent close and disconnect close only exact tabs opened by that Stream.
 Named snapshots and screenshots are written to the Stream's output directory.
 Callers cannot provide a debugger endpoint, executable, profile path, or
-arbitrary host-side Playwright code. The local human can manage all Hub tabs.
+arbitrary host-side Playwright code. An authenticated Browser panel can manage all Hub tabs.
 
 First use lazily installs the Chromium version pinned by the official MCP.
 Hub shutdown closes the BrowserContext. Its Windows process tree is part

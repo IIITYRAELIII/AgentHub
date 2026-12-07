@@ -38,7 +38,8 @@ test("one embedded Chromium shares human and agent tabs and keeps the Hub profil
     const saved = request.headers.cookie?.includes("hubfixture=kept") ?? false;
     if (request.url === "/remember") response.setHeader("Set-Cookie", "hubfixture=kept; Path=/; Max-Age=3600");
     response.end(`<!doctype html><title>Shared browser fixture</title><p>${saved ? "Profile remembered" : "Fresh profile"}</p>
-      <label>Name <input></label><button onclick="this.textContent='Agent clicked'">Test button</button>`);
+      <label>Name <input></label><button onclick="this.textContent='Agent clicked'">Test button</button>
+      <a href="/popup" target="_blank">Open popup</a>`);
   });
   await new Promise(resolve => fixture.listen(0, "127.0.0.1", resolve));
   const address = `http://127.0.0.1:${fixture.address().port}`;
@@ -66,11 +67,12 @@ test("one embedded Chromium shares human and agent tabs and keeps the Hub profil
   assert.equal(launches, 1);
   assert.deepEqual((await owner.panel({ action: "view" })).tabs, []);
 
-  const human = (await owner.panel({ action: "new", url: address + "/remember" })).selected;
+  const human = (await owner.panel({ action: "new", url: address + "/remember", streamId: alpha.streamId })).selected;
   const agent = await call(owner, alpha, "browser_tabs", { action: "new", url: address + "/work" });
   assert.equal(agent.isError, undefined, resultText(agent));
   const { tabs } = await owner.panel({ action: "view" });
   assert.deepEqual(tabs.map(tab => tab.url), [address + "/remember", address + "/work"]);
+  assert.deepEqual(tabs.map(tab => tab.streamId), [alpha.streamId, alpha.streamId]);
   const { frame } = await owner.panel({ action: "view", tabId: tabs[1].id });
   assert.equal(Buffer.from(frame.jpeg, "base64").subarray(0, 3).toString("hex"), "ffd8ff");
   assert.equal((await owner.panel({ action: "view", tabId: tabs[1].id, frameId: frame.id })).frame, undefined);
@@ -87,6 +89,13 @@ test("one embedded Chromium shares human and agent tabs and keeps the Hub profil
   const clicked = await call(owner, alpha, "browser_click", { target: reference, element: "Test button" });
   assert.equal(clicked.isError, undefined, resultText(clicked));
   assert.equal(await context.pages()[1].getByRole("button").textContent(), "Agent clicked");
+  const [popup] = await Promise.all([
+    context.waitForEvent("page"),
+    context.pages()[1].getByRole("link", { name: "Open popup" }).click(),
+  ]);
+  await popup.waitForURL(address + "/popup");
+  const popupTab = (await owner.panel({ action: "view" })).tabs.find(tab => tab.url === address + "/popup");
+  assert.equal(popupTab?.streamId, alpha.streamId);
 
   await call(owner, beta, "browser_tabs", { action: "list" });
   assert.match(resultText(await call(owner, beta, "browser_tabs", { action: "close", index: 1 })), /only tabs it opened/u);
