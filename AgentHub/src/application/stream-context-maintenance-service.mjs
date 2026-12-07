@@ -348,7 +348,7 @@ export class StreamContextMaintenanceService {
   async rotate(target) {
     const provider = this.maintenanceProvider(target);
     if (typeof provider?.rotate !== "function") {
-      throw new Error("Перерождение потока недоступно для этого провайдера");
+      throw new Error("Ротация потока недоступна для этого провайдера");
     }
     const reservation = this.#reserveManual(target, "manual-rotation");
     let queueTarget = target;
