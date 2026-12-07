@@ -188,6 +188,10 @@
     return !document.hidden && Boolean(transport) && (active || availableInChat());
   }
 
+  function displayedTab() {
+    return active || sidebarExpanded ? selected : null;
+  }
+
   function schedule(delay) {
     clearTimeout(timer);
     if (visible() && !polling) timer = setTimeout(poll, delay);
@@ -199,15 +203,15 @@
     polling = current;
     let quickRefresh = false;
     try {
-      const requested = active || sidebarExpanded ? selected : null;
+      const requested = displayedTab();
       const result = await transport({ action: "view", tabId: requested ?? undefined,
         frameId: requested ? frame?.id : undefined }, current.signal);
       if (current.signal.aborted) return;
       state = result.state;
       allTabs = Array.isArray(result.tabs) ? result.tabs : [];
       renderLayout();
-      quickRefresh = selected !== requested;
-      if (!quickRefresh && result.frame) {
+      quickRefresh = displayedTab() !== requested;
+      if (!quickRefresh && requested && result.frame) {
         frame = result.frame;
         image.src = "data:image/jpeg;base64," + frame.jpeg;
       }
@@ -224,8 +228,7 @@
       }
     } finally {
       polling = null;
-      const displayingFrame = (active || sidebarExpanded) && selected;
-      schedule(quickRefresh ? 0 : displayingFrame ? 400 : active ? 800 : 1500);
+      schedule(quickRefresh ? 0 : displayedTab() ? 400 : active ? 800 : 1500);
     }
   }
 

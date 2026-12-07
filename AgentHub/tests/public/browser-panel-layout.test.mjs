@@ -77,7 +77,9 @@ test("Browser sidebar shares Chromium pages, tracks Streams and restores both la
     localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
   });
   const diagnostics = await openFixture(page, { surface: "vscode", fixtureSnapshot: layoutFixture(), followSelection: true });
+  let metadataReads = 0;
   await page.exposeFunction("__browserPanelFixture", async params => {
+    if (params.action === "view" && !params.tabId) metadataReads += 1;
     try {
       return { result: await owner.panel(params) };
     } catch (error) { return { error: error.message }; }
@@ -171,8 +173,12 @@ test("Browser sidebar shares Chromium pages, tracks Streams and restores both la
 
   await topChat.click();
   await sidebarFrame.waitFor();
+  const priorMetadataReads = metadataReads;
   await browserToggle.click();
   await tasks.waitFor();
+  await delay(350);
+  assert.ok(metadataReads - priorMetadataReads <= 2,
+    "a collapsed browser must not immediately repeat metadata requests");
   assert.equal(await streams.getAttribute("aria-expanded"), "true");
   assert.equal(await recentStreams.getAttribute("aria-expanded"), "true");
   assert.equal(await railWidth(), taskWidth);
