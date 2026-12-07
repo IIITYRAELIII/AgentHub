@@ -11,6 +11,7 @@
     ["docx", "word"], ["pdf", "pdf"], ["md", "markdown"], ["markdown", "markdown"],
     ["htm", "html"], ["html", "html"], ["txt", "text"], ["log", "text"],
     ["csv", "text"], ["tsv", "text"], ["json", "text"], ["xml", "text"],
+    ["js", "text"], ["mjs", "text"],
   ]);
   const htmlNodes = new Set([
     "article", "aside", "section", "div", "p", "span", "a", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -24,7 +25,7 @@
   ]);
 
   function kind({ name = "", type = "" } = {}) {
-    const extension = String(name).replace(/:[1-9]\d*(?::[1-9]\d*)?$/u, "").match(/\.([a-z0-9]+)$/iu)?.[1];
+    const extension = String(name).match(/\.([a-z0-9]+)$/iu)?.[1];
     if (extension && types.has(extension.toLowerCase())) return types.get(extension.toLowerCase());
     const mime = String(type).split(";", 1)[0].toLowerCase();
     if (mime === "text/html") return "html";
@@ -231,7 +232,43 @@
     return blob.text();
   }
 
-  async function content(blob, format) {
+  function sourceContent(text, location) {
+    const node = document.createElement("pre");
+    if (!location?.line) {
+      node.textContent = text;
+      return { node };
+    }
+    const source = text.replace(/\r\n?/gu, "\n");
+    let start = 0;
+    for (let line = 1; line < location.line; line += 1) {
+      const next = source.indexOf("\n", start);
+      if (next === -1) {
+        node.textContent = source;
+        return { node };
+      }
+      start = next + 1;
+    }
+    let end = source.indexOf("\n", start);
+    let lastLine = location.line;
+    while (end !== -1 && lastLine < (location.endLine ?? location.line)) {
+      end = source.indexOf("\n", end + 1);
+      lastLine += 1;
+    }
+
+    const firstLineOffset = location.line - 1;
+    node.className = "attachment-viewer-source";
+    node.style.setProperty("--source-line-offset", firstLineOffset);
+    node.style.setProperty("--source-line-count", lastLine - firstLineOffset);
+    const highlight = document.createElement("mark");
+    const stop = end === -1 ? source.length : end;
+    highlight.textContent = source.slice(start, stop);
+    // Keep every real newline in the same inline text flow, including at the
+    // highlight boundaries, so the source remains selectable verbatim.
+    node.append(source.slice(0, start), highlight, source.slice(stop));
+    return { node, firstLineOffset };
+  }
+
+  async function content(blob, format, location) {
     if (blob.size > maxBytes(format)) throw tooLarge();
     if (format === "pdf") {
       if (!navigator.pdfViewerEnabled) throw new Error("Встроенный просмотрщик PDF недоступен. Можно скачать оригинал.");
@@ -246,11 +283,10 @@
       return { node };
     }
     const text = await documentText(blob);
+    if (location?.line) return sourceContent(text, location);
     if (format === "markdown") return { markdown: text };
     if (format === "html") return { node: htmlFragment(text) };
-    const node = document.createElement("pre");
-    node.textContent = text;
-    return { node };
+    return sourceContent(text);
   }
 
   window.AgentHubDocumentPreview = Object.freeze({ kind, maxBytes, boundedBlob, content });

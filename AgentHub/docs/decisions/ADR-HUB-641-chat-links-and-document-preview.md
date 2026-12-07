@@ -37,3 +37,10 @@ headings, basic emphasis and tables. Native browser PDF support consumes a
 validated PDF Blob. The client revokes the Blob URL when the viewer closes or
 moves to another resource. When a format or file cannot be rendered, the
 viewer shows the error and keeps access to the original.
+
+Text previews include `.js` and `.mjs`. Local links, including
+`vscode://file/` links, carry a line as `:line`, an editor position as
+`:line:column`, or an inclusive range as `:line-endLine`. The viewer reads
+the original bytes through the same authenticated route and highlights the
+source lines, including for Markdown and HTML. Links without coordinates
+retain their format-specific display.
