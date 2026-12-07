@@ -186,6 +186,10 @@ const VSCODE_MESSAGE_CONTROL_TIMEOUT_MS = LONG_CONTROL_TIMEOUT_MS;
 const VSCODE_MESSAGE_RETRY_DELAYS_MS = Object.freeze([150, 600]);
 const VSCODE_DIRECT_SEND_HEDGE_DELAY_MS = 250;
 const HTTP_CONTROL_RETRY_DELAYS_MS = Object.freeze([150, 600, 1_500]);
+// These commands have no durable result to reconcile if the gateway loses the reply.
+const HTTP_CONTROL_NO_GATEWAY_RETRY = new Set([
+  "opencode-credentials", "start-provider-login", "cancel-provider-login", "submit-provider-login-code",
+]);
 const backgroundHttpScheduler = window.AgentHubBackgroundHttpScheduler.create({ maxConcurrent: 2 });
 const HISTORY_CATCH_UP_TIMEOUT_MS = 120_000;
 const CONNECTION_OFFLINE_FAILURES = 3;
@@ -2617,7 +2621,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
-    shouldRetry: (error) => action !== "opencode-credentials" && !signal?.aborted
+    shouldRetry: (error) => !HTTP_CONTROL_NO_GATEWAY_RETRY.has(action) && !signal?.aborted
       && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
   if (payload.receiptId === commandId) {

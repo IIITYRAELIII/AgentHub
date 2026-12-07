@@ -14,7 +14,9 @@ server settings, package restart and resume, and command traces before calling
 their existing service owners. OpenCode reads return account state and usage.
 An entered key goes directly to the server vault via authenticated HTTPS.
 Shared snapshots and durable browser command receipts carry no stored key or
-provider login secret. The asynchronous Cloudflare Mini App command queue
+provider login secret. If a gateway loses a provider sign-in reply, the browser
+surfaces the failure after a single send. A replacement sign-in, cancellation
+or code submission requires an explicit action. The asynchronous Cloudflare Mini App command queue
 remains a separate transport with a bounded public command set. For complete
 administration use the Hub's direct HTTPS gateway, which passes authentication
 to the origin server without putting request bodies in that queue.
