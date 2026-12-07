@@ -327,6 +327,7 @@ export class ContextCompactionTracker {
     captureRawItem = false,
     dedicatedProviderTurn = false,
     beforePercent = null,
+    operationMetadata = null,
   } = {}) {
     const key = normalizedThreadId(threadId);
     if (!key) return null;
@@ -373,6 +374,7 @@ export class ContextCompactionTracker {
       phase: "compacting",
       providerTurnId: record.turnId,
       blockers: [],
+      metadata: operationMetadata,
     });
     this.store(key, persistedRecord);
     this.scheduleTimeout(
@@ -579,6 +581,11 @@ export class ContextCompactionTracker {
     if (!streamId) throw new Error(`Context compaction requires an exact Stream: ${threadId}`);
     const operationId = normalizedThreadId(record.operationId ?? record.id) || this.idFactory();
     let operation = this.operationStore.get(operationId);
+    const metadata = {
+      ...operation?.metadata,
+      ...patch.metadata,
+      origin: record.origin, itemId: record.itemId, dedicatedProviderTurn: record.dedicatedProviderTurn === true,
+    };
     if (!operation) {
       operation = this.operationStore.create({
         operationId,
@@ -590,14 +597,14 @@ export class ContextCompactionTracker {
         phase: patch.phase,
         blockers: patch.blockers,
         outcome: patch.outcome,
-        metadata: { origin: record.origin, itemId: record.itemId, dedicatedProviderTurn: record.dedicatedProviderTurn === true },
+        metadata,
         createdAt: record.startedAt,
       });
     } else if (![MAINTENANCE_OPERATION_STATUSES.SUCCEEDED, MAINTENANCE_OPERATION_STATUSES.FAILED]
       .includes(operation.status)) {
       operation = this.operationStore.transition(operationId, {
         ...patch,
-        metadata: { origin: record.origin, itemId: record.itemId, dedicatedProviderTurn: record.dedicatedProviderTurn === true },
+        metadata,
       }, { expectedRevision: operation.revision }).operation;
     }
     return this.#recordFromOperation({ ...record, operationId, id: operationId, streamId }, operation);

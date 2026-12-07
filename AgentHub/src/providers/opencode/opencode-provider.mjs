@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isUtf8 } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,10 +10,13 @@ import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnReque
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
 import { openCodeHubReadArguments } from "./opencode-hub-tool-bridge.mjs";
-import { openCodeV2Final, openCodeV2Input, openCodeV2Route, readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
+import { openCodeV2Final, openCodeV2Input, openCodeV2Route, readOpenCodeV2Compaction,
+  readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
 import {
   DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf, validateNativeOpenCodePdf,
 } from "./opencode-document-input.mjs";
+
+const COMPACTION_ID_PREFIX = "msg_hub_compact_";
 
 function turnIdFor(run, newest) {
   // OpenCode sorts message IDs. The prefix is time-ordered and the suffix
@@ -161,13 +164,14 @@ function finishFromMessage(message, threadId, turnId) {
   };
 }
 
-export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete,
+export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
   callHubRead,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
+  const transientCompactionBilling = new Map();
   // The terminal writer can still be delivering its outbox after the exact
   // durable lifecycle has given up admission. Keep its write ownership separate
   // from availability, which still requires a fresh native activity read.
@@ -175,10 +179,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     && state.run.completionPrepared === true && state.run.admissionSlotReleased === true);
   const reservesAdmission = state => state != null && !admissionReleased(state);
   const hasAdmissionReservations = () => [...active.values()].some(reservesAdmission);
+  const hasNativeCompaction = () => Boolean(compactions?.snapshot().some(([, record]) =>
+    record.status === "running" && record.id.startsWith(COMPACTION_ID_PREFIX)));
   let feed;
   let afterAbort;
   let creating = 0;
-  const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling);
+  const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
+    && !hasNativeCompaction();
 
   if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID, callID }) => {
     const state = active.get(sessionID);
@@ -211,6 +218,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     });
     return matching ? callHubRead(state.run, tool, args) : null;
   };
+
+  function openAISpendState(connection, target) {
+    const spendGeneration = connection.credentialGenerations?.get("openai");
+    if (!spendGeneration) return {};
+    let spendScope;
+    try { spendScope = resolveSpendScope(target); }
+    catch { warn("OpenCode spend scope could not be resolved"); }
+    return { spendGeneration, spendScope };
+  }
 
   function recordSpend(state, part, assistantStartedAt, upperBound) {
     if (!state.spendGeneration || part?.type !== "step-finish") return;
@@ -253,14 +269,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
 
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
-    const signal = afterAbort === connection && !hasAdmissionReservations() && !creating ? AbortSignal.timeout(2_000) : undefined;
+    const canReconnect = () => !hasAdmissionReservations() && !creating && !hasNativeCompaction();
+    const signal = afterAbort === connection && canReconnect() ? AbortSignal.timeout(2_000) : undefined;
     try {
       const value = await read(connection, signal);
       const current = await server.connect();
       return current === connection ? { connection, value }
         : { connection: current, value: await read(current) };
     } catch (error) {
-      if (!signal?.aborted || hasAdmissionReservations() || creating) throw error;
+      if (!signal?.aborted || !canReconnect()) throw error;
       // The previous turn has an exact terminal. An unanswered idle read can
       // recover the private server before any provider input is dispatched.
       const replacement = await server.reconnect(connection);
@@ -374,19 +391,170 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
-  async function readV2Activity(connection, threadId, directory) {
-    const { data } = await connection.request("/api/session/active", { directory });
-    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid OpenCode session activity");
-    return data[threadId]?.type;
+  async function readNativeActivity(connection, threadId, directory, signal) {
+    const status = await connection.request(connection.v2 ? "/api/session/active" : "/session/status", { directory, signal });
+    const sessions = connection.v2 ? status?.data : status;
+    if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) {
+      throw new Error("Invalid OpenCode session activity");
+    }
+    return sessions[threadId] ? sessions[threadId].type || "unknown" : undefined;
+  }
+
+  async function v2SessionBusy(connection, threadId, directory, signal) {
+    const route = openCodeV2Route(threadId);
+    const [activity, inbox] = await Promise.all([
+      readNativeActivity(connection, threadId, directory, signal),
+      connection.request(`${route}/inbox`, { directory, signal }),
+    ]);
+    return Boolean((activity && activity !== "idle") || !Array.isArray(inbox.data) || inbox.data.length);
+  }
+
+  async function storeCompactionOutcome(threadId, id, result) {
+    await compactions.mutate(threadId, async () => {
+      const current = compactions.get(threadId);
+      if (current?.id !== id || !["running", "unknown"].includes(current.status)) return;
+      const transient = transientCompactionBilling.get(threadId);
+      const spend = compactions.operationStore?.get(id)?.metadata?.openCodeSpend
+        ?? (transient?.id === id ? transient.spend : null);
+      if (spend?.spendGeneration && result?.providerID === "openai" && result.completedAt) {
+        try {
+          await server.spend?.record(spend.spendGeneration, {
+            type: "step-finish", id: `prt_${id}`, cost: result.cost, tokens: result.tokens,
+          }, result.completedAt, spend.spendScope);
+        } catch (error) {
+          // Keep the original operation and attribution eligible for readback
+          // until the idempotent accounting write succeeds.
+          compactions.markUnknown(threadId, id);
+          throw error;
+        }
+      }
+      if (result?.status === "completed") {
+        compactions.complete(threadId, { operationId: id, completedAt: result.completedAt });
+      } else if (result?.status === "failed") {
+        compactions.fail(threadId, id);
+      } else {
+        compactions.markUnknown(threadId, id);
+      }
+      if (result && transient?.id === id) transientCompactionBilling.delete(threadId);
+    });
+  }
+
+  async function settleV2Compaction(connection, threadId, directory, id) {
+    const signal = AbortSignal.timeout(compactions.timeoutMs);
+    const proof = () => readOpenCodeV2Compaction(connection.request, threadId, directory, id, signal);
+    let result;
+    try {
+      result = await proof();
+      if (!result) {
+        await connection.request(`/api/experimental/session/${encodeURIComponent(threadId)}/wait`, {
+          method: "POST", directory, open: true, signal,
+        });
+        result = await proof();
+      }
+    } catch (error) {
+      warn(`Unable to read OpenCode compaction result: ${error.message}`);
+    }
+    await storeCompactionOutcome(threadId, id, result);
+  }
+
+  async function settleV1Compaction(connection, threadId, directory, id, { anchor, model }, spendState) {
+    const route = endpoint(threadId);
+    const signal = AbortSignal.timeout(compactions.timeoutMs);
+    let result;
+    let admitted = false;
+    try {
+      const response = await connection.request(`${route}/summarize`, {
+        method: "POST", directory, open: true, signal,
+        body: { providerID: model.providerID, modelID: model.modelID, auto: false },
+      });
+      admitted = await response.json() === true;
+      if (admitted) {
+        const messages = await connection.request(`${route}/message?limit=8`, { directory, signal });
+        const after = anchor === undefined ? -1 : messages.findIndex(message => message.info?.id === anchor);
+        const recent = anchor === undefined || after >= 0 ? messages.slice(after + 1) : [];
+        const requests = recent.filter(message => message.info?.sessionID === threadId && message.info.role === "user"
+          && message.parts?.some(part => part.type === "compaction" && part.auto === false));
+        if (requests.length === 1) {
+          const summaries = recent.filter(message => message.info?.summary === true
+            && isAssistantForTurn(message.info, threadId, requests[0].info.id));
+          if (summaries.length === 1) {
+            const { info, parts } = summaries[0];
+            readMessageSpend({ ...spendState, run: { threadId }, turnId: requests[0].info.id }, summaries[0]);
+            if (info.error) result = { status: "failed" };
+            else if (info.finish && info.time?.completed && parts?.some(part => part.type === "text" && part.text?.trim())) {
+              result = { status: "completed", completedAt: info.time.completed };
+            }
+          }
+        }
+      }
+    } catch (error) {
+      if (!admitted && [400, 401, 403, 404, 409].includes(error.status)) result = { status: "failed" };
+      else warn(`Unable to read OpenCode compaction result: ${error.message}`);
+    }
+    await storeCompactionOutcome(threadId, id, result);
+  }
+
+  async function startManualCompaction(target, { beforePercent } = {}) {
+    const { threadId, streamId } = target;
+    const directory = await server.assertDirectory(target.projectRoot);
+    const { connection, value: preparation } = await readBeforeDispatch(async (connection, signal) => {
+      await readSession(connection, threadId, directory, signal);
+      if (connection.v2) return { busy: await v2SessionBusy(connection, threadId, directory, signal) };
+      const activity = await readNativeActivity(connection, threadId, directory, signal);
+      if (activity && activity !== "idle") return { busy: true };
+      const model = await resolveModel(connection, target);
+      const recent = await connection.request(`${endpoint(threadId)}/message?limit=1`, { directory, signal });
+      if (!Array.isArray(recent) || (recent.length && recent[0]?.info?.sessionID !== threadId)) {
+        throw new Error("Не удалось подтвердить историю сессии OpenCode");
+      }
+      return { model, anchor: recent.at(-1)?.info?.id };
+    });
+    if (preparation.busy || reservesAdmission(active.get(threadId))) {
+      return { accepted: false, message: "Поток занят: дождись завершения текущего хода" };
+    }
+    const id = `${COMPACTION_ID_PREFIX}${randomUUID().replaceAll("-", "")}`;
+    const spendState = openAISpendState(connection, target);
+    const record = await compactions.mutate(threadId, () => {
+      if (compactions.isRunning(threadId)) return null;
+      return compactions.begin(threadId, {
+        streamId, itemId: id, origin: "manual", beforePercent,
+        ...(connection.v2 && spendState.spendGeneration && { operationMetadata: { openCodeSpend: spendState } }),
+      });
+    });
+    if (!record) return { accepted: false, message: "Контекст OpenCode уже сворачивается" };
+    if (!server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) {
+      await storeCompactionOutcome(threadId, id, { status: "failed" });
+      return { accepted: false, message: "Сессия OpenCode изменилась: повтори свёртку" };
+    }
+    const reportWriteFailure = error => warn(`Unable to store OpenCode compaction result: ${error.message}`);
+    if (!connection.v2) {
+      void settleV1Compaction(connection, threadId, directory, id, preparation, spendState).catch(reportWriteFailure);
+      return { accepted: true, compactionId: id };
+    }
+    if (!compactions.operationStore && spendState.spendGeneration) {
+      transientCompactionBilling.set(threadId, { id, spend: spendState });
+    }
+    let admitted = false;
+    try {
+      const { data } = await connection.request(`${openCodeV2Route(threadId)}/compact`, {
+        method: "POST", directory, body: { id },
+      });
+      admitted = data?.id === id && data.sessionID === threadId && data.type === "compaction";
+    } catch (error) {
+      if ([400, 401, 403, 404, 409].includes(error.status)) {
+        await storeCompactionOutcome(threadId, id, { status: "failed" });
+        throw error;
+      }
+    }
+    void settleV2Compaction(connection, threadId, directory, id).catch(reportWriteFailure);
+    return { accepted: true, compactionId: id,
+      ...(!admitted ? { message: "Hub проверяет, принял ли OpenCode запрос свёртки" } : {}) };
   }
 
   async function prepareV2Turn(state, model, system, route) {
     const { directory, connection, run } = state;
     const { request } = connection;
-    const [activity, inbox] = await Promise.all([
-      readV2Activity(connection, run.threadId, directory), request(`${route}/inbox`, { directory }),
-    ]);
-    if ((activity && activity !== "idle") || !Array.isArray(inbox.data) || inbox.data.length) {
+    if (await v2SessionBusy(connection, run.threadId, directory)) {
       throw new Error("В сессии OpenCode уже выполняется или ожидает ввод.");
     }
     const instruction = `${route.replace("/api/session/", "/api/experimental/session/")}/instructions/entries/agent-hub`;
@@ -581,12 +749,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     // The settle path owns every failure, even when launch returns early
     // after the provider confirms its exact persisted user message.
     void admission.promise.catch(() => {});
-    const spendGeneration = model.providerID === "openai" ? connection.credentialGenerations?.get(model.providerID) : null;
-    let spendScope;
-    if (spendGeneration) {
-      try { spendScope = resolveSpendScope(run); }
-      catch { warn("OpenCode spend scope could not be resolved"); }
-    }
+    const { spendGeneration, spendScope } = model.providerID === "openai" ? openAISpendState(connection, run) : {};
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
       spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null, model, v2ToolStatuses: new Map(),
@@ -749,7 +912,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const route = openCodeV2Route(target.threadId);
     const id = v2MessageId("steer", state.turnId, clientUserMessageId);
     const { request } = connection;
-    const isActive = async () => await readV2Activity(connection, target.threadId, directory) === "running";
+    const isActive = async () => await readNativeActivity(connection, target.threadId, directory) === "running";
     const delivered = async () => (await readOpenCodeV2Message(request, route, directory, id))
       && (await readV2Turn(state))?.steers.has(id);
     const work = async () => {
@@ -794,6 +957,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
 
   return {
     id: "opencode", name: "OpenCode",
+    ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun,
     async credentials({ operation = "list", provider, key, amount, resetDay, range, fromDay, throughDay, workspaceId, streamId } = {}) {
@@ -881,12 +1045,19 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       }
       const readNative = () => readBeforeDispatch(async (connection, signal) => {
         await readSession(connection, target.threadId, directory, signal);
-        const status = await connection.request(connection.v2 ? "/api/session/active" : "/session/status", { directory, signal });
-        const native = connection.v2 ? status?.data : status;
-        if (!native || typeof native !== "object" || Array.isArray(native)) {
-          throw new Error("Invalid OpenCode session activity");
+        const activity = await readNativeActivity(connection, target.threadId, directory, signal);
+        const compaction = compactions?.get(target.threadId);
+        if (connection.v2 && compaction?.status === "unknown" && compaction.id.startsWith(COMPACTION_ID_PREFIX)) {
+          try {
+            const result = await readOpenCodeV2Compaction(
+              connection.request, target.threadId, directory, compaction.id, signal,
+            );
+            if (result) await storeCompactionOutcome(target.threadId, compaction.id, result);
+          } catch (error) {
+            warn(`Unable to reconcile OpenCode compaction result: ${error.message}`);
+          }
         }
-        return native[target.threadId] && native[target.threadId].type !== "idle" ? "active" : "inactive";
+        return activity && activity !== "idle" ? "active" : "inactive";
       });
       const { value } = admissionTrace
         ? await admissionTrace("opencode-native-activity", readNative, result => ({ state: result.value }))
