@@ -8,6 +8,7 @@ import { withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
 import { assertDisposalUnreachable, disposalContains, readDisposalLiveSet } from "./technical-disposal-live-set.mjs";
 import { measureTaskOperation, withTaskOperationTiming, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
+import { AUTOMATIC_NATIVE_DISPOSAL, readAutomaticNativeCapture } from "./native-automatic-disposal.mjs";
 
 export const TECHNICAL_DISPOSAL_KIND = "explicit-technical-artifact-disposal-v1";
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -23,14 +24,16 @@ export class TechnicalArtifactDisposal {
   id = "task-git-artifact";
   constructor({ dataDir, taskBoard, store, withOwnedGroup, assertSourceUnpinned,
     readClaimCustodyNamespace, recordTiming, isStopping = () => false,
-    retire = retireSealedNativeCapture, measure = measureNativeCaptureAllocation,
+    retire = retireSealedNativeCapture, measure = measureNativeCaptureAllocation, automaticOwner = null,
     localUserRoot = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "AgentHub") : null }) {
     if (!path.isAbsolute(dataDir) || !store || typeof taskBoard?.list !== "function"
-      || [withOwnedGroup, assertSourceUnpinned, readClaimCustodyNamespace, recordTiming].some(x => typeof x !== "function")) {
+      || typeof (automaticOwner ?? withOwnedGroup) !== "function"
+      || [assertSourceUnpinned, readClaimCustodyNamespace, recordTiming].some(x => typeof x !== "function")) {
       throw TypeError("Canonical technical disposal ports required");
     }
     Object.assign(this, { dataDir, runtimeRoot: path.dirname(dataDir), taskBoard, store, withOwnedGroup,
-      assertSourceUnpinned, readClaimCustodyNamespace, recordTiming, isStopping, retire, measure, localUserRoot });
+      assertSourceUnpinned, readClaimCustodyNamespace, recordTiming, isStopping, retire, measure, localUserRoot, automaticOwner });
+    if (automaticOwner) this.id = "native-merge-transport";
   }
 
   async target(candidate, { absent = false } = {}) {
@@ -70,6 +73,13 @@ export class TechnicalArtifactDisposal {
   }
 
   async #owned(candidate, action, { partial = false } = {}) {
+    if (candidate?.kind === AUTOMATIC_NATIVE_DISPOSAL) {
+      if (!this.automaticOwner || candidate.resource !== "repository") throw Error("Automatic repository owner required");
+      const capture = await readAutomaticNativeCapture(this.dataDir, candidate);
+      if (!capture.info && !partial) throw Error("Disposal group absent before original intent");
+      return this.automaticOwner(candidate, capture, async scope => action({ ...scope, target: capture.target,
+        authority: await scope.current() }));
+    }
     // A partial original may have removed its literal root; namespace syntax
     // and all surviving ancestors remain checked by target at initial intake.
     const present = await lstat(candidate.root, { bigint: true }).catch(missing);
@@ -141,7 +151,7 @@ export class TechnicalArtifactDisposal {
         const allocation = await this.measure([owned.target], plan.deadDependencyJunction);
         const after = await owned.current();
         if (!equal(after, owned.authority)) throw Error("Live dependency graph changed during preview");
-        return { status: "eligible", binding: { kind: TECHNICAL_DISPOSAL_KIND, category: candidate.category,
+        return { status: "eligible", binding: { kind: candidate.kind, category: candidate.category,
           root: plan.root, inventorySha256: hash(JSON.stringify(plan)), files: plan.files.length,
           directories: plan.directories.length, authority: after, allocation } };
       });
@@ -158,7 +168,7 @@ export class TechnicalArtifactDisposal {
     let row = this.store.getReadonly(input.operationId);
     if (!row || !["running", "reconciling"].includes(row.status) || row.metadata.owner !== this.id
       || !row.metadata.admitted || !equal(row.metadata.candidate, input.candidate)
-      || !equal(row.metadata.binding, input.binding) || input.binding.kind !== TECHNICAL_DISPOSAL_KIND) throw Error("Exact technical disposal original required");
+      || !equal(row.metadata.binding, input.binding) || input.binding.kind !== input.candidate.kind) throw Error("Exact technical disposal original required");
     const wasIntent = Boolean(row.metadata.technicalDisposalIntent);
     return this.#owned(input.candidate, async owned => {
       const originalAuthority = input.binding.authority;
@@ -167,12 +177,16 @@ export class TechnicalArtifactDisposal {
       const { technicalDisposalBatchSequence: cursor, technicalDisposalLogicalBytes: removedBytes,
         technicalDisposalLastResult: lastBatch, technicalDisposalRemovedPrefix: savedPrefix,
         technicalDisposalRemainderRequired: remainderRequired } = row.metadata;
-      const proveRemainder = graphChanged || savedPrefix !== undefined || remainderRequired === true;
+      const automatic = Boolean(this.automaticOwner);
+      const authorityUnchanged = equal(signedAuthority(authority), signedAuthority(originalAuthority));
+      const unconfirmedFirstBatch = automatic && wasIntent && cursor === undefined;
+      const proveRemainder = (graphChanged && !(automatic && cursor === undefined && authorityUnchanged))
+        || savedPrefix !== undefined || remainderRequired === true && !unconfirmedFirstBatch;
       const completedRemainder = savedPrefix !== undefined && lastBatch?.status === "complete";
       // Revalidate the live graph for this attempt. Keep the original signed
       // inputs, plan and checkpoint as the durable admission.
-      if (proveRemainder && (!wasIntent || input.candidate.category !== "native-merge-copy"
-        || originalAuthority?.capture?.open !== false || !equal(signedAuthority(authority), signedAuthority(originalAuthority))
+      if (proveRemainder && (!wasIntent || input.candidate.category !== "native-merge-copy" && !automatic
+        || originalAuthority?.capture?.open !== false || !authorityUnchanged
         || !Number.isSafeInteger(cursor) || cursor <= 0 || (lastBatch?.status !== "partial" && !completedRemainder)
         || !Number.isSafeInteger(removedBytes) || removedBytes < 0)) throw Error("Technical disposal live proof changed");
       const directory = path.join(this.dataDir, "native-git-objects", "proofs");
@@ -200,7 +214,10 @@ export class TechnicalArtifactDisposal {
           if (!(await readFile(file)).equals(bytes)) throw Error("Disposal plan collision"); return null;
         });
         if (handle) { try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); } }
-        row = await this.#patch(row, { phase: "explicit-disposal-intent", metadata: { technicalDisposalIntent: input.binding.inventorySha256 } });
+        row = await this.#patch(row, { phase: "explicit-disposal-intent", metadata: {
+          technicalDisposalIntent: input.binding.inventorySha256,
+          ...(automatic ? { technicalDisposalRemainderRequired: true } : {}),
+        } });
       }
       const info = await lstat(file);
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || hash(bytes) !== input.binding.inventorySha256
@@ -208,7 +225,10 @@ export class TechnicalArtifactDisposal {
       if (plan.deadDependencyJunction && plan.deadDependencyJunction.target !== owned.deadDependencyTarget) {
         throw Error("Disposal dependency junction authority changed");
       }
-      if (proveRemainder && !completedRemainder) {
+      if (unconfirmedFirstBatch && hash(JSON.stringify(await inventoryNativeCapture(owned.target, {
+        explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget,
+      }))) !== input.binding.inventorySha256) throw Error("First automatic native checkpoint is unconfirmed");
+      if (proveRemainder && !completedRemainder && (!automatic || graphChanged || savedPrefix === undefined)) {
         await measureTaskOperation("native-retire:resume-remainder-proof", () =>
           inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget, remainingOf: plan }));
         // A lost batch checkpoint must still require the exact remainder after
@@ -218,7 +238,7 @@ export class TechnicalArtifactDisposal {
         }
       }
       return withSealedRuntimeExecutor(async () => {
-        let partial = wasIntent, batchKind = "ordinary";
+        let partial = wasIntent && !unconfirmedFirstBatch, batchKind = automatic ? lastBatch?.nextBatch ?? "ordinary" : "ordinary";
         for (let batch = 0; batch <= plan.files.length + plan.directories.length; batch++) {
           if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
           const present = await lstat(owned.target, { bigint: true }).catch(missing);
@@ -260,13 +280,18 @@ export class TechnicalArtifactDisposal {
             technicalDisposalLastResult: result,
             technicalDisposalLogicalBytes: (row.metadata.technicalDisposalLogicalBytes ?? 0) + result.logicalBytes,
             technicalDisposalAllocatedBytes: (row.metadata.technicalDisposalAllocatedBytes ?? 0) + result.allocatedBytesUnlinked,
-            ...(proveRemainder ? { technicalDisposalRemovedPrefix: result.removedPrefix } : {}),
+            ...(proveRemainder || automatic ? {
+              technicalDisposalRemovedPrefix: result.removedPrefix ?? result.files - Number(Boolean(plan.deadDependencyJunction)),
+            } : {}),
           } });
           if (result.status === "complete") {
             if (await lstat(owned.target).catch(missing)) throw Error("Disposal completion still present");
-            return { status: "removed", files: result.files, logicalBytes: row.metadata.technicalDisposalLogicalBytes,
+            return { status: "removed", files: result.files,
+              logicalBytes: automatic ? result.logicalBytes : row.metadata.technicalDisposalLogicalBytes,
+              ...(automatic ? { totalLogicalBytes: row.metadata.technicalDisposalLogicalBytes } : {}),
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes };
           }
+          if (automatic) return { status: "partial", logicalBytes: result.logicalBytes };
           batchKind = result.nextBatch ?? "ordinary";
           partial = true;
         }

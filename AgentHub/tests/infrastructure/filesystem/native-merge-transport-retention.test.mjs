@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -11,15 +11,19 @@ import { MaintenanceOperationStore } from "../../../src/infrastructure/persisten
 import { NativeMergeTransportRetention } from "../../../src/infrastructure/filesystem/native-merge-transport-retention.mjs";
 import { withInterprocessLocks } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 import { readBundleHeads } from "../../../src/infrastructure/filesystem/retained-bundle-heads.mjs";
+import { automaticNativeCandidate } from "../../../src/infrastructure/filesystem/native-automatic-disposal.mjs";
+import { synchronizePublishedDev } from "../../../src/infrastructure/filesystem/published-dev-sync.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 
-function gitAt(cwd, args, { input = null } = {}) {
+function gitAt(cwd, args, { input = null, acceptableExitCodes = [] } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn("git", args, { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     const stdout = [], stderr = [];
     child.stdout.on("data", b => stdout.push(b)); child.stderr.on("data", b => stderr.push(b));
     child.on("error", reject);
-    child.on("close", code => code === 0 ? resolve(Buffer.concat(stdout).toString("utf8").trim())
-      : reject(new Error(Buffer.concat(stderr).toString("utf8"))));
+    child.on("close", code => code === 0 || acceptableExitCodes.includes(code)
+      ? resolve(Buffer.concat(stdout).toString("utf8").trim())
+      : reject(new Error(Buffer.concat(stderr).toString("utf8") || `git ${args[0]} exited ${code}`)));
     child.stdin.end(input);
   });
 }
@@ -54,14 +58,184 @@ async function fixture(t, wide = false) {
     merges: [{ taskId, resultCommit: commit, commit }], conflict: null };
   await writeFile(stateFile, JSON.stringify(state));
   let publication = { revision: commit, generation: "published-generation" };
-  const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication });
+  const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication, recordTiming: () => {} });
   const task = { id: taskId, revision: 9, workflowStatus: "done", status: "done", completedAt: "2026-10-20T00:00:00Z",
     gitReferences: [{ projectRoot: source, resultCommit: commit, branch: "" }] };
-  const owner = taskGitWorkspaces.storageRetentionOwner({ taskBoard: { task: () => task }, isStopping: () => false });
+  const tasks = [task];
+  const owner = taskGitWorkspaces.storageRetentionOwner({
+    taskBoard: { task: id => tasks.find(item => item.id === id), retentionTasks: () => tasks }, isStopping: () => false,
+  });
   const candidate = { id, cursor: id };
-  return { owner, candidate, root, source, dataDir, taskGitWorkspaces, bundle, repository, stateFile, state, task, commit,
+  return { owner, candidate, root, source, dataDir, taskGitWorkspaces, bundle, repository, stateFile, state, task, tasks, commit,
     setPublication: value => { publication = value; } };
 }
+
+async function prepareAutomaticRuntime(f) {
+  const runtime = path.join(f.root, "releases", "current");
+  await mkdir(runtime, { recursive: true });
+  await writeFile(path.join(f.root, "current.json"), JSON.stringify({ current: "current" }));
+  await writeFile(path.join(runtime, "runtime-manifest.json"), JSON.stringify({ sourceRoot: f.source }));
+}
+
+function automaticRetention(f, options = {}) {
+  return new StorageRetentionService({
+    store: new MaintenanceOperationStore({ dataDir: f.dataDir }), owners: [f.owner],
+    readContext: () => ({ ready: true, releaseId: "current" }),
+    withLease: fn => withInterprocessLocks([path.join(f.dataDir, "storage-retention")], fn), ...options,
+  });
+}
+
+async function finishAutomaticRetention(service, expectedRemoved) {
+  for (let pass = 0; pass < 12; pass++) {
+    const outcome = await service.runOnce();
+    if (outcome.removed >= expectedRemoved && outcome.pending === 0) return outcome;
+  }
+  assert.fail(JSON.stringify(service.status()));
+}
+
+async function obsoleteConflict(t, files) {
+  const f = await fixture(t);
+  await prepareAutomaticRuntime(f);
+  const conflict = { ...f.state, next: 0, merges: [], conflict: { paths: ["text"] }, merging: true };
+  await writeFile(f.stateFile, JSON.stringify(conflict));
+  const taskId = f.task.id, operationId = "old-conflict-without-success";
+  const records = path.join(f.dataDir, "task-native-integrations", taskId, taskRepositoryKey(f.source));
+  await mkdir(records, { recursive: true });
+  const original = path.join(records, createHash("sha256").update(operationId).digest("hex") + ".json");
+  await writeFile(original, JSON.stringify({ version: 1, kind: "native-task-integration-v1", operationId,
+    snapshot: { taskId, repositoryRoot: f.source, headCommit: f.commit }, before: f.commit,
+    mainCommit: f.commit, phase: "failed" }));
+  for (let index = 0; index < files; index++) await writeFile(path.join(f.repository, `!obsolete-${index}`), "temporary conflict work");
+  return { ...f, original };
+}
+
+test("background removes a published closed Task's conflict copy and keeps its unsuccessful original", { skip: process.platform !== "win32" }, async t => {
+  const f = await obsoleteConflict(t, 70);
+  const originalBytes = await readFile(f.original), journal = await readFile(f.stateFile);
+  const candidate = automaticNativeCandidate(f.candidate.id, "repository");
+  f.task.status = "started";
+  assert.match((await f.owner.preview({ candidate })).reason, /open Task work/u);
+  f.task.status = "done";
+  assert.equal((await f.owner.preview({ candidate: {
+    captureId: f.candidate.id, id: f.candidate.id + ":repository", kind: "native-capture-retirement-v1",
+  } })).reason, "native-capture-incomplete");
+  f.setPublication(null);
+  assert.match((await f.owner.preview({ candidate })).reason, /lacks published/u);
+  f.setPublication({ revision: f.commit, generation: "published-generation" });
+  const alternate = path.join(f.source, ".git", "objects", "info", "alternates");
+  await writeFile(alternate, path.join(f.repository, ".git", "objects") + "\n");
+  assert.match((await f.owner.preview({ candidate })).reason, /intersects live dependency/u);
+  assert.ok(await lstat(f.repository));
+  await rm(alternate);
+  const service = automaticRetention(f);
+  t.after(() => service.close());
+  const outcome = await finishAutomaticRetention(service, 2);
+  assert.ok(outcome.partialBatches >= 1);
+  await assert.rejects(lstat(f.repository), { code: "ENOENT" });
+  await assert.rejects(lstat(f.bundle), { code: "ENOENT" });
+  assert.deepEqual(await readFile(f.stateFile), journal);
+  assert.deepEqual(await readFile(f.original), originalBytes);
+  assert.equal(await gitAt(f.source, ["rev-parse", "HEAD"]), f.commit);
+});
+
+test("automatic conflict disposal retains a nested Integrate borrower and advances once per pass", { skip: process.platform !== "win32" }, async t => {
+  const f = await obsoleteConflict(t, 240);
+  const payload = "Object used only by the nested Integrate";
+  const blob = await gitAt(f.repository, ["hash-object", "-w", "--stdin"], { input: payload });
+  const active = { id: "00000000-0000-4000-8000-000000000057", revision: 1, status: "started",
+    workflowStatus: "in_progress", gitReferences: [] };
+  f.tasks.push(active);
+  const borrower = path.join(f.dataDir, "task-worktrees", active.id, "integrate", "a".repeat(24), "repository");
+  await mkdir(borrower, { recursive: true });
+  await gitAt(borrower, ["init", "-q"]);
+  const alternate = path.join(borrower, ".git", "objects", "info", "alternates");
+  const borrow = () => writeFile(alternate, path.join(f.repository, ".git", "objects") + "\n");
+  await borrow();
+  const candidate = automaticNativeCandidate(f.candidate.id, "repository");
+  assert.match((await f.owner.preview({ candidate })).reason, /intersects live dependency/u);
+  assert.equal(await gitAt(borrower, ["cat-file", "-p", blob]), payload);
+  await rm(alternate);
+
+  const store = new MaintenanceOperationStore({ dataDir: f.dataDir });
+  let time = 0;
+  const service = automaticRetention(f, { store, now: () => new Date(time), intervalMs: 60_000 });
+  t.after(() => service.close());
+  const original = () => store.get("storage-retention:v1").metadata.pending
+    .find(item => item.candidate.id === candidate.id).operationId;
+  assert.equal((await service.runOnce()).partialBatches, 1);
+  const operationId = original();
+  time += 60_000;
+  assert.equal((await service.runOnce()).partialBatches, 1);
+  assert.equal(original(), operationId);
+
+  await borrow();
+  time += 60_000;
+  assert.equal((await service.runOnce()).partialBatches ?? 0, 0);
+  assert.equal(original(), operationId);
+  assert.equal(store.get(operationId).metadata.technicalDisposalBatchSequence, 2);
+  assert.equal(await gitAt(borrower, ["cat-file", "-p", blob]), payload);
+});
+
+test("background removes a completed main/dev sync without a Task or replaying delivery", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t);
+  await prepareAutomaticRuntime(f);
+  await gitAt(f.source, ["checkout", "-b", "dev"]);
+  const manualDelivery = { kind: "verified-manual-task-delivery-v1", revision: f.commit,
+    manifestSha256: "b".repeat(64), releaseId: "current" };
+  const identity = { policy: "manual-main-dev-sync-v1", operationId: "original-delivery", workspaceId: "fixture-workspace",
+    repositoryRoot: f.source, devBranch: "dev", devCommit: f.commit, publishedRevision: f.commit,
+    manualDelivery, publicationIdentity: JSON.stringify(manualDelivery) };
+  const captureId = createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24);
+  const root = path.join(f.dataDir, "task-native-merges", captureId);
+  await rename(path.dirname(f.repository), root);
+  const stateFile = path.join(root, "merge.json"), repository = path.join(root, "repository"), bundle = path.join(root, "source.bundle");
+  const tree = await gitAt(f.source, ["rev-parse", "HEAD^{tree}"]);
+  const state = { version: 1, identity, next: 1, head: f.commit, merges: [{
+    taskId: `published:${identity.operationId}`, resultCommit: f.commit, commit: f.commit,
+  }], delivery: { commit: f.commit, tree } };
+  const candidate = automaticNativeCandidate(captureId, "repository");
+  await writeFile(stateFile, JSON.stringify(state));
+  assert.match((await f.owner.preview({ candidate })).reason, /no exact completed result/u);
+  state.delivery.readback = { version: 1, commit: f.commit, tree, ref: "refs/heads/dev" };
+  await writeFile(stateFile, JSON.stringify(state));
+  const journal = await readFile(stateFile);
+  await gitAt(f.source, ["checkout", "main"]);
+  await writeFile(path.join(f.source, "foreign"), "independent root");
+  await gitAt(f.source, ["add", "foreign"]);
+  await gitAt(f.source, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "later"]);
+  const later = await gitAt(f.source, ["rev-parse", "HEAD"]);
+  const blockRoot = path.join(f.dataDir, "integration-blocks");
+  const block = path.join(blockRoot, taskRepositoryKey(f.source) + ".json");
+  await mkdir(blockRoot, { recursive: true });
+  await writeFile(block, JSON.stringify({ publishedDevSync: "retained original", nativeRoot: root }));
+  assert.match((await f.owner.preview({ candidate })).reason, /original native effect readback/u);
+  await rm(block);
+  const laterTree = await gitAt(f.source, ["rev-parse", `${later}^{tree}`]);
+  await writeFile(stateFile, JSON.stringify({ ...state, head: later, merges: [{ ...state.merges[0], commit: later }],
+    delivery: { commit: later, tree: laterTree, readback: { ...state.delivery.readback, commit: later, tree: laterTree } },
+  }));
+  assert.equal((await f.owner.preview({ candidate })).status, "retained");
+  assert.ok(await lstat(repository));
+  await writeFile(stateFile, journal);
+  await gitAt(f.source, ["checkout", "dev"]);
+  await gitAt(f.source, ["merge", "--ff-only", later]);
+  const service = automaticRetention(f);
+  t.after(() => service.close());
+  await finishAutomaticRetention(service, 2);
+  await assert.rejects(lstat(repository), { code: "ENOENT" });
+  await assert.rejects(lstat(bundle), { code: "ENOENT" });
+  assert.deepEqual(await readFile(stateFile), journal);
+  const retry = await synchronizePublishedDev({ root, sourceRoot: f.source, devRoot: f.source, devBranch: "dev",
+    identity, gitAt, readJson: async file => JSON.parse(await readFile(file)), fence: async () => {},
+    beforeDelivery: () => assert.fail("completed sync attempted delivery"),
+    afterDelivery: () => assert.fail("completed sync repeated readback write"),
+    writeJson: () => assert.fail("completed sync changed its original journal"),
+  });
+  assert.equal(retry.status, "already_synchronized");
+  assert.equal(retry.headCommit, f.commit);
+  assert.equal(await gitAt(f.source, ["rev-parse", "dev"]), later);
+  await assert.rejects(lstat(repository), { code: "ENOENT" });
+});
 
 test("published completed capture retires only independent transport, repeat observes absence", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t);

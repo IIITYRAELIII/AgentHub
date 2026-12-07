@@ -4,13 +4,16 @@ import path from "node:path";
 import { deleteSealedTransport } from "./sealed-transport-delete.mjs";
 import { bindBundleHeads, readBundleHeads, bundleHeadsAnchored } from "./retained-bundle-heads.mjs";
 import { NativeCaptureRetirement, nativeCaptureCandidate } from "./native-capture-retirement.mjs";
+import { AUTOMATIC_NATIVE_DISPOSAL, automaticNativeCandidate, readAutomaticNativeCapture } from "./native-automatic-disposal.mjs";
+import { TechnicalArtifactDisposal } from "./technical-artifact-disposal.mjs";
+import { withoutGithubAccountEnvironment } from "./github-git-profile.mjs";
 
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const absent = error => { if (error?.code === "ENOENT") return null; throw error; };
 const retained = reason => ({ status: "retained", reason });
-const ambientHistory = () => ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE",
+const ambientHistory = (environment = process.env) => ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE",
   "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE", "GIT_COMMON_DIR", "GIT_DIR", "GIT_WORK_TREE",
-  "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some(key => process.env[key]);
+  "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some(key => environment[key]);
 
 async function plain(target, directory = true) {
   const info = await lstat(target, { bigint: true });
@@ -73,11 +76,17 @@ async function freeBytes(root) {
 export class NativeMergeTransportRetention {
   id = "native-merge-transport";
 
+  limitToOneBatchPerPass(candidate) {
+    return candidate.kind === AUTOMATIC_NATIVE_DISPOSAL && candidate.resource === "repository";
+  }
+
   constructor({ dataDir, taskBoard, taskGitWorkspaces, gitAt, deleteTransport = deleteSealedTransport,
-    isStopping = () => false, readGeneration, platform = process.platform } = {}) {
-    Object.assign(this, { root: path.join(dataDir, "task-native-merges"), taskBoard, taskGitWorkspaces,
-      gitAt, deleteTransport, isStopping, platform });
+    isStopping = () => false, readGeneration, platform = process.platform, automaticOwner, disposalPorts } = {}) {
+    Object.assign(this, { root: path.join(dataDir, "task-native-merges"), dataDir, taskBoard, taskGitWorkspaces,
+      gitAt, deleteTransport, isStopping, platform, automaticOwner });
     this.captureRetirement = new NativeCaptureRetirement({ dataDir, taskBoard, taskGitWorkspaces, gitAt, isStopping, readGeneration });
+    if (automaticOwner) this.automaticDisposal = new TechnicalArtifactDisposal({ dataDir,
+      store: this.captureRetirement.store, isStopping, automaticOwner, ...disposalPorts });
   }
 
   async list({ after, limit }) {
@@ -86,7 +95,9 @@ export class NativeMergeTransportRetention {
     if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("transport-root-not-plain");
     // Only this owner's flat capture names; no recursive walk or Task/history scan.
     const names = (await readdir(this.root)).filter(n => /^[a-f0-9]{24}$/u.test(n));
-    const items = names.flatMap(id => [{ id, cursor: id }, nativeCaptureCandidate(id)])
+    const items = names.flatMap(id => [{ id, cursor: id }, nativeCaptureCandidate(id),
+      ...(this.automaticOwner && this.platform === "win32" ? [automaticNativeCandidate(id, "repository"),
+        automaticNativeCandidate(id, "transport")] : [])])
       .filter(item => !after || item.cursor > after).sort((a, b) => a.cursor.localeCompare(b.cursor));
     return { items: items.slice(0, limit), done: items.length <= limit };
   }
@@ -213,6 +224,20 @@ export class NativeMergeTransportRetention {
   }
 
   async preview({ candidate }) {
+    if (candidate?.kind === AUTOMATIC_NATIVE_DISPOSAL) {
+      if (!this.automaticDisposal || this.platform !== "win32") return retained("automatic-native-owner-unavailable");
+      if (ambientHistory(withoutGithubAccountEnvironment())) return retained("automatic-native-history-redirected");
+      if (candidate.resource === "repository") return this.automaticDisposal.preview({ candidate });
+      try {
+        const capture = await readAutomaticNativeCapture(this.dataDir, candidate);
+        if (!capture.info) return retained("transport-absent");
+        return await this.automaticOwner(candidate, capture, async ({ current }) => {
+          const authority = await current(), file = await bundleAt(capture.target);
+          if (!file || JSON.stringify(await current()) !== JSON.stringify(authority)) return retained("transport-changed");
+          return { status: "eligible", binding: { kind: AUTOMATIC_NATIVE_DISPOSAL, authority, file } };
+        });
+      } catch (error) { return retained("automatic-native-proof-unavailable:" + error.message); }
+    }
     if (candidate?.kind === "native-capture-retirement-v1") return this.captureRetirement.preview({ candidate });
     try { return await this.#owned(candidate, owned => this.#preview(owned), { requireBundle: true }); }
     catch { return retained("owner-verification-unavailable"); }
@@ -230,6 +255,35 @@ export class NativeMergeTransportRetention {
   }
 
   async prune({ candidate, binding, operationId }) {
+    if (candidate?.kind === AUTOMATIC_NATIVE_DISPOSAL) {
+      if (!this.automaticDisposal || this.platform !== "win32") return retained("automatic-native-owner-unavailable");
+      if (ambientHistory(withoutGithubAccountEnvironment())) return { status: "unknown", reason: "automatic-native-history-redirected" };
+      if (candidate.resource === "repository") return this.automaticDisposal.prune({ candidate, binding, operationId });
+      try {
+        const store = this.captureRetirement.store, row = store.getReadonly(operationId);
+        if (!row?.metadata.admitted || row.metadata.owner !== this.id
+            || !["running", "reconciling"].includes(row.status)
+            || JSON.stringify(row.metadata.candidate) !== JSON.stringify(candidate)
+            || JSON.stringify(row.metadata.binding) !== JSON.stringify(binding)) throw Error("Exact automatic transport original required");
+        const capture = await readAutomaticNativeCapture(this.dataDir, candidate);
+        return await this.automaticOwner(candidate, capture, async ({ current }) => {
+          const file = await bundleAt(capture.target);
+          if (JSON.stringify(await current()) !== JSON.stringify(binding.authority)) throw Error("Automatic transport proof changed");
+          if (!file && row.metadata.automaticTransportIntent) return { status: "already-removed", logicalBytes: Number(binding.file.size) };
+          if (!file || JSON.stringify(file) !== JSON.stringify(binding.file)) throw Error("Automatic transport identity changed");
+          if (row.metadata.automaticTransportIntent) throw Error("Automatic transport original effect unresolved");
+          const intent = await store.runRestartMutation(() => store.transition(operationId, {
+            metadata: { automaticTransportIntent: true },
+          }, { expectedRevision: row.revision }));
+          if (!intent.applied || JSON.stringify(await current()) !== JSON.stringify(binding.authority)) {
+            throw Error("Automatic transport intent changed");
+          }
+          await this.deleteTransport(capture.target, file);
+          if (await lstat(capture.target).catch(absent)) throw Error("Automatic transport still present");
+          return { status: "removed", logicalBytes: Number(file.size) };
+        });
+      } catch (error) { return { status: "unknown", reason: "automatic-native-original-unresolved:" + error.message }; }
+    }
     if (candidate?.kind === "native-capture-retirement-v1") return this.captureRetirement.prune({ candidate, binding, operationId });
     return this.#owned(candidate, async owned => {
       const current = await this.#preview(owned);
@@ -250,6 +304,7 @@ export class NativeMergeTransportRetention {
   }
 
   async reconcile({ candidate, binding, operationId }) {
+    if (candidate?.kind === AUTOMATIC_NATIVE_DISPOSAL) return this.prune({ candidate, binding, operationId });
     if (candidate?.kind === "native-capture-retirement-v1") return this.captureRetirement.reconcile({ candidate, binding, operationId });
     const result = await this.#owned(candidate, async owned => {
       if (owned.stateHash !== binding.stateHash || Boolean(owned.orphan) !== Boolean(binding.orphan)
