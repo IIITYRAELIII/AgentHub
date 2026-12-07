@@ -104,7 +104,7 @@ async function openLimitsFixture(page, { initialView, localWeb = true, ...option
   page.setDefaultTimeout(5000);
   await page.clock.setFixedTime(now);
   if (initialView) await page.addInitScript(view => localStorage.setItem("agent-hub-navigation-tab-v1", view), initialView);
-  const beforeNavigation = () => page.route("**/api/control", async route => {
+  const beforeNavigation = () => page.route("**/api/control*", async route => {
     const { action, params } = route.request().postDataJSON();
     let result;
     if (action === "rate-limit-history") result = {
@@ -262,4 +262,78 @@ test("remote settings show the OpenCode limit without requesting credentials or 
   assert.deepEqual(diagnostics, []);
   const screenshots = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
   if (screenshots) await limits.screenshot({ path: path.join(screenshots, "settings-opencode-remote-360.png") });
+});
+
+test("saved OpenCode account and budget stay usable while the provider catalog fails and retries", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const saved = Promise.withResolvers();
+  const firstCatalog = Promise.withResolvers();
+  const retryCatalog = Promise.withResolvers();
+  t.after(() => {
+    saved.resolve();
+    firstCatalog.resolve();
+    retryCatalog.resolve();
+    return browser.close();
+  });
+  const calls = [];
+  let catalogAttempts = 0;
+  let cents = 20_000;
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  const diagnostics = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "opencode-credentials") return route.fallback();
+      calls.push({ operation: params.operation, view: params.view, trace: params.clientTraceId, at: performance.now() });
+      if (params.view === "catalog") {
+        if (++catalogAttempts === 1) {
+          await firstCatalog.promise;
+          return route.fulfill({ status: 503, json: { ok: false, error: "fixture catalog unavailable" } });
+        }
+        await retryCatalog.promise;
+        return route.fulfill({ json: { ok: true, result: { providers: [{
+          id: "openai", name: "OpenAI", available: true, connected: true, saved: true, models: [],
+        }, { id: "another", name: "Another provider", available: true, saved: false, models: [] }] } } });
+      }
+      if (params.operation === "list") await saved.promise;
+      if (params.operation === "set-budget") cents = Number(params.amount) * 100;
+      return route.fulfill({ json: { ok: true, result: { providers: [{
+        ...openCodeAccount(50), monthlyBudget: { cents, resetDay: 18 },
+      }] } } });
+    }),
+  });
+  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const search = dialog.getByRole("searchbox");
+  await page.locator('[data-view-button="server"]').click();
+  const clicked = performance.now();
+  await page.locator("[data-opencode-providers-toggle]").click();
+  await search.fill("another");
+  await dialog.getByText("Загрузка каталога…", { exact: true }).waitFor();
+  saved.resolve();
+  await dialog.locator("[data-opencode-saved-list]").getByRole("button", { name: "OpenAI", exact: true }).click();
+  const appeared = performance.now();
+  const amount = dialog.locator("[data-opencode-budget]");
+  assert.equal(await amount.inputValue(), "200.00");
+  await amount.fill("210");
+  await dialog.getByRole("button", { name: "Сохранить ориентир" }).click();
+  await dialog.getByRole("status").filter({ hasText: "Месячный ориентир сохранён" }).waitFor();
+  assert.equal(await amount.inputValue(), "210.00");
+  const budgetSaved = performance.now();
+  firstCatalog.resolve();
+  await dialog.getByRole("button", { name: "Повторить загрузку каталога" }).click();
+  await amount.fill("225");
+  retryCatalog.resolve();
+  await dialog.getByRole("button", { name: "Another provider", exact: true }).waitFor();
+  assert.equal(await amount.inputValue(), "225");
+  assert.equal(cents, 21_000);
+  assert.deepEqual(calls.map(({ operation, view }) => [operation, view]), [
+    ["list", "saved"], ["list", "catalog"], ["set-budget", "saved"], ["list", "catalog"],
+  ]);
+  assert.ok(calls.every(call => call.trace));
+  t.diagnostic(JSON.stringify({ savedVisibleMs: appeared - clicked, budgetSavedWhileCatalogHeldMs: budgetSaved - clicked,
+    attempts: calls.map(({ operation, view, trace, at }) => ({ operation, view, trace, ms: at - clicked })) }));
+  assert.deepEqual(diagnostics, [
+    "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+  ]);
 });

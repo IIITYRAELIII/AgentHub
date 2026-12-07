@@ -165,9 +165,9 @@ export function createDesktopApplicationRouter({
         return handlers.startProviderLogin(params);
       },
       // API keys cross local control only and never enter durable receipts.
-      "opencode-credentials": (params) => {
+      "opencode-credentials": (params, context) => {
         if (!handlers.openCodeCredentials) throw new Error("OpenCode выключен");
-        return handlers.openCodeCredentials(params);
+        return handlers.openCodeCredentials(params, context);
       },
       // GitHub browser OAuth uses authenticated Hub control and no durable receipts.
       "connect-github-account": (params) => {

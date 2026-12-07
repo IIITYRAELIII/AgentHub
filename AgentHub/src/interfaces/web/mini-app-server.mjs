@@ -123,6 +123,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "cancel-run",
   "deferred-input",
   "move-stream",
+  "opencode-credentials",
 ]);
 const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";

@@ -621,6 +621,10 @@ export async function createProviderApplicationComposition({
       commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
       metadata: { provider: "opencode", threadId: run.threadId },
     }, operation) ?? operation(),
+    measureAccount: ({ commandId, section }, stage, operation) => commandTraceService?.measureBestEffort({
+      commandId, stage, transport: "opencode-server",
+      metadata: { provider: "opencode", section },
+    }, operation) ?? operation(),
     warn: message => console.warn(message),
     complete: async (run, { status, answer, responseItemId }) => {
       let checkpoint = openCodeTerminalProgress.get(run);

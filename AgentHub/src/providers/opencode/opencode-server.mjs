@@ -206,16 +206,18 @@ async function readV2ProviderCatalog(connection) {
   return result;
 }
 
-async function readV2Providers(connection) {
+const withoutCatalogTiming = (_stage, operation) => operation();
+
+async function readV2Providers(connection, measure) {
   // The initial integration list can precede the model catalog becoming available.
   // Retry only on cold connection startup. A missing provider stays visible as unavailable.
   const deadline = performance.now() + (connection.providerCatalog ? 0 : 2_500);
   for (;;) {
-    const providers = await readV2ProviderCatalog(connection);
+    const providers = await measure("opencode-catalog-attempt", () => readV2ProviderCatalog(connection));
     const defaultProvider = providers.find(provider => provider.id === "openai" && provider.available);
     const configuredReady = providers.every(provider => !provider.saved || (provider.connected && provider.models.length));
     if ((defaultProvider && configuredReady) || performance.now() >= deadline) return providers;
-    await delay(150, undefined, { signal: connection.lifetime });
+    await measure("opencode-catalog-retry-wait", () => delay(150, undefined, { signal: connection.lifetime }));
   }
 }
 
@@ -264,16 +266,26 @@ export class OpenCodeServer {
       && this.#connection === connection && !connection.lifetime.aborted;
   }
 
-  async readOpenAIBudgetIdentity() {
+  async readSavedAccounts() {
     const records = await this.vault.read();
-    if (Object.hasOwn(records, "openai")) {
-      return records.openai ? { generation: credentialGeneration("openai", records.openai) } : null;
-    }
+    const accounts = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
+      .map(([id, encrypted]) => [id, credentialGeneration(id, encrypted)]));
     // A pre-vault connection can have a budget but its spend has no proven
     // credential generation.
-    if (this.#connection?.configured.has("openai") || this.credential()?.trim()) return { generation: null };
-    const native = await this.#readNativeAuth();
-    return native?.openai?.type === "api" && native.openai.key ? { generation: null } : null;
+    if (!Object.hasOwn(records, "openai")) {
+      if (this.#connection?.configured.has("openai") || this.credential()?.trim()) {
+        accounts.set("openai", null);
+      } else {
+        const native = await this.#readNativeAuth();
+        if (native?.openai?.type === "api" && native.openai.key) accounts.set("openai", null);
+      }
+    }
+    return accounts;
+  }
+
+  async readOpenAIBudgetIdentity() {
+    const accounts = await this.readSavedAccounts();
+    return accounts.has("openai") ? { generation: accounts.get("openai") } : null;
   }
 
   #connect() {
@@ -443,22 +455,24 @@ export class OpenCodeServer {
     }
   }
 
-  async refreshProviders(connection, canReconnect) {
-    if (connection.v2) return this.providers(connection, { refresh: true });
+  async refreshProviders(connection, canReconnect, measure = withoutCatalogTiming) {
+    if (connection.v2) return this.providers(connection, { refresh: true, measure });
     // 1.17.13 also memoizes connected providers per instance. Reopen the
     // private server after a vendor cache change only at an idle boundary.
-    const version = await this.#catalogVersion().catch(() => connection.catalogVersion);
+    const version = await measure("opencode-catalog-version", () => this.#catalogVersion())
+      .catch(() => connection.catalogVersion);
     if (version !== connection.catalogVersion && this.ownsConnection(connection) && canReconnect()) {
-      connection = await this.reconnect(connection);
+      connection = await measure("opencode-catalog-reconnect", () => this.reconnect(connection));
     }
-    return this.providers(connection, { refresh: true });
+    return this.providers(connection, { refresh: true, measure });
   }
 
-  async providers(connection, { refresh = false } = {}) {
+  async providers(connection, { refresh = false, measure = withoutCatalogTiming } = {}) {
     if (!refresh && connection.providerCatalog) return connection.providerCatalog;
-    connection.readingCatalog ??= (connection.v2 ? readV2Providers(connection) : Promise.all([
-      connection.request("/provider"), connection.request("/provider/auth"),
-    ]).then(([catalog, methods]) => {
+    connection.readingCatalog ??= (connection.v2 ? readV2Providers(connection, measure)
+      : measure("opencode-catalog-attempt", () => Promise.all([
+        connection.request("/provider"), connection.request("/provider/auth"),
+      ])).then(([catalog, methods]) => {
       if (!Array.isArray(catalog?.all) || !Array.isArray(catalog.connected)) {
         throw new Error("Некорректный каталог OpenCode");
       }

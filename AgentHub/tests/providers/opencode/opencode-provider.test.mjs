@@ -35,6 +35,53 @@ function providerFor(server, overrides = {}) {
   });
 }
 
+test("saved accounts and budget mutations finish before a held native catalog", async () => {
+  const held = Promise.withResolvers();
+  const readingCatalog = Promise.withResolvers();
+  const connection = { configured: new Set(["openai"]) };
+  let budgetCents = 20_000;
+  const measured = [];
+  const provider = providerFor({
+    connect: async () => connection,
+    ownsConnection: value => value === connection,
+    refreshProviders: async () => {
+      readingCatalog.resolve();
+      return held.promise;
+    },
+    readSavedAccounts: async () => new Map([["openai", "generation"]]),
+    budgets: {
+      withBudgets: async providers => providers.map(account => ({
+        ...account, monthlyBudget: { cents: budgetCents, resetDay: 18 },
+      })),
+      set: async (_id, amount) => { budgetCents = Number(amount) * 100; },
+    },
+    spend: {
+      estimate: async () => ({ usd: 1 }), usage: async () => ({ usd: 1 }), now: Date.now,
+    },
+  }, {
+    measureAccount: async ({ commandId, section }, stage, operation) => {
+      measured.push([commandId, section, stage]);
+      return operation();
+    },
+  });
+  const clientTraceId = "dialog-click";
+  const catalog = provider.credentials({ view: "catalog", clientTraceId });
+  try {
+    await readingCatalog.promise;
+    const saved = await provider.credentials({ view: "saved", clientTraceId });
+    assert.equal(saved.providers[0].monthlyBudget.cents, 20_000);
+    const written = await provider.credentials({
+      operation: "set-budget", view: "saved", provider: "openai", amount: "210", resetDay: 18,
+    });
+    assert.equal(written.providers[0].monthlyBudget.cents, 21_000);
+    assert.ok(measured.some(row => row.join("/") === "dialog-click/saved/opencode-account-spend-cycle"));
+    assert.ok(measured.some(row => row.join("/") === "dialog-click/catalog/opencode-account-connect"));
+  } finally {
+    held.resolve([{ id: "openai", models: [{ id: "model" }] }]);
+  }
+  assert.deepEqual(await catalog, { providers: [{ id: "openai", models: [{ id: "model" }] }] });
+});
+
 test("the current limit returns only a saved account's percentage and reset, without starting OpenCode", async () => {
   const now = Date.parse("2026-12-07T22:00:00Z");
   let generation = "original";

@@ -488,6 +488,8 @@ let changeOpenCodeCredential = null;
 let openCodeProviders = null;
 let openCodeSelectedId = null;
 let openCodeBusy = false;
+let openCodeCatalogStatus = "idle";
+let openCodeBudgetRevision = null;
 const serverConfig = document.querySelector("[data-server-config]");
 
 const dialog = document.querySelector("[data-text-dialog]");
@@ -13265,9 +13267,15 @@ function renderOpenCodeProviderSearch() {
     openCodeResults.replaceChildren();
     return;
   }
-  const matches = (openCodeProviders ?? []).filter(provider => provider.available !== false
+  const matches = (openCodeProviders ?? []).filter(provider => provider.available === true
     && (provider.name.toLowerCase().includes(query) || provider.id.toLowerCase().includes(query)));
-  renderOpenCodeProviderList(openCodeResults, matches, openCodeBusy ? "Загрузка…" : "Провайдеры не найдены", true);
+  if (!matches.length && openCodeCatalogStatus === "error") {
+    openCodeResults.replaceChildren(el("button", { type: "button", class: "chip-button ghost",
+      "data-opencode-catalog-retry": "", text: "Повторить загрузку каталога" }));
+    return;
+  }
+  renderOpenCodeProviderList(openCodeResults, matches,
+    openCodeCatalogStatus === "loading" ? "Загрузка каталога…" : "Провайдеры не найдены", true);
 }
 
 function renderOpenCodeProviderEditor() {
@@ -13276,10 +13284,13 @@ function renderOpenCodeProviderEditor() {
   openCodeBudgetEditor.hidden = !budgetVisible;
   openCodeBudget.disabled = openCodeBudgetSave.disabled = openCodeBusy || Boolean(provider?.monthlyBudgetUnavailable);
   if (openCodeBudgetResetDay) openCodeBudgetResetDay.disabled = openCodeBudget.disabled;
-  if (!openCodeBusy) {
-    const cents = provider?.monthlyBudget?.cents;
+  const cents = provider?.monthlyBudget?.cents;
+  const day = provider?.monthlyBudget?.resetDay ?? 1;
+  const budgetRevision = JSON.stringify([provider?.id, cents, day]);
+  if (!openCodeBusy && budgetRevision !== openCodeBudgetRevision) {
+    openCodeBudgetRevision = budgetRevision;
     openCodeBudget.value = Number.isSafeInteger(cents) ? (cents / 100).toFixed(2) : "";
-    if (openCodeBudgetResetDay) openCodeBudgetResetDay.value = String(provider?.monthlyBudget?.resetDay ?? 1);
+    if (openCodeBudgetResetDay) openCodeBudgetResetDay.value = String(day);
   }
   const spend = provider?.budgetCycle ? provider.budgetCycle.usage : provider?.monthlySpend;
   const estimate = Number.isFinite(spend?.usd) ? openCodeUsd(spend.usd) : null;
@@ -13294,7 +13305,7 @@ function renderOpenCodeProviderEditor() {
   openCodeEditor.hidden = !provider;
   openCodeEditor.dataset.provider = provider?.id ?? "";
   if (!provider) return;
-  const available = provider.available !== false;
+  const available = provider.available === true;
   const saved = openCodeHasSavedKey(provider);
   const label = `${saved ? "Заменить" : "Сохранить"} ключ`;
   openCodeProviderName.textContent = provider.name;
@@ -13320,22 +13331,31 @@ function renderOpenCodeProviderDialog() {
   if (focusWasInEditor && openCodeEditor.hidden) openCodeSearch.focus();
 }
 
-openCodeToggle?.addEventListener("click", () => {
+openCodeToggle?.addEventListener("click", (event) => {
+  const trace = window.AgentHubCommandTrace;
+  const { commandId = trace.newId(), started = trace.now() } = trace.interactionFor(event) ?? {};
   openCodeDialog.showModal();
   renderOpenCodeProviderDialog();
   openCodeSearch.focus();
-  emit("opencode:credentials");
+  emit("opencode:credentials", { dialog: true, clientTraceId: commandId, started }, commandId);
 });
 openCodeDialog?.querySelector("[data-opencode-providers-close]")?.addEventListener("click", () => openCodeDialog.close());
 openCodeDialog?.addEventListener("close", () => {
   openCodeKey.value = "";
   openCodeSearch.value = "";
   openCodeSelectedId = null;
+  openCodeBudgetRevision = null;
   openCodeEditor.hidden = true;
   openCodeBudgetEditor.hidden = true;
 });
 openCodeSearch?.addEventListener("input", renderOpenCodeProviderSearch);
 openCodeDialog?.addEventListener("click", event => {
+  if (event.target.closest("[data-opencode-catalog-retry]")) {
+    const trace = window.AgentHubCommandTrace;
+    const { commandId = trace.newId(), started = trace.now() } = trace.interactionFor(event) ?? {};
+    emit("opencode:models", { dialog: true, clientTraceId: commandId, started }, commandId);
+    return;
+  }
   const choice = event.target.closest("[data-opencode-provider-choice]");
   if (!choice) return;
   openCodeSelectedId = choice.dataset.opencodeProviderChoice;
@@ -13346,7 +13366,7 @@ openCodeDialog?.addEventListener("click", event => {
 openCodeEditor?.addEventListener("submit", event => {
   event.preventDefault();
   const provider = selectedOpenCodeProvider();
-  if (!provider || provider.available === false || openCodeBusy) return;
+  if (!provider || provider.available !== true || openCodeBusy) return;
   const key = openCodeKey.value.trim();
   openCodeKey.value = "";
   if (key) void changeOpenCodeCredential?.({ operation: "save", provider: provider.id, key });
@@ -14713,6 +14733,10 @@ const AgentHub = {
   bindOpenCodeCredentialHandler(handler) {
     changeOpenCodeCredential = handler;
   },
+  setOpenCodeCatalogStatus(status) {
+    openCodeCatalogStatus = status;
+    if (openCodeDialog?.open) renderOpenCodeProviderSearch();
+  },
   setOpenCodeAvailable(available) {
     if (usageSourceField) usageSourceField.hidden = !available;
     if (!available && usageSource?.value === "opencode") {
@@ -14730,8 +14754,10 @@ const AgentHub = {
   setOpenCodeProviders(providers, status, busy = false) {
     if (!openCodeSummary) return;
     openCodeBusy = busy;
-    openCodeSummaryStatus.textContent = status ?? "";
-    openCodeStatus.textContent = status ?? "";
+    if (status !== undefined) {
+      openCodeSummaryStatus.textContent = status;
+      openCodeStatus.textContent = status;
+    }
     if (providers) {
       openCodeProviders = providers;
       if (!selectedOpenCodeProvider()) openCodeSelectedId = null;
