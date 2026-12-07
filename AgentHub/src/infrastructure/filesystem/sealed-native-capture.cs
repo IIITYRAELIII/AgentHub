@@ -22,19 +22,22 @@ public static class AgentHubSealedNativeCapture {
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandle(SafeFileHandle h,out Info i);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int c,IntPtr b,uint n);
   [DllImport("kernel32.dll",SetLastError=true)] private static extern bool SetFileInformationByHandle(SafeFileHandle h,int c,ref uint d,uint n);
+  [DllImport("kernel32.dll",SetLastError=true)] private static extern bool DeviceIoControl(SafeFileHandle h,uint control,IntPtr input,uint inputBytes,byte[] output,uint outputBytes,out uint returned,IntPtr overlapped);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern uint GetFileAttributesW(string path);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder name,uint size,uint flags);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern IntPtr FindFirstFileNameW(string path,uint flags,ref uint size,StringBuilder name);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] private static extern bool FindNextFileNameW(IntPtr search,ref uint size,StringBuilder name);
   [DllImport("kernel32.dll")] private static extern bool FindClose(IntPtr search);
   private const uint Read=0x80000000, Delete=0x10000, Attr=0x80, Reparse=0x400, DirBit=0x10;
+  private const string DependencyJunction="AgentHub/node_modules";
   private static readonly StringComparer Case=StringComparer.OrdinalIgnoreCase;
   private sealed class Dir { public string Path,Relative; public SafeFileHandle Handle; }
   private sealed class Asset { public string Path,Hash; public ulong Volume,Index,Birth,Write,Change; public long Bytes; public bool Shared,EnforceTimes; }
   private static ulong Number(uint hi,uint lo) { return ((ulong)hi<<32)|lo; }
   private static string Long(string p) { return p.StartsWith(@"\\?\",StringComparison.Ordinal)?p:p.StartsWith(@"\\",StringComparison.Ordinal)?@"\\?\UNC\"+p.Substring(2):@"\\?\"+p; }
-  private static Info Information(SafeFileHandle h) {
+  private static Info Information(SafeFileHandle h,bool allowReparse=false) {
     Info i;if(h.IsInvalid||!GetFileInformationByHandle(h,out i))throw new IOException("capture-handle-unavailable:"+Marshal.GetLastWin32Error());
-    if((i.Attributes&Reparse)!=0)throw new IOException("capture-reparse-refused");return i;
+    if(!allowReparse&&(i.Attributes&Reparse)!=0)throw new IOException("capture-reparse-refused");return i;
   }
   private static void Streams(SafeFileHandle h,bool directory) {
     IntPtr b=Marshal.AllocHGlobal(65536);
@@ -62,6 +65,31 @@ public static class AgentHubSealedNativeCapture {
   }
   private static string Hash(Stream stream) {using(SHA256 h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(stream)).Replace("-","").ToLowerInvariant();}
   private static void DisposeEntry(SafeFileHandle h) {uint f=0x13;if(!SetFileInformationByHandle(h,21,ref f,4))throw new IOException("capture-disposition-refused:"+Marshal.GetLastWin32Error());}
+  private static SafeFileHandle OpenDeadDependencyJunction(string name,Dictionary<string,object> proof,bool destructive) {
+    // Open the mount-point entry itself, deny retargeting/rename while held,
+    // and use the same verified handle for disposition.
+    var h=CreateFileW(name,Attr|(destructive?Delete:0),1,IntPtr.Zero,3,0x2200000,IntPtr.Zero);
+    try {
+      Info entry=Information(h,true);
+      if((entry.Attributes&(DirBit|Reparse))!=(DirBit|Reparse)||entry.Links!=1)throw new IOException("capture-dependency-junction-type");
+      Match(entry,Map(proof["identity"]));
+      byte[] raw=new byte[16384];uint returned;
+      const uint GetReparsePoint=0x000900a8, MountPointTag=0xa0000003;
+      if(!DeviceIoControl(h,GetReparsePoint,IntPtr.Zero,0,raw,(uint)raw.Length,out returned,IntPtr.Zero)
+        ||returned<16||BitConverter.ToUInt32(raw,0)!=MountPointTag
+        ||returned!=8+BitConverter.ToUInt16(raw,4))throw new IOException("capture-dependency-mount-point-refused");
+      int offset=16+BitConverter.ToUInt16(raw,8),length=BitConverter.ToUInt16(raw,10);
+      string target=(string)proof["target"];
+      if(length==0||length%2!=0||offset%2!=0||offset+length>returned
+        ||!Case.Equals(Encoding.Unicode.GetString(raw,offset,length),@"\??\"+target))
+        throw new IOException("capture-dependency-junction-target-changed");
+      uint attributes=GetFileAttributesW(Full(target));
+      int error=Marshal.GetLastWin32Error();
+      if(attributes!=uint.MaxValue||(error!=2&&error!=3))throw new IOException("capture-dependency-junction-target-present-or-unknown");
+      Streams(h,true);
+      return h;
+    }catch{h.Dispose();throw;}
+  }
   // NTFS link names are relative to the file's volume. Anchor the pool prefix
   // to the opened data directory so drive aliases do not change classification.
   private sealed class PoolAliases : IDisposable {
@@ -177,6 +205,8 @@ public static class AgentHubSealedNativeCapture {
         using(var reader=new StreamReader(ps,new UTF8Encoding(false,true),true,4096,true))plan=Map(Serializer().DeserializeObject(reader.ReadToEnd()));
         bool disposalPlan=plan.ContainsKey("kind")&&Convert.ToString(plan["kind"])=="explicit-consumable-disposal-plan-v1";
         if(disposal!=disposalPlan)throw new IOException("capture-disposal-authority-mismatch");
+        Dictionary<string,object> junction=plan.ContainsKey("deadDependencyJunction")?Map(plan["deadDependencyJunction"]):null;
+        if(junction!=null&&(!disposal||batchKind==""))throw new IOException("capture-dependency-junction-authority-mismatch");
         if(!Case.Equals(Path.GetFullPath((string)plan["repository"]),Path.GetFullPath(selectedRoot)))throw new IOException("capture-plan-root-mismatch");
         timing.Next("prevalidateMs");
         var rh=Open(root,true,true,false);dirs.Add(new Dir{Path=root,Relative="",Handle=rh});Match(Information(rh),Map(plan["root"]));
@@ -195,10 +225,14 @@ public static class AgentHubSealedNativeCapture {
         }
         foreach(object value in (object[])plan["directories"]){var d=Map(value);string relative=(string)d["path"];if(relative!="")expectedDirs.Add(Relative(relative),Map(d["identity"]));}
         timing.Values["planFiles"]=files.Count;timing.Values["planDirectories"]=expectedDirs.Count+1;
-        int found=0,foundDirs=0;
+        int found=0,foundDirs=0;string junctionName=null;
         for(int n=0;n<dirs.Count;n++)foreach(string child in Directory.EnumerateFileSystemEntries(dirs[n].Path)) {
           string relative=child.Substring(root.Length+1).Replace('\\','/');var attrs=File.GetAttributes(child);
-          if((attrs&FileAttributes.ReparsePoint)!=0)throw new IOException("capture-reparse-refused");
+          if((attrs&FileAttributes.ReparsePoint)!=0){
+            if(junction==null||relative!=DependencyJunction)throw new IOException("capture-reparse-refused");
+            using(OpenDeadDependencyJunction(child,junction,false)){}
+            junctionName=child;continue;
+          }
           if((attrs&FileAttributes.Directory)!=0){
             Dictionary<string,object> id;if(!expectedDirs.TryGetValue(relative,out id))throw new IOException("capture-unexpected-directory");
             var h=Open(child,true,true,false);dirs.Add(new Dir{Path=child,Relative=relative,Handle=h});Match(Information(h),id);foundDirs++;timing.Increment("validatedDirectories");
@@ -207,11 +241,15 @@ public static class AgentHubSealedNativeCapture {
             using(var h=Open(child,false,true,a.Shared))Match(h,a);found++;timing.Increment("validatedFiles");
           }
         }
-        if(!allowPartial&&(found!=files.Count||foundDirs!=expectedDirs.Count))throw new IOException("capture-missing-without-original");
+        if(!allowPartial&&(found!=files.Count||foundDirs!=expectedDirs.Count||(junction!=null&&junctionName==null)))throw new IOException("capture-missing-without-original");
         var ordered=new List<string>(files.Keys);ordered.Sort(Case);
         timing.Next("hashUnlinkMs");
         int removed=0,sharedRemoved=0;long bytes=0,allocation=0;var clock=System.Diagnostics.Stopwatch.StartNew();
         string nextBatch=null;
+        if(junctionName!=null&&batchKind=="ordinary"){
+          using(var h=OpenDeadDependencyJunction(junctionName,junction,true))DisposeEntry(h);
+          removed++;timing.Increment("unlinkedFiles");
+        }
         foreach(string relative in ordered) {
           Asset a=files[relative];string target=root+"\\"+relative.Replace('/','\\');
           if(!File.Exists(target)){if(allowPartial)continue;throw new IOException("capture-file-disappeared");}
@@ -253,17 +291,27 @@ public static class AgentHubSealedNativeCapture {
   }
 
   // Exact selected roots only, no filesystem discovery policy or deletion.
-  public static string Measure(string rootsJson) {
+  public static string Measure(string rootsJson){return Measure(rootsJson,"");}
+  public static string Measure(string rootsJson,string junctionJson) {
     Mode();var roots=(object[])Serializer().DeserializeObject(rootsJson);var unique=new Dictionary<string,long>();var records=new List<object>();long logical=0;int count=0;
+    var junction=String.IsNullOrEmpty(junctionJson)?null:Map(Serializer().DeserializeObject(junctionJson));
+    if(junction!=null&&roots.Length!=1)throw new IOException("capture-measure-junction-root");
     foreach(string selected in roots) {
       string root=Full(selected);var ancestors=Ancestors(root);var dirs=new List<Dir>();long local=0;
+      bool foundJunction=false;
       try{
         dirs.Add(new Dir{Path=root,Relative="",Handle=Open(root,true,false,false)});
         for(int n=0;n<dirs.Count;n++)foreach(string child in Directory.EnumerateFileSystemEntries(dirs[n].Path)){
-          var attrs=File.GetAttributes(child);if((attrs&FileAttributes.ReparsePoint)!=0)throw new IOException("capture-measure-reparse");
+          var attrs=File.GetAttributes(child);
+          if((attrs&FileAttributes.ReparsePoint)!=0){
+            if(junction==null||child.Substring(root.Length+1).Replace('\\','/')!=DependencyJunction)throw new IOException("capture-measure-reparse");
+            using(OpenDeadDependencyJunction(child,junction,false)){}
+            foundJunction=true;continue;
+          }
           if((attrs&FileAttributes.Directory)!=0)dirs.Add(new Dir{Path=child,Handle=Open(child,true,false,false)});
           else using(var h=Open(child,false,false,true)){Info i=Information(h);long size=(long)Number(i.SizeHigh,i.SizeLow);long allocated=Allocated(h);string id=i.Volume+":"+Number(i.IndexHigh,i.IndexLow);if(unique.ContainsKey(id)&&unique[id]!=allocated)throw new IOException("capture-allocation-drift");unique[id]=allocated;logical+=size;local+=size;count++;}
         }
+        if(junction!=null&&!foundJunction)throw new IOException("capture-measure-dependency-junction-missing");
         records.Add(new Dictionary<string,object>{{"root",selected},{"logicalBytes",local}});
       }finally{for(int n=dirs.Count-1;n>=0;n--)dirs[n].Handle.Dispose();foreach(var h in ancestors)h.Dispose();}
     }

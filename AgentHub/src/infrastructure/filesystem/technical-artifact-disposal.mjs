@@ -93,10 +93,15 @@ export class TechnicalArtifactDisposal {
         if (open && (journal.merging || journal.conflict || journal.next !== ids.length || !/^[a-f0-9]{40}$/u.test(journal.head ?? ""))) {
           throw Error("Open Task has unfinished native work");
         }
-        return { sha256: hash(raw), open };
+        const deadDependencyTarget = process.platform === "win32" && candidate.category === "native-merge-copy"
+          && !open && !journal.merging && !journal.conflict && journal.next === 1
+          && /^[a-f0-9]{40}$/u.test(journal.head ?? "") && /^[a-f0-9-]{36}$/u.test(identity.taskId ?? "")
+          ? path.join(this.dataDir, "task-worktrees", identity.taskId, taskRepositoryKey(candidate.repositoryRoot), "AgentHub", "node_modules")
+          : null;
+        return { evidence: { sha256: hash(raw), open }, deadDependencyTarget };
       };
       const initialCapture = await capture();
-      if (initialCapture?.open && !partial) {
+      if (initialCapture?.evidence.open && !partial) {
         if (typeof scope.assertOpenCaptureClean !== "function") throw Error("Open native work reader unavailable");
         await scope.assertOpenCaptureClean();
       }
@@ -121,17 +126,18 @@ export class TechnicalArtifactDisposal {
           readClaimCustodyNamespace: this.readClaimCustodyNamespace, localUserRoot: this.localUserRoot });
         await this.assertSourceUnpinned(target, authority.preparedRuntimeSources);
         await scope.lease.assertOwned();
-        return { ...authority, capture: await capture(), ...(taskDisposition ? { taskDisposition } : {}) };
+        return { ...authority, capture: (await capture())?.evidence ?? null, ...(taskDisposition ? { taskDisposition } : {}) };
       };
-      return action({ target, current, authority: await current(), withSharedGitLease: scope.withSharedGitLease });
+      return action({ target, current, authority: await current(), withSharedGitLease: scope.withSharedGitLease,
+        deadDependencyTarget: initialCapture?.deadDependencyTarget });
     });
   }
 
   async preview({ candidate }) {
     try {
       return await this.#owned(candidate, async owned => {
-        const plan = await inventoryNativeCapture(owned.target, { explicitDisposal: true });
-        const allocation = await this.measure([owned.target]);
+        const plan = await inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget });
+        const allocation = await this.measure([owned.target], plan.deadDependencyJunction);
         const after = await owned.current();
         if (!equal(after, owned.authority)) throw Error("Live dependency graph changed during preview");
         return { status: "eligible", binding: { kind: TECHNICAL_DISPOSAL_KIND, category: candidate.category,
@@ -172,7 +178,7 @@ export class TechnicalArtifactDisposal {
         if (row.metadata.technicalDisposalIntent !== input.binding.inventorySha256) throw Error("Disposal intent changed");
         bytes = await readFile(file); plan = JSON.parse(bytes);
       } else {
-        plan = await inventoryNativeCapture(owned.target, { explicitDisposal: true });
+        plan = await inventoryNativeCapture(owned.target, { explicitDisposal: true, deadDependencyTarget: owned.deadDependencyTarget });
         bytes = Buffer.from(JSON.stringify(plan));
         if (hash(bytes) !== input.binding.inventorySha256 || !equal(plan.root, input.binding.root)) throw Error("Disposal inventory changed");
         const handle = await open(file, "wx").catch(async error => {
@@ -185,6 +191,9 @@ export class TechnicalArtifactDisposal {
       const info = await lstat(file);
       if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || hash(bytes) !== input.binding.inventorySha256
         || !equal(plan.root, input.binding.root) || plan.kind !== "explicit-consumable-disposal-plan-v1") throw Error("Disposal plan unavailable");
+      if (plan.deadDependencyJunction && plan.deadDependencyJunction.target !== owned.deadDependencyTarget) {
+        throw Error("Disposal dependency junction authority changed");
+      }
       return withSealedRuntimeExecutor(async () => {
         let partial = wasIntent, batchKind = "ordinary";
         for (let batch = 0; batch <= plan.files.length + plan.directories.length; batch++) {

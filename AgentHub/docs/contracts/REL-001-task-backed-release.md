@@ -689,6 +689,13 @@ Provision reads and links out of the pool under the existing pool lease alone.
 Publication acquires pool then membership. Ordinary disposal releases
 membership before dispatching a pool batch.
 
+A completed native Task capture may include one obsolete dependency junction
+at `AgentHub/node_modules` to that same closed Task's absent managed dependency
+directory. The explicit inventory binds the entry's own physical identity and
+exact destination. Allocation and each effect use the mount-point handle
+without walking the destination. A live, replaced, foreign or unrecognized
+reparse entry retains the group. Archive-preserving retirement remains strict.
+
 ## Retained Task maintenance after main-to-dev compatibility
 
 Exact abandoned FAILED service archive and completed/superseded generation

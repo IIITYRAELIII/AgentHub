@@ -13,7 +13,7 @@ function run(mode, input) {
     "$net=[System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()",
     "Add-Type -Path $env:AGENT_HUB_CAPTURE_SOURCE -ReferencedAssemblies @((Join-Path $net 'System.Web.Extensions.dll'),(Join-Path $net 'System.dll'))",
     "$b=ConvertFrom-Json $env:AGENT_HUB_CAPTURE_INPUT",
-    mode === "measure" ? "[AgentHubSealedNativeCapture]::Measure([string]$b.roots)"
+    mode === "measure" ? "[AgentHubSealedNativeCapture]::Measure([string]$b.roots,[string]$b.junction)"
       : mode === "alias" ? "[AgentHubSealedNativeCapture]::UnlinkObjectAlias([string]$b.path,[string]$b.identity)"
       : "[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)",
   ].join("\n");
@@ -62,9 +62,10 @@ export async function retireSealedNativeCapture(root, plan, sha256, {
     }
   }));
 }
-export function measureNativeCaptureAllocation(roots) {
+export function measureNativeCaptureAllocation(roots, deadDependencyJunction) {
   if (!Array.isArray(roots) || !roots.length || roots.some(r => !path.isAbsolute(r))) throw new TypeError("Exact selected roots required");
-  return run("measure", { roots: JSON.stringify(roots) });
+  if (deadDependencyJunction && roots.length !== 1) throw new TypeError("Exact dependency junction root required");
+  return run("measure", { roots: JSON.stringify(roots), junction: deadDependencyJunction ? JSON.stringify(deadDependencyJunction) : "" });
 }
 export async function unlinkOwnedNativeObjectAlias(file, identity) {
   if (!path.isAbsolute(file) || !/^[a-f0-9]{64}$/u.test(identity?.sha256)) throw new TypeError("Exact immutable object alias required");
