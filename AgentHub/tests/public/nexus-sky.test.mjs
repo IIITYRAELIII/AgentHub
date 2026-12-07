@@ -17,16 +17,18 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "light");
     for (const [scene, filename] of [["nexus-sky", "interweave"], ["nexus-sky-refraction", "refraction"], ["nexus-sky-field", "field"]]) {
       await background.selectOption(scene, { force: true });
+      await page.waitForFunction(id => document.documentElement.dataset.background === id, scene);
       const image = await page.locator(".chat").first().evaluate(chat => getComputedStyle(chat, "::before").backgroundImage);
-      assert.ok(image.includes(filename + ".png"), image);
-      assert.ok(image.includes("linear-gradient"), image);
+      assert.ok(image.includes("/themes/nexus-sky/" + filename + ".png"), image);
+      assert.equal(image.startsWith("url("), true, image);
     }
     await page.reload();
     assert.equal(await theme.inputValue(), "nexus-sky");
+    await page.waitForFunction(() => document.documentElement.dataset.background === "nexus-sky-field");
     assert.equal(await background.inputValue(), "nexus-sky-field");
     await page.setViewportSize({ width: 390, height: 844 });
     const mobileImage = await page.locator("body").evaluate(body => getComputedStyle(body, "::after").backgroundImage);
-    assert.ok(mobileImage.includes("field.png") && mobileImage.includes("linear-gradient"), mobileImage);
+    assert.ok(mobileImage.startsWith("url(") && mobileImage.includes("/themes/nexus-sky/field.png"), mobileImage);
     await theme.selectOption("nexus", { force: true });
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "dark");
   } finally { await browser.close(); }

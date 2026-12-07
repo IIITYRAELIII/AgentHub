@@ -1,5 +1,3 @@
-/* The ribbons and their motion paths share Nexus geometry. A daylight wash
-   sits above the image so the scene and the glints keep their alignment. */
 html[data-theme="nexus-sky"] {
   color-scheme: light;
   --bg: #dfedfa;
@@ -36,10 +34,10 @@ html[data-theme="nexus-sky"] {
   --dialog-tab-background: rgb(240 249 255 / 82%);
   --dialog-tab-active-background: linear-gradient(130deg, #bce7ff, #d5dff9);
   --dialog-tab-active-shadow: inset 0 0 0 1px #4397bc, 0 2px 8px rgb(43 121 170 / 16%);
-  --sky-wash: linear-gradient(125deg, rgb(226 248 255 / 89%), rgb(195 232 255 / 84%) 54%, rgb(221 229 255 / 85%));
+  --nexus-panel-image: var(--nexus-sky-image, url("./interweave.png"));
   --nexus-ambient: radial-gradient(ellipse at 2% 74%, #b4e8fb, transparent 56%), radial-gradient(ellipse at 95% 16%, #ced8fa, transparent 60%), linear-gradient(140deg, #dfedfa, #d1e5f7);
   --nexus-panel-shadow: inset 0 1px 1px #fff, 0 5px 16px rgb(49 96 138 / 14%);
-  --shell-header-background: var(--sky-wash), var(--nexus-panel-image) center / cover fixed no-repeat;
+  --shell-header-background: var(--nexus-panel-image) center / cover fixed no-repeat;
   --shell-header-border: 1px solid var(--line);
   --shell-header-shadow: 0 3px 14px rgb(47 98 144 / 12%);
   --shell-control-background: #eff8ff;
@@ -51,15 +49,19 @@ html[data-theme="nexus-sky"] {
   --shell-stream-card-background: rgb(242 250 255 / 94%);
 }
 
-html[data-background="nexus-sky-refraction"] { --nexus-panel-image: var(--nexus-refraction-image); }
-html[data-background="nexus-sky-field"] { --nexus-panel-image: var(--nexus-field-image); }
+html[data-background="nexus-sky-refraction"] { --nexus-panel-image: var(--nexus-sky-refraction-image, url("./refraction.png")); }
+html[data-background="nexus-sky-field"] { --nexus-panel-image: var(--nexus-sky-field-image, url("./field.png")); }
 
 html:root[data-theme="nexus-sky"] body::after {
   background-color: var(--bg) !important;
-  background-image: var(--sky-wash), var(--nexus-panel-image) !important;
+  background-image: var(--nexus-panel-image) !important;
 }
 
 html[data-theme="nexus-sky"] {
+  .board-task-status {
+    background: color-mix(in srgb, var(--task-status-color) 12%, #f5faff);
+    color: color-mix(in srgb, var(--task-status-color) 42%, #14283b);
+  }
   .queue-item:has(.queue-action) { background: #dcefff; border-color: var(--accent-line); }
   .queue-actions .queue-action, .activity-read-button { background: #f5fbff; }
   .queue-action:hover:not(:disabled) { background: #c8e9fc; }
@@ -74,7 +76,10 @@ html[data-theme="nexus-sky"] {
 
 html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
   .task-rail, .activity-rail { background: rgb(238 248 255 / 48%); }
-  .task-workspace-name, .activity-rail header, .activity-stream-empty, .workspace-task-empty { text-shadow: none; }
+  .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
+    color: var(--text);
+    text-shadow: 0 0 2px #fff, 0 0 5px #fff;
+  }
   .task-workspace-item[data-selected] {
     background: linear-gradient(110deg, #d7efff, #cee3f8);
     border-color: var(--accent-line);
@@ -95,7 +100,7 @@ html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
   html:root[data-theme="nexus-sky"][data-view="chat"][data-surface="desktop"] {
     .task-rail::before, .activity-rail::before, .chat::before {
       background-color: var(--bg);
-      background-image: var(--sky-wash), var(--nexus-panel-image);
+      background-image: var(--nexus-panel-image);
       background-size: cover;
       background-attachment: fixed;
     }

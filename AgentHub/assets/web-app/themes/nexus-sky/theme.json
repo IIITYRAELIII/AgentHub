@@ -5,8 +5,8 @@
   "order": 1,
   "styles": "theme.css",
   "backgrounds": [
-    { "id": "nexus-sky", "name": "Переплетение" },
-    { "id": "nexus-sky-refraction", "name": "Преломление" },
-    { "id": "nexus-sky-field", "name": "Поле" }
+    { "id": "nexus-sky", "name": "Переплетение", "asset": "interweave.png", "preload": true },
+    { "id": "nexus-sky-refraction", "name": "Преломление", "asset": "refraction.png", "preload": true },
+    { "id": "nexus-sky-field", "name": "Поле", "asset": "field.png", "preload": true }
   ]
 }
