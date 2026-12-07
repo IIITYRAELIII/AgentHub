@@ -111,6 +111,22 @@ test("file references reject ambiguous Git refs but retain explicit file targets
   });
 });
 
+test("file references keep VS Code coordinates and inclusive local ranges", () => {
+  const resolved = interactions.resolveFileReference("vscode://file/D:/work/a%20b%23c.js:5975:7");
+  assert.equal(resolved.localPath, "D:/work/a b#c.js:5975:7");
+  assert.equal(resolved.line, 5975);
+  assert.equal(resolved.column, 7);
+  assert.equal(interactions.vscodeFileHref(resolved.localPath), "vscode://file/D:/work/a%20b%23c.js:5975:7");
+  const range = interactions.resolveFileReference("src/app.mjs:5975-5980", { projectRoot: "D:/work" });
+  assert.equal(range.localPath, "D:/work/src/app.mjs:5975-5980");
+  assert.equal(range.endLine, 5980);
+  assert.equal(interactions.workspaceFilePath(range.localPath), "D:/work/src/app.mjs");
+  assert.equal(interactions.vscodeFileHref(range.localPath), "vscode://file/D:/work/src/app.mjs:5975");
+  assert.equal(interactions.resolveFileReference("src/app.mjs:8-3", { projectRoot: "D:/work" }).line, 0);
+  assert.equal(interactions.resolveFileReference("vscode://settings/editor.fontSize"), null);
+  assert.equal(interactions.resolveFileReference("vscode://file/relative.js:10", { projectRoot: "D:/work" }), null);
+});
+
 test("file resolver keeps absolute Windows paths independent from project roots", () => {
   const resolved = interactions.resolveFileReference(
     "C:\\Users\\example\\AppData\\Local\\AgentHub\\image.png:10:2",

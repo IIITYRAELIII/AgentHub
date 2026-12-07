@@ -121,6 +121,20 @@ test("local file APIs retain authentication and file errors without configured r
     const image = path.join(root, "Vector.SVG");
     await writeFile(image, '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"/>');
     assert.equal((await fetch(direct(image), { headers: webviewHeaders })).status, 403);
+    for (const extension of ["JS", "mjs"]) {
+      const source = path.join(root, `app.${extension}`);
+      const code = "globalThis.previewFixtureRan = true;\n";
+      await writeFile(source, code);
+      const preview = `${direct(`${source}:5975-5980`)}&preview=document`;
+      const response = await fetch(preview, { headers: webviewHeaders });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-disposition"), /^attachment;/u);
+      assert.match(response.headers.get("content-security-policy"), /^sandbox;/u);
+      assert.equal(response.headers.get("content-type"), "application/octet-stream");
+      assert.equal(await response.text(), code);
+      assert.equal((await fetch(preview)).status, 401);
+      assert.equal((await fetch(direct(source), { headers: webviewHeaders })).status, 403);
+    }
     assert.equal((await fetch(`${direct(image)}&preview=image`)).status, 401);
     const deviceImage = await fetch(`${direct(image)}&preview=image`, {
       headers: { Authorization: "device fixture" },
@@ -191,7 +205,13 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     <img src="${remoteOrigin}/unexpected-document-request">
     <script>window.documentPreviewExecuted = true</script><iframe src="${remoteOrigin}/unexpected-document-request"></iframe>
     </body></html>`;
-  const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()]];
+  const sourceLines = Array.from({ length: 6500 }, (_, index) => `const value${index + 1} = ${index + 1};`);
+  sourceLines[5974] = "globalThis.previewFixtureRan = true;";
+  sourceLines[5976] = "";
+  const source = sourceLines.join("\r\n");
+  const script = path.join(workspace, "Исходник #1.js");
+  await writeFile(script, source);
+  const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()], ["module.mjs", "export const module = 1;\n"]];
   await Promise.all(documents.map(([name, body]) => writeFile(path.join(workspace, name), body)));
   const docxId = createAttachmentStorageName("report.docx", "document-preview-fixture");
   await writeFile(path.join(root, docxId), docxFixture());
@@ -206,6 +226,11 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         "[relative-vector](Vector.SVG)",
         "[ordinary-tiff-file](photo.TIFF)",
         ...documents.map(([name]) => `[${name}](${name})`),
+        `[single-source](vscode://file/${encodeURI(script.replaceAll("\\", "/")).replaceAll("#", "%23")}:5975)`,
+        "[range-source](<Исходник #1.js:5975-5980>)",
+        "[column-source](<Исходник #1.js:5975:10>)",
+        "[markdown-source](markup.md:1-3)",
+        "[html-source](page.html:3-4)",
         `[uri-gif](${pathToFileURL(gifFile).href}?download=1#image)`,
         `[remote-photo](${remoteOrigin}/ANIMATION.GIF?download=1#image)`,
         `[remote-html](${remoteOrigin}/looks-like.png)`,
@@ -314,6 +339,43 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(await preview.getByRole("link", { name: "Guide" }).getAttribute("href"), "https://example.org/");
     assert.equal(await preview.locator("pre code").textContent(), "const value = 42;");
     await closeDocument();
+    const highlight = preview.locator("pre > mark");
+    async function openSource(label, expected, shouldScroll = false) {
+      await documentLink(label).click();
+      await highlight.waitFor();
+      assert.equal(await highlight.textContent(), expected);
+      assert.equal(await highlight.evaluate((node) => {
+        const container = node.closest("[data-attachment-viewer-document]");
+        const hit = node.getBoundingClientRect();
+        const view = container.getBoundingClientRect();
+        return hit.top >= view.top && hit.top < view.bottom
+          && getComputedStyle(node).backgroundColor !== "rgba(0, 0, 0, 0)";
+      }), true);
+      if (shouldScroll) assert.ok(await preview.evaluate(node => node.scrollTop > 1000));
+    }
+    await openSource("single-source", sourceLines[5974], true);
+    assert.equal(await page.evaluate(() => window.previewFixtureRan), undefined);
+    await closeDocument();
+    await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
+    const rangeDownload = page.waitForEvent("download");
+    await viewer.getByRole("button", { name: "Скачать", exact: true }).click();
+    const rangeFile = await rangeDownload;
+    assert.equal(rangeFile.suggestedFilename(), path.basename(script));
+    assert.deepEqual(await readFile(await rangeFile.path()), Buffer.from(source));
+    await closeDocument();
+    await openSource("column-source", sourceLines[5974], true);
+    await closeDocument();
+    await openSource("markdown-source", markdown.split("\n").slice(0, 3).join("\n"));
+    assert.equal(await preview.locator("h1").count(), 0);
+    await closeDocument();
+    await openSource("html-source", html.split("\n").slice(2, 4).join("\n"));
+    assert.equal(await preview.locator("img,script,iframe,[onclick]").count(), 0);
+    await closeDocument();
+    await documentLink("module.mjs").click();
+    await preview.getByText("export const module = 1;", { exact: true }).waitFor();
+    assert.equal(await highlight.count(), 0);
+    assert.equal(await preview.evaluate(node => node.scrollTop), 0);
+    await closeDocument();
     await documentLink("page.html").click();
     await preview.getByRole("heading", { name: "HTML title" }).waitFor();
     await preview.getByText("Readable HTML").click();
@@ -363,6 +425,8 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       assert.equal((await copying).status(), 200);
     }
     await page.setViewportSize({ width: 390, height: 844 });
+    await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
+    await closeDocument();
     await documentLink("markup.md").click();
     await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
     assert.equal(await viewer.getByRole("button", { name: "Скачать", exact: true }).isVisible(), true);
@@ -485,6 +549,75 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
     await browser?.close();
     await server.close();
   }
+});
+
+test("VS Code follows a positioned file link through the authenticated preview route", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-source-"));
+  const file = path.join(root, "agent.mjs");
+  const lines = Array.from({ length: 300 }, (_, index) => `export const value${index + 1} = ${index + 1};`);
+  await writeFile(file, lines.join("\n"));
+  const secret = "v".repeat(43);
+  const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret });
+  let browser;
+  try {
+    const { url } = await server.start();
+    const { token, expiresAt } = createLocalWebviewSession(secret);
+    const fixtureOrigin = "https://fixture.vscode-cdn.net";
+    browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.context().grantPermissions(["local-network-access"], { origin: fixtureOrigin });
+    page.setDefaultTimeout(5000);
+    const history = {
+      provider: "codex", threadId: "thread-a", streamId: "stream-a",
+      items: [{ id: "source-turn", completed: true, status: "completed", terminalRevision: 1,
+        messages: [{ role: "agent", phase: "final_answer", itemId: "source-answer",
+          text: `[source-range](vscode://file/${encodeURI(file.replaceAll("\\", "/"))}:270-272)` }] }],
+      start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "source",
+    };
+    const diagnostics = await openFixture(page, { fixtureHistory: history, fixtureOrigin });
+    await page.route(request => request.pathname === "/api/workspace-file", route => route.continue());
+    await page.evaluate((session) => {
+      window.fixtureFetch = window.fetch;
+      const bridge = window.__agentHubVscode;
+      const prior = bridge.postMessage.bind(bridge);
+      bridge.postMessage = (message) => {
+        if (message.type === "agenthub:session") window.dispatchEvent(new MessageEvent("message", {
+          data: { type: "agenthub:session-result", id: message.id, ok: true, result: session },
+        }));
+        else prior(message);
+      };
+      window.acquireVsCodeApi = () => bridge;
+    }, { baseUrl: url, token, expiresAt });
+    await page.addScriptTag({ path: fileURLToPath(new URL("../../VSCodeExtension/vscode-bootstrap.js", import.meta.url)) });
+    assert.equal(await page.evaluate(() => window.__agentHubDirectTransport.available()), true);
+    await page.evaluate(() => {
+      const previewFetch = window.fetch;
+      window.fetch = (input, init) => String(input).startsWith("/api/workspace-file?")
+        ? previewFetch(input, init) : window.fixtureFetch(input, init);
+    });
+    const link = page.getByRole("link", { name: "source-range", exact: true });
+    await link.waitFor();
+    const [response] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === "/api/workspace-file"),
+      link.click(),
+    ]).catch(async error => {
+      const viewer = await page.locator("[data-attachment-viewer]").innerText();
+      throw new Error([...diagnostics, viewer].join("\n"), { cause: error });
+    });
+    assert.equal(response.status(), 200);
+    assert.equal(new URL(response.url()).searchParams.get("path"), file.replaceAll("\\", "/"));
+    assert.equal(response.headers()["access-control-allow-origin"], fixtureOrigin);
+    const highlight = page.locator("[data-attachment-viewer-document] pre > mark");
+    await highlight.waitFor();
+    assert.equal(await highlight.textContent(), lines.slice(269, 272).join("\n"));
+    assert.ok(await highlight.evaluate(node => {
+      const container = node.closest("[data-attachment-viewer-document]");
+      const top = node.getBoundingClientRect().top;
+      const view = container.getBoundingClientRect();
+      return container.scrollTop > 0 && top >= view.top && top < view.bottom;
+    }));
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser?.close(); await server.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {

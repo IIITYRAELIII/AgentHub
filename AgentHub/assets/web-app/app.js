@@ -6984,7 +6984,16 @@ function showAttachmentViewerDocument({ content, generation, index = 0 }) {
   } else {
     attachmentViewerDocument.replaceChildren(content.node);
   }
-  return settleAttachmentViewerLoad({ generation, index, loaded: true });
+  const settled = settleAttachmentViewerLoad({ generation, index, loaded: true });
+  if (settled && !attachmentViewerDocument.hidden) {
+    attachmentViewerDocument.scrollTop = 0;
+    attachmentViewerDocument.scrollLeft = 0;
+    if (content.highlight) {
+      const top = content.highlight.getBoundingClientRect().top - attachmentViewerDocument.getBoundingClientRect().top;
+      attachmentViewerDocument.scrollTop = Math.max(0, top - attachmentViewerDocument.clientHeight / 3);
+    }
+  }
+  return settled;
 }
 
 function failAttachmentViewer({
@@ -7958,7 +7967,7 @@ function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
   if (!resolved?.localPath) return null;
   return {
     candidates: resolved.candidates,
-    href: vscodeMode || surface !== "desktop" ? "#" : `vscode://file/${encodeURI(resolved.localPath)}`,
+    href: vscodeMode || surface !== "desktop" ? "#" : resourceInteractions.vscodeFileHref(resolved.localPath),
     localPath: resolved.localPath,
   };
 }
@@ -9368,12 +9377,13 @@ document.addEventListener("click", (event) => {
       if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
       return;
     }
-    const format = messageBody && localPath && documentPreview.kind({ name: localPath });
+    const location = messageBody && localPath && resourceInteractions.fileReferenceParts(localPath);
+    const format = location && documentPreview.kind({ name: location.file });
     if (format) {
       event.preventDefault();
-      const name = resourceInteractions.workspaceFilePath(localPath).replaceAll("\\", "/").split("/").at(-1);
+      const name = location.file.replaceAll("\\", "/").split("/").at(-1);
       const resource = resourceInteractions.linkResource({ href: link.href, localPath, name });
-      emitAttachmentOpen({ localPath, format, resource, name }, event);
+      emitAttachmentOpen({ localPath: location.file, location, format, resource, name }, event);
       return;
     }
   }

@@ -492,9 +492,11 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   the existing attachment viewer. The current viewer generation and deadline
   own fetch, decode and display. Markdown uses the chat renderer. HTML and
   DOCX enter the page as inert content, PDF uses the browser's PDF viewer
-  with a transient URL, and plain text is rendered as text. Closing restores
-  the chat and its focus. The original-file and download actions still use
-  their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
+  with a transient URL, and plain text, including JavaScript source, stays
+  inert. A local text link ending in `:line`, `:line:column`, or `:line-endLine`
+  opens the source at the addressed line or inclusive range and highlights it.
+  Closing restores the chat and its focus. The original-file and download
+  actions still use their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique

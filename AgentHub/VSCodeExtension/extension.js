@@ -59,8 +59,7 @@ function relativeSegments(value) {
 
 function editorFileTarget(value) {
   const decoded = decodeURIComponent(String(value ?? "").trim());
-  const positioned = decoded.match(/^(?<file>.+):(?<line>[1-9][0-9]*):(?<column>[1-9][0-9]*)$/u)
-    ?? decoded.match(/^(?<file>.+):(?<line>[1-9][0-9]*)$/u);
+  const positioned = /^(?<file>.+?):(?<line>[1-9]\d*)(?::(?<column>[1-9]\d*)|-[1-9]\d*)?$/u.exec(decoded);
   return {
     file: String(positioned?.groups?.file ?? decoded),
     line: Number(positioned?.groups?.line) || 0,

@@ -87,6 +87,12 @@
     const unwrapped = source.startsWith("<") && source.endsWith(">")
       ? source.slice(1, -1).trim()
       : source;
+    const editorPath = /^vscode:\/\/file\/([^?#]+)(?:[?#].*)?$/iu.exec(unwrapped)?.[1];
+    if (editorPath) {
+      const decoded = decodedUrlPart(editorPath);
+      const local = wslMountWindowsPath(decoded) || decoded;
+      return windowsPathAbsolute(local) ? local : "";
+    }
     const uriPath = fileUriPath(unwrapped);
     const localPath = uriPath || unwrapped;
     return wslMountWindowsPath(localPath) || localPath;
@@ -145,9 +151,9 @@
       }
     }
     if (!candidates.length) return null;
-    const location = reference.line
-      ? `:${reference.line}${reference.column ? `:${reference.column}` : ""}`
-      : "";
+    const suffix = reference.endLine ? `-${reference.endLine}`
+      : reference.column ? `:${reference.column}` : "";
+    const location = reference.line ? `:${reference.line}${suffix}` : "";
     return {
       ...reference,
       absolutePath: candidates[0],
@@ -160,8 +166,7 @@
   function fileReferenceParts(raw, rejectExternalUris) {
     const value = normalizeFileReferenceValue(raw);
     if (!value || /^(?:https?|vscode):/iu.test(value)) return null;
-    const positioned = value.match(/^(?<file>.+):(?<line>[1-9][0-9]*):(?<column>[1-9][0-9]*)$/u)
-      ?? value.match(/^(?<file>.+):(?<line>[1-9][0-9]*)$/u);
+    const positioned = /^(?<file>.+?):(?<line>[1-9]\d*)(?::(?<column>[1-9]\d*)|-(?<endLine>[1-9]\d*))?$/u.exec(value);
     const file = String(positioned?.groups?.file ?? value).trim();
     const absolute = windowsPathAbsolute(file);
     const explicitlyRelative = /^\.{1,2}[\\/]/u.test(file);
@@ -172,11 +177,19 @@
     // A filename can look like a scheme when a line or column immediately follows it.
     if (scheme && !absolute && (scheme !== file || !recognizableFile)) return null;
     if (!file || (!absolute && !explicitlyRelative && !positioned && !recognizableFile)) return null;
-    return {
-      file,
-      line: Number(positioned?.groups?.line) || 0,
-      column: Number(positioned?.groups?.column) || 0,
-    };
+    const line = Number(positioned?.groups.line ?? 0);
+    const column = Number(positioned?.groups.column ?? 0);
+    const endLine = Number(positioned?.groups.endLine ?? 0);
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(column)
+      || (endLine && (!Number.isSafeInteger(endLine) || endLine < line))) return { file, line: 0, column: 0 };
+    return endLine ? { file, line, column, endLine } : { file, line, column };
+  }
+
+  function vscodeFileHref(localPath) {
+    const reference = fileReferenceParts(localPath);
+    // VS Code's external file URI accepts a line and optional column.
+    const target = reference?.endLine ? `${reference.file}:${reference.line}` : localPath;
+    return `vscode://file/${encodeURI(target).replaceAll("#", "%23").replaceAll("?", "%3F")}`;
   }
 
   function isImageAttachment(value) {
@@ -348,6 +361,7 @@
     shouldDismissViewer,
     unavailableAttachmentError,
     viewerGallery,
+    vscodeFileHref,
     windowsPathAbsolute,
   };
 })();

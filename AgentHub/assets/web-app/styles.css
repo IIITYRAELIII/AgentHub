@@ -9542,6 +9542,25 @@ button.attachment-preparing-label {
   padding: 0.3rem 0.55rem;
 }
 
+.attachment-viewer-source {
+  margin: 0;
+  min-width: 100%;
+  width: max-content;
+  white-space: pre;
+}
+
+.attachment-viewer-source > :is(span, mark) {
+  display: block;
+  min-height: 1lh;
+  padding-inline: 0.4rem;
+}
+
+.attachment-viewer-source > mark {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+  color: inherit;
+}
+
 .attachment-viewer-document.is-pdf {
   padding: 0;
 }
