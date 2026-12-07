@@ -35,9 +35,13 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-An authenticated Codex Stream starts the Hub-owned headless Chromium through
-`hub_browser_session connect`. Its persistent profile and the shared browser
-belong to the Hub runtime. Status and schema discovery cannot start it.
+An authenticated Codex Stream starts the Hub-owned Chromium through
+`hub_browser_session connect`. An omitted mode starts headless or joins the
+current browser. An explicit headed request shows a window on the Hub machine's
+active Windows desktop. Both modes use the same persistent profile, with one
+Chromium owner at a time. A mode change requires no working tabs or admitted
+commands. The old process exits before the profile can be reopened. Status
+and schema discovery cannot start the browser.
 The user shells carry no Browser view, frame polling or browser-control command.
 An idle grace permits the first tab to open after startup. With no working
 tabs or admitted browser commands the context closes after that grace, once.

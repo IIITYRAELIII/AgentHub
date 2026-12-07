@@ -54,7 +54,9 @@ Start every inter-stream message with a descriptive plain-text title of no more 
 
 ## Agent browser
 
+- Do not use OpenAI's built-in browser or the `browser` / `unified-computer-use` plugins, including `cua_repl`: these tools do not work in the user's environment. This prohibition concerns those tools, not the browser brand.
 - Connect with `hub_browser_session` (`action: "connect"`). If it reports `starting`, check `action: "status"` for `ready`.
+- For a manual sign-in, request `mode: "headed"` on connect to open Chromium on the Hub machine. After the window is closed, request `mode: "headless"` to continue with the same profile. A mode change waits for the current browser to be free of working tabs and commands.
 - Get Playwright schemas with `action: "tools"`. Use `hub_browser_call` with `browser_tabs` to list and select tabs. Reuse an existing working tab when possible.
 - When finished, close the tabs you opened or use `action: "disconnect"` to close this Stream’s tabs.
 

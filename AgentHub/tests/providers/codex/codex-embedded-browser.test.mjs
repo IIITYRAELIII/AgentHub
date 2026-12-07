@@ -78,6 +78,7 @@ async function browserFixture(t) {
     await rm(dataDir, { recursive: true, force: true });
   });
   await owner.manage(alpha, { action: "connect" });
+  await new Promise(setImmediate);
   await waitReady(owner);
   return { owner, context, openPlans, publishPage };
 }
@@ -180,6 +181,69 @@ test("disconnect and idle retirement proceed with an orphan page close still pen
   } finally {
     heldClose.resolve();
   }
+});
+
+test("joining the ready mode renews time for a first tab", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { owner } = await browserFixture(t);
+
+  t.mock.timers.tick(240);
+  assert.equal((await owner.manage(beta, { action: "connect" })).state, "ready");
+  t.mock.timers.tick(20);
+  await new Promise(setImmediate);
+  const first = await call(owner, beta, "browser_tabs", { action: "new" });
+  assert.equal(first.isError, undefined, resultText(first));
+  assert.match(resultText(first), /\(current\) about:blank/u);
+});
+
+test("switches the shared profile only after its current working tabs close", {
+  skip: useBrowser ? false : "set AGENT_HUB_TEST_CHROMIUM_CACHE to an isolated cache with the pinned Chromium",
+  timeout: 65_000,
+}, async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-mode-"));
+  const retained = [];
+  const owner = new CodexEmbeddedBrowser({ dataDir, launch: async (directory, signal, { mode }) => {
+    // The test changes the requested Hub mode against real Chromium. Use an
+    // invisible test child for both launches; the installed Windows case tests
+    // desktop availability separately.
+    const context = await launchEmbeddedChromium(directory, signal, useBrowser);
+    retained.push({ mode, context, browser: context.browser() });
+    return context;
+  } });
+  t.after(async () => {
+    await owner.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  await owner.manage(alpha, { action: "connect" });
+  await waitReady(owner);
+  assert.equal((await owner.manage(beta, { action: "connect" })).mode, "headless");
+  assert.equal((await call(owner, beta, "browser_tabs", { action: "new" })).isError, undefined);
+  const busy = await owner.manage(alpha, { action: "connect", mode: "headed" });
+  assert.equal(busy.busy, true);
+  assert.equal(busy.mode, "headless");
+  assert.equal(busy.requestedMode, "headed");
+  assert.equal(retained.length, 1);
+  assert.equal(retained[0].context.pages().length, 1);
+
+  await owner.manage(beta, { action: "disconnect" });
+  const changing = await owner.manage(alpha, { action: "connect", mode: "headed" });
+  assert.equal(changing.state, "starting");
+  assert.equal(changing.mode, "headed");
+  assert.equal((await owner.manage(beta, { action: "connect", mode: "headless" })).busy, true);
+  await waitReady(owner);
+  assert.equal(retained[0].browser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "connect" })).mode, "headed");
+  const firstTab = await call(owner, alpha, "browser_tabs", { action: "list" });
+  assert.match(resultText(firstTab), /\(current\) about:blank/u);
+  await retained[1].context.close();
+
+  const restarted = await owner.manage(alpha, { action: "connect", mode: "headless" });
+  assert.equal(restarted.state, "starting");
+  await waitReady(owner);
+  assert.equal(retained[1].browser.isConnected(), false);
+  assert.equal((await owner.manage(beta, { action: "status" })).mode, "headless");
+  assert.deepEqual(retained.map(child => child.mode), ["headless", "headed", "headless"]);
 });
 
 test("the agent browser protects other Streams, retires empty Chromium and retains the profile", {
