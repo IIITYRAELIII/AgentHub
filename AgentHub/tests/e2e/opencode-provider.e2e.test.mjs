@@ -1577,6 +1577,7 @@ for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executa
 
 async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
+  const { openCodeV2Route, readOpenCodeV2Turn } = await import("../../src/providers/opencode/opencode-v2-session.mjs");
   const { CodexEmbeddedBrowser } = await import("../../src/providers/codex/codex-embedded-browser.mjs");
   const { launchEmbeddedChromium } = await import("../../src/infrastructure/process/embedded-chromium.mjs");
   const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
@@ -1607,6 +1608,8 @@ async function nativeHubToolFixture(toolExecutable, t) {
     name => catalog.createStream({ workspaceId: workspace.id, name })));
   const task = await tasks.create({ text: "Synthetic native Task", bucket: "workspace", workspaceId: workspace.id });
   const observed = [];
+  const missingTaskId = "00000000-0000-0000-0000-000000000000";
+  const failedCalls = new Map();
   const completed = new Map();
   let requests = 0;
   let providerServer, origin;
@@ -1657,7 +1660,7 @@ async function nativeHubToolFixture(toolExecutable, t) {
       toolResponse(res, requests, "hub_tasks_list", {});
     } else if (step === 2) {
       assert.ok(JSON.stringify(result()).includes(task.id));
-      toolResponse(res, requests, "hub_task_get", { task_id: "00000000-0000-0000-0000-000000000000" });
+      toolResponse(res, requests, "hub_task_get", { task_id: missingTaskId });
     } else if (step === 3) {
       assert.match(JSON.stringify(result()), /task not found|\u0417\u0430\u0434\u0430\u0447\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430/u);
       toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
@@ -1733,11 +1736,16 @@ async function nativeHubToolFixture(toolExecutable, t) {
         }), null, "the native user item cannot stand in for the invoking assistant item");
         observed.push([run.streamId, tool]);
         const context_token = hub.contextToken({ provider: "opencode", streamId: run.streamId, threadId: run.threadId });
-        return mcp.callBoundTool(tool, { ...args, context_token }, callID);
+        const result = await mcp.callBoundTool(tool, { ...args, context_token }, callID);
+        if (tool === "hub_task_get" && args.task_id === missingTaskId) assert.equal(result.isError, true);
+        return result;
       },
     });
     const invokeNative = providerServer.callHubTool;
     providerServer.callHubTool = async input => {
+      if (input.tool === "hub_task_get" && input.arguments.task_id === missingTaskId) {
+        failedCalls.set(input.sessionID, input);
+      }
       if (input.tool !== "hub_task_update") return invokeNative(input);
       assert.equal(await invokeNative({ ...input, callID: "different-native-call" }), null);
       assert.equal(await invokeNative({
@@ -1762,6 +1770,18 @@ async function nativeHubToolFixture(toolExecutable, t) {
       await adapter.launchTurn(run, "Read context and the exact synthetic task");
       await waitFor(() => completed.has(run.id), "native tool terminal");
       assert.equal(completed.get(run.id).answer, "Native tools completed");
+      const { sessionID, messageID, callID } = failedCalls.get(native.threadId);
+      const connection = await providerServer.connect();
+      let errorPart;
+      if (connection.v2) {
+        const view = await readOpenCodeV2Turn(connection.request, openCodeV2Route(sessionID), projectRoot, run.turnId);
+        errorPart = view.steps.find(item => item.id === messageID).content.find(part => part.id === callID);
+      } else {
+        const route = "/session/" + encodeURIComponent(sessionID) + "/message/" + encodeURIComponent(messageID);
+        const message = await connection.request(route, { directory: projectRoot });
+        errorPart = message.parts.find(part => part.callID === callID);
+      }
+      assert.equal(errorPart.state.status, "error");
       assert.equal(await providerServer.callHubTool({
         tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null, "terminal turns retire their read authority");

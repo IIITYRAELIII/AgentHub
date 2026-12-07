@@ -1,18 +1,10 @@
+import { readFile } from "node:fs/promises";
 import { z } from "zod";
 
-export async function listNativeHubTools({ endpoint, capability }) {
-  const response = await fetch(endpoint, {
-    headers: { authorization: `Bearer ${capability}` },
-    signal: AbortSignal.timeout(10_000),
-    redirect: "error",
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error("Cannot load the Agent Hub tool catalog");
-  }
+export async function listNativeHubTools({ catalogPath }) {
   // The provider records raw model arguments before parsing. Resolve defaults
   // in Hub so the arguments checked against that record stay identical.
-  const catalog = JSON.parse(await response.text(), function (key, value) {
+  const catalog = JSON.parse(await readFile(catalogPath, "utf8"), function (key, value) {
     return key === "default" && typeof this.type === "string" ? undefined : value;
   });
   return catalog.map(({ name, description, inputSchema }) => ({
@@ -30,11 +22,15 @@ export async function invokeNativeHubTool({ endpoint, capability }, payload, sig
   });
   if (!response.ok) {
     await response.body?.cancel();
-    return [{ type: "text", text: response.status === 403
+    throw new Error(response.status === 403
       ? "Agent Hub could not confirm this tool call in the active turn."
-      : "Agent Hub rejected the tool request." }];
+      : "Agent Hub rejected the tool request.");
   }
   const result = await response.json();
+  if (result.isError) {
+    throw new Error(result.content.filter(part => part.type === "text").map(part => part.text).join("\n")
+      || "Agent Hub reported a tool error.");
+  }
   return result.content.map(part => {
     if (part.type === "text") return { type: "text", text: part.text };
     if (part.type === "image") return { type: "file", mime: part.mimeType, uri: `data:${part.mimeType};base64,${part.data}` };

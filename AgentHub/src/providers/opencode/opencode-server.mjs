@@ -351,7 +351,9 @@ export class OpenCodeServer {
       env.XDG_CONFIG_HOME = path.join(this.profileDirectory, "hub-tool-config", version);
       await prepareOpenCodeHubPluginConfig(env.XDG_CONFIG_HOME);
     }
-    const hubTools = this.callHubTool && await startOpenCodeHubToolBridge(this.listHubTools(), this.callHubTool);
+    const hubTools = this.callHubTool && await startOpenCodeHubToolBridge(
+      this.listHubTools(), this.callHubTool, path.join(this.profileDirectory, "hub-tool-catalog.json"),
+    );
     if (this.#closing) {
       hubTools?.close();
       throw new Error("OpenCode is shutting down");

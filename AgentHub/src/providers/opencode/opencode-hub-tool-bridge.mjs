@@ -33,8 +33,9 @@ async function decode(request) {
   return JSON.parse(Buffer.concat(bytes).toString("utf8"));
 }
 
-export async function startOpenCodeHubToolBridge(definitions, invoke) {
+export async function startOpenCodeHubToolBridge(definitions, invoke, catalogPath) {
   const catalog = definitions.map(nativeToolDefinition);
+  await atomicAccountFile(catalogPath, JSON.stringify(catalog));
   const toolByName = new Map(catalog.map(tool => [tool.name, tool]));
   const capability = randomBytes(32).toString("base64url");
   const authorization = Buffer.from(`Bearer ${capability}`);
@@ -44,7 +45,6 @@ export async function startOpenCodeHubToolBridge(definitions, invoke) {
       if (provided.length !== authorization.length || !timingSafeEqual(authorization, provided)) {
         return send(response, 403, {});
       }
-      if (request.method === "GET" && request.url === "/tools") return send(response, 200, catalog);
       if (request.method !== "POST" || request.url !== "/tools") return send(response, 404, {});
       const payload = await decode(request);
       const definition = toolByName.get(payload?.tool);
@@ -67,7 +67,7 @@ export async function startOpenCodeHubToolBridge(definitions, invoke) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {
-    options: { endpoint: `http://127.0.0.1:${server.address().port}/tools`, capability },
+    options: { endpoint: `http://127.0.0.1:${server.address().port}/tools`, capability, catalogPath },
     names: [...toolByName.keys()],
     close() {
       server.close();
