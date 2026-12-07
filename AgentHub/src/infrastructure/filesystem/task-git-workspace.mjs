@@ -1665,7 +1665,8 @@ export class TaskGitWorkspaceService {
     owner.disposal = new TechnicalArtifactDisposal({ dataDir: this.dataDir,
       taskBoard: { list: () => taskBoard.retentionTasks() }, store: owner.store, isStopping,
       recordTiming: this.recordTiming, readClaimCustodyNamespace: id => this.readClaimCustodyNamespace(id),
-      assertSourceUnpinned: root => assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration }),
+      assertSourceUnpinned: (root, preparedRuntimeSources) =>
+        assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration, preparedRuntimeSources }),
       withOwnedGroup: (candidate, target, action) => {
         const consume = taskLease => this.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot, repositoryRoot: target }, scope =>
           withRuntimeInstallationLease(runtimeRoot, installation => action({

@@ -670,6 +670,12 @@ physical-ID/net accounting remain mandatory. No new archive of disposable bodies
 is required; no background discovery, ordinary Task completion bypass, generic
 user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
 applicability keeps a group; other positive groups remain independent.
+An explicit live set may bind exact prepared source manifests to independently
+retained public runtime bodies under RST-001. Their recovered roots and object
+stores are checked with the same reachability rules as ordinary runtime sources.
+For managed dev and Task linked worktrees, an absent external repository and absent
+named registration are recorded separately from reachable object storage.
+Restoring either changes the dependency proof before the next batch.
 
 ## Retained Task maintenance after main-to-dev compatibility
 
