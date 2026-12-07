@@ -181,14 +181,42 @@ test("reopening a retained terminal retires only the Codex echo proven by the ro
   assert.equal(readCount, 1);
   await retained.reopen();
   observed = (await readRollout()).userMessages[turn.id];
+  const ledger = new DatabaseSync(retained.options.messageCommandDatabaseFile);
+  const changeLedgerState = (state) => ledger.prepare(
+    "UPDATE message_commands SET state = ? WHERE client_user_message_id = ?",
+  ).run(state, clientUserMessageId);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    changeLedgerState("pending");
+    const writesBefore = retained.store.mutationDiagnostics().completed;
+    const concurrent = await Promise.all([readExact(), readExact()]);
+    assert.ok(concurrent.every(value => historyUsers(value).length === 3));
+    assert.equal(historyUsers(await readExact()).length, 3);
+    assert.equal(readCount, 2);
+    assert.equal(retained.store.mutationDiagnostics().completed - writesBefore, 1);
+    changeLedgerState("completed");
+    t.mock.timers.tick(60_001);
+  } finally {
+    ledger.close();
+  }
+  const locker = new DatabaseSync(retained.options.databaseFile);
+  try {
+    locker.exec("BEGIN IMMEDIATE");
+    assert.equal(historyUsers(await readExact()).length, 3);
+    assert.equal(readCount, 3);
+  } finally {
+    locker.exec("ROLLBACK");
+    locker.close();
+  }
   const repaired = historyUsers(await readExact());
+  t.mock.timers.reset();
   assert.equal(repaired.length, 2);
   assert.deepEqual(repaired.map(message => message.sourceOccurrenceId), [
     matched.sourceOccurrenceId, independent.sourceOccurrenceId,
   ]);
   assert.equal(repaired[0].clientUserMessageId, clientUserMessageId);
   assert.equal(repaired[0].itemId, clientUserMessageId);
-  assert.equal(readCount, 2);
+  assert.equal(readCount, 4);
   const startup = new DatabaseSync(retained.options.terminalDatabaseFile);
   try {
     startup.prepare("UPDATE provider_turn_terminals SET committed_at = ? WHERE turn_id = ?")
@@ -199,7 +227,7 @@ test("reopening a retained terminal retires only the Codex echo proven by the ro
   await retained.reopen();
   const after = await retained.store.readHistoryPage([task]);
   assert.deepEqual(historyUsers(after.items[0].turn), repaired);
-  assert.equal(readCount, 2);
+  assert.equal(readCount, 4);
   const runtime = new DatabaseSync(retained.options.terminalDatabaseFile, { readOnly: true });
   try {
     const original = JSON.parse(runtime.prepare(

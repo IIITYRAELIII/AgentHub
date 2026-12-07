@@ -68,6 +68,9 @@ The exact terminal ledger command and the rollout's matching source occurrence
 must agree in both the retained page and the original terminal. Keep the
 original terminal intact. Test replay and reload with a second identical input
 that reuses the native item ID.
+If the optional retained repair hits a busy writer, return the persisted turn
+and allow another attempt after unlock. Repeated reads must share one in-flight
+repair and pause retries when the terminal-ledger check rejects the proof.
 
 ### R21. A rotated Stream still targets its old Thread
 Resolve the logical Stream to its current Thread at the routing owner. Rebind

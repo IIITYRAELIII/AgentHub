@@ -5,7 +5,7 @@ import { mkdir, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
+import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 
 import { normalizedNativeTraceOrder, preserveRunActivityNativeOrder, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
@@ -1544,7 +1544,7 @@ export class LocalTaskSyncStore {
   #terminalDatabaseFile;
   #messageCommandDatabaseFile;
   #readCodexRolloutUsers;
-  #rolloutProofLookups = new Map();
+  #retainedRolloutRepairs = new Map();
   #rolloutRetryAfter = new Map();
   #database = null;
   #orderBackfill = null;
@@ -3256,54 +3256,57 @@ export class LocalTaskSyncStore {
       && (this.#rolloutRetryAfter.get(this.#retainedRolloutKey(item)) ?? 0) <= Date.now();
   }
 
-  #loadRetainedRolloutProof(item, timing) {
-    const { provider, threadId, turn } = item;
-    const key = this.#retainedRolloutKey(item);
-    const inFlight = this.#rolloutProofLookups.get(key);
-    if (inFlight) return inFlight;
-    const read = () => this.#readCodexRolloutUsers({
-      provider, threadId, turnId: turn.id, startedAt: turn.startedAt,
-    });
-    const lookup = Promise.resolve().then(() => timing
-      ? timing.measure("history-terminal-user-rollout", read) : read())
-      .then(users => Array.isArray(users) && terminalRolloutUserBindings(
-        turn.messages.filter(message => message.role === "user"), users,
-      ).size ? users : null)
-      .catch(() => null)
-      .then(users => {
-        this.#rolloutProofLookups.delete(key);
-        if (!users) {
-          if (this.#rolloutRetryAfter.size >= RETAINED_ROLLOUT_RETRY_LIMIT) {
-            this.#rolloutRetryAfter.delete(this.#rolloutRetryAfter.keys().next().value);
-          }
-          this.#rolloutRetryAfter.set(key, Date.now() + RETAINED_ROLLOUT_RETRY_MS);
-        }
-        return users;
-      });
-    this.#rolloutProofLookups.set(key, lookup);
-    return lookup;
+  #deferRetainedRolloutRetry(key) {
+    if (this.#rolloutRetryAfter.size >= RETAINED_ROLLOUT_RETRY_LIMIT) {
+      this.#rolloutRetryAfter.delete(this.#rolloutRetryAfter.keys().next().value);
+    }
+    this.#rolloutRetryAfter.set(key, Date.now() + RETAINED_ROLLOUT_RETRY_MS);
   }
 
-  #repairHistoryIdentities(candidates, timing) {
+  #repairHistoryIdentities(candidates, timing, { retryContention = true } = {}) {
     const repair = () => this.#mutations.run(() => this.#transaction(() => (
       this.#recoverTerminalCommandIdentities(candidates, timing)
     ), timing), {
       timeoutMs: this.#mutationTimeoutMs,
+      retryContention,
       requestId: "task-sync:page-terminal-recovery",
       onTiming: timing?.sqliteMutation?.("history-terminal-identity-repair-sqlite"),
     });
     return timing ? timing.measure("history-terminal-identity-repair", repair) : repair();
   }
 
+  #repairRetainedRolloutUsers(item, timing) {
+    if (!this.#needsRetainedRolloutProof(item)) return false;
+    const key = this.#retainedRolloutKey(item);
+    const inFlight = this.#retainedRolloutRepairs.get(key);
+    if (inFlight) return inFlight;
+    const { provider, threadId, turn } = item;
+    const { id: turnId, startedAt, completedAtRevision = 0 } = turn;
+    const read = () => this.#readCodexRolloutUsers({ provider, threadId, turnId, startedAt });
+    const operation = Promise.resolve().then(async () => {
+      const users = await (timing ? timing.measure("history-terminal-user-rollout", read) : read());
+      const retainedUsers = turn.messages.filter(message => message.role === "user");
+      if (Array.isArray(users) && terminalRolloutUserBindings(retainedUsers, users).size) {
+        const repaired = await this.#repairHistoryIdentities([{
+          provider, threadId, turnId, rolloutUsers: users, rolloutRevision: completedAtRevision,
+        }], timing, { retryContention: false });
+        if (repaired) return true;
+      }
+      this.#deferRetainedRolloutRetry(key);
+      return false;
+    }).catch(error => {
+      // The completed turn is already readable. A busy writer must not hide
+      // it or suppress another attempt after the lock is released.
+      if (!sqliteContention(error)) this.#deferRetainedRolloutRetry(key);
+      return false;
+    }).finally(() => this.#retainedRolloutRepairs.delete(key));
+    this.#retainedRolloutRepairs.set(key, operation);
+    return operation;
+  }
+
   async repairRetainedHistoryTurn(identity, turn) {
-    const item = { ...identity, turn };
-    if (!this.#needsRetainedRolloutProof(item)) return turn;
-    const rolloutUsers = await this.#loadRetainedRolloutProof(item, identity.timing);
-    if (!rolloutUsers) return turn;
-    await this.#repairHistoryIdentities([{
-      ...identity, rolloutUsers, rolloutRevision: turn.completedAtRevision ?? 0,
-    }], identity.timing);
-    return this.historyTurn(identity);
+    const repaired = await this.#repairRetainedRolloutUsers({ ...identity, turn }, identity.timing);
+    return repaired ? this.historyTurn(identity) : turn;
   }
 
   async readHistoryPage(references, { deferRecovery = false, reportRecovery = false, ...options } = {}) {
@@ -3325,21 +3328,13 @@ export class LocalTaskSyncStore {
     const page = readPage();
     const rolloutCandidates = page.items.filter(item => this.#needsRetainedRolloutProof(item))
       .slice(0, RETAINED_ROLLOUT_LOOKUPS_PER_PAGE);
-    const candidates = page.items.filter(item => needsIdentityRecovery(item)
-      && !rolloutCandidates.includes(item))
+    const candidates = page.items.filter(needsIdentityRecovery)
       .map(({ provider, threadId, turn }) => ({ provider, threadId, turnId: turn.id }));
+    if (!candidates.length && !rolloutCandidates.length) return page;
+    if (candidates.length) await this.#repairHistoryIdentities(candidates, timing);
     for (const item of rolloutCandidates) {
-      const { provider, threadId, turn } = item;
-      const rolloutUsers = await this.#loadRetainedRolloutProof(item, timing);
-      if (rolloutUsers || needsIdentityRecovery(item)) {
-        candidates.push({
-          provider, threadId, turnId: turn.id, rolloutUsers,
-          rolloutRevision: turn.completedAtRevision ?? 0,
-        });
-      }
+      await this.#repairRetainedRolloutUsers(item, timing);
     }
-    if (!candidates.length) return page;
-    await this.#repairHistoryIdentities(candidates, timing);
     // SQLite counts writes on this connection even outside #transaction.
     // data_version covers commits by other connections while recovery waits.
     if (this.#database === database) {
