@@ -1,0 +1,109 @@
+html[data-theme="nexus-sky"] {
+  color-scheme: light;
+  --bg: #dfedfa;
+  --space-base: var(--bg);
+  --surface-1: rgb(246 252 255 / 94%);
+  --surface-2: #edf6fd;
+  --surface-3: #f7fbff;
+  --sunken: rgb(71 123 161 / 10%);
+  --line: rgb(53 111 154 / 30%);
+  --line-strong: #608cac;
+  --text: #152f48;
+  --text-soft: #26445c;
+  --text-muted: #405f77;
+  --text-faint: #49677d;
+  --accent: #006385;
+  --accent-line: #2586a8;
+  --accent-soft: rgb(59 157 208 / 14%);
+  --accent-glow: 0 0 14px rgb(46 163 212 / 24%);
+  --selection: rgb(60 161 217 / 28%);
+  --ok: #226e53;
+  --pending: #86541c;
+  --provider-tone-lightness: 0.44;
+  --comparison-local: #285d83;
+  --comparison-deviation: #825221;
+  --comparison-cost: #775081;
+  --card-bg: linear-gradient(125deg, rgb(251 254 255 / 98%), rgb(235 245 255 / 97%));
+  --card-bg-open: linear-gradient(125deg, #fff, #e4f3ff);
+  --card-shadow: inset 0 1px 0 #fff, 0 6px 20px rgb(45 86 130 / 13%);
+  --plate-bg: #ebf4fc;
+  --plate-shadow: inset 0 1px 0 rgb(255 255 255 / 74%);
+  --turn-shadow: 0 6px 16px rgb(38 84 128 / 13%);
+  --dialog-canvas: rgb(228 242 252 / 54%);
+  --dialog-bubble-user: linear-gradient(115deg, #d0ecff, #dfe4fa);
+  --dialog-tab-background: rgb(240 249 255 / 82%);
+  --dialog-tab-active-background: linear-gradient(130deg, #bce7ff, #d5dff9);
+  --dialog-tab-active-shadow: inset 0 0 0 1px #4397bc, 0 2px 8px rgb(43 121 170 / 16%);
+  --nexus-panel-image: var(--nexus-sky-image, url("./interweave.png"));
+  --nexus-ambient: radial-gradient(ellipse at 2% 74%, #b4e8fb, transparent 56%), radial-gradient(ellipse at 95% 16%, #ced8fa, transparent 60%), linear-gradient(140deg, #dfedfa, #d1e5f7);
+  --nexus-panel-shadow: inset 0 1px 1px #fff, 0 5px 16px rgb(49 96 138 / 14%);
+  --shell-header-background: var(--nexus-panel-image) center / cover fixed no-repeat;
+  --shell-header-border: 1px solid var(--line);
+  --shell-header-shadow: 0 3px 14px rgb(47 98 144 / 12%);
+  --shell-control-background: #eff8ff;
+  --shell-view-switch-background: rgb(240 248 255 / 86%);
+  --shell-tab-active-color: #124568;
+  --shell-panel-border: 1px solid #7baeca;
+  --shell-stream-tabs-background: rgb(235 246 255 / 93%);
+  --shell-stream-tab-active-background: #cbe8fb;
+  --shell-stream-card-background: rgb(242 250 255 / 94%);
+}
+
+html[data-background="nexus-sky-refraction"] { --nexus-panel-image: var(--nexus-sky-refraction-image, url("./refraction.png")); }
+html[data-background="nexus-sky-field"] { --nexus-panel-image: var(--nexus-sky-field-image, url("./field.png")); }
+
+html:root[data-theme="nexus-sky"] body::after {
+  background-color: var(--bg) !important;
+  background-image: var(--nexus-panel-image) !important;
+}
+
+html[data-theme="nexus-sky"] {
+  .board-task-status {
+    background: color-mix(in srgb, var(--task-status-color) 12%, #f5faff);
+    color: color-mix(in srgb, var(--task-status-color) 42%, #14283b);
+  }
+  .queue-item:has(.queue-action) { background: #dcefff; border-color: var(--accent-line); }
+  .queue-actions .queue-action, .activity-read-button { background: #f5fbff; }
+  .queue-action:hover:not(:disabled) { background: #c8e9fc; }
+  .activity-read-pair, .activity-read-button { border-color: var(--line-strong); }
+  .activity-stream-item:is([data-running], [data-current]) {
+    --shell-stream-tab-background: #e6f4ff;
+    --shell-stream-tab-active-background: #cde8fa;
+  }
+  .activity-run-frame { stroke: #2386a9; }
+  .activity-stream-item[data-running] { --stream-run-color: #0084a8; }
+}
+
+html:root[data-theme="nexus-sky"][data-view="chat"][data-surface] {
+  .activity-rail-head { background: var(--dialog-chrome); }
+  .task-rail, .activity-rail { background: rgb(238 248 255 / 48%); }
+  .task-workspace-name, .activity-rail header, .activity-section-head, .activity-stream-empty, .workspace-task-empty {
+    color: var(--text);
+    text-shadow: 0 0 2px #fff, 0 0 5px #fff;
+  }
+  .task-workspace-item[data-selected] {
+    background: linear-gradient(110deg, #d7efff, #cee3f8);
+    border-color: var(--accent-line);
+    box-shadow: var(--plate-shadow);
+  }
+  .msg-user-bubble { border-color: #91b4d4; }
+  .msg-agent .msg-author { color: color-mix(in srgb, var(--dialog-agent-color, var(--accent)), var(--text) 55%); }
+  .composer {
+    background: linear-gradient(120deg, #f3fcff, #e7f2ff 60%, #e8ecfc);
+    border-color: #7aaac6;
+    box-shadow: var(--card-shadow);
+  }
+  .composer:focus-within { border-color: var(--accent-line); box-shadow: var(--accent-glow); }
+  .composer-input > textarea::placeholder, .composer-main > .icon-button { color: var(--text-muted); }
+}
+
+@media (min-width: 860px) {
+  html:root[data-theme="nexus-sky"][data-view="chat"][data-surface="desktop"] {
+    .task-rail::before, .activity-rail::before, .chat::before {
+      background-color: var(--bg);
+      background-image: var(--nexus-panel-image);
+      background-size: cover;
+      background-attachment: fixed;
+    }
+  }
+}

@@ -38,6 +38,36 @@
 html[data-view="chat"][data-surface][data-theme] {
 --task-rail-width: clamp(230px, 16vw, 280px);
 --activity-rail-width: clamp(300px, 19vw, 340px);
+--dialog-tabs-block-padding: var(--dialog-stream-tabs-inset-top, 3px);
+--dialog-header-height: calc(var(--dialog-stream-tabs-height) + 2 * var(--dialog-tabs-block-padding));
+
+&:not([data-surface="mobile"]) :is(.task-rail > .task-rail-head, .activity-rail-head) {
+  align-content: center;
+  background: var(--dialog-header-fill, var(--dialog-chrome));
+  border-bottom: 1px solid var(--dialog-hairline);
+  flex-shrink: 0;
+  height: var(--dialog-header-height);
+  padding-block: 0;
+}
+
+&:not([data-surface="mobile"]) .task-rail > .task-rail-head {
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+}
+
+&:not([data-surface="mobile"]) .activity-rail[data-activity-headings-stacked] .activity-rail-head {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  row-gap: 0;
+}
+
+&:not([data-surface="mobile"]) .activity-rail[data-activity-headings-stacked] .activity-rail-toggle {
+  min-height: 0;
+  padding-block: 0;
+}
+
+&:not([data-surface="mobile"]) .task-rail > .task-search {
+  margin-block-start: 6px;
+}
 
 .chat,
 .stream-chat-columns,
@@ -51,17 +81,17 @@ html[data-view="chat"][data-surface][data-theme] {
 /* Полоса потоков. */
 .stream-tabs {
   align-items: stretch;
-  background: var(--dialog-chrome) !important;
+  background: var(--dialog-header-fill, var(--dialog-chrome)) !important;
   border: 0 !important;
   border-bottom: 1px solid var(--dialog-hairline) !important;
   border-radius: 0 !important;
   display: flex;
-  flex: 0 0 calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px));
+  flex: 0 0 var(--dialog-header-height);
   gap: 0 !important;
-  height: calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px));
-  min-height: calc(var(--dialog-stream-tabs-height) + var(--dialog-stream-tabs-inset-top, 0px)) !important;
+  height: var(--dialog-header-height);
+  min-height: var(--dialog-header-height) !important;
   overflow: visible;
-  padding: var(--dialog-stream-tabs-inset-top, 0px) var(--dialog-stream-tabs-inset-inline, 0px) 0 !important;
+  padding: var(--dialog-tabs-block-padding) var(--dialog-stream-tabs-inset-inline, 0px) !important;
   position: relative;
   scrollbar-width: none;
   z-index: 50;
@@ -151,6 +181,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs-track {
+  align-self: center;
   align-items: stretch;
   display: flex;
   flex: 1 1 auto;

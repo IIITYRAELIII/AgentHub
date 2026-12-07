@@ -1,5 +1,5 @@
 /* Nexus: cyan, cobalt and violet light over a quiet navy interface. */
-html[data-theme="nexus"] {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) {
   color-scheme: dark;
   --bg: #070b18;
   --surface-1: rgba(8, 22, 45, 0.78);
@@ -83,26 +83,26 @@ html[data-theme="nexus"] {
   --shell-workspace-padding-bottom: 1rem;
 }
 
-html[data-theme="nexus"] body::before { content: none; }
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) body::before { content: none; }
 
-html[data-theme="nexus"] .queue-item:has(.queue-action) {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .queue-item:has(.queue-action) {
   background: linear-gradient(105deg, #022559, #02285c 55%, #002c80);
   border-color: #15c8ef;
 }
-html[data-theme="nexus"] .queue-actions .queue-action {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .queue-actions .queue-action {
   background: #021936;
   border-color: #12a9dd;
 }
-html[data-theme="nexus"] .queue-action:hover:not(:disabled) {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .queue-action:hover:not(:disabled) {
   background: #0a3157;
 }
-html[data-theme="nexus"] .activity-read-pair,
-html[data-theme="nexus"] .activity-read-button { border-color: #1c5395; }
-html[data-theme="nexus"] .activity-read-button { background: #031024; }
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-read-pair,
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-read-button { border-color: #1c5395; }
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-read-button { background: #031024; }
 
 /* The SVG owns the rim while a card is running or selected. Keep its
    backing opaque even when the selected stream moves to recent activity. */
-html[data-theme="nexus"] .activity-stream-item:is([data-running], [data-current]) {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-stream-item:is([data-running], [data-current]) {
   --accent-line: transparent;
   --shell-stream-card-border: 1px solid transparent;
   --shell-stream-tab-background: #051935;
@@ -111,30 +111,30 @@ html[data-theme="nexus"] .activity-stream-item:is([data-running], [data-current]
   --shell-stream-card-shadow: none;
   background: var(--shell-stream-tab-background);
 }
-html[data-theme="nexus"] .activity-stream-item[data-current] {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-stream-item[data-current] {
   background: var(--shell-stream-tab-active-background);
 }
-html[data-theme="nexus"][data-view="chat"] .activity-stream-item:is([data-running], [data-current]),
-html[data-theme="nexus"][data-view="chat"] .activity-stream-item:is([data-running], [data-current]) > .stream-tab-card {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"] .activity-stream-item:is([data-running], [data-current]),
+html:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"] .activity-stream-item:is([data-running], [data-current]) > .stream-tab-card {
   border-color: transparent;
 }
-html[data-theme="nexus"] .activity-stream-item:is([data-running], [data-current]) > .stream-tab-card {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-stream-item:is([data-running], [data-current]) > .stream-tab-card {
   background: transparent;
   box-shadow: none;
 }
-html[data-theme="nexus"] .activity-run-frame {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-run-frame {
   stroke: #15c8f5;
 }
-html[data-theme="nexus"] .activity-stream-item[data-running] {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-stream-item[data-running] {
   --stream-run-color: #19e1fb;
 }
-html[data-theme="nexus"] .activity-stream-item[data-running] .stream-run-track {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .activity-stream-item[data-running] .stream-run-track {
   stroke: var(--stream-run-color);
 }
 
 /* Small glints travel on traced edges, clipped to those same narrow paths.
    The scene shares the original image's viewport cover projection. */
-html[data-theme="nexus"] .nexus-contour-light {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .nexus-contour-light {
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -142,12 +142,12 @@ html[data-theme="nexus"] .nexus-contour-light {
   pointer-events: none;
   z-index: -1;
 }
-html[data-theme="nexus"] body > .nexus-contour-light {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) body > .nexus-contour-light {
   position: fixed;
   z-index: 1;
 }
-html[data-theme="nexus"] .app-header > .nexus-contour-light { z-index: 0; }
-html[data-theme="nexus"] .nexus-contour-scene {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .app-header > .nexus-contour-light { z-index: 0; }
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .nexus-contour-scene {
   position: absolute;
   left: var(--nexus-scene-x);
   top: var(--nexus-scene-y);
@@ -158,12 +158,12 @@ html[data-theme="nexus"] .nexus-contour-scene {
   mask-size: 100% 100%;
   mask-repeat: no-repeat;
 }
-html[data-theme="nexus"] .nexus-ribbon-track {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .nexus-ribbon-track {
   position: absolute;
   mask-size: 100% 100%;
   mask-repeat: no-repeat;
 }
-html[data-theme="nexus"] .nexus-edge-glint {
+html:is([data-theme="nexus"], [data-theme="nexus-sky"]) .nexus-edge-glint {
   position: absolute;
   left: 0;
   top: 0;
@@ -173,7 +173,7 @@ html[data-theme="nexus"] .nexus-edge-glint {
   will-change: transform, opacity;
 }
 
-html:root[data-theme="nexus"] body::after {
+html:root:is([data-theme="nexus"], [data-theme="nexus-sky"]) body::after {
   background-color: #070b18 !important;
   background-image: var(--nexus-panel-image) !important;
   background-position: center;
@@ -197,7 +197,7 @@ html[data-background="nexus-field"] {
 }
 
 /* Component finishes live in the theme; the shared dialog keeps its layout. */
-html:root[data-theme="nexus"][data-view="chat"][data-surface] {
+html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface] {
   .task-rail,
   .activity-rail {
     /* Clear glass below the controls lets the scene's light cross the panel. */
@@ -292,11 +292,11 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
 }
 
 @media (min-width: 860px) {
-  html:root[data-theme="nexus"][data-view="chat"][data-surface="desktop"] body::after {
+  html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface="desktop"] body::after {
     background-image: var(--nexus-ambient) !important;
   }
 
-  html:root[data-theme="nexus"][data-view="chat"][data-surface="desktop"] {
+  html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface="desktop"] {
     --task-rail-width: clamp(240px, 17.6vw, 320px);
     --activity-rail-width: clamp(280px, 17.5vw, 320px);
     --dialog-column-width: clamp(36rem, 54vw, 48rem);
@@ -355,7 +355,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
 }
 
 @media (min-width: 860px) {
-  html:root[data-theme="nexus"][data-view="chat"][data-surface="desktop"] body::before {
+  html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface="desktop"] body::before {
     content: "";
     background-image: radial-gradient(circle at 14% 30%, #8beaff 0 0.7px, transparent 1.5px), radial-gradient(circle at 68% 73%, #8a9cff 0 0.6px, transparent 1.4px), radial-gradient(circle at 41% 58%, #ba96ff 0 0.7px, transparent 1.6px);
     background-size: 193px 251px, 307px 197px, 379px 313px;
@@ -366,7 +366,7 @@ html:root[data-theme="nexus"][data-view="chat"][data-surface] {
 }
 
 @media (max-width: 859px) {
-  html:root[data-theme="nexus"][data-view="chat"][data-surface] {
+  html:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-view="chat"][data-surface] {
     .msg-agent:not(.msg-live),
     .chat-scroll > :where(.live-turn-layout) > .msg-live { padding: 14px 16px; }
     .composer { padding: 12px; }

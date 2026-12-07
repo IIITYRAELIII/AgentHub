@@ -86,7 +86,7 @@ function fitContour(card) {
   if (!compositor) return;
   // The CSS ring follows the card border box. A separate painted tile or a
   // bevel still needs the exact SVG path above.
-  const fitted = document.documentElement.dataset.theme === "nexus"
+  const fitted = ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
     && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
   if (fitted) {
     const side = Math.max(frame.width, frame.height);

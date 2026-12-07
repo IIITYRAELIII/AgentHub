@@ -3625,6 +3625,7 @@ html[data-surface="mobile"]
   letter-spacing: var(--label-spacing);
   min-height: 2rem;
   padding: 0.35rem 0.5rem;
+  text-align: start;
   text-transform: uppercase;
   width: 100%;
 }

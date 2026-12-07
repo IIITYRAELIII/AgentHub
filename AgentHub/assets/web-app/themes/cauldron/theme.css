@@ -46,6 +46,7 @@ html[data-theme="cauldron"] {
   --star-opacity: 0;
   --dialog-canvas: #090c0e;
   --dialog-chrome: #101416;
+  --dialog-header-fill: var(--cauldron-header-metal);
   --dialog-raised: #101416;
   --dialog-stream-tabs-inset-top: 10px;
   --dialog-stream-tabs-inset-inline: 12px;
@@ -72,6 +73,7 @@ html[data-theme="cauldron"] {
   --shell-chat-border: 1px solid transparent;
   --shell-chat-border-image: none;
   --shell-chat-panel-border-width: 1px;
+  --shell-stream-tabs-margin-top: calc(var(--shell-panel-border-width) - var(--shell-chat-panel-border-width));
   --shell-workspace-gap: 7px;
   --shell-workspace-padding-bottom: 8px;
   --cauldron-header-metal: repeating-linear-gradient(0deg, rgb(222 227 213 / 2%) 0 1px, transparent 1px 3px), linear-gradient(110deg, rgb(31 39 37 / 96%), rgb(12 18 20 / 94%) 65%, rgb(28 34 32 / 96%));
@@ -252,8 +254,6 @@ html[data-theme="cauldron"] .stream-tabs::after {
   border: 8px solid transparent;
   border-bottom: 0;
   border-image: var(--shell-stream-tabs-border-image);
-  background: var(--cauldron-header-metal);
-  background-clip: padding-box;
   pointer-events: none;
   z-index: -1;
 }

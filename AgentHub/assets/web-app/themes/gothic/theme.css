@@ -957,7 +957,9 @@ html[data-theme="gothic"] body::before {
     box-sizing: border-box;
     isolation: isolate;
     overflow: visible;
-    padding: 14px !important;
+    /* The blade across the top extends below the frame's side edges. */
+    --gothic-frame-top-clearance: 11px;
+    padding: calc(14px + var(--gothic-frame-top-clearance)) 14px 14px !important;
   }
 
   html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"]) body > .workspace::before {
@@ -1017,6 +1019,8 @@ html[data-theme="gothic"] body::before {
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) {
     --gothic-rail-content-inset: 1rem;
+    --dialog-stream-tabs-inset-top: 10px;
+    --dialog-stream-tabs-inset-inline: 10px;
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head,
@@ -1026,12 +1030,16 @@ html[data-theme="gothic"] body::before {
     padding-right: var(--gothic-rail-content-inset) !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-head,
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .activity-rail-head {
+  html[data-theme="gothic"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-head {
     padding-top: var(--gothic-rail-content-inset) !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-title {
+  html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"])
+    :is(.task-rail-head, .activity-rail-head) {
+    padding-right: 1.75rem !important;
+  }
+
+  html[data-theme="gothic"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-title {
     margin-left: 0.75rem !important;
   }
 
@@ -1115,13 +1123,6 @@ html[data-theme="gothic"] body::before {
     border-image: none !important;
     padding: var(--gothic-rail-content-inset) !important;
     padding-bottom: 4px !important;
-  }
-
-  html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"]) .stream-tabs {
-    flex-basis: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    height: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    min-height: calc(var(--dialog-stream-tabs-height) + 6px) !important;
-    padding: 6px 10px 0 !important;
   }
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) .composer {
@@ -1450,7 +1451,7 @@ html[data-theme="gothic"] body::before {
     content: "";
     pointer-events: none;
     position: absolute;
-    top: 0;
+    top: calc(0px - var(--gothic-frame-top-clearance, 0px));
     width: 11px;
     z-index: 22;
   }
@@ -1469,7 +1470,7 @@ html[data-theme="gothic"] body::before {
     content: "";
     pointer-events: none;
     position: absolute;
-    top: -26px;
+    top: calc(-26px - var(--gothic-frame-top-clearance, 0px));
     width: 148px;
     z-index: 23;
   }
@@ -1589,10 +1590,6 @@ html[data-theme="gothic"] body::before {
       var(--gothic-workspace-card-texture-preview) !important;
   }
 
-  html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"])
-    .task-rail-title {
-    transform: translateX(0.5rem) !important;
-  }
 }
 
 /* Mobile keeps the compact product layout and approved Gothic materials
@@ -1929,7 +1926,6 @@ html[data-theme="gothic"][data-surface="mobile"] .stream-tab[aria-pressed="true"
     min-width: 1.25rem !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tabs-track,
   html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tab-group,
   html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tab-divider {
     height: 100% !important;

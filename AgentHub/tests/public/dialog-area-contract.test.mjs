@@ -9,6 +9,126 @@ const assets = new URL("../../assets/web-app/", import.meta.url);
 const require = createRequire(import.meta.url);
 const { loadThemeRegistry, renderThemeHtml } = require("../../theme-registry.cjs");
 
+test("chat headers have equal heights and center stream tabs in every theme", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1920, height: 1000 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => {
+      localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
+      localStorage.setItem("agent-hub:side-panel-widths:v1", JSON.stringify({ activity: 580 }));
+    });
+    const themeRegistry = loadThemeRegistry(fileURLToPath(assets));
+    await openFixture(page, { themeRegistry });
+    const themeSelect = page.locator("[data-theme-select]");
+    await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
+    for (const { id } of themeRegistry.themes) {
+      await themeSelect.selectOption(id, { force: true });
+      await page.reload();
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, id);
+      await page.locator(".stream-tabs .stream-tab[data-current]").waitFor({ state: "visible" });
+      await page.locator("[data-activity-task-toggle]").waitFor({ state: "visible" });
+      const { headers, searchGap, controlsReachable, above, below } = await page.evaluate(() => {
+        const strip = document.querySelector(".stream-tabs");
+        const bounds = strip.getBoundingClientRect();
+        const card = strip.querySelector(".stream-tab[data-current]").getBoundingClientRect();
+        const style = getComputedStyle(strip);
+        const workspace = document.querySelector(".task-rail > .task-rail-head");
+        const search = document.querySelector(".task-rail > .task-search");
+        const headers = [strip, workspace, document.querySelector(".activity-rail-head")].map(node => {
+          const { top, height } = node.getBoundingClientRect();
+          const { backgroundColor, backgroundImage } = getComputedStyle(node);
+          return { top, height, backgroundColor, backgroundImage };
+        });
+        return {
+          headers,
+          searchGap: search.getBoundingClientRect().top - workspace.getBoundingClientRect().bottom,
+          controlsReachable: [...workspace.querySelectorAll("button"), search.querySelector("input")].every(control => {
+            const rect = control.getBoundingClientRect();
+            return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }),
+          above: card.top - bounds.top - parseFloat(style.borderTopWidth),
+          below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
+        };
+      });
+      assert.deepEqual(headers[1], headers[0], id + " Workspaces header");
+      assert.deepEqual(headers[2], headers[0], id + " activity header");
+      assert.equal(searchGap, 6, id + " Workspace search gap");
+      assert.ok(controlsReachable, id + " Workspace buttons and search must receive clicks");
+      assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
+      const tasks = page.locator("[data-activity-task-toggle]");
+      const streams = page.locator("[data-activity-rail-toggle]");
+      for (const [toggle, visibleColumns] of [[tasks, 1], [streams, 0], [tasks, 1], [streams, 2]]) {
+        await toggle.click();
+        await page.locator(`html[data-activity-column-count="${visibleColumns}"]`).waitFor();
+        // The rail chooses its rows after measuring the new column width.
+        await page.waitForFunction(({ height, visibleColumns }) => {
+          const right = document.querySelector(".activity-rail-head");
+          const bounds = right.getBoundingClientRect();
+          const buttons = [...right.querySelectorAll("button")];
+          const [first, second] = buttons.map(button => button.getBoundingClientRect());
+          const stacked = right.parentElement.hasAttribute("data-activity-headings-stacked");
+          const labelStarts = buttons.map(button => {
+            const range = document.createRange();
+            range.selectNodeContents(button.querySelector("span"));
+            return range.getBoundingClientRect().left;
+          });
+          return (visibleColumns !== 0 || stacked) && (!stacked || first.bottom <= second.top)
+            && (!stacked || Math.abs(labelStarts[0] - labelStarts[1]) <= 1)
+            && [right, document.querySelector(".stream-tabs"), document.querySelector(".task-rail-head")]
+              .every(node => node.getBoundingClientRect().height === height)
+            && buttons.every(button => {
+              const rect = button.getBoundingClientRect();
+              return rect.top >= bounds.top && rect.bottom <= bounds.bottom
+                && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+            });
+        }, { height: headers[0].height, visibleColumns });
+      }
+    }
+  } finally { await browser.close(); }
+});
+
+test("Gothic centers stream tabs when the activity headings stack", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1040, height: 900 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => {
+      localStorage.setItem("agent-hub:activity-tasks-always-separate-column:v1", "true");
+    });
+    const themeRegistry = loadThemeRegistry(fileURLToPath(assets));
+    const diagnostics = await openFixture(page, { themeRegistry });
+    await page.locator("[data-theme-select]").selectOption("gothic", { force: true });
+    await page.reload();
+    for (const width of [1040, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.locator('html[data-theme="gothic"] .activity-rail[data-activity-headings-stacked]')
+        .waitFor({ state: "visible" });
+      const { above, below } = await page.locator(".stream-tabs .stream-tab[data-current]").evaluate(tab => {
+        const strip = tab.closest(".stream-tabs");
+        const bounds = strip.getBoundingClientRect();
+        const card = tab.getBoundingClientRect();
+        const style = getComputedStyle(strip);
+        return {
+          above: card.top - bounds.top - parseFloat(style.borderTopWidth),
+          below: bounds.bottom - card.bottom - parseFloat(style.borderBottomWidth),
+        };
+      });
+      assert.ok(above >= 9 && Math.abs(above - below) <= 1, `${width}px: ${above}px above, ${below}px below`);
+      // The top and bottom blade joints extend equally beyond the outer frame.
+      const jointOverhangs = await page.evaluate(() => {
+        const frame = document.querySelector("body > .workspace").getBoundingClientRect();
+        return [[".task-rail", "::before"], [".activity-rail", "::after"]].map(([selector, pseudo]) => {
+          const rail = document.querySelector(selector);
+          const bounds = rail.getBoundingClientRect();
+          const joint = getComputedStyle(rail, pseudo);
+          return [frame.top - bounds.top - parseFloat(joint.top), bounds.bottom - frame.bottom - parseFloat(joint.bottom)];
+        });
+      });
+      for (const [top, bottom] of jointOverhangs) assert.ok(top > 0 && Math.abs(top - bottom) <= 1);
+    }
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 test("packaged dialog stylesheet follows every shipped theme stylesheet", async () => {
   const registry = loadThemeRegistry(fileURLToPath(assets));
   const html = renderThemeHtml(await readFile(new URL("index.html", assets), "utf8"), registry);

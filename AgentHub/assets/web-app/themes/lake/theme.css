@@ -276,7 +276,7 @@ html[data-theme="lake"] .journal details[data-work-log-turn-details][open] {
     border-radius: 22px 8px 22px 8px;
   }
 
-  html[data-theme="lake"]:not([data-surface="mobile"]) .task-rail-head {
+  html[data-theme="lake"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-head {
     min-height: 2.35rem;
     padding: 0;
     position: absolute;
@@ -285,7 +285,7 @@ html[data-theme="lake"] .journal details[data-work-log-turn-details][open] {
     z-index: 31;
   }
 
-  html[data-theme="lake"]:not([data-surface="mobile"]) .task-rail-title {
+  html[data-theme="lake"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-title {
     display: none;
   }
 
@@ -293,7 +293,7 @@ html[data-theme="lake"] .journal details[data-work-log-turn-details][open] {
     background: rgb(1 15 10 / 36%);
     border-color: rgb(145 226 175 / 16%);
     border-radius: 14px 5px 14px 5px;
-    margin: 0.9rem 3.95rem 0.72rem 1rem;
+    margin: 0.9rem 1rem 0.72rem;
     min-height: 2.35rem;
     padding-inline: 0.72rem;
     position: relative;

@@ -114,6 +114,7 @@ html[data-theme="bespin"] {
   --shell-panel-border: 1px solid rgb(146 101 70 / 48%);
   --shell-panel-radius: var(--bespin-panel-radius);
   --shell-chat-border: 0;
+  --shell-stream-tabs-margin-top: 1px;
   --shell-chat-gap: var(--bespin-panel-gap);
   --shell-chat-radius: 0;
   --shell-workspace-gap: var(--bespin-panel-gap);

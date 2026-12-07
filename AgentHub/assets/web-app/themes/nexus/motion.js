@@ -149,11 +149,12 @@
   // the compositor. No per-frame JS, canvas or history observer is needed.
   function update() {
     frame = 0;
-    const enabled = root.dataset.theme === "nexus" && !document.hidden
+    const enabled = ["nexus", "nexus-sky"].includes(root.dataset.theme) && !document.hidden
       && window.AgentHubBackgroundMotionPreference.enabled(root, reducedMotion);
     const panelScene = desktop.matches && root.dataset.view === "chat"
       && root.dataset.surface === "desktop";
-    const scene = Object.hasOwn(contours, root.dataset.background) ? root.dataset.background : "nexus";
+    const background = root.dataset.background?.replace(/^nexus-sky/u, "nexus");
+    const scene = Object.hasOwn(contours, background) ? background : "nexus";
     const scale = Math.max(innerWidth / 1672, innerHeight / 941);
     const targets = enabled
       ? [...document.querySelectorAll(panelScene
