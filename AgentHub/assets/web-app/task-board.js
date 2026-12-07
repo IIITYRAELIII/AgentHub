@@ -1066,6 +1066,8 @@
   const taskCardTitleSizer = createAutoGrowTextarea({ textarea: taskCardTitle });
   const taskCardDescriptionSizer = createAutoGrowTextarea({ textarea: taskCardDescription });
   const taskCardContent = document.querySelector(".task-card-content");
+  const taskPreviewDescription = document.querySelector("[data-task-preview-description]");
+  const taskCardDescriptionToggle = document.querySelector("[data-task-card-description-toggle]");
   const taskCardSaveButton = taskCardEditor?.querySelector("button[type='submit']");
   const taskCardAttachments = document.querySelector("[data-task-card-attachments]");
   const taskCardAttachmentAdd = document.querySelector("[data-task-card-attachment-add]");
@@ -1202,6 +1204,17 @@
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
+  function sizeExpandedTaskDescription(contentHeight) {
+    if (!taskPreviewDescription || !taskCardModal.classList.contains("is-description-expanded")
+      || taskCardModal.classList.contains("is-editing")) return;
+    const block = taskPreviewDescription.parentElement;
+    const top = block.getBoundingClientRect().top - taskCardContent.getBoundingClientRect().top;
+    const controlsHeight = block.offsetHeight - taskPreviewDescription.offsetHeight;
+    const bottomPadding = numericCssValue(window.getComputedStyle(taskCardContent).paddingBottom);
+    const available = Math.floor(contentHeight - top - controlsHeight - bottomPadding);
+    taskPreviewDescription.style.setProperty("--task-card-description-room", `max(2.5rem, ${available}px)`);
+  }
+
   function resizeTaskCardEditor() {
     taskCardEditorSizingFrame = null;
     if (!taskCardModal?.open || !taskCardContent) return;
@@ -1210,7 +1223,12 @@
     taskCardModal.removeAttribute("data-width-expanded");
     taskCardTitleSizer.resize();
     taskCardDescriptionSizer.resize();
-    if (taskCardIsDocked()) return;
+    const editing = taskCardModal.classList.contains("is-editing");
+    const header = taskCardModal.querySelector(":scope > header");
+    if (taskCardIsDocked()) {
+      sizeExpandedTaskDescription(taskCardModal.clientHeight - (header?.offsetHeight ?? 0));
+      return;
+    }
 
     const rootFontSize = numericCssValue(window.getComputedStyle(document.documentElement).fontSize) || 16;
     const viewportWidth = Math.max(1, document.documentElement.clientWidth || window.innerWidth);
@@ -1228,7 +1246,6 @@
       TASK_CARD_MODAL_MAX_HEIGHT_REM * rootFontSize,
       viewportHeight - TASK_CARD_MODAL_VIEWPORT_GAP_PX,
     ));
-    const header = taskCardModal.querySelector(":scope > header");
     const footer = taskCardModal.querySelector(":scope > footer");
     const modalStyle = window.getComputedStyle(taskCardModal);
     const modalBorders = numericCssValue(modalStyle.borderTopWidth)
@@ -1237,12 +1254,11 @@
       taskCardModal.style.setProperty("inline-size", `${width}px`);
       taskCardTitleSizer.resize();
       taskCardDescriptionSizer.resize();
-      return (header?.offsetHeight ?? 0)
-        + taskCardContent.scrollHeight
-        + (footer?.offsetHeight ?? 0)
-        + modalBorders;
+      const headerHeight = (header?.offsetHeight ?? 0) + modalBorders;
+      sizeExpandedTaskDescription(maxHeight - headerHeight);
+      return headerHeight + taskCardContent.scrollHeight + (footer?.offsetHeight ?? 0);
     };
-    const desiredWidth = fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight });
+    const desiredWidth = editing ? fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight }) : baseWidth;
     const desiredHeight = fitTaskCardHeight({
       contentHeight: measureHeight(desiredWidth),
       maxHeight,
@@ -1270,6 +1286,10 @@
 
   let taskCardBackdrop = null;
   let dockedScrollTop = 0;
+  function taskCardScrollRegion() {
+    return taskCardModal?.classList.contains("is-editing") ? taskCardContent : taskCardModal;
+  }
+
   function syncTaskCardBackdrop() {
     taskCardBackdrop?.remove();
     taskCardBackdrop = null;
@@ -1298,7 +1318,7 @@
     taskCardBackdrop.setAttribute("aria-hidden", "true");
     taskCardBackdrop.setAttribute("open", "");
     board.append(taskCardBackdrop);
-    taskCardBackdrop.querySelector(".task-card-content").scrollTop = dockedScrollTop;
+    taskCardBackdrop.scrollTop = dockedScrollTop;
   }
 
   function syncTaskCardPlacement() {
@@ -1966,6 +1986,14 @@
     if (taskCardOriginalText) taskCardOriginalText.hidden = !nextExpanded;
   }
 
+  function setTaskCardDescriptionExpanded(expanded) {
+    if (!taskCardDescriptionToggle) return;
+    taskCardModal.classList.toggle("is-description-expanded", expanded);
+    taskCardDescriptionToggle.setAttribute("aria-expanded", String(expanded));
+    taskCardDescriptionToggle.textContent = expanded ? "Свернуть" : "Раскрыть";
+    if (!expanded) taskPreviewDescription.style.removeProperty("--task-card-description-room");
+  }
+
   function renderTaskCardSaving(taskId) {
     const saving = state.savingTaskId === taskId;
     const task = state.tasks.find(item => item.id === taskId);
@@ -2071,13 +2099,13 @@
     taskCardSource.textContent = task.source === "telegram" ? "Telegram" : "Hub";
     const previewNumber = document.querySelector("[data-task-preview-number]");
     const previewTitle = document.querySelector("[data-task-preview-title]");
-    const previewDescription = document.querySelector("[data-task-preview-description]");
     if (previewNumber) previewNumber.textContent = task.taskNumber || "";
     if (previewTitle) previewTitle.textContent = task.title || task.text;
-    if (previewDescription) {
-      previewDescription.textContent = task.presentationDeferred
+    if (taskPreviewDescription) {
+      const description = task.presentationDeferred
         ? task.descriptionPreview || "Загружаю описание…"
         : task.description || "Описание пока не добавлено.";
+      if (taskPreviewDescription.textContent !== description) taskPreviewDescription.textContent = description;
     }
     taskCardStatus.closest(".task-card-status-field").hidden = task.bucket === "backlog";
     syncTaskStatusControl(taskCardStatus, task, state.statusLanguage, {
@@ -2269,10 +2297,14 @@
     pendingTaskDetails.clear();
     openTaskDetails.clear();
     modal = state.taskOpenMode === "modal" || (modal && state.taskOpenMode === "both");
-    if (modal && taskCardIsDocked()) dockedScrollTop = taskCardContent?.scrollTop ?? 0;
+    if (modal && taskCardIsDocked()) dockedScrollTop = taskCardScrollRegion()?.scrollTop ?? 0;
     state.taskCardModalRequested = modal;
     diffGeneration += 1;
     if (taskCardDiff) { taskCardDiff.hidden = true; taskCardDiff.replaceChildren(); }
+    if (state.openTaskId !== task.id) {
+      setTaskCardDescriptionExpanded(false);
+      if (taskPreviewDescription) taskPreviewDescription.scrollTop = 0;
+    }
     state.openTaskId = task.id;
     state.editingTaskId = null;
     state.editDirty = false;
@@ -2281,7 +2313,8 @@
     renderOpenTaskCard();
     syncTaskCardPlacement();
     traceFirstTaskCardFrame(task);
-    if (taskCardContent) taskCardContent.scrollTop = 0;
+    const scrollRegion = taskCardScrollRegion();
+    if (scrollRegion) scrollRegion.scrollTop = 0;
     scheduleTaskCardEditorSizing();
     requestOpenTaskDetails();
   }
@@ -3300,7 +3333,8 @@
     if (state.taskCardModalRequested && dashboardHasDetailPanel()) {
       state.taskCardModalRequested = false;
       syncTaskCardPlacement();
-      if (taskCardContent) taskCardContent.scrollTop = dockedScrollTop;
+      const scrollRegion = taskCardScrollRegion();
+      if (scrollRegion) scrollRegion.scrollTop = dockedScrollTop;
       scheduleTaskCardEditorSizing();
       taskCardModal.querySelector("[data-task-card-close]")?.focus();
     } else closeTaskCard();
@@ -3311,11 +3345,16 @@
     scheduleTaskCardEditorSizing();
     taskCardTitle.focus();
   });
+  taskCardDescriptionToggle?.addEventListener("click", () => {
+    setTaskCardDescriptionExpanded(taskCardDescriptionToggle.getAttribute("aria-expanded") !== "true");
+    scheduleTaskCardEditorSizing();
+  });
   taskCardOriginalToggle?.addEventListener("click", () => {
     setTaskCardOriginalExpanded(taskCardOriginalToggle.getAttribute("aria-expanded") !== "true");
     scheduleTaskCardEditorSizing();
   });
-  taskCardEditor?.addEventListener("input", () => {
+  taskCardEditor?.addEventListener("input", (event) => {
+    if (event.target !== taskCardTitle && event.target !== taskCardDescription) return;
     state.editDirty = true;
     scheduleTaskCardEditorSizing();
   });
