@@ -1756,7 +1756,7 @@ async function nativeHubToolFixture(toolExecutable, t) {
     });
     const invokeNative = providerServer.callHubTool;
     providerServer.callHubTool = async input => {
-      if (input.tool === "hub_task_get" && input.arguments.task_id === missingTaskId) {
+      if (!failedCalls.has(input.sessionID) && input.tool === "hub_task_get" && input.arguments.task_id === missingTaskId) {
         failedCalls.set(input.sessionID, input);
       }
       if (input.tool !== "hub_task_update") return invokeNative(input);
