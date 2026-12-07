@@ -708,6 +708,41 @@ test("Task details keep a compact scrollable description and expand it within th
   } finally { await browser.close(); }
 });
 
+test("the inert right panel keeps its compact description when the Task opens as a modal", { timeout: 20_000 }, async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchEdge(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.task-open", "both"));
+    await openFixture(page);
+    const description = "A paragraph of the Task description.\n".repeat(120);
+    await page.evaluate(({ subject, workspaces }) => {
+      document.documentElement.dataset.view = "dashboard";
+      window.AgentHubTaskBoard.setSnapshot({ tasks: [subject], workspaces });
+    }, { subject: task("1", { description }), workspaces });
+    const item = page.locator('[data-task-board-columns] [data-board-task-id="1"]');
+    const dialog = page.locator("[data-task-card-modal]");
+    const backdrop = page.locator(".task-card-backdrop");
+    const geometry = (card) => card.locator('.task-card-preview-description [role="region"]').evaluate(element => ({
+      height: element.clientHeight,
+      scrollHeight: element.scrollHeight,
+      overflow: getComputedStyle(element).overflowY,
+      whiteSpace: getComputedStyle(element).whiteSpace,
+      buttonWithinCard: element.nextElementSibling.getBoundingClientRect().bottom
+        <= element.closest(".task-card-modal").getBoundingClientRect().bottom,
+    }));
+    await item.click();
+    assert.equal(await dialog.evaluate(element => element.matches(":modal")), false);
+    const docked = await geometry(dialog);
+    assert.ok(docked.scrollHeight > docked.height && docked.buttonWithinCard);
+    await item.dblclick();
+    assert.equal(await dialog.evaluate(element => element.matches(":modal")), true);
+    assert.equal(await backdrop.evaluate(element => element.inert), true);
+    assert.equal(await backdrop.getAttribute("aria-hidden"), "true");
+    assert.deepEqual(await geometry(backdrop), docked);
+  } finally { await browser.close(); }
+});
+
 test("deferred Task presentation cannot overwrite its description before an exact addressed read", { timeout: 20_000 }, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);

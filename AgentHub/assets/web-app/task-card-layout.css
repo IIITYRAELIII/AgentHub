@@ -89,7 +89,7 @@
   font-size: 0.8rem;
 }
 
-.task-card-preview-description [data-task-preview-description] {
+.task-card-description-text {
   color: var(--text-muted);
   line-height: 1.6;
   white-space: pre-wrap;
@@ -98,7 +98,7 @@
   max-block-size: min(8rem, 24dvh);
 }
 
-.is-description-expanded [data-task-preview-description] {
+.is-description-expanded .task-card-description-text {
   max-block-size: var(--task-card-description-room, min(30rem, 50dvh));
 }
 
