@@ -78,6 +78,18 @@ Separate mode during installation starts with that browser's isolated session.
 A pending approval or an ambiguous operation does not trigger automatic
 fallback or replay. Hub shutdown disconnects only its exact clients. Selecting
 the prior free native group after reconnect restores its existing tabs.
+
+On Windows, a ready Chrome extension group can anchor a separate opt-in
+to existing tabs. The Stream must explicitly request profile access and Chrome
+must admit the loopback connection through its approval-only debugging listener.
+Hub proves the profile's native context using an ephemeral tab in the exact
+Extension group. The approved scope lists that context's tabs across windows
+and rechecks native identity for each selected action. Playwright receives a
+transport attached to a single approved Page and its own child sessions.
+There is no raw CDP tool, browser-wide auto-attach or cross-profile action.
+Playwright Extension's own connection and token UI stays outside the profile
+tools. Group scope retains exclusive control of agent tab creation and cleanup.
+Denial, cancellation or loss of the profile connection leaves the group usable.
 See ADR-HUB-670.
 
 ## Bounded Task intake before a durable receipt

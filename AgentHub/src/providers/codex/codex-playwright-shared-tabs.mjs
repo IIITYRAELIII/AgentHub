@@ -6,7 +6,7 @@ const ownershipTool = "browser_run_code_unsafe";
 
 // This fixed program runs in Playwright's own process. Page identities never
 // enter page JavaScript. No agent-supplied code or filename reaches the tool.
-async function tabOperation(page, [action, id]) {
+async function tabOperation(page, [action, id, url]) {
   const context = page.context();
   const key = Symbol.for("agent-hub.shared-playwright-pages");
   const ids = context[key] ??= new WeakMap();
@@ -15,7 +15,16 @@ async function tabOperation(page, [action, id]) {
     return ids.get(candidate);
   };
   let created;
-  if (action === "new") created = identify(await context.newPage());
+  if (action === "new") {
+    const tab = await context.newPage();
+    try {
+      if (url) await tab.evaluate(hash => { location.hash = hash; }, new URL(url).hash);
+      created = identify(tab);
+    } catch (error) {
+      await tab.close();
+      throw error;
+    }
+  }
   if (action === "close") {
     const target = context.pages().find(candidate => identify(candidate) === id);
     if (!target) throw new Error("The requested browser tab has already closed.");
@@ -32,7 +41,7 @@ function inputError(text) {
   return { isError: true, content: [{ type: "text", text }] };
 }
 
-function tabsResult(tabs, selected) {
+export function tabListResult(tabs, selected) {
   const lines = tabs.map((tab, index) => `- ${index}: ${tab.id === selected ? "(current) " : ""}${tab.url}`);
   return { content: [{ type: "text", text: lines.length ? "### Open tabs\n" + lines.join("\n") : "No open tabs." }] };
 }
@@ -45,6 +54,15 @@ function safeOutputPath(directory, filename) {
     throw new Error("Browser output must stay within the Stream output directory.");
   }
   return target;
+}
+
+export async function browserOutputArguments(directory, name, args) {
+  if (name !== "browser_take_screenshot" && name !== "browser_snapshot") return args;
+  if (name === "browser_snapshot" && args.filename === undefined) return args;
+  const filename = args.filename ?? `screenshot-${randomUUID()}.${args.type === "jpeg" ? "jpeg" : "png"}`;
+  const output = safeOutputPath(directory, filename);
+  await mkdir(path.dirname(output), { recursive: true });
+  return { ...args, filename: output };
 }
 
 export class SharedPlaywrightTabs {
@@ -71,8 +89,19 @@ export class SharedPlaywrightTabs {
       const target = state.tabs.find(tab => tab.id === session.activeTab) ?? (!session.activeTab && state.tabs[0]);
       if (!target) return inputError("The selected tab closed. List the group tabs and select one before continuing.");
       await this.#select(session, state, target);
-      const options = await this.#outputArguments(session, name, args);
+      const options = await browserOutputArguments(session.output, name, args);
       return this.#call(name, options);
+    });
+  }
+
+  attestProfile(prove) {
+    return this.#enqueue(async () => {
+      this.signal.throwIfAborted();
+      if (this.#empty) throw new Error("Reconnect the Agent Hub group before verifying its profile.");
+      const marker = "about:blank#AgentHub-Chrome-" + randomUUID();
+      const { created } = await this.#inspect("new", null, marker);
+      try { return await prove(marker); }
+      finally { await this.#close(created); }
     });
   }
 
@@ -107,8 +136,8 @@ export class SharedPlaywrightTabs {
     return this.client.callTool({ name, arguments: args }, undefined, { timeout: 45_000, signal: this.signal });
   }
 
-  async #inspect(action, id = null) {
-    const code = `page => (${tabOperation.toString()})(page, ${JSON.stringify([action, id])})`;
+  async #inspect(action, id = null, url = null) {
+    const code = `page => (${tabOperation.toString()})(page, ${JSON.stringify([action, id, url])})`;
     const response = await this.#call(ownershipTool, { code });
     const value = response.isError !== true && response.content?.find(part => part.type === "text")?.text
       ?.match(/^### Result\r?\n([^\r\n]+)/u)?.[1];
@@ -143,7 +172,7 @@ export class SharedPlaywrightTabs {
     if (args.action === "list") {
       // Bind index actions to the IDs in the last list this Stream saw.
       session.listedTabs = state.tabs.map(tab => tab.id);
-      return tabsResult(state.tabs, session.activeTab ?? state.current);
+      return tabListResult(state.tabs, session.activeTab ?? state.current);
     }
     if (args.action === "new") {
       if (args.isolatedContext && args.isolatedContext !== "default") return inputError("Use a separate browser for an isolated context.");
@@ -154,31 +183,23 @@ export class SharedPlaywrightTabs {
       await this.#select(session, updated, created);
       session.listedTabs = updated.tabs.map(tab => tab.id);
       if (args.url) return this.#call("browser_navigate", { url: args.url });
-      return tabsResult(updated.tabs, session.activeTab);
+      return tabListResult(updated.tabs, session.activeTab);
     }
     const id = args.index === undefined ? session.activeTab : session.listedTabs?.[args.index];
     const tab = state.tabs.find(candidate => candidate.id === id);
     if (!tab) return inputError("List the group tabs before selecting or closing a tab.");
     if (args.action === "select") {
       await this.#select(session, state, tab);
-      return tabsResult(state.tabs, tab.id);
+      return tabListResult(state.tabs, tab.id);
     }
     if (args.action === "close") {
       if (this.#owners.get(id) !== streamId) return inputError("This Stream can only close browser tabs that it opened.");
       const updated = await this.#close(id);
       if (session.activeTab === id) session.activeTab = undefined;
       session.listedTabs = updated.tabs.map(candidate => candidate.id);
-      return tabsResult(updated.tabs, session.activeTab);
+      return tabListResult(updated.tabs, session.activeTab);
     }
     return inputError("Unknown browser tab action.");
   }
 
-  async #outputArguments(session, name, args) {
-    if (name !== "browser_take_screenshot" && name !== "browser_snapshot") return args;
-    if (name === "browser_snapshot" && args.filename === undefined) return args;
-    const filename = args.filename ?? `screenshot-${randomUUID()}.${args.type === "jpeg" ? "jpeg" : "png"}`;
-    const output = safeOutputPath(session.output, filename);
-    await mkdir(path.dirname(output), { recursive: true });
-    return { ...args, filename: output };
-  }
 }

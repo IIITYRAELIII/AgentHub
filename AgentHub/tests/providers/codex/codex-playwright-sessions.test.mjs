@@ -343,6 +343,43 @@ test("concurrent Streams share a profile client and can only close their own tab
   assert.doesNotMatch((await sessions.call(b, list)).content[0].text, /- 1:/u);
 });
 
+test("pending and declined native Chrome approval leave both Streams' group available", async t => {
+  const entered = Promise.withResolvers();
+  const decision = Promise.withResolvers();
+  const { sessions, clients, state } = await fixture(t, {
+    approval: {
+      platform: "win32",
+      readExtensionProfile: async () => "Profile 4",
+      connectChrome: async () => {
+        entered.resolve();
+        return decision.promise;
+      },
+    },
+  });
+  const connect = { action: "connect_profile" };
+  await assert.rejects(sessions.manage(a, connect), /connect the Agent Hub group/i);
+  await Promise.all([a, b].map(caller => sessions.manage(caller, { action: "connect", browser: "chrome" })));
+  const [first, second] = await Promise.all([a, b].map(caller => state(caller, "ready")));
+  assert.equal(first.group, second.group);
+  assert.equal((await sessions.manage(a, connect)).profileAccess.state, "connecting");
+  await entered.promise;
+  assert.equal((await sessions.call(a, { ...list, scope: "profile" })).isError, true);
+  assert.match((await sessions.call(a, list)).content[0].text, /Open tabs/u);
+  assert.match((await sessions.call(b, list)).content[0].text, /Open tabs/u);
+  decision.reject(new Error("Chrome declined"));
+  const statusRequest = { action: "status" };
+  for (let attempt = 0; attempt < 30 && (await sessions.manage(a, statusRequest)).profileAccess.state === "connecting"; attempt++) {
+    await delay(5);
+  }
+  const current = await sessions.manage(a, statusRequest);
+  assert.equal(current.profileAccess.state, "failed");
+  assert.equal(current.profileAccess.profileDirectory, "Profile 4");
+  assert.equal(current.state, "ready");
+  assert.equal(clients.length, 1);
+  await sessions.manage(a, { action: "disconnect_profile" });
+  assert.equal((await sessions.manage(a, statusRequest)).group, first.group);
+});
+
 test("Windows reads HTTPS UserChoice first and uses HTTP when HTTPS has no choice", async () => {
   const reads = [];
   assert.equal(await windowsDefaultChannel(scheme => { reads.push(scheme); return "ChromeHTML"; }), "chrome");

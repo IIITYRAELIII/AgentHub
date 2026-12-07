@@ -10,6 +10,8 @@ import {
   writeChromePlaywrightProfile,
 } from "../../infrastructure/filesystem/chrome-playwright-profile.mjs";
 import { SharedPlaywrightTabs } from "./codex-playwright-shared-tabs.mjs";
+import { chromeDebuggingSettings, connectChromeApproval } from "./codex-playwright-chrome-cdp.mjs";
+import { ChromeProfileTabs, proveChromeProfile } from "./codex-playwright-chrome-profile.mjs";
 
 const require = createRequire(import.meta.url);
 const run = promisify(execFile);
@@ -26,6 +28,12 @@ const tabTools = new Set([
   "browser_type", "browser_press_key", "browser_select_option", "browser_handle_dialog",
   "browser_wait_for", "browser_take_screenshot",
 ]);
+const profileTabToolSchema = {
+  type: "object",
+  properties: { action: { enum: ["list", "select"] }, index: { type: "integer", minimum: 0 } },
+  required: ["action"],
+  additionalProperties: false,
+};
 
 async function openChannels() {
   try {
@@ -226,8 +234,11 @@ function withoutProfileToken(value, token) {
 function status(session) {
   if (!session) return { state: "disconnected" };
   const { state, route, browser, group, error } = session;
+  const profile = session.profileAccess;
   return { state, route, browser, group: route === "extension" && state !== "extension_required" ? group : null,
     ...(session.profileToken && { approval: "profile-token" }),
+    ...(profile && { profileAccess: { state: profile.state, profileDirectory: profile.directory,
+      ...(profile.error && { error: profile.error }), settingsUrl: chromeDebuggingSettings } }),
     ...(error && { error }),
     ...(state === "extension_required" && { installation: session.installation }) };
 }
@@ -269,7 +280,7 @@ export class CodexPlaywrightSessions {
   constructor({ dataDir, startClient = startOfficialPlaywrightClient, listOpenChannels = openChannels,
     readDefaultChannel = defaultChannel, openStore = openBrowserPage,
     openTokenPage = openBrowserPage, readClipboardToken = readPlaywrightClipboardToken,
-    platform = process.platform, readExtensionProfile = activeExtensionProfile,
+    platform = process.platform, readExtensionProfile = activeExtensionProfile, connectChrome = connectChromeApproval,
     readChromeProfile = () => readChromePlaywrightProfile(dataDir),
     writeChromeProfile = settings => writeChromePlaywrightProfile(dataDir, settings),
     clearChromeProfile = () => clearChromePlaywrightProfile(dataDir) } = {}) {
@@ -279,6 +290,7 @@ export class CodexPlaywrightSessions {
     this.readDefaultChannel = readDefaultChannel;
     this.openStore = openStore;
     this.platform = platform;
+    this.connectChrome = connectChrome;
     this.readExtensionProfile = readExtensionProfile;
     this.openTokenPage = openTokenPage;
     this.readClipboardToken = readClipboardToken;
@@ -293,6 +305,9 @@ export class CodexPlaywrightSessions {
     if (profileActions.has(action)) {
       return this.#manageProfile(context, action, profileDirectory, confirmed);
     }
+    if (action === "connect_profile" || action === "disconnect_profile") {
+      return this.#manageProfileAccess(context.streamId, action);
+    }
     if (!["connect", "status", "tools", "disconnect"].includes(action)) throw new Error("Unknown browser session action");
     if (!["auto", "chrome", "msedge", "separate"].includes(browser)) throw new Error("Unknown browser choice");
     let session = this.#sessions.get(context.streamId);
@@ -302,7 +317,11 @@ export class CodexPlaywrightSessions {
     }
     if (action === "status") return status(session);
     if (action === "tools") {
-      return { ...status(session), ...(session?.state === "ready" && { tools: session.tools }) };
+      return { ...status(session), ...(session?.state === "ready" && { tools: session.tools }),
+        ...(session?.profileAccess?.state === "ready" && { profileTools: session.tools.map(tool => tool.name === "browser_tabs"
+          ? { ...tool, description: "List or select an existing tab in the approved Chrome profile. Use the group scope to create or close tabs.",
+            inputSchema: profileTabToolSchema }
+          : tool) }) };
     }
     if (session?.state === "disconnecting") return status(session);
     if (session?.state === "failed" && session.client) {
@@ -316,6 +335,7 @@ export class CodexPlaywrightSessions {
     }
     const retryBrowser = session?.state === "extension_required" && ["auto", "separate", session.browser].includes(browser)
       ? session.browser : null;
+    if (session?.profileAccess) await this.#releaseProfileAccess(session);
     if (session?.shared) await this.#leaveShared(context.streamId, session);
     session = this.#newSession(context, browser, retryBrowser);
     this.#sessions.set(context.streamId, session);
@@ -426,6 +446,7 @@ export class CodexPlaywrightSessions {
     return shared.closing ??= (async () => {
       shared.controller.abort();
       await shared.connecting.catch(() => {});
+      await Promise.all([...shared.members].map(member => this.#releaseProfileAccess(member)));
       await closeClient(shared);
       if (this.#shared.get(shared.key) === shared) {
         try {
@@ -490,6 +511,59 @@ export class CodexPlaywrightSessions {
       await this.#leaveShared(session.streamId, session);
       throw new Error(withoutProfileToken(error.message, shared.profileToken));
     }
+  }
+
+  async #manageProfileAccess(streamId, action) {
+    const session = this.#sessions.get(streamId);
+    if (action === "disconnect_profile") {
+      if (session) await this.#releaseProfileAccess(session);
+      return status(session);
+    }
+    if (this.platform !== "win32" || session?.state !== "ready" || session.browser !== "chrome"
+        || !session.shared?.directory || session.shared.closing) {
+      throw new Error("Connect the Agent Hub group in the selected Windows Chrome profile first.");
+    }
+    if (session.profileAccess?.state === "connecting" || session.profileAccess?.state === "ready") return status(session);
+    const shared = session.shared;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, shared.controller.signal, session.controller.signal]);
+    const access = { state: "connecting", directory: shared.directory, controller };
+    session.profileAccess = access;
+    access.pending = (async () => {
+      try {
+        access.connection = await this.connectChrome(signal);
+        const nativeId = await shared.tabs.attestProfile(marker => {
+          signal.throwIfAborted();
+          return proveChromeProfile(access.connection, marker);
+        });
+        signal.throwIfAborted();
+        if (!access.connection.connected) throw new Error("Chrome closed the debugging connection.");
+        access.tabs = new ChromeProfileTabs(access.connection, nativeId, session.output, signal);
+        access.connection.onClose(() => {
+          access.state = "disconnected";
+          access.error = "Chrome profile access ended. The Agent Hub group is still available.";
+          void access.tabs.close().catch(() => {});
+        });
+        access.state = "ready";
+      } catch (error) {
+        access.connection?.close();
+        if (!signal.aborted) {
+          access.state = "failed";
+          access.error = withoutProfileToken(error.message, session.profileToken);
+        }
+      }
+    })();
+    return status(session);
+  }
+
+  async #releaseProfileAccess(session) {
+    const access = session.profileAccess;
+    if (!access) return;
+    session.profileAccess = null;
+    access.controller.abort();
+    access.connection?.close();
+    await access.pending;
+    await access.tabs?.close().catch(() => {});
   }
 
   async #manageProfile(context, action, requestedDirectory, confirmed) {
@@ -621,7 +695,7 @@ export class CodexPlaywrightSessions {
     return attempt;
   }
 
-  async call(context, { name, arguments: args = {} }) {
+  async call(context, { name, arguments: args = {}, scope = "group" }) {
     assertCaller(context);
     const session = this.#sessions.get(context.streamId);
     if (!this.#accepting || session?.state !== "ready") {
@@ -636,10 +710,15 @@ export class CodexPlaywrightSessions {
       };
     }
     if (!session.tools.some(tool => tool.name === name)) throw new Error("Unsupported Playwright browser tool");
+    if (scope !== "group" && scope !== "profile") throw new Error("Unknown browser tab scope.");
+    if (scope === "profile" && session.profileAccess?.state !== "ready") {
+      return { isError: true, content: [{ type: "text", text: "Chrome profile access is unavailable. Use the Agent Hub group or check the connection status." }] };
+    }
     if (session.busy) throw new Error("This Stream already has a browser action in progress");
     session.busy = true;
     try {
-      const result = session.shared ? await session.shared.tabs.invoke(session, context.streamId, name, args)
+      const result = scope === "profile" ? await session.profileAccess.tabs.invoke(name, args)
+        : session.shared ? await session.shared.tabs.invoke(session, context.streamId, name, args)
         : await session.client.callTool({ name, arguments: args }, undefined, {
         timeout: 45_000, signal: session.controller.signal,
       });
@@ -790,6 +869,7 @@ export class CodexPlaywrightSessions {
     session.disconnecting = (async () => {
       try {
         await session.connecting;
+        await this.#releaseProfileAccess(session);
         await this.#leaveShared(key, session);
         await closeClient(session);
         this.#sessions.delete(key);

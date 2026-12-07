@@ -66,3 +66,17 @@ A valid token does not allow access to the profile's other open tabs.
 The unmodified official client sends the token in its local Chrome launch URL.
 Chrome removes the query token on the extension page before attaching. Host
 process-command-line auditing is controlled by the operating system.
+
+## Existing tabs in the selected Chrome profile
+
+The Windows opt-in uses Chrome's approval-mode Remote Debugging listener.
+Hub locates the port under Chrome's standard user data directory and connects
+only over loopback. Profile identity comes from a temporary tab created and
+closed through the already approved Extension group. A profile tab selection
+binds its native target ID, with each operation rechecking the context.
+An in-process official Playwright MCP server receives a single selected Page
+through Playwright's custom CDP transport API. Hub handles tab enumeration
+and selection, and delegates page operations to the same official MCP
+package. Agent tab creation and cleanup remain with the Extension group.
+The profile connection has its own lifecycle and requires Chrome approval
+again after it ends. An existing group remains available during that flow.
