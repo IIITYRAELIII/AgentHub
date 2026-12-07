@@ -13,6 +13,8 @@ import { TaskGitWorkspaceService } from "../../../src/infrastructure/filesystem/
 import { StorageRetentionService } from "../../../src/application/storage-retention-service.mjs";
 import { withStorageRetentionLease } from "../../../src/composition/storage-retention-composition.mjs";
 import { assertDisposalUnreachable } from "../../../src/infrastructure/filesystem/technical-disposal-live-set.mjs";
+import { assertNativeCaptureNotSourcePinned } from "../../../src/infrastructure/filesystem/native-capture-source-pins.mjs";
+import { captureRuntimeReleaseBinding } from "../../../src/infrastructure/filesystem/runtime-installation-custody.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
@@ -25,7 +27,7 @@ const git = (cwd, args) => new Promise((resolve, reject) => {
   child.on("error", reject); child.on("close", code => code ? reject(Error(err)) : resolve(out.trim()));
 });
 
-async function fixture(t, { retire, quiescent = async () => {} } = {}) {
+async function fixture(t, { retire, quiescent = async () => {}, verifyRuntimePins = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-disposal-")), runtimeRoot = path.join(root, "runtime"), dataDir = path.join(runtimeRoot, "data");
   const store = new MaintenanceOperationStore({ dataDir });
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
@@ -55,8 +57,10 @@ async function fixture(t, { retire, quiescent = async () => {} } = {}) {
   await writeFile(path.join(path.dirname(group), "merge.json"), JSON.stringify({ version: 1, identity: { taskId: closedTask.id },
     next: 1, head: "c".repeat(40), merging: false, conflict: null }));
   let active = false, calls = 0;
-  const owner = new TechnicalArtifactDisposal({ dataDir, taskBoard, store, recordTiming: () => {}, localUserRoot: null,
-    readClaimCustodyNamespace: () => null, assertSourceUnpinned: async () => {},
+  const createOwner = operationStore => new TechnicalArtifactDisposal({ dataDir, taskBoard, store: operationStore,
+    recordTiming: () => {}, localUserRoot: null, readClaimCustodyNamespace: () => null,
+    assertSourceUnpinned: (target, preparedRuntimeSources) => verifyRuntimePins
+      ? assertNativeCaptureNotSourcePinned(runtimeRoot, target, { preparedRuntimeSources }) : undefined,
     withOwnedGroup: async (_candidate, _target, action) => {
       assert.equal(active, false); active = true;
       try { return await action({ lease: { assertOwned: async () => assert.equal(active, true) }, assertQuiescent: quiescent }); }
@@ -66,7 +70,9 @@ async function fixture(t, { retire, quiescent = async () => {} } = {}) {
       calls++; return retire ? retire(...args) : retireSealedNativeCapture(...args);
     },
   });
+  const owner = createOwner(store);
   return { root, runtimeRoot, dataDir, group, primary, liveFile, liveInput, candidate, owner, store, tasks, shared,
+    reopenOwner: () => createOwner(new MaintenanceOperationStore({ dataDir })),
     stats: () => ({ active, calls }),
     async admit() {
       const preview = await owner.preview({ candidate }); assert.equal(preview.status, "eligible", preview.reason);
@@ -88,6 +94,86 @@ test("explicit disposal removes whole consumable group without archive, preservi
   assert.equal(row.metadata.taskArtifactArchive, undefined);
   assert.equal(await absent(path.join(f.dataDir, "native-git-objects", "sha1")), null);
   assert.ok(result.allocatedBytesUnlinked > 0);
+});
+
+test("exact prepared source evidence fences borrowers and supports SAME disposal after a stop", { skip: process.platform !== "win32" }, async t => {
+  let stopping = false, stopAfterBatch = false;
+  const f = await fixture(t, {
+    verifyRuntimePins: true,
+    quiescent() { if (stopping) throw Error("fixture disposal stopped"); },
+    async retire(...args) {
+      const result = await retireSealedNativeCapture(...args);
+      if (stopAfterBatch) stopping = true;
+      return result;
+    },
+  });
+  const releaseId = "prepared", releaseRoot = path.join(f.runtimeRoot, "releases", releaseId);
+  const commit = "b".repeat(40), proof = path.join(f.root, "prepared-source.json");
+  await mkdir(releaseRoot);
+  const recordManifest = async sourceRoot => {
+    const identity = { releaseId, publicationRevision: commit, files: [] };
+    const original = JSON.stringify({ ...identity, sourceRoot });
+    await writeFile(proof, original);
+    await writeFile(path.join(releaseRoot, "runtime-manifest.json"),
+      JSON.stringify({ ...identity, distributionSource: { repository: "IIITYRAELIII/AgentHub",
+        commit, preparedManifestSha256: sha(original) } }));
+  };
+  const bindProof = async () => {
+    f.liveInput.preparedRuntimeSources = [{ binding: await captureRuntimeReleaseBinding(releaseRoot, releaseId), manifestFile: proof }];
+    const raw = JSON.stringify(f.liveInput);
+    await writeFile(f.liveFile, raw);
+    Object.assign(f.candidate.liveSet, { bytes: Buffer.byteLength(raw), sha256: sha(raw) });
+  };
+  await recordManifest(f.group);
+  assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /custody unavailable/u);
+  await bindProof();
+  assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /runtime\/prepared source/u);
+  await recordManifest(path.join(f.root, "retired-source"));
+  await bindProof();
+  const correctProof = await readFile(proof);
+  await writeFile(proof, JSON.stringify({ sourceRoot: f.group }));
+  assert.match((await f.owner.preview({ candidate: f.candidate })).reason, /does not match the public variant/u);
+  await writeFile(proof, correctProof);
+  const input = await f.admit();
+  stopAfterBatch = true;
+  assert.match((await f.owner.prune(input)).reason, /fixture disposal stopped/u);
+  assert.ok(await lstat(f.group));
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, 1);
+  assert.equal(f.stats().calls, 1);
+  stopping = stopAfterBatch = false;
+  const result = await f.reopenOwner().reconcile(input);
+  assert.equal(result.status, "removed", result.reason);
+  assert.equal(await absent(f.group), null);
+  assert.ok(await lstat(releaseRoot));
+  assert.deepEqual(await readFile(proof), correctProof);
+  assert.equal(await readFile(f.shared, "utf8"), "shared bytes\n");
+  assert.equal(f.store.getReadonly(input.operationId).metadata.technicalDisposalBatchSequence, f.stats().calls);
+});
+
+test("absent fixture registrations allow proof and a restored borrower stops the original", async t => {
+  const f = await fixture(t);
+  const taskId = "1".repeat(36);
+  f.tasks.push({ id: taskId, status: "started", workflowStatus: "in_progress", completedAt: null });
+  const worktrees = [path.join(f.dataDir, "dev-worktrees", "old-fixture"),
+    path.join(f.dataDir, "task-worktrees", taskId, "old-fixture")];
+  const repository = path.join(f.root, "removed-fixture");
+  const registration = path.join(repository, ".git", "worktrees", "old-fixture");
+  for (const worktree of worktrees) {
+    await mkdir(worktree, { recursive: true });
+    await writeFile(path.join(worktree, ".git"), `gitdir: ${registration}\n`);
+  }
+  const input = await f.admit();
+  await mkdir(repository);
+  assert.match((await f.owner.prune(input)).reason, /ENOENT/u);
+  assert.equal(f.stats().calls, 0);
+  await mkdir(registration, { recursive: true });
+  await writeFile(path.join(registration, "commondir"), "../..\n");
+  const objects = path.join(repository, ".git", "objects", "info");
+  await mkdir(objects, { recursive: true });
+  await writeFile(path.join(objects, "alternates"), `${f.group}\n`);
+  assert.match((await f.owner.prune(input)).reason, /live dependency/u);
+  assert.equal(f.stats().calls, 0);
+  assert.ok(await lstat(f.group));
 });
 
 test("open Task and live recursive alternate refuse without archival or deletion", async t => {

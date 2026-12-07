@@ -118,7 +118,7 @@ export class TechnicalArtifactDisposal {
         const authority = await assertDisposalUnreachable({ target, dataDir: this.dataDir,
           runtimeRoot: this.runtimeRoot, taskBoard: this.taskBoard, liveSet: candidate.liveSet,
           readClaimCustodyNamespace: this.readClaimCustodyNamespace, localUserRoot: this.localUserRoot });
-        await this.assertSourceUnpinned(target);
+        await this.assertSourceUnpinned(target, authority.preparedRuntimeSources);
         await scope.lease.assertOwned();
         return { ...authority, capture: await capture(), ...(taskDisposition ? { taskDisposition } : {}) };
       };
