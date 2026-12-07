@@ -140,11 +140,11 @@ export class ClaudeContextMaintenanceService {
   }
 
   rotate() {
-    throw new Error("Перерождение потока доступно только для Codex");
+    throw new Error("Ротация потока доступна только для Codex");
   }
 
   rotateCompacted() {
-    throw new Error("Перерождение потока доступно только для Codex");
+    throw new Error("Ротация потока доступна только для Codex");
   }
 
   #begin(run, origin) {
