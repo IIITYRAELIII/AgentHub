@@ -3,6 +3,7 @@ import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { inventoryNativeCapture, nativePhysicalIdentity } from "./native-capture-inventory.mjs";
 import { measureNativeCaptureAllocation, retireSealedNativeCapture } from "./sealed-native-capture.mjs";
+import { withNativeObjectPoolMembership } from "./owned-native-object-store.mjs";
 import { withSealedRuntimeExecutor } from "./sealed-runtime-executor.mjs";
 import { assertDisposalUnreachable, disposalContains, readDisposalLiveSet } from "./technical-disposal-live-set.mjs";
 import { withTaskOperationTiming, recordTaskOperationTiming } from "../process/task-operation-timing.mjs";
@@ -187,28 +188,27 @@ export class TechnicalArtifactDisposal {
       return withSealedRuntimeExecutor(async () => {
         let partial = wasIntent, batchKind = "ordinary";
         for (let batch = 0; batch <= plan.files.length + plan.directories.length; batch++) {
-          if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
           if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
           const present = await lstat(owned.target, { bigint: true }).catch(missing);
           if (!present) {
+            if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
             if (!partial) throw Error("Disposal target absent without positive original progress");
             return { status: "already-removed", files: 0, logicalBytes: row.metadata.technicalDisposalLogicalBytes ?? 0,
               allocatedBytesUnlinked: row.metadata.technicalDisposalAllocatedBytes ?? 0 };
           }
           if (!equal(nativePhysicalIdentity(present), input.binding.root)) throw Error("Disposal root replaced");
           const dispatch = async kind => {
-            const effect = async () => {
+            const effect = async membership => {
+              if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
+              await membership?.assertOwned();
               if (!equal(this.store.getReadonly(row.operationId), row)) throw Error("Technical disposal original fenced");
               return this.retire(owned.target, file, input.binding.inventorySha256, { allowPartial: partial,
                 explicitDisposal: true, batchKind: kind, dataDir: this.dataDir,
                 onProducerClose: value => recordTaskOperationTiming("native-retire:producer-close", value) });
             };
-            if (kind !== "shared-git") return effect();
+            if (kind !== "shared-git") return withNativeObjectPoolMembership(this.dataDir, effect);
             if (typeof owned.withSharedGitLease !== "function") throw Error("Shared Git disposal lease unavailable");
-            return owned.withSharedGitLease(async () => {
-              if (!equal(await owned.current(), input.binding.authority)) throw Error("Technical disposal live proof changed");
-              return effect();
-            });
+            return owned.withSharedGitLease(() => effect());
           };
           let result = await dispatch(batchKind);
           if (result.status === "partial" && !result.files && result.nextBatch && result.nextBatch !== batchKind) {

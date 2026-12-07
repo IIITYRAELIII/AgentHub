@@ -683,6 +683,11 @@ hardlink names under the owned pool, regardless of the name in the disposal plan
 The native executor separates ordinary files and directory cleanup from those
 batches. Existing process and repository custody checks precede the pool
 lease, and unlink keeps the original inventory and file identity checks.
+Pool publication and each ordinary native batch share a membership lease so
+an inode cannot enter the pool between the batch's classification and unlink.
+Provision reads and links out of the pool under the existing pool lease alone.
+Publication acquires pool then membership. Ordinary disposal releases
+membership before dispatching a pool batch.
 
 ## Retained Task maintenance after main-to-dev compatibility
 

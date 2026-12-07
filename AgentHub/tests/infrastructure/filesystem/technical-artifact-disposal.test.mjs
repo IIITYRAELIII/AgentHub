@@ -22,6 +22,7 @@ import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-boa
 import { TaskBoardService } from "../../../src/application/task-board-service.mjs";
 import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
 import { withTaskOperationTiming } from "../../../src/infrastructure/process/task-operation-timing.mjs";
+import { withInterprocessLocks } from "../../../src/infrastructure/process/interprocess-lock.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const absent = async root => lstat(root).catch(error => { if (error.code === "ENOENT") return null; throw error; });
@@ -98,6 +99,46 @@ test("explicit disposal removes whole consumable group without archive, preservi
   assert.equal(row.metadata.taskArtifactArchive, undefined);
   assert.equal(await absent(path.join(f.dataDir, "native-git-objects", "sha1")), null);
   assert.ok(result.allocatedBytesUnlinked > 0);
+});
+
+test("publishing an ordinary disposal inode into the pool waits for the native batch", { skip: process.platform !== "win32" }, async t => {
+  const enteredNative = Promise.withResolvers(), releaseNative = Promise.withResolvers();
+  const acquiredPool = Promise.withResolvers();
+  const f = await fixture(t, { async retire(...args) {
+    enteredNative.resolve();
+    await releaseNative.promise;
+    return retireSealedNativeCapture(...args);
+  } });
+  const pool = new OwnedNativeObjectStore({ dataDir: f.dataDir, store: f.store,
+    withLease: operation => withInterprocessLocks([path.join(f.dataDir, "native-git-objects")], () => {
+      acquiredPool.resolve();
+      return operation();
+    }),
+  });
+  const pack = path.join(pool.repository, "objects", "pack", "pack-" + "0".repeat(40) + ".pack");
+  await mkdir(path.dirname(pack), { recursive: true });
+  const alias = path.join(f.group, "linked-a"), before = await lstat(alias, { bigint: true });
+  const input = await f.admit();
+  const disposal = f.owner.prune(input);
+  await Promise.race([enteredNative.promise, disposal.then(result => assert.fail(result.reason))]);
+  const publication = pool.withLease(async () => {
+    const retiredBeforePublication = await absent(alias) === null;
+    await link(f.shared, pack);
+    return retiredBeforePublication;
+  });
+  try {
+    await acquiredPool.promise;
+    await wait(100);
+    assert.equal(await absent(pack), null, "pool admission stays blocked while the ordinary batch owns membership");
+    assert.equal((await lstat(alias, { bigint: true })).ctimeNs, before.ctimeNs);
+  } finally { releaseNative.resolve(); }
+  const [result, retiredBeforePublication] = await Promise.all([disposal, publication]);
+  assert.equal(result.status, "removed", result.reason);
+  assert.equal(retiredBeforePublication, true);
+  const published = await lstat(pack, { bigint: true });
+  assert.equal(published.ino, before.ino);
+  assert.equal(published.nlink, 2n);
+  assert.equal(await readFile(pack, "utf8"), "shared bytes\n");
 });
 
 test("exact prepared source evidence fences borrowers and supports SAME disposal after a stop", { skip: process.platform !== "win32" }, async t => {
