@@ -7,6 +7,7 @@ import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/app
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { TaskViewController } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
@@ -223,4 +224,94 @@ test("a sparse attachment-only root keeps the distinct retained steer and file",
   assert.match(await retained.textContent(), /steer-notes\.txt/u);
   t.diagnostic(await retained.evaluate((message) => message.closest("[data-chat-live]") ? "Steer retained in live turn history" : "Steer retained in chat history"));
   assert.deepEqual(errors, []);
+});
+
+test("mixed Task and image attachments survive the first live frame and history refresh", { timeout: 30_000 }, async (t) => {
+  const request = "Check the image and the card.";
+  const image = { id: "00000000-0000-4000-8000-000000000044.png", name: "screen.png", type: "image/png" };
+  const rawPrompt = messageWithTaskReferences(request, [card]);
+  const root = { ...user, text: rawPrompt, attachments: [image] };
+  const run = {
+    id: "mixed-run", provider: "codex", threadId: "thread-a", turnId, clientUserMessageId,
+    startedAt, status: "running", promptPreview: rawPrompt, messageAttachments: [image],
+  };
+  const receipt = {
+    provider: run.provider, threadId: run.threadId, clientUserMessageId,
+    result: { attachments: [image, card] },
+  };
+  const context = { latestUsage: () => null, compactionFor: () => null };
+  const runs = { titleFor: () => "Mixed attachments" };
+  const { desktopRunSnapshot } = createDesktopSnapshotFactory({ context, runs });
+  const first = desktopRunSnapshot(run);
+  const observed = desktopRunSnapshot({ ...run, userMessages: [root] });
+  const thinObserved = desktopRunSnapshot({ ...run, userMessages: [{ ...root, text: request }] });
+  const afterReceipt = createDesktopSnapshotFactory({
+    context, runs, receipts: { forMessage: () => receipt },
+  }).desktopRunSnapshot({ ...run, userMessages: [root] });
+
+  const desktopTaskHistory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => run.provider, threadId: () => run.threadId, chatId: () => 42 },
+    catalog: { entries: () => [{ provider: run.provider, threadId: run.threadId, streamId: "stream-a", chatId: 42 }] },
+    historyReader: { readPage: () => ({
+      items: [{ provider: run.provider, threadId: run.threadId, turn: {
+        id: turnId, prompt: request, answer, completed: true, startedAt, completedAt,
+        messages: [{ ...root, text: request }, { role: "agent", itemId: "mixed-final", phase: "final", text: answer }],
+      } }],
+      total: 1, start: 0, end: 1, nextBefore: null, version: "mixed-history",
+    }) },
+    runs: { forTask: () => null },
+    historyMerger: { mergeCompleted: mergeCompletedTaskHistory, mergeActive: mergeActiveTaskHistory },
+    receipts: { forMessage: ({ clientUserMessageId: id }) => id === clientUserMessageId ? receipt : null },
+    responseBudget: { fit: fitTaskHistoryPayload },
+  });
+  const history = await desktopTaskHistory({ provider: "codex", threadId: "thread-a", streamId: "stream-a" });
+
+  const visible = (attachments) => attachments.map((attachment) => attachment.id ?? attachment.taskId);
+  assert.deepEqual([
+    first.attachments, observed.userMessages[0].attachments, thinObserved.userMessages[0].attachments,
+    afterReceipt.userMessages[0].attachments,
+    history.items[0].messages[0].attachments,
+  ].map(visible), Array.from({ length: 5 }, () => [image.id, card.taskId]));
+  const fileOnly = desktopRunSnapshot({ ...run, promptPreview: request, userMessages: [{ ...root, text: request }] });
+  assert.deepEqual(visible(fileOnly.userMessages[0].attachments), [image.id]);
+
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.setDefaultTimeout(7_500);
+  const live = snapshot();
+  live.version = "mixed-live";
+  live.tasks[0].running = true;
+  live.tasks[0].run = {
+    ...observed, operationKind: "user-turn", projectionState: "active",
+    providerStart: { state: "observed", turnId }, progress: commentary,
+  };
+  const errors = await openFixture(page, { fixtureSnapshot: live });
+  const checkCard = async (target) => {
+    const message = target.locator("[data-chat-pane] .msg-user").filter({ hasText: request });
+    await message.locator(".attachment-task-reference").waitFor({ state: "visible" });
+    assert.equal(await message.count(), 1);
+    assert.equal(await message.locator(".attachment-task-reference").count(), 1);
+    assert.equal(await message.locator(".attachment-image").count(), 1);
+  };
+  await checkCard(page);
+  await page.evaluate((value) => { window.__agentHubFixture.history = value; }, history);
+  const completed = snapshot();
+  completed.version = "mixed-completed";
+  completed.tasks[0].lastAnswer = answer;
+  completed.tasks[0].lastAnswerTurnId = turnId;
+  await applyFixtureSnapshot(page, completed);
+  await page.evaluate(() => window.AgentHub.showSelectedTask());
+  const finalVisible = (surface) => surface.locator("[data-chat-log]").getByText(answer).waitFor({ state: "visible" });
+  await finalVisible(page);
+  await checkCard(page);
+
+  const reloaded = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  reloaded.setDefaultTimeout(7_500);
+  const coldErrors = await openFixture(reloaded, { fixtureSnapshot: completed, fixtureHistory: history });
+  await reloaded.reload();
+  await finalVisible(reloaded);
+  await checkCard(reloaded);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(coldErrors, []);
 });

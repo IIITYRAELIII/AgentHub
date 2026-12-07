@@ -314,6 +314,26 @@ export function taskReferenceDescriptor(task, { intent = "context" } = {}) {
   };
 }
 
+// The primary source owns ordinary files. Other exact projections can supply
+// Task references independently of whether that source also has files.
+export function messageAttachmentsWithTaskReferences(attachments, ...referenceSources) {
+  const result = [];
+  const taskIds = new Set();
+  for (const [index, values] of [attachments, ...referenceSources].entries()) {
+    for (const value of values) {
+      if (value?.kind !== "task") {
+        if (index === 0) result.push({ ...value });
+        continue;
+      }
+      const taskId = String(value.taskId ?? "").trim();
+      if (!taskId || taskIds.has(taskId)) continue;
+      taskIds.add(taskId);
+      result.push({ ...value });
+    }
+  }
+  return result;
+}
+
 function taskReferenceLink(reference) {
   const title = String(reference?.title ?? "Task").replace(/\r|\n|\[|\]/gu, " ").trim() || "Task";
   const label = String(reference?.taskNumber ?? "").trim() || `Dashboard Task: ${title}`;

@@ -37,6 +37,7 @@ import {
   trustedAuditedInterstreamBodyDetails,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
+import { messageAttachmentsWithTaskReferences } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
@@ -1509,14 +1510,10 @@ export function createDesktopTaskHistoryFactory({
               const promptTaskReferences = role === "user"
                 ? userTaskReferencePromptDetails(sourceText)?.references ?? []
                 : [];
-              const attachments = (messageAttachments.length
-                ? messageAttachments
-                : receiptAttachments.length
-                  ? receiptAttachments
-                  : itemAttachments.length
-                    ? itemAttachments
-                    : promptTaskReferences)
-                .map((attachment) => ({ ...attachment }));
+              const attachments = messageAttachmentsWithTaskReferences(
+                [messageAttachments, receiptAttachments, itemAttachments].find((source) => source.length) ?? [],
+                receiptAttachments, itemAttachments, promptTaskReferences,
+              );
               const durableOrigin = role === "user"
                 ? normalizeInterstreamOrigin(message?.origin ?? message?.messageOrigin)
                 : null;

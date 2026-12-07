@@ -16,6 +16,7 @@ import {
   sameInterstreamOrigin,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
+import { messageAttachmentsWithTaskReferences } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
 import { claudeModelOptions } from "../../domain/agent-runtime-settings.mjs";
@@ -440,6 +441,12 @@ export function createDesktopSnapshotFactory({
       origin: run.messageOrigin,
       clientUserMessageId: run.clientUserMessageId,
     };
+    const runAttachments = Array.isArray(run.messageAttachments) ? run.messageAttachments : [];
+    const promptReceiptAttachments = Array.isArray(promptReceipt?.result?.attachments) ? promptReceipt.result.attachments : [];
+    const promptAttachments = messageAttachmentsWithTaskReferences(
+      runAttachments.length ? runAttachments : promptReceiptAttachments,
+      promptReceiptAttachments, userTaskReferencePromptDetails(run.promptPreview)?.references ?? [],
+    );
     const promptOrigin = promptBody ? promptBody.origin : confirmedInterstreamOrigin(promptText, promptIdentity);
     const prompt = promptBody?.text ?? displayUserPrompt(
       trustedInterstreamMessageDetails(promptText, promptIdentity)?.text ?? promptText,
@@ -490,9 +497,7 @@ export function createDesktopSnapshotFactory({
         promptAuthor: interstreamOriginAuthor(promptOrigin),
         promptOrigin,
       } : {}),
-      attachments: Array.isArray(run.messageAttachments)
-        ? run.messageAttachments.map((attachment) => ({ ...attachment }))
-        : [],
+      attachments: promptAttachments,
       userMessages: runUserMessages.flatMap((message, index) => {
         const rawText = String(message?.text ?? "");
         const role = message?.role === "agent" && message?.kind === "subagent" ? "agent" : "user";
@@ -533,20 +538,14 @@ export function createDesktopSnapshotFactory({
         const receiptAttachments = Array.isArray(receipt?.result?.attachments)
           ? receipt.result.attachments
           : [];
-        const runAttachments = clientUserMessageId === String(run.clientUserMessageId ?? "")
-          && Array.isArray(run.messageAttachments)
-          ? run.messageAttachments
-          : [];
-        const promptTaskReferences = role === "user"
-          ? userTaskReferencePromptDetails(rawText)?.references ?? []
-          : [];
-        const attachments = (
-          receiptAttachments.length
-            ? receiptAttachments
-            : runAttachments.length
-              ? runAttachments
-              : promptTaskReferences
-        ).map((attachment) => ({ ...attachment }));
+        const rootAttachments = role === "user" && clientUserMessageId
+          && clientUserMessageId === String(run.clientUserMessageId ?? "") ? promptAttachments : [];
+        const messageAttachments = role === "user" && Array.isArray(message.attachments) ? message.attachments : [];
+        const messageTaskReferences = role === "user" ? userTaskReferencePromptDetails(rawText)?.references ?? [] : [];
+        const attachments = messageAttachmentsWithTaskReferences(
+          [receiptAttachments, rootAttachments, messageAttachments].find((source) => source.length) ?? [],
+          receiptAttachments, rootAttachments, messageAttachments, messageTaskReferences,
+        );
         if (!text && !attachments.length) return [];
         return [{
           itemId: String(message.itemId ?? ""),
