@@ -2563,7 +2563,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   } else {
     await localSessionReady;
   }
-  const commandId = previewAccess?.commandId ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
+  const commandId = previewAccess?.commandId
+    ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
@@ -2621,7 +2622,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     shouldRetry: (error) => action !== "opencode-credentials" && !signal?.aborted
       && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
-  if (payload.receiptId === commandId) {
+  if (commandId && payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
       console.warn(`Agent Hub control acknowledgement failed: ${error.message}`);
     });

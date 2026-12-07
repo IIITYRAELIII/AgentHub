@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import { protectRuntimeDirectory } from "./runtime-security.mjs";
+import { protectRuntimeDirectory, windowsCurrentUserCrypt } from "./runtime-security.mjs";
 import { githubGitConfig, githubProfileSelection } from "./github-git-profile.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { GitHubBrowserAuthorization } from "../network/github-browser-authorization.mjs";
@@ -13,31 +12,8 @@ const encrypted = value => typeof value === "string" && /^[A-Za-z0-9+/]+={0,2}$/
 const reconnect = () => new Error("Переподключите GitHub-аккаунт");
 const unavailable = () => new Error("Обновление авторизации GitHub пока недоступно. Повторите операцию позже.");
 
-// Current-user DPAPI. Plaintext crosses private redirected stdin/stdout only;
-// never a command argument, environment variable, diagnostic or shell source.
 export function windowsAccountCrypt(value, decrypt = false) {
-  if (process.platform !== "win32") throw new Error("GitHub secure storage requires Windows DPAPI");
-  const script = "$ErrorActionPreference='Stop'; try { Add-Type -AssemblyName System.Security; "
-    + "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
-    + "$r=[Security.Cryptography.ProtectedData]::" + (decrypt ? "Unprotect" : "Protect")
-    + "($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); "
-    + "[Console]::Write([Convert]::ToBase64String($r)) } catch { exit 1 }";
-  return new Promise((resolve, reject) => {
-    const child = spawn(path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-      ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
-    let output = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", chunk => { output += chunk; });
-    const timer = setTimeout(() => child.kill(), 15_000);
-    child.once("error", () => { clearTimeout(timer); reject(new Error("GitHub secure storage is unavailable")); });
-    child.once("close", code => {
-      clearTimeout(timer);
-      if (code !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(output.trim())) reject(new Error("GitHub secure storage is unavailable"));
-      else resolve(Buffer.from(output.trim(), "base64"));
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(Buffer.from(value).toString("base64"));
-  });
+  return windowsCurrentUserCrypt(value, decrypt, "GitHub secure storage");
 }
 
 export async function atomicAccountFile(file, value) {

@@ -4513,15 +4513,11 @@ function renderStreamStatusCard(task, title, presentation) {
   ]);
 }
 
-function savedActivityRailCollapsed() {
-  try {
-    return localStorage.getItem(ACTIVITY_RAIL_COLLAPSED_KEY) === "true";
-  } catch {
-    return false;
-  }
-}
+let activityStreamsCollapsed = false;
+try {
+  activityStreamsCollapsed = localStorage.getItem(ACTIVITY_RAIL_COLLAPSED_KEY) === "true";
+} catch {}
 
-let activityRailCollapsed = savedActivityRailCollapsed();
 let activityRailTraceContext = null;
 let observedRailCards = new Map();
 
@@ -4558,16 +4554,16 @@ function traceActivityRail() {
 }
 
 function applyActivityRailState({ persist = false } = {}) {
-  activityRail?.toggleAttribute("data-collapsed", activityRailCollapsed);
-  activityRailToggle?.setAttribute("aria-expanded", String(!activityRailCollapsed));
+  activityRail?.toggleAttribute("data-collapsed", activityStreamsCollapsed);
+  activityRailToggle?.setAttribute("aria-expanded", String(!activityStreamsCollapsed));
   if (activityRailToggle) {
-    activityRailToggle.title = activityRailCollapsed
+    activityRailToggle.title = activityStreamsCollapsed
       ? "Развернуть активные потоки"
       : "Свернуть активные потоки";
   }
   if (!persist) return;
   try {
-    localStorage.setItem(ACTIVITY_RAIL_COLLAPSED_KEY, String(activityRailCollapsed));
+    localStorage.setItem(ACTIVITY_RAIL_COLLAPSED_KEY, String(activityStreamsCollapsed));
   } catch {
     // Недоступный localStorage не мешает сворачивать панель в текущей сессии.
   }
@@ -5311,7 +5307,7 @@ taskList.addEventListener("toggle", (event) => {
 }, true);
 
 activityRailToggle?.addEventListener("click", () => {
-  activityRailCollapsed = !activityRailCollapsed;
+  activityStreamsCollapsed = !activityStreamsCollapsed;
   applyActivityRailState({ persist: true });
 });
 const selectActivityTask = (event) => {

@@ -138,6 +138,7 @@ export class HubMcpServer {
 
   async start() {
     if (this.running) return this.url;
+    await this.service.resumeBrowserSessions?.();
     this.#server = createServer((request, response) => {
       void this.#handle(request, response).catch((error) => {
         this.#capture(error, "request");
@@ -163,13 +164,14 @@ export class HubMcpServer {
 
   async close() {
     const server = this.#server;
+    const browserStop = this.service.stopBrowserSessions?.();
     this.#server = null;
     this.#url = null;
-    if (!server?.listening) return;
-    await new Promise((resolve, reject) => {
+    const listenerStop = server?.listening && new Promise((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve());
       server.closeAllConnections?.();
     });
+    await Promise.all([browserStop, listenerStop]);
   }
 
   async #handle(request, response) {
@@ -257,6 +259,7 @@ export class HubMcpServer {
         this.mcpAdmissionCoordinator?.observeOperation("tool-call-completed", {
           serverName: "agent_hub", requestId, toolName, rpcRequestId: String(rpcRequestId ?? "") || null,
         });
+        if (toolName === "hub_browser_call") return structuredContent;
         return {
           content: [{ type: "text", text: JSON.stringify(structuredContent, null, 2) }],
           structuredContent,

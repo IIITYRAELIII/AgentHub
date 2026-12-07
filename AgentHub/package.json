@@ -65,6 +65,8 @@
     "saxes": "6.0.0",
     "unpdf": "2.2.3",
     "yauzl": "3.4.0",
-    "zod": "4.6.5"
+    "zod": "4.6.5",
+    "@modelcontextprotocol/sdk": "1.31.0",
+    "@playwright/mcp": "0.0.86"
   }
 }

@@ -43,7 +43,7 @@
     onChange = () => {},
   } = {}) {
     if (!section || !toggle || !key) return null;
-    const workspaceChoices = workspaceScoped ? new Map() : null;
+    const choices = new Map();
     let preferenceKey = workspaceScoped ? null : key;
     let collapsed = preferenceKey ? storedBoolean(storage, preferenceKey) : false;
     const sync = () => {
@@ -53,10 +53,17 @@
       toggle.title = collapsed ? collapsedTitle : expandedTitle;
       return collapsed;
     };
+    const setPreferenceKey = (nextKey) => {
+      if (nextKey === preferenceKey) return false;
+      preferenceKey = nextKey;
+      collapsed = nextKey ? choices.get(nextKey) ?? storedBoolean(storage, nextKey) : false;
+      sync();
+      return true;
+    };
     const toggleSection = () => {
       if (!preferenceKey) return;
       collapsed = persistBoolean(storage, preferenceKey, !collapsed);
-      workspaceChoices?.set(preferenceKey, collapsed);
+      choices.set(preferenceKey, collapsed);
       sync();
       onChange(collapsed);
     };
@@ -75,13 +82,7 @@
         return collapsed;
       },
       setWorkspace(id) {
-        if (!workspaceChoices) return false;
-        const nextKey = id ? `${key}:${id}` : null;
-        if (nextKey === preferenceKey) return false;
-        preferenceKey = nextKey;
-        collapsed = nextKey ? workspaceChoices.get(nextKey) ?? storedBoolean(storage, nextKey) : false;
-        sync();
-        return true;
+        return workspaceScoped ? setPreferenceKey(id ? `${key}:${id}` : null) : false;
       },
       sync,
     });

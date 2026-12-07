@@ -7,6 +7,7 @@
     task: Object.freeze({ minimumWidth: 180, property: "--task-rail-width", selector: "[data-task-rail]", title: "Изменить ширину левой панели. Двойной клик — сбросить." }),
     activity: Object.freeze({ minimumWidth: 220, property: "--activity-rail-width", selector: "[data-activity-rail]", title: "Изменить ширину правой панели. Двойной клик — сбросить." }),
   });
+  const ACTIVITY_BROWSER_STORAGE_SIDE = "activityBrowser";
 
   function normalizedWidth(value) {
     const width = Number(value);
@@ -26,7 +27,7 @@
     try {
       const parsed = JSON.parse(storage?.getItem(STORAGE_KEY) || "{}");
       if (!parsed || typeof parsed !== "object") return {};
-      return Object.fromEntries(Object.keys(PANEL_CONFIG).flatMap((side) => {
+      return Object.fromEntries([...Object.keys(PANEL_CONFIG), ACTIVITY_BROWSER_STORAGE_SIDE].flatMap((side) => {
         const width = normalizedWidth(parsed[side]);
         return width === null ? [] : [[side, width]];
       }));
@@ -36,7 +37,7 @@
   }
 
   function persistWidth(storage, side, width) {
-    if (!PANEL_CONFIG[side]) return storedWidths(storage);
+    if (!PANEL_CONFIG[side] && side !== ACTIVITY_BROWSER_STORAGE_SIDE) return storedWidths(storage);
     const selectedWidth = normalizedWidth(width);
     if (selectedWidth === null) return storedWidths(storage);
     const widths = { ...storedWidths(storage), [side]: selectedWidth };
@@ -134,7 +135,8 @@
       clearWidth(workspace, "activity");
       if (!desktopChatWithTaskRail()) return;
       const saved = storedWidths(storage);
-      if (saved.task === undefined && saved.activity === undefined) return;
+      const activityWidth = saved.activity;
+      if (saved.task === undefined && activityWidth === undefined) return;
       const defaults = layout();
       const taskGap = Math.max(0, defaults.chat.left - defaults.task.right);
       if (root.dataset.activityRailVisibility === "hidden") {
@@ -147,13 +149,13 @@
         + Math.max(0, defaults.activity.left - defaults.chat.right);
       const fitted = fitPanelWidths({
         taskWidth: saved.task ?? defaults.task.width,
-        activityWidth: saved.activity ?? defaults.activity.width,
+        activityWidth: activityWidth ?? defaults.activity.width,
         availableWidth: defaults.workspace.width - gapWidth - CENTER_MINIMUM_WIDTH,
         customTask: saved.task !== undefined,
-        customActivity: saved.activity !== undefined,
+        customActivity: activityWidth !== undefined,
       });
       if (saved.task !== undefined) applyWidth(workspace, "task", fitted.task);
-      if (saved.activity !== undefined) applyWidth(workspace, "activity", fitted.activity);
+      if (activityWidth !== undefined) applyWidth(workspace, "activity", fitted.activity);
     }
 
     function schedulePositions() {
