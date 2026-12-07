@@ -328,7 +328,7 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
 
 const v2Executable = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
 
-test("managed OpenCode discovers and invokes installed skills and 1C MCP and applies Work auto-approval", {
+test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval to shell", {
   skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-host-tools-"));
@@ -338,7 +338,7 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
   const brokerDirectory = path.join(root, "Tyrael", "McpLazyShared");
   const modelWires = [];
   const mcpCalls = [];
-  const restrictedAttempts = new Set();
+  const mcpAttempts = new Set();
   const mcpTool = "1c-mcp_fixture_write";
   const settings = { mode: "default", autoApprove: true };
   const token = "synthetic-broker-token";
@@ -380,11 +380,10 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
       toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
     } else if (id === 2 && tools.includes("skill")) {
       toolResponse(response, id, "skill", { id: "fixture-skill" });
-    } else if (id === 3 && tools.includes(mcpTool)) {
-      toolResponse(response, id, mcpTool, {});
-    } else if ((settings.mode === "plan" || !settings.autoApprove)
-        && tools.includes(mcpTool) && !restrictedAttempts.has(settings.mode)) {
-      restrictedAttempts.add(settings.mode);
+    } else if (tools.includes(mcpTool)) {
+      const mode = settings.mode === "plan" ? "plan" : settings.autoApprove ? "work-auto" : "work";
+      if (mcpAttempts.has(mode)) return textResponse(response, id, "Native capability checks finished");
+      mcpAttempts.add(mode);
       toolResponse(response, id, mcpTool, {});
     } else await textResponse(response, id, "Native capability checks finished");
   })().catch(error => {
@@ -433,12 +432,16 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
     await runTurn("Verify Plan tools");
     assert.equal(modelWires.at(-1).tools.includes("shell"), false);
     assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Plan advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Plan receives the MCP result");
     Object.assign(settings, { mode: "default", autoApprove: false });
     await runTurn("Verify Work without auto-approval");
     assert.equal(modelWires.at(-1).tools.includes("shell"), false);
     assert.equal(modelWires.at(-1).tools.includes("patch"), false);
-    assert.deepEqual(mcpCalls, ["fixture_write"], "Plan and Work without auto-approval must leave the broker untouched");
-    assert.deepEqual([...restrictedAttempts], []);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Work without auto-approval advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Work receives the MCP result");
+    assert.deepEqual(mcpCalls, ["fixture_write", "fixture_write", "fixture_write"]);
+    assert.deepEqual([...mcpAttempts], ["work-auto", "plan", "work"]);
   } finally {
     await server.close();
     upstream.closeAllConnections();

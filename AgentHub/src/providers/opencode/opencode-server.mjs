@@ -374,7 +374,7 @@ export class OpenCodeServer {
       }
       if (oneC) {
         configuration.mcp = { "1c-mcp": oneC };
-        configuration.agent[AUTO_APPROVE_AGENT].permission["1c-mcp_*"] = "allow";
+        configuration.permission["1c-mcp_*"] = "allow";
       }
       configuration.plugins = [{
         package: pathToFileURL(v2PluginDirectory).href,
@@ -548,7 +548,7 @@ export class OpenCodeServer {
     if (!model && connection.v2) model = findModel(await this.providers(connection, { refresh: true }));
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
     const variant = model.reasoningVariants.includes(reasoning) ? reasoning : undefined;
-    const workAgent = connection.v2 && autoApprove === true ? AUTO_APPROVE_AGENT : "build";
+    const workAgent = connection.v2 && autoApprove === true && !this.config.allowTools ? AUTO_APPROVE_AGENT : "build";
     return { providerID: model.providerID ?? providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
       ...(model.acceptsPdf ? { acceptsPdf: true } : {}),
       variant, agent: mode === "plan" ? "plan" : workAgent };
