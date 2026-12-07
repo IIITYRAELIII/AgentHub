@@ -1610,6 +1610,7 @@ async function nativeHubToolFixture(toolExecutable, t) {
   const observed = [];
   const missingTaskId = "00000000-0000-0000-0000-000000000000";
   const failedCalls = new Map();
+  let currentRun;
   const completed = new Map();
   let requests = 0;
   let providerServer, origin;
@@ -1663,6 +1664,18 @@ async function nativeHubToolFixture(toolExecutable, t) {
       toolResponse(res, requests, "hub_task_get", { task_id: missingTaskId });
     } else if (step === 3) {
       assert.match(JSON.stringify(result()), /task not found|\u0417\u0430\u0434\u0430\u0447\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430/u);
+      const { sessionID, messageID, callID } = failedCalls.get(currentRun.threadId);
+      const connection = await providerServer.connect();
+      let errorPart;
+      if (connection.v2) {
+        const view = await readOpenCodeV2Turn(connection.request, openCodeV2Route(sessionID), projectRoot, currentRun.turnId);
+        errorPart = view.steps.find(item => item.id === messageID).content.find(part => part.id === callID);
+      } else {
+        const route = "/session/" + encodeURIComponent(sessionID) + "/message/" + encodeURIComponent(messageID);
+        const message = await connection.request(route, { directory: projectRoot });
+        errorPart = message.parts.find(part => part.callID === callID);
+      }
+      assert.equal(errorPart.state.status, "error");
       toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
     } else if (step === 4) {
       assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
@@ -1767,21 +1780,10 @@ async function nativeHubToolFixture(toolExecutable, t) {
       assert.equal(await providerServer.callHubTool({
         tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null);
+      currentRun = run;
       await adapter.launchTurn(run, "Read context and the exact synthetic task");
       await waitFor(() => completed.has(run.id), "native tool terminal");
       assert.equal(completed.get(run.id).answer, "Native tools completed");
-      const { sessionID, messageID, callID } = failedCalls.get(native.threadId);
-      const connection = await providerServer.connect();
-      let errorPart;
-      if (connection.v2) {
-        const view = await readOpenCodeV2Turn(connection.request, openCodeV2Route(sessionID), projectRoot, run.turnId);
-        errorPart = view.steps.find(item => item.id === messageID).content.find(part => part.id === callID);
-      } else {
-        const route = "/session/" + encodeURIComponent(sessionID) + "/message/" + encodeURIComponent(messageID);
-        const message = await connection.request(route, { directory: projectRoot });
-        errorPart = message.parts.find(part => part.callID === callID);
-      }
-      assert.equal(errorPart.state.status, "error");
       assert.equal(await providerServer.callHubTool({
         tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null, "terminal turns retire their read authority");
