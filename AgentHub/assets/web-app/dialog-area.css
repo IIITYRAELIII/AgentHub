@@ -39,13 +39,7 @@ html[data-view="chat"][data-surface][data-theme] {
 --task-rail-width: clamp(230px, 16vw, 280px);
 --activity-rail-width: clamp(300px, 19vw, 340px);
 --dialog-tabs-block-padding: var(--dialog-stream-tabs-inset-top, 3px);
---dialog-tabs-full-height: calc(var(--dialog-stream-tabs-height) + 2 * var(--dialog-tabs-block-padding));
---dialog-header-height: var(--dialog-tabs-full-height);
-
-&:not([data-surface="mobile"]):not([data-activity-rail-visibility="hidden"]):has(.activity-rail[data-activity-headings-stacked]) {
-  /* Fit both heading buttons when the right column is too narrow for one row. */
-  --dialog-header-height: max(var(--dialog-tabs-full-height), 5.5rem);
-}
+--dialog-header-height: calc(var(--dialog-stream-tabs-height) + 2 * var(--dialog-tabs-block-padding));
 
 &:not([data-surface="mobile"]) :is(.task-rail > .task-rail-head, .activity-rail-head) {
   align-content: center;
@@ -59,6 +53,16 @@ html[data-view="chat"][data-surface][data-theme] {
 &:not([data-surface="mobile"]) .task-rail > .task-rail-head {
   border-top-left-radius: inherit;
   border-top-right-radius: inherit;
+}
+
+&:not([data-surface="mobile"]) .activity-rail[data-activity-headings-stacked] .activity-rail-head {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  row-gap: 0;
+}
+
+&:not([data-surface="mobile"]) .activity-rail[data-activity-headings-stacked] .activity-rail-toggle {
+  min-height: 0;
+  padding-block: 0;
 }
 
 &:not([data-surface="mobile"]) .task-rail > .task-search {

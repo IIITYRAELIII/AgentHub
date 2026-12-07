@@ -55,19 +55,29 @@ test("chat headers have equal heights and center stream tabs in every theme", as
       assert.equal(searchGap, 6, id + " Workspace search gap");
       assert.ok(controlsReachable, id + " Workspace buttons and search must receive clicks");
       assert.ok(above > 0 && Math.abs(above - below) <= 1, `${id}: ${above}px above, ${below}px below`);
+      const tasks = page.locator("[data-activity-task-toggle]");
+      const streams = page.locator("[data-activity-rail-toggle]");
+      for (const [toggle, visibleColumns] of [[tasks, 1], [streams, 0], [tasks, 1], [streams, 2]]) {
+        await toggle.click();
+        await page.locator(`html[data-activity-column-count="${visibleColumns}"]`).waitFor();
+        // The rail chooses its rows after measuring the new column width.
+        await page.waitForFunction(({ height, visibleColumns }) => {
+          const right = document.querySelector(".activity-rail-head");
+          const bounds = right.getBoundingClientRect();
+          const buttons = [...right.querySelectorAll("button")];
+          const [first, second] = buttons.map(button => button.getBoundingClientRect());
+          const stacked = right.parentElement.hasAttribute("data-activity-headings-stacked");
+          return (visibleColumns !== 0 || stacked) && (!stacked || first.bottom <= second.top)
+            && [right, document.querySelector(".stream-tabs"), document.querySelector(".task-rail-head")]
+              .every(node => node.getBoundingClientRect().height === height)
+            && buttons.every(button => {
+              const rect = button.getBoundingClientRect();
+              return rect.top >= bounds.top && rect.bottom <= bounds.bottom
+                && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+            });
+        }, { height: headers[0].height, visibleColumns });
+      }
     }
-    await page.locator("[data-activity-task-toggle]").click();
-    await page.locator("[data-activity-rail-toggle]").click();
-    await page.waitForFunction(() => {
-      const rail = document.querySelector(".activity-rail[data-activity-headings-stacked]");
-      if (!rail) return false;
-      const header = rail.querySelector(".activity-rail-head").getBoundingClientRect();
-      const tasks = rail.querySelector("[data-activity-task-toggle]").getBoundingClientRect();
-      const streams = rail.querySelector("[data-activity-rail-toggle]").getBoundingClientRect();
-      return header.top <= tasks.top && tasks.bottom <= streams.top && streams.bottom <= header.bottom
-        && [".stream-tabs", ".task-rail > .task-rail-head"].every(selector =>
-          document.querySelector(selector).getBoundingClientRect().height === header.height);
-    });
   } finally { await browser.close(); }
 });
 
