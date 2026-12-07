@@ -54,6 +54,10 @@ for (const accepted of [true, false]) {
       await openFixture(page, { fixtureSnapshot: initial });
       await page.evaluate(() => {
         document.documentElement.dataset.view = "dashboard";
+        const columns = document.querySelector("[data-task-board-status-columns]");
+        window.__boardRebuilds = 0;
+        const observer = new MutationObserver(records => { window.__boardRebuilds += records.length; });
+        observer.observe(columns, { childList: true });
         const send = window.__agentHubVscode.postMessage;
         window.__heldBoardMoves = [];
         window.__agentHubVscode.postMessage = (message) => {
@@ -67,6 +71,7 @@ for (const accepted of [true, false]) {
       assert.equal(await card.getAttribute("aria-busy"), "true");
       assert.equal(await card.locator("[data-board-task-pending]").textContent(), "Сохраняется…");
       assert.equal(await card.getAttribute("data-board-task-movable"), null);
+      await page.evaluate(() => { window.__boardRebuilds = 0; });
       await dropTask(page, '[data-board-destination="notes"]');
       assert.equal(await page.evaluate(() => window.__heldBoardMoves.length), 1);
       const next = { ...initial, version: "confirmed-move", boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }] };
@@ -91,6 +96,8 @@ for (const accepted of [true, false]) {
         })));
       assert.equal(await page.locator('[data-board-task-id="board-drag"] [data-board-task-pending]').count(), 0);
       assert.equal(await page.evaluate(() => window.__heldBoardMoves.length), 1);
+      assert.equal(await page.evaluate(() => window.__boardRebuilds), accepted ? 1 : 0,
+        "clearing pending does not rebuild the board after applying the result");
     } finally { await browser.close(); }
   });
 }

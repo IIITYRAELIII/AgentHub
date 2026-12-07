@@ -386,6 +386,28 @@ test("queued thumbnail failure and recovered paint survive a reporter outage und
   assert.equal(restored.trace.diagnostics().pending, 0);
 });
 
+test("board move diagnostics survive a collector outage and reload under one command ID", async () => {
+  const { trace, storage, wallNow } = fixture();
+  trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  const id = "board-move-original";
+  trace.record("ui-interaction", "board-move-drop", 1, id);
+  trace.record("ui-control", "http-control-resource", 90, id,
+    { trigger: "board-task-move", httpRequestId: "wire-retry", fetchCount: 1, fetchInvokedAtMs: wallNow() });
+  trace.record("ui-render", "board-move-settled-paint", 120, id);
+  assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
+  await trace.flush();
+  const reopened = fixture(storage);
+  const spans = [];
+  reopened.trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
+  await reopened.trace.flush();
+  assert.deepEqual(spans.map(span => [span.commandId, span.metadata.action, span.monotonicDurationMs]), [
+    [id, "board-move-drop", 1], [id, "http-control-resource", 90], [id, "board-move-settled-paint", 120],
+  ]);
+  assert.equal(spans[1].metadata.httpRequestId, "wire-retry");
+  assert.equal(spans[1].metadata.fetchCount, 1);
+  assert.equal(reopened.trace.diagnostics().retainedUpload, 0);
+});
+
 test("exact final receipt and paint are replayed after a trace outage and reload", async () => {
   const first = fixture();
   first.trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });

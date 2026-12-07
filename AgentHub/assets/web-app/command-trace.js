@@ -65,6 +65,11 @@
   }
   const citedHistoryDiagnostic = (event) => historyCitationDiagnostic(event)
     && (event.metadata.historyCitationReferenceCount > 0 || citedHistoryFinals.has(historyCitationKey(event)));
+  const boardMoveDiagnostic = (event) => {
+    const metadata = event?.metadata;
+    return metadata?.trigger === "board-task-move" || (typeof metadata?.action === "string"
+      && (metadata.action.startsWith("board-move-") || metadata.action.startsWith("http-board-move-")));
+  };
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
@@ -117,7 +122,8 @@
     const cutoff = Date.now() - UPLOAD_TRACE_TTL_MS;
     const saved = JSON.parse(global.localStorage?.getItem(UPLOAD_TRACE_KEY) || "[]");
     if (Array.isArray(saved)) for (const event of saved.slice(-MAX_PENDING)) {
-      if ((retainDiagnostic(event) || historyCitationDiagnostic(event)) && typeof event.traceEventId === "string"
+      if ((retainDiagnostic(event) || historyCitationDiagnostic(event) || boardMoveDiagnostic(event))
+        && typeof event.traceEventId === "string"
         && Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= cutoff
         && event.observedAtMs <= Date.now() + 60_000) {
         if (historyCitationDiagnostic(event)) rememberCitedHistoryFinal(event);
@@ -148,12 +154,12 @@
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
       const retryable = events.filter(event => retainDiagnostic(event)
-        || citedHistoryDiagnostic(event) || event.stage === "ui-render-sample");
+        || citedHistoryDiagnostic(event) || boardMoveDiagnostic(event) || event.stage === "ui-render-sample");
       let cacheChanged = false;
-      // Persist additional history evidence only after a failed transmission.
+      // Persist additional operation evidence only after a failed transmission.
       // The successful rendering and reporting path uses the original batch.
       for (const event of retryable) {
-        if (event.traceEventId || !citedHistoryDiagnostic(event)) continue;
+        if (event.traceEventId || (!citedHistoryDiagnostic(event) && !boardMoveDiagnostic(event))) continue;
         event.traceEventId = newId();
         retainedUploadEvents.set(event.traceEventId, event);
         cacheChanged = true;

@@ -105,8 +105,12 @@ export function createDesktopControlRouter({
     },
   }) : null;
 
-  function serializeDesktopMutation(operation) {
-    const next = mutationQueue.catch(() => {}).then(operation);
+  function serializeDesktopMutation(operation, timing = null) {
+    const queued = timing?.start("desktop-mutation-queue");
+    const next = mutationQueue.catch(() => {}).then(() => {
+      queued?.("succeeded");
+      return operation();
+    });
     mutationQueue = next.catch(() => {});
     return next;
   }
@@ -243,7 +247,7 @@ export function createDesktopControlRouter({
       } else if (mutations.has(action)) {
         const execute = () => concurrentMutations.has(action)
           ? measuredHandler()
-          : serializeDesktopMutation(measuredHandler);
+          : serializeDesktopMutation(measuredHandler, action === "board-task-move" ? context?.boardTiming : null);
         const commandId = reportId ? FEEDBACK_RECEIPT_PREFIX + reportId : String(context?.commandId ?? "").trim();
         if (!receipts || !commandId || !durableMutations.has(action)) {
           result = await mutationResultForClient(await execute(), context);
@@ -273,7 +277,7 @@ export function createDesktopControlRouter({
                 : null,
             traceContext: { commandId: traceCommandId || commandId, transport: traceTransport, action },
           });
-          const durableResult = action === "send-message" && commandTrace?.measureBestEffort
+          const durableResult = ["send-message", "board-task-move"].includes(action) && commandTrace?.measureBestEffort
             ? await commandTrace.measureBestEffort({
               commandId: traceCommandId || commandId, stage: "desktop-receipt-return", transport: traceTransport,
               metadata: context?.traceWireId ? { wireRequestId: context.traceWireId } : {},

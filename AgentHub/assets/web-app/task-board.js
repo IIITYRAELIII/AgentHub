@@ -1532,10 +1532,10 @@
     const params = destination.startsWith("workspace:")
       ? { bucket: "workspace", workspaceId: destination.slice(10) } : { bucket: destination };
     if (!["backlog", "notes", "workspace"].includes(params.bucket)) return;
-    const requestId = `board-move:${task.id}:${window.crypto?.randomUUID?.()
-      || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
-    pendingBoardMoves.set(task.id, { requestId, destination, status, phase: "move" });
-    showBoardTaskPending(task.id);
+    const trace = window.AgentHubCommandTrace;
+    const requestId = trace.newId(), started = trace.now();
+    pendingBoardMoves.set(task.id, { requestId, destination, status, phase: "move", started });
+    trace.measure("ui-interaction", "board-move-drop", () => showBoardTaskPending(task.id), requestId);
     emit("move", { id: task.id, ...params, beforeId, requestId });
   }
 
@@ -3503,8 +3503,8 @@
       if (type === "status" && pendingMove?.phase === "status" && pendingMove.requestId !== requestId) return;
       if (pendingMove?.requestId === requestId && pendingMove.phase === type) {
         pendingBoardMoves.delete(id);
+        const task = state.tasks.find((item) => item.id === id);
         if (type === "move" && succeeded && pendingMove.status) {
-          const task = state.tasks.find((item) => item.id === id);
           if (task && task.status !== "done" && destinationValue(task) === pendingMove.destination
             && taskWorkflowStatus(task) !== pendingMove.status) {
             if (state.savingStatusTaskId == null) {
@@ -3520,8 +3520,25 @@
         if (type === "status" && !succeeded) {
           window.AgentHub?.toast("Задача перенесена, но изменить статус не удалось. Текущий статус сохранён.");
         }
-        renderBoard();
-        renderWorkspacePanel();
+        if (type === "status" && state.savingStatusTaskId === id) {
+          state.savingStatusTaskId = null;
+          renderOpenTaskCard();
+        }
+        const trace = window.AgentHubCommandTrace;
+        trace.measure("ui-render", "board-move-pending-dom", () => {
+          if (!task) return;
+          invalidateProjection(boardProjection, [task]);
+          invalidateWorkspacePanel([task]);
+          syncVisibleProjection();
+        }, requestId);
+        if (!pendingBoardMoves.has(id)) trace.afterPaint("ui-render", "board-move-settled-paint", pendingMove.started,
+          requestId, { render: succeeded ? "confirmed" : "rejected" }, () => {
+            const cards = document.querySelectorAll(`[data-board-task-id="${CSS.escape(id)}"]`);
+            const visible = [...cards].filter(card => card.checkVisibility());
+            if (!visible.length) return { outcome: "cancelled", metadata: { decision: "card-not-visible" } };
+            const pending = visible.some(card => card.querySelector("[data-board-task-pending]"));
+            return { outcome: pending ? "failed" : "succeeded" };
+          }, () => !boardTaskPending(id));
       }
       if (type === "update" && state.savingTaskId === id) {
         state.savingTaskId = null;

@@ -2191,6 +2191,12 @@ async function hubFetchResponse(input, init, retrySession = true, traceId) {
       if (traceId?.exactTracePage && action !== "transport") {
         return commandTrace.measure("ui-control", `http-history-device-${action}`, operation, traceId.traceRequestId);
       }
+      if (traceId?.traceBoardMove) {
+        const stage = action === "transport" ? "headers" : action;
+        return commandTrace.measure("ui-control", `http-board-move-${stage}`, operation, traceId.traceRequestId,
+          response => ({ metadata: { httpRequestId: traceId.wireRequestId,
+            ...(response ? { statusCode: response.status } : {}) } }));
+      }
       return operation();
     };
     // Refreshing the session re-issues the HttpOnly cookie that the request below
@@ -2505,13 +2511,13 @@ async function readTracedHttpJson(response, traceId, requestId, surface, { recor
   }
 }
 
-async function readHistoryHttpResponse(response, traceId, requestId, { recordResource = true } = {}) {
+async function readMeasuredHttpResponse(response, traceId, requestId, surface, { recordResource = true } = {}) {
   const measure = (action, operation) => commandTrace.measure("ui-control", action, operation, traceId);
   try {
-    const text = await measure("http-history-body", () => response.text());
-    return measure("http-history-json-parse", () => JSON.parse(text));
+    const text = await measure(`http-${surface}-body`, () => response.text());
+    return measure(`http-${surface}-json-parse`, () => JSON.parse(text));
   } finally {
-    if (recordResource) recordHttpResource(response, traceId, requestId, "history");
+    if (recordResource) recordHttpResource(response, traceId, requestId, surface);
   }
 }
 
@@ -2523,7 +2529,7 @@ function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, t
   let fetchCount = 0;
   let fetchInvokedAtMs;
   return {
-    pathname, traceRequestId, exactTracePage,
+    pathname, traceRequestId, wireRequestId, exactTracePage, traceBoardMove: trigger === "board-task-move",
     onFetch() {
       fetchCount += 1;
       fetchInvokedAtMs = Date.now();
@@ -2546,7 +2552,9 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   if (action === "snapshot" && !params.messageReceiptIds?.length) return readSnapshot(params, signal);
   const historyTraceId = action === "task-history" ? params.clientTraceId : "";
   const exactTracePage = Boolean(historyTraceId && params.tracePage?.groupId);
-  const interactiveTrigger = action === "select-task" ? "stream-selection"
+  const boardMove = action === "board-task-move";
+  const interactiveTrigger = boardMove ? action
+    : action === "select-task" ? "stream-selection"
     : action === "cancel-run" ? "stop-run"
     : action === "move-stream" ? "move-stream"
     : action === "deferred-input" ? "deferred-input"
@@ -2599,13 +2607,22 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
           ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
       }, LONG_CONTROL_ACTIONS.has(action) ? LONG_CONTROL_TIMEOUT_MS : DEFAULT_CONTROL_TIMEOUT_MS,
       transportTrace);
-      const result = await (historyTraceId
-        ? readHistoryHttpResponse(response, historyTraceId, wireRequestId, { recordResource: !addressedAttempt })
-        : controlTraceId ? readTracedHttpJson(response, controlTraceId, wireRequestId, "control",
-          { recordResource: !addressedAttempt })
-        : response.json()).catch(() => ({}));
+      const readBody = () => {
+        const options = { recordResource: !addressedAttempt };
+        if (historyTraceId) return readMeasuredHttpResponse(response, historyTraceId, wireRequestId, "history", options);
+        if (boardMove && controlTraceId) return readMeasuredHttpResponse(response, controlTraceId, wireRequestId, "board-move", options);
+        if (controlTraceId) return readTracedHttpJson(response, controlTraceId, wireRequestId, "control", options);
+        return response.json();
+      };
+      const result = await readBody().catch(error => {
+        if (boardMove && response.ok) throw error;
+        return {};
+      });
       signal?.throwIfAborted();
-      if (!response.ok || result.ok === false) throw httpControlError(response.status, result);
+      if (!response.ok || result?.ok === false) throw httpControlError(response.status, result);
+      if (boardMove && (!result?.result || typeof result.result !== "object" || Array.isArray(result.result))) {
+        throw new Error("Сервер не подтвердил перенос задачи.");
+      }
       outcome = "succeeded";
       return result;
     } finally {
@@ -4514,9 +4531,9 @@ async function uploadAttachment(attachment, options) {
   return payload.path;
 }
 
-async function runAction(operation, onError = null) {
+async function runAction(operation, onError = null, commandId) {
   try {
-    return await commandTrace.measure("ui-interaction", "intent-handler", operation);
+    return await commandTrace.measure("ui-interaction", "intent-handler", operation, commandId);
   } catch (error) {
     onError?.(error);
     agentHub.toast(error?.agentHubComposerRecoveryFailed === true
@@ -5954,6 +5971,7 @@ document.addEventListener("agenthub:board-action", (event) => {
   let succeeded = false;
   let actionError = "";
   let cancelled = false;
+  const moveTraceId = detail.type === "move" ? detail.requestId : undefined;
   void runAction(async () => {
     if (!lastSnapshot?.boardLayout && ["move-column", "update-comment"].includes(detail.type)) {
       agentHub.toast("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -5984,6 +6002,7 @@ document.addEventListener("agenthub:board-action", (event) => {
     const action = actions[detail.type];
     if (!action) return;
     const { type: _type, ...params } = detail;
+    if (moveTraceId) params.clientTraceId = moveTraceId;
     if (detail.type === "status") params.statusMode = "manual";
     if (lastSnapshot && ["move", "status"].includes(detail.type)) params.responseView = "task-board";
     let result = await control(action, params);
@@ -6008,7 +6027,7 @@ document.addEventListener("agenthub:board-action", (event) => {
     if (detail.type === "update") agentHub.toast("Изменения сохранены");
     if (detail.type === "status") agentHub.toast("Статус задачи изменён");
     if (detail.type === "remove") agentHub.toast("Задача удалена");
-  }, error => { actionError = String(error?.message ?? error); }).finally(() => {
+  }, error => { actionError = String(error?.message ?? error); }, moveTraceId).finally(() => {
     window.AgentHubTaskBoard?.finishAction?.({
       type: detail.type,
       id: detail.id,

@@ -85,10 +85,15 @@ function createMutationOwner(store, { scope, mutations, reads, managedEffects = 
       if (typeof property === "string" && mutations.has(property)) {
         const value = Reflect.get(store, property, store);
         if (typeof value !== "function") return undefined;
-        return (...args) => store.runMutation(
-          () => { assertTaskOperationExecuting(); return value.apply(store, args); },
-          { requestId: mutationIdentity(scope, property, args), method: property, args },
-        );
+        return (...args) => {
+          const onTiming = scope === "task" && property === "move" && typeof args[2] === "function" ? args[2] : null;
+          const inputs = onTiming ? args.slice(0, 2) : args;
+          return store.runMutation(
+            () => { assertTaskOperationExecuting(); return value.apply(store, inputs); },
+            { requestId: mutationIdentity(scope, property, inputs), method: property, args: inputs,
+              ...(onTiming ? { onTiming } : {}) },
+          );
+        };
       }
       if (typeof property === "string" && managedEffects.has(property)) {
         const value = Reflect.get(store, property, store);
