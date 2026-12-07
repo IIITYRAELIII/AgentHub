@@ -63,6 +63,11 @@ and two separate equal inputs. Keep the same occurrence when the client ID
 arrives so an active history page can retire its earlier unkeyed row at the
 same time as the live view. A stale echo can retire only its own occurrence in
 that turn, including when a separate input reuses the provider item ID.
+Repair already persisted terminal projections through the history owner.
+The exact terminal ledger command and the rollout's matching source occurrence
+must agree in both the retained page and the original terminal. Keep the
+original terminal intact. Test replay and reload with a second identical input
+that reuses the native item ID.
 
 ### R21. A rotated Stream still targets its old Thread
 Resolve the logical Stream to its current Thread at the routing owner. Rebind

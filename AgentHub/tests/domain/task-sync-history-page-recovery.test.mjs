@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +8,8 @@ import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
-import { createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { readCodexRolloutActivityOnCurrentThread } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
@@ -119,6 +120,96 @@ async function fixture(t, histories, terminals, storeOptions = {}) {
     },
   };
 }
+
+test("reopening a retained terminal retires only the Codex echo proven by the rollout", async (t) => {
+  const turn = legacyTurn("retained-rollout");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-retained-rollout-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const clientUserMessageId = "retained-command";
+  const itemId = "reused-native-id";
+  const text = "An independent submission can have the same text.";
+  let ordinal = 2572;
+  const record = (type, payload) => JSON.stringify({ ordinal: ordinal++, type, payload }) + "\n";
+  const event = (type, fields = {}) => record("event_msg", { type, thread_id: task.threadId, turn_id: turn.id, ...fields });
+  const user = () => record("response_item", { type: "message", role: "user", id: itemId,
+    internal_chat_message_metadata_passthrough: { turn_id: turn.id },
+    content: [{ type: "input_text", text }] });
+  const readRollout = () => readCodexRolloutActivityOnCurrentThread(rollout, {
+    freshnessMs: Infinity, includeHistoricalImages: false, exactTerminalTurnId: turn.id,
+  });
+  const first = record("session_meta", { id: task.threadId }) + event("task_started")
+    + user() + event("item_completed", { item: { type: "CommandExecution", id: "action", status: "completed" } });
+  await writeFile(rollout, first);
+  const [unkeyed] = (await readRollout()).userMessages[turn.id];
+  assert.ok(unkeyed.sourceOccurrenceId);
+  await writeFile(rollout, first + event("item_completed", {
+    item: { type: "UserMessage", id: "provider-command", client_id: clientUserMessageId,
+      content: [{ type: "text", text }] },
+  }) + user() + event("task_complete", { last_agent_message: "Ответ" }));
+  const [matched, independent] = (await readRollout()).userMessages[turn.id];
+  assert.equal(matched.clientUserMessageId, clientUserMessageId);
+  assert.equal(matched.sourceOccurrenceId, unkeyed.sourceOccurrenceId);
+  assert.notEqual(independent.sourceOccurrenceId, unkeyed.sourceOccurrenceId);
+  assert.equal(independent.itemId, unkeyed.itemId);
+  const managed = { role: "user", itemId: clientUserMessageId, clientUserMessageId, text };
+  const users = [managed, unkeyed, independent];
+  turn.messages = [...users, turn.messages.at(-1)];
+  let readCount = 0;
+  let observed = null;
+  const retained = await fixture(t, [[task, [turn]]], [{ turnId: turn.id, users }], {
+    async readCodexRolloutUsers({ provider, threadId, turnId }) {
+      assert.deepEqual({ provider, threadId, turnId }, {
+        provider: task.provider, threadId: task.threadId, turnId: turn.id,
+      });
+      if (!observed) return null;
+      readCount += 1;
+      return observed;
+    },
+  });
+  const historyUsers = (value) => value.messages.filter(message => message.role === "user");
+  const before = await retained.store.readHistoryPage([task]);
+  assert.equal(historyUsers(before.items[0].turn).length, 3);
+  assert.equal(before.items[0].turn.userMessageAuthority, "terminal-ledger");
+  await retained.reopen();
+  const identity = { provider: task.provider, threadId: task.threadId, turnId: turn.id, requireUnique: true };
+  const readExact = () => createDesktopHistoryProjection({ taskSyncStore: retained.store })
+    .readExactHistoryTurn(identity);
+  observed = [matched, { ...matched, clientUserMessageId: "another-command" }, independent];
+  assert.equal(historyUsers(await readExact()).length, 3);
+  assert.equal(historyUsers(await readExact()).length, 3);
+  assert.equal(readCount, 1);
+  await retained.reopen();
+  observed = (await readRollout()).userMessages[turn.id];
+  const repaired = historyUsers(await readExact());
+  assert.equal(repaired.length, 2);
+  assert.deepEqual(repaired.map(message => message.sourceOccurrenceId), [
+    matched.sourceOccurrenceId, independent.sourceOccurrenceId,
+  ]);
+  assert.equal(repaired[0].clientUserMessageId, clientUserMessageId);
+  assert.equal(repaired[0].itemId, clientUserMessageId);
+  assert.equal(readCount, 2);
+  const startup = new DatabaseSync(retained.options.terminalDatabaseFile);
+  try {
+    startup.prepare("UPDATE provider_turn_terminals SET committed_at = ? WHERE turn_id = ?")
+      .run("2026-09-10T00:00:00.000Z", turn.id);
+  } finally {
+    startup.close();
+  }
+  await retained.reopen();
+  const after = await retained.store.readHistoryPage([task]);
+  assert.deepEqual(historyUsers(after.items[0].turn), repaired);
+  assert.equal(readCount, 2);
+  const runtime = new DatabaseSync(retained.options.terminalDatabaseFile, { readOnly: true });
+  try {
+    const original = JSON.parse(runtime.prepare(
+      "SELECT payload_json FROM provider_turn_terminals WHERE thread_id = ? AND turn_id = ?",
+    ).get(task.threadId, turn.id).payload_json);
+    assert.deepEqual(original.history.userMessages, users);
+  } finally {
+    runtime.close();
+  }
+});
 
 test("a full chat window does not replay older completed turns it would immediately evict", async (t) => {
   const prior = legacyTurn("outside", "03");
