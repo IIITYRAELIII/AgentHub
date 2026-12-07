@@ -7172,7 +7172,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-async function loadAttachmentDocument({ attachment, localPath, format, resource, name, interaction }) {
+async function loadAttachmentDocument({ attachment, localPath, location, format, resource, name, interaction }) {
   const preview = window.AgentHubDocumentPreview;
   const file = { resource, openOriginal: Boolean(localPath || (vscode && attachment?.id)) };
   const generation = agentHub.openAttachmentViewer({ name, interaction, file });
@@ -7201,7 +7201,7 @@ async function loadAttachmentDocument({ attachment, localPath, format, resource,
     }
     if (!ownsAttachmentViewerResource(attempt)) return;
     const rendered = await commandTrace.measure("ui-render", "attachment-viewer-source",
-      () => preview.content(blob, format), traceId);
+      () => preview.content(blob, format, location), traceId);
     if (!ownsAttachmentViewerResource(attempt)) return;
     window.clearTimeout(attempt.timer);
     attempt.timer = null;
@@ -7218,9 +7218,9 @@ async function loadAttachmentDocument({ attachment, localPath, format, resource,
   }
 }
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction, localPath, format, resource, name }) => runAction(async () => {
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction, localPath, location, format, resource, name }) => runAction(async () => {
   if (localPath && format) {
-    await loadAttachmentDocument({ localPath, format, resource, name, interaction });
+    await loadAttachmentDocument({ localPath, location, format, resource, name, interaction });
     return;
   }
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
@@ -7288,9 +7288,7 @@ function resourceReference(resource) {
 
 function resourceFileName(resource) {
   if (resource?.kind === "attachment") return String(resource.attachment?.name ?? "attachment");
-  const localPath = String(resource?.localPath ?? "").trim()
-    .replace(/:[1-9][0-9]*(?::[1-9][0-9]*)?$/u, "")
-    .replaceAll("\\", "/");
+  const localPath = window.AgentHubResourceInteractions.workspaceFilePath(resource?.localPath).replaceAll("\\", "/");
   if (localPath) return localPath.split("/").filter(Boolean).at(-1) || "download";
   try {
     const url = new URL(String(resource?.href ?? ""));
@@ -7393,7 +7391,7 @@ agentHub.on("resource:open-editor", ({ resource }) => runAction(async () => {
   const target = String(resource?.localPath ?? "").trim();
   if (!target) throw new Error("Локальный путь не указан");
   if (vscode) await bridgeCall("open-link", { href: target });
-  else window.open(`vscode://file/${encodeURI(target)}`, "_blank", "noopener,noreferrer");
+  else window.open(window.AgentHubResourceInteractions.vscodeFileHref(target), "_blank", "noopener,noreferrer");
 }));
 
 agentHub.on("resource:reveal", ({ resource }) => runAction(async () => {

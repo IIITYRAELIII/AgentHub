@@ -207,6 +207,7 @@ async function openFixture(page, {
   attachmentStorageOpenFailure = false,
   surface = "vscode",
   localWeb = false,
+  fixtureOrigin = localWeb ? "http://127.0.0.1" : "http://agent-hub.test",
   localSessionAuthorized = true,
   directTransport = false,
   webAppRoot = WEB_APP_ROOT,
@@ -508,7 +509,7 @@ async function openFixture(page, {
     transportSurface: surface, direct: directTransport, followSelection,
   });
   const uploads = new Map();
-  const origin = localWeb ? "http://127.0.0.1" : "http://agent-hub.test";
+  const origin = fixtureOrigin;
   await page.route("**/*", async (route) => {
     const requestUrl = new URL(route.request().url());
     if (requestUrl.origin !== origin) {

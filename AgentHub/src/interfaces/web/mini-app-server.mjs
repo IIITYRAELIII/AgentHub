@@ -58,7 +58,7 @@ const STATIC_CONTENT_TYPES = new Map([
   [".woff2", "font/woff2"],
 ]);
 const WORKSPACE_DOCUMENT_EXTENSIONS = new Set([
-  ".docx", ".pdf", ".md", ".markdown", ".html", ".htm", ".txt", ".log", ".csv", ".tsv", ".json", ".xml",
+  ".docx", ".pdf", ".md", ".markdown", ".html", ".htm", ".txt", ".log", ".csv", ".tsv", ".json", ".xml", ".js", ".mjs",
 ]);
 const WORKSPACE_IMAGE_TYPES = new Map([
   [".apng", "image/png"],
@@ -148,7 +148,7 @@ function workspaceFilePath(value) {
   if (!source || source.length > 4_096 || source.includes("\0")) {
     throw new Error("Некорректный путь файла Workspace");
   }
-  return path.resolve(source.replace(/:[1-9][0-9]*(?::[1-9][0-9]*)?$/u, ""));
+  return path.resolve(source.replace(/:[1-9]\d*(?:[:-][1-9]\d*)?$/u, ""));
 }
 
 export function workspaceFileRevealAccessError({
