@@ -1119,9 +1119,11 @@
   const COLUMN_MIME = "application/x-agent-hub-board-column";
   const COLUMN_TEXT_PREFIX = "agent-hub-column:";
   const TASK_CARD_MODAL_BASE_WIDTH_REM = 34;
+  const TASK_CARD_MODAL_EXPANDED_DESCRIPTION_WIDTH_REM = 44;
   const TASK_CARD_MODAL_MAX_WIDTH_REM = 64;
   const TASK_CARD_MODAL_MAX_HEIGHT_REM = 56;
   const TASK_CARD_MODAL_VIEWPORT_GAP_PX = 32;
+  const TASK_CARD_CHECKLIST_PREFERRED_LINES = 3;
   let taskCardEditorSizingFrame = null;
 
   function storedBoardPreference(name, values, fallback) {
@@ -1260,7 +1262,37 @@
       sizeExpandedTaskDescription(maxHeight - headerHeight);
       return headerHeight + taskCardContent.scrollHeight;
     };
-    const desiredWidth = editing ? fitTaskCardWidth({ baseWidth, maxWidth, maxHeight, measureHeight }) : baseWidth;
+    let desiredWidth = baseWidth;
+    if (maxWidth > baseWidth) {
+      const expandedDescription = !editing && taskCardModal.classList.contains("is-description-expanded")
+        ? taskPreviewDescription : null;
+      const checklistRows = editing ? [] : Array.from(taskCardContent.querySelectorAll(".task-checklist-text"), item => {
+        const style = window.getComputedStyle(item);
+        const lineHeight = numericCssValue(style.lineHeight) || numericCssValue(style.fontSize) * 1.2;
+        const lines = Math.max(TASK_CARD_CHECKLIST_PREFERRED_LINES, item.textContent.split("\n").length);
+        return { item, preferredHeight: lineHeight * lines };
+      });
+      if (editing || expandedDescription || checklistRows.length) {
+        const minimumWidth = expandedDescription
+          ? Math.min(maxWidth, Math.max(baseWidth, TASK_CARD_MODAL_EXPANDED_DESCRIPTION_WIDTH_REM * rootFontSize))
+          : baseWidth;
+        desiredWidth = fitTaskCardWidth({
+          baseWidth: minimumWidth,
+          maxWidth,
+          maxHeight,
+          measureHeight(width) {
+            const height = measureHeight(width);
+            if (editing) return height;
+            if (checklistRows.some(({ item, preferredHeight }) => item.offsetHeight > preferredHeight + 1)) {
+              return maxHeight + 1;
+            }
+            if (!expandedDescription) return 0;
+            // The scroll region is already capped at this width. Include the hidden lines when fitting.
+            return height + Math.max(0, expandedDescription.scrollHeight - expandedDescription.clientHeight);
+          },
+        });
+      }
+    }
     const desiredHeight = fitTaskCardHeight({
       contentHeight: measureHeight(desiredWidth),
       maxHeight,
