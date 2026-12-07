@@ -13,10 +13,15 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     const theme = page.locator("[data-theme-select]");
     const background = page.locator("[data-background-select]");
     assert.equal(await theme.inputValue(), "nexus");
-    await theme.selectOption("nexus-sky", { force: true });
-    assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "light");
     const railHeader = page.locator(".activity-rail-head");
-    assert.equal(await railHeader.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
+    const readBackground = node => getComputedStyle(node).backgroundColor;
+    const darkHeaderBackground = await railHeader.evaluate(readBackground);
+    await theme.selectOption("nexus-sky", { force: true });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "nexus-sky");
+    assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "light");
+    const tabsBackground = await page.locator(".stream-tabs").evaluate(readBackground);
+    assert.equal(tabsBackground, "rgba(246, 252, 255, 0.94)");
+    assert.equal(await railHeader.evaluate(readBackground), tabsBackground);
     for (const [scene, filename] of [["nexus-sky", "interweave"], ["nexus-sky-refraction", "refraction"], ["nexus-sky-field", "field"]]) {
       await background.selectOption(scene, { force: true });
       await page.waitForFunction(id => document.documentElement.dataset.background === id, scene);
@@ -32,7 +37,9 @@ test("Nexus Sky retains the light palette and the selected ribbon scene on reloa
     const mobileImage = await page.locator("body").evaluate(body => getComputedStyle(body, "::after").backgroundImage);
     assert.ok(mobileImage.startsWith("url(") && mobileImage.includes("/themes/nexus-sky/field.png"), mobileImage);
     await theme.selectOption("nexus", { force: true });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "nexus");
     assert.equal(await page.locator("html").evaluate(root => getComputedStyle(root).colorScheme), "dark");
-    assert.notEqual(await railHeader.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    assert.equal(await railHeader.evaluate(readBackground), darkHeaderBackground);
   } finally { await browser.close(); }
 });
