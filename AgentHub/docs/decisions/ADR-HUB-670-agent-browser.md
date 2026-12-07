@@ -5,8 +5,10 @@ still owns one headless Chromium and profile in its data directory. Existing
 Stream tab ownership, stable selections and per-Stream artifact directories
 remain in effect. Tabs inherit ownership from a verifiable opener. If
 Chromium reports a popup after its opener closed, a page without a verified
-owner is discarded. Pending explicit opens finish assigning ownership before
-orphan cleanup. The lifecycle counts admitted commands and working tabs.
+owner is discarded. An explicit open assigns ownership to the exact Page
+returned by Playwright. Confirmed ownership and the Stream's close operations
+are independent of pending opens and orphan disposal. The lifecycle counts
+admitted commands and confirmed working tabs.
 After 15 seconds with neither, it closes the context and disposes its official
 MCP clients. The interval gives a caller time to await readiness and open a tab.
 A request can start again after close finishes. Shutdown cancels startup and

@@ -154,10 +154,10 @@ export class CodexEmbeddedBrowser {
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
       if (!this.#accepting || this.#context !== context || this.#work.size || this.#tabs.size) return;
-      this.#closing = (async () => {
+      this.#closing = Promise.resolve().then(async () => {
         await context.close();
         await this.#closeClients();
-      })().catch(() => {
+      }).catch(() => {
         this.#error = "Could not release the idle Hub browser";
       }).finally(() => { this.#closing = null; });
     }, this.#idleGraceMs);
@@ -187,7 +187,7 @@ export class CodexEmbeddedBrowser {
         // the Hub session, including reopened session work after joining.
         await Promise.all(context.pages().map(page => page.close()));
         controller.signal.throwIfAborted();
-        context.on("page", page => this.#register(page));
+        context.on("page", page => this.#register(context, page));
         context.once("close", () => {
           if (this.#context !== context) return;
           this.#context = null;
@@ -217,35 +217,44 @@ export class CodexEmbeddedBrowser {
     return { route: "embedded", state, ...(this.#error && { error: this.#error }) };
   }
 
-  #register(page) {
-    this.#cancelIdle();
-    const tab = { id: randomUUID(), page, owner: null };
-    this.#tabs.set(tab.id, tab);
+  #register(context, page) {
+    const tab = { id: randomUUID(), page, owner: null, ownership: Promise.withResolvers() };
     this.#pageTabs.set(page, tab);
     page.once("close", () => {
+      tab.ownership.resolve(null);
       this.#tabs.delete(tab.id);
       this.#scheduleIdle();
     });
-    tab.ownership = (async () => {
-      const opener = await page.opener().catch(() => null);
-      const parent = this.#pageTabs.get(opener);
-      await parent?.ownership;
-      tab.owner ??= parent?.owner ?? null;
-      if (tab.owner) return;
+    void this.#inheritPopup(context, tab);
+  }
 
-      // Playwright publishes a new page before returning it to its caller.
-      // Let explicit opens assign their owners before discarding an orphan.
+  #assignTab(tab, owner) {
+    tab.owner = owner;
+    this.#tabs.set(tab.id, tab);
+    tab.ownership.resolve(owner);
+    this.#cancelIdle();
+  }
+
+  async #inheritPopup(context, tab) {
+    const { page } = tab;
+    const opener = await page.opener().catch(() => null);
+    const parent = this.#pageTabs.get(opener);
+    const owner = await parent?.ownership.promise;
+    if (tab.owner || this.#context !== context || page.isClosed() || this.#closing) return;
+    if (owner && !owner.retiring) {
+      this.#assignTab(tab, owner);
+      return;
+    }
+    if (!parent) {
+      // Playwright may publish an explicit open before returning its exact Page.
+      // Only orphan cleanup waits for unassigned opens; those opens own no tabs yet.
       await Promise.allSettled(this.#opening);
-      if (tab.owner || page.isClosed()) return;
-      try {
-        await page.close();
-      } catch {
-        // The context still owns this page and retires it with the profile.
-      } finally {
-        this.#tabs.delete(tab.id);
-        this.#scheduleIdle();
-      }
-    })();
+    }
+    if (tab.owner || this.#context !== context || page.isClosed() || this.#closing) return;
+    tab.ownership.resolve(null);
+    // Unverified pages never enter the working tab list. Context retirement
+    // releases them even when an individual close is still pending.
+    void page.close().catch(() => {});
   }
 
   async #open(owner) {
@@ -253,8 +262,8 @@ export class CodexEmbeddedBrowser {
     if (!context || this.#closing) throw unavailable();
     const opening = context.newPage().then(page => {
       const tab = this.#pageTabs.get(page);
-      if (!tab || page.isClosed()) throw noPage();
-      tab.owner = owner;
+      if (!tab || page.isClosed() || this.#context !== context || !this.#accepting) throw noPage();
+      this.#assignTab(tab, owner);
       return tab;
     });
     this.#opening.add(opening);
@@ -297,13 +306,19 @@ export class CodexEmbeddedBrowser {
     }
     if (action === "disconnect") return this.#inStream(id, async () => {
       await this.#closing;
-      await Promise.all([...this.#tabs.values()].map(async tab => {
-        await tab.ownership;
-        if (tab.owner === id && !tab.page.isClosed()) await tab.page.close();
-      }));
       const stream = this.#streams.get(id);
-      await stream?.client?.close();
-      this.#streams.delete(id);
+      if (stream) {
+        stream.retiring = true;
+        try {
+          const tabs = [...this.#tabs.values()].filter(tab => tab.owner === stream);
+          await Promise.all(tabs.map(tab => tab.page.close()));
+          await stream.client?.close();
+          this.#streams.delete(id);
+        } catch (error) {
+          stream.retiring = false;
+          throw error;
+        }
+      }
       return { ...this.#status(), disconnected: true };
     });
     if (action === "tools") return this.#inStream(id, async () => {
@@ -321,7 +336,7 @@ export class CodexEmbeddedBrowser {
     if (!stream) {
       const output = path.join(this.directory, "outputs", createHash("sha256").update(id).digest("hex"));
       await mkdir(output, { recursive: true });
-      stream = { id, output, listed: [], selected: null, client: null, clientPage: null };
+      stream = { id, output, listed: [], selected: null, client: null, clientPage: null, retiring: false };
       this.#streams.set(id, stream);
     }
     return stream;
@@ -344,7 +359,7 @@ export class CodexEmbeddedBrowser {
     if (!tabActions.has(action)) throw new Error("Unknown browser tab action");
     if (action === "new") {
       const address = url === undefined ? null : navigationUrl(url);
-      const tab = await this.#open(stream.id);
+      const tab = await this.#open(stream);
       stream.selected = tab.id;
       if (address) await tab.page.goto(address, { waitUntil: "domcontentloaded" });
     }
@@ -353,13 +368,12 @@ export class CodexEmbeddedBrowser {
       const tab = this.#tab(id);
       if (action === "select") stream.selected = tab.id;
       else {
-        await tab.ownership;
-        if (tab.owner !== stream.id) throw new Error("A Stream may close only tabs it opened");
+        if (tab.owner !== stream) throw new Error("A Stream may close only tabs it opened");
         await tab.page.close();
         if (stream.selected === id) stream.selected = null;
       }
     }
-    stream.listed = [...this.#tabs.values()].filter(tab => tab.owner).map(tab => tab.id);
+    stream.listed = [...this.#tabs.keys()];
     const lines = stream.listed.map((id, i) => `- ${i}: ${id === stream.selected ? "(current) " : ""}${this.#tab(id).page.url()}`);
     return { content: [{ type: "text", text: lines.length ? "### Open tabs\n" + lines.join("\n") : "No open tabs." }] };
   }
@@ -373,7 +387,7 @@ export class CodexEmbeddedBrowser {
         if (name === "browser_tabs") return await this.#manageTabs(stream, args);
         if (!pageTools.has(name)) throw new Error("Unknown Hub browser tool");
         if (name === "browser_navigate") navigationUrl(args.url);
-        const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream.id);
+        const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream);
         stream.selected = tab.id;
         const client = await this.#client(stream, tab.page);
         const toolArgs = await outputArguments(stream.output, name, args);

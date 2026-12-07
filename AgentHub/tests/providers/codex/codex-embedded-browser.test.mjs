@@ -30,35 +30,45 @@ function call(owner, caller, name, args) {
 
 function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
 
-test("a popup registered after its opener closed is released without touching another Stream", async t => {
-  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-late-browser-popup-"));
+async function browserFixture(t) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-ownership-"));
   const context = new EventEmitter();
   const livePages = new Set();
-  const publishPage = (opener = null) => {
+  const openPlans = [];
+  function publishPage({ opener = null, closeGate, published, openerGate } = {}) {
     const page = new EventEmitter();
     let address = "about:blank";
     Object.assign(page, {
-      opener: async () => opener?.isClosed() ? null : opener,
+      opener: async () => {
+        await openerGate;
+        return opener?.isClosed() ? null : opener;
+      },
       isClosed: () => !livePages.has(page),
       url: () => address,
       goto: async url => { address = url; },
-      close: async () => { if (livePages.delete(page)) page.emit("close"); },
+      close: async () => {
+        page.emit("close-requested");
+        await closeGate;
+        page.finishClose();
+      },
+      finishClose: () => { if (livePages.delete(page)) page.emit("close"); },
     });
     livePages.add(page);
     context.emit("page", page);
+    published?.resolve(page);
     return page;
-  };
+  }
   Object.assign(context, {
     pages: () => [...livePages],
     newPage: async () => {
-      const page = publishPage();
-      // Playwright publishes the page before resolving newPage().
-      await delay(5);
+      const plan = openPlans.shift();
+      const page = publishPage(plan);
+      await plan?.returnGate;
       return page;
     },
     setDefaultTimeout() {},
     close: async () => {
-      await Promise.all(context.pages().map(page => page.close()));
+      for (const page of context.pages()) page.finishClose();
       context.emit("close");
     },
   });
@@ -67,9 +77,24 @@ test("a popup registered after its opener closed is released without touching an
     await owner.stop();
     await rm(dataDir, { recursive: true, force: true });
   });
-
   await owner.manage(alpha, { action: "connect" });
   await waitReady(owner);
+  return { owner, context, openPlans, publishPage };
+}
+
+async function finishesWithGateHeld(pending) {
+  const timeout = Symbol("pending");
+  const controller = new AbortController();
+  const result = await Promise.race([
+    pending,
+    delay(1000, timeout, { signal: controller.signal }),
+  ]).finally(() => controller.abort());
+  assert.notEqual(result, timeout, "operation waited for work outside its Stream");
+  return result;
+}
+
+test("a popup registered after its opener closed is released without touching another Stream", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
   const started = await Promise.all([
     call(owner, alpha, "browser_tabs", { action: "new", url: "http://127.0.0.1/first" }),
     call(owner, beta, "browser_tabs", { action: "new", url: "http://127.0.0.1/second" }),
@@ -80,7 +105,7 @@ test("a popup registered after its opener closed is released without touching an
   assert(parent && preserved);
   await owner.manage(alpha, { action: "disconnect" });
   assert(parent.isClosed());
-  const orphan = publishPage(parent);
+  const orphan = publishPage({ opener: parent });
   await orphan.goto("http://127.0.0.1/late");
   await delay(0);
   assert(orphan.isClosed(), "the late popup has no verifiable opener");
@@ -93,6 +118,68 @@ test("a popup registered after its opener closed is released without touching an
   await owner.manage(beta, { action: "disconnect" });
   await retired;
   assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+});
+
+test("close of an assigned tab completes while another Stream's newPage is pending", async t => {
+  const { owner, openPlans } = await browserFixture(t);
+  const ownPublished = Promise.withResolvers();
+  const ownOpener = Promise.withResolvers();
+  const ownReturned = Promise.withResolvers();
+  const foreignPublished = Promise.withResolvers();
+  const foreignReturned = Promise.withResolvers();
+  openPlans.push(
+    { published: ownPublished, openerGate: ownOpener.promise, returnGate: ownReturned.promise },
+    { published: foreignPublished, returnGate: foreignReturned.promise },
+  );
+  const first = call(owner, alpha, "browser_tabs", { action: "new" });
+  const own = await ownPublished.promise;
+  const second = call(owner, beta, "browser_tabs", { action: "new" });
+  const foreign = await foreignPublished.promise;
+  try {
+    ownOpener.resolve();
+    await delay(0);
+    ownReturned.resolve();
+    assert.equal((await first).isError, undefined);
+    const closed = await finishesWithGateHeld(call(owner, alpha, "browser_tabs", { action: "close" }));
+    assert.equal(closed.isError, undefined);
+    assert(own.isClosed());
+    assert(!foreign.isClosed());
+  } finally {
+    ownOpener.resolve();
+    ownReturned.resolve();
+    foreignReturned.resolve();
+    await Promise.all([first, second]);
+  }
+  const listed = await call(owner, alpha, "browser_tabs", { action: "list" });
+  assert.match(resultText(listed), /0: about:blank/u);
+  assert.match(resultText(await call(owner, alpha, "browser_tabs", { action: "close", index: 0 })), /only tabs it opened/u);
+});
+
+test("disconnect and idle retirement proceed with an orphan page close still pending", async t => {
+  const { owner, context, publishPage } = await browserFixture(t);
+  await call(owner, alpha, "browser_tabs", { action: "new" });
+  const parent = context.pages()[0];
+  await call(owner, beta, "browser_tabs", { action: "new" });
+  const working = context.pages()[1];
+  await owner.manage(alpha, { action: "disconnect" });
+  const heldClose = Promise.withResolvers();
+  const orphan = publishPage({ opener: parent, closeGate: heldClose.promise });
+  try {
+    await once(orphan, "close-requested", { signal: AbortSignal.timeout(1000) });
+    assert(!working.isClosed());
+    assert(!orphan.isClosed());
+    const retired = once(context, "close", { signal: AbortSignal.timeout(2000) });
+    const [disconnected] = await finishesWithGateHeld(Promise.all([
+      owner.manage(beta, { action: "disconnect" }),
+      retired,
+    ]));
+    assert(disconnected.disconnected);
+    assert(working.isClosed());
+    assert(orphan.isClosed());
+    assert.equal((await owner.manage(beta, { action: "status" })).state, "idle");
+  } finally {
+    heldClose.resolve();
+  }
 });
 
 test("the agent browser protects other Streams, retires empty Chromium and retains the profile", {

@@ -39,8 +39,9 @@ An authenticated Codex Stream starts the Hub-owned headless Chromium through
 `hub_browser_session connect`. Its persistent profile and the shared browser
 belong to the Hub runtime. Status and schema discovery cannot start it.
 The user shells carry no Browser view, frame polling or browser-control command.
-An idle grace permits the first tab to open after startup. With no pages or
-admitted browser commands the context closes after that grace, once. A later
+An idle grace permits the first tab to open after startup. With no working
+tabs or admitted browser commands the context closes after that grace, once.
+Unverified popups cannot hold a Stream's close or delay idle retirement. A later
 connect uses the same profile. Hub shutdown closes the context even with
 working tabs, and the RuntimeHost Job owns its Windows process tree.
 
