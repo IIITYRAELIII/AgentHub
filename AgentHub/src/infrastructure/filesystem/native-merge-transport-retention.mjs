@@ -76,6 +76,10 @@ async function freeBytes(root) {
 export class NativeMergeTransportRetention {
   id = "native-merge-transport";
 
+  limitToOneBatchPerPass(candidate) {
+    return candidate.kind === AUTOMATIC_NATIVE_DISPOSAL && candidate.resource === "repository";
+  }
+
   constructor({ dataDir, taskBoard, taskGitWorkspaces, gitAt, deleteTransport = deleteSealedTransport,
     isStopping = () => false, readGeneration, platform = process.platform, automaticOwner, disposalPorts } = {}) {
     Object.assign(this, { root: path.join(dataDir, "task-native-merges"), dataDir, taskBoard, taskGitWorkspaces,

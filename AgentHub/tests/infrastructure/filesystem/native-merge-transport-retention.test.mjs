@@ -61,11 +61,12 @@ async function fixture(t, wide = false) {
   const taskGitWorkspaces = new TaskGitWorkspaceService({ dataDir, readPublication: async () => publication, recordTiming: () => {} });
   const task = { id: taskId, revision: 9, workflowStatus: "done", status: "done", completedAt: "2026-10-20T00:00:00Z",
     gitReferences: [{ projectRoot: source, resultCommit: commit, branch: "" }] };
+  const tasks = [task];
   const owner = taskGitWorkspaces.storageRetentionOwner({
-    taskBoard: { task: () => task, retentionTasks: () => [task] }, isStopping: () => false,
+    taskBoard: { task: id => tasks.find(item => item.id === id), retentionTasks: () => tasks }, isStopping: () => false,
   });
   const candidate = { id, cursor: id };
-  return { owner, candidate, root, source, dataDir, taskGitWorkspaces, bundle, repository, stateFile, state, task, commit,
+  return { owner, candidate, root, source, dataDir, taskGitWorkspaces, bundle, repository, stateFile, state, task, tasks, commit,
     setPublication: value => { publication = value; } };
 }
 
@@ -76,11 +77,11 @@ async function prepareAutomaticRuntime(f) {
   await writeFile(path.join(runtime, "runtime-manifest.json"), JSON.stringify({ sourceRoot: f.source }));
 }
 
-function automaticRetention(f) {
+function automaticRetention(f, options = {}) {
   return new StorageRetentionService({
     store: new MaintenanceOperationStore({ dataDir: f.dataDir }), owners: [f.owner],
     readContext: () => ({ ready: true, releaseId: "current" }),
-    withLease: fn => withInterprocessLocks([path.join(f.dataDir, "storage-retention")], fn),
+    withLease: fn => withInterprocessLocks([path.join(f.dataDir, "storage-retention")], fn), ...options,
   });
 }
 
@@ -92,7 +93,7 @@ async function finishAutomaticRetention(service, expectedRemoved) {
   assert.fail(JSON.stringify(service.status()));
 }
 
-test("background removes a published closed Task's conflict copy and keeps its unsuccessful original", { skip: process.platform !== "win32" }, async t => {
+async function obsoleteConflict(t, files) {
   const f = await fixture(t);
   await prepareAutomaticRuntime(f);
   const conflict = { ...f.state, next: 0, merges: [], conflict: { paths: ["text"] }, merging: true };
@@ -104,8 +105,13 @@ test("background removes a published closed Task's conflict copy and keeps its u
   await writeFile(original, JSON.stringify({ version: 1, kind: "native-task-integration-v1", operationId,
     snapshot: { taskId, repositoryRoot: f.source, headCommit: f.commit }, before: f.commit,
     mainCommit: f.commit, phase: "failed" }));
-  const originalBytes = await readFile(original), journal = await readFile(f.stateFile);
-  for (let index = 0; index < 70; index++) await writeFile(path.join(f.repository, `obsolete-${index}`), "temporary conflict work");
+  for (let index = 0; index < files; index++) await writeFile(path.join(f.repository, `!obsolete-${index}`), "temporary conflict work");
+  return { ...f, original };
+}
+
+test("background removes a published closed Task's conflict copy and keeps its unsuccessful original", { skip: process.platform !== "win32" }, async t => {
+  const f = await obsoleteConflict(t, 70);
+  const originalBytes = await readFile(f.original), journal = await readFile(f.stateFile);
   const candidate = automaticNativeCandidate(f.candidate.id, "repository");
   f.task.status = "started";
   assert.match((await f.owner.preview({ candidate })).reason, /open Task work/u);
@@ -128,8 +134,46 @@ test("background removes a published closed Task's conflict copy and keeps its u
   await assert.rejects(lstat(f.repository), { code: "ENOENT" });
   await assert.rejects(lstat(f.bundle), { code: "ENOENT" });
   assert.deepEqual(await readFile(f.stateFile), journal);
-  assert.deepEqual(await readFile(original), originalBytes);
+  assert.deepEqual(await readFile(f.original), originalBytes);
   assert.equal(await gitAt(f.source, ["rev-parse", "HEAD"]), f.commit);
+});
+
+test("automatic conflict disposal retains a nested Integrate borrower and advances once per pass", { skip: process.platform !== "win32" }, async t => {
+  const f = await obsoleteConflict(t, 240);
+  const payload = "Object used only by the nested Integrate";
+  const blob = await gitAt(f.repository, ["hash-object", "-w", "--stdin"], { input: payload });
+  const active = { id: "00000000-0000-4000-8000-000000000057", revision: 1, status: "started",
+    workflowStatus: "in_progress", gitReferences: [] };
+  f.tasks.push(active);
+  const borrower = path.join(f.dataDir, "task-worktrees", active.id, "integrate", "a".repeat(24), "repository");
+  await mkdir(borrower, { recursive: true });
+  await gitAt(borrower, ["init", "-q"]);
+  const alternate = path.join(borrower, ".git", "objects", "info", "alternates");
+  const borrow = () => writeFile(alternate, path.join(f.repository, ".git", "objects") + "\n");
+  await borrow();
+  const candidate = automaticNativeCandidate(f.candidate.id, "repository");
+  assert.match((await f.owner.preview({ candidate })).reason, /intersects live dependency/u);
+  assert.equal(await gitAt(borrower, ["cat-file", "-p", blob]), payload);
+  await rm(alternate);
+
+  const store = new MaintenanceOperationStore({ dataDir: f.dataDir });
+  let time = 0;
+  const service = automaticRetention(f, { store, now: () => new Date(time), intervalMs: 60_000 });
+  t.after(() => service.close());
+  const original = () => store.get("storage-retention:v1").metadata.pending
+    .find(item => item.candidate.id === candidate.id).operationId;
+  assert.equal((await service.runOnce()).partialBatches, 1);
+  const operationId = original();
+  time += 60_000;
+  assert.equal((await service.runOnce()).partialBatches, 1);
+  assert.equal(original(), operationId);
+
+  await borrow();
+  time += 60_000;
+  assert.equal((await service.runOnce()).partialBatches ?? 0, 0);
+  assert.equal(original(), operationId);
+  assert.equal(store.get(operationId).metadata.technicalDisposalBatchSequence, 2);
+  assert.equal(await gitAt(borrower, ["cat-file", "-p", blob]), payload);
 });
 
 test("background removes a completed main/dev sync without a Task or replaying delivery", { skip: process.platform !== "win32" }, async t => {

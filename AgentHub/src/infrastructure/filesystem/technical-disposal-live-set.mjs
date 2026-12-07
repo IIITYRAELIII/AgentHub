@@ -142,6 +142,16 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
         const root = path.join(parent, entry.name);
         if (await lstat(path.join(root, ".git")).catch(missing)) roots.push({ path: root, kind: "git-source", reason: "open-task-source" });
       }
+      const integrate = path.join(parent, "integrate");
+      for (const entry of await readdir(integrate, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      })) {
+        if (!/^[a-f0-9]{24}$/u.test(entry.name)) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) throw Error("Open Task Integrate capture redirected");
+        const root = path.join(integrate, entry.name, "repository");
+        if (await lstat(path.join(root, ".git")).catch(missing)) roots.push({ path: root, kind: "git-source", reason: "open-task-integrate-source" });
+      }
     }
     const namespace = await readClaimCustodyNamespace(task.id);
     if (namespace) roots.push({ path: namespace.custodyRoot ?? namespace.repositoryRoot ?? path.join(dataDir, "task-custody"), kind: "directory", reason: "canonical-claim-custody" });

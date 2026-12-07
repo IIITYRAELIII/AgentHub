@@ -15,9 +15,11 @@ block prevents either route from issuing an effect.
 
 The existing Task, dev, native repository and installation locks protect
 admission. Canonical readers, runtime seeds and recursive object-store
-dependencies are rechecked before deletion. A native repository batch uses
-the existing handle-bound disposal plan, Git pool leases and durable
-progress. Background maintenance yields after one positive repository batch.
+dependencies are rechecked before deletion, including task-scoped Integrate
+checkouts of open Tasks. A native repository batch uses the existing
+handle-bound disposal plan, Git pool leases and durable progress. Each
+background pass attempts at most one batch per repository, including when
+pending reconciliation and discovery encounter it in the same pass.
 The original bundle effect is separate and uses the existing sealed file
 deletion. Its own maintenance intent precedes unlink.
 
