@@ -338,6 +338,9 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
   const brokerDirectory = path.join(root, "Tyrael", "McpLazyShared");
   const modelWires = [];
   const mcpCalls = [];
+  const restrictedAttempts = new Set();
+  const mcpTool = "1c-mcp_fixture_write";
+  const settings = { mode: "default", autoApprove: true };
   const token = "synthetic-broker-token";
   const upstream = createServer((request, response) => void (async () => {
     if (request.url === "/api.json") {
@@ -358,7 +361,8 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
       const results = {
         initialize: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
           serverInfo: { name: "fixture-1c-mcp", version: "1.0.0" } },
-        "tools/list": { tools: [{ name: "fixture_read", description: "Read synthetic 1C data",
+        "tools/list": { tools: [{ name: "fixture_write", description: "Increment a synthetic 1C counter",
+          annotations: { readOnlyHint: false, destructiveHint: true },
           inputSchema: { type: "object", properties: {}, additionalProperties: false } }] },
         "tools/call": { content: [{ type: "text", text: "BROKER-TOOL-OK" }] },
       };
@@ -376,8 +380,12 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
       toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
     } else if (id === 2 && tools.includes("skill")) {
       toolResponse(response, id, "skill", { id: "fixture-skill" });
-    } else if (id === 3 && tools.includes("1c-mcp_fixture_read")) {
-      toolResponse(response, id, "1c-mcp_fixture_read", {});
+    } else if (id === 3 && tools.includes(mcpTool)) {
+      toolResponse(response, id, mcpTool, {});
+    } else if ((settings.mode === "plan" || !settings.autoApprove)
+        && tools.includes(mcpTool) && !restrictedAttempts.has(settings.mode)) {
+      restrictedAttempts.add(settings.mode);
+      toolResponse(response, id, mcpTool, {});
     } else await textResponse(response, id, "Native capability checks finished");
   })().catch(error => {
     t.diagnostic(error.stack);
@@ -402,7 +410,6 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
     }));
     await server.vault.update("openai", "synthetic-only");
     const terminals = new Map();
-    const settings = { mode: "default", autoApprove: true };
     const provider = createOpenCodeProvider({
       server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
       resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings),
@@ -417,8 +424,8 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
     await runTurn("Verify Work tools");
     assert.ok(modelWires[0].tools.includes("shell"), JSON.stringify(modelWires[0].tools));
     assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
-    assert.ok(modelWires[0].tools.includes("1c-mcp_fixture_read"), JSON.stringify(modelWires[0].tools));
-    assert.deepEqual(mcpCalls, ["fixture_read"]);
+    assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
+    assert.deepEqual(mcpCalls, ["fixture_write"]);
     for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
       assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
     }
@@ -430,6 +437,8 @@ test("managed OpenCode discovers and invokes installed skills and 1C MCP and app
     await runTurn("Verify Work without auto-approval");
     assert.equal(modelWires.at(-1).tools.includes("shell"), false);
     assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.deepEqual(mcpCalls, ["fixture_write"], "Plan and Work without auto-approval must leave the broker untouched");
+    assert.deepEqual([...restrictedAttempts], []);
   } finally {
     await server.close();
     upstream.closeAllConnections();
