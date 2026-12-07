@@ -8,6 +8,7 @@ import { claimCustodyFixture } from "../fixtures/claim-custody-public-fixture.mj
 import { runTaskGitCommand } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { mcpArgumentsHash } from "../../src/domain/mcp-arguments-hash.mjs";
 import { TaskLifecycleService } from "../../src/application/task-lifecycle-service.mjs";
+import { DesktopTaskBoardController } from "../../src/interfaces/desktop/desktop-task-board-controller.mjs";
 import { cancelStoppedTaskOperation } from "../../src/runtime/manual-lock-task-owner.mjs";
 import { SingleInstanceGuard } from "../../src/infrastructure/process/instance-lock.mjs";
 
@@ -129,6 +130,59 @@ test("manual cancellation of Close preserves the worktree and joins the original
   assert.notEqual(f.tasks.task(f.prior.id).status, "done");
   assert.equal(f.catalog.mcpOperation(args.request_id).status, "failed");
   assert.equal(await runTaskGitCommand(["rev-parse", "HEAD"], { cwd: f.source.projectRoot }), f.source.headCommit);
+});
+
+test("Desktop can stop a partially executed MCP Close after restart and the card accepts new actions", async t => {
+  const f = await claimCustodyFixture(t, { emptyWip: true });
+  const taskId = f.prior.id;
+  const other = await f.tasks.create({ text: "Other card", bucket: "workspace", workspaceId: f.prior.workspaceId });
+  const lifecycle = stores => new TaskLifecycleService({ taskBoard: stores.tasks, workspaceCatalog: stores.catalog,
+    taskGitWorkspaces: f.workspaces });
+  f.hub.taskLifecycle = lifecycle(f);
+  const remove = f.workspaces.removeClosedTaskArtifactsOwned.bind(f.workspaces);
+  f.workspaces.removeClosedTaskArtifactsOwned = async (...args) => {
+    await remove(...args);
+    throw Error("Interrupted after Git cleanup");
+  };
+  const id = "partial-mcp-close";
+  await assert.rejects(f.hub.call("hub_task_complete", { context_token: f.managerToken, task_id: taskId,
+    completion_mode: "close", request_id: id }), /Interrupted after Git cleanup/u);
+  const original = f.catalog.mcpOperation(id);
+  assert.equal(original.status, "unknown");
+  assert.equal(f.tasks.lifecycleTransition(id).phase, "cleanup");
+  const stores = await f.open();
+  const peer = f.service(stores, true);
+  peer.taskLifecycle = lifecycle(stores);
+  const desktop = new DesktopTaskBoardController({ taskBoard: stores.tasks, workspaceCatalog: stores.catalog,
+    taskLifecycle: peer.taskLifecycle, hubMcpService: peer, taskLauncher: {}, snapshot: async () => ({}) });
+  const operation = desktop.read({ id: taskId }).taskOperations.find(item => item.requestId === id);
+  assert.equal(operation.canCancel, true);
+  const cancelArgs = { id: taskId, requestId: "stop-partial-close", operationRequestId: id,
+    argumentsHash: operation.argumentsHash, expectedRevision: f.prior.revision };
+  await assert.rejects(desktop.cancelOperation({ ...cancelArgs, id: other.id }), /identity differs/u);
+  const stopped = await desktop.cancelOperation(cancelArgs);
+  assert.equal(stopped.cancellation.phase, "stopped");
+  assert.equal(stopped.cancellation.effects, "retained_unknown");
+  assert.deepEqual(historical(stores.catalog.mcpOperation(id)), historical(original));
+  assert.equal(stores.tasks.lifecycleTransition(id).phase, "failed");
+  await desktop.update({ id: taskId, title: f.prior.title, description: "Edited after the partial Close stopped" });
+  assert.equal(stores.tasks.task(taskId).description, "Edited after the partial Close stopped");
+  const manual = await desktop.status({ id: taskId, operationId: "manual-after-partial-close", status: "testing", statusMode: "manual" });
+  assert.equal(manual.lifecycleResult.workflowStatus, "testing");
+  assert.equal(manual.lifecycleResult.releaseWorkflowStatus, f.prior.workflowStatus);
+  const reassigned = await stores.tasks.reassignCard({ id: taskId, workspaceId: f.prior.workspaceId,
+    streamId: f.successor.id, expectedRevision: stores.tasks.task(taskId).revision, operationId: "reassign-after-close" });
+  assert.equal(reassigned.task.streamId, f.successor.id);
+  f.workspaces.removeClosedTaskArtifactsOwned = remove;
+  const call = (tool, args) => peer.call(tool, { context_token: peer.contextToken({ provider: "codex",
+    threadId: f.manager.id + "-thread" }), task_id: taskId, ...args });
+  assert.equal((await call("hub_task_complete", { request_id: "new-close" })).status, "done");
+  const preview = await call("hub_task_delete", { request_id: "delete-preview" });
+  assert.ok(preview.confirmationRequired);
+  assert.equal((await call("hub_task_delete", { request_id: "delete-confirmed",
+    confirm_cleanup: true, expected_cleanup_token: preview.cleanupToken })).deleted, true);
+  assert.deepEqual(historical(stores.catalog.mcpOperation(id)), historical(original));
+  assert.equal(stores.tasks.task(other.id).revision, other.revision);
 });
 
 test("offline Task cancellation refuses the running instance and then completes the same aware original", async t => {

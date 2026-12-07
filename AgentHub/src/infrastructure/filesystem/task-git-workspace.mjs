@@ -8607,6 +8607,35 @@ export class TaskGitWorkspaceService {
     return { repositories: [...repositories], legacyIntegrateCaptures: await this.#legacyCloseIntegrateCaptures(id, repositories) };
   }
 
+  async #isOwnedCloseWorktreeAlias({ linked, checkout, repository, lease }) {
+    // Older Git registrations can retain an installation-root junction above the managed suffix.
+    const suffix = path.relative(this.dataDir, checkout);
+    const aliasRoot = path.resolve(linked, ...suffix.split(path.sep).map(() => ".."));
+    if (path.relative(path.join(aliasRoot, suffix), linked) !== "") return false;
+    const physicalRoot = await realpath(aliasRoot);
+    if (path.relative(this.dataDir, physicalRoot) !== "") {
+      throw Error("Registered Task worktree belongs to another installation path");
+    }
+    await assertPlainIsolationPath(checkout);
+    const git = (cwd, args) => this.#runOwned(args, { cwd, lease });
+    if (path.relative(checkout, await realpath(linked)) !== ""
+        || !(await lstat(path.join(checkout, ".git"))).isFile()) {
+      throw Error("Registered Task worktree no longer matches its physical checkout");
+    }
+    const common = (await git(repository, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+    const admin = (await git(checkout, ["rev-parse", "--absolute-git-dir"])).trim();
+    if (path.relative(path.join(common, "worktrees"), path.dirname(admin)) !== "") {
+      throw Error("Task checkout does not own the registered Git worktree");
+    }
+    await assertPlainIsolationPath(admin);
+    const registration = path.join(admin, "gitdir");
+    if (!(await lstat(registration)).isFile()
+        || path.relative(path.join(linked, ".git"), (await readFile(registration, "utf8")).trim()) !== "") {
+      throw Error("Task checkout does not own the registered Git worktree");
+    }
+    return true;
+  }
+
   async removeClosedTaskArtifactsOwned(task, { targets, lease } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const id = normalizedTaskId(task.id);
@@ -8635,21 +8664,25 @@ export class TaskGitWorkspaceService {
         await this.#assertRepositoryProcessTreeClear(repository);
         const registrations = parseWorktrees(await this.#runOwned(["worktree", "list", "--porcelain"], { cwd: repository, lease: owner }));
         for (const registration of registrations) {
-          const linked = registration.path;
-          const accept = path.join(root, "accept", key);
-          const rebase = path.join(root, "rebase", key);
-          const isRebaseCopy = samePath(path.dirname(path.dirname(linked)), rebase)
-            && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked)))
-            && /^[a-f0-9]{16}$/u.test(path.basename(linked));
-          if (!samePath(linked, directory)
-              && !(samePath(path.dirname(path.dirname(linked)), accept)
-                && /^[a-f0-9]{24}$/u.test(path.basename(path.dirname(linked))) && path.basename(linked) === "repository")
-              && !isRebaseCopy) continue;
-          await assertPlainIsolationPath(linked);
+          const linked = path.resolve(registration.path);
+          const leaf = path.basename(linked);
+          const parent = path.basename(path.dirname(linked));
+          let checkout = directory;
+          if (/^[a-f0-9]{24}$/u.test(parent) && leaf === "repository") {
+            checkout = path.join(root, "accept", key, parent, leaf);
+          } else if (/^[a-f0-9]{24}$/u.test(parent) && /^[a-f0-9]{16}$/u.test(leaf)) {
+            checkout = path.join(root, "rebase", key, parent, leaf);
+          }
+          if (path.relative(checkout, linked) === "") {
+            await assertPlainIsolationPath(checkout);
+          } else if (!await this.#isOwnedCloseWorktreeAlias({ linked, checkout, repository, lease: owner })) {
+            continue;
+          }
+          // Use the verified registration path. Git's repair command also visits unrelated worktrees.
           await this.#runOwned(["worktree", "remove", "--force", "--force", "--", linked], {
             cwd: repository, lease: owner, timeoutMs: 120_000,
           });
-          removed.worktrees.push(linked);
+          removed.worktrees.push(checkout);
         }
         for (const branch of branches) {
           if (!await branchExists(repository, branch)) continue;
