@@ -171,6 +171,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   callHubRead,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
+  const transientCompactionBilling = new Map();
   // The terminal writer can still be delivering its outbox after the exact
   // durable lifecycle has given up admission. Keep its write ownership separate
   // from availability, which still requires a fresh native activity read.
@@ -178,12 +179,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     && state.run.completionPrepared === true && state.run.admissionSlotReleased === true);
   const reservesAdmission = state => state != null && !admissionReleased(state);
   const hasAdmissionReservations = () => [...active.values()].some(reservesAdmission);
+  const hasNativeCompaction = () => Boolean(compactions?.snapshot().some(([, record]) =>
+    record.status === "running" && record.id.startsWith(COMPACTION_ID_PREFIX)));
   let feed;
   let afterAbort;
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
-    && !compactions?.snapshot().some(([, record]) =>
-      record.status === "running" && record.id.startsWith(COMPACTION_ID_PREFIX));
+    && !hasNativeCompaction();
 
   if (callHubRead) server.readHubTool = async ({ tool, arguments: args, sessionID, messageID, callID }) => {
     const state = active.get(sessionID);
@@ -267,14 +269,15 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
 
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
-    const signal = afterAbort === connection && !hasAdmissionReservations() && !creating ? AbortSignal.timeout(2_000) : undefined;
+    const canReconnect = () => !hasAdmissionReservations() && !creating && !hasNativeCompaction();
+    const signal = afterAbort === connection && canReconnect() ? AbortSignal.timeout(2_000) : undefined;
     try {
       const value = await read(connection, signal);
       const current = await server.connect();
       return current === connection ? { connection, value }
         : { connection: current, value: await read(current) };
     } catch (error) {
-      if (!signal?.aborted || hasAdmissionReservations() || creating) throw error;
+      if (!signal?.aborted || !canReconnect()) throw error;
       // The previous turn has an exact terminal. An unanswered idle read can
       // recover the private server before any provider input is dispatched.
       const replacement = await server.reconnect(connection);
@@ -407,9 +410,17 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   }
 
   async function storeCompactionOutcome(threadId, id, result) {
-    await compactions.mutate(threadId, () => {
+    await compactions.mutate(threadId, async () => {
       const current = compactions.get(threadId);
       if (current?.id !== id || !["running", "unknown"].includes(current.status)) return;
+      const transient = transientCompactionBilling.get(threadId);
+      const spend = compactions.operationStore?.get(id)?.metadata?.openCodeSpend
+        ?? (transient?.id === id ? transient.spend : null);
+      if (spend?.spendGeneration && result?.providerID === "openai" && result.completedAt) {
+        await server.spend?.record(spend.spendGeneration, {
+          type: "step-finish", id: `prt_${id}`, cost: result.cost, tokens: result.tokens,
+        }, result.completedAt, spend.spendScope)?.catch(() => warn("OpenCode compaction spend could not be saved"));
+      }
       if (result?.status === "completed") {
         compactions.complete(threadId, { operationId: id, completedAt: result.completedAt });
       } else if (result?.status === "failed") {
@@ -417,13 +428,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       } else {
         compactions.markUnknown(threadId, id);
       }
+      if (result && transient?.id === id) transientCompactionBilling.delete(threadId);
     });
   }
 
-  async function settleV2Compaction(connection, threadId, directory, id, spendState) {
-    const route = openCodeV2Route(threadId);
+  async function settleV2Compaction(connection, threadId, directory, id) {
     const signal = AbortSignal.timeout(compactions.timeoutMs);
-    const proof = () => readOpenCodeV2Compaction(connection.request, route, directory, id, signal);
+    const proof = () => readOpenCodeV2Compaction(connection.request, threadId, directory, id, signal);
     let result;
     try {
       result = await proof();
@@ -435,11 +446,6 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       }
     } catch (error) {
       warn(`Unable to read OpenCode compaction result: ${error.message}`);
-    }
-    if (spendState.spendGeneration && result?.providerID === "openai" && result.completedAt) {
-      server.spend?.record(spendState.spendGeneration, {
-        type: "step-finish", id: `prt_${id}`, cost: result.cost, tokens: result.tokens,
-      }, result.completedAt, spendState.spendScope)?.catch(() => warn("OpenCode compaction spend could not be saved"));
     }
     await storeCompactionOutcome(threadId, id, result);
   }
@@ -500,9 +506,13 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       return { accepted: false, message: "Поток занят: дождись завершения текущего хода" };
     }
     const id = `${COMPACTION_ID_PREFIX}${randomUUID().replaceAll("-", "")}`;
+    const spendState = openAISpendState(connection, target);
     const record = await compactions.mutate(threadId, () => {
       if (compactions.isRunning(threadId)) return null;
-      return compactions.begin(threadId, { streamId, itemId: id, origin: "manual", beforePercent });
+      return compactions.begin(threadId, {
+        streamId, itemId: id, origin: "manual", beforePercent,
+        ...(connection.v2 && spendState.spendGeneration && { operationMetadata: { openCodeSpend: spendState } }),
+      });
     });
     if (!record) return { accepted: false, message: "Контекст OpenCode уже сворачивается" };
     if (!server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) {
@@ -510,10 +520,12 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       return { accepted: false, message: "Сессия OpenCode изменилась: повтори свёртку" };
     }
     const reportWriteFailure = error => warn(`Unable to store OpenCode compaction result: ${error.message}`);
-    const spendState = openAISpendState(connection, target);
     if (!connection.v2) {
       void settleV1Compaction(connection, threadId, directory, id, preparation, spendState).catch(reportWriteFailure);
       return { accepted: true, compactionId: id };
+    }
+    if (!compactions.operationStore && spendState.spendGeneration) {
+      transientCompactionBilling.set(threadId, { id, spend: spendState });
     }
     let admitted = false;
     try {
@@ -527,7 +539,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         throw error;
       }
     }
-    void settleV2Compaction(connection, threadId, directory, id, spendState).catch(reportWriteFailure);
+    void settleV2Compaction(connection, threadId, directory, id).catch(reportWriteFailure);
     return { accepted: true, compactionId: id,
       ...(!admitted ? { message: "Hub проверяет, принял ли OpenCode запрос свёртки" } : {}) };
   }
@@ -1031,7 +1043,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         if (connection.v2 && compaction?.status === "unknown" && compaction.id.startsWith(COMPACTION_ID_PREFIX)) {
           try {
             const result = await readOpenCodeV2Compaction(
-              connection.request, openCodeV2Route(target.threadId), directory, compaction.id, signal,
+              connection.request, target.threadId, directory, compaction.id, signal,
             );
             if (result) await storeCompactionOutcome(target.threadId, compaction.id, result);
           } catch (error) {

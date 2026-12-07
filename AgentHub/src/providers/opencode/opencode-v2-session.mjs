@@ -22,10 +22,12 @@ export async function readOpenCodeV2Message(request, route, directory, id, signa
   }
 }
 
-export async function readOpenCodeV2Compaction(request, route, directory, id, signal) {
+export async function readOpenCodeV2Compaction(request, threadId, directory, id, signal) {
   try {
+    const route = openCodeV2Route(threadId);
     const { data } = await request(`${route}/message/${encodeURIComponent(id)}`, { directory, signal });
     if (data?.id !== id || data.type !== "compaction" || data.reason !== "manual") return null;
+    if (data.sessionID !== undefined && data.sessionID !== threadId) return null;
     if (data.status !== "completed" && data.status !== "failed") return null;
     return {
       status: data.status, completedAt: data.time?.completed,

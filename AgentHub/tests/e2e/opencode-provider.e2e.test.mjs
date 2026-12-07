@@ -1199,6 +1199,15 @@ async function openCodeBrowserFixture(executable, v2, t) {
         await writeFile(releaseProjection, "");
         trace.close();
       }
+      await page.locator('[data-view-button="chat"]').click();
+      await page.locator(`[data-stream-tab-id="${ref.streamId}"]:visible`).click();
+      await page.locator("[data-composer-input]").fill("/compact");
+      await page.locator('[data-slash-command="/compact"]').click();
+      await waitFor(async () => (await activeTask())?.context?.compaction?.status === "completed",
+        "Hub saved native compaction completion");
+      assert.equal(summaryRequests, 1);
+      assert.equal(requests, 4);
+      t.diagnostic("Edge /compact retained the native completion of the selected OpenCode session.");
       assert.deepEqual(errors, []);
       return;
     }
@@ -1443,23 +1452,6 @@ async function openCodeBrowserFixture(executable, v2, t) {
     assert.equal(afterRemoval.anthropic, null);
     assert.equal(afterRemoval.openai, openAICiphertext);
     await sendAndProve(ref, "openai-after-anthropic-delete", "openai answer 7");
-
-    if (v2) {
-      await closeProviderDialog();
-      await page.locator('[data-view-button="chat"]').click();
-      const firstTab = page.locator(`[data-stream-tab-id="${ref.streamId}"]:visible`);
-      await firstTab.click();
-      await page.locator(`[data-stream-tab-id="${ref.streamId}"][data-current]:visible`).waitFor();
-      await page.locator('[data-action="slash-menu"]').click();
-      await page.locator('[data-slash-command="/compact"]').click();
-      await waitFor(async () => (await control("snapshot")).tasks?.some(task =>
-        task.threadId === ref.threadId && task.context?.compaction?.id?.startsWith("msg_hub_compact_")
-          && task.context.compaction.status === "completed"), "Hub saved native compaction completion");
-      assert.equal(summaryRequests, 1);
-      assert.equal(requests, 7);
-      await openAccounts();
-      await openProviderDialog();
-    }
 
     await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).click();
     await providerDialog.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();

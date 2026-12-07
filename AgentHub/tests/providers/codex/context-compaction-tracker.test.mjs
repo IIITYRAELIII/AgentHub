@@ -1,11 +1,39 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 
 import {
   ContextCompactionTracker,
   isContextCompactionItem,
   isRawCompactionItem,
 } from "../../../src/providers/codex/context-compaction-tracker.mjs";
+
+test("native compaction preserves private billing scope in SQLite across unknown and restore", async (t) => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "hub-compaction-scope-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const originalStore = new MaintenanceOperationStore({ dataDir });
+  const original = new ContextCompactionTracker({ operationStore: originalStore });
+  const scope = { spendGeneration: "original-generation", spendScope: { workspaceId: "workspace", streamId: "stream" } };
+  const started = original.begin("ses_fixture", {
+    itemId: "msg_fixture", origin: "manual", streamId: "stream",
+    operationMetadata: { openCodeSpend: scope },
+  });
+  original.markUnknown("ses_fixture", started.id);
+  const saved = original.snapshot();
+  original.dispose();
+  const restoredStore = new MaintenanceOperationStore({ dataDir });
+  const restored = new ContextCompactionTracker({ operationStore: restoredStore });
+  t.after(() => restored.dispose());
+  restored.restore(saved);
+  assert.equal(restored.get("ses_fixture").status, "unknown");
+  assert.equal(restored.get("ses_fixture").openCodeSpend, undefined);
+  assert.deepEqual(restoredStore.get(started.id).metadata.openCodeSpend, scope);
+  restored.complete("ses_fixture", { operationId: started.id });
+  assert.deepEqual(restoredStore.get(started.id).metadata.openCodeSpend, scope);
+});
 
 test("exact bound rotation metadata survives snapshot restore without replacing compaction measurements", () => {
   const original = new ContextCompactionTracker({ idFactory: () => "rotation-source-operation" });
