@@ -35,6 +35,36 @@ function providerFor(server, overrides = {}) {
   });
 }
 
+test("the current limit returns only a saved account's percentage and reset, without starting OpenCode", async () => {
+  const now = Date.parse("2026-12-07T22:00:00Z");
+  let generation = "original";
+  let saved = true;
+  let spend = 50;
+  let afterRead = () => {};
+  const provider = providerFor({
+    connect: () => assert.fail("reading a limit must not start OpenCode"),
+    readOpenAIBudgetIdentity: async () => saved ? { generation } : null,
+    budgets: { withBudgets: async () => [{ monthlyBudget: { cents: 20_000, resetDay: 18 } }] },
+    spend: {
+      now: () => now,
+      usage: async (account, cycle) => {
+        assert.equal(account, "original");
+        assert.deepEqual(cycle, { from: Date.UTC(2026, 10, 18), to: Date.UTC(2026, 11, 18) });
+        afterRead();
+        return { usd: spend, observed: 1 };
+      },
+    },
+  });
+  const resetsAt = Date.UTC(2026, 11, 18);
+  assert.deepEqual(await provider.currentOpenCodeLimit(), { remainingPercent: 75, resetsAt, status: "" });
+  spend = null;
+  assert.deepEqual(await provider.currentOpenCodeLimit(), { remainingPercent: null, resetsAt, status: "spend-unknown" });
+  afterRead = () => { generation = "replacement"; };
+  assert.equal(await provider.currentOpenCodeLimit(), null);
+  saved = false;
+  assert.equal(await provider.currentOpenCodeLimit(), null);
+});
+
 test("native PDF preflight refuses a damaged object graph and sends a valid scan byte for byte", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "opencode-pdf-preflight-"));
   t.after(() => rm(root, { recursive: true, force: true }));
