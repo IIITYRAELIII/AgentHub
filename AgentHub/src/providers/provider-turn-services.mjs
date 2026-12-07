@@ -2,6 +2,7 @@ import { unlink } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildCodexApplicationContext, buildCodexCollaborationMode } from "./codex/codex-settings.mjs";
 import { assertCodexModelAvailable } from "../domain/agent-runtime-settings.mjs";
+import { PROVIDER_STEER_UNSUPPORTED_ERROR_CODE, PROVIDER_STEER_UNSUPPORTED_MESSAGE } from "../domain/deferred-input.mjs";
 import {
   activeTurnMissing,
   interruptCodexTurnWithRecovery,
@@ -554,5 +555,8 @@ export class ProviderCancellationService {
 }
 
 export function unsupportedProviderSteer() {
-  throw new Error("Отправка в текущий ход недоступна для выбранного агента");
+  throw Object.assign(new Error(PROVIDER_STEER_UNSUPPORTED_MESSAGE), {
+    code: PROVIDER_STEER_UNSUPPORTED_ERROR_CODE,
+    deliveryOutcome: "rejected",
+  });
 }

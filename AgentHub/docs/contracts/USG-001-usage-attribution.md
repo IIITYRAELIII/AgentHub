@@ -35,6 +35,32 @@ Decision: [ADR-0013](../decisions/ADR-0013-interval-account-attribution.md).
 Limit sample conflict semantics: [ADR-0014](../decisions/ADR-0014-lossless-limit-sample-merge.md).
 Claude plan normalization: [ADR-0018](../decisions/ADR-0018-claude-account-plan-normalization.md).
 
+## Local API account estimates
+
+The OpenCode account panel keeps a user-entered monthly USD budget per
+configured provider in the local Hub profile. It is an informational setting.
+Changing it does not change credentials, restart the provider, enforce a
+limit, or require billing permissions.
+
+The local estimate for OpenAI through OpenCode covers observed, priced model
+steps in the selected UTC period for the current saved credential generation.
+The budget period resets at 00:00 UTC on the configured day of each month,
+clamped to the last day in shorter months. Profiles without a saved reset day
+keep the calendar-month meaning of their budget. Limits and Statistics use the
+same step records and half-open periods. Scope filters bind to the Workspace
+and Stream recorded for that exact managed turn. Older monthly observations
+are included only when their whole month is within the requested period,
+and scope and token data stay unknown where the older record lacked them.
+Reobserving an exact native step does not count it twice. Missing pricing,
+usage, account identity or step evidence does not imply zero spend. The panel
+shows the observed coverage alongside the estimate. OpenCode 1.17.13 uses the
+native step ID timestamp when the assistant's lifetime proves it uniquely.
+OpenCode 2.4.5 uses the exact assistant step ID and its native stream-end time,
+before any tools settle. An undated observation does not enter a month and can
+be dated later by stronger evidence. Both paths use the same local spend owner.
+This projection does not state a provider billing total, configured limit or credit balance. It does
+not participate in Usage Sync or affect turn admission or terminal delivery.
+
 ## Identity and owner
 
 A usage fact is owned by the device that observed it. The owning device is the

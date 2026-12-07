@@ -62,6 +62,17 @@ and right panel controls. Stream prompt templates and composer shortcuts share
 the same section. Moving the controls preserves their existing local and
 selection-state owners and the conditions for the width and right panel options.
 
+OpenCode chooses reasoning variants from the selected model's native catalog.
+The Stream keeps its stored choices across reopening and catalog changes.
+The model menu expands to fit one-line labels up to the viewport width.
+Long labels wrap when space runs out in the menu or the selected value.
+The menu uses the provider's release date first, then explicit product tiers
+for equal dates.
+Unknown dates and tiers do not imply a capability score.
+An unsupported saved variant is shown as unavailable and the provider uses
+its default. Work uses the managed build profile. Plan uses the native plan
+profile with shell and file edits disabled even if Work permits them.
+
 The feedback form shows the selected GitHub account and accepts files from the
 picker and clipboard into one removable list. It names storage.to and explains
 who can open the seven-day links before the explicit publish action.

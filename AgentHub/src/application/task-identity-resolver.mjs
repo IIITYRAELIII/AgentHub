@@ -100,7 +100,7 @@ export class TaskIdentityResolver {
 
   runTaskTitle(run) {
     return String(run?.taskTitle ?? "").trim()
-      || `${run?.provider === "claude" ? "Claude" : "Codex"} · ${String(run?.threadId ?? run?.id ?? "").slice(0, 8)}`;
+      || `${run?.provider === "opencode" ? "OpenCode" : run?.provider === "claude" ? "Claude" : "Codex"} · ${String(run?.threadId ?? run?.id ?? "").slice(0, 8)}`;
   }
 
   pinnedTaskTitle(provider, threadId) {

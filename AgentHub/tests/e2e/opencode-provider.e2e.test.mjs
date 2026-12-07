@@ -1,0 +1,1929 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer as createTcpServer } from "node:net";
+import { createServer } from "node:http";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { spawn, spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { callDesktopControl } from "../../desktop-control.mjs";
+import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi, USER_ID, waitFor } from "../../e2e/telegram-harness.mjs";
+import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
+import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
+import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
+import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
+import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
+import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../../src/providers/opencode/opencode-host-integrations.mjs";
+import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
+import { HubMcpServer } from "../../src/interfaces/mcp/hub-mcp-server.mjs";
+import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
+import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
+import { launchBrowser } from "../public/composer-production.fixture.mjs";
+import { docxFixture, pdfFixture, zipFixture } from "../fixtures/document-fixtures.mjs";
+
+const executable = process.env.AGENT_HUB_TEST_OPENCODE_EXECUTABLE;
+
+function startResponse(res, id) {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  const response = { id: `resp_${id}`, object: "response", created_at: 1700000000, status: "in_progress",
+    model: OPEN_CODE_MODEL, output: [], parallel_tool_calls: false };
+  event("response.created", { response });
+  const done = item => {
+    event("response.output_item.done", { output_index: 0, item });
+    event("response.completed", { response: { ...response, status: "completed", output: [item],
+      usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 } } });
+    res.end();
+  };
+  return { event, done };
+}
+
+function toolResponse(res, id, name, args) {
+  const { event, done } = startResponse(res, id);
+  const item = { id: `fc_${id}`, type: "function_call", name, call_id: `call_${id}`, status: "in_progress", arguments: "" };
+  event("response.output_item.added", { output_index: 0, item });
+  const serialized = JSON.stringify(args);
+  event("response.function_call_arguments.delta", { item_id: item.id, output_index: 0, delta: serialized });
+  event("response.function_call_arguments.done", { item_id: item.id, output_index: 0, arguments: serialized, name });
+  done({ ...item, status: "completed", arguments: serialized });
+}
+
+async function textResponse(res, id, text, afterFirstDelta) {
+  const { event, done } = startResponse(res, id);
+  const item = { id: `msg_${id}`, type: "message", role: "assistant", status: "in_progress", content: [] };
+  event("response.output_item.added", { output_index: 0, item });
+  event("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0,
+    part: { type: "output_text", text: "", annotations: [] } });
+  const words = text.split(" ");
+  for (const [i, word] of words.entries()) {
+    const delta = word + (i === words.length - 1 ? "" : " ");
+    event("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta });
+    if (i === 0 && afterFirstDelta) await afterFirstDelta;
+    else await delay(100);
+  }
+  const part = { type: "output_text", text, annotations: [] };
+  event("response.output_text.done", { item_id: item.id, output_index: 0, content_index: 0, text });
+  event("response.content_part.done", { item_id: item.id, output_index: 0, content_index: 0, part });
+  done({ ...item, status: "completed", content: [part] });
+}
+
+test("official OpenCode serves one Hub session, tools, streaming, cancellation and next turn", {
+  skip: !executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-"));
+  const workingDirectory = path.join(root, "repo");
+  await mkdir(workingDirectory);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: workingDirectory, windowsHide: true }).status, 0);
+  const requests = [];
+  const textAttachment = path.join(root, createAttachmentStorageName("заметка.md"));
+  const attachmentText = "Проверка точного UTF-8 вложения в OpenCode.";
+  const handoff = "Сохранённые решения предыдущего потока.";
+  await writeFile(textAttachment, attachmentText, "utf8");
+  const completions = new Map();
+  const live = [];
+  const held = Promise.withResolvers();
+  const upstream = createServer((req, res) => {
+    void (async () => {
+      if (req.url === "/api.json" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {
+            [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
+              reasoning: true, attachment: true, tool_call: true, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+            },
+          } },
+        }));
+        return;
+      }
+      const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+      assert.equal(req.url, "/v1/responses");
+      assert.equal(input.model, OPEN_CODE_MODEL);
+      assert.equal(input.stream, true);
+      assert.equal(req.headers.authorization, "Bearer isolated-fixture");
+      requests.push(input);
+      const id = requests.length;
+      if (id === 1) {
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
+        assert.ok(wireInput.includes(handoff), "the separate handoff has been retained");
+        assert.ok(wireInput.includes("first fixture prompt"));
+        assert.equal(wireInput.split(attachmentText).length, 2);
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false);
+        return toolResponse(res, id, "apply_patch", {
+          patchText: "*** Begin Patch\n*** Add File: pilot.txt\n+verified\n*** End Patch",
+        });
+      }
+      if (id === 2) return toolResponse(res, id, "bash", {
+        command: "git status --short", description: "Verify the fixture edit", workdir: workingDirectory,
+      });
+      if (id === 3) {
+        assert.match(JSON.stringify(input.input), /pilot\.txt/u);
+        return textResponse(res, id, "fixture edit verified");
+      }
+      if (id === 4) {
+        assert.ok(/first fixture prompt/u.test(JSON.stringify(input.input)) || input.previous_response_id,
+          "repeat request contains preceding session context or its Responses reference");
+        const wireInput = JSON.stringify(input.input.findLast(item => item.role === "user") ?? input.input);
+        assert.equal(wireInput.split(attachmentText).length, 2, "the native model received the attached text once");
+        assert.ok(wireInput.includes("read the previous turn"), "the request is present alongside the attachment");
+        assert.equal(wireInput.includes(path.basename(textAttachment)), false, "no storage ID is sent to the model");
+        assert.ok(wireInput.includes("заметка.md"), "the native part uses the public attachment name");
+        return textResponse(res, id, "same session verified");
+      }
+      if (id === 5) {
+        startResponse(res, id);
+        held.resolve(res);
+        return;
+      }
+      return textResponse(res, id, "next turn verified");
+    })().catch(error => {
+      t.diagnostic(error.message);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const server = new OpenCodeServer({
+    config: { executable, workingDirectory, allowTools: true },
+    profileDirectory: path.join(root, "profile"),
+    credential: () => "isolated-fixture",
+    baseURL: `http://127.0.0.1:${upstream.address().port}/v1`,
+    modelsURL: `http://127.0.0.1:${upstream.address().port}`,
+  });
+  try {
+    await server.vault.update("openai", "isolated-fixture");
+    const adapter = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot: workingDirectory, title: "OpenCode fixture" }),
+      saveState: async () => {}, reindexRun() {},
+      progress: run => live.push([run.turnId, run.responseText, run.activities?.length ?? 0]),
+      complete: async (run, outcome) => completions.set(run.turnId, outcome),
+      warn: message => t.diagnostic(message),
+    });
+    const providers = new AgentProviderRegistry([adapter]);
+    const account = async (params = {}) => (await adapter.credentials(params)).providers.find(row => row.id === "openai");
+    const initial = await account();
+    assert.equal(initial.monthlyBudget, null);
+    assert.equal(initial.monthlySpend.usd, null);
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "200" })).monthlyBudget,
+      { source: "manual", cents: 20_000 });
+    const previousTask = await providers.call("opencode", "createTask");
+    const task = await providers.call("opencode", "createTask");
+    await assert.rejects(providers.call("opencode", "launchTurn",
+      createManagedTaskRun({ ...task, projectRoot: root }), "wrong directory"),
+    /папка сессии OpenCode не совпадает/u);
+    const start = async (input) => {
+      const run = createManagedTaskRun(task);
+      await providers.call("opencode", "launchTurn", run, input);
+      assert.ok(run.providerStart.acceptedAt);
+      return run;
+    };
+    const completion = run => waitFor(() => completions.get(run.turnId), "exact OpenCode terminal", 12_000);
+    const firstInput = messageInputWithAttachments(
+      "first fixture prompt", [textAttachment], [attachmentDescriptor(textAttachment)],
+    );
+    const first = await start(prependStreamHandoff(firstInput, handoff));
+    assert.notEqual(first.threadId, previousTask.threadId);
+    assert.equal((await completion(first)).answer, "fixture edit verified");
+    const priced = await waitFor(async () => {
+      const { monthlySpend } = await account();
+      return monthlySpend?.priced === 3 ? monthlySpend : null;
+    }, "three observed OpenCode model calls", 5_000);
+    assert.equal(priced.observed, 3);
+    assert.ok(Math.abs(priced.usd - 0.000174) < 1e-10);
+    assert.match(await readFile(path.join(workingDirectory, "pilot.txt"), "utf8"), /^verified\r?\n$/u);
+    assert.ok(live.some(([turnId, text]) => turnId === first.turnId && text === "fixture "));
+    assert.ok(live.some(([, , count]) => count >= 2));
+    const invalidText = path.join(root, "bad.txt");
+    const archive = path.join(root, "archive.zip");
+    await writeFile(invalidText, Buffer.from([0xff, 0x00]));
+    await writeFile(archive, Buffer.from("synthetic archive"));
+    for (const [file, code] of [[invalidText, "ERR_OPENCODE_TEXT_READ"], [archive, "ERR_OPENCODE_DOCUMENT_READ"]]) {
+      await assert.rejects(start(messageInputWithAttachments(
+        "read the file", [file], [attachmentDescriptor(file)],
+      )), { code, deliveryOutcome: "not-sent" });
+    }
+    assert.equal(requests.length, 3);
+    const second = await start(messageInputWithAttachments(
+      "read the previous turn", [textAttachment], [attachmentDescriptor(textAttachment)],
+    ));
+    assert.equal(second.threadId, first.threadId);
+    assert.notEqual(second.turnId, first.turnId);
+    assert.equal((await completion(second)).answer, "same session verified");
+    const third = await start("hold this turn");
+    const heldResponse = await held.promise;
+    assert.deepEqual((await account({ operation: "set-budget", provider: "openai", amount: "205,25" })).monthlyBudget,
+      { source: "manual", cents: 20_525 });
+    assert.equal((await providers.call("opencode", "cancelRun", third)).stopRequested, true);
+    assert.equal((await completion(third)).status, "aborted");
+    // The cancellation assertion precedes releasing the synthetic upstream.
+    // It must not hold an open model socket for the independent following turn.
+    heldResponse.end();
+    const fourth = await start("run after stop");
+    assert.equal((await completion(fourth)).answer, "next turn verified");
+    assert.equal(requests.length, 6);
+    await server.close();
+    server.resume();
+    assert.equal((await account()).monthlySpend.priced, 5);
+    assert.equal((await account()).monthlyBudget.cents, 20_525);
+    const replacement = await account({ operation: "save", provider: "openai", key: "replacement-fixture" });
+    assert.equal(replacement.monthlyBudget.cents, 20_525);
+    assert.equal(replacement.monthlySpend.usd, null);
+    t.diagnostic(JSON.stringify({ observedFirstTurn: priced.observed, pricedFirstTurn: priced.priced,
+      firstTurnEstimatedUsd: priced.usd, monthlyBudgetCents: replacement.monthlyBudget.cents,
+      requestCount: requests.length, replacementSpendUnknown: replacement.monthlySpend.usd === null }));
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+test("native OpenCode applies a model variant and keeps Plan read-only before Work", {
+  skip: !executable || process.platform !== "win32", timeout: 60_000,
+}, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-settings-"));
+  const directory = path.join(root, "repo");
+  await mkdir(directory);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: directory, windowsHide: true }).status, 0);
+  const wires = [];
+  const upstream = createServer((req, res) => void (async () => {
+    if (req.method === "GET" && req.url === "/api.json") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: {
+          [OPEN_CODE_MODEL]: { id: OPEN_CODE_MODEL, name: "Synthetic reasoning", release_date: "2026-01-01",
+            reasoning: true, attachment: true, tool_call: true, temperature: true,
+            cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 } },
+        } },
+      }));
+      return;
+    }
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
+    wires.push({ effort: body.reasoning?.effort, tools: (body.tools ?? []).map(tool => tool.name) });
+    const text = wires.length === 3 ? "## Objective\n- Retain the fixture context." : "managed settings verified";
+    await textResponse(res, wires.length, text);
+  })().catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const server = new OpenCodeServer({
+    config: { executable, allowTools: true }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+  });
+  try {
+    await server.vault.update("openai", "synthetic-only");
+    const terminal = new Map();
+    const compactions = new ContextCompactionTracker();
+    const settings = { model: `openai/${OPEN_CODE_MODEL}`, reasoning: "high", mode: "plan" };
+    const provider = createOpenCodeProvider({
+      server, compactions, creationTarget: () => ({ projectRoot: directory, title: "Synthetic agent settings" }),
+      resolveModel: connection => server.modelFor(connection, settings.model, settings),
+      saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminal.set(run.turnId, result),
+    });
+    const task = await provider.createTask();
+    const connection = await server.connect();
+    const model = (await server.providers(connection)).find(row => row.id === "openai").models
+      .find(row => row.id === OPEN_CODE_MODEL);
+    assert.ok(model.reasoningVariants.includes("high"));
+    assert.equal(model.releasedAt, Date.UTC(2026, 0, 1));
+    for (const [mode, variant, expectedAgent] of [["plan", "high", "plan"], ["default", "low", "build"]]) {
+      Object.assign(settings, { mode, reasoning: variant });
+      const run = createManagedTaskRun(task);
+      await provider.launchTurn(run, `Synthetic ${mode} request`);
+      assert.equal((await waitFor(() => terminal.get(run.turnId), "native settings terminal")).status, "completed");
+      const { info } = await connection.request(`/session/${task.threadId}/message/${run.turnId}`, { directory });
+      assert.equal(info.agent, expectedAgent);
+      assert.equal(info.model.variant, variant);
+      const wire = wires.at(-1);
+      assert.equal(wire.effort, variant);
+      assert.equal(wire.tools.includes("bash"), mode === "default");
+      assert.equal(wire.tools.includes("apply_patch"), mode === "default");
+    }
+    assert.equal(wires.length, 2);
+    const compact = await provider.contextMaintenance.startManual({ ...task, streamId: "fixture-stream" });
+    assert.equal(compact.accepted, true);
+    const settled = await compactions.waitForSettlement(task.threadId, compact.compactionId);
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.id, compact.compactionId);
+    assert.equal(wires.length, 3);
+    await waitFor(async () => {
+      const { providers } = await provider.credentials();
+      return providers.find(row => row.id === "openai").monthlySpend.priced === 3;
+    }, "V1 compaction usage recorded");
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+
+const v2Executable = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
+
+test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval to shell", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-host-tools-"));
+  const directory = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const skill = path.join(home, ".agents", "skills", "fixture-skill");
+  const brokerDirectory = path.join(root, "Tyrael", "McpLazyShared");
+  const modelWires = [];
+  const mcpCalls = [];
+  const mcpAttempts = new Set();
+  const mcpTool = "1c-mcp_fixture_write";
+  const settings = { mode: "default", autoApprove: true };
+  const token = "synthetic-broker-token";
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.url === "/api.json") {
+      const model = { id: OPEN_CODE_MODEL, name: "Synthetic tools", release_date: "2026-01-01",
+        reasoning: false, attachment: false, tool_call: true, cost: { input: 1, output: 1 },
+        limit: { context: 128_000, output: 8_192 } };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai",
+          models: { [OPEN_CODE_MODEL]: model } },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(405).end(); return; }
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    if (request.url === "/mcp/1c-mcp") {
+      assert.equal(request.headers.authorization, "Bearer " + token);
+      if (body.id == null) { response.writeHead(202).end(); return; }
+      const results = {
+        initialize: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
+          serverInfo: { name: "fixture-1c-mcp", version: "1.0.0" } },
+        "tools/list": { tools: [{ name: "fixture_write", description: "Increment a synthetic 1C counter",
+          annotations: { readOnlyHint: false, destructiveHint: true },
+          inputSchema: { type: "object", properties: {}, additionalProperties: false } }] },
+        "tools/call": { content: [{ type: "text", text: "BROKER-TOOL-OK" }] },
+      };
+      if (body.method === "tools/call") mcpCalls.push(body.params.name);
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: body.id, result: results[body.method] ?? {},
+      }));
+      return;
+    }
+    const tools = (body.tools ?? []).map(tool => tool.name);
+    const outputs = (body.input ?? []).filter(item => item.type === "function_call_output");
+    const id = modelWires.push({ tools, outputs });
+    if (id === 1 && tools.includes("shell")) {
+      const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
+      toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+    } else if (id === 2 && tools.includes("skill")) {
+      toolResponse(response, id, "skill", { id: "fixture-skill" });
+    } else if (tools.includes(mcpTool)) {
+      const mode = settings.mode === "plan" ? "plan" : settings.autoApprove ? "work-auto" : "work";
+      if (mcpAttempts.has(mode)) return textResponse(response, id, "Native capability checks finished");
+      mcpAttempts.add(mode);
+      toolResponse(response, id, mcpTool, {});
+    } else await textResponse(response, id, "Native capability checks finished");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const { port } = upstream.address();
+  const origin = "http://127.0.0.1:" + port;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable, allowTools: false }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+    hostIntegrations: () => readOpenCodeHostIntegrations({ home, localAppData: root }),
+  });
+  try {
+    await Promise.all([mkdir(directory), mkdir(skill, { recursive: true }), mkdir(brokerDirectory, { recursive: true })]);
+    await writeFile(path.join(skill, "SKILL.md"),
+      "---\nname: fixture-skill\ndescription: Check skill discovery\n---\n\nSKILL-INSTRUCTIONS-OK\n");
+    await writeFile(path.join(brokerDirectory, "config.json"), JSON.stringify({
+      host: "127.0.0.1", port, token, facades: [{ id: "1c-mcp" }],
+    }));
+    await server.vault.update("openai", "synthetic-only");
+    const terminals = new Map();
+    const provider = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
+      resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings),
+      saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
+    });
+    const task = await provider.createTask();
+    const runTurn = async message => {
+      const run = createManagedTaskRun(task);
+      await provider.launchTurn(run, message);
+      assert.equal((await waitFor(() => terminals.get(run.turnId), message)).status, "completed");
+    };
+    await runTurn("Verify Work tools");
+    assert.ok(modelWires[0].tools.includes("shell"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
+    assert.deepEqual(mcpCalls, ["fixture_write"]);
+    for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
+      assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
+    }
+    settings.mode = "plan";
+    await runTurn("Verify Plan tools");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Plan advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Plan receives the MCP result");
+    Object.assign(settings, { mode: "default", autoApprove: false });
+    await runTurn("Verify Work without auto-approval");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Work without auto-approval advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Work receives the MCP result");
+    assert.deepEqual(mcpCalls, ["fixture_write", "fixture_write", "fixture_write"]);
+    assert.deepEqual([...mcpAttempts], ["work-auto", "plan", "work"]);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact session", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-v2-"));
+  const directory = path.join(root, "repo");
+  await mkdir(directory);
+  const routes = new Map(), calls = [], terminals = new Map(), toolReads = [];
+  const taskID = "7f647184-0bf6-46ce-86cb-ffa53b960376";
+  const firstModel = Promise.withResolvers();
+  const firstStep = Promise.withResolvers();
+  const cancelledModel = Promise.withResolvers();
+  const raceModel = Promise.withResolvers();
+  const raceStep = Promise.withResolvers();
+  const compactStarted = Promise.withResolvers();
+  const finishCompact = Promise.withResolvers();
+  const compactions = new ContextCompactionTracker();
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
+  const connectionKey = "v2-isolated-fixture";
+  let origin;
+  let cancellationStarted = false, finishRaceStarted = false, workShellStarted = false;
+  const pdfModel = OPEN_CODE_MODEL + "-native-pdf";
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.method === "GET" && (request.url === "/api.json" || request.url.startsWith("/experimental/v2.0/api.json"))) {
+      const model = {
+        name: "Synthetic V2 model", release_date: "2026-01-01",
+        reasoning: true, attachment: true, tool_call: true, temperature: true,
+        cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+      };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: {
+          id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: origin + "/v1",
+          models: {
+            [OPEN_CODE_MODEL]: { ...model, id: OPEN_CODE_MODEL, modalities: { input: ["text", "image"], output: ["text"] } },
+            [pdfModel]: { ...model, id: pdfModel, modalities: { input: ["text", "application/pdf"], output: ["text"] } },
+          },
+        },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(404).end(); return; }
+    assert.equal(request.url, "/v1/responses");
+    assert.equal(request.headers.authorization, "Bearer " + connectionKey);
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    const input = JSON.stringify(body.input);
+    if (body.input.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(response, "title", "Synthetic title");
+    }
+    if (input.includes("## Objective") && input.includes("## Requirements")) {
+      compactStarted.resolve();
+      return textResponse(response, "compact-summary", "## Objective\n- Retain the fixture context.", finishCompact.promise);
+    }
+    calls.push({ input, body, tools: (body.tools ?? []).map(tool => tool.name) });
+    const id = calls.length;
+    if (id === 1) {
+      firstModel.resolve();
+      return textResponse(response, id, "Original step", firstStep.promise);
+    }
+    if (/v2 clarify/u.test(input) && !/task-probe-success/u.test(input)
+      && !input.includes("v2 current rules") && !input.includes("v2 cancel") && !input.includes("v2 race")) {
+      return toolResponse(response, id, "hub_task_get", { task_id: taskID });
+    }
+    if (input.includes("v2 other stream")) {
+      if (!workShellStarted) {
+        workShellStarted = true;
+        const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
+        return toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+      }
+      const result = body.input.find(item => item.type === "function_call_output");
+      assert.ok(JSON.stringify(result).includes("712645"), "the real Work shell omitted private Hub environment");
+    }
+    if (input.includes("v2 cancel") && !cancellationStarted) {
+      cancellationStarted = true;
+      startResponse(response, id);
+      cancelledModel.resolve();
+      return;
+    }
+    if (input.includes("v2 race") && !finishRaceStarted) {
+      finishRaceStarted = true;
+      raceModel.resolve();
+      return textResponse(response, id, "Finished before steer", raceStep.promise);
+    }
+    return textResponse(response, id, "V2 exact answer");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  origin = "http://127.0.0.1:" + upstream.address().port;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable, allowTools: true }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+  });
+  const createProvider = () => createOpenCodeProvider({
+    server, compactions, creationTarget: () => ({ projectRoot: directory, title: "Native V2 test" }),
+    resolveSystemInstructions: run => routes.get(run.streamId).instructions,
+    resolveModel: (connection, run) => {
+      const settings = routes.get(run.streamId);
+      return server.modelFor(connection, "openai/" + (settings.model ?? OPEN_CODE_MODEL), settings);
+    },
+    resolveSpendScope: run => ({ workspaceId: "fixture-workspace", streamId: run.streamId }),
+    listHubTools: () => HubMcpService.prototype.tools.call({}),
+    callHubTool: async (run, name, args) => {
+      toolReads.push({ stream: run.streamId, name, args });
+      return { content: [{ type: "text", text: "task-probe-success" }], isError: false };
+    },
+    saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
+  });
+  try {
+    await server.vault.update("openai", connectionKey);
+    const provider = createProvider();
+    const settings = { instructions: "v2 initial rules", reasoning: "high", mode: "plan" };
+    routes.set("stream-one", settings);
+    routes.set("stream-two", { instructions: "v2 independent rules", reasoning: "low", mode: "default" });
+    const main = await provider.createTask();
+    const neighbor = await provider.createTask();
+    const connection = await server.connect();
+    assert.equal(connection.v2, true);
+    const resolveModel = () => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings).catch(() => null);
+    await waitFor(async () => {
+      await server.providers(connection, { refresh: true });
+      return resolveModel();
+    }, "V2 synthetic catalog");
+    const catalogModel = (await server.providers(connection)).find(row => row.id === "openai").models
+      .find(row => row.id === OPEN_CODE_MODEL);
+    assert.equal(catalogModel.releasedAt, Date.UTC(2026, 0, 1));
+    const start = async (target, id, text) => {
+      const run = createManagedTaskRun({ ...target, streamId: target === main ? "stream-one" : "stream-two", clientUserMessageId: id });
+      await provider.launchTurn(run, text);
+      return run;
+    };
+    const exactTerminal = run => waitFor(() => terminals.get(run.turnId), "V2 terminal");
+    const first = await start(main, "original-1", "v2 original prompt");
+    await firstModel.promise;
+    assert.ok(calls[0].body.input.some(item => item.role === "developer" && item.content.includes("v2 initial rules")));
+    assert.equal(calls[0].body.reasoning?.effort, "high");
+    assert.ok(calls[0].tools.includes("hub_context_get"));
+    assert.ok(calls[0].tools.includes("hub_task_get"));
+    assert.equal(calls[0].tools.includes("shell"), false);
+    assert.equal(calls[0].tools.includes("patch"), false);
+    const route = "/api/session/" + main.threadId;
+    const clarification = provider.steerTurn({ run: first, target: main, input: "v2 clarify", clientUserMessageId: "steer-1" });
+    await waitFor(async () => (await connection.request(route + "/inbox", { directory })).data.length, "native inbox");
+    assert.equal(calls.length, 1);
+    firstStep.resolve();
+    assert.deepEqual(await clarification, { turnId: first.turnId });
+    assert.equal((await exactTerminal(first)).status, "completed");
+    assert.deepEqual(await provider.findTurnByClientMessage({ ...main, steerTargetTurnId: first.turnId }, "steer-1"), { id: first.turnId });
+    assert.equal(calls.length, 3);
+    assert.ok(calls[1].input.includes("v2 clarify"));
+    assert.deepEqual(toolReads, [{ stream: "stream-one", name: "hub_task_get", args: { task_id: taskID } }]);
+    assert.ok(calls[2].input.includes("task-probe-success"));
+    const spend = await waitFor(async () => {
+      const account = (await provider.credentials()).providers.find(row => row.id === "openai");
+      return account.monthlySpend?.priced === 3 && account.monthlySpend;
+    }, "three priced V2 steps");
+    assert.equal(spend.observed, 3);
+    const budget = (await provider.credentials({ operation: "set-budget", provider: "openai", amount: "200", resetDay: 15 }))
+      .providers.find(row => row.id === "openai").monthlyBudget;
+    assert.deepEqual(budget, { source: "manual", cents: 20_000, resetDay: 15 });
+
+    settings.instructions = "v2 current rules";
+    const documents = [
+      ["test.txt", Buffer.from("V2 UTF-8 контроль")],
+      ["test.pdf", pdfFixture()],
+      ["test.docx", docxFixture()],
+      ["test.zip", zipFixture([["inside.txt", "V2 ZIP контроль"]])],
+      ["test.png", Buffer.from(png, "base64")],
+    ];
+    const paths = await Promise.all(documents.map(async ([name, bytes]) => {
+      const file = path.join(root, createAttachmentStorageName(name));
+      await writeFile(file, bytes);
+      return file;
+    }));
+    const second = await start(main, "original-2", messageInputWithAttachments("v2 documents", paths, paths.map(attachmentDescriptor)));
+    assert.equal((await exactTerminal(second)).status, "completed");
+    const documentWire = calls.at(-1);
+    assert.ok(documentWire.body.input.some(item => item.role === "developer" && item.content.includes("v2 current rules")));
+    for (const marker of ["V2 UTF-8 контроль", "PDF document in Hub", "Документ Word", "V2 ZIP контроль", png]) {
+      assert.ok(documentWire.input.includes(marker), "model received " + marker.slice(0, 22));
+    }
+    assert.ok(!paths.some(file => documentWire.input.includes(path.basename(file))));
+
+    settings.model = pdfModel;
+    const scan = path.join(root, createAttachmentStorageName("scan.pdf"));
+    const scanBytes = pdfFixture({ scanned: true });
+    await writeFile(scan, scanBytes);
+    const nativePdf = await start(main, "original-native-pdf", messageInputWithAttachments("v2 scan", [scan], [attachmentDescriptor(scan)]));
+    assert.equal((await exactTerminal(nativePdf)).status, "completed");
+    const pdf = calls.at(-1).body.input.filter(item => item.role === "user").at(-1).content
+      .find(part => part.type === "input_file");
+    assert.equal(pdf.filename, "scan.pdf");
+    assert.equal(pdf.file_data, "data:application/pdf;base64," + scanBytes.toString("base64"));
+    delete settings.model;
+
+    const independent = await start(neighbor, "neighbor-1", "v2 other stream");
+    assert.equal((await exactTerminal(independent)).status, "completed");
+    const otherWire = calls.at(-1);
+    assert.ok(otherWire.input.includes("v2 independent rules"));
+    assert.ok(!otherWire.input.includes("v2 initial rules") && !otherWire.input.includes("v2 current rules"));
+    assert.equal(otherWire.body.reasoning?.effort, "low");
+    assert.ok(otherWire.tools.includes("shell"), otherWire.tools.join(","));
+
+    const stopped = await start(main, "original-3", "v2 cancel");
+    await cancelledModel.promise;
+    assert.equal((await provider.cancelRun(stopped)).accepted, true);
+    assert.equal((await exactTerminal(stopped)).status, "aborted");
+    const racing = await start(main, "original-4", "v2 race");
+    await raceModel.promise;
+    const pending = Promise.withResolvers();
+    const send = Promise.withResolvers();
+    const request = connection.request;
+    connection.request = async (endpoint, options) => {
+      if (endpoint === route + "/prompt" && options.body?.resume === false) {
+        pending.resolve();
+        await send.promise;
+      }
+      return request(endpoint, options);
+    };
+    try {
+      const late = provider.steerTurn({ run: racing, target: main, input: "v2 too late", clientUserMessageId: "steer-2" });
+      await pending.promise;
+      raceStep.resolve();
+      await waitFor(async () => !(await request("/api/session/active", { directory })).data[main.threadId], "native idle");
+      const before = calls.length;
+      send.resolve();
+      await assert.rejects(late, { deliveryOutcome: "not-sent" });
+      assert.equal((await exactTerminal(racing)).status, "completed");
+      assert.equal(calls.length, before);
+      assert.deepEqual((await request(route + "/inbox", { directory })).data, []);
+    } finally {
+      send.resolve();
+      connection.request = request;
+    }
+
+    let compactRequests = 0;
+    connection.request = async (endpoint, options) => {
+      if (endpoint !== route + "/compact") return request(endpoint, options);
+      compactRequests += 1;
+      await request(endpoint, options);
+      throw new Error("Discard the native admission response");
+    };
+    try {
+      const target = { ...main, streamId: "stream-one" };
+      const started = await provider.contextMaintenance.startManual(target);
+      assert.equal(started.accepted, true);
+      await compactStarted.promise;
+      assert.equal(compactions.get(main.threadId).status, "running");
+      assert.equal((await provider.contextMaintenance.startManual(target)).accepted, false);
+      assert.equal(compactRequests, 1);
+      assert.equal(compactions.get(neighbor.threadId), null);
+      finishCompact.resolve();
+      const settled = await compactions.waitForSettlement(main.threadId, started.compactionId);
+      assert.equal(settled.status, "completed");
+      assert.equal(settled.id, started.compactionId);
+    } finally {
+      finishCompact.resolve();
+      connection.request = request;
+    }
+
+    await server.close();
+    server.resume();
+    const restored = (await provider.credentials()).providers.find(row => row.id === "openai");
+    assert.deepEqual(restored.monthlyBudget, budget);
+    assert.ok(restored.monthlySpend.priced > 3);
+    const replacement = (await provider.credentials({ operation: "save", provider: "openai", key: "replacement-v2-fixture" }))
+      .providers.find(row => row.id === "openai");
+    assert.deepEqual(replacement.monthlyBudget, budget);
+    assert.equal(replacement.monthlySpend.usd, null);
+  } finally {
+    firstStep.resolve();
+    raceStep.resolve();
+    finishCompact.resolve();
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+
+test("OpenCode 2.4.5 imports the existing session from a SQLite snapshot", {
+  skip: !executable || !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-v2-migration-"));
+  const directory = path.join(root, "repo");
+  const profileDirectory = path.join(root, "profile");
+  await mkdir(directory);
+  const prompts = [];
+  let origin;
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.method === "GET" && (request.url === "/api.json" || request.url.startsWith("/experimental/v2.0/api.json"))) {
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: {
+          id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: origin + "/v1",
+          models: {
+            [OPEN_CODE_MODEL]: {
+              id: OPEN_CODE_MODEL, name: "Migration model", release_date: "2026-01-01",
+              reasoning: false, attachment: false, tool_call: false, temperature: true,
+              cost: { input: 2, output: 10 }, limit: { context: 128_000, output: 8_192 },
+              provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+            },
+          },
+        },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(404).end(); return; }
+    assert.equal(request.url, "/v1/responses");
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    if (body.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(response, "title", "Synthetic title");
+    }
+    prompts.push(JSON.stringify(body.input));
+    return textResponse(response, prompts.length, "migration control answer " + prompts.length);
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  origin = "http://127.0.0.1:" + upstream.address().port;
+  const configure = binary => new OpenCodeServer({ config: { executable: binary }, profileDirectory,
+    baseURL: origin + "/v1", modelsURL: origin });
+  let server = configure(executable);
+  const completions = new Map();
+  const attachProvider = () => createOpenCodeProvider({
+    server, creationTarget: () => ({ projectRoot: directory, title: "Migrated session" }),
+    resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL),
+    saveState: async () => {}, reindexRun() {}, complete: async (run, result) => completions.set(run.turnId, result),
+  });
+  const start = async (provider, target, original, text) => {
+    const run = createManagedTaskRun({ ...target, clientUserMessageId: original });
+    await provider.launchTurn(run, text);
+    return waitFor(() => completions.get(run.turnId), "migration fixture terminal");
+  };
+  const discoverModel = async () => {
+    const connection = await server.connect();
+    await waitFor(async () => (await server.providers(connection, { refresh: true }))
+      .find(row => row.id === "openai")?.models.some(model => model.id === OPEN_CODE_MODEL), "migration fixture model");
+    return connection;
+  };
+  try {
+    await server.vault.update("openai", "migration-isolated-key");
+    const legacyProvider = attachProvider();
+    await discoverModel();
+    const task = await legacyProvider.createTask();
+    const first = await start(legacyProvider, task, "v1-original", "v1 migration control prompt");
+    assert.equal(first.answer, "migration control answer 1");
+    await server.close();
+    const oldFile = path.join(profileDirectory, "data", "opencode", "opencode.db");
+    const previous = await readFile(oldFile);
+    server = configure(v2Executable);
+    const v2Provider = attachProvider();
+    const connection = await discoverModel();
+    const history = await connection.request("/api/session/" + task.threadId + "/message", { directory });
+    assert.ok(history.data.some(item => item.type === "user" && item.text === "v1 migration control prompt"));
+    assert.ok(history.data.some(item => item.type === "assistant" && item.content.some(part => part.text === first.answer)));
+    const second = await start(v2Provider, task, "v2-original", "v2 continuation control prompt");
+    assert.equal(second.answer, "migration control answer 2");
+    assert.match(prompts.at(-1), /v1 migration control prompt.+v2 continuation control prompt/u);
+    assert.deepEqual(await readFile(oldFile), previous);
+    await server.close();
+    server = configure(v2Executable);
+    const reopened = await discoverModel();
+    const continued = await reopened.request("/api/session/" + task.threadId + "/message", { directory });
+    assert.ok(continued.data.some(item => item.type === "user" && item.text === "v2 continuation control prompt"));
+    assert.deepEqual(await readFile(oldFile), previous);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
+for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
+  test(`a started Hub manages OpenCode ${generation} credentials and sends native turns`, {
+    skip: !binary || process.platform !== "win32", timeout: 180_000,
+  }, openCodeBrowserFixture.bind(null, binary, generation === "V2"));
+}
+
+async function openCodeBrowserFixture(executable, v2, t) {
+  const app = path.resolve(import.meta.dirname, "../..");
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
+  const projectRoot = path.join(root, "repo");
+  const externalDirectory = path.join(root, "Внешняя папка без Git");
+  const owner = new E2eChildProcessOwner({ label: "OpenCode Desktop Hub" });
+  const telegram = new FakeTelegramApi();
+  const initialOpenAIKey = "sk-openai-isolated-fixture";
+  const updatedOpenAIKey = "sk-openai-updated-fixture";
+  const anthropicKey = "sk-ant-isolated-fixture";
+  const anthropicModel = "claude-sonnet-4-6";
+  const addedModel = "claude-sonnet-catalog-fixture";
+  const imageBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==";
+  const zipControl = "Контроль ZIP из вложенного файла";
+  const textControl = "Контроль UTF-8 рядом с документами";
+  const pdfControl = "PDF document in Hub";
+  const documentAnswer = "PDF document in Hub / Документ Word / Контроль ZIP из вложенного файла";
+  let attachedPaths;
+  const similarModelNames = ["Alpha", "Beta"].map(suffix =>
+    `GPT-6.2 Sol reasoning and deployment configuration ${suffix}`);
+  let catalogRevision = 1;
+  let catalogRequests = 0;
+  let catalogUnavailable = false;
+  let expectedOpenAIKey = initialOpenAIKey;
+  let browser;
+  let page;
+  let requests = 0;
+  let anthropicRequests = 0;
+  let summaryRequests = 0;
+  const globalRule = "fixture-global-rule";
+  const workspaceRule = "fixture-workspace-rule";
+  const originalRule = "fixture-stream-original";
+  const updatedRule = "fixture-stream-updated";
+  const independentRule = "fixture-stream-independent";
+  const openAIWire = new Map();
+  const anthropicWire = new Map();
+  const observeWire = (body, system, messages) => ({
+    system: JSON.stringify(system),
+    user: JSON.stringify(messages.filter(message => message.role === "user")),
+    includesCredential: [initialOpenAIKey, updatedOpenAIKey, anthropicKey].some(
+      key => JSON.stringify(body).includes(key)),
+  });
+  const assertRules = (wire, expected, prompt) => {
+    const layers = ["<agent_hub_guide>", globalRule, workspaceRule, expected];
+    const positions = layers.map(layer => wire.system.indexOf(layer));
+    assert.ok(positions.every((position, index) => position >= 0
+      && (index === 0 || position > positions[index - 1])), "ordered Hub rules on the model system channel");
+    for (const other of [originalRule, updatedRule, independentRule].filter(rule => rule !== expected)) {
+      assert.equal(wire.system.includes(other), false, "no stale or foreign Stream rule");
+    }
+    assert.equal(wire.user.includes(prompt), true);
+    assert.equal(wire.system.includes(prompt), false, "prompt stays separate");
+    assert.equal(layers.some(layer => wire.user.includes(layer)), false);
+    assert.equal(wire.system.includes("<agent_hub_context>"), false);
+    assert.equal(wire.system.includes("context_token"), false);
+    assert.equal(wire.includesCredential, false);
+  };
+  const firstDelta = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  const queuePredecessor = "opencode-v2-queue-predecessor";
+  const queueCommand = "opencode-v2-queue-successor";
+  const releaseModel = Promise.withResolvers();
+  const releaseNextModel = Promise.withResolvers();
+  const modelRequestedAt = new Map();
+  const upstream = createServer((req, res) => {
+    void (async () => {
+      if (req.method === "GET" && (req.url === "/api.json"
+        || (v2 && req.url.startsWith("/experimental/v2.0/api.json")))) {
+        catalogRequests += 1;
+        if (catalogUnavailable) { res.writeHead(503).end(); return; }
+        const model = (id, name) => ({ id, name, release_date: "2026-01-01", reasoning: false,
+          attachment: false, temperature: true, tool_call: true,
+          limit: { context: 200_000, output: 8_192 } });
+        const models = { [anthropicModel]: model(anthropicModel, "Claude Sonnet 4.6") };
+        if (catalogRevision === 2) models[addedModel] = model(addedModel, "Catalog refresh fixture");
+        const extraProviders = Object.fromEntries(Array.from({ length: 96 }, (_, index) => {
+          const id = `fixture-vendor-${index}`;
+          return [id, { id, name: `Synthetic Catalog Provider ${index}`, env: ["FIXTURE_API_KEY"],
+            models: { "fixture-model": model("fixture-model", "Unconnected fixture") } }];
+        }));
+        const openAIModels = Object.fromEntries([...similarModelNames,
+          ...Array.from({ length: 18 }, (_, index) => `Synthetic OpenAI variant ${index}`)].map((name, index) => {
+          const id = `fixture-model-${index}`;
+          return [id, model(id, name)];
+        }));
+        openAIModels[OPEN_CODE_MODEL] = { ...model(OPEN_CODE_MODEL, "GPT-6.2 Sol"),
+          attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } };
+        const catalog = {
+          ...extraProviders,
+          openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", models: openAIModels,
+            ...(v2 ? { api: `http://127.0.0.1:${upstream.address().port}/v1` } : {}) },
+          ...(catalogRevision !== 3 ? {
+            anthropic: { id: "anthropic", name: "Anthropic", env: ["ANTHROPIC_API_KEY"], npm: "@ai-sdk/anthropic", models },
+          } : {}),
+        };
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(catalog));
+        return;
+      }
+      if (v2 && req.method !== "POST") { res.writeHead(404).end(); return; }
+      const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
+      if (req.url === "/anthropic/v1/messages") {
+        assert.equal(req.headers["x-api-key"], anthropicKey);
+        assert.equal(input.model, anthropicModel);
+        anthropicRequests += 1;
+        anthropicWire.set(anthropicRequests, observeWire(input, input.system ?? [], input.messages));
+        const text = `anthropic exact answer ${anthropicRequests}`;
+        if (anthropicRequests === 2) {
+          assert.ok(JSON.stringify(input.messages).includes(pdfControl), "PDF text fallback reaches the model without native PDF support");
+          assert.ok(!input.messages.flatMap(message => message.content).some(part => part?.type === "document"));
+        }
+        const events = [
+          { type: "message_start", message: { id: "msg_fixture", type: "message", role: "assistant",
+            content: [], model: anthropicModel, stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } },
+          { type: "message_stop" },
+        ];
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+        return;
+      }
+      if (v2 && input.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+        return textResponse(res, "title", "Synthetic title");
+      }
+      assert.equal(req.url, "/v1/responses");
+      assert.equal(input.model, OPEN_CODE_MODEL);
+      assert.equal(req.headers.authorization, `Bearer ${expectedOpenAIKey}`);
+      assert.ok(!(input.tools ?? []).some(tool => ["apply_patch", "bash"].includes(tool.name)));
+      const summaryInput = JSON.stringify(input.input);
+      if (v2 && summaryInput.includes("## Objective") && summaryInput.includes("## Requirements")) {
+        summaryRequests += 1;
+        return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
+      }
+      const id = ++requests;
+      if (v2) modelRequestedAt.set(id, Date.now());
+      openAIWire.set(id, observeWire(input, [input.instructions,
+        ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
+      if (id === 6) {
+        const parts = input.input.filter(message => message.role === "user").at(-1).content;
+        assert.ok(parts.some(part => part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,")));
+        const pdf = parts.find(part => part.type === "input_file" && part.filename === "отчёт.pdf");
+        assert.ok(pdf, "the native PDF-capable model receives an actual PDF file");
+        const bytes = Buffer.from(pdf.file_data.replace(/^data:application\/pdf;base64,/u, ""), "base64");
+        assert.deepEqual(bytes, pdfFixture());
+        const scan = parts.find(part => part.type === "input_file" && part.filename === "скан.pdf");
+        assert.ok(scan, "the native PDF-capable model receives an image-only PDF");
+        assert.deepEqual(Buffer.from(scan.file_data.replace(/^data:application\/pdf;base64,/u, ""), "base64"),
+          pdfFixture({ scanned: true }));
+        const { extractText } = await import("unpdf");
+        const { text } = await extractText(new Uint8Array(bytes), { mergePages: true });
+        assert.equal(text, pdfControl);
+        const inline = parts.filter(part => part.type === "input_text").map(part => part.text).join("\n");
+        assert.match(inline, /Документ Word\s+Жирный текст/u);
+        assert.ok(inline.includes("папка.txt") && inline.includes(zipControl));
+        assert.ok(inline.includes(textControl));
+        assert.equal(attachedPaths.some(file => inline.includes(path.basename(file)) || inline.includes(file)), false);
+        return textResponse(res, id, `${text} / Документ Word / ${zipControl}`);
+      }
+      if (id === 2) assert.match(JSON.stringify(input.input), /desktop first prompt/u);
+      if (id === 1) return textResponse(res, id, "desktop first answer", firstDelta.promise);
+      if (id === 2) return textResponse(res, id, "desktop second answer");
+      if (v2 && id === 3) return textResponse(res, id, "queue predecessor answer", releaseModel.promise);
+      if (v2 && id === 4) return textResponse(res, id, "queue successor answer", releaseNextModel.promise);
+      if (id === 3) {
+        startResponse(res, id);
+        held.resolve();
+        return;
+      }
+      await textResponse(res, id, id === 4 ? "desktop after stop answer" : `openai answer ${id}`);
+    })().catch(error => {
+      t.diagnostic(error.message);
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  try {
+    await telegram.start();
+    await mkdir(projectRoot);
+    await mkdir(externalDirectory);
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
+    const dataDir = path.join(root, "data");
+    const configFile = path.join(root, "config.json");
+    const portProbe = createTcpServer();
+    portProbe.listen(0, "127.0.0.1");
+    await once(portProbe, "listening");
+    const webPort = portProbe.address().port;
+    await new Promise((resolve, reject) => portProbe.close(error => error ? reject(error) : resolve()));
+    const webOrigin = `http://127.0.0.1:${webPort}`;
+    await writeFile(configFile, JSON.stringify({
+      components: { telegram: true, miniApp: true, androidApp: false, codexContextCleanup: false },
+      telegramBotToken: "123:test-token", telegramApiBaseUrl: telegram.baseUrl,
+      allowedUserIds: [USER_ID], allowedChatIds: [CHAT_ID],
+      miniApp: { host: "127.0.0.1", port: webPort, quickTunnel: { enabled: false }, worker: { enabled: false } },
+      provider: "codex", projectRoot, dataDir,
+      openCode: { enabled: true, executable, workingDirectory: path.join(root, "legacy-pilot") },
+      codexExecutable: process.execPath,
+      codexExecutableArgs: [path.join(app, "e2e/fake-codex-app-server.mjs"), "--state", path.join(root, "fake-codex.json")],
+      codexExecutableAutoUpdate: false, createInitialThreadOnStartup: false,
+      codexRolloutContext: { enabled: false }, codexRateLimitPolling: false, claudeRateLimitPolling: false,
+      diagnostics: { sentry: { enabled: false, dsn: "" } },
+    }));
+    const steerProof = path.join(root, "steer-inbox-proof");
+    const idleProof = path.join(root, "queue-idle-proof.json");
+    const releaseProjection = path.join(root, "release-queue-projection");
+    const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
+    const preload = path.join(root, "endpoint-fixture.mjs");
+    const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
+    const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
+    const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
+    const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
+    const baseURL = `${modelsURL}/v1`;
+    await writeFile(preload, `
+      import { mock } from "node:test";
+      import { appendFile, stat, writeFile } from "node:fs/promises";
+      import { setTimeout as delay } from "node:timers/promises";
+      const module = await import(${JSON.stringify(vendor)});
+      const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
+      let nativeConnection;
+      let directory;
+      const deliverOutbox = TurnEndDeliveryService.prototype.deliverOutbox;
+      mock.method(TurnEndDeliveryService.prototype, "deliverOutbox", async function (item, options) {
+        if (item?.payload?.history?.clientUserMessageId === ${JSON.stringify(queuePredecessor)}) {
+          const native = await nativeConnection.request("/api/session/active", { directory });
+          await writeFile(${JSON.stringify(idleProof)}, JSON.stringify({
+            observedAtMs: Date.now(), state: native.data?.[item.threadId]?.type ?? "idle",
+          }));
+          const deadline = Date.now() + 7000;
+          while (Date.now() < deadline && !await stat(${JSON.stringify(releaseProjection)}).catch(() => null)) {
+            await delay(25);
+          }
+        }
+        return deliverOutbox.call(this, item, options);
+      });
+      mock.module(${JSON.stringify(vendor)}, { exports: {
+        ...module,
+        OpenCodeServer: class extends module.OpenCodeServer {
+          constructor(options) {
+            super({ ...options, baseURL: ${JSON.stringify(baseURL)}, modelsURL: ${JSON.stringify(modelsURL)},
+              providerEndpoints: { anthropic: ${JSON.stringify(`http://127.0.0.1:${upstream.address().port}/anthropic/v1`)} } });
+          }
+          async connect() {
+            const connection = await super.connect();
+            if (!connection.v2 || connection.recordsFixtureSteer) return connection;
+            nativeConnection = connection;
+            connection.recordsFixtureSteer = true;
+            const request = connection.request;
+            connection.request = async (endpoint, options) => {
+              const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
+              const queuePrompt = ordinaryPrompt && options.body?.text === ${JSON.stringify(queueCommand)};
+              const recordQueuePrompt = (phase, id) => appendFile(${JSON.stringify(queueAdmissionProof)},
+                JSON.stringify({ phase, id, at: Date.now() }) + ${JSON.stringify("\n")});
+              if (queuePrompt) await recordQueuePrompt("request", options.body.id);
+              const value = await request(endpoint, options);
+              if (ordinaryPrompt) directory = options.directory;
+              if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
+              if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
+                await writeFile(${JSON.stringify(steerProof)}, String(value?.data?.id ?? ""));
+              }
+              return value;
+            };
+            return connection;
+          }
+        },
+      }});
+      process.on("message", async request => {
+        if (request !== "shutdown") return;
+        const { shutdownAgentHub } = await import(${JSON.stringify(entry)});
+        await shutdownAgentHub("opencode-test");
+        process.disconnect();
+      });
+    `);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEMP|TMP|USERDOMAIN|USERNAME|PROGRAMFILES|PROGRAMFILES\(X86\)|COMMONPROGRAMFILES)$/iu.test(name)));
+    Object.assign(env, {
+      AGENT_HUB_CONFIG: configFile, AGENT_HUB_RUNTIME_ROOT: root, AGENT_HUB_ISOLATED_ACCEPTANCE: "1",
+      AGENT_HUB_RELEASE_ID: "opencode-desktop-fixture",
+      USERPROFILE: path.join(root, "profile"),
+      APPDATA: path.join(root, "profile", "roaming"), LOCALAPPDATA: path.join(root, "profile", "local"),
+    });
+    const cache = path.join(dataDir, "opencode", "cache");
+    const catalogFile = path.join(cache, "opencode", `models-${createHash("sha1").update(modelsURL).digest("hex")}.json`);
+    const refreshVendorCache = async () => {
+      const before = catalogRequests;
+      const profile = path.join(root, "catalog-fixture");
+      const child = spawn(executable, ["models", "--refresh"], {
+        cwd: projectRoot, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+        env: { ...env, USERPROFILE: profile, XDG_CACHE_HOME: cache,
+          XDG_DATA_HOME: path.join(profile, "data"), XDG_CONFIG_HOME: path.join(profile, "config"),
+          XDG_STATE_HOME: path.join(profile, "state"), OPENCODE_MODELS_URL: modelsURL,
+          OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
+          OPENCODE_DISABLE_EXTERNAL_SKILLS: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1" },
+      });
+      const stderr = Array.fromAsync(child.stderr);
+      const [exit] = await once(child, "close");
+      assert.equal(exit, 0, Buffer.concat(await stderr).toString("utf8"));
+      assert.ok(catalogRequests > before, "the official refresh fetched the isolated catalog");
+    };
+    const startHub = () => owner.start(() => spawn(process.execPath, [
+      "--experimental-test-module-mocks", "--import", pathToFileURL(preload).href, path.join(app, "agent-hub-main.mjs"),
+    ], { cwd: app, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"] }));
+    const control = (action, params = {}) => callDesktopControl(action, params, { runtimeRoot: root, timeoutMs: 12_000 });
+    const waitReady = () => waitFor(async () => owner.child?.exitCode !== null || (await control("runtime-health")).ready,
+      "isolated Hub Ready", 22_000).then(() => assert.equal(owner.child?.exitCode, null));
+    const stopHub = async () => {
+      owner.child.send("shutdown");
+      await waitFor(() => !owner.child?.connected, "OpenCode Hub shutdown", 8_000);
+      await owner.stop();
+    };
+    if (!v2) await refreshVendorCache();
+    startHub();
+    await waitReady();
+    browser = await launchBrowser();
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(12_000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const account = page.locator("[data-opencode-account]");
+    const accountSummary = account.locator("[data-opencode-saved-summary]");
+    const providerDialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
+    const savedProviders = providerDialog.locator("[data-opencode-saved-list]");
+    const providerSearch = providerDialog.getByRole("searchbox", { name: "Поиск по названию или ID" });
+    const providerResults = providerDialog.locator("[data-opencode-provider-results]");
+    const keyInput = providerDialog.locator("[data-opencode-key]");
+    const openHubPage = async () => {
+      const secret = (await readFile(path.join(root, "local-web.secret"), "utf8")).trim();
+      await page.goto("about:blank");
+      await page.goto(localWebAccessUrl(webOrigin, secret));
+      await page.evaluate(() => window.AgentHubLocalSessionReady);
+    };
+    const openAccounts = async () => {
+      await page.locator('[data-view-button="server"]').click();
+      await account.waitFor();
+      assert.equal(await account.evaluate(node => node.nextElementSibling.hasAttribute("data-github-account")), true);
+    };
+    const openProviderDialog = async () => {
+      await account.getByRole("button", { name: "API-провайдеры" }).click();
+      await providerDialog.waitFor();
+      await providerSearch.waitFor();
+    };
+    const closeProviderDialog = async () => {
+      await providerDialog.getByRole("button", { name: "Закрыть", exact: true }).click();
+      await providerDialog.waitFor({ state: "hidden" });
+    };
+    const saveKey = async (provider, key, replace = false) => {
+      if (!replace) await providerSearch.fill(provider);
+      await (replace ? savedProviders : providerResults).getByRole("button", { name: provider, exact: true }).click();
+      await providerDialog.getByLabel(`API-ключ ${provider}`, { exact: true }).fill(key);
+      await providerDialog.getByRole("button", { name: `${replace ? "Заменить" : "Сохранить"} ключ ${provider}`, exact: true }).click();
+      await providerDialog.getByRole("status").filter({ hasText: "Ключ сохранён" }).waitFor();
+      await accountSummary.getByText(provider, { exact: true }).waitFor({ state: "attached" });
+      await savedProviders.getByRole("button", { name: provider, exact: true }).waitFor();
+      assert.equal(await keyInput.inputValue(), "");
+    };
+    const sendAndProve = async (target, id, answer, attachments = []) => {
+      await control("send-message", { ...target, clientUserMessageId: id, text: id, attachments });
+      await waitFor(async () => (await control("task-history", { ...target, limit: 10 })).items
+        .some(item => item.completed && item.messages.some(message => message.role === "agent" && message.text === answer)),
+      answer, 20_000);
+    };
+    await openHubPage();
+    assert.match(await page.title(), /Agent Hub/u);
+    const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "saved");
+    await openAccounts();
+    await accountSummary.getByText("Ключи пока не добавлены").waitFor();
+    assert.equal(await account.locator("input").count(), 0);
+    const catalogRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "catalog");
+    await openProviderDialog();
+    const [savedTraceId, catalogTraceId] = (await Promise.all([accountRead, catalogRead]))
+      .map(request => request.postDataJSON().params.clientTraceId);
+    const accountTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+    try {
+      const readSpans = accountTrace.prepare("SELECT stage, outcome, monotonic_duration_ms AS ms, metadata_json AS metadata"
+        + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
+      const measured = await waitFor(() => {
+        const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
+        const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
+        const savedStages = new Set(saved.map(span => span.stage));
+        const catalogStages = new Set(catalog.map(span => span.stage));
+        return ["opencode-account-vault", "opencode-account-budget", "response-send"]
+          .every(stage => savedStages.has(stage))
+          && ["opencode-account-connect", "opencode-catalog-attempt", "response-send"]
+            .every(stage => catalogStages.has(stage))
+          && catalog.some(span => span.stage === "ui-render"
+            && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
+          && { saved, catalog };
+      }, "saved account and native catalog traces through first paint", 12_000);
+      t.diagnostic(JSON.stringify({ savedTraceId, catalogTraceId, stages: Object.fromEntries(
+        Object.entries(measured).map(([key, spans]) => [key, spans.map(({ stage, ms, metadata }) =>
+          [stage, ms, JSON.parse(metadata).action])]),
+      ) }));
+    } finally { accountTrace.close(); }
+    if (!v2) {
+      assert.equal(await keyInput.isVisible(), false);
+      await providerSearch.fill("FIXTURE-VENDOR-80");
+      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 80", exact: true }).waitFor();
+      assert.equal(await providerResults.getByRole("button").count(), 1);
+      await providerSearch.fill("synthetic catalog provider 81");
+      await providerResults.getByRole("button", { name: "Synthetic Catalog Provider 81", exact: true }).waitFor();
+      await providerSearch.fill("no-such-provider-fixture");
+      await providerResults.getByText("Провайдеры не найдены").waitFor();
+    }
+    await saveKey("OpenAI", initialOpenAIKey);
+    await closeProviderDialog();
+    const { createdWorkspace } = await control("create-workspace", {
+      name: "OpenCode folder inheritance", settings: { workingDirectory: projectRoot },
+    });
+    const workspaceId = createdWorkspace.workspace.id;
+    await control("update-global-pre-turn-instructions", { content: globalRule });
+    await control("update-workspace-rules", { workspaceId, content: workspaceRule });
+    const tasks = await control("new-task", { provider: "opencode", workspaceId });
+    assert.equal(tasks.createdTask.projectRoot, projectRoot);
+    assert.equal(tasks.settings.openCodeEnabled, true);
+    const { provider, streamId, threadId } = tasks.createdTask;
+    assert.equal(provider, "opencode");
+    assert.ok(streamId && threadId);
+    const ref = { provider, streamId, threadId };
+    await control("update-stream-rules", { streamId, content: originalRule });
+    const activeTask = async () => {
+      const snapshot = await control("snapshot");
+      return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
+    };
+    if (v2) {
+      const clientUserMessageId = "opencode-v2-full-first";
+      const sent = await control("send-message", { ...ref, clientUserMessageId, text: "desktop first prompt" });
+      assert.equal(sent.accepted, true);
+      const turn = await waitFor(async () => {
+        const current = await activeTask();
+        return current?.running && current.run?.activeSteerAvailable && requests === 1 && current.run;
+      }, "real Hub V2 run with steer");
+      const steer = control("send-message", {
+        ...ref, clientUserMessageId: "opencode-v2-full-steer", text: "real hub native steer probe", followUpMode: "steer",
+      });
+      void steer.catch(() => {});
+      await waitFor(async () => await readFile(steerProof, "utf8").catch(() => ""), "exact steer inbox proof");
+      firstDelta.resolve();
+      const steered = await steer;
+      assert.equal(steered.accepted, true);
+      const history = await waitFor(async () => {
+        const result = await control("task-history", { ...ref, limit: 10 });
+        return result.items.some(item => item.completed && item.messages.some(message =>
+          message.role === "agent" && message.text?.includes("desktop second answer"))) && result;
+      }, "V2 completed as one original Hub turn", 20_000);
+      assert.equal(history.items.filter(item => item.completed).length, 1);
+      assert.ok(openAIWire.get(2).user.includes("real hub native steer probe"));
+      assertRules(openAIWire.get(1), originalRule, "desktop first prompt");
+      assert.equal(requests, 2);
+      assert.ok(turn.turnId);
+      const { providers } = await control("opencode-credentials", {
+        operation: "set-budget", provider: "openai", amount: "200", resetDay: 18,
+      });
+      const cycle = providers.find(account => account.id === "openai").budgetCycle;
+      assert.equal(cycle.balance, null);
+      const limitsRequest = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rate-limit-history", params: { range: "24h", includeOpenCodeLimit: true } }),
+      };
+      assert.equal((await fetch(new URL("/api/control", webOrigin), limitsRequest)).status, 401);
+      const pairing = await control("create-device-pairing");
+      const trusted = await browser.newPage({ viewport: { width: 360, height: 760 } });
+      try {
+        await trusted.goto(webOrigin);
+        const signedIn = trusted.waitForResponse(response => new URL(response.url()).pathname === "/api/device/session");
+        await trusted.locator("[data-browser-auth-code]").fill(pairing.code);
+        assert.equal((await signedIn).status(), 200);
+        const url = new URL("/api/control", webOrigin).href;
+        const limit = await trusted.request.post(url, { data: JSON.parse(limitsRequest.body) });
+        assert.equal(limit.status(), 200);
+        assert.deepEqual((await limit.json()).result?.openCodeLimit,
+          { remainingPercent: null, resetsAt: cycle.to, status: "spend-unknown" });
+        const credentials = await trusted.request.post(url, {
+          data: { action: "opencode-credentials", params: { operation: "list" } },
+        });
+        assert.equal(credentials.ok(), false);
+      } finally {
+        await trusted.context().close();
+      }
+      t.diagnostic("Trusted-device rate-limit history omits account details and provider access credentials.");
+      const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      try {
+        assert.equal((await control("send-message", { ...ref, clientUserMessageId: queuePredecessor,
+          text: queuePredecessor })).accepted, true);
+        await waitFor(() => requests === 3, "held predecessor model request");
+        const queued = await control("send-message", { ...ref, clientUserMessageId: queueCommand,
+          text: queueCommand, followUpMode: "queue" });
+        assert.equal(queued.queued, true);
+        assert.equal(queued.clientUserMessageId, queueCommand);
+        const spans = () => trace.prepare("SELECT stage, outcome, observed_at_ms AS at, metadata_json AS metadata"
+          + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence").all(queueCommand);
+        const intake = await waitFor(() => spans().find(row => row.stage === "durable-intake-commit"
+          && row.outcome === "succeeded"), "durable queued intake");
+        await waitFor(() => spans().some(row => row.stage === "deferred-eligibility"
+          && JSON.parse(row.metadata).waitReason === "task-running"), "queue observes actual busy predecessor");
+        assert.equal(requests, 3);
+        releaseModel.resolve();
+        const idle = await waitFor(async () => JSON.parse(await readFile(idleProof, "utf8")), "native idle after terminal");
+        assert.equal(idle.state, "idle");
+        const projectionRelease = delay(1800).then(async () => {
+          const at = Date.now();
+          await writeFile(releaseProjection, "");
+          return at;
+        });
+        await waitFor(() => requests === 4, "queued successor model request", 12_000);
+        const firstEventAt = await waitFor(async () => {
+          const run = (await activeTask())?.run;
+          if (run?.clientUserMessageId === queueCommand && run?.providerStart?.firstEventAt) {
+            return Date.parse(run.providerStart.firstEventAt);
+          }
+        }, "queued successor first progress projection");
+        releaseNextModel.resolve();
+        await page.getByText("queue successor answer", { exact: true }).first().waitFor({ state: "attached" });
+        const projectedAt = Date.now();
+        const nativeReceipts = (await readFile(queueAdmissionProof, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        assert.deepEqual(nativeReceipts.map(row => row.phase), ["request", "accepted"]);
+        const [promptRequest, promptReceipt] = nativeReceipts;
+        assert.ok(promptReceipt.id);
+        assert.equal(promptRequest.id, promptReceipt.id);
+        const projectionReleaseAt = await projectionRelease;
+        const dispatchWhileProjectionHeld = modelRequestedAt.get(4) < projectionReleaseAt;
+        const projected = await control("task-history", { ...ref, limit: 10 });
+        assert.equal(projected.items.filter(item => item.completed && item.messages.some(message =>
+          message.role === "agent" && message.text === "queue successor answer")).length, 1);
+        assert.equal(requests, 4);
+        assert.equal(projected.items.some(item => item.id === promptReceipt.id && item.completed), true);
+        const offsets = spans().flatMap(({ stage, outcome, at, metadata }) => {
+          const { waitReason, delayMs, state } = JSON.parse(metadata);
+          if (!["deferred-wake", "deferred-eligibility", "deferred-dispatch-persist", "admission",
+            "opencode-native-activity", "opencode-message", "terminal-projection-readback"].includes(stage)) return [];
+          return [{ stage, outcome, offsetMs: at - intake.at, waitReason, delayMs, state }];
+        });
+        t.diagnostic(JSON.stringify({ commandId: queueCommand, nativeIdleMs: idle.observedAtMs - intake.at,
+          projectionReleaseMs: projectionReleaseAt - intake.at, modelRequestMs: modelRequestedAt.get(4) - intake.at,
+          providerAcceptedMs: promptReceipt.at - intake.at, firstProgressMs: firstEventAt - intake.at,
+          visibleFinalMs: projectedAt - intake.at,
+          dispatchWhileProjectionHeld, successorRequests: requests - 3, offsets }));
+        assert.equal(dispatchWhileProjectionHeld, true, "terminal projection must not retain an already idle provider");
+      } finally {
+        releaseModel.resolve();
+        releaseNextModel.resolve();
+        await writeFile(releaseProjection, "");
+        trace.close();
+      }
+      await page.locator('[data-view-button="chat"]').click();
+      await page.locator(`[data-stream-tab-id="${ref.streamId}"]:visible`).click();
+      await page.locator("[data-composer-input]").fill("/compact");
+      await page.locator('[data-slash-command="/compact"]').click();
+      await waitFor(async () => (await activeTask())?.context?.compaction?.status === "completed",
+        "Hub saved native compaction completion");
+      assert.equal(summaryRequests, 1);
+      assert.equal(requests, 4);
+      t.diagnostic("Edge /compact retained the native completion of the selected OpenCode session.");
+      assert.deepEqual(errors, []);
+      return;
+    }
+    for (const [index, order] of ["first", "second", "after stop"].entries()) {
+      if (order === "after stop") {
+        const attempt = await control("send-message", { ...ref, clientUserMessageId: "opencode-desktop-held", text: "hold this turn" });
+        assert.equal(attempt.accepted, true);
+        await waitFor(() => requests === 3, "OpenCode Desktop sends the held request");
+        await held.promise;
+        const stopped = await control("cancel-run", ref);
+        assert.equal(stopped.stopRequested, true);
+        await waitFor(async () => (await activeTask())?.running === false, "OpenCode Desktop records the abort");
+      }
+      const clientUserMessageId = `opencode-desktop-${order.replaceAll(" ", "-")}`;
+      const sent = await control("send-message", { ...ref, clientUserMessageId, text: `desktop ${order} prompt` });
+      assert.equal(sent.accepted, true);
+      if (order === "first") {
+        await waitFor(async () => (await activeTask())?.run?.response?.trim() === "desktop", "OpenCode Desktop receives partial text");
+        firstDelta.resolve();
+      }
+      const history = await waitFor(async () => {
+        const result = await control("task-history", { ...ref, limit: 10 });
+        return result.items.some(item => item.completed && item.messages.some(message =>
+          message.role === "agent" && message.text === `desktop ${order} answer`)) && result;
+      }, `OpenCode desktop history ${order}`, 20_000);
+      const answers = history.items.filter(item => item.completed).flatMap(item => item.messages)
+        .filter(message => message.role === "agent" && message.text?.includes("answer"));
+      assert.equal(answers.length, index + 1);
+      assert.equal(history.threadId, threadId);
+      assertRules(openAIWire.get(order === "after stop" ? 4 : index + 1),
+        order === "first" ? originalRule : updatedRule, `desktop ${order} prompt`);
+      if (order === "first") await control("update-stream-rules", { streamId, content: updatedRule });
+    }
+    assert.equal(requests, 4);
+    const recoveries = owner.diagnostics().stderr.match(/OpenCode reconnected after an unanswered idle read/gu)?.length ?? 0;
+    assert.ok(recoveries <= 1);
+    t.diagnostic(`OpenCode idle reconnects after cancel: ${recoveries}`);
+
+    await page.goto("about:blank");
+    await stopHub();
+    startHub();
+    await waitReady();
+    await openHubPage();
+    await page.getByText("desktop after stop answer", { exact: true }).first().waitFor({ state: "attached" });
+    await openAccounts();
+    await accountSummary.getByText("OpenAI", { exact: true }).waitFor();
+    await sendAndProve(ref, "openai-after-hub-restart", "openai answer 5");
+    await openProviderDialog();
+    assert.equal(await providerSearch.inputValue(), "");
+    await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).waitFor();
+    await saveKey("Anthropic", anthropicKey);
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "providers-dialog.png") });
+    }
+    await closeProviderDialog();
+    const vaultPath = path.join(dataDir, "opencode", "vault", "credentials.json");
+    const saved = JSON.parse(await readFile(vaultPath, "utf8"));
+    const creationTrace = "fixture-opencode-external-create";
+    const second = (await control("new-task", { provider: "opencode", workspaceId, clientTraceId: creationTrace,
+      settings: { workingDirectory: externalDirectory, model: `anthropic/${anthropicModel}` } })).createdTask;
+    assert.equal(second.projectRoot, externalDirectory);
+    const secondRef = { provider: second.provider, streamId: second.streamId, threadId: second.threadId };
+    await control("update-stream-rules", { streamId: second.streamId, content: independentRule });
+    await sendAndProve(secondRef, "anthropic-initial", "anthropic exact answer 1");
+    assertRules(anthropicWire.get(1), independentRule, "anthropic-initial");
+    const moveTrace = "fixture-opencode-external-move";
+    const { createdWorkspace: destination } = await control("create-workspace", { name: "OpenCode move destination" });
+    const moved = await control("move-stream", { streamId: second.streamId,
+      workspaceId: destination.workspace.id, clientTraceId: moveTrace });
+    assert.ok(moved.workspaces.find(workspace => workspace.id === destination.workspace.id)
+      .streams.some(stream => stream.id === second.streamId));
+    await control("move-stream", { streamId: second.streamId, workspaceId });
+    await control("select-task", { ...ref, deferSnapshot: true });
+    const openedExternal = await control("open-task", { ...secondRef, limit: 10 });
+    assert.equal(openedExternal.selectionChanged, true);
+    assert.equal(openedExternal.history.threadId, second.threadId);
+    assert.ok(openedExternal.history.items.some(item =>
+      item.messages.some(message => message.role === "agent" && message.text === "anthropic exact answer 1")));
+    await control("select-task", { ...ref, deferSnapshot: true });
+    assert.equal((await control("select-task", { ...secondRef, deferSnapshot: true })).selectionChanged, true);
+    const traceDb = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+    try {
+      const readStages = traceDb.prepare("SELECT stage FROM command_trace_spans WHERE command_id = ? AND outcome = 'succeeded'");
+      await waitFor(() => {
+        const stages = id => new Set(readStages.all(id).map(row => row.stage));
+        return ["workspace-move-catalog-write", "workspace-move-state-save", "workspace-move-snapshot"]
+          .every(stage => stages(moveTrace).has(stage))
+          && ["task-create-catalog-stream", "task-create-preparation", "task-create-provider",
+            "task-create-catalog-bind", "task-create-state-save", "task-create-snapshot"]
+            .every(stage => stages(creationTrace).has(stage));
+      }, "Original create/move command IDs retain stage timings");
+    } finally { traceDb.close(); }
+    await page.locator('[data-view-button="chat"]').click();
+    const secondTab = page.locator(`[data-stream-tab-id="${second.streamId}"]:visible`);
+    await secondTab.click();
+    await page.locator(`[data-stream-tab-id="${second.streamId}"][data-current]:visible`).waitFor();
+    const externalAnswer = page.locator(".msg-agent").filter({ hasText: "anthropic exact answer 1" });
+    await externalAnswer.getByText("OpenCode", { exact: true }).waitFor();
+    const streamSettings = page.locator("[data-dialog-settings-toggle]");
+    await streamSettings.click();
+    const modelButton = page.getByRole("button", { name: "Модель", exact: true });
+    await page.setViewportSize({ width: 430, height: 680 });
+    await modelButton.click();
+    const labels = similarModelNames.map(name => `OpenAI · ${name}`);
+    const firstOption = page.getByRole("option", { name: labels[0], exact: true });
+    const secondOption = page.getByRole("option", { name: labels[1], exact: true });
+    await firstOption.waitFor();
+    const modelMenu = page.getByRole("listbox", { name: "Модель", exact: true });
+    await modelMenu.evaluate((menu, expected) => {
+      const box = menu.getBoundingClientRect();
+      if (box.top < 0 || box.left < 0 || box.bottom > innerHeight || box.right > innerWidth
+        || menu.scrollHeight <= menu.clientHeight || menu.scrollWidth > menu.clientWidth) {
+        throw new Error("OpenCode model menu must scroll vertically inside the viewport");
+      }
+      for (const label of expected) {
+        const option = [...menu.querySelectorAll('[role="option"]')].find(item => item.textContent === label);
+        const range = document.createRange();
+        range.selectNodeContents(option);
+        const lines = [...range.getClientRects()];
+        const optionBox = option.getBoundingClientRect();
+        if (!lines.length || lines.some(line => line.left < optionBox.left - 1 || line.right > optionBox.right + 1
+          || line.top < optionBox.top - 1 || line.bottom > optionBox.bottom + 1)) {
+          throw new Error(`OpenCode model label is clipped: ${label}`);
+        }
+      }
+    }, labels);
+    await firstOption.click();
+    await modelButton.getByText(labels[0], { exact: true }).waitFor();
+    await modelButton.press("Enter");
+    await page.waitForFunction(label => document.activeElement?.textContent === label, labels[0]);
+    await firstOption.press("ArrowDown");
+    await page.waitForFunction(label => document.activeElement?.textContent === label, labels[1]);
+    await secondOption.press("Enter");
+    await modelButton.getByText(labels[1], { exact: true }).waitFor();
+    assert.equal(await modelButton.locator(".themed-select-value").evaluate(label => {
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const fragments = [...range.getClientRects()];
+      const box = label.getBoundingClientRect();
+      return fragments.length > 0 && fragments.every(fragment =>
+        fragment.left >= box.left - 1 && fragment.right <= box.right + 1
+        && fragment.top >= box.top - 1 && fragment.bottom <= box.bottom + 1);
+    }), true);
+    await modelButton.click();
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "models-narrow.png") });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const anthropicOption = page.getByRole("option", { name: "Anthropic · Claude Sonnet 4.6", exact: true });
+    const updated = page.waitForResponse(response => response.request().method() === "POST"
+      && response.url().endsWith("/api/control") && response.request().postDataJSON()?.action === "update-stream-settings");
+    await anthropicOption.click();
+    assert.equal((await updated).ok(), true);
+
+    const hubPid = owner.child.pid;
+    catalogRevision = 2;
+    await refreshVendorCache();
+    const refreshedCache = await readFile(catalogFile, "utf8");
+    await modelButton.click();
+    const addedOption = page.getByRole("option", { name: "Anthropic · Catalog refresh fixture", exact: true });
+    await addedOption.waitFor();
+    assert.equal(await anthropicOption.getAttribute("aria-selected"), "true");
+    assert.equal(owner.child.pid, hubPid);
+
+    catalogUnavailable = true;
+    await modelButton.click();
+    await refreshVendorCache();
+    assert.equal(await readFile(catalogFile, "utf8"), refreshedCache);
+    await modelButton.click();
+    await addedOption.waitFor();
+    assert.equal(await anthropicOption.getAttribute("aria-selected"), "true");
+    t.diagnostic("Official Models.dev refresh added an option without restarting Hub; HTTP 503 preserved the cache and selection");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await openAccounts();
+    await openProviderDialog();
+    expectedOpenAIKey = updatedOpenAIKey;
+    await saveKey("OpenAI", updatedOpenAIKey, true);
+    assert.equal(JSON.parse(await readFile(vaultPath, "utf8")).keys.anthropic, saved.keys.anthropic);
+    const attachmentRoot = path.join(root, "attachments");
+    await mkdir(attachmentRoot, { recursive: true });
+    const ignoredFile = path.join(attachmentRoot, "retained-fixture.zip");
+    const image = path.join(attachmentRoot, createAttachmentStorageName("проверка %.png"));
+    const pdf = path.join(attachmentRoot, createAttachmentStorageName("отчёт.pdf"));
+    const scan = path.join(attachmentRoot, createAttachmentStorageName("скан.pdf"));
+    const docx = path.join(attachmentRoot, createAttachmentStorageName("документ.docx"));
+    const zip = path.join(attachmentRoot, createAttachmentStorageName("архив.zip"));
+    const text = path.join(attachmentRoot, createAttachmentStorageName("заметка.md"));
+    attachedPaths = [image, pdf, docx, zip, text, scan];
+    await writeFile(ignoredFile, "this attachment must remain available");
+    await writeFile(image, Buffer.from(imageBase64, "base64"));
+    await writeFile(pdf, pdfFixture());
+    await writeFile(scan, pdfFixture({ scanned: true }));
+    await writeFile(docx, docxFixture());
+    await writeFile(zip, zipFixture([["nested/папка.txt", zipControl]]));
+    await writeFile(text, textControl);
+    await control("send-message", { ...ref, clientUserMessageId: "opencode-unsupported-attachment",
+      text: "retain this message", attachments: [ignoredFile] });
+    const rejected = await waitFor(async () => (await control("snapshot")).deferredInputs
+      ?.find(item => item.lastError?.includes("OpenCode не удалось прочитать PDF, DOCX или ZIP")), "OpenCode archive refusal is visible");
+    assert.match(rejected.lastError, /вложения сохранены/u);
+    assert.equal(await readFile(ignoredFile, "utf8"), "this attachment must remain available");
+    assert.equal(requests, 5);
+    await control("send-message", { ...secondRef, clientUserMessageId: "opencode-image-model-refusal",
+      text: "retain this image", attachments: [image] });
+    await waitFor(async () => (await control("snapshot")).deferredInputs
+      ?.some(item => item.lastError?.includes("модель OpenCode не принимает изображения")),
+    "OpenCode non-vision model refusal is visible");
+    assert.equal(anthropicRequests, 1);
+    assert.equal(await readFile(image, "base64"), imageBase64);
+    await Promise.all([
+      sendAndProve(ref, "openai-updated-with-documents", documentAnswer, attachedPaths),
+      sendAndProve(secondRef, "anthropic-after-openai-update", "anthropic exact answer 2", [pdf]),
+    ]);
+    assertRules(openAIWire.get(6), updatedRule, "openai-updated-with-documents");
+    assertRules(anthropicWire.get(2), independentRule, "anthropic-after-openai-update");
+    t.diagnostic("Observed ordered Hub rules on OpenAI and Anthropic system channels, including replacement and Stream isolation");
+    t.diagnostic("Managed OpenCode read PDF, DOCX and a ZIP member with the image and UTF-8 attachments intact.");
+    t.diagnostic("Rejected malformed ZIP and an image on a non-vision model before POST; both lanes accepted their next input");
+    t.diagnostic("First and repeated turns ran in the inherited Git folder and a separate selected non-Git folder.");
+    const openAICiphertext = JSON.parse(await readFile(vaultPath, "utf8")).keys.openai;
+    catalogUnavailable = false;
+    catalogRevision = 3;
+    await refreshVendorCache();
+    await closeProviderDialog();
+    await openProviderDialog();
+    await savedProviders.getByRole("button", { name: "anthropic", exact: true }).click();
+    const orphanRemove = providerDialog.getByRole("button", { name: "Удалить ключ anthropic", exact: true });
+    await orphanRemove.waitFor();
+    assert.equal(await keyInput.isVisible(), false);
+    const orphan = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
+    assert.deepEqual(orphan, { id: "anthropic", name: "anthropic", available: false, saved: true, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
+    await assert.rejects(control("opencode-credentials", { operation: "save", provider: "anthropic", key: anthropicKey }),
+      /Укажите API-провайдера и ключ/u);
+    await orphanRemove.click();
+    await providerDialog.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await orphanRemove.waitFor({ state: "hidden" });
+    assert.equal(await accountSummary.getByText("anthropic", { exact: true }).count(), 0);
+    assert.equal(await savedProviders.getByRole("button", { name: "anthropic", exact: true }).count(), 0);
+    const afterRemoval = JSON.parse(await readFile(vaultPath, "utf8")).keys;
+    assert.equal(afterRemoval.anthropic, null);
+    assert.equal(afterRemoval.openai, openAICiphertext);
+    await sendAndProve(ref, "openai-after-anthropic-delete", "openai answer 7");
+
+    await savedProviders.getByRole("button", { name: "OpenAI", exact: true }).click();
+    await providerDialog.getByRole("button", { name: "Удалить ключ OpenAI", exact: true }).click();
+    await providerDialog.getByRole("status").filter({ hasText: "Ключ удалён" }).waitFor();
+    await accountSummary.getByText("Ключи пока не добавлены").waitFor({ state: "attached" });
+    await closeProviderDialog();
+    await openProviderDialog();
+    assert.equal(await keyInput.isVisible(), false);
+    assert.equal(await providerSearch.inputValue(), "");
+    await closeProviderDialog();
+    assert.deepEqual(errors, []);
+    await page.goto("about:blank");
+    await stopHub();
+    catalogRevision = 2;
+    await refreshVendorCache();
+    startHub();
+    await waitReady();
+    const restored = (await control("opencode-credentials")).providers.find(provider => provider.id === "anthropic");
+    assert.deepEqual(restored, { id: "anthropic", name: "Anthropic", available: true, saved: false, connected: false,
+      models: [], monthlyBudget: null, monthlySpend: null });
+    const finalVault = await readFile(vaultPath, "utf8");
+    assert.equal(JSON.parse(finalVault).keys.openai, null);
+    assert.equal(JSON.parse(finalVault).keys.anthropic, null);
+    assert.equal(anthropicRequests, 2);
+    assert.equal(requests, 7);
+    t.diagnostic("Removed the orphaned Anthropic key from Accounts, preserved OpenAI, and kept the tombstone after reopening Hub");
+    const exposed = JSON.stringify(await control("snapshot")) + await page.locator("body").innerText()
+      + owner.diagnostics().stderr + owner.diagnostics().stdout + finalVault;
+    for (const secret of [initialOpenAIKey, updatedOpenAIKey, anthropicKey]) assert.ok(!exposed.includes(secret));
+  } catch (error) {
+    if (page) t.diagnostic(JSON.stringify(await page.evaluate(() => ({
+      view: document.querySelector("[data-view]")?.dataset.view,
+      accountHidden: document.querySelector("[data-opencode-account]")?.hidden,
+      providerDialogOpen: document.querySelector("[data-opencode-providers]")?.open,
+      status: document.querySelector("[data-opencode-credentials-status]")?.textContent,
+      streamSettingsOpen: document.querySelector("[data-dialog-settings]")?.open,
+    })).catch(() => null)));
+    throw owner.failure(error);
+  } finally {
+    firstDelta.resolve();
+    await browser?.close();
+    if (owner.child?.connected) {
+      owner.child.send("shutdown");
+      await waitFor(() => !owner.child?.connected, "OpenCode Hub shutdown", 8_000).catch(() => {});
+    }
+    await owner.stop();
+    await telegram.stop();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+}
+
+for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
+  test(`native Hub catalog and durable tools work from two managed OpenCode ${generation} Streams in the same directory`, {
+    skip: !toolExecutable || process.platform !== "win32", timeout: 65_000,
+  }, nativeHubToolFixture.bind(null, toolExecutable));
+}
+
+async function nativeHubToolFixture(toolExecutable, t) {
+  const { randomBytes } = await import("node:crypto");
+  const { openCodeV2Route, readOpenCodeV2Turn } = await import("../../src/providers/opencode/opencode-v2-session.mjs");
+  const { CodexEmbeddedBrowser } = await import("../../src/providers/codex/codex-embedded-browser.mjs");
+  const { launchEmbeddedChromium } = await import("../../src/infrastructure/process/embedded-chromium.mjs");
+  const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
+  const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
+  const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-tools-"));
+  const projectRoot = path.join(root, "repo");
+  await mkdir(projectRoot);
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
+  const databaseFile = path.join(root, "runtime.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const taskStore = new TaskBoardStore({ databaseFile });
+  const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
+  await catalog.load();
+  const browserCache = process.env.AGENT_HUB_TEST_CHROMIUM_CACHE;
+  const browserSessions = new CodexEmbeddedBrowser({ dataDir: root,
+    ...(browserCache && { launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal, browserCache, options) }),
+  });
+  const stepsPerStream = browserCache ? 14 : 8;
+  const hub = new HubMcpService({
+    browserSessions,
+    workspaceCatalog: catalog, taskBoard: tasks, workLog: { threadTurns: () => [] },
+    attachmentDirectory: root, secret: randomBytes(32).toString("base64url"), reconcilePendingOnStartup: false,
+  });
+  const mcp = new HubMcpServer({ service: hub, secret: "synthetic-tool-endpoint" });
+  const workspace = await catalog.createWorkspace({ name: "Synthetic workspace", settings: { workingDirectory: projectRoot } });
+  const streams = await Promise.all(["First native Stream", "Second native Stream"].map(
+    name => catalog.createStream({ workspaceId: workspace.id, name })));
+  const task = await tasks.create({ text: "Synthetic native Task", bucket: "workspace", workspaceId: workspace.id });
+  const observed = [];
+  const missingTaskId = "00000000-0000-0000-0000-000000000000";
+  const failedCalls = new Map();
+  let currentRun;
+  const completed = new Map();
+  let requests = 0;
+  let providerServer, origin;
+  const upstream = createServer((req, res) => void (async () => {
+    if (req.method === "GET" && (req.url === "/api.json" || req.url.startsWith("/experimental/v2.0/api.json"))) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"],
+        npm: "@ai-sdk/openai", api: origin + "/v1", models: {
+          [OPEN_CODE_MODEL]: {
+            id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
+            reasoning: false, attachment: true, tool_call: true, temperature: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
+            limit: { context: 128_000, output: 8_192 },
+            provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
+          },
+        },
+      } }));
+      return;
+    }
+    if (req.method === "GET" && /^\/native-browser\/[01]$/u.test(req.url)) {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<h1>Native browser marker ${req.url.at(-1)}</h1>`);
+      return;
+    }
+    if (req.method !== "POST") { res.writeHead(404).end(); return; }
+    assert.equal(req.url, "/v1/responses");
+    const wire = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
+    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"context_token"\s*:/u);
+    if (wire.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(res, "title", "Synthetic title");
+    }
+    requests++;
+    const index = Math.floor((requests - 1) / stepsPerStream);
+    const step = (requests - 1) % stepsPerStream;
+    const stream = streams[index];
+    const requestId = "fixture-native-task-update-" + index;
+    const updatedTitle = "Updated by native Hub tool " + index;
+    const result = () => wire.input.filter(item => item.type === "function_call_output").at(-1)?.output;
+    if (step === 0) {
+      const names = new Set(wire.tools.map(item => item.name));
+      assert.deepEqual([...names].filter(name => name.startsWith("hub_")).sort(),
+        hub.tools().map(tool => tool.name).sort());
+      assert.ok(!["bash", "apply_patch", "shell", "patch"].some(name => names.has(name)));
+      const update = wire.tools.find(tool => tool.name === "hub_task_update");
+      assert.ok(update.parameters.required.includes("request_id"));
+      toolResponse(res, requests, "hub_context_get", {});
+    } else if (step === 1) {
+      assert.ok(JSON.stringify(result()).includes(stream.name ?? stream.displayName));
+      toolResponse(res, requests, "hub_tasks_list", {});
+    } else if (step === 2) {
+      assert.ok(JSON.stringify(result()).includes(task.id));
+      toolResponse(res, requests, "hub_task_get", { task_id: missingTaskId });
+    } else if (step === 3) {
+      assert.match(JSON.stringify(result()), /task not found|\u0417\u0430\u0434\u0430\u0447\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430/u);
+      const { sessionID, messageID, callID } = failedCalls.get(currentRun.threadId);
+      const connection = await providerServer.connect();
+      let errorPart;
+      if (connection.v2) {
+        const view = await readOpenCodeV2Turn(connection.request, openCodeV2Route(sessionID), projectRoot, currentRun.turnId);
+        errorPart = view.steps.find(item => item.id === messageID).content.find(part => part.id === callID);
+      } else {
+        const route = "/session/" + encodeURIComponent(sessionID) + "/message/" + encodeURIComponent(messageID);
+        const message = await connection.request(route, { directory: projectRoot });
+        errorPart = message.parts.find(part => part.callID === callID);
+      }
+      assert.equal(errorPart.state.status, "error");
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 4) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 5) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_operation_get", { operation_request_id: requestId });
+    } else if (step === 6) {
+      const receipt = JSON.parse(result());
+      assert.equal(receipt.taskOperation.status, "succeeded");
+      assert.equal(tasks.task(task.id).title, updatedTitle);
+      assert.equal(tasks.task(task.id).revision, task.revision + index + 1);
+      toolResponse(res, requests, "hub_task_get", { task_id: task.id });
+    } else if (step === 7) {
+      assert.equal(JSON.parse(result()).title, updatedTitle);
+      if (!browserCache) return textResponse(res, requests, "Native tools completed");
+      toolResponse(res, requests, "hub_browser_session", { action: "connect", mode: "headless" });
+    } else if (step === 8) {
+      assert.equal(JSON.parse(result()).mode, "headless");
+      await waitFor(async () => (await browserSessions.manage({
+        provider: "opencode", streamId: stream.id, workspaceId: workspace.id,
+      }, { action: "status" })).state === "ready", "native Hub Chromium ready");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: { action: "new", url: origin + "/native-browser/" + index },
+      });
+    } else if (step === 9) {
+      assert.ok(JSON.stringify(result()).includes("/native-browser/" + index));
+      toolResponse(res, requests, "hub_browser_call", { name: "browser_snapshot", arguments: {} });
+    } else if (step === 10) {
+      assert.match(JSON.stringify(result()), new RegExp("Native browser marker " + index, "u"));
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_take_screenshot", arguments: { type: "png", filename: "native-tool.png" },
+      });
+    } else if (step === 11) {
+      assert.match(JSON.stringify(result()), /native-tool\.png/u);
+      const output = createHash("sha256").update(stream.id).digest("hex");
+      const screenshot = await readFile(path.join(browserSessions.directory, "outputs", output, "native-tool.png"));
+      assert.equal(screenshot.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: index ? { action: "close", index: 0 } : { action: "list" },
+      });
+    } else if (step === 12) {
+      if (index) assert.match(JSON.stringify(result()), /close only tabs it opened/u);
+      toolResponse(res, requests, "hub_browser_session", { action: "status" });
+    } else {
+      assert.equal(JSON.parse(result()).state, "ready");
+      await textResponse(res, requests, "Native tools completed");
+    }
+  })().catch(error => {
+    t.diagnostic(error.message);
+    res.writeHead(400).end();
+  }));
+  try {
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    origin = "http://127.0.0.1:" + upstream.address().port;
+    providerServer = new OpenCodeServer({
+      config: { executable: toolExecutable, allowTools: false }, profileDirectory: path.join(root, "opencode"),
+      credential: () => "synthetic-only", baseURL: origin + "/v1", modelsURL: origin,
+    });
+    const adapter = createOpenCodeProvider({
+      server: providerServer, creationTarget: () => ({ projectRoot, title: "Native tool proof" }),
+      saveState: async () => {}, reindexRun: () => {}, complete: async (run, value) => completed.set(run.id, value),
+      listHubTools: () => hub.tools(),
+      callHubTool: async (run, tool, args, callID) => {
+        const owner = catalog.resolveThread({ provider: "opencode", threadId: run.threadId });
+        assert.equal(owner.streamId, run.streamId);
+        assert.equal(owner.workspaceId, workspace.id);
+        assert.equal(await providerServer.callHubTool({
+          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId, callID,
+        }), null, "the native user item cannot stand in for the invoking assistant item");
+        observed.push([run.streamId, tool]);
+        const context_token = hub.contextToken({ provider: "opencode", streamId: run.streamId, threadId: run.threadId });
+        const result = await mcp.callBoundTool(tool, { ...args, context_token }, callID);
+        if (tool === "hub_task_get" && args.task_id === missingTaskId) assert.equal(result.isError, true);
+        return result;
+      },
+    });
+    const invokeNative = providerServer.callHubTool;
+    providerServer.callHubTool = async input => {
+      if (!failedCalls.has(input.sessionID) && input.tool === "hub_task_get" && input.arguments.task_id === missingTaskId) {
+        failedCalls.set(input.sessionID, input);
+      }
+      if (input.tool !== "hub_task_update") return invokeNative(input);
+      assert.equal(await invokeNative({ ...input, callID: "different-native-call" }), null);
+      assert.equal(await invokeNative({
+        ...input, arguments: { ...input.arguments, title: "Wrong native arguments" },
+      }), null);
+      const [original, duplicate] = await Promise.all([invokeNative(input), invokeNative(input)]);
+      assert.deepEqual(duplicate, original);
+      return original;
+    };
+    if (toolExecutable === v2Executable) {
+      const connection = await providerServer.connect();
+      await waitFor(async () => (await providerServer.providers(connection, { refresh: true }))
+        .find(row => row.id === "openai")?.models.length, "native V2 tool model");
+    }
+    for (const [index, stream] of streams.entries()) {
+      const native = await adapter.createTask();
+      await catalog.bindThread({ streamId: stream.id, provider: "opencode", threadId: native.threadId, projectRoot });
+      const run = createManagedTaskRun({ ...native, streamId: stream.id, clientUserMessageId: "native-tool-" + index });
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
+      }), null);
+      currentRun = run;
+      await adapter.launchTurn(run, "Read context and the exact synthetic task");
+      await waitFor(() => completed.has(run.id), "native tool terminal");
+      assert.equal(completed.get(run.id).answer, "Native tools completed");
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
+      }), null, "terminal turns retire their read authority");
+    }
+    assert.equal(requests, 2 * stepsPerStream);
+    assert.deepEqual(observed, streams.flatMap(stream => [
+      "hub_context_get", "hub_tasks_list", "hub_task_get", "hub_task_update", "hub_task_update",
+      "hub_task_operation_get", "hub_task_get",
+      ...(browserCache ? ["hub_browser_session", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_session"] : []),
+    ].map(tool => [stream.id, tool])));
+  } finally {
+    await providerServer?.close();
+    await browserSessions.stop();
+    upstream.closeAllConnections();
+    upstream.close();
+    catalog.close();
+    taskStore.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+}

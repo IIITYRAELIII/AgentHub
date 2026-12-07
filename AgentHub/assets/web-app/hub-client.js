@@ -3,6 +3,7 @@
 (() => {
 
 const agentHub = window.AgentHub;
+const providerLabels = { codex: "Codex", claude: "Claude", opencode: "OpenCode" };
 const commandTrace = window.AgentHubCommandTrace;
 const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
@@ -35,6 +36,7 @@ const vscode = window.__agentHubVscode ?? (typeof window.acquireVsCodeApi === "f
   ? window.acquireVsCodeApi()
   : null);
 const pendingBridgeCalls = new Map();
+let openCodeModels = null;
 const localWorkspaceFilesAvailable = window.AgentHubResourceInteractions.localWorkspaceFilesAvailable({
   vscode: Boolean(vscode),
   protocol: window.location.protocol,
@@ -1729,7 +1731,7 @@ function rememberSnapshotCompletion(taskIdValue, selected, incomingTurnId = "") 
       ...(selected?.latestFinal?.migrationGuard
         ? { terminalRevisionMigrationGuard: String(selected.latestFinal.migrationGuard) }
         : {}),
-      author: replacement.provider === "claude" ? "Claude" : "Codex",
+      author: providerLabels[replacement.provider] ?? "Codex",
       phase: "final",
       text: replacement.answer,
       ...(replacement.references ? { responseAnnotationReferences: replacement.references } : {}),
@@ -2055,7 +2057,7 @@ function updateLiveMessage(taskIdValue, selected) {
     && previousLive.text === response;
   const phase = reportedPhase || (sameLiveFinal ? previousLive.responsePhase : "");
   const liveCard = mergeLiveMaintenance({
-    author: selected.provider === "claude" ? "Claude" : "Codex",
+    author: providerLabels[selected.provider] ?? "Codex",
     stage: window.AgentHubMessageProjection.userRunActivity(run).preparing
       ? "Подготовка хода…" : activeStageLabel(run.stage),
     reasoning: run.progress || "",
@@ -2608,7 +2610,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : action === "cancel-run" ? "stop-run"
     : action === "move-stream" ? "move-stream"
     : action === "deferred-input" ? "deferred-input"
-    : action === "send-message" ? "send-message" : "";
+    : action === "send-message" ? "send-message"
+    : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
@@ -2703,7 +2706,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   }, {
     delaysMs: HTTP_CONTROL_RETRY_DELAYS_MS,
     wait: (delayMs) => new Promise((resolve) => window.setTimeout(resolve, delayMs)),
-    shouldRetry: (error) => !signal?.aborted && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
+    shouldRetry: (error) => action !== "opencode-credentials" && !signal?.aborted
+      && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
   if (commandId && payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
@@ -2970,7 +2974,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     provider: task.provider,
     projectRoot: task.projectRoot ?? null,
     sessionCwd: task.sessionCwd ?? null,
-    agentLabel: task.provider === "claude" ? "Claude" : "Codex",
+    agentLabel: providerLabels[task.provider] ?? "Codex",
     modelLabel: window.AgentHubStreamTabs.streamModelLabel(task, catalogStream, snapshot.settings)
       || (serverSelected ? snapshot.selected?.model : ""),
     reasoningLabel: serverSelected ? snapshot.selected?.reasoning : task.run?.reasoning ?? "",
@@ -2979,6 +2983,7 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     runtimeTitle,
     project: task.projectName || "",
     canStop: activity.canStop,
+    activeSteerAvailable: task.run?.activeSteerAvailable === true,
     preparing: activity.preparing === true,
     activityUnknown: unknown,
     status: running ? "running" : unknown ? "unknown" : unread ? "ready" : "idle",
@@ -3053,7 +3058,7 @@ function emptyStreamModels(snapshot, effectiveSelectedId) {
         threadPosition: 0,
         threadId: null,
         provider: settings.provider,
-        agentLabel: settings.provider === "claude" ? "Claude" : "Codex",
+        agentLabel: providerLabels[settings.provider] ?? "Codex",
         modelLabel: model?.label ?? settings.model,
         reasoningLabel: settings.reasoning,
         modeLabel: settings.mode,
@@ -3840,13 +3845,19 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
   });
   const settings = snapshot.settings ?? {};
   agentHub.setOptions({
-    provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" }],
+    provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
+      ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
-    modelOptionsByProvider: settings.modelOptionsByProvider ?? {},
+    openCodeDefaultModel: settings.openCodeDefaultModel,
+    modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
+      : settings.modelOptionsByProvider ?? {},
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
   });
+  const openCodeOwner = snapshot.ownerAccess ?? localWorkspaceFilesAvailable;
+  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && openCodeOwner,
+    Boolean(snapshot.server?.openCodeInstallation) && openCodeOwner);
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
   agentHub.setSelection(window.AgentHubSnapshotTransport.selectionFromSnapshotSettings(
     settings,
@@ -5454,6 +5465,7 @@ function sendUserMessage(request, frozenParams = null) {
         return control("send-message", structuredClone(frozenParams));
       }
       if (request.draftStream) {
+        const ownerBeforeCreation = snapshotServerKey(observedServerIdentity);
         const createdSnapshot = await control("new-task", {
           streamId: request.streamId,
           provider: request.settings?.provider,
@@ -5466,16 +5478,31 @@ function sendUserMessage(request, frozenParams = null) {
           provider: created.provider,
           threadId: created.threadId,
         };
-        pendingSelectionId = request.taskId;
-        rememberSelectedTaskId(request.taskId);
-        applySnapshot(createdSnapshot);
-        pendingSelectionId = "";
+        const createdOwner = snapshotServerKey(serverIdentity(createdSnapshot)) || ownerBeforeCreation;
+        if (ownerBeforeCreation && createdOwner !== ownerBeforeCreation) assertCurrentSendTaskOperation(null);
+        if (snapshotResponseIsStale(createdSnapshot)) {
+          // A poll can overtake successful creation. Keep its projection and
+          // read the exact new binding before attempting the first send.
+          if (!sameIdentity(taskIdentity(request.taskId), identity)
+            && createdOwner === snapshotServerKey(observedServerIdentity)) {
+            await commandTrace.measure("ui-interaction", "message-draft-thread-readback",
+              () => refresh({ afterCurrent: true }), request.requestId);
+          }
+        } else {
+          pendingSelectionId = request.taskId;
+          rememberSelectedTaskId(request.taskId);
+          applySnapshot(createdSnapshot);
+          pendingSelectionId = "";
+        }
+        sendTaskOperation = createdOwner === snapshotServerKey(observedServerIdentity)
+          ? captureSendTaskOperation(request.taskId, identity)
+          : null;
+        assertCurrentSendTaskOperation(sendTaskOperation);
         const route = window.AgentHubNavigationTabs.resolvedChatRoute(
           { history: identity },
           identity,
         );
-        if (route.hash) replaceRoute(route.hash);
-        sendTaskOperation = captureSendTaskOperation(request.taskId, identity);
+        if (route.hash && selectedTaskId === request.taskId) replaceRoute(route.hash);
       }
       // Worker attachments are deleted after their command finishes. A retry
       // must upload the image again instead of reusing an expired reference.
@@ -5755,7 +5782,7 @@ agentHub.on("message:retry-unconfirmed", ({ taskId: requestTaskId, clientUserMes
 
 agentHub.on("task:new", ({ title, provider }) => runAction(async () => {
   beginNavigation();
-  const selectedProvider = ["codex", "claude"].includes(provider)
+  const selectedProvider = ["codex", "claude", "opencode"].includes(provider)
     ? provider
     : (lastSnapshot?.settings?.provider ?? "codex");
   const snapshot = await control("new-task", {
@@ -6336,6 +6363,7 @@ async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportEr
       requestedRange,
       {
       maxPointsPerSeries: 600,
+        includeOpenCodeLimit: true,
       },
     ));
   } catch (error) {
@@ -6350,9 +6378,8 @@ async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportEr
   }
 }
 
-agentHub.on("limits:open", ({ range }) => runAction(
-  () => refreshRateLimitHistory(range, { reportError: true }),
-));
+agentHub.on("limits:open", ({ range }) =>
+  runAction(() => refreshRateLimitHistory(range, { reportError: true })));
 agentHub.on("usage:open", ({ range, turnTimeMode }) => runAction(async () => {
   try {
     agentHub.setUsageHistory(await readHistoryWithRangeCompatibility("usage-history", range, {
@@ -7614,6 +7641,144 @@ agentHub.on("server:autostart", ({ enabled }) => runAction(async () => {
   else applySnapshot(await control("snapshot"));
   agentHub.toast(result?.message ?? "Автозапуск Agent Hub обновлён");
 }));
+let openCodeSaved = null;
+let openCodeCatalog = null;
+let openCodeSavedVersion = 0;
+let openCodeCatalogVersion = 0;
+let openCodeMutation = null;
+const openCodeReads = new Map();
+
+function publishOpenCodeAccounts(status, busy = false) {
+  const saved = new Map((openCodeSaved ?? []).map(provider => [provider.id, provider]));
+  const providers = (openCodeCatalog ?? []).flatMap(provider => {
+    const account = saved.get(provider.id);
+    if (account) {
+      saved.delete(provider.id);
+      return [{ ...provider, ...account, name: provider.name, available: provider.available,
+        connected: provider.connected, models: provider.models, saved: true }];
+    }
+    return provider.available === false ? [] : [{ ...provider, saved: false, connected: false, models: [] }];
+  });
+  providers.push(...saved.values());
+  if (openCodeCatalog) {
+    openCodeModels = window.AgentHubStreamTabs.openCodeModelOptions(providers);
+    agentHub.setOptions({ modelOptionsByProvider: {
+      ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
+    } });
+  }
+  agentHub.setOpenCodeProviders(openCodeSaved || openCodeCatalog ? providers : null, status, busy);
+}
+
+async function openCodeCredentialTransport(params, clientTraceId) {
+  if (!await hasLocalWorkspaceFileAccess()) throw new Error();
+  return controlTransport("opencode-credentials", { ...params, clientTraceId });
+}
+
+function readOpenCodeSection(section, { clientTraceId = commandTrace.newId(),
+  started = commandTrace.now(), dialog = false } = {}) {
+  const saved = section === "saved";
+  const version = saved ? openCodeSavedVersion : openCodeCatalogVersion;
+  const isCurrent = () => version === (saved ? openCodeSavedVersion : openCodeCatalogVersion);
+  const existing = openCodeReads.get(section);
+  const request = existing?.version === version ? existing : { version, clientTraceId };
+  if (request === existing) {
+    if (clientTraceId !== request.clientTraceId) commandTrace.record("ui-control",
+      "opencode-account-read-join", 0, clientTraceId, { section, requestTraceId: request.clientTraceId });
+  } else {
+    if (saved && !openCodeSaved) publishOpenCodeAccounts("Загрузка…");
+    if (!saved) agentHub.setOpenCodeCatalogStatus("loading");
+    request.promise = commandTrace.measure("ui-control", "opencode-account-" + section,
+      () => openCodeCredentialTransport({ operation: "list", view: section }, clientTraceId), clientTraceId)
+      .then(({ providers }) => {
+        if (!isCurrent()) return false;
+        if (saved) {
+          openCodeSaved = providers.filter(provider => provider.saved || provider.connected);
+          publishOpenCodeAccounts("", Boolean(openCodeMutation));
+        } else {
+          openCodeCatalog = providers;
+          agentHub.setOpenCodeCatalogStatus("ready");
+          publishOpenCodeAccounts(undefined, Boolean(openCodeMutation));
+        }
+        return true;
+      }).catch(() => {
+        if (isCurrent()) {
+          if (saved) publishOpenCodeAccounts("Подключение OpenCode не обновилось", Boolean(openCodeMutation));
+          else agentHub.setOpenCodeCatalogStatus("error");
+        }
+        return false;
+      }).finally(() => {
+        if (openCodeReads.get(section) === request) openCodeReads.delete(section);
+      });
+    openCodeReads.set(section, request);
+  }
+  if (dialog) void request.promise.then(applied => {
+    if (applied) commandTrace.afterPaint("ui-render", "opencode-account-" + section + "-paint", started,
+      clientTraceId, { section }, null, () => isCurrent() && Boolean(document.querySelector("[data-opencode-providers]")?.open));
+  });
+  return request.promise;
+}
+
+function requestOpenCodeCredentials(params) {
+  if (openCodeMutation) return openCodeMutation;
+  const clientTraceId = commandTrace.newId();
+  const changesKey = params.operation === "save" || params.operation === "remove";
+  ++openCodeSavedVersion;
+  if (changesKey) ++openCodeCatalogVersion;
+  publishOpenCodeAccounts("Загрузка…", true);
+  openCodeMutation = (async () => {
+    try {
+      const { providers } = await openCodeCredentialTransport({ ...params, view: "saved" }, clientTraceId);
+      openCodeSaved = providers.filter(provider => provider.saved || provider.connected);
+      if (changesKey) {
+        openCodeCatalog = openCodeCatalog?.map(provider => provider.id === params.provider
+          ? { ...provider, connected: false, models: [] } : provider) ?? null;
+      }
+      publishOpenCodeAccounts(params.operation === "remove" ? "Ключ удалён"
+        : params.operation === "set-budget" ? "Месячный ориентир сохранён"
+        : params.operation === "save" ? "Ключ сохранён" : "");
+    } catch (error) {
+      publishOpenCodeAccounts(
+        /^(?:Завершите активные ходы OpenCode|Введите сумму в USD|Выберите день сброса)/u.test(error?.message ?? "")
+          ? error.message : "Подключение OpenCode не обновилось");
+    }
+  })().finally(() => {
+    openCodeMutation = null;
+    if (changesKey) {
+      ++openCodeCatalogVersion;
+      void readOpenCodeSection("catalog", { clientTraceId });
+    }
+  });
+  return openCodeMutation;
+}
+agentHub.bindOpenCodeCredentialHandler(requestOpenCodeCredentials);
+agentHub.on("opencode:install", async () => {
+  try {
+    const result = await controlTransport("opencode-install");
+    agentHub.setOpenCodeInstallResult(result.status);
+  } catch {
+    agentHub.setOpenCodeInstallResult("failed");
+  }
+});
+agentHub.on("opencode:credentials", (options = {}) => {
+  if (!openCodeMutation) void readOpenCodeSection("saved", options);
+  if (options.dialog) void readOpenCodeSection("catalog", options);
+});
+agentHub.on("opencode:models", (options = {}) => {
+  if (!openCodeSaved && !openCodeMutation) void readOpenCodeSection("saved");
+  void readOpenCodeSection("catalog", options);
+});
+let openCodeUsageRequest = 0;
+agentHub.on("opencode:usage", async params => {
+  const request = ++openCodeUsageRequest;
+  try {
+    if (!await hasLocalWorkspaceFileAccess()) throw new Error("Статистика OpenCode доступна в локальном Hub.");
+    const payload = await controlTransport("opencode-credentials", { ...params, operation: "usage" });
+    if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage(payload);
+  } catch (error) {
+    if (request === openCodeUsageRequest) agentHub.setOpenCodeUsage({ error: error.message });
+  }
+});
+
 function applyProviderLoginReply(result) {
   if (!Array.isArray(result?.accounts)) return;
   const server = { ...(lastSnapshot?.server ?? {}), accounts: result.accounts };

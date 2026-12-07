@@ -20,7 +20,14 @@ owner retires its binding before freeing the lane and preserves history, receipt
 attachments and queued input. An independently live foreign turn stays with its
 owner and is never adopted or terminated automatically. Test a cold start with
 an unavailable old turn and a live foreign turn. Verify that new input proceeds
-without replay or a fabricated provider result.
+without replay or a fabricated provider result. A confirmed cancellation can
+leave a private provider server unable to answer even a fresh read. Check the
+next turn in the same session with durable history intact. Recover the private
+server only while its execution slots are idle and before the next dispatch.
+An adapter can refuse an attachment after Hub admits a run, before it sends
+the provider request. Verify the rejected input and its attachment stay
+available, the next input can run, and an ambiguous provider reply still
+holds its original lane.
 
 ### R03. Intake, provider acceptance and rendering are conflated
 Keep the Hub receipt, provider acceptance and display as separate facts. Reconcile
@@ -117,7 +124,9 @@ changed layout, and a cold restart through the same migration.
 ### R30. An adapter expects an obsolete provider format
 Bind parsing to observed provider event shapes. Keep unknown events diagnosable.
 Check current and legacy events, including maintenance completion and image
-captions, through the final user-visible projection.
+captions, through the final user-visible projection. When a provider sorts
+client-issued IDs, check its native ordering against retained history and prove
+that the second turn uses the same session and sees the first turn.
 
 ### R32. A style declaration is mistaken for rendered geometry
 Fix the owning cascade, sizing rule or token. Check computed geometry with
@@ -379,6 +388,9 @@ Capture exact target identity before waiting and recheck it at the mutation.
 The durable writer merges with the current saved fields or checks the revision
 at commit. Wait for workers outside SQL. Exercise selection changes, a new
 active run and two writes that finish in reverse order.
+If a snapshot overtakes a successful draft Thread creation, re-read only the
+binding. Test the first send with the exact returned Thread and with a replaced
+Thread. The replacement must receive no dispatch.
 
 ### R28. The current directory replaces the session's creation context
 Keep the project, current cwd and provider lookup context separate. Resolve the

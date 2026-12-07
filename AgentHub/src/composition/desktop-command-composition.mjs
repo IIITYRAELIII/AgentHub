@@ -53,7 +53,7 @@ export function createDesktopCommandComposition({
     assertOldPackageCurrent,
     ...restart,
   });
-  const desktopRestartServer = () => restartRequestService.fromDesktop();
+  const desktopRestartServer = (options) => restartRequestService.fromDesktop(options);
   const desktopRestartPackage = (params) => restartRequestService.fromPackage(params);
   const desktopResumePackage = (params) => restartRequestService.resumePackage(params);
 

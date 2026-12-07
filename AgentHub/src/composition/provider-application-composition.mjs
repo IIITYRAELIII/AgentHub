@@ -1,4 +1,9 @@
+import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
+import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../providers/opencode/opencode-host-integrations.mjs";
+import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
+import { resolveOpenCodeSystemInstructions } from "./hub-developer-instructions-composition.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { providerRunTerminalIdentity } from "../domain/provider-run-terminal.mjs";
 import { TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
@@ -122,6 +127,7 @@ export async function createProviderApplicationComposition({
     workspaceCatalogStore,
     preTurnInstructions,
     hubMcpService,
+    hubMcpServer,
     mcpAdmissionCoordinator,
     codexRolloutContextSanitizer,
     providerTurnTelemetryStore,
@@ -389,7 +395,14 @@ export async function createProviderApplicationComposition({
   const streamContextMaintenance = new StreamContextMaintenanceService({
     registry: runtimeData.streamMaintenance,
     provider: codexContextMaintenance,
-    providers: { claude: claudeContextMaintenance },
+    providers: {
+      claude: claudeContextMaintenance,
+      ...(config.openCode && { opencode: {
+        compactions: codexObservability.compactions,
+        measuresContextItself: true,
+        startManual: (target, options) => openCodeProvider.contextMaintenance.startManual(target, options),
+      } }),
+    },
     latestContextUsage: (threadId, provider = "codex") => {
       const usage = codexObservability.usageTracker.latestExactContext(threadId);
       if (!usage) return null;
@@ -576,7 +589,78 @@ export async function createProviderApplicationComposition({
     discardContextCompactionRun: api.discardContextCompactionRun,
     wakeDeferredInputs: api.wakeDeferredInputs,
   });
+  const openCodeServer = config.openCode && new OpenCodeServer({
+    config: config.openCode,
+    profileDirectory: path.join(config.dataDir, "opencode"),
+    credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
+    hostIntegrations: readOpenCodeHostIntegrations,
+  });
+  const openCodeTerminalProgress = new WeakMap();
+  const openCodeProvider = openCodeServer && createOpenCodeProvider({
+    server: openCodeServer,
+    compactions: codexObservability.compactions,
+    resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
+      threadId, streamId, workspaceCatalogStore, preTurnInstructions,
+    }),
+    resolveModel: (connection, run) => {
+      const settings = workspaceCatalogStore.stream(run.streamId)?.settings;
+      return openCodeServer.modelFor(connection, settings?.model, settings);
+    },
+    listHubTools: () => hubMcpService.tools(),
+    callHubTool: (run, tool, args, callID) => {
+      const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
+      if (!run.streamId || owner?.streamId !== run.streamId) return null;
+      const context_token = hubMcpService.contextToken({ provider: "opencode", threadId: run.threadId, streamId: run.streamId });
+      return hubMcpServer.callBoundTool(tool, { ...args, context_token }, callID);
+    },
+    resolveSpendScope: ({ threadId, streamId }) => {
+      const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId });
+      if (owner && (!streamId || owner.streamId === streamId)) {
+        return { workspaceId: owner.workspaceId, streamId: owner.streamId };
+      }
+    },
+    creationTarget: () => ({ projectRoot: selectedProjectRoot(), title: selectedTaskTitle() }),
+    saveState: api.saveState,
+    reindexRun: (run, previous) => runtimeData.taskRuns.reindex(run, previous),
+    progress: (run) => runtimeData.taskRuns.touch(run),
+    measure: (run, stage, operation) => commandTraceService?.measureBestEffort({
+      commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
+      metadata: { provider: "opencode", threadId: run.threadId },
+    }, operation) ?? operation(),
+    measureAccount: ({ commandId, section }, stage, operation) => commandTraceService?.measureBestEffort({
+      commandId, stage, transport: "opencode-server",
+      metadata: { provider: "opencode", section },
+    }, operation) ?? operation(),
+    warn: message => console.warn(message),
+    complete: async (run, { status, answer, responseItemId }) => {
+      let checkpoint = openCodeTerminalProgress.get(run);
+      if (!checkpoint) {
+        if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
+        checkpoint = { completedAt: new Date().toISOString(), committed: null };
+        openCodeTerminalProgress.set(run, checkpoint);
+      }
+      if (!checkpoint.committed) {
+        if (runtimeData.taskRuns.forTask(run) !== run || !taskRunIsActive(run)) return;
+        run.responseText = answer;
+        run.responseItemId = responseItemId;
+        checkpoint.committed = await completion.turnEndDelivery.commit({
+          provider: run.provider, threadId: run.threadId, turnId: run.turnId, streamId: run.streamId,
+          status, projectRoot: run.projectRoot, taskTitle: runTaskTitle(run), startedAt: run.startedAt,
+          completedAt: checkpoint.completedAt, operationKind: "user-turn", model: run.modelId,
+          prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
+          userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
+        }, { run });
+        run.providerTerminalStatus = status;
+        run.terminalRevision = checkpoint.committed.terminal?.terminalRevision;
+      }
+      await completion.managedRunLifecycle.markCompleted(run);
+      await completion.managedRunLifecycle.complete(run);
+      await completion.turnEndDelivery.deliverOutbox(checkpoint.committed.outbox, { projectionOnly: true });
+      openCodeTerminalProgress.delete(run);
+    },
+  });
   const providerCatalog = createProviderCatalogComposition({
+    openCodeProvider,
     receiptForMessage: (identity) => runtimeData.desktopMessageReceipts.get(identity),
     taskSyncStore: runtimeData.taskSyncStore,
     workspaceCatalogStore,
@@ -652,6 +736,9 @@ export async function createProviderApplicationComposition({
   }));
 
   return {
+    openCodeServer,
+    openCodeCredentials: openCodeProvider?.credentials,
+    currentOpenCodeLimit: openCodeProvider?.currentOpenCodeLimit,
     runtimeTimers,
     commandTraceService,
     usageSyncAuto,

@@ -61,6 +61,12 @@ function projectDesktopReceiptResult(value) {
   return projected;
 }
 
+export function hasHubOwnerAccess(context) {
+  return PRIVILEGED_CONTROL_SOURCES.includes(context?.source)
+    || (context?.source === "trusted-device" && context.ownerAccess === true
+      && Boolean(context.userId) && Boolean(context.deviceId));
+}
+
 export function createDesktopControlRouter({
   handlers,
   mutationActions,

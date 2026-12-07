@@ -15,6 +15,7 @@ import {
 import { fileTransferPolicy } from "../../domain/file-transfer.mjs";
 import { DEFAULT_DASHBOT_TRIAGE_MODEL } from "../../domain/task-board-task.mjs";
 import { defaultRuntimeRoot, runtimeLayout } from "./runtime-layout.mjs";
+import { openCodeSettings } from "../../providers/opencode/opencode-server.mjs";
 
 export const AGENT_HUB_ROOT = path.resolve(import.meta.dirname, "../../..");
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -773,6 +774,7 @@ export async function loadConfig({ configFile } = {}) {
     guardConcurrentRepositoryWrites: repositoryWriteGuardEnabled(raw),
     miniApp,
     provider,
+    openCode: openCodeSettings(raw.openCode, configDirectory),
     telegramApiBaseUrl: httpBaseUrl(
       process.env.TELEGRAM_API_BASE_URL ?? raw.telegramApiBaseUrl ?? "https://api.telegram.org",
       "telegramApiBaseUrl",

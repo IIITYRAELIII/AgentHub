@@ -26,8 +26,100 @@ import { captureRuntimeReleaseBinding } from "../../src/infrastructure/filesyste
 import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/module-import-specifiers.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { rewriteTerminalOutboxPayloadPage } from "../../src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
+import { openCodeSettings } from "../../src/providers/opencode/opencode-server.mjs";
+import { managedOpenCodeExecutable, OPEN_CODE_MANAGED_RELEASE } from "../../src/providers/opencode/opencode-release.mjs";
+import { zipFixture } from "../fixtures/document-fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
+
+test("runtime updates prepare the incoming managed OpenCode pin before switching and preserve rollback", {
+  skip: process.platform !== "win32" || process.arch !== "x64",
+}, async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-opencode-pin-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const configPath = path.join(runtimeRoot, "config.json");
+  const pointer = path.join(runtimeRoot, "current.json");
+  const oldExe = Buffer.from("previous verified executable");
+  const newExe = Buffer.from("incoming verified executable");
+  const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+  const pin = (version, bytes) => {
+    const archive = zipFixture([["opencode.exe", bytes]]);
+    return { archive, release: {
+      version, archiveBytes: archive.length, archiveSha256: sha(archive), executableSha256: sha(bytes),
+    } };
+  };
+  const old = pin("2.4.4", oldExe);
+  const next = pin("2.5.0", newExe);
+  for (const [id, pin] of [["old", old], ["next", next]]) {
+    const directory = path.join(runtimeRoot, "releases", id);
+    const entries = [
+      ["AgentHub.RuntimeHost.exe", Buffer.from(id)],
+      ["AgentHub.RuntimeHost.source.sha256", Buffer.from(id)],
+      ["AgentHub.RuntimeHost.exe.sha256", Buffer.from(id)],
+      ["codex-stop-hook-launcher.mjs", Buffer.from("export {};")],
+      ["runtime-launch.sh", Buffer.from(id)],
+      ["package.json", Buffer.from('{"name":"agent-hub","version":"2.2.0"}')],
+      ["src/providers/opencode/opencode-release.mjs",
+        Buffer.from(`export const OPEN_CODE_MANAGED_RELEASE = ${JSON.stringify(pin.release)};`)],
+    ];
+    for (const [relative, bytes] of entries) {
+      const target = path.join(directory, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, bytes);
+    }
+    const files = entries.map(([path, bytes]) => ({ path, bytes: bytes.length, sha256: sha(bytes) }));
+    await writeFile(path.join(directory, "runtime-manifest.json"), JSON.stringify({ releaseId: id, version: "2.2.0", files }));
+  }
+  const configuration = JSON.stringify({ openCode: { enabled: true, allowTools: false,
+    executable: managedOpenCodeExecutable(old.release) }, another: "keep" });
+  await writeFile(configPath, configuration);
+  let available = old;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", url => {
+    requests.push(String(url));
+    return available ? new Response(available.archive) : new Response(null, { status: 503 });
+  });
+  await installPreparedRuntime({ runtimeRoot, releaseId: "old" });
+  const priorConfiguration = await readFile(configPath, "utf8");
+  const priorPointer = await readFile(pointer, "utf8");
+  const priorHost = await readFile(path.join(runtimeRoot, "AgentHub.RuntimeHost.exe"));
+  const previousBinary = path.join(runtimeRoot, managedOpenCodeExecutable(old.release));
+  const newBinary = path.join(runtimeRoot, managedOpenCodeExecutable(next.release));
+
+  available = null;
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "next" }), /OpenCode download failed/u);
+  assert.equal(await readFile(pointer, "utf8"), priorPointer);
+  assert.deepEqual(await readFile(path.join(runtimeRoot, "AgentHub.RuntimeHost.exe")), priorHost);
+  assert.deepEqual(await readFile(previousBinary), oldExe);
+  assert.equal(await readFile(configPath, "utf8"), priorConfiguration);
+
+  available = next;
+  await installPreparedRuntime({ runtimeRoot, releaseId: "next", beforePointerCommit: async () => {
+    assert.deepEqual(await readFile(newBinary), newExe);
+    assert.equal(await readFile(pointer, "utf8"), priorPointer);
+  } });
+  await installPreparedRuntime({ runtimeRoot, releaseId: "next" });
+  assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "old", previous: "next" });
+  assert.deepEqual(await readFile(previousBinary), oldExe);
+  assert.equal(await readFile(configPath, "utf8"), priorConfiguration);
+  assert.deepEqual(requests.map(url => /\/v([\d.]+)\//u.exec(url)?.[1]), ["2.4.4", "2.5.0", "2.5.0"]);
+
+  const explicit = path.join(runtimeRoot, "custom", "opencode.exe");
+  await unlink(newBinary);
+  available = null;
+  for (const openCode of [undefined, {
+    enabled: false, executable: managedOpenCodeExecutable(old.release),
+  }, {
+    enabled: true, executable: explicit,
+  }]) {
+    await writeFile(configPath, JSON.stringify({ usageSyncServerUrl: "", openCode }));
+    await installPreparedRuntime({ runtimeRoot, releaseId: "next" });
+  }
+  assert.equal(requests.length, 3);
+  assert.equal(openCodeSettings({ enabled: true, executable: explicit }, runtimeRoot).executable, explicit);
+  assert.equal(openCodeSettings(JSON.parse(configuration).openCode, runtimeRoot).executable,
+    path.join(runtimeRoot, managedOpenCodeExecutable(OPEN_CODE_MANAGED_RELEASE)));
+});
 
 test("rollback leaves the pointer unchanged while an older runtime cannot read terminal references", async t => {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-outbox-rollback-"));

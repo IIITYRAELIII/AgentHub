@@ -706,6 +706,26 @@
     return exact;
   }
 
+  function openCodeModelOptions(providers) {
+    const models = providers.flatMap(provider => provider.models.map(model => {
+      const names = (model.id + " " + model.name).toLowerCase().split(/[^a-z0-9]+/u);
+      // The catalog has no cross-provider capability score. Rank only explicit
+      // product tiers, and keep speed variants after their standard tier.
+      const tier = names.some(name => ["pro", "opus", "ultra", "max", "large"].includes(name)) ? 2
+        : names.some(name => ["mini", "nano", "lite", "flash", "haiku", "small"].includes(name)) ? 0 : 1;
+      const speed = model.speedVariant === true || names.some(name => ["fast", "ultrafast", "flex"].includes(name));
+      return {
+        releasedAt: Number.isFinite(model.releasedAt) ? model.releasedAt : 0,
+        tier, speed,
+        value: `${provider.id}/${model.id}`, label: `${provider.name} · ${model.name}`,
+        reasoning: model.reasoningVariants ?? [],
+      };
+    }));
+    return models.sort((left, right) => right.releasedAt - left.releasedAt
+      || right.tier - left.tier || Number(left.speed) - Number(right.speed))
+      .map(({ value, label, reasoning }) => ({ value, label, reasoning }));
+  }
+
   function streamModelLabel(task, stream, settings = {}) {
     // A running turn keeps its captured model. Idle Stream controls describe
     // the next turn, not the model cached when its Thread was first discovered.
@@ -1561,6 +1581,7 @@
     workspaceArchivePresentation,
     normalizeWorkspaceFolderName,
     resolveTaskHierarchy,
+    openCodeModelOptions,
     streamModelLabel,
     STREAM_CARD_MAX_WIDTH,
     STREAM_CARD_MIN_WIDTH,

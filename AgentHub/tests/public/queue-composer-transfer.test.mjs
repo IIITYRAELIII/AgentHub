@@ -293,3 +293,34 @@ test("production app returns the exact queued draft to the main composer and exp
     await browser.close();
   }
 });
+
+test("the queue offers active steer only on a capable running OpenCode turn", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await openProductionUi(page);
+    const setRun = (running, activeSteerAvailable) => page.evaluate(({ running, activeSteerAvailable }) => {
+      window.AgentHub.setTasks([{
+        id: "open-code", provider: "opencode", threadId: "ses_fixture", streamId: "fixture-stream",
+        workspaceId: "workspace-1", workspaceName: "Agent Hub", title: "OpenCode", selected: true,
+        running, activeSteerAvailable,
+      }]);
+      window.AgentHub.setQueue("open-code", [{ id: "queued-open-code", state: "queued", text: "Уточнение", queueOrder: 0 }]);
+      window.AgentHub.showSelectedTask();
+    }, { running, activeSteerAvailable });
+    await page.evaluate(() => {
+      document.addEventListener("agenthub:intent", event => {
+        if (event.detail?.type === "queue:steer") window.pendingSteer = event.detail.id;
+      });
+    });
+    const button = page.locator("[data-queue-id='queued-open-code']").getByRole("button", { name: "В текущий ход" });
+    await setRun(true, false);
+    assert.ok(await button.isDisabled());
+    await setRun(true, true);
+    await button.click();
+    assert.equal(await page.evaluate(() => window.pendingSteer), "queued-open-code");
+    await setRun(false, true);
+    assert.ok(await button.isDisabled());
+  } finally { await browser.close(); }
+});

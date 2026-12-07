@@ -1,0 +1,633 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { pdfFixture } from "../../fixtures/document-fixtures.mjs";
+import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
+
+const run = (id, threadId) => ({
+  id, threadId, clientUserMessageId: id, projectRoot: "fixture", provider: "opencode", status: "running",
+});
+const nextEventLoopTurn = () => new Promise(resolve => setImmediate(resolve));
+const emptyFeed = () => new Response(new ReadableStream({ start(controller) { controller.close(); } }));
+const sessionInfo = route => ({ id: route.split("/")[2], directory: "fixture" });
+const isSessionRead = route => /^\/session\/ses_[\w-]+$/u.test(route);
+
+function assistant(sessionID, parentID, text, error) {
+  return {
+    info: {
+      id: `assistant-${parentID}`, role: "assistant", sessionID, parentID,
+      time: { completed: 1 }, finish: "stop", ...(error ? { error: { name: error } } : {}),
+    },
+    parts: [{ type: "text", text }],
+  };
+}
+
+function providerFor(server, overrides = {}) {
+  return createOpenCodeProvider({
+    server: { assertDirectory: async directory => directory, ...server },
+    creationTarget: () => ({}),
+    saveState: async () => {},
+    reindexRun: () => {},
+    complete: async () => {},
+    ...overrides,
+  });
+}
+
+test("saved accounts and budget mutations finish before a held native catalog", async () => {
+  const held = Promise.withResolvers();
+  const readingCatalog = Promise.withResolvers();
+  const connection = { configured: new Set(["openai"]) };
+  let budgetCents = 20_000;
+  const measured = [];
+  const provider = providerFor({
+    connect: async () => connection,
+    ownsConnection: value => value === connection,
+    refreshProviders: async () => {
+      readingCatalog.resolve();
+      return held.promise;
+    },
+    readSavedAccounts: async () => new Map([["openai", "generation"]]),
+    budgets: {
+      withBudgets: async providers => providers.map(account => ({
+        ...account, monthlyBudget: { cents: budgetCents, resetDay: 18 },
+      })),
+      set: async (_id, amount) => { budgetCents = Number(amount) * 100; },
+    },
+    spend: {
+      estimate: async () => ({ usd: 1 }), usage: async () => ({ usd: 1 }), now: Date.now,
+    },
+  }, {
+    measureAccount: async ({ commandId, section }, stage, operation) => {
+      measured.push([commandId, section, stage]);
+      return operation();
+    },
+  });
+  const clientTraceId = "dialog-click";
+  const catalog = provider.credentials({ view: "catalog", clientTraceId });
+  try {
+    await readingCatalog.promise;
+    const saved = await provider.credentials({ view: "saved", clientTraceId });
+    assert.equal(saved.providers[0].monthlyBudget.cents, 20_000);
+    const written = await provider.credentials({
+      operation: "set-budget", view: "saved", provider: "openai", amount: "210", resetDay: 18,
+    });
+    assert.equal(written.providers[0].monthlyBudget.cents, 21_000);
+    assert.ok(measured.some(row => row.join("/") === "dialog-click/saved/opencode-account-spend-cycle"));
+    assert.ok(measured.some(row => row.join("/") === "dialog-click/catalog/opencode-account-connect"));
+  } finally {
+    held.resolve([{ id: "openai", models: [{ id: "model" }] }]);
+  }
+  assert.deepEqual(await catalog, { providers: [{ id: "openai", models: [{ id: "model" }] }] });
+});
+
+test("the current limit returns only a saved account's percentage and reset, without starting OpenCode", async () => {
+  const now = Date.parse("2026-12-07T22:00:00Z");
+  let generation = "original";
+  let saved = true;
+  let spend = 50;
+  let afterRead = () => {};
+  const provider = providerFor({
+    connect: () => assert.fail("reading a limit must not start OpenCode"),
+    readOpenAIBudgetIdentity: async () => saved ? { generation } : null,
+    budgets: { withBudgets: async () => [{ monthlyBudget: { cents: 20_000, resetDay: 18 } }] },
+    spend: {
+      now: () => now,
+      usage: async (account, cycle) => {
+        assert.equal(account, "original");
+        assert.deepEqual(cycle, { from: Date.UTC(2026, 10, 18), to: Date.UTC(2026, 11, 18) });
+        afterRead();
+        return { usd: spend, observed: 1 };
+      },
+    },
+  });
+  const resetsAt = Date.UTC(2026, 11, 18);
+  assert.deepEqual(await provider.currentOpenCodeLimit(), { remainingPercent: 75, resetsAt, status: "" });
+  spend = null;
+  assert.deepEqual(await provider.currentOpenCodeLimit(), { remainingPercent: null, resetsAt, status: "spend-unknown" });
+  afterRead = () => { generation = "replacement"; };
+  assert.equal(await provider.currentOpenCodeLimit(), null);
+  saved = false;
+  assert.equal(await provider.currentOpenCodeLimit(), null);
+});
+
+test("native PDF preflight refuses a damaged object graph and sends a valid scan byte for byte", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "opencode-pdf-preflight-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const broken = path.join(root, "broken.pdf");
+  const scan = path.join(root, "scan.pdf");
+  const bytes = pdfFixture({ scanned: true });
+  await writeFile(broken, "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 999 0 R >>\nendobj\n%%EOF\n");
+  await writeFile(scan, bytes);
+  const posts = [];
+  const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+    if (isSessionRead(route)) return sessionInfo(route);
+    if (route.endsWith("?limit=1")) return [];
+    if (route === "/global/event") return emptyFeed();
+    assert.equal(method, "POST");
+    posts.push(body);
+    return Response.json(assistant(route.split("/")[2], body.messageID, "read"));
+  } };
+  let acceptsPdf = false;
+  const provider = providerFor({ connect: () => connection, ownsConnection: value => value === connection }, {
+    resolveModel: async () => ({ providerID: "openai", modelID: "fixture", label: "Fixture", acceptsPdf }),
+  });
+  for (const native of [false, true]) {
+    acceptsPdf = native;
+    await assert.rejects(provider.launchTurn(run("broken", "ses_broken"), [{ type: "localFile", path: broken }]),
+      { code: "ERR_OPENCODE_DOCUMENT_READ", deliveryOutcome: "not-sent" });
+    assert.equal(posts.length, 0);
+  }
+  await provider.launchTurn(run("native", "ses_scan"), [{ type: "localFile", path: scan }]);
+  assert.deepEqual(posts[0].parts, [{
+    type: "file", mime: "application/pdf", filename: "scan.pdf", url: "data:application/pdf;base64," + bytes.toString("base64"),
+  }]);
+  acceptsPdf = false;
+  await assert.rejects(provider.launchTurn(run("fallback", "ses_fallback"), [{ type: "localFile", path: scan }]),
+    { code: "ERR_OPENCODE_PDF_NO_TEXT", deliveryOutcome: "not-sent" });
+  assert.equal(posts.length, 1);
+});
+
+test("recovery repeats a concurrent preflight on the new server before reserving the POST", { timeout: 5_000 }, async t => {
+  const firstThread = "ses_followup";
+  const secondThread = "ses_other";
+  const firstRead = Promise.withResolvers();
+  const secondRead = Promise.withResolvers();
+  const releaseFirstRead = Promise.withResolvers();
+  const startedRecovery = Promise.withResolvers();
+  const releaseRecovery = Promise.withResolvers();
+  const pendingOldPost = Promise.withResolvers();
+  const seedComplete = Promise.withResolvers();
+  void pendingOldPost.promise.catch(() => {});
+  const oldLifetime = new AbortController();
+  const readTimeouts = [];
+  const posts = [];
+  const newReads = [];
+  let seeded = false;
+  let reconnecting;
+
+  t.mock.method(AbortSignal, "timeout", () => {
+    const controller = new AbortController();
+    readTimeouts.push(controller);
+    return controller.signal;
+  });
+
+  const oldConnection = { lifetime: oldLifetime.signal, async request(route, { body, signal } = {}) {
+    if (!body && isSessionRead(route)) return sessionInfo(route);
+    if (route === "/global/event") return emptyFeed();
+    if (route === `/session/${firstThread}/message?limit=1`) {
+      if (!seeded) return [];
+      firstRead.resolve();
+      return releaseFirstRead.promise;
+    }
+    if (route === `/session/${secondThread}/message?limit=1`) {
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        secondRead.resolve();
+      });
+    }
+    if (route === `/session/${firstThread}/message`) {
+      posts.push(["old", firstThread]);
+      if (seeded) return pendingOldPost.promise;
+      seeded = true;
+      return Response.json(assistant(firstThread, body.messageID, "", "MessageAbortedError"));
+    }
+    throw new Error(`Unexpected old route ${route}`);
+  } };
+  const replacement = { lifetime: new AbortController().signal, async request(route, { body } = {}) {
+    if (!body && isSessionRead(route)) return sessionInfo(route);
+    if (route === "/global/event") return emptyFeed();
+    const [, , thread] = route.split("/");
+    if (route.endsWith("?limit=1")) {
+      newReads.push(thread);
+      return [];
+    }
+    posts.push(["new", thread]);
+    return Response.json(assistant(thread, body.messageID, thread));
+  } };
+  let current = oldConnection;
+  const provider = providerFor({
+    connect: () => reconnecting ?? current,
+    ownsConnection: connection => !reconnecting && current === connection,
+    reconnect(previous) {
+      assert.equal(previous, oldConnection);
+      reconnecting = releaseRecovery.promise.then(() => {
+        oldLifetime.abort();
+        pendingOldPost.reject(new Error("Old process stopped"));
+        current = replacement;
+        return replacement;
+      }).finally(() => { reconnecting = null; });
+      startedRecovery.resolve();
+      return reconnecting;
+    },
+  }, {
+    complete: async (item, terminal) => { if (item.id === "seed") seedComplete.resolve(terminal); },
+  });
+  await provider.launchTurn(run("seed", firstThread), "seed");
+  assert.equal((await seedComplete.promise).status, "aborted");
+  await nextEventLoopTurn();
+  const first = provider.launchTurn(run("first", firstThread), "one");
+  void first.catch(() => {});
+  await firstRead.promise;
+  const second = provider.launchTurn(run("second", secondThread), "two");
+  const results = Promise.allSettled([first, second]);
+  await secondRead.promise;
+
+  releaseFirstRead.resolve([]);
+  readTimeouts.at(-1).abort(new Error("Idle read timed out"));
+  await startedRecovery.promise;
+  await nextEventLoopTurn();
+  const postsWhileStopping = posts.slice(1);
+  releaseRecovery.resolve();
+
+  assert.deepEqual((await results).map(item => item.status), ["fulfilled", "fulfilled"]);
+  assert.deepEqual(postsWhileStopping, []);
+  assert.deepEqual(newReads.sort(), [firstThread, secondThread].sort());
+  assert.deepEqual(posts.map(item => item.join(":")).sort(), [
+    `old:${firstThread}`, `new:${firstThread}`, `new:${secondThread}`,
+  ].sort());
+});
+
+test("a failed catalog read from a replaced generation repeats only preflight", async () => {
+  const thread = "ses_updated_catalog";
+  const readingOldModel = Promise.withResolvers();
+  const oldModel = Promise.withResolvers();
+  const posts = [];
+  const connection = id => ({
+    id, lifetime: new AbortController().signal,
+    async request(route, { body } = {}) {
+      if (!body && isSessionRead(route)) return sessionInfo(route);
+      if (route === "/global/event") return emptyFeed();
+      if (route.endsWith("?limit=1")) return [];
+      posts.push({ id, model: body.model });
+      return Response.json(assistant(thread, body.messageID, "updated catalog"));
+    },
+  });
+  const previous = connection("previous"), replacement = connection("replacement");
+  let current = previous;
+  const provider = providerFor({
+    connect: () => current,
+    ownsConnection: candidate => current === candidate,
+  }, { resolveModel(candidate) {
+    if (candidate === previous) {
+      readingOldModel.resolve();
+      return oldModel.promise;
+    }
+    return { providerID: "anthropic", modelID: "claude-new", label: "New Claude" };
+  } });
+  const launch = provider.launchTurn(run("catalog", thread), "one");
+  await readingOldModel.promise;
+  current = replacement;
+  oldModel.reject(new Error("Old catalog server went away"));
+  await launch;
+  assert.deepEqual(posts, [{ id: "replacement", model: { providerID: "anthropic", modelID: "claude-new" } }]);
+});
+
+test("a session bound to another directory cannot receive a provider POST", async () => {
+  const thread = "ses_other_directory";
+  const connection = { lifetime: new AbortController().signal, async request(route, options) {
+    assert.equal(route, `/session/${thread}`);
+    assert.equal(options.directory, "fixture");
+    return { id: thread, directory: "other-fixture" };
+  } };
+  const provider = providerFor({ connect: () => connection, ownsConnection: candidate => candidate === connection });
+  await assert.rejects(provider.launchTurn(run("directory", thread), "one"), /папка сессии OpenCode не совпадает/u);
+});
+
+test("shutdown during the reserved turn's save prevents dispatch", async () => {
+  const saveStarted = Promise.withResolvers();
+  const releaseSave = Promise.withResolvers();
+  const thread = "ses_stopping";
+  let stopping = false;
+  let posts = 0;
+  const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+    if (!body && isSessionRead(route)) return sessionInfo(route);
+    if (route.endsWith("?limit=1")) return [];
+    if (route === "/global/event") return emptyFeed();
+    if (method === "POST") {
+      posts += 1;
+      return Response.json(assistant(thread, body.messageID, "unexpected send"));
+    }
+    throw new Error(`Unexpected route ${route}`);
+  } };
+  const provider = providerFor({
+    connect: () => connection,
+    ownsConnection: candidate => candidate === connection && !stopping,
+  }, { saveState: () => { saveStarted.resolve(); return releaseSave.promise; } });
+  const launch = provider.launchTurn(run("stopping", thread), "one");
+  const refused = assert.rejects(launch, /connection is stopping/iu);
+  await saveStarted.promise;
+  stopping = true;
+  releaseSave.resolve();
+  await refused;
+  assert.equal(posts, 0);
+});
+
+for (const mode of ["foreign only", "exact and foreign", "exact only", "absent", "malformed page"]) {
+  test(`a lost terminal reply with ${mode} reconciles only the exact assistant message`, async () => {
+    const thread = "ses_expected";
+    const done = [];
+    let turn;
+    let posts = 0;
+    const connection = { lifetime: new AbortController().signal, async request(route, { method, body } = {}) {
+      if (!body && isSessionRead(route)) return sessionInfo(route);
+      if (route.endsWith("?limit=1")) return [];
+      if (route === "/global/event") return emptyFeed();
+      if (method === "POST") {
+        posts += 1;
+        turn = body.messageID;
+        throw new Error("Lost terminal reply");
+      }
+      if (route.endsWith("?limit=32")) {
+        const exact = assistant(thread, turn, "exact");
+        const foreign = [
+          assistant("ses_wrong", turn, "wrong session"),
+          { ...exact, info: { ...exact.info, role: "user" } },
+          assistant(thread, "different-turn", "wrong turn"),
+        ];
+        return ({
+          "foreign only": foreign,
+          "exact and foreign": [exact, ...foreign],
+          "exact only": [exact],
+          absent: [],
+          "malformed page": {},
+        })[mode];
+      }
+      if (route === "/session/status") return {};
+      throw new Error(`Unexpected route ${route}`);
+    } };
+    const provider = providerFor({
+      connect: () => connection,
+      ownsConnection: candidate => candidate === connection,
+    }, { complete: async (_run, terminal) => done.push(terminal) });
+    const item = run(mode, thread);
+    const launch = provider.launchTurn(item, "one");
+    const hasExact = mode.startsWith("exact");
+    if (hasExact) await launch;
+    else await assert.rejects(launch, { deliveryOutcome: "unknown" });
+    await nextEventLoopTurn();
+    const activity = await provider.readTaskActivity(item);
+    assert.equal(activity.state, hasExact ? "inactive" : "active");
+    assert.deepEqual(done.map(item => item.answer), hasExact ? ["exact"] : []);
+    if (!hasExact) {
+      await assert.rejects(provider.launchTurn(run("next", thread), "next"), /already has a managed turn/iu);
+    }
+    assert.equal(posts, 1);
+  });
+}
+
+function v2DeliveryFixture({ losePromptResponse = false } = {}) {
+  const threadId = "ses_v2_delivery";
+  const target = { provider: "opencode", threadId, streamId: "stream", projectRoot: "fixture" };
+  const route = "/api/session/" + threadId;
+  const posts = [];
+  const terminal = Promise.withResolvers();
+  let original, visible = false, ended = false, external = false;
+  const connection = { v2: true, lifetime: new AbortController().signal, assertHubPlugin: async () => {},
+    async request(endpoint, { method, body } = {}) {
+      if (endpoint === route) return { data: { id: threadId, location: { directory: "fixture" } } };
+      if (endpoint === "/api/session/active") return { data: external || (visible && !ended) ? { [threadId]: { type: "running" } } : {} };
+      if (endpoint === route + "/inbox") return { data: [] };
+      if (/\/(?:instructions\/entries\/agent-hub|model|agent)$/u.test(endpoint)) return {};
+      if (endpoint.endsWith("/wait")) return terminal.promise;
+      if (endpoint === route + "/prompt" && method === "POST") {
+        posts.push(body);
+        original = { id: body.id, sessionID: threadId, type: "user", time: { created: 1 } };
+        if (losePromptResponse) throw new Error("Response lost before native projection");
+        visible = true;
+        return { data: original };
+      }
+      if (endpoint.startsWith(route + "/message/")) {
+        if (visible && endpoint === route + "/message/" + original.id) return { data: original };
+        throw Object.assign(new Error("Native message unavailable"), { status: 404 });
+      }
+      if (endpoint === route + "/message") {
+        if (!visible) return { data: [] };
+        return { data: ended ? [
+          { type: "idle", outcome: "succeeded" },
+          { id: "msg_exact_final", type: "assistant", content: [{ type: "text", text: "Exact final" }] },
+          original,
+        ] : [original] };
+      }
+      assert.fail("Unexpected native route " + endpoint);
+    },
+  };
+  const completed = [];
+  const server = { connect: () => connection, ownsConnection: value => value === connection };
+  return {
+    target, posts, completed, server,
+    makeProvider: ({ beforeComplete } = {}) => providerFor(server, {
+      complete: async (_run, outcome) => {
+        await beforeComplete?.(outcome, _run);
+        completed.push(outcome);
+      },
+    }),
+    publishTerminal() { visible = true; ended = true; terminal.resolve(); },
+    setExternalActivity(value) { external = value; },
+  };
+}
+
+test("V2 reconciles a late original after losing the prompt response without a second POST", async t => {
+  const fixture = v2DeliveryFixture({ losePromptResponse: true });
+  const provider = fixture.makeProvider();
+  const subject = { ...run("lost-original", fixture.target.threadId), ...fixture.target };
+  t.after(() => fixture.publishTerminal());
+  await assert.rejects(provider.launchTurn(subject, "Same input"), { deliveryOutcome: "unknown" });
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(await provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), null);
+  fixture.publishTerminal();
+  const exact = { id: subject.turnId };
+  assert.deepEqual(await provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), exact);
+  const reopened = fixture.makeProvider();
+  assert.deepEqual(await reopened.findTurnByClientMessage(fixture.target, subject.clientUserMessageId), exact);
+  assert.equal(await reopened.findTurnByClientMessage(fixture.target, "foreign-id"), null);
+  const adopted = { ...subject };
+  assert.equal(reopened.shouldObserveRun(adopted), true);
+  assert.deepEqual(await reopened.readRunSnapshot(adopted), {
+    turnId: subject.turnId, completed: true, status: "completed", answer: "Exact final", responseItemId: "msg_exact_final",
+  });
+  assert.equal(reopened.shouldObserveRun({ ...adopted, clientUserMessageId: "foreign-id" }), false);
+  assert.deepEqual(fixture.completed, [{ status: "completed", answer: "Exact final", responseItemId: "msg_exact_final" }]);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+  assert.equal(fixture.posts.length, 1);
+});
+
+test("definitely refused V2 attachment steer retains its input outside reconciliation", async t => {
+  const { DeferredInputController } = await import("../../../src/application/deferred-input-controller.mjs");
+  const fixture = v2DeliveryFixture();
+  const provider = fixture.makeProvider();
+  const subject = { ...run("original", fixture.target.threadId), ...fixture.target };
+  t.after(() => fixture.publishTerminal());
+  await provider.launchTurn(subject, "Original");
+  const input = [{ type: "localFile", path: "unavailable.fixture.pdf" }];
+  const item = { ...fixture.target, id: "queued", conflictKind: "message-steer", clientUserMessageId: "followup",
+    input, createdAt: new Date().toISOString() };
+  const pendingInputs = new Map(), queuedInputs = new Map([[item.id, item]]);
+  const states = [];
+  const controller = new DeferredInputController({
+    pendingInputs, queuedInputs, occupancy: async () => ({ occupied: true, run: subject }),
+    isBlocked: async () => true, persist: async () => {}, updateMessage: async () => {},
+    pendingKeyboard: () => [], notifyReturned: async () => {},
+    onStateChange: (_item, state) => states.push(state),
+    steer: () => provider.steerTurn({ run: subject, target: fixture.target, input, clientUserMessageId: item.clientUserMessageId }),
+    start: async () => assert.fail("a rejected attachment must not start another turn"),
+  });
+  t.after(() => controller.stop());
+  await controller.process(item.id);
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(states.at(-1), "pending");
+  assert.equal(pendingInputs.get(item.id)?.input, input);
+  assert.equal(queuedInputs.has(item.id), false);
+  assert.equal(item.lastErrorCode, "ERR_OPENCODE_DOCUMENT_READ");
+  assert.equal(item.waitReason, undefined);
+  assert.equal(item.laneReleased, true);
+});
+
+test("a busy late V2 terminal retries the retained payload once for parallel readback", async t => {
+  const fixture = v2DeliveryFixture({ losePromptResponse: true });
+  const secondStarted = Promise.withResolvers();
+  const allowCommit = Promise.withResolvers();
+  let attempts = 0;
+  let retained;
+  const provider = fixture.makeProvider({
+    beforeComplete: async outcome => {
+      attempts += 1;
+      if (attempts === 1) {
+        retained = outcome;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      assert.equal(outcome, retained);
+      secondStarted.resolve();
+      await allowCommit.promise;
+    },
+  });
+  const subject = { ...run("lost-original-terminal-write", fixture.target.threadId), ...fixture.target };
+  t.after(() => { fixture.publishTerminal(); allowCommit.resolve(); });
+  await assert.rejects(provider.launchTurn(subject, "Same input"), { deliveryOutcome: "unknown" });
+  fixture.publishTerminal();
+  const read = () => provider.findTurnByClientMessage(fixture.target, subject.clientUserMessageId);
+  await assert.rejects(read(), { code: "SQLITE_BUSY" });
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "active");
+  const parallel = Promise.all([read(), read(), read()]);
+  await secondStarted.promise;
+  assert.equal(fixture.completed.length, 0);
+  assert.equal(fixture.posts.length, 1);
+  allowCommit.resolve();
+  assert.deepEqual(await parallel, Array.from({ length: 3 }, () => ({ id: subject.turnId })));
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});
+
+test("replacing OpenCode credentials does not strand a confirmed V2 terminal", async t => {
+  const fixture = v2DeliveryFixture();
+  const original = fixture.server.connect();
+  const replacement = { ...original };
+  let owner = original, attempts = 0, rotations = 0;
+  Object.assign(fixture.server, {
+    connect: () => owner, ownsConnection: value => value === owner,
+    providers: async () => [{ id: "openai", available: true, connected: true }],
+    budgets: { withBudgets: async providers => providers },
+    changeCredential: async connection => {
+      assert.equal(connection, original);
+      owner = replacement;
+      rotations += 1;
+    },
+  });
+  const held = Promise.withResolvers(), entered = Promise.withResolvers(), retried = Promise.withResolvers();
+  const provider = fixture.makeProvider({
+    beforeComplete: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        entered.resolve();
+        await held.promise;
+        throw Object.assign(new Error("Busy before terminal write"), { code: "SQLITE_BUSY" });
+      }
+      retried.resolve();
+    },
+  });
+  t.after(() => held.resolve());
+  const subject = { ...run("rotated-terminal-write", fixture.target.threadId), ...fixture.target };
+  await provider.launchTurn(subject, "Same input");
+  fixture.publishTerminal();
+  await entered.promise;
+  await provider.credentials({ operation: "save", provider: "openai", key: "replacement-fixture" });
+  assert.equal(rotations, 1);
+  original.request = () => assert.fail("confirmed terminal must not read its retired connection");
+  held.resolve();
+  const timeout = setTimeout(() => retried.reject(new Error("terminal was not retried")), 3_000);
+  try { await retried.promise; } finally { clearTimeout(timeout); }
+  await nextEventLoopTurn();
+  assert.equal(fixture.posts.length, 1);
+  assert.equal(attempts, 2);
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
+});
+
+test("a released OpenCode slot reads external activity while its exact terminal writer finishes", {
+  timeout: 5000,
+}, async t => {
+  const fixture = v2DeliveryFixture();
+  const old = { ...run("original-completing", fixture.target.threadId), ...fixture.target };
+  const next = { ...run("successor", fixture.target.threadId), ...fixture.target };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), retried = Promise.withResolvers();
+  const enteredNext = Promise.withResolvers(), releaseNext = Promise.withResolvers();
+  let attempts = 0;
+  let previousOutcome;
+  const provider = fixture.makeProvider({
+    beforeComplete: async (outcome, owner) => {
+      if (owner === next) {
+        enteredNext.resolve();
+        await releaseNext.promise;
+      } else if (++attempts === 1) {
+        assert.equal(owner, old);
+        previousOutcome = outcome;
+        entered.resolve();
+        await release.promise;
+        throw Object.assign(new Error("Busy after admission release"), { code: "SQLITE_BUSY" });
+      } else {
+        assert.equal(owner, old);
+        assert.equal(outcome, previousOutcome);
+        retried.resolve();
+      }
+    },
+  });
+  t.after(() => { release.resolve(); releaseNext.resolve(); });
+  await provider.launchTurn(old, "Original");
+  fixture.publishTerminal();
+  await entered.promise;
+  assert.equal((await provider.readTaskActivity(fixture.target)).state, "active");
+  old.admissionSlotReleased = true;
+  await assert.rejects(provider.launchTurn(next, "Successor"), /already has a managed turn/iu);
+  assert.equal(fixture.posts.length, 1);
+
+  old.completionPrepared = true;
+  fixture.setExternalActivity(true);
+  const observed = [];
+  const activity = () => provider.readTaskActivity(fixture.target, {
+    admissionTrace: async (stage, operation, metadata) => {
+      const result = await operation();
+      observed.push({ stage, ...metadata(result) });
+      return result;
+    },
+  });
+  assert.deepEqual(await activity(), { state: "active" });
+  assert.deepEqual(observed, [{ stage: "opencode-native-activity", state: "active" }]);
+  assert.equal(fixture.posts.length, 1);
+
+  fixture.setExternalActivity(false);
+  assert.deepEqual(await activity(), { state: "inactive" });
+  await provider.launchTurn(next, "Successor");
+  await enteredNext.promise;
+  release.resolve();
+  await retried.promise;
+  await nextEventLoopTurn();
+  assert.equal(fixture.completed.length, 1);
+  assert.equal((await provider.readTaskActivity(fixture.target)).turnId, next.turnId);
+  releaseNext.resolve();
+  await nextEventLoopTurn();
+  assert.equal(fixture.completed.length, 2);
+  assert.equal(attempts, 2);
+  assert.deepEqual(fixture.posts.map(post => post.id), [old.turnId, next.turnId]);
+});

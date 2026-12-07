@@ -68,7 +68,7 @@ function fixture({ blockingCount = 0, processingId = null, stopping = false } = 
     currentTarget: () => ({ streamId: "stream-1", threadId: "thread-1" }),
     getRequest: () => request,
     setRequest: (value) => { request = value; },
-    blockingWorkCount: () => blockingCount,
+    blockingWorkCount: (options) => typeof blockingCount === "function" ? blockingCount(options) : blockingCount,
     currentChatId: () => 101,
     updateOffset: () => 20,
     processingUpdateId: () => processingId,
@@ -158,6 +158,19 @@ test("Desktop restart schedules when the last run finishes before state save ret
   assert.equal(result.waiting, false);
   assert.equal(result.message, "Agent Hub Server перезапускается");
   assert.deepEqual(state.events.find(Array.isArray), ["announce", 0]);
+  assert.equal(state.events.filter(event => event === "restart").length, 1);
+});
+
+test("the installation restart shares the Desktop wait and resumes its original once idle", async () => {
+  let active = true;
+  const state = fixture({ blockingCount: (metadata) => Number(active && metadata.restartSource === "desktop") });
+  const result = await state.service.fromDesktop({ manualCutover: false });
+  assert.equal(result.waiting, true);
+  assert.equal(state.operationStore.get(result.operationId).metadata.restartSource, "desktop");
+  assert.equal(state.events.includes("restart"), false);
+  active = false;
+  const resumed = await state.service.fromDesktop({ manualCutover: false });
+  assert.equal(resumed.operationId, result.operationId);
   assert.equal(state.events.filter(event => event === "restart").length, 1);
 });
 

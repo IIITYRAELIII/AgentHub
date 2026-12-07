@@ -8,6 +8,9 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { ManagedRunHistoryService } from "../../src/application/managed-run-history-service.mjs";
+import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { mergeActiveTaskHistory } from "../../src/application/task-history.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
@@ -395,4 +398,102 @@ test("a rolled-back history write reports failure without a commit or a success 
   writer.exec("DROP TRIGGER reject_final");
   assert.deepEqual(await service.persist(run, completion), { absorbed: false, terminalRevision: 1 });
   assert.equal(store.historyTurn(run)?.answer, completion.answer);
+});
+
+
+test("a real SQLite lock on OpenCode history pulls forward the durable projection retry", async (t) => {
+  const { store, writer, service, run, completion } = await sqliteHistoryFixture(t);
+  const identity = { provider: "opencode", threadId: run.threadId, turnId: run.turnId };
+  const nativeItemId = "msg_native_assistant";
+  const opencodeRun = { ...run, ...identity, responseItemId: nativeItemId };
+  const terminalStore = new ProviderTurnTerminalStore({ dataDir: run.projectRoot });
+  const terminalCommits = new TerminalTurnCommitService({ store: terminalStore });
+  const timers = new Map();
+  let projected = 0;
+  let telegram = 0;
+  const delivery = new TurnEndDeliveryService({
+    terminalCommits,
+    taskRuns: { forEvent: () => null },
+    persistHistory: (...args) => service.persist(...args),
+    projectTurn: async () => { projected += 1; },
+    finalizeRunDelivery: async () => { telegram += 1; },
+    rememberLastMessage() {},
+    rememberSeenTurn() {},
+    saveState: async () => {},
+    logger: { error() {} },
+    setTimer(callback, delay) {
+      const timer = { callback, delay };
+      timers.set(timer, timer);
+      return timer;
+    },
+    clearTimer: timer => timers.delete(timer),
+    projectionRetryBaseMs: 25,
+  });
+  const fire = timer => {
+    timers.delete(timer);
+    return timer.callback();
+  };
+  t.after(() => delivery.stopProjectionRecovery());
+  delivery.startProjectionRecovery();
+  fire([...timers.values()][0]);
+  await delivery.retryPendingProjections();
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [30_000]);
+
+  const listProjections = terminalCommits.pendingProjections.bind(terminalCommits);
+  const listed = Promise.withResolvers();
+  const releaseDrain = Promise.withResolvers();
+  t.after(() => releaseDrain.resolve());
+  terminalCommits.pendingProjections = async options => {
+    const rows = await listProjections(options);
+    listed.resolve();
+    await releaseDrain.promise;
+    return rows;
+  };
+  let titleAttempts = 0;
+  terminalCommits.backfillReadyAnswerTitles = async () => {
+    if (++titleAttempts <= 2) throw Object.assign(new Error("Fixture title lock"), { errcode: 5 });
+  };
+  const earlierDrain = delivery.retryPendingProjections({ recoverProjecting: true }).catch(error => error);
+  await listed.promise;
+  assert.equal(titleAttempts, 1);
+
+  const { outbox } = await terminalCommits.commit({
+    ...identity, projectRoot: run.projectRoot, status: completion.status, finalAnswer: completion.answer,
+    completedAt: "2026-08-05T12:00:00.000Z",
+  }, { run: opencodeRun });
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(delivery.deliverOutbox(outbox, { projectionOnly: true }),
+      /history projection failed: database is locked/u);
+    assert.equal(store.historyTurn(identity), null);
+  } finally {
+    writer.exec("ROLLBACK");
+  }
+
+  assert.equal((await terminalCommits.get(identity)).terminalRevision, 1);
+  assert.equal((await listProjections())[0]?.attempts, 1);
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [25]);
+  const retry = fire([...timers.values()][0]);
+  await nextTurn();
+  assert.equal(store.historyTurn(identity), null);
+  assert.equal(titleAttempts, 2, "the fast wake also leaves title recovery runnable");
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [30_000]);
+  const titleRetry = fire([...timers.values()][0]);
+  await nextTurn();
+  assert.equal(titleAttempts, 3, "a second title failure must arm its own next attempt");
+  assert.equal(store.historyTurn(identity), null);
+  releaseDrain.resolve();
+  await Promise.all([earlierDrain, retry, titleRetry]);
+
+  const page = await store.readHistoryPage([identity], { limit: 10 });
+  assert.equal(page.items.length, 1);
+  const [turn] = page.items.map(item => item.turn);
+  assert.equal(turn.id, identity.turnId);
+  assert.equal(turn.completed, true);
+  assert.deepEqual(turn.messages.filter(message => message.role === "agent")
+    .map(message => [message.itemId, message.text]), [[nativeItemId, completion.answer]]);
+  assert.equal((await terminalCommits.get(identity)).terminalRevision, 1);
+  assert.deepEqual(await terminalCommits.pendingProjections(), []);
+  assert.equal(projected, 1);
+  assert.equal(telegram, 0);
 });

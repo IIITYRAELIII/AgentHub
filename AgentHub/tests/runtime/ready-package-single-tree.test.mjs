@@ -13,7 +13,7 @@ const identity = async path => {
   return { dev, ino };
 };
 
-async function selectedPackage(root, buildNumber) {
+async function selectedPackage(root, buildNumber, nativeManager) {
   const releaseId = `single-tree-${buildNumber}`;
   const packageRoot = path.join(root, releaseId);
   const runtime = path.join(packageRoot, "runtime");
@@ -25,9 +25,11 @@ async function selectedPackage(root, buildNumber) {
     "AgentHub.RuntimeHost.source.sha256": `${sha("fixture sources")}\n`,
     "codex-stop-hook-launcher.mjs": "export {};\n",
     "package.json": '{"name":"agent-hub","version":"2.2.0"}',
+    ...(nativeManager && { "src/runtime/runtime-manager.mjs": nativeManager }),
   };
   const files = [];
   for (const [file, text] of Object.entries(payload)) {
+    await mkdir(path.dirname(path.join(runtime, file)), { recursive: true });
     await writeFile(path.join(runtime, file), text);
     files.push({ path: file, bytes: Buffer.byteLength(text), sha256: sha(text) });
   }
@@ -92,7 +94,17 @@ test("ready package publishes one physical tree, reuses it on retry and rolls ba
   await assert.rejects(lstat(first.runtime), { code: "ENOENT" });
   await assertSharedData();
 
-  const second = await selectedPackage(fixture, 2002);
+  const marker = path.join(fixture, "next-owner");
+  const manager = new URL("../../src/runtime/runtime-manager.mjs", import.meta.url).href;
+  const second = await selectedPackage(fixture, 2002, `
+    import { writeFile } from "node:fs/promises";
+    import { installPreparedRuntime as install } from ${JSON.stringify(manager)};
+    export { activateRuntime, runtimeStatus } from ${JSON.stringify(manager)};
+    export async function installPreparedRuntime(options) {
+      await writeFile(${JSON.stringify(marker)}, options.releaseId);
+      return install(options);
+    }
+  `);
   let checks = 0;
   await assert.rejects(install(second, () => {
     if (++checks === 2) throw new Error("fixture interruption after move");
@@ -106,6 +118,7 @@ test("ready package publishes one physical tree, reuses it on retry and rolls ba
   await install(second);
   await assertSharedData();
   assert.equal((await pointer()).current, second.releaseId);
+  assert.equal(await readFile(marker, "utf8"), second.releaseId);
   assert.deepEqual(await identity(body(second)), second.original);
 
   await installReadyPackage({ packageRoot: second.packageRoot, runtimeRoot, command: "rollback" }, {

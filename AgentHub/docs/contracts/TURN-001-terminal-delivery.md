@@ -20,6 +20,12 @@ remains authoritative for its final status/content and is also valid lifecycle
 evidence; Claude uses the minimal record because it has no Codex delivery
 terminal.
 
+OpenCode 2.4.5 uses native session history for managed terminal evidence.
+The exact original input and its first subsequent idle marker delimit the turn.
+A native clarification applies only at a model-step boundary within that turn.
+It must not start another execution. Pending inbox acceptance alone does not
+prove steer delivery. See ADR-HUB-676.
+
 ## Invariants
 
 - Windows rollout-holder discovery treats Restart Manager `ERROR_MORE_DATA`

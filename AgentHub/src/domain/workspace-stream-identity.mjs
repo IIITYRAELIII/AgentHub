@@ -1,7 +1,8 @@
 export const EXPERIMENTS_SYSTEM_KEY = "experiments";
 export const OTHER_WORKSPACE_NAME = "Other";
 
-const PROVIDERS = new Set(["codex", "claude"]);
+export const AGENT_PROVIDER_IDS = Object.freeze(["codex", "claude", "opencode"]);
+const PROVIDERS = new Set(AGENT_PROVIDER_IDS);
 
 function normalizedRequiredText(value, { name, maxChars }) {
   const text = String(value ?? "").trim();
