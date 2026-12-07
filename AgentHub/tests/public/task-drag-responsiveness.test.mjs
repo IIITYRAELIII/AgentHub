@@ -102,6 +102,79 @@ for (const accepted of [true, false]) {
   });
 }
 
+test("Dashboard move traces survive a collector outage and distinguish the session retry", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.view", "workspaces"));
+    const initial = { ...snapshot(), boardTasks: [movedTask] };
+    await openFixture(page, { surface: "web", fixtureSnapshot: initial });
+    const attempts = [];
+    await page.route(/\/api\/control(?:\?|$)/u, async route => {
+      const request = route.request();
+      const payload = request.postDataJSON();
+      if (payload?.action !== "board-task-move") return route.fallback();
+      attempts.push({ commandId: payload.commandId, traceId: payload.params.clientTraceId,
+        wire: payload.clientHttpRequestId, query: new URL(request.url()).searchParams.get("controlTrace") });
+      if (attempts.length === 1) return route.fulfill({ status: 401, json: { ok: false } });
+      await route.fulfill({ json: { ok: true, result: { view: "task-board", workspaces: initial.workspaces,
+        boardLayout: initial.boardLayout, boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }],
+      } } });
+    });
+    const restored = [];
+    await page.route("**/api/command-trace/client-events", async route => {
+      restored.push(...route.request().postDataJSON().events);
+      await route.fulfill({ json: { ok: true } });
+    });
+    await page.evaluate(async () => {
+      const trace = window.AgentHubCommandTrace;
+      trace.bindReporter(async () => {});
+      document.querySelector('[data-view-button="dashboard"]').click();
+      for (let n = 0; n < 20 && trace.diagnostics().pending; n++) await trace.flush();
+      window.refreshCount = 0;
+      window.AgentHubBrowserDevice = { ...window.AgentHubBrowserDevice,
+        async ensureSession(force) { if (force) window.refreshCount++; } };
+      trace.bindReporter(async () => { throw new Error("Fixture collector unavailable"); });
+    });
+    await dropTask(page, '[data-board-destination="notes"]');
+    await page.locator('[data-board-destination="notes"] [data-board-task-id="board-drag"]:not([aria-busy])').waitFor();
+    assert.equal(attempts.length, 2);
+    assert.equal(await page.evaluate(() => window.refreshCount), 1);
+    const [first, retry] = attempts;
+    assert.equal(first.commandId, retry.commandId);
+    assert.equal(first.traceId, retry.traceId);
+    assert.notEqual(first.wire, retry.wire);
+    for (const attempt of attempts) assert.equal(attempt.query, attempt.wire);
+
+    await page.waitForFunction(id => {
+      void window.AgentHubCommandTrace.flush();
+      const saved = JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]");
+      return saved.some(event => event.commandId === id && event.outcome === "succeeded"
+        && event.metadata?.action === "board-move-settled-paint");
+    }, first.traceId);
+    await page.reload({ waitUntil: "load" });
+    restored.push(...await page.evaluate(async () => {
+      const events = [];
+      const trace = window.AgentHubCommandTrace;
+      trace.bindReporter(async batch => events.push(...batch.events));
+      for (let n = 0; n < 20 && trace.diagnostics().pending; n++) await trace.flush();
+      return events;
+    }));
+    const events = restored.filter(event => event.commandId === first.traceId && event.outcome === "succeeded");
+    for (const action of ["board-move-drop", "client-ack", "apply-snapshot", "intent-handler",
+      "board-move-pending-dom", "board-move-settled-paint"]) {
+      assert.ok(events.some(event => (event.metadata?.action ?? event.stage) === action), action);
+    }
+    for (const [index, attempt] of attempts.entries()) {
+      for (const action of ["http-board-move-headers", "http-board-move-body", "http-board-move-json-parse"]) {
+        assert.ok(events.some(event => event.metadata?.action === action && event.metadata?.httpRequestId === attempt.wire
+          && event.metadata?.statusCode === (index === 0 ? 401 : 200)), `${action} for attempt ${index + 1}`);
+      }
+    }
+    assert.equal(attempts.length, 2, "reloading telemetry does not replay the move");
+  } finally { await browser.close(); }
+});
+
 test("Dashboard status drop keeps the current lane visibly pending until confirmed", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   try {

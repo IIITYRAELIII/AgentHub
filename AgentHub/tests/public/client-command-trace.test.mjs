@@ -391,20 +391,33 @@ test("board move diagnostics survive a collector outage and reload under one com
   trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
   const id = "board-move-original";
   trace.record("ui-interaction", "board-move-drop", 1, id);
+  for (let n = 0; n < 36; n++) trace.record("ui-control", "http-board-move-headers", 2, id);
   trace.record("ui-control", "http-control-resource", 90, id,
     { trigger: "board-task-move", httpRequestId: "wire-retry", fetchCount: 1, fetchInvokedAtMs: wallNow() });
+  const metadata = { trigger: "board-task-move" };
+  trace.ack(id, { submittedAtMs: wallNow(), submittedMonotonicMs: 1 }, "succeeded", metadata);
+  trace.record("ui-snapshot", "apply-snapshot", 2, id, metadata);
+  trace.record("ui-interaction", "intent-handler", 3, id, metadata);
   trace.record("ui-render", "board-move-settled-paint", 120, id);
+  trace.record("ui-render", "board-move-pending-dom", 4, "later-move");
   assert.deepEqual(JSON.parse(storage.get("agent-hub-upload-trace-v1")), []);
   await trace.flush();
+  trace.record("ui-render", "board-move-settled-paint", 5, "later-move");
   const reopened = fixture(storage);
   const spans = [];
   reopened.trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
   await reopened.trace.flush();
-  assert.deepEqual(spans.map(span => [span.commandId, span.metadata.action, span.monotonicDurationMs]), [
-    [id, "board-move-drop", 1], [id, "http-control-resource", 90], [id, "board-move-settled-paint", 120],
+  await reopened.trace.flush();
+  assert.equal(spans.filter(span => span.commandId === id && span.metadata.action === "http-board-move-headers").length, 36);
+  assert.deepEqual(spans.filter(span => span.metadata.action !== "http-board-move-headers").map(
+    span => [span.commandId, span.metadata.action ?? span.stage, span.monotonicDurationMs]), [
+    [id, "board-move-drop", 1], [id, "http-control-resource", 90], [id, "client-ack", 9],
+    [id, "apply-snapshot", 2], [id, "intent-handler", 3], [id, "board-move-settled-paint", 120],
+    ["later-move", "board-move-pending-dom", 4], ["later-move", "board-move-settled-paint", 5],
   ]);
-  assert.equal(spans[1].metadata.httpRequestId, "wire-retry");
-  assert.equal(spans[1].metadata.fetchCount, 1);
+  const resource = spans.find(span => span.metadata.action === "http-control-resource");
+  assert.equal(resource.metadata.httpRequestId, "wire-retry");
+  assert.equal(resource.metadata.fetchCount, 1);
   assert.equal(reopened.trace.diagnostics().retainedUpload, 0);
 });
 

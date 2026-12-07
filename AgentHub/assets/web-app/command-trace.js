@@ -27,6 +27,7 @@
   let reporter = null;
   let timer = null;
   let flushing = false;
+  let collectorUnavailable = false;
   let droppedCount = 0;
   let reportedCount = 0;
   let failedBatches = 0;
@@ -107,7 +108,7 @@
     let cacheChanged = false;
     for (let index = pending.length - 1; index >= 0; index -= 1) {
       const event = pending[index];
-      if (event.stage === "client-ack") continue;
+      if (event.stage === "client-ack" && !boardMoveDiagnostic(event)) continue;
       const eventCutoff = event.stage === "ui-render-sample" ? current - RENDER_SAMPLE_TTL_MS : cutoff;
       if (Number.isSafeInteger(event.observedAtMs) && event.observedAtMs >= eventCutoff
         && event.observedAtMs <= current + 60_000) continue;
@@ -146,11 +147,13 @@
     const events = pending.splice(0, BATCH_SIZE);
     try {
       await reporter({ events });
+      collectorUnavailable = false;
       reportedCount += events.length;
       retryDelayMs = 1_000;
       for (const event of events) retainedUploadEvents.delete(event.traceEventId);
       persistUploadEvents();
     } catch {
+      collectorUnavailable = true;
       failedBatches += 1;
       retryDelayMs = Math.min(60_000, retryDelayMs * 2);
       const retryable = events.filter(event => retainDiagnostic(event)
@@ -158,7 +161,7 @@
       let cacheChanged = false;
       // Persist additional operation evidence only after a failed transmission.
       // The successful rendering and reporting path uses the original batch.
-      for (const event of retryable) {
+      for (const event of [...retryable, ...pending.filter(boardMoveDiagnostic)]) {
         if (event.traceEventId || (!citedHistoryDiagnostic(event) && !boardMoveDiagnostic(event))) continue;
         event.traceEventId = newId();
         retainedUploadEvents.set(event.traceEventId, event);
@@ -180,13 +183,14 @@
 
   function enqueue(event) {
     pruneExpiredPending();
+    const shouldRetain = retainDiagnostic(event) || (collectorUnavailable && boardMoveDiagnostic(event));
     if (pending.length >= MAX_PENDING) {
-      if (!retainDiagnostic(event)) { droppedCount += 1; return; }
+      if (!shouldRetain) { droppedCount += 1; return; }
       const evicted = pending.shift();
       retainedUploadEvents.delete(evicted.traceEventId);
       droppedCount += 1;
     }
-    if (retainDiagnostic(event)) {
+    if (shouldRetain) {
       event.traceEventId = newId();
       retainedUploadEvents.set(event.traceEventId, event);
       if (retainedUploadEvents.size > MAX_PENDING) retainedUploadEvents.delete(retainedUploadEvents.keys().next().value);
@@ -281,14 +285,14 @@
     };
   }
 
-  function measure(stage, action, operation, commandId = activeId || newId(), describeResult) {
+  function measure(stage, action, operation, commandId = activeId || newId(), describeResult, metadata) {
     if (renderSampleStarted !== undefined) {
       if (action === "apply-snapshot") renderWork.snapshotApplyCount += 1;
       if (action === "message-projection") renderWork.messageProjectionCount += 1;
     }
     const previous = activeId;
     activeId = commandId;
-    const finish = begin(stage, action, commandId);
+    const finish = begin(stage, action, commandId, now(), metadata);
     const succeeded = (value) => {
       // Classification is diagnostic only; it cannot replace the result or
       // turn a successful application operation into an exception.
@@ -501,9 +505,10 @@
       if (object?.history && typeof object.history === "object") objectIds.set(object.history, commandId);
       return object;
     },
-    ack(commandId, timing, outcome) {
-      enqueue({ commandId, stage: "client-ack", outcome, surface: surface(), timing: {
-        ...timing, clientAckAtMs: Date.now(), clientAckMonotonicMs: now(),
+    ack(commandId, timing, outcome, metadata) {
+      const observedAtMs = Date.now();
+      enqueue({ commandId, stage: "client-ack", outcome, surface: surface(), observedAtMs, metadata, timing: {
+        ...timing, clientAckAtMs: observedAtMs, clientAckMonotonicMs: now(),
       } });
     },
     bindReporter(value) { reporter = value; schedule(); },
