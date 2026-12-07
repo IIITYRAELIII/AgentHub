@@ -1048,16 +1048,6 @@
         <p data-task-checklist-parent-item></p>
         <div data-task-checklist-parent-card></div>
       </section>
-      <section class="task-card-release-details" aria-label="Исполнение и изменения">
-        <div class="task-card-detail-row">
-          <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
-          <div class="task-card-diff" data-task-card-diff hidden></div>
-        </div>
-        <div class="task-card-work-log" data-task-card-work-log>
-          <span>Лог работы</span>
-          <div class="task-card-work-log-entries" data-task-card-work-log-entries></div>
-        </div>
-      </section>
       <section class="board-task-card-attachments" aria-label="Вложения задачи">
         <div class="task-card-attachment-toolbar">
           <span>Вложения</span>
@@ -1079,6 +1069,17 @@
           aria-expanded="false" aria-controls="task-card-original-text">Показать исходный текст</button>
         <p id="task-card-original-text" data-task-card-original-text hidden></p>
       </div>
+      <div class="task-primary-actions" data-task-card-primary-actions></div>
+      <section class="task-card-release-details" aria-label="Исполнение и изменения">
+        <div class="task-card-detail-row">
+          <button type="button" class="board-task-quiet" data-task-card-diff-open>Git Diff</button>
+          <div class="task-card-diff" data-task-card-diff hidden></div>
+        </div>
+        <div class="task-card-work-log" data-task-card-work-log>
+          <span>Лог работы</span>
+          <div class="task-card-work-log-entries" data-task-card-work-log-entries></div>
+        </div>
+      </section>
     </section>
     <footer class="board-task-actions" data-task-card-actions></footer>
   </dialog>

@@ -355,29 +355,35 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("архив и удаление отделены от основных действий карточки", async () => {
+test("Git Diff и лог работы расположены над действиями с карточкой", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
-    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-    await openFixture(page);
-    await page.evaluate(() => {
-      window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
-        text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "new" }],
-        workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
-      document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
-    });
-    const layout = await page.evaluate(() => {
-      const footer = document.querySelector("[data-task-card-actions]");
-      const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
-      return { primary: rect(footer.querySelector(".task-primary-actions")),
-        lifecycle: rect(footer.querySelector(".task-lifecycle-actions")),
-        buttons: [...footer.querySelectorAll(".task-lifecycle-button")].map(n => ({ text: n.textContent, ...rect(n) })) };
-    });
-    assert.ok(layout.lifecycle.top > layout.primary.bottom);
-    assert.deepEqual(layout.buttons.map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
-    assert.ok(layout.buttons.every(n => n.height >= 44));
-    assert.ok(layout.buttons[1].top >= layout.buttons[0].bottom + 12);
+    for (const viewport of [{ width: 1600, height: 1000 }, { width: 390, height: 600 }]) {
+      const page = await browser.newPage({ viewport });
+      await openFixture(page);
+      await page.evaluate(() => {
+        window.AgentHubTaskBoard.setSnapshot({ tasks: [{ id: "lifecycle", title: "Lifecycle Task",
+          text: "Lifecycle Task", bucket: "workspace", workspaceId: "w", status: "new" }],
+          workspaces: [{ id: "w", name: "Workspace", streams: [] }] });
+        document.dispatchEvent(new CustomEvent("agenthub:task-reference-open", { detail: { taskId: "lifecycle" } }));
+      });
+      const layout = await page.locator("[data-task-card-modal]").evaluate(card => {
+        const rect = n => { const r = n.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height }; };
+        const details = card.querySelector(".task-card-release-details");
+        return { primary: rect(card.querySelector(".task-primary-actions")), details: rect(details),
+          diff: rect(details.querySelector("[data-task-card-diff-open]")),
+          log: rect(details.querySelector("[data-task-card-work-log]")),
+          lifecycle: rect(card.querySelector(".task-lifecycle-actions")),
+          buttons: [...card.querySelectorAll(".task-lifecycle-button")].map(n => ({ text: n.textContent, ...rect(n) })) };
+      });
+      assert.ok(layout.primary.bottom <= layout.details.top && layout.details.bottom < layout.lifecycle.top);
+      assert.ok(layout.diff.bottom < layout.log.top);
+      assert.deepEqual(layout.buttons.map(n => n.text), ["Закрыть в архив", "Удалить задачу"]);
+      assert.ok(layout.buttons.every(n => n.height >= 44));
+      assert.ok(layout.buttons[1].top >= layout.buttons[0].bottom + 12);
+      await page.close();
+    }
   } finally {
     await browser.close();
   }

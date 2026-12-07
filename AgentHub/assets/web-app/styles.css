@@ -4926,16 +4926,14 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   margin-top: 0;
 }
 
-/* Действия футера одного размера; удаление отделено и уходит к правому краю,
-   а при переносе строки остаётся справа, а не повисает под кнопками. */
-.task-card-modal > footer .board-task-quiet,
-.task-card-modal > footer .board-task-remove {
+.task-primary-actions .board-task-quiet,
+.task-primary-actions .board-task-remove {
   border-radius: var(--radius-md);
   font-size: 0.76rem;
   padding: 0.48rem 0.6rem;
 }
 
-.task-card-modal > footer .board-task-remove {
+.task-primary-actions .board-task-remove {
   margin-inline-start: auto;
 }
 
@@ -4943,7 +4941,7 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   min-height: 2.15rem;
 }
 
-.task-card-modal > footer .board-task-destination {
+.task-primary-actions .board-task-destination {
   flex: 0 1 11rem;
 }
 
