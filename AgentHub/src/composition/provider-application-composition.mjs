@@ -728,6 +728,7 @@ export async function createProviderApplicationComposition({
   return {
     openCodeServer,
     openCodeCredentials: openCodeProvider?.credentials,
+    currentOpenCodeLimit: openCodeProvider?.currentOpenCodeLimit,
     runtimeTimers,
     commandTraceService,
     usageSyncAuto,

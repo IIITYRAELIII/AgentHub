@@ -15400,20 +15400,23 @@ function renderCurrentLimit({ provider, label, remaining, point, status = "" }) 
 }
 
 function openCodeCurrentLimit() {
-  if (!openCodeAccount || openCodeAccount.hidden) return [];
-  const account = openCodeProviders?.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider));
-  if (!account) return [];
-  const cycle = account.budgetCycle;
-  const percent = cycle?.balance?.remainingPercent;
+  const hasLocalAccounts = openCodeAccount && !openCodeAccount.hidden && Array.isArray(openCodeProviders);
+  const account = hasLocalAccounts
+    ? openCodeProviders.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider)) : null;
+  const summary = hasLocalAccounts ? null : limitsState.payload?.openCodeLimit;
+  if (!account && !summary) return [];
+  const cycle = account?.budgetCycle;
+  const percent = account ? cycle?.balance?.remainingPercent : summary.remainingPercent;
   const remaining = Number.isFinite(percent) ? Math.max(0, percent) : null;
   let status = "";
   if (remaining === null) {
-    if (account.monthlyBudgetUnavailable) status = "Ориентир недоступен";
-    else if (!account.monthlyBudget) status = "Ориентир не задан";
+    if (account ? account.monthlyBudgetUnavailable : summary.status === "budget-unavailable") status = "Ориентир недоступен";
+    else if (account ? !account.monthlyBudget : summary.status === "budget-not-set") status = "Ориентир не задан";
     else status = "Расход неизвестен";
   }
   return [renderCurrentLimit({
-    provider: "opencode", label: "OpenCode → OpenAI", remaining, point: { resetsAt: cycle?.to }, status,
+    provider: "opencode", label: "OpenCode → OpenAI", remaining,
+    point: { resetsAt: account ? cycle?.to : summary.resetsAt }, status,
   })];
 }
 

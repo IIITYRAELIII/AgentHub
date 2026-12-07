@@ -62,6 +62,7 @@ export function createDesktopShellComposition({
     taskRunIsActive,
     backgroundJobs,
     rateLimitTelemetry,
+    currentOpenCodeLimit,
     rateLimitHistoryStore,
     providerTurnTelemetryStore,
     workLogUsageStore,
@@ -721,7 +722,15 @@ export function createDesktopShellComposition({
       },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
-      rateLimitHistory: desktopReadSystem.desktopRateLimitHistory,
+      rateLimitHistory: async (params) => {
+        const history = desktopReadSystem.desktopRateLimitHistory(params);
+        if (params?.includeOpenCodeLimit !== true || !currentOpenCodeLimit) return history;
+        const [result, openCodeLimit] = await Promise.all([
+          history,
+          currentOpenCodeLimit().catch(() => null),
+        ]);
+        return { ...result, openCodeLimit };
+      },
       usageHistory: desktopReadSystem.desktopUsageHistory,
       search: desktopReadSystem.desktopSearch,
       workspaceMessageSearch: desktopReadSystem.desktopWorkspaceMessageSearch,

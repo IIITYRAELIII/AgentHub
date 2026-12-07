@@ -246,23 +246,39 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
   }
 
+  async function accountBudgetCycle(monthlyBudget, generation) {
+    if (!monthlyBudget) return null;
+    const cycle = openCodeBillingCycle(server.spend.now(), monthlyBudget.resetDay);
+    const usage = generation ? await server.spend.usage(generation, cycle).catch(() => null) : null;
+    return { ...cycle, usage, balance: openCodeBudgetBalance(monthlyBudget.cents, usage?.usd) };
+  }
+
+  async function currentOpenCodeLimit() {
+    const account = await server.readOpenAIBudgetIdentity();
+    if (!account) return null;
+    const [budget] = await server.budgets.withBudgets([{ id: "openai", saved: true }]);
+    const cycle = await accountBudgetCycle(budget.monthlyBudget, account.generation);
+    const current = await server.readOpenAIBudgetIdentity();
+    if (!current || current.generation !== account.generation) return null;
+    const remainingPercent = cycle?.balance?.remainingPercent ?? null;
+    const status = budget.monthlyBudgetUnavailable ? "budget-unavailable"
+      : !budget.monthlyBudget ? "budget-not-set" : remainingPercent === null ? "spend-unknown" : "";
+    return { remainingPercent, resetsAt: cycle?.to ?? null, status };
+  }
+
   async function accountDetails(connection, providers) {
     const configured = await server.budgets.withBudgets(providers);
     const generation = connection.credentialGenerations?.get("openai");
     const account = configured.find(provider => provider.id === "openai" && provider.saved);
-    const { monthlyBudget } = account ?? {};
-    const cycle = monthlyBudget && openCodeBillingCycle(server.spend.now(), monthlyBudget.resetDay);
     const estimate = generation && await server.spend.estimate(generation).catch(() => {
       warn("OpenCode observed spend could not be read");
       return null;
     });
-    const cycleUsage = generation && cycle ? await server.spend.usage(generation, cycle).catch(() => null) : null;
+    const budgetCycle = await accountBudgetCycle(account?.monthlyBudget, generation);
     if (!server.ownsConnection(connection)) throw new Error("Подключение OpenCode изменилось. Повторите операцию.");
     return configured.map(provider => {
       return { ...provider, monthlySpend: provider.id === "openai" ? estimate ?? null : null,
-        ...(provider === account && cycle ? { budgetCycle: {
-          ...cycle, usage: cycleUsage, balance: openCodeBudgetBalance(monthlyBudget.cents, cycleUsage?.usd),
-        } } : {}),
+        ...(provider === account && budgetCycle ? { budgetCycle } : {}),
       };
     });
   }
@@ -959,7 +975,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
-    createTask, launchTurn, cancelRun,
+    createTask, launchTurn, cancelRun, currentOpenCodeLimit,
     async credentials({ operation = "list", provider, key, amount, resetDay, range, fromDay, throughDay, workspaceId, streamId } = {}) {
       const connection = await server.connect();
       if (operation === "usage") {

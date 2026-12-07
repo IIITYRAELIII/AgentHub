@@ -6264,6 +6264,7 @@ async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportEr
       requestedRange,
       {
       maxPointsPerSeries: 600,
+        includeOpenCodeLimit: true,
       },
     ));
   } catch (error) {

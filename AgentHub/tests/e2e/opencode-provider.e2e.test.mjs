@@ -1135,6 +1135,37 @@ async function openCodeBrowserFixture(executable, v2, t) {
       assertRules(openAIWire.get(1), originalRule, "desktop first prompt");
       assert.equal(requests, 2);
       assert.ok(turn.turnId);
+      const { providers } = await control("opencode-credentials", {
+        operation: "set-budget", provider: "openai", amount: "200", resetDay: 18,
+      });
+      const cycle = providers.find(account => account.id === "openai").budgetCycle;
+      assert.equal(cycle.balance, null);
+      const limitsRequest = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rate-limit-history", params: { range: "24h", includeOpenCodeLimit: true } }),
+      };
+      assert.equal((await fetch(new URL("/api/control", webOrigin), limitsRequest)).status, 401);
+      const pairing = await control("create-device-pairing");
+      const trusted = await browser.newPage({ viewport: { width: 360, height: 760 } });
+      try {
+        await trusted.goto(webOrigin);
+        const signedIn = trusted.waitForResponse(response => new URL(response.url()).pathname === "/api/device/session");
+        await trusted.locator("[data-browser-auth-code]").fill(pairing.code);
+        assert.equal((await signedIn).status(), 200);
+        const url = new URL("/api/control", webOrigin).href;
+        const limit = await trusted.request.post(url, { data: JSON.parse(limitsRequest.body) });
+        assert.equal(limit.status(), 200);
+        assert.deepEqual((await limit.json()).result?.openCodeLimit,
+          { remainingPercent: null, resetsAt: cycle.to, status: "spend-unknown" });
+        const credentials = await trusted.request.post(url, {
+          data: { action: "opencode-credentials", params: { operation: "list" } },
+        });
+        assert.equal(credentials.ok(), false);
+      } finally {
+        await trusted.context().close();
+      }
+      t.diagnostic("Trusted-device rate-limit history omits account details and provider access credentials.");
       const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
       try {
         assert.equal((await control("send-message", { ...ref, clientUserMessageId: queuePredecessor,

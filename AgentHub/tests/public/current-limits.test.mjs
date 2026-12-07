@@ -98,7 +98,7 @@ function codexLimits() {
   };
 }
 
-async function openLimitsFixture(page, { initialView, ...options }) {
+async function openLimitsFixture(page, { initialView, localWeb = true, ...options }) {
   const fixtureSnapshot = snapshot();
   fixtureSnapshot.settings.openCodeEnabled = true;
   page.setDefaultTimeout(5000);
@@ -107,14 +107,19 @@ async function openLimitsFixture(page, { initialView, ...options }) {
   const beforeNavigation = () => page.route("**/api/control", async route => {
     const { action, params } = route.request().postDataJSON();
     let result;
-    if (action === "rate-limit-history") result = { ...codexLimits(), range: params.range };
+    if (action === "rate-limit-history") result = {
+      ...codexLimits(), range: params.range,
+      ...(!localWeb && params.includeOpenCodeLimit === true && {
+        openCodeLimit: { remainingPercent: 75, resetsAt, status: "" },
+      }),
+    };
     else if (action === "opencode-credentials" && params.operation === "list") {
       result = { providers: [openCodeAccount(50)] };
     } else if (action === "opencode-credentials" && params.operation === "usage") result = { usage };
     else return route.fallback();
     await route.fulfill({ json: { ok: true, result } });
   });
-  return openFixture(page, { ...options, localWeb: true, fixtureSnapshot, beforeNavigation });
+  return openFixture(page, { ...options, localWeb, fixtureSnapshot, beforeNavigation });
 }
 
 async function assertCompactLabel(limit) {
@@ -228,4 +233,33 @@ test("settings do not request the private OpenCode account without an authorized
   await page.getByText("Подключение OpenCode не обновилось", { exact: true }).first().waitFor({ state: "attached" });
   assert.equal(accountRequests, 0);
   assert.equal(await page.locator('[data-current-limits="settings"] [data-current-limit-provider="opencode"]').count(), 0);
+});
+
+test("remote settings show the OpenCode limit without requesting credentials or local file access", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 360, height: 760 } });
+  const privateRequests = [];
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname === "/api/local-session" || (pathname === "/api/control" && request.method() === "POST"
+      && request.postDataJSON()?.action === "opencode-credentials")) privateRequests.push(pathname);
+  });
+  const diagnostics = await openLimitsFixture(page, { surface: "mobile", localWeb: false });
+  const limits = page.locator('[data-current-limits="settings"]');
+  const settings = page.locator('[data-panel-open="settings"]:visible').first();
+  if (await settings.isVisible()) await settings.click();
+  else {
+    await page.locator('[data-mobile-dialogs-tab="more"]').click();
+    await page.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Настройки AgentHub", exact: true }).click();
+  }
+  const opencode = limits.locator('[data-current-limit-provider="opencode"]');
+  await opencode.waitFor();
+  await assertCompactLabel(opencode);
+  assert.equal(await opencode.locator(".current-limit-ring").innerText(), "75%");
+  assert.equal(await limits.locator('[data-current-limit-provider="codex"]').count(), 1);
+  assert.deepEqual(privateRequests, []);
+  assert.deepEqual(diagnostics, []);
+  const screenshots = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
+  if (screenshots) await limits.screenshot({ path: path.join(screenshots, "settings-opencode-remote-360.png") });
 });

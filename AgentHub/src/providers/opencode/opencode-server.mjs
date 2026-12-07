@@ -26,6 +26,10 @@ const CONTROL_TIMEOUT_MS = 15_000;
 const OPENAI_ENDPOINT = "https://api.openai.com/v1";
 const V2_HUB_PLUGIN = new URL("./opencode-v2-hub-tool/", import.meta.url);
 
+function credentialGeneration(id, ciphertext) {
+  return createHash("sha256").update(id).update("\0").update(ciphertext).digest("hex");
+}
+
 async function assertV2HubPlugin(request, directory, signal) {
   const expected = fileURLToPath(V2_HUB_PLUGIN);
   const budget = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
@@ -260,6 +264,18 @@ export class OpenCodeServer {
       && this.#connection === connection && !connection.lifetime.aborted;
   }
 
+  async readOpenAIBudgetIdentity() {
+    const records = await this.vault.read();
+    if (Object.hasOwn(records, "openai")) {
+      return records.openai ? { generation: credentialGeneration("openai", records.openai) } : null;
+    }
+    // A pre-vault connection can have a budget but its spend has no proven
+    // credential generation.
+    if (this.#connection?.configured.has("openai") || this.credential()?.trim()) return { generation: null };
+    const native = await this.#readNativeAuth();
+    return native?.openai?.type === "api" && native.openai.key ? { generation: null } : null;
+  }
+
   #connect() {
     return this.#connection ?? (this.#starting ??= this.#start().finally(() => { this.#starting = null; }));
   }
@@ -387,7 +403,7 @@ export class OpenCodeServer {
       // The vault ciphertext is stable across server restarts and changes when
       // the connection is replaced. Never use or persist a hash of the raw key.
       const credentialGenerations = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
-        .map(([id, encrypted]) => [id, createHash("sha256").update(id).update("\0").update(encrypted).digest("hex")]));
+        .map(([id, encrypted]) => [id, credentialGeneration(id, encrypted)]));
       this.#connection = {
         request, v2, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
         ...(v2 ? { assertHubPlugin: directory => assertV2HubPlugin(request, directory, lifetime.signal) } : {}),
@@ -400,11 +416,14 @@ export class OpenCodeServer {
     }
   }
 
+  async #readNativeAuth() {
+    try { return JSON.parse(await readFile(this.nativeAuthFile, "utf8")); }
+    catch (error) { if (error.code !== "ENOENT") throw new Error("Не удалось прочитать профиль OpenCode"); }
+  }
+
   async #keepLegacyOpenAI(records) {
     // Only the old, explicitly configured OpenAI pilot can predate the vault.
-    let native;
-    try { native = JSON.parse(await readFile(this.nativeAuthFile, "utf8")); }
-    catch (error) { if (error.code !== "ENOENT") throw new Error("Не удалось прочитать профиль OpenCode"); }
+    const native = await this.#readNativeAuth();
     const retained = !Object.hasOwn(records, "openai") && native?.openai?.type === "api" ? native.openai : null;
     if (native) {
       if (retained) await atomicAccountFile(this.nativeAuthFile, JSON.stringify({ openai: retained }));
