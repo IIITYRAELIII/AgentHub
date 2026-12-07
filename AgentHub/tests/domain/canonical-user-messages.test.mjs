@@ -339,6 +339,20 @@ test("one source occurrence cannot reconcile two conflicting exact client identi
   assert.deepEqual(mergeCanonicalUserMessages([first], [conflicting]), [first, conflicting]);
 });
 
+test("exact bound rollout evidence retires a stale unkeyed alias beside the accepted command", () => {
+  const sourceOccurrenceId = `codex-rollout:${"a".repeat(64)}`;
+  const provisional = { role: "user", itemId: "provider-echo", text: "Clarification", sourceOccurrenceId };
+  const accepted = { role: "user", itemId: "command", clientUserMessageId: "command", text: "Accepted body" };
+  const bound = { ...provisional, itemId: "command", clientUserMessageId: "command" };
+  const unrelated = { ...provisional, itemId: "another-echo", sourceOccurrenceId: `codex-rollout:${"b".repeat(64)}` };
+
+  const result = mergeCanonicalUserMessages([provisional, unrelated, accepted], [bound, provisional]);
+  assert.deepEqual(result, [unrelated, { ...accepted, sourceOccurrenceId }]);
+  assert.deepEqual(mergeCanonicalUserMessages([accepted], [bound, provisional]), [{ ...accepted, sourceOccurrenceId }]);
+  const conflicting = { ...accepted, sourceOccurrenceId: unrelated.sourceOccurrenceId };
+  assert.deepEqual(mergeCanonicalUserMessages([provisional, conflicting], [bound]), [provisional, conflicting]);
+});
+
 test("untrusted occurrence-shaped values do not collapse external messages", () => {
   const invalid = {
     role: "user",
