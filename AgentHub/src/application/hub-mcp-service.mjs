@@ -698,7 +698,7 @@ export class HubMcpService {
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
       ...(this.browserSessions ? [
         tool("hub_browser_session", "Connect this Codex Stream to the official Playwright client shared by the browser profile. On reconnect, choose the existing Agent Hub group in Allow. Disconnect closes only tabs this Stream opened. For Windows Chrome token setup, follow Browser in Hub in the Guide.", {
-          action: { type: "string", enum: ["connect", "status", "tools", "disconnect", "open_token_page", "save_copied_token", "revoke_token"] },
+          action: { type: "string", enum: ["connect", "status", "tools", "disconnect", "open_token_page", "save_copied_token", "revoke_token", "connect_profile", "disconnect_profile"] },
           browser: { type: "string", enum: ["auto", "chrome", "msedge", "separate"],
             description: "For connect. Auto prefers the supported Windows default browser, then an open supported browser, then separate Edge. Choose chrome or msedge explicitly to prefer that browser, or separate to use a standalone session. If extension_required, ask the user to install from the returned store URL. On Windows Chrome, follow the Guide's token setup after they confirm installation." },
           profile_directory: { type: "string", description: "Optional for open_token_page. Exact Chrome profile directory name, such as Profile 1, provided by the user. Defaults to the saved profile or Default." },
@@ -707,6 +707,7 @@ export class HubMcpService {
         tool("hub_browser_call", "Call an official Playwright MCP browser tool on this Stream's ready session. Use hub_browser_session with action tools to read its input schema. List group tabs before selecting an index or closing a tab. A Stream can close only tabs it opened.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },
           arguments: { type: "object", description: "Arguments accepted by that Playwright tool." },
+          scope: { type: "string", enum: ["group", "profile"], description: "Default group. Use profile only after connect_profile is ready, then list and select an existing tab. Create and close working tabs in group scope." },
         }, ["name"]),
       ] : []),
       tool("hub_workspace_get", "Return any existing Workspace and all of its Streams and Threads.", {

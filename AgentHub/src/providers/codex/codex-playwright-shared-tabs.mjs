@@ -3,10 +3,11 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
 const ownershipTool = "browser_run_code_unsafe";
+export const profileProofUrlPrefix = "about:blank#AgentHub-Chrome-";
 
 // This fixed program runs in Playwright's own process. Page identities never
 // enter page JavaScript. No agent-supplied code or filename reaches the tool.
-async function tabOperation(page, [action, id]) {
+async function tabOperation(page, [action, id, url]) {
   const context = page.context();
   const key = Symbol.for("agent-hub.shared-playwright-pages");
   const ids = context[key] ??= new WeakMap();
@@ -15,7 +16,16 @@ async function tabOperation(page, [action, id]) {
     return ids.get(candidate);
   };
   let created;
-  if (action === "new") created = identify(await context.newPage());
+  if (action === "new") {
+    const tab = await context.newPage();
+    try {
+      if (url) await tab.evaluate(hash => { location.hash = hash; }, new URL(url).hash);
+      created = identify(tab);
+    } catch (error) {
+      await tab.close();
+      throw error;
+    }
+  }
   if (action === "close") {
     const target = context.pages().find(candidate => identify(candidate) === id);
     if (!target) throw new Error("The requested browser tab has already closed.");
@@ -32,7 +42,7 @@ function inputError(text) {
   return { isError: true, content: [{ type: "text", text }] };
 }
 
-function tabsResult(tabs, selected) {
+export function tabListResult(tabs, selected) {
   const lines = tabs.map((tab, index) => `- ${index}: ${tab.id === selected ? "(current) " : ""}${tab.url}`);
   return { content: [{ type: "text", text: lines.length ? "### Open tabs\n" + lines.join("\n") : "No open tabs." }] };
 }
@@ -47,9 +57,19 @@ function safeOutputPath(directory, filename) {
   return target;
 }
 
+export async function browserOutputArguments(directory, name, args) {
+  if (name !== "browser_take_screenshot" && name !== "browser_snapshot") return args;
+  if (name === "browser_snapshot" && args.filename === undefined) return args;
+  const filename = args.filename ?? `screenshot-${randomUUID()}.${args.type === "jpeg" ? "jpeg" : "png"}`;
+  const output = safeOutputPath(directory, filename);
+  await mkdir(path.dirname(output), { recursive: true });
+  return { ...args, filename: output };
+}
+
 export class SharedPlaywrightTabs {
   #work = Promise.resolve();
   #owners = new Map();
+  #profileMarkers = new Set();
   #empty = false;
 
   constructor(client, signal) {
@@ -68,12 +88,32 @@ export class SharedPlaywrightTabs {
       const state = await this.#inspect("list");
       this.#forgetClosed(state.tabs);
       if (name === "browser_tabs") return this.#handleTabs(session, streamId, args, state);
-      const target = state.tabs.find(tab => tab.id === session.activeTab) ?? (!session.activeTab && state.tabs[0]);
+      const tabs = this.#visibleTabs(state);
+      const target = session.activeTab ? tabs.find(tab => tab.id === session.activeTab) : tabs[0];
       if (!target) return inputError("The selected tab closed. List the group tabs and select one before continuing.");
       await this.#select(session, state, target);
-      const options = await this.#outputArguments(session, name, args);
+      const options = await browserOutputArguments(session.output, name, args);
       return this.#call(name, options);
     });
+  }
+
+  async attestProfile(prove, streamId, signal = this.signal) {
+    const marker = profileProofUrlPrefix + randomUUID();
+    const id = await this.#enqueue(async () => {
+      this.signal.throwIfAborted();
+      signal.throwIfAborted();
+      if (this.#empty) throw new Error("Reconnect the Agent Hub group before verifying its profile.");
+      const { created } = await this.#inspect("new", null, marker);
+      this.#profileMarkers.add(created);
+      if (streamId) this.#owners.set(created, streamId);
+      return created;
+    });
+    try {
+      signal.throwIfAborted();
+      return await prove(marker);
+    } finally {
+      await this.#enqueue(() => this.#close(id));
+    }
   }
 
   claimInitialTokenTab(streamId) {
@@ -107,8 +147,8 @@ export class SharedPlaywrightTabs {
     return this.client.callTool({ name, arguments: args }, undefined, { timeout: 45_000, signal: this.signal });
   }
 
-  async #inspect(action, id = null) {
-    const code = `page => (${tabOperation.toString()})(page, ${JSON.stringify([action, id])})`;
+  async #inspect(action, id = null, url = null) {
+    const code = `page => (${tabOperation.toString()})(page, ${JSON.stringify([action, id, url])})`;
     const response = await this.#call(ownershipTool, { code });
     const value = response.isError !== true && response.content?.find(part => part.type === "text")?.text
       ?.match(/^### Result\r?\n([^\r\n]+)/u)?.[1];
@@ -120,11 +160,15 @@ export class SharedPlaywrightTabs {
     for (const id of this.#owners.keys()) {
       if (!tabs.some(tab => tab.id === id)) this.#owners.delete(id);
     }
+    for (const id of this.#profileMarkers) {
+      if (!tabs.some(tab => tab.id === id)) this.#profileMarkers.delete(id);
+    }
   }
 
   async #close(id) {
     const updated = await this.#inspect("close", id);
     this.#owners.delete(id);
+    this.#profileMarkers.delete(id);
     this.#empty = updated.tabs.length === 0;
     return updated;
   }
@@ -140,10 +184,10 @@ export class SharedPlaywrightTabs {
   }
 
   async #handleTabs(session, streamId, args, state) {
+    const tabs = this.#visibleTabs(state);
     if (args.action === "list") {
       // Bind index actions to the IDs in the last list this Stream saw.
-      session.listedTabs = state.tabs.map(tab => tab.id);
-      return tabsResult(state.tabs, session.activeTab ?? state.current);
+      return this.#presentTabs(session, tabs, session.activeTab ?? state.current);
     }
     if (args.action === "new") {
       if (args.isolatedContext && args.isolatedContext !== "default") return inputError("Use a separate browser for an isolated context.");
@@ -152,33 +196,32 @@ export class SharedPlaywrightTabs {
       const created = updated.tabs.find(tab => tab.id === updated.created);
       if (!created) return inputError("The new browser tab closed before it could be selected.");
       await this.#select(session, updated, created);
-      session.listedTabs = updated.tabs.map(tab => tab.id);
+      const listing = this.#presentTabs(session, this.#visibleTabs(updated), session.activeTab);
       if (args.url) return this.#call("browser_navigate", { url: args.url });
-      return tabsResult(updated.tabs, session.activeTab);
+      return listing;
     }
     const id = args.index === undefined ? session.activeTab : session.listedTabs?.[args.index];
-    const tab = state.tabs.find(candidate => candidate.id === id);
+    const tab = tabs.find(candidate => candidate.id === id);
     if (!tab) return inputError("List the group tabs before selecting or closing a tab.");
     if (args.action === "select") {
       await this.#select(session, state, tab);
-      return tabsResult(state.tabs, tab.id);
+      return this.#presentTabs(session, tabs, tab.id);
     }
     if (args.action === "close") {
       if (this.#owners.get(id) !== streamId) return inputError("This Stream can only close browser tabs that it opened.");
       const updated = await this.#close(id);
       if (session.activeTab === id) session.activeTab = undefined;
-      session.listedTabs = updated.tabs.map(candidate => candidate.id);
-      return tabsResult(updated.tabs, session.activeTab);
+      return this.#presentTabs(session, this.#visibleTabs(updated), session.activeTab);
     }
     return inputError("Unknown browser tab action.");
   }
 
-  async #outputArguments(session, name, args) {
-    if (name !== "browser_take_screenshot" && name !== "browser_snapshot") return args;
-    if (name === "browser_snapshot" && args.filename === undefined) return args;
-    const filename = args.filename ?? `screenshot-${randomUUID()}.${args.type === "jpeg" ? "jpeg" : "png"}`;
-    const output = safeOutputPath(session.output, filename);
-    await mkdir(path.dirname(output), { recursive: true });
-    return { ...args, filename: output };
+  #visibleTabs({ tabs }) {
+    return tabs.filter(tab => !this.#profileMarkers.has(tab.id));
+  }
+
+  #presentTabs(session, tabs, selected) {
+    session.listedTabs = tabs.map(tab => tab.id);
+    return tabListResult(tabs, selected);
   }
 }
