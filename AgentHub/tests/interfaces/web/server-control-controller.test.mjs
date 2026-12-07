@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { AGENT_HUB_VERSION } from "../../../src/infrastructure/filesystem/agent-hub-package.mjs";
 import { ServerControlController } from "../../../src/interfaces/web/server-control-controller.mjs";
@@ -24,6 +27,37 @@ function createController(overrides = {}) {
     ...overrides,
   });
 }
+
+test("OpenCode installation joins callers and binds a verified tool before requesting restart", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-opencode-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, "config.json");
+  const original = { openCode: { allowTools: false }, unrelated: { value: "kept" } };
+  await writeFile(configPath, JSON.stringify(original));
+  const provision = Promise.withResolvers();
+  const restarted = Promise.withResolvers();
+  const readConfig = async () => JSON.parse(await readFile(configPath, "utf8"));
+  let calls = 0;
+  const config = { projectRoot: root, configPath, components: {}, miniApp: {} };
+  const controller = createController({ config, canInstallOpenCode: true, installOpenCode: () => {
+    calls++;
+    return provision.promise;
+  } });
+  assert.equal(controller.projectSnapshot().openCodeInstallation, "available");
+  const restart = () => restarted.resolve();
+  assert.deepEqual(controller.startOpenCodeInstallation(restart), { status: "installing" });
+  assert.deepEqual(controller.startOpenCodeInstallation(restart), { status: "installing" });
+  assert.deepEqual(await readConfig(), original);
+  const executable = "toolchains/opencode/2.4.5/opencode.exe";
+  provision.resolve(executable);
+  await restarted.promise;
+  assert.deepEqual(await readConfig(), { ...original, openCode: { allowTools: false, enabled: true, executable } });
+  assert.equal(calls, 1);
+  assert.equal(controller.projectSnapshot().openCodeInstallation, "restarting");
+  const active = createController({ config: { ...config, openCode: { executable } }, canInstallOpenCode: true });
+  assert.equal(active.projectSnapshot().openCodeInstallation, undefined);
+  assert.throws(() => active.startOpenCodeInstallation(restart), /недоступна/u);
+});
 
 test("server controller composes live process, restart and autostart state", async () => {
   const snapshot = await createController().snapshot();

@@ -68,7 +68,7 @@ function fixture({ blockingCount = 0, processingId = null, stopping = false } = 
     currentTarget: () => ({ streamId: "stream-1", threadId: "thread-1" }),
     getRequest: () => request,
     setRequest: (value) => { request = value; },
-    blockingWorkCount: () => blockingCount,
+    blockingWorkCount: (options) => typeof blockingCount === "function" ? blockingCount(options) : blockingCount,
     currentChatId: () => 101,
     updateOffset: () => 20,
     processingUpdateId: () => processingId,
@@ -104,6 +104,19 @@ test("desktop restart persists before scheduling replacement", async () => {
   assert.equal(state.request().userTurn, false);
   assert.deepEqual(state.events.slice(0, 3), ["persist-operation", "save", "announce"]);
   assert.equal(state.events.includes("schedule"), true);
+});
+
+test("the installation restart waits for active work instead of using manual cutover", async () => {
+  let active = true;
+  const state = fixture({ blockingCount: ({ manualCutover }) => Number(active && !manualCutover) });
+  const result = await state.service.fromDesktop({ manualCutover: false });
+  assert.equal(result.waiting, true);
+  assert.equal(state.operationStore.get(result.operationId).metadata.manualCutover, false);
+  assert.equal(state.events.includes("restart"), false);
+  active = false;
+  const resumed = await state.service.fromDesktop({ manualCutover: false });
+  assert.equal(resumed.operationId, result.operationId);
+  assert.equal(state.events.filter(event => event === "restart").length, 1);
 });
 
 test("repeated desktop restart re-arms a pending request after work becomes idle", async () => {

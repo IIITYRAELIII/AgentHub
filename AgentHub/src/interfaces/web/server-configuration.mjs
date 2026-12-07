@@ -199,6 +199,24 @@ export async function updateServerConfiguration({
     normalized[key] = storedValue(field, normalizeValue(field, value));
   }
 
+  await updateRuntimeConfig(configPath, raw => {
+    for (const [key, value] of Object.entries(normalized)) setAtPath(raw, key, value);
+  }, { environment, protectConfig });
+  return normalized;
+}
+
+export async function bindInstalledOpenCode(configPath, executable) {
+  await updateRuntimeConfig(configPath, raw => {
+    if (raw.openCode?.enabled === true && raw.openCode.executable !== executable) {
+      throw new Error("OpenCode is already configured");
+    }
+    raw.openCode = { ...raw.openCode, enabled: true, executable };
+  });
+}
+
+async function updateRuntimeConfig(configPath, edit, {
+  environment = process.env, protectConfig = protectRuntimeConfig,
+} = {}) {
   let raw;
   try {
     raw = JSON.parse(await readFile(configPath, "utf8"));
@@ -206,7 +224,7 @@ export async function updateServerConfiguration({
     throw new Error(`Не удалось прочитать конфигурацию: ${error.message}`);
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Конфигурация должна быть JSON-объектом");
-  for (const [key, value] of Object.entries(normalized)) setAtPath(raw, key, value);
+  edit(raw);
 
   const directory = path.dirname(configPath);
   const temporary = path.join(directory, `.${path.basename(configPath)}.${randomUUID()}.tmp`);
@@ -218,5 +236,4 @@ export async function updateServerConfiguration({
   } finally {
     await unlink(temporary).catch(() => null);
   }
-  return normalized;
 }

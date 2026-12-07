@@ -1075,10 +1075,40 @@ async function openCodeBrowserFixture(executable, v2, t) {
     };
     await openHubPage();
     assert.match(await page.title(), /Agent Hub/u);
+    const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "saved");
     await openAccounts();
     await accountSummary.getByText("Ключи пока не добавлены").waitFor();
     assert.equal(await account.locator("input").count(), 0);
+    const catalogRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "catalog");
     await openProviderDialog();
+    const [savedTraceId, catalogTraceId] = (await Promise.all([accountRead, catalogRead]))
+      .map(request => request.postDataJSON().params.clientTraceId);
+    const accountTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+    try {
+      const readSpans = accountTrace.prepare("SELECT stage, outcome, monotonic_duration_ms AS ms, metadata_json AS metadata"
+        + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
+      const measured = await waitFor(() => {
+        const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
+        const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
+        const savedStages = new Set(saved.map(span => span.stage));
+        const catalogStages = new Set(catalog.map(span => span.stage));
+        return ["opencode-account-vault", "opencode-account-budget", "response-send"]
+          .every(stage => savedStages.has(stage))
+          && ["opencode-account-connect", "opencode-catalog-attempt", "response-send"]
+            .every(stage => catalogStages.has(stage))
+          && catalog.some(span => span.stage === "ui-render"
+            && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
+          && { saved, catalog };
+      }, "saved account and native catalog traces through first paint", 12_000);
+      t.diagnostic(JSON.stringify({ savedTraceId, catalogTraceId, stages: Object.fromEntries(
+        Object.entries(measured).map(([key, spans]) => [key, spans.map(({ stage, ms, metadata }) =>
+          [stage, ms, JSON.parse(metadata).action])]),
+      ) }));
+    } finally { accountTrace.close(); }
     if (!v2) {
       assert.equal(await keyInput.isVisible(), false);
       await providerSearch.fill("FIXTURE-VENDOR-80");
