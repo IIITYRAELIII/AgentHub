@@ -184,16 +184,42 @@ public static class AgentHubSealedNativeCapture {
     try{return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,false);}
     finally{lastRetirementTimings=timing.Finish();}
   }
-  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial,string batchKind,string dataDir) {
+  public static string DisposeConsumable(string selectedRoot,string planPath,string planHash,bool allowPartial,string batchKind,string dataDir,string remainderJson) {
     var timing=new RetirementTiming();lastRetirementTimings="{}";
     try {
       if(batchKind!=""&&batchKind!="ordinary"&&batchKind!="shared-git")throw new IOException("capture-disposal-batch-kind");
+      var checkpoint=String.IsNullOrEmpty(remainderJson)?null:Map(Serializer().DeserializeObject(remainderJson));
+      if(checkpoint!=null&&(!allowPartial||batchKind==""))throw new IOException("capture-remainder-authority-missing");
       using(var pool=batchKind==""?null:new PoolAliases(dataDir))
-        return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true,batchKind,pool);
+        return RetireCore(selectedRoot,planPath,planHash,allowPartial,timing,true,batchKind,pool,checkpoint);
     }
     finally{lastRetirementTimings=timing.Finish();}
   }
-  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal,string batchKind="",PoolAliases pool=null) {
+  // Every positive batch consumes the next names in this native sort order.
+  // Infer a legacy prefix from the receipt alone, before looking at survivors.
+  private static int RemovedPrefix(List<string> ordered,Dictionary<string,Asset> files,bool junction,Dictionary<string,object> checkpoint) {
+    long batches=L(checkpoint["batches"]),logicalBytes=L(checkpoint["logicalBytes"]),lastBytes=L(checkpoint["lastBytes"]);
+    int lastFiles=Convert.ToInt32(checkpoint["lastFiles"]),junctionCount=junction?1:0;
+    int lastNamedFiles=lastFiles-(batches==1?junctionCount:0);
+    int saved=checkpoint.ContainsKey("removedPrefix")?Convert.ToInt32(checkpoint["removedPrefix"]):-1;
+    if(batches<1||logicalBytes<0||lastBytes<0||lastFiles<1||lastFiles>64||lastNamedFiles<0
+      ||batches>ordered.Count+(long)junctionCount||saved>ordered.Count)throw new IOException("capture-remainder-checkpoint-invalid");
+    var prefixBytes=new long[ordered.Count+1];
+    int match=-1;
+    for(int count=0;count<=ordered.Count;count++) {
+      if(count>0)prefixBytes[count]=checked(prefixBytes[count-1]+files[ordered[count-1]].Bytes);
+      if(prefixBytes[count]>logicalBytes)break;
+      long previousEffects=count+(long)junctionCount-lastFiles;
+      if((saved>=0&&count!=saved)||prefixBytes[count]!=logicalBytes||count<lastNamedFiles
+        ||previousEffects<batches-1||previousEffects>64*(batches-1)
+        ||prefixBytes[count]-prefixBytes[count-lastNamedFiles]!=lastBytes)continue;
+      if(match>=0)throw new IOException("capture-remainder-checkpoint-ambiguous");
+      match=count;
+    }
+    if(match<0)throw new IOException("capture-remainder-checkpoint-mismatch");
+    return match;
+  }
+  private static string RetireCore(string selectedRoot,string planPath,string planHash,bool allowPartial,RetirementTiming timing,bool disposal,string batchKind="",PoolAliases pool=null,Dictionary<string,object> checkpoint=null) {
     Mode();string root=Full(selectedRoot);var ancestors=Ancestors(root);var dirs=new List<Dir>();
     try {
       Dictionary<string,object> plan;
@@ -224,11 +250,15 @@ public static class AgentHubSealedNativeCapture {
             EnforceTimes=disposal?!disposableLink:!objectFile,Write=objectFile&&!disposal?0:Time(f["writeTimeNs"]),Change=objectFile&&!disposal?0:Time(f["changeTimeNs"])});
         }
         foreach(object value in (object[])plan["directories"]){var d=Map(value);string relative=(string)d["path"];if(relative!="")expectedDirs.Add(Relative(relative),Map(d["identity"]));}
+        var ordered=new List<string>(files.Keys);ordered.Sort(Case);
+        int prefix=checkpoint==null?0:RemovedPrefix(ordered,files,junction!=null,checkpoint);
+        var expectedRemainder=checkpoint==null?null:new HashSet<string>(ordered.GetRange(prefix,ordered.Count-prefix),Case);
         timing.Values["planFiles"]=files.Count;timing.Values["planDirectories"]=expectedDirs.Count+1;
         int found=0,foundDirs=0;string junctionName=null;
         for(int n=0;n<dirs.Count;n++)foreach(string child in Directory.EnumerateFileSystemEntries(dirs[n].Path)) {
           string relative=child.Substring(root.Length+1).Replace('\\','/');var attrs=File.GetAttributes(child);
           if((attrs&FileAttributes.ReparsePoint)!=0){
+            if(checkpoint!=null&&relative==DependencyJunction)throw new IOException("capture-remainder-junction-restored");
             if(junction==null||relative!=DependencyJunction)throw new IOException("capture-reparse-refused");
             using(OpenDeadDependencyJunction(child,junction,false)){}
             junctionName=child;continue;
@@ -238,11 +268,12 @@ public static class AgentHubSealedNativeCapture {
             var h=Open(child,true,true,false);dirs.Add(new Dir{Path=child,Relative=relative,Handle=h});Match(Information(h),id);foundDirs++;timing.Increment("validatedDirectories");
           }else{
             Asset a;if(!files.TryGetValue(relative,out a))throw new IOException("capture-unexpected-file");
+            if(expectedRemainder!=null&&(relative!=a.Path||!expectedRemainder.Remove(relative)))throw new IOException("capture-remainder-file-unexpected");
             using(var h=Open(child,false,true,a.Shared))Match(h,a);found++;timing.Increment("validatedFiles");
           }
         }
+        if(expectedRemainder!=null&&expectedRemainder.Count!=0)throw new IOException("capture-remainder-file-missing");
         if(!allowPartial&&(found!=files.Count||foundDirs!=expectedDirs.Count||(junction!=null&&junctionName==null)))throw new IOException("capture-missing-without-original");
-        var ordered=new List<string>(files.Keys);ordered.Sort(Case);
         timing.Next("hashUnlinkMs");
         int removed=0,sharedRemoved=0;long bytes=0,allocation=0;var clock=System.Diagnostics.Stopwatch.StartNew();
         string nextBatch=null;
@@ -250,9 +281,10 @@ public static class AgentHubSealedNativeCapture {
           using(var h=OpenDeadDependencyJunction(junctionName,junction,true))DisposeEntry(h);
           removed++;timing.Increment("unlinkedFiles");
         }
-        foreach(string relative in ordered) {
+        for(int index=prefix;index<ordered.Count;index++) {
+          string relative=ordered[index];
           Asset a=files[relative];string target=root+"\\"+relative.Replace('/','\\');
-          if(!File.Exists(target)){if(allowPartial)continue;throw new IOException("capture-file-disappeared");}
+          if(!File.Exists(target)){if(allowPartial&&checkpoint==null)continue;throw new IOException("capture-file-disappeared");}
           if(removed>=64||(removed>0&&(bytes+a.Bytes>256L*1024*1024||clock.ElapsedMilliseconds>=10000))){
             if(batchKind=="shared-git")nextBatch=batchKind;
             break;
@@ -282,8 +314,10 @@ public static class AgentHubSealedNativeCapture {
           complete=Empty(root);
         }
         if(batchKind=="shared-git"&&nextBatch==null)nextBatch="ordinary";
+        if(complete&&checkpoint!=null&&prefix+removed!=ordered.Count)throw new IOException("capture-remainder-file-missing");
         if(complete){Streams(rh,true);Match(Information(rh),Map(plan["root"]));DisposeEntry(rh);}
         var result=new Dictionary<string,object>{{"status",complete?"complete":"partial"},{"files",removed},{"logicalBytes",bytes},{"allocatedBytesUnlinked",allocation},{"sharedObjectsUnlinked",sharedRemoved}};
+        if(checkpoint!=null)result.Add("removedPrefix",prefix+removed);
         if(nextBatch!=null)result.Add("nextBatch",nextBatch);
         return Serializer().Serialize(result);
       }
