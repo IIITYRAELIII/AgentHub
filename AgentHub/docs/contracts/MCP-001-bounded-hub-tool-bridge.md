@@ -35,7 +35,7 @@ below remain applicable. See REL-001 for the retained Task-only integration.
 
 ## Codex Stream browser sessions
 
-An authenticated Codex Stream starts the Hub-owned Chromium through
+An authenticated managed agent Stream starts the Hub-owned Chromium through
 `hub_browser_session connect`. An omitted mode starts headless or joins the
 current browser. An explicit headed request shows a window on the Hub machine's
 active Windows desktop. Both modes use the same persistent profile, with one
@@ -58,6 +58,11 @@ stay in the Stream's output directory. Callers cannot choose a debugger
 endpoint, executable, profile path, or arbitrary host-side Playwright code.
 First use lazily installs the Chromium version pinned by the official MCP.
 See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
+
+OpenCode obtains the shared MCP tool catalog through its private native bridge.
+Hub supplies caller credentials after verifying the exact live native call.
+All providers use the same permission checks and durable mutation receipts.
+See [ADR-HUB-676: Shared agent tools](../decisions/ADR-HUB-676-shared-agent-tools.md).
 
 ## Bounded Task intake before a durable receipt
 

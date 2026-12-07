@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, lstat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { AGENT_PROVIDER_IDS } from "../../domain/workspace-stream-identity.mjs";
 import { launchEmbeddedChromium, waitForEmbeddedChromiumExit } from "../../infrastructure/process/embedded-chromium.mjs";
 
 const tabTool = {
@@ -24,8 +25,8 @@ const unavailable = () => new Error("The Hub browser is not ready");
 const inputError = error => ({ isError: true, content: [{ type: "text", text: error.message }] });
 
 function assertCaller(context) {
-  if (context?.provider !== "codex" || !context.workspaceId || !context.streamId) {
-    throw new Error("An authenticated Codex Stream is required");
+  if (!AGENT_PROVIDER_IDS.includes(context?.provider) || !context.workspaceId || !context.streamId) {
+    throw new Error("An authenticated Agent Hub Stream is required");
   }
 }
 

@@ -1577,6 +1577,8 @@ for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executa
 
 async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
+  const { CodexEmbeddedBrowser } = await import("../../src/providers/codex/codex-embedded-browser.mjs");
+  const { launchEmbeddedChromium } = await import("../../src/infrastructure/process/embedded-chromium.mjs");
   const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
   const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
   const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
@@ -1589,7 +1591,13 @@ async function nativeHubToolFixture(toolExecutable, t) {
   const taskStore = new TaskBoardStore({ databaseFile });
   const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
   await catalog.load();
+  const browserCache = process.env.AGENT_HUB_TEST_CHROMIUM_CACHE;
+  const browserSessions = new CodexEmbeddedBrowser({ dataDir: root,
+    ...(browserCache && { launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal, browserCache, options) }),
+  });
+  const stepsPerStream = browserCache ? 14 : 8;
   const hub = new HubMcpService({
+    browserSessions,
     workspaceCatalog: catalog, taskBoard: tasks, workLog: { threadTurns: () => [] },
     attachmentDirectory: root, secret: randomBytes(32).toString("base64url"), reconcilePendingOnStartup: false,
   });
@@ -1609,12 +1617,17 @@ async function nativeHubToolFixture(toolExecutable, t) {
         npm: "@ai-sdk/openai", api: origin + "/v1", models: {
           [OPEN_CODE_MODEL]: {
             id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
-            reasoning: false, attachment: false, tool_call: true, temperature: true,
+            reasoning: false, attachment: true, tool_call: true, temperature: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
             limit: { context: 128_000, output: 8_192 },
             provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
           },
         },
       } }));
+      return;
+    }
+    if (req.method === "GET" && /^\/native-browser\/[01]$/u.test(req.url)) {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<h1>Native browser marker ${req.url.at(-1)}</h1>`);
       return;
     }
     if (req.method !== "POST") { res.writeHead(404).end(); return; }
@@ -1625,7 +1638,6 @@ async function nativeHubToolFixture(toolExecutable, t) {
       return textResponse(res, "title", "Synthetic title");
     }
     requests++;
-    const stepsPerStream = 8;
     const index = Math.floor((requests - 1) / stepsPerStream);
     const step = (requests - 1) % stepsPerStream;
     const stream = streams[index];
@@ -1661,8 +1673,39 @@ async function nativeHubToolFixture(toolExecutable, t) {
       assert.equal(tasks.task(task.id).title, updatedTitle);
       assert.equal(tasks.task(task.id).revision, task.revision + index + 1);
       toolResponse(res, requests, "hub_task_get", { task_id: task.id });
-    } else {
+    } else if (step === 7) {
       assert.equal(JSON.parse(result()).title, updatedTitle);
+      if (!browserCache) return textResponse(res, requests, "Native tools completed");
+      toolResponse(res, requests, "hub_browser_session", { action: "connect", mode: "headless" });
+    } else if (step === 8) {
+      assert.equal(JSON.parse(result()).mode, "headless");
+      await waitFor(async () => (await browserSessions.manage({
+        provider: "opencode", streamId: stream.id, workspaceId: workspace.id,
+      }, { action: "status" })).state === "ready", "native Hub Chromium ready");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: { action: "new", url: origin + "/native-browser/" + index },
+      });
+    } else if (step === 9) {
+      assert.ok(JSON.stringify(result()).includes("/native-browser/" + index));
+      toolResponse(res, requests, "hub_browser_call", { name: "browser_snapshot", arguments: {} });
+    } else if (step === 10) {
+      assert.match(JSON.stringify(result()), new RegExp("Native browser marker " + index, "u"));
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_take_screenshot", arguments: { type: "png", filename: "native-tool.png" },
+      });
+    } else if (step === 11) {
+      assert.match(JSON.stringify(result()), /native-tool\.png/u);
+      const output = createHash("sha256").update(stream.id).digest("hex");
+      const screenshot = await readFile(path.join(browserSessions.directory, "outputs", output, "native-tool.png"));
+      assert.equal(screenshot.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: index ? { action: "close", index: 0 } : { action: "list" },
+      });
+    } else if (step === 12) {
+      if (index) assert.match(JSON.stringify(result()), /close only tabs it opened/u);
+      toolResponse(res, requests, "hub_browser_session", { action: "status" });
+    } else {
+      assert.equal(JSON.parse(result()).state, "ready");
       await textResponse(res, requests, "Native tools completed");
     }
   })().catch(error => {
@@ -1723,13 +1766,15 @@ async function nativeHubToolFixture(toolExecutable, t) {
         tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null, "terminal turns retire their read authority");
     }
-    assert.equal(requests, 16);
+    assert.equal(requests, 2 * stepsPerStream);
     assert.deepEqual(observed, streams.flatMap(stream => [
       "hub_context_get", "hub_tasks_list", "hub_task_get", "hub_task_update", "hub_task_update",
       "hub_task_operation_get", "hub_task_get",
+      ...(browserCache ? ["hub_browser_session", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_session"] : []),
     ].map(tool => [stream.id, tool])));
   } finally {
     await providerServer?.close();
+    await browserSessions.stop();
     upstream.closeAllConnections();
     upstream.close();
     catalog.close();

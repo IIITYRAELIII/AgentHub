@@ -7,10 +7,14 @@ export default async function hubTools(_native, options = {}) {
     description,
     args: input.shape,
     async execute(args, context) {
-      return invokeNativeHubTool(options, {
+      const content = await invokeNativeHubTool(options, {
         tool: name, arguments: args, sessionID: context.sessionID, messageID: context.messageID,
         callID: context.callID,
       }, context.abort);
+      const output = content.filter(part => part.type === "text").map(part => part.text).join("\n");
+      const attachments = content.filter(part => part.type === "file")
+        .map(({ type, mime, uri }) => ({ type, mime, url: uri }));
+      return attachments.length ? { output, attachments } : output;
     },
   }])) };
 }

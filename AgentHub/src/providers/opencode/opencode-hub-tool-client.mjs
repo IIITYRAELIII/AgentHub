@@ -30,10 +30,14 @@ export async function invokeNativeHubTool({ endpoint, capability }, payload, sig
   });
   if (!response.ok) {
     await response.body?.cancel();
-    return response.status === 403
+    return [{ type: "text", text: response.status === 403
       ? "Agent Hub could not confirm this tool call in the active turn."
-      : "Agent Hub rejected the tool request.";
+      : "Agent Hub rejected the tool request." }];
   }
   const result = await response.json();
-  return result.content[0].text;
+  return result.content.map(part => {
+    if (part.type === "text") return { type: "text", text: part.text };
+    if (part.type === "image") return { type: "file", mime: part.mimeType, uri: `data:${part.mimeType};base64,${part.data}` };
+    return { type: "text", text: `Agent Hub returned unsupported content of type ${part.type}.` };
+  });
 }
