@@ -31,11 +31,13 @@ test("file clipboard rejects unsupported platforms", () => {
   );
 });
 
+const plainFile = { isDirectory: () => false, isFile: () => true };
+
 test("Windows Explorer reveals the exact file without a shell command", async () => {
   let invocation;
   const reveal = revealWindowsFile("file with spaces.txt", {
     platform: "win32",
-    existsSyncImpl: () => true,
+    statSyncImpl: () => plainFile,
     spawnImpl: (file, args, options) => {
       const child = new EventEmitter();
       child.unref = () => {};
@@ -57,7 +59,7 @@ test("Windows Explorer reveal resolves after launch without treating process exi
   child.unref = () => {};
   const reveal = revealWindowsFile("бит_Документооборот.cfe", {
     platform: "win32",
-    existsSyncImpl: () => true,
+    statSyncImpl: () => plainFile,
     spawnImpl: () => child,
   });
   child.emit("spawn");
@@ -70,13 +72,13 @@ test("Windows Explorer reveal rejects missing files before launching Explorer", 
   assert.throws(
     () => revealWindowsFile("missing.cfe", {
       platform: "win32",
-      existsSyncImpl: () => false,
+      statSyncImpl: () => undefined,
       spawnImpl: () => {
         launched = true;
         return new EventEmitter();
       },
     }),
-    /Файл не найден/u,
+    /Путь не найден/u,
   );
   assert.equal(launched, false);
 });

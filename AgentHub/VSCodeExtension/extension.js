@@ -68,16 +68,23 @@ function editorFileTarget(value) {
   };
 }
 
-async function firstExisting(candidates) {
+async function firstExistingEntry(candidates, allowLocalDirectory = false) {
   for (const candidate of candidates) {
     try {
       const stat = await vscode.workspace.fs.stat(candidate);
-      if (stat.type & vscode.FileType.File) return candidate;
+      if (stat.type & vscode.FileType.File) return { uri: candidate, directory: false };
+      if (allowLocalDirectory && candidate.scheme === "file" && (stat.type & vscode.FileType.Directory)) {
+        return { uri: candidate, directory: true };
+      }
     } catch {
       // The next workspace folder may contain the configured file.
     }
   }
   return null;
+}
+
+async function firstExisting(candidates) {
+  return (await firstExistingEntry(candidates))?.uri ?? null;
 }
 
 function literalGlob(value) {
@@ -116,15 +123,19 @@ async function resolveAbsoluteWorkspaceFile(file, workspaceFolders) {
   return unique.length === 1 ? unique[0] : null;
 }
 
-async function resolveFileLink(rawHref, workspaceFolders) {
+function fileLinkCandidates(rawHref, workspaceFolders) {
   const fileTarget = editorFileTarget(rawHref);
   if (/^[A-Za-z]:[\\/]/u.test(fileTarget.file)) {
-    return firstExisting([vscode.Uri.file(path.resolve(fileTarget.file))]);
+    return [vscode.Uri.file(path.resolve(fileTarget.file))];
   }
-  return firstExisting(workspaceFolders.map((folder) => vscode.Uri.joinPath(
+  return workspaceFolders.map((folder) => vscode.Uri.joinPath(
     folder.uri,
     ...relativeSegments(fileTarget.file),
-  )));
+  ));
+}
+
+async function resolveFileLink(rawHref, workspaceFolders) {
+  return firstExisting(fileLinkCandidates(rawHref, workspaceFolders));
 }
 
 class WorkLogViewProvider {
@@ -374,9 +385,14 @@ class WorkLogViewProvider {
         const href = String(message.params?.localPath || message.params?.href || "").trim();
         if (action === "open-link") await this.openLink(href);
         else if (action === "reveal-link") {
-          const target = await resolveFileLink(href, this.workspaceFolders());
-          if (!target) throw new Error("Файл ссылки не найден");
-          await vscode.commands.executeCommand("revealFileInOS", target);
+          if (!href) throw new Error("Локальный путь не указан");
+          const target = await firstExistingEntry(fileLinkCandidates(href, this.workspaceFolders()), true);
+          if (!target) throw new Error("Путь не найден");
+          if (target.directory) {
+            if (!await vscode.env.openExternal(target.uri)) throw new Error("Не удалось открыть папку");
+          } else {
+            await vscode.commands.executeCommand("revealFileInOS", target.uri);
+          }
         }
         else if (action === "copy-link") await vscode.env.clipboard.writeText(href);
         else if (action === "copy-text") await vscode.env.clipboard.writeText(String(message.params?.text ?? ""));

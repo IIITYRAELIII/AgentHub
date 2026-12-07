@@ -277,6 +277,46 @@ test("file target lookup rejects missing candidates", async () => {
   assert.equal(await firstExisting([{ fsPath: "D:/missing.js" }]), null);
 });
 
+test("VS Code Reveal opens the linked folder and selects an empty file", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-reveal-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "Папка с пробелами");
+  const empty = path.join(folder, "empty.txt");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(empty, "");
+  const effects = [];
+  const harness = panelHarness();
+  const vscode = {
+    FileType: { File: 1, Directory: 2 },
+    Uri: { joinPath: (base, ...parts) => ({ scheme: base.scheme, fsPath: path.join(base.fsPath, ...parts) }) },
+    workspace: {
+      workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
+      fs: { stat: async (uri) => {
+        const info = await fs.promises.stat(uri.fsPath);
+        return { type: info.isDirectory() ? 2 : 1, size: info.size };
+      } },
+    },
+    env: { openExternal: async uri => { effects.push(["open", uri.fsPath]); return true; } },
+    commands: { executeCommand: async (command, uri) => effects.push([command, uri.fsPath]) },
+  };
+  const { WorkLogViewProvider } = loadExtension(vscode);
+  const provider = new WorkLogViewProvider(providerContext());
+  provider.panel = harness.panel;
+  provider.currentBridge = async () => ({});
+  const reveal = (id, href) => provider.handleControlMessage({ id, action: "reveal-link", params: { href } });
+  await reveal("folder", path.basename(folder));
+  await reveal("file", `${path.basename(folder)}/empty.txt:7`);
+  await reveal("missing", "missing.txt");
+  await reveal("empty-link", "");
+  assert.deepEqual(effects, [["open", folder], ["revealFileInOS", empty]]);
+  assert.deepEqual(harness.messages.map(({ id, ok, error }) => [id, ok, error]), [
+    ["folder", true, undefined],
+    ["file", true, undefined],
+    ["missing", false, "Путь не найден"],
+    ["empty-link", false, "Локальный путь не указан"],
+  ]);
+});
+
 test("absolute file links keep their real location outside the open Workspace", async () => {
   const vscode = {
     FileType: { File: 1 },
