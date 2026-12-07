@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { access, mkdir, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const require = createRequire(import.meta.url);
@@ -13,7 +14,41 @@ const systemEnvironmentNames = new Set([
   "programfiles(x86)", "systemdrive", "systemroot", "temp", "tmp", "tmpdir", "userprofile", "windir",
 ]);
 
-export async function launchEmbeddedChromium(directory, signal, browserDirectory = path.join(directory, "browsers")) {
+const browserProcesses = new WeakMap();
+
+async function checkBrowserDesktop(signal) {
+  const launcher = process.env.AGENT_HUB_LAUNCHER;
+  try {
+    if (!launcher) throw new Error("RuntimeHost is unavailable");
+    await execute(launcher, ["--check-browser-desktop"], { windowsHide: true, signal, timeout: 5000 });
+  } catch {
+    signal.throwIfAborted();
+    throw Object.assign(new Error("Start Agent Hub through RuntimeHost in an active Windows desktop session to open a visible browser."), {
+      code: "BROWSER_DESKTOP_UNAVAILABLE",
+    });
+  }
+}
+
+export async function waitForEmbeddedChromiumExit(context) {
+  const pid = browserProcesses.get(context);
+  if (!pid) return;
+  const deadline = performance.now() + 10_000;
+  do {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+      browserProcesses.delete(context);
+      return;
+    }
+    await delay(50);
+  } while (performance.now() < deadline);
+  throw new Error("Chromium is still releasing its profile");
+}
+
+export async function launchEmbeddedChromium(directory, signal, browserDirectory = path.join(directory, "browsers"),
+  { mode = "headless" } = {}) {
+  if (mode === "headed" && process.platform === "win32") await checkBrowserDesktop(signal);
   const { chromium } = requirePlaywright("playwright");
   const playwright = requirePlaywright.resolve("playwright");
   const cli = path.join(path.dirname(requirePlaywright.resolve("playwright/package.json")), "cli.js");
@@ -43,8 +78,23 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
     throw new Error("The Chromium executable is outside the Hub browser directory");
   }
   signal.throwIfAborted();
-  return chromium.launchPersistentContext(profileDirectory, {
-    headless: true, executablePath: installed, chromiumSandbox: true, env,
-    viewport: { width: 1280, height: 800 }, timeout: 20_000,
+  const context = await chromium.launchPersistentContext(profileDirectory, {
+    headless: mode === "headless", executablePath: installed, chromiumSandbox: true, env,
+    viewport: mode === "headless" ? { width: 1280, height: 800 } : null,
+    timeout: 20_000,
   });
+  try {
+    const session = await context.browser().newBrowserCDPSession();
+    try {
+      const { processInfo } = await session.send("SystemInfo.getProcessInfo");
+      const pid = processInfo.find(item => item.type === "browser")?.id;
+      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Chromium process identity is unavailable");
+      browserProcesses.set(context, pid);
+    } finally { await session.detach(); }
+    return context;
+  } catch (error) {
+    await context.close();
+    await waitForEmbeddedChromiumExit(context);
+    throw error;
+  }
 }

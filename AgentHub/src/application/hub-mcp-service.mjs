@@ -697,8 +697,10 @@ export class HubMcpService {
     return [
       tool("hub_context_get", "Return the current Agent Hub Workspace, Stream and Thread context."),
       ...(this.browserSessions ? [
-        tool("hub_browser_session", "Start or join Agent Hub's headless Chromium. Status reports readiness, including the first Chromium download. Tools gives official Playwright MCP schemas. Disconnect closes tabs created by this Stream.", {
+        tool("hub_browser_session", "Start or join Agent Hub's Chromium. Connect can request headless or a visible window on the Hub machine. An omitted mode joins the current browser or starts headless. Status reports readiness and mode. Disconnect closes tabs created by this Stream.", {
           action: { type: "string", enum: ["connect", "status", "tools", "disconnect"] },
+          mode: { type: "string", enum: ["headless", "headed"],
+            description: "Optional for connect. A mode change requires no open working tabs or admitted commands." },
         }, ["action"]),
         tool("hub_browser_call", "Call an official Playwright MCP browser tool on the shared Hub browser. Use hub_browser_session with action tools for schemas. List browser tabs before selecting or closing by index. A Stream can close only tabs it opened.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },

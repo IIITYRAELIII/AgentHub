@@ -1,7 +1,14 @@
-# ADR-HUB-670 — Agent-only headless browser
+# ADR-HUB-670 — Agent-only Chromium
 
 An authenticated Codex Stream connects through the Hub MCP tool. Agent Hub
-still owns one headless Chromium and profile in its data directory. Existing
+owns one Chromium and one profile in its data directory. Connect defaults to
+headless on a new start and joins the current mode when unspecified. An explicit
+headed connection keeps a visible tab for the requesting Stream. It requires the
+Windows RuntimeHost to be on the active interactive desktop. A request to change
+mode while tabs or commands are active returns busy. A later connection waits
+until the previous Chromium process releases the profile. Closing a visible
+window returns the shared browser to idle. Profile data persists across mode
+changes. Existing
 Stream tab ownership, stable selections and per-Stream artifact directories
 remain in effect. Tabs inherit ownership from a verifiable opener. If
 Chromium reports a popup after its opener closed, a page without a verified

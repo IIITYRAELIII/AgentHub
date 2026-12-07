@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, lstat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { launchEmbeddedChromium } from "../../infrastructure/process/embedded-chromium.mjs";
+import { launchEmbeddedChromium, waitForEmbeddedChromiumExit } from "../../infrastructure/process/embedded-chromium.mjs";
 
 const tabTool = {
   name: "browser_tabs",
@@ -104,6 +104,9 @@ export class CodexEmbeddedBrowser {
   #pageTabs = new WeakMap();
   #opening = new Set();
   #context;
+  #profileOwner;
+  #mode;
+  #startingMode;
   #starting;
   #closing;
   #idleTimer;
@@ -112,7 +115,8 @@ export class CodexEmbeddedBrowser {
   #error;
   #accepting = true;
 
-  constructor({ dataDir, launch = launchEmbeddedChromium, idleGraceMs = 15_000 }) {
+  constructor({ dataDir, launch = (directory, signal, options) => launchEmbeddedChromium(directory, signal, undefined, options),
+    idleGraceMs = 15_000 }) {
     this.directory = path.resolve(dataDir, "embedded-browser");
     this.launch = launch;
     this.#idleGraceMs = idleGraceMs;
@@ -126,11 +130,10 @@ export class CodexEmbeddedBrowser {
     this.#abort?.abort();
     await this.#starting;
     // Closing the context also releases pending page operations and the process.
-    await (this.#closing ?? this.#context?.close());
+    await (this.#closing ?? (this.#profileOwner && this.#retire(this.#profileOwner)));
     await Promise.allSettled(this.#work.values());
     await this.#closeClients();
     this.#tabs.clear();
-    this.#context = null;
     this.#error = null;
   }
 
@@ -154,67 +157,115 @@ export class CodexEmbeddedBrowser {
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
       if (!this.#accepting || this.#context !== context || this.#work.size || this.#tabs.size) return;
-      this.#closing = Promise.resolve().then(async () => {
-        await context.close();
-        await this.#closeClients();
-      }).catch(() => {
-        this.#error = "Could not release the idle Hub browser";
-      }).finally(() => { this.#closing = null; });
+      void this.#retire(context);
     }, this.#idleGraceMs);
     this.#idleTimer.unref();
   }
 
-  #start() {
+  #retire(context, alreadyClosed = false) {
+    this.#closing = Promise.resolve().then(async () => {
+      if (!alreadyClosed) await context.close();
+      await waitForEmbeddedChromiumExit(context);
+      if (this.#profileOwner === context) this.#profileOwner = null;
+      await this.#closeClients();
+    }).catch(() => {
+      this.#error = "Could not release the Hub browser profile. Close the Chromium window and retry.";
+    }).finally(() => { this.#closing = null; });
+    return this.#closing;
+  }
+
+  #modeBusy(requestedMode) {
+    return { ...this.#status(), requestedMode, busy: true,
+      error: "The active Chromium mode can change after its working tabs and commands finish." };
+  }
+
+  #start(id, mode) {
     if (!this.#accepting) throw new Error("The Hub browser is stopping");
-    if (this.#starting) return;
-    this.#cancelIdle();
+    const requested = mode ?? this.#startingMode ?? (this.#closing ? "headless" : this.#mode ?? "headless");
+    if (this.#starting) return requested === this.#startingMode ? this.#status() : this.#modeBusy(requested);
     if (this.#context && !this.#closing) {
-      this.#scheduleIdle();
-      return;
+      if (this.#mode === requested) return this.#status();
+      if (this.#tabs.size || this.#work.size) return this.#modeBusy(requested);
     }
+
+    this.#cancelIdle();
+    const retirement = this.#closing ?? (this.#profileOwner && this.#retire(this.#profileOwner));
+    const previousWork = [...this.#work.values()];
     this.#error = null;
     const controller = new AbortController();
     this.#abort = controller;
+    this.#startingMode = requested;
     this.#starting = (async () => {
-      await this.#closing;
+      await retirement;
       controller.signal.throwIfAborted();
-      if (this.#context) return;
-      const context = await this.launch(this.directory, controller.signal);
+      if (this.#profileOwner) return;
+      await Promise.allSettled(previousWork);
+      if (retirement) await this.#closeClients();
+      controller.signal.throwIfAborted();
+      const stream = requested === "headed" ? await this.#stream(id) : null;
+      controller.signal.throwIfAborted();
+      const context = await this.launch(this.directory, controller.signal, { mode: requested });
+      this.#profileOwner = context;
       try {
         controller.signal.throwIfAborted();
         context.setDefaultTimeout(10_000);
-        // Chromium may create its own startup page. Only use pages opened by
-        // the Hub session, including reopened session work after joining.
-        await Promise.all(context.pages().map(page => page.close()));
+        // Keep a blank tab in the visible window. Closing its last startup tab
+        // would close the window before the agent can use it.
+        const firstPage = stream
+          ? context.pages().find(page => page.url() === "about:blank" && !page.isClosed()) ?? await context.newPage()
+          : null;
+        await Promise.all(context.pages().filter(page => page !== firstPage).map(page => page.close()));
         controller.signal.throwIfAborted();
+        if (firstPage?.isClosed()) {
+          await this.#retire(context);
+          return;
+        }
+
+        this.#context = context;
+        this.#mode = requested;
         context.on("page", page => this.#register(context, page));
         context.once("close", () => {
           if (this.#context !== context) return;
           this.#context = null;
+          this.#mode = null;
           this.#cancelIdle();
           this.#tabs.clear();
-          if (!this.#closing && this.#accepting) {
-            this.#error = "Chromium disconnected. Reconnect to restart the Hub browser.";
+          if (!this.#closing) {
+            if (requested === "headless" && this.#accepting) {
+              this.#error = "Chromium disconnected. Reconnect to restart the Hub browser.";
+            }
+            void this.#retire(context, true);
           }
         });
-        this.#context = context;
+        if (firstPage) {
+          this.#register(context, firstPage);
+          const tab = this.#pageTabs.get(firstPage);
+          this.#assignTab(tab, stream);
+          stream.selected = tab.id;
+        }
       } catch (error) {
-        await context.close();
+        await this.#retire(context);
         throw error;
       }
-    })().catch(() => {
-      if (!controller.signal.aborted) this.#error = "Could not start Chromium. Check the browser download and retry.";
+    })().catch(error => {
+      if (!controller.signal.aborted && !this.#error) {
+        this.#error = error.code === "BROWSER_DESKTOP_UNAVAILABLE" ? error.message
+          : "Could not start Chromium. Check the browser download and retry.";
+      }
     }).finally(() => {
       this.#abort = null;
       this.#starting = null;
+      this.#startingMode = null;
       this.#scheduleIdle();
     });
+    return this.#status();
   }
 
   #status() {
     const state = this.#starting ? "starting" : this.#closing ? "idle"
       : this.#context ? "ready" : this.#error ? "failed" : "idle";
-    return { route: "embedded", state, ...(this.#error && { error: this.#error }) };
+    return { route: "embedded", state, mode: this.#startingMode ?? this.#mode ?? null,
+      ...(this.#error && { error: this.#error }) };
   }
 
   #register(context, page) {
@@ -296,13 +347,13 @@ export class CodexEmbeddedBrowser {
     return result;
   }
 
-  async manage(context, { action }) {
+  async manage(context, { action, mode }) {
     assertCaller(context);
     const id = context.streamId;
     if (action === "status") return this.#status();
     if (action === "connect") {
-      this.#start();
-      return this.#status();
+      if (mode !== undefined && mode !== "headless" && mode !== "headed") throw new Error("Unknown Chromium mode");
+      return this.#start(id, mode);
     }
     if (action === "disconnect") return this.#inStream(id, async () => {
       await this.#closing;
