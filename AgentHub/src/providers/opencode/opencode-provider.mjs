@@ -417,9 +417,16 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       const spend = compactions.operationStore?.get(id)?.metadata?.openCodeSpend
         ?? (transient?.id === id ? transient.spend : null);
       if (spend?.spendGeneration && result?.providerID === "openai" && result.completedAt) {
-        await server.spend?.record(spend.spendGeneration, {
-          type: "step-finish", id: `prt_${id}`, cost: result.cost, tokens: result.tokens,
-        }, result.completedAt, spend.spendScope)?.catch(() => warn("OpenCode compaction spend could not be saved"));
+        try {
+          await server.spend?.record(spend.spendGeneration, {
+            type: "step-finish", id: `prt_${id}`, cost: result.cost, tokens: result.tokens,
+          }, result.completedAt, spend.spendScope);
+        } catch (error) {
+          // Keep the original operation and attribution eligible for readback
+          // until the idempotent accounting write succeeds.
+          compactions.markUnknown(threadId, id);
+          throw error;
+        }
       }
       if (result?.status === "completed") {
         compactions.complete(threadId, { operationId: id, completedAt: result.completedAt });
