@@ -1091,6 +1091,7 @@
   const taskCardOriginalToggle = document.querySelector("[data-task-card-original-toggle]");
   const taskCardOriginalText = document.querySelector("[data-task-card-original-text]");
   const taskCardActions = document.querySelector("[data-task-card-actions]");
+  const taskCardPrimaryActions = document.querySelector("[data-task-card-primary-actions]");
   const taskDeleteModal = document.querySelector("[data-task-delete-modal]");
   const taskDeleteCancel = document.querySelector("[data-task-delete-cancel]");
   const taskDeleteConfirm = document.querySelector("[data-task-delete-confirm]");
@@ -2279,7 +2280,8 @@
       node("h3", { id: "task-lifecycle-title", text: "Действия с карточкой" }),
       ...lifecycleRows,
     ]);
-    taskCardActions.replaceChildren(node("div", { class: "task-primary-actions" }, actions), lifecycle);
+    taskCardPrimaryActions?.replaceChildren(...actions);
+    taskCardActions.replaceChildren(lifecycle);
     syncTaskCardBackdrop();
     traceFirstTaskCardFrame(task);
   }
