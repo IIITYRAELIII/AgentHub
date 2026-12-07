@@ -138,22 +138,30 @@ Choose "Дождаться текущих ходов" (`--mode wait`) or "Зав
 picker. Background callers must pass the explicit mode; closing the picker
 does not start an update.
 
-Wait closes new provider admission through the existing maintenance original
-and preserves new inputs in the durable queue while current work finishes. It
-requires a runtime supporting fenced drain. An old API without that capability,
-unknown activity or changed process refuses before stopping; choose force
-explicitly if interruption is wanted. Wait never escalates itself. Force works
-without the old API, retains native ownership guards and interrupts selected
-work. Neither mode resumes old provider turns. The interrupted turn's terminal
-accounting belongs to the existing startup owner, while history and queued
-input remain retained.
+The standalone wait requires the selected live Hub to support both atomic wait
+admission and fenced context-maintenance admission. When its run owner
+confirms idle, it closes new admission in the original's CAS. New input
+behind the gate stays in the durable queue, and new compaction and rotation
+cannot reserve a provider operation. Historical builds that advertise only
+wait protocol 1 or 2 lack proof of the maintenance fence.
+
+On the first interactive `--mode wait` upgrade from an authenticated Hub
+without the fence, the installer asks the operator to finish work, stop the
+old Hub normally and confirm in the same terminal. It keeps the original
+operation and continues to Ready after the original Host and Node have exited
+and the native stopped-writer check passes. The installer cannot stop the old
+processes on this route. Cancel, an early confirmation, a changed owner or a
+different live writer refuses the installation. Subsequent upgrades can use
+automatic wait. Noninteractive wait requires the runtime fence. Explicit
+`--offline` remains available for an already stopped installation. Choose
+`--mode force` separately only to interrupt the selected installation.
 
 `install_release.py` is the single-file recipient entry. It needs Windows,
 Python and Node.js with `node:sqlite` (22.5 or newer). It verifies the public
-package, starts an independent worker, force stops only the selected installation,
-backs up durable state, installs and starts the new version, and checks real
-Ready. A failed replacement restores verified prior code and checks old Ready.
-The update authorizes interruption of active work in that installation.
+package, starts an independent worker, retires the selected installation under
+the requested mode, backs up durable state, installs and starts the new
+version, and verifies Ready. A failed replacement restores verified prior code
+when the recovery owner can establish a stopped writer window.
 
 The recipient uses local `Win32_Process.Create` with `CREATE_SUSPENDED` and
 `CREATE_BREAKAWAY_FROM_JOB`. It does not select Explorer or assume that a shell

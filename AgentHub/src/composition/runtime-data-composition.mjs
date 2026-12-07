@@ -20,6 +20,7 @@ export async function createRuntimeDataComposition({
   taskSyncFile,
   findProject,
   canonicalizeProjectRoots,
+  installerAdmissionClosed,
 }) {
   const taskRuns = new TaskRunRegistry();
   const dismissedExternalTasks = new TaskDismissalRegistry();
@@ -27,7 +28,7 @@ export async function createRuntimeDataComposition({
   const composerTransfers = new DeferredComposerTransferRegistry({
     ttlMs: config.deferredInputTtlHours * 60 * 60 * 1000,
   });
-  const streamMaintenance = new StreamMaintenanceRegistry();
+  const streamMaintenance = new StreamMaintenanceRegistry({ installerAdmissionClosed });
   const taskDiffs = new TaskDiffStore({ filePath: taskDiffsFile, limit: 100 });
   const taskSyncStore = new LocalTaskSyncStore({
     filePath: taskSyncFile,
