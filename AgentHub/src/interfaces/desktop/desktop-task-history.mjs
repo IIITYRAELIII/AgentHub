@@ -37,7 +37,7 @@ import {
   trustedAuditedInterstreamBodyDetails,
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
-import { messageAttachmentsWithTaskReferences } from "../../domain/task-board-task.mjs";
+import { projectUserMessageAttachments } from "../../domain/task-board-task.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mjs";
 import { taskRunIsActive } from "../../domain/task-runs.mjs";
@@ -1394,6 +1394,12 @@ export function createDesktopTaskHistoryFactory({
         const promptClientUserMessageId = durablePromptClientUserMessageId
           || auditedPromptIdentity?.clientUserMessageId
           || "";
+        const activeRootClientUserMessageId = item.active === true && running
+          && itemProvider === binding.provider && itemThreadId === binding.threadId
+          && String(item.id ?? "") === String(running.turnId ?? running.id ?? "")
+          ? String(running.clientUserMessageId ?? "").trim() : "";
+        const rootClientUserMessageId = String(item.clientUserMessageId ?? "").trim()
+          || activeRootClientUserMessageId || promptClientUserMessageId;
         const promptOrigin = durablePromptOrigin ?? auditedPromptIdentity?.origin ?? null;
         const promptInterstream = auditedPromptIdentity?.details ?? trustedInterstreamMessageDetails(item.prompt, {
           origin: promptOrigin,
@@ -1493,26 +1499,31 @@ export function createDesktopTaskHistoryFactory({
               const messageAttachments = Array.isArray(message.attachments)
                 ? message.attachments
                 : [];
-              const receiptAttachments = role === "user" && Array.isArray(receipt?.result?.attachments)
-                ? receipt.result.attachments
-                : [];
-              const itemAttachments = role === "user"
-                && messageIndex === rootUserIndex
-                && Array.isArray(item.attachments)
-                ? item.attachments
-                : [];
+              const ownsRootAttachments = role === "user" && clientUserMessageId
+                && clientUserMessageId === rootClientUserMessageId && message.turnUserSlot !== "steer";
+              const itemAttachments = ownsRootAttachments && Array.isArray(item.attachments) ? item.attachments : [];
+              // Terminal recovery v2 persisted the exact attachment membership.
+              const recoveredAttachments = role === "user" && clientUserMessageId
+                && item.userMessageAuthority === "terminal-ledger" && item.userMessageRecoveryVersion === 2
+                ? message.attachments : undefined;
+              const receiptAttachments = receipt?.result?.attachments;
+              const acceptedAttachments = Array.isArray(receiptAttachments) ? receiptAttachments : recoveredAttachments;
+              const primaryAttachments = Array.isArray(recoveredAttachments) ? recoveredAttachments
+                : [messageAttachments, receiptAttachments, itemAttachments]
+                  .find((source) => Array.isArray(source) && source.length) ?? [];
               const sourceText = String(message?.text ?? "");
               const displayIdentity = { provider: itemProvider, threadId: itemThreadId, clientUserMessageId };
               const displayText = role === "user"
                 ? receiptUserDisplay(receipt, displayIdentity)?.text
                   ?? userDisplayText(message.userDisplay, displayIdentity) ?? sourceText
                 : sourceText;
-              const promptTaskReferences = role === "user"
+              const promptTaskReferences = role === "user" && !Array.isArray(acceptedAttachments)
                 ? userTaskReferencePromptDetails(sourceText)?.references ?? []
                 : [];
-              const attachments = messageAttachmentsWithTaskReferences(
-                [messageAttachments, receiptAttachments, itemAttachments].find((source) => source.length) ?? [],
-                receiptAttachments, itemAttachments, promptTaskReferences,
+              const attachments = projectUserMessageAttachments(
+                acceptedAttachments,
+                primaryAttachments,
+                itemAttachments, promptTaskReferences,
               );
               const durableOrigin = role === "user"
                 ? normalizeInterstreamOrigin(message?.origin ?? message?.messageOrigin)

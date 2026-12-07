@@ -226,6 +226,23 @@ test("a sparse attachment-only root keeps the distinct retained steer and file",
   assert.deepEqual(errors, []);
 });
 
+function historyForTurn(turn, receipts = {}) {
+  const provider = "codex";
+  const threadId = "thread-a";
+  return createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => provider, threadId: () => threadId, chatId: () => 42 },
+    catalog: { entries: () => [{ provider, threadId, streamId: "stream-a", chatId: 42 }] },
+    historyReader: { readPage: () => ({
+      items: [{ provider, threadId, turn }],
+      total: 1, start: 0, end: 1, nextBefore: null, version: "fixture-history",
+    }) },
+    runs: { forTask: () => null },
+    historyMerger: { mergeCompleted: mergeCompletedTaskHistory, mergeActive: mergeActiveTaskHistory },
+    receipts,
+    responseBudget: { fit: fitTaskHistoryPayload },
+  })({ provider, threadId, streamId: "stream-a" });
+}
+
 test("mixed Task and image attachments survive the first live frame and history refresh", { timeout: 30_000 }, async (t) => {
   const request = "Check the image and the card.";
   const image = { id: "00000000-0000-4000-8000-000000000044.png", name: "screen.png", type: "image/png" };
@@ -249,22 +266,10 @@ test("mixed Task and image attachments survive the first live frame and history 
     context, runs, receipts: { forMessage: () => receipt },
   }).desktopRunSnapshot({ ...run, userMessages: [root] });
 
-  const desktopTaskHistory = createDesktopTaskHistoryFactory({
-    selection: { activeProvider: () => run.provider, threadId: () => run.threadId, chatId: () => 42 },
-    catalog: { entries: () => [{ provider: run.provider, threadId: run.threadId, streamId: "stream-a", chatId: 42 }] },
-    historyReader: { readPage: () => ({
-      items: [{ provider: run.provider, threadId: run.threadId, turn: {
-        id: turnId, prompt: request, answer, completed: true, startedAt, completedAt,
-        messages: [{ ...root, text: request }, { role: "agent", itemId: "mixed-final", phase: "final", text: answer }],
-      } }],
-      total: 1, start: 0, end: 1, nextBefore: null, version: "mixed-history",
-    }) },
-    runs: { forTask: () => null },
-    historyMerger: { mergeCompleted: mergeCompletedTaskHistory, mergeActive: mergeActiveTaskHistory },
-    receipts: { forMessage: ({ clientUserMessageId: id }) => id === clientUserMessageId ? receipt : null },
-    responseBudget: { fit: fitTaskHistoryPayload },
-  });
-  const history = await desktopTaskHistory({ provider: "codex", threadId: "thread-a", streamId: "stream-a" });
+  const history = await historyForTurn({
+    id: turnId, prompt: request, answer, completed: true, startedAt, completedAt,
+    messages: [{ ...root, text: request }, { role: "agent", itemId: "mixed-final", phase: "final", text: answer }],
+  }, { forMessage: ({ clientUserMessageId: id }) => id === clientUserMessageId ? receipt : null });
 
   const visible = (attachments) => attachments.map((attachment) => attachment.id ?? attachment.taskId);
   assert.deepEqual([
@@ -314,4 +319,63 @@ test("mixed Task and image attachments survive the first live frame and history 
   await checkCard(reloaded);
   assert.deepEqual(errors, []);
   assert.deepEqual(coldErrors, []);
+});
+
+test("a sparse history page cannot give the root card to a steer", async () => {
+  const image = { id: "steer.png", name: "steer.png", type: "image/png" };
+  const steer = {
+    role: "user", itemId: "steer-item", clientUserMessageId: "steer-command", turnUserSlot: "steer", text: "Separate steer",
+    attachments: [image],
+  };
+  const root = { ...user, text: "Original request", attachments: [] };
+  const receipt = { clientUserMessageId: steer.clientUserMessageId, result: { attachments: [image] } };
+  const receipts = { forTurn: () => [receipt] };
+
+  for (const active of [true, false]) {
+    const turn = {
+      id: turnId, clientUserMessageId, prompt: root.text, active, completed: !active,
+      startedAt, attachments: [card], messages: [steer],
+    };
+    const sparse = await historyForTurn(turn, receipts);
+    assert.deepEqual(sparse.items[0].messages.map(({ attachments }) => attachments), [[image]]);
+
+    const complete = await historyForTurn({ ...turn, messages: [steer, root] }, receipts);
+    assert.deepEqual(complete.items[0].messages.map(({ attachments }) => attachments), [[image], [card]]);
+
+    const thin = await historyForTurn({ ...turn, messages: [{ ...steer, turnUserSlot: undefined }] });
+    assert.deepEqual(thin.items[0].messages.map(({ attachments }) => attachments), [[image]]);
+  }
+});
+
+test("an accepted attachment list controls Task cards in both message projections", async () => {
+  const image = { id: "root.png", name: "root.png", type: "image/png" };
+  const rawPrompt = messageWithTaskReferences("Check the image.", [card]);
+  const root = { ...user, text: rawPrompt, attachments: [image, card] };
+  const turn = { id: turnId, clientUserMessageId, prompt: rawPrompt, completed: true, messages: [root] };
+  const run = {
+    id: "accepted-attachments", provider: "codex", threadId: "thread-a", turnId, clientUserMessageId,
+    startedAt, status: "running", promptPreview: rawPrompt, messageAttachments: [image, card], userMessages: [root],
+  };
+  const context = { latestUsage: () => null, compactionFor: () => null };
+  const runs = { titleFor: () => "Accepted attachments" };
+  const cases = [
+    { result: { attachments: [image] }, active: [image], history: [image] },
+    { result: { attachments: [] }, active: [], history: [image] },
+    { result: {}, active: [image, card], history: [image, card] },
+  ];
+  for (const { result, active, history: expectedHistory } of cases) {
+    const receipt = { provider: run.provider, threadId: run.threadId, clientUserMessageId, result };
+    const receipts = { forTurn: () => [receipt] };
+    const live = createDesktopSnapshotFactory({ context, runs, receipts }).desktopRunSnapshot(run);
+    const history = await historyForTurn(turn, receipts);
+    assert.deepEqual(live.attachments, active);
+    assert.deepEqual(live.userMessages[0].attachments, active);
+    assert.deepEqual(history.items[0].messages[0].attachments, expectedHistory);
+  }
+
+  const recovered = await historyForTurn({
+    ...turn, userMessageAuthority: "terminal-ledger", userMessageRecoveryVersion: 2,
+    messages: [{ ...root, attachments: [] }],
+  });
+  assert.deepEqual(recovered.items[0].messages[0].attachments, []);
 });

@@ -314,17 +314,21 @@ export function taskReferenceDescriptor(task, { intent = "context" } = {}) {
   };
 }
 
-// The primary source owns ordinary files. Other exact projections can supply
-// Task references independently of whether that source also has files.
-export function messageAttachmentsWithTaskReferences(attachments, ...referenceSources) {
+// The primary source owns ordinary files. An explicit accepted list, including
+// [], owns Task membership. Other sources can supply Task references only when
+// that list is missing.
+export function projectUserMessageAttachments(acceptedAttachments, attachments, ...referenceSources) {
+  const hasAcceptedAttachments = Array.isArray(acceptedAttachments);
+  const sources = [attachments, ...(hasAcceptedAttachments ? [acceptedAttachments] : referenceSources)];
   const result = [];
   const taskIds = new Set();
-  for (const [index, values] of [attachments, ...referenceSources].entries()) {
+  for (const [index, values] of sources.entries()) {
     for (const value of values) {
       if (value?.kind !== "task") {
         if (index === 0) result.push({ ...value });
         continue;
       }
+      if (index === 0 && hasAcceptedAttachments && attachments !== acceptedAttachments) continue;
       const taskId = String(value.taskId ?? "").trim();
       if (!taskId || taskIds.has(taskId)) continue;
       taskIds.add(taskId);
