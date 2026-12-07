@@ -15,6 +15,7 @@ import {
 import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { localWindowPanelLevel } from "../domain/local-window-panel-package.mjs";
@@ -29,6 +30,7 @@ import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistenc
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, withRuntimeInstallationLease } from "../infrastructure/filesystem/runtime-installation-custody.mjs";
 import { guardRuntimePreviousRelease, runtimePointerTransition, runtimePreviousRelease, runtimeRollbackPointer } from "../infrastructure/filesystem/runtime-release-retention-policy.mjs";
+import { prepareManagedOpenCode } from "../providers/opencode/opencode-installation.mjs";
 import { prepareRequiredRuntimeDependencies } from "./required-python-dependencies.mjs";
 import { withSourceInstallationConfiguration } from "./source-installation-configuration.mjs";
 
@@ -36,6 +38,7 @@ export { prepareRequiredRuntimeDependencies };
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
+const openCodeReleaseModule = "src/providers/opencode/opencode-release.mjs";
 
 async function exists(target) {
   return access(target).then(() => true, () => false);
@@ -244,7 +247,10 @@ async function installPreparedRuntimeOwned({
     throw new Error("Prepared runtime must belong to the target runtime release directory");
   }
   await verifyRuntimeManifest(releaseRoot, releaseId);
-  const targetManifest = (await readRuntimeManifest(releaseRoot)).manifest;
+  const { manifest: targetManifest, sha256: targetManifestSha256 } = await readRuntimeManifest(releaseRoot);
+  if (expectedManifestSha256 && targetManifestSha256 !== expectedManifestSha256) {
+    throw new Error("Runtime manifest differs from the verified package");
+  }
   await prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest: targetManifest });
   const currentPointer = await readRuntimePointer(runtimeRoot);
   const commit = () => commitPreparedRuntime({
@@ -263,6 +269,10 @@ async function commitPreparedRuntime({
   beforeStableLauncherCommit, beforePointerCommit, commitStableFile, lease, panelHandoff,
   writePointer, protectPointer, restorePointer, configurationIncludesMigration,
 }) {
+  if (declaresFile(targetManifest, openCodeReleaseModule)) {
+    const { OPEN_CODE_MANAGED_RELEASE } = await import(pathToFileURL(path.join(releaseRoot, openCodeReleaseModule)).href);
+    if (OPEN_CODE_MANAGED_RELEASE) await prepareManagedOpenCode(layout.configFile, OPEN_CODE_MANAGED_RELEASE);
+  }
   const installedPanelRelease = currentPointer.localWindowRelease ?? currentPointer.current;
   const priorPanel = process.platform === "win32" && installedPanelRelease
     ? await readRuntimeManifest(runtimeReleaseDirectory(runtimeRoot, installedPanelRelease))

@@ -140,9 +140,9 @@ return withPublicationLock(async () => {
     }
     await verifyRuntimeManifest(releaseRoot, releaseId);
     await requireExactTarget();
-    if (!exists && path.relative(path.resolve(import.meta.dirname, "../.."), source) === "") {
-      // The public CLI initially executes from the verified tree. Rebind the
-      // stopped owner and its manifested native helper to the same moved tree.
+    if (candidateManifest.files?.some(file => file.path === "src/runtime/runtime-manager.mjs")) {
+      // The verified incoming runtime owns its installation requirements,
+      // including when the previous Hub admitted the package update.
       manager = await import(pathToFileURL(path.join(releaseRoot, "src/runtime/runtime-manager.mjs")).href);
     }
   }
