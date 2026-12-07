@@ -1,6 +1,7 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../providers/opencode/opencode-host-integrations.mjs";
 import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
 import { resolveOpenCodeSystemInstructions } from "./hub-developer-instructions-composition.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
@@ -590,6 +591,7 @@ export async function createProviderApplicationComposition({
     config: config.openCode,
     profileDirectory: path.join(config.dataDir, "opencode"),
     credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
+    hostIntegrations: readOpenCodeHostIntegrations,
   });
   const openCodeTerminalProgress = new WeakMap();
   const openCodeProvider = openCodeServer && createOpenCodeProvider({

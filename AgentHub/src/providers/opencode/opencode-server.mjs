@@ -28,6 +28,7 @@ const PROCESS_ENV = /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEM
 const CONTROL_TIMEOUT_MS = 15_000;
 const OPENAI_ENDPOINT = "https://api.openai.com/v1";
 const V2_HUB_PLUGIN_MODULE = new URL("./opencode-v2-hub-tool.mjs", import.meta.url);
+const AUTO_APPROVE_AGENT = "hub-work-auto";
 
 function credentialGeneration(id, ciphertext) {
   return createHash("sha256").update(id).update("\0").update(ciphertext).digest("hex");
@@ -232,12 +233,14 @@ export class OpenCodeServer {
   #closing = false;
   #changingCredential = null;
 
-  constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {}, modelsURL }) {
+  constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {},
+    modelsURL, hostIntegrations = async () => ({}) }) {
     this.config = config;
     this.profileDirectory = profileDirectory;
     this.credential = credential;
     this.baseURL = baseURL;
     this.providerEndpoints = providerEndpoints;
+    this.hostIntegrations = hostIntegrations;
     this.modelsURL = modelsURL;
     // The vendor uses SHA-1 only to name the cache for a nondefault source.
     const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
@@ -360,6 +363,19 @@ export class OpenCodeServer {
     }
     const configuration = serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, v2 ? null : hubTools);
     if (v2) {
+      const { skills, oneC } = await this.hostIntegrations();
+      configuration.agent[AUTO_APPROVE_AGENT] = {
+        mode: "primary",
+        permission: { edit: "allow", bash: "allow" },
+      };
+      if (skills) {
+        configuration.skills = { paths: [skills] };
+        configuration.permission.skill = "allow";
+      }
+      if (oneC) {
+        configuration.mcp = { "1c-mcp": oneC };
+        configuration.permission["1c-mcp_*"] = "allow";
+      }
       configuration.plugins = [{
         package: pathToFileURL(v2PluginDirectory).href,
         options: hubTools?.options,
@@ -521,7 +537,7 @@ export class OpenCodeServer {
     }
   }
 
-  async modelFor(connection, value, { reasoning, mode } = {}) {
+  async modelFor(connection, value, { reasoning, mode, autoApprove } = {}) {
     const requested = String(value ?? "").trim() || `openai/${OPEN_CODE_MODEL}`;
     const separator = requested.indexOf("/");
     const providerID = separator === -1 ? "openai" : requested.slice(0, separator);
@@ -532,9 +548,10 @@ export class OpenCodeServer {
     if (!model && connection.v2) model = findModel(await this.providers(connection, { refresh: true }));
     if (!model) throw new Error("Выберите модель подключённого API-провайдера OpenCode");
     const variant = model.reasoningVariants.includes(reasoning) ? reasoning : undefined;
+    const workAgent = connection.v2 && autoApprove === true && !this.config.allowTools ? AUTO_APPROVE_AGENT : "build";
     return { providerID: model.providerID ?? providerID, modelID, label: model.name, acceptsImages: model.acceptsImages,
       ...(model.acceptsPdf ? { acceptsPdf: true } : {}),
-      variant, agent: mode === "plan" ? "plan" : "build" };
+      variant, agent: mode === "plan" ? "plan" : workAgent };
   }
 
   async changeCredential(connection, provider, key) {
