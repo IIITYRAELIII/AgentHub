@@ -532,11 +532,9 @@ export class CodexPlaywrightSessions {
     access.pending = (async () => {
       try {
         access.connection = await this.connectChrome(signal);
-        const nativeId = await shared.tabs.attestProfile(marker => {
-          signal.throwIfAborted();
-          return proveChromeProfile(access.connection, marker);
-        });
+        const nativeId = await shared.tabs.attestProfile(marker => proveChromeProfile(access.connection, marker), streamId, signal);
         signal.throwIfAborted();
+        if (shared.tabs.empty) throw new Error("Reconnect the Agent Hub group before enabling profile access.");
         if (!access.connection.connected) throw new Error("Chrome closed the debugging connection.");
         access.tabs = new ChromeProfileTabs(access.connection, nativeId, session.output, signal);
         access.connection.onClose(() => {
@@ -553,6 +551,11 @@ export class CodexPlaywrightSessions {
         }
       }
     })();
+    // At most the proof tab may have remained open while CDP was pending.
+    // Retire after settlement because group release itself waits for access.pending.
+    void access.pending.then(() => {
+      if (shared.tabs.empty && !shared.closing) return this.#retireEmptyGroup(shared);
+    }).catch(() => {});
     return status(session);
   }
 

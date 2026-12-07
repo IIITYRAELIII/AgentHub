@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { browserOutputArguments, tabListResult } from "./codex-playwright-shared-tabs.mjs";
+import { browserOutputArguments, profileProofUrlPrefix, tabListResult } from "./codex-playwright-shared-tabs.mjs";
 
 const require = createRequire(import.meta.url);
 const controlPage = "chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/";
@@ -178,7 +178,7 @@ export class ChromeProfileTabs {
   }
 
   #allows(info) {
-    return isPage(info) && info.browserContextId === this.profileId;
+    return isPage(info) && info.browserContextId === this.profileId && !info.url.startsWith(profileProofUrlPrefix);
   }
 
   async #checked(targetId) {

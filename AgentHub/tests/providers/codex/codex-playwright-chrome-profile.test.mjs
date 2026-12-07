@@ -11,9 +11,10 @@ const first = page("first", "owned");
 const second = page("second", "owned");
 const other = page("other", "neighbor");
 const control = page("settings", "owned", "chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/manage.html");
+const inProgressProof = page("profile-proof", "owned", "about:blank#AgentHub-Chrome-other-stream");
 
 function fixture() {
-  const targets = new Map([first, second, other, control].map(target => [target.targetId, target]));
+  const targets = new Map([first, second, other, control, inProgressProof].map(target => [target.targetId, target]));
   const sent = [];
   const eventListeners = new Set();
   const closeListeners = new Set();
@@ -66,7 +67,7 @@ test("the visible profile list excludes foreign and credential tabs and rechecks
   const listed = (await tabs("list")).content[0].text;
   assert.match(listed, /first/u);
   assert.match(listed, /second/u);
-  assert.doesNotMatch(listed, /neighbor|other|manage.html/u);
+  assert.doesNotMatch(listed, /neighbor|other|manage.html|AgentHub-Chrome-/u);
   assert.equal((await tabs("select", "other")).isError, true);
   assert.equal((await tabs("close", 0)).isError, true);
   assert.equal((await tabs("new")).isError, true);

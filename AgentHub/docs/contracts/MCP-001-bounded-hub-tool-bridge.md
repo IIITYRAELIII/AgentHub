@@ -83,7 +83,8 @@ On Windows, a ready Chrome extension group can anchor a separate opt-in
 to existing tabs. The Stream must explicitly request profile access and Chrome
 must admit the loopback connection through its approval-only debugging listener.
 Hub proves the profile's native context using an ephemeral tab in the exact
-Extension group. The approved scope lists that context's tabs across windows
+Extension group. The group serializes its creation and cleanup, and remains
+available to other Streams while Chrome supplies the proof. The approved scope lists that context's tabs across windows
 and rechecks native identity for each selected action. Playwright receives a
 transport attached to a single approved Page and its own child sessions.
 There is no raw CDP tool, browser-wide auto-attach or cross-profile action.

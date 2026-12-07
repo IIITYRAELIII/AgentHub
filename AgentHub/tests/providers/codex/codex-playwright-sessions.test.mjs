@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as drain, setTimeout as delay } from "node:timers/promises";
 
 import {
   browserEnvironment, CodexPlaywrightSessions, windowsDefaultChannel,
@@ -16,7 +16,7 @@ const ok = text => ({ content: [{ type: "text", text }] });
 const fail = text => ({ ...ok(text), isError: true });
 
 async function fixture(t, { open = ["chrome"], configured = null, openStore = async () => true,
-  probe = () => ok("tabs"), action = () => ok("page"), readChromeProfile, approval = {} } = {}) {
+  probe = () => ok("tabs"), action = () => ok("page"), readChromeProfile, approval = {}, onProofTab = () => {} } = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-playwright-"));
   const clients = [];
   const sessions = new CodexPlaywrightSessions({
@@ -33,8 +33,14 @@ async function fixture(t, { open = ["chrome"], configured = null, openStore = as
       const browserContext = {
         pages: () => [...pages],
         newPage: async () => {
+          let url = "about:blank";
           const page = {
-            context: () => browserContext, url: () => "about:blank",
+            context: () => browserContext, url: () => url,
+            evaluate: async (_fn, hash) => {
+              url = "about:blank" + hash;
+              onProofTab(page);
+            },
+            isClosed: () => !pages.includes(page),
             close: async () => {
               pages.splice(pages.indexOf(page), 1);
               if (selected === page) selected = pages[0];
@@ -379,6 +385,89 @@ test("pending and declined native Chrome approval leave both Streams' group avai
   await sessions.manage(a, { action: "disconnect_profile" });
   assert.equal((await sessions.manage(a, statusRequest)).group, first.group);
 });
+
+for (const outcome of ["approval", "refusal", "cancel", "last tab"]) {
+  test(`a peer can use the Extension group while the CDP proof awaits ${outcome}`, { timeout: 3_000 }, async t => {
+    const entered = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    let markerTab;
+    const closed = new Set();
+    const connection = {
+      connected: true,
+      async send(method) {
+        const info = { targetId: "proof", type: "page", browserContextId: "same-profile", url: markerTab.url() };
+        if (method === "Target.getTargets") {
+          entered.resolve();
+          await response.promise;
+          return { targetInfos: [info] };
+        }
+        assert.equal(method, "Target.getTargetInfo");
+        return { targetInfo: info };
+      },
+      onClose(fn) { closed.add(fn); },
+      close() {
+        if (!this.connected) return;
+        this.connected = false;
+        response.reject(new Error("Chrome closed the connection."));
+        for (const fn of closed) fn();
+        closed.clear();
+      },
+    };
+    const { sessions, clients, state } = await fixture(t, {
+      onProofTab: page => { markerTab = page; },
+      readChromeProfile: async () => ({ directory: "Profile 4", token: "T".repeat(43) }),
+      approval: {
+        platform: "win32",
+        readExtensionProfile: async () => "Profile 4",
+        connectChrome: async () => connection,
+      },
+    });
+    const connect = { action: "connect", browser: "chrome" };
+    for (const caller of [a, b]) {
+      await sessions.manage(caller, connect);
+      await state(caller, "ready");
+    }
+    await sessions.manage(a, { action: "connect_profile" });
+    await entered.promise;
+    let listed;
+    const listing = sessions.call(b, list).then(result => { listed = result.content[0].text; });
+    let whilePending;
+    try {
+      await drain();
+      whilePending = listed;
+      if (whilePending && outcome === "last tab") {
+        await sessions.call(a, list);
+        const closed = await sessions.call(a, { name: "browser_tabs", arguments: { action: "close", index: 0 } });
+        assert.match(closed.content[0].text, /^No open tabs\.$/u);
+      }
+    } finally {
+      if (outcome === "cancel") await sessions.manage(a, { action: "disconnect_profile" });
+      else if (outcome === "refusal") response.reject(new Error("Chrome declined"));
+      else response.resolve();
+      await listing;
+    }
+    assert.match(whilePending ?? "", /Open tabs/u);
+    assert.doesNotMatch(whilePending, /AgentHub-Chrome-/u);
+    const statusRequest = { action: "status" };
+    let current = await sessions.manage(a, statusRequest);
+    for (let attempt = 0; attempt < 20 && current.profileAccess?.state === "connecting"; attempt++) {
+      await drain();
+      current = await sessions.manage(a, statusRequest);
+    }
+    assert.equal(markerTab.isClosed(), true);
+    if (outcome === "last tab") {
+      assert.equal(current.state, "failed");
+      await sessions.manage(b, connect);
+      assert.equal((await state(b, "ready")).approval, "profile-token");
+      assert.equal(clients[0].closed, 1);
+      return;
+    }
+    assert.equal(current.profileAccess?.state, { approval: "ready", refusal: "failed" }[outcome]);
+    assert.equal(clients.length, 1);
+    const freshList = await sessions.call(b, list);
+    assert.doesNotMatch(freshList.content[0].text, /AgentHub-Chrome-/u);
+  });
+}
 
 test("Windows reads HTTPS UserChoice first and uses HTTP when HTTPS has no choice", async () => {
   const reads = [];
