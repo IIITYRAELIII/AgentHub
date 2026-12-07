@@ -431,7 +431,8 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
   return {
     async readExactHistoryTurn(identity) {
       const retained = taskSyncStore.historyTurn(identity);
-      if (retained || !identity.requireUnique) return retained;
+      if (retained) return taskSyncStore.repairRetainedHistoryTurn?.(identity, retained) ?? retained;
+      if (!identity.requireUnique) return retained;
       const recovered = await recover(identity);
       const current = taskSyncStore.historyTurn(identity);
       if (current || !recovered) return current;
