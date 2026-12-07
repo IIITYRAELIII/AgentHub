@@ -406,6 +406,8 @@
         "docs/decisions/ADR-HUB-425-explicit-consumable-disposal.md",
         "src/infrastructure/filesystem/technical-artifact-disposal.mjs",
         "src/infrastructure/filesystem/technical-disposal-live-set.mjs",
+        "src/infrastructure/filesystem/native-automatic-disposal.mjs",
+        "docs/decisions/ADR-HUB-685-native-copy-auto-disposal.md",
         "src/infrastructure/process/technical-disposal-processes.mjs",
         "tests/infrastructure/filesystem/technical-artifact-disposal.test.mjs",
         "docs/decisions/ADR-HUB-429-external-product-recipe.md",
