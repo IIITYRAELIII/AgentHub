@@ -957,7 +957,8 @@ html[data-theme="gothic"] body::before {
     box-sizing: border-box;
     isolation: isolate;
     overflow: visible;
-    padding: 14px !important;
+    /* The blade across the top extends below the frame's side edges. */
+    padding: 25px 14px 14px !important;
   }
 
   html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"]) body > .workspace::before {
@@ -1017,7 +1018,7 @@ html[data-theme="gothic"] body::before {
 
   html[data-theme="gothic"]:not([data-surface="mobile"]) {
     --gothic-rail-content-inset: 1rem;
-    --dialog-stream-tabs-inset-top: 6px;
+    --dialog-stream-tabs-inset-top: 10px;
     --dialog-stream-tabs-inset-inline: 10px;
   }
 
@@ -1032,7 +1033,12 @@ html[data-theme="gothic"] body::before {
     padding-top: var(--gothic-rail-content-inset) !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .task-rail-title {
+  html[data-theme="gothic"][data-view="chat"]:not([data-surface="mobile"])
+    :is(.task-rail-head, .activity-rail-head) {
+    padding-right: 1.75rem !important;
+  }
+
+  html[data-theme="gothic"]:not([data-surface="mobile"], [data-view="chat"]) .task-rail-title {
     margin-left: 0.75rem !important;
   }
 
@@ -1583,10 +1589,6 @@ html[data-theme="gothic"] body::before {
       var(--gothic-workspace-card-texture-preview) !important;
   }
 
-  html[data-theme="gothic"][data-view="chat"][data-surface]:not([data-surface="mobile"])
-    .task-rail-title {
-    transform: translateX(0.5rem) !important;
-  }
 }
 
 /* Mobile keeps the compact product layout and approved Gothic materials
