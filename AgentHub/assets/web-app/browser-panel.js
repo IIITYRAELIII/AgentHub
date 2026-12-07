@@ -3,6 +3,15 @@
 
   const panel = document.querySelector("[data-browser-panel]");
   if (!panel) return;
+  const root = document.documentElement;
+  const fullHost = document.querySelector("[data-browser-full-host]");
+  const sidebar = document.querySelector("[data-activity-browser]");
+  const sideHost = sidebar?.querySelector("[data-browser-side-host]");
+  const sideToggle = sidebar?.querySelector("[data-activity-browser-toggle]");
+  const resizer = sidebar?.querySelector("[data-activity-browser-resizer]");
+  const rail = sidebar?.closest("[data-activity-rail]");
+  const expandedKey = "agent-hub:stream-browser-expanded:v1";
+  const heightKey = "agent-hub:stream-browser-height:v1";
   const list = panel.querySelector("[data-browser-tabs]");
   const address = panel.querySelector("[data-browser-address]");
   const status = panel.querySelector("[data-browser-status]");
@@ -13,6 +22,15 @@
     "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
   let transport;
   let active = false;
+  let chat = false;
+  let expanded = preference(expandedKey) === "true";
+  let sidebarExpanded = false;
+  let height = Number(preference(heightKey)) || 360;
+  let streamId = null;
+  let streams = [];
+  let workspaces = [];
+  let allTabs = [];
+  let tabSignature = "";
   let polling;
   let timer;
   let retryRequested = false;
@@ -23,6 +41,55 @@
   let operations = Promise.resolve();
   let generation = 0;
   let operationError = "";
+
+  function preference(key) {
+    try { return window.localStorage.getItem(key); } catch { return null; }
+  }
+
+  function storePreference(key, value) {
+    try { window.localStorage.setItem(key, String(value)); } catch {}
+  }
+
+  function streamName(id) {
+    if (!id) return "Без потока";
+    const stream = streams.find(entry => entry.streamId === id);
+    const workspace = stream
+      ? workspaces.find(entry => entry.id === stream.workspaceId)
+      : workspaces.find(entry => entry.streams?.some(item => item.id === id));
+    const nested = workspace?.streams?.find(item => item.id === id);
+    const streamLabel = stream?.streamName || stream?.streamDisplayName || nested?.displayName || nested?.name || id;
+    return `${workspace?.name || stream?.workspaceName || "Workspace"} — ${streamLabel}`;
+  }
+
+  function availableInChat() {
+    return Boolean(chat && streamId && rail && window.getComputedStyle(rail).display !== "none");
+  }
+
+  function renderLayout() {
+    const ownTabs = availableInChat() ? allTabs.filter(tab => tab.streamId === streamId) : [];
+    if (sidebar) {
+      sidebar.hidden = ownTabs.length === 0;
+      sidebarExpanded = ownTabs.length > 0 && expanded;
+      sideToggle.setAttribute("aria-expanded", String(sidebarExpanded));
+      sideToggle.title = sidebarExpanded ? "Свернуть браузер" : "Развернуть браузер";
+      sideHost.hidden = !sidebarExpanded;
+      resizer.hidden = !sidebarExpanded;
+      if (root.hasAttribute("data-activity-browser-expanded") !== sidebarExpanded) {
+        root.toggleAttribute("data-activity-browser-expanded", sidebarExpanded);
+        document.dispatchEvent(new CustomEvent("agenthub:activity-browser-layout"));
+      }
+    }
+    const host = active ? fullHost : sidebarExpanded ? sideHost : null;
+    if (host && panel.parentElement !== host) host.append(panel);
+    if (active || sidebarExpanded) updateTabs(active ? allTabs : ownTabs);
+  }
+
+  function applyHeight(value, persist = false) {
+    height = Math.round(Math.min(1200, Math.max(180, value)));
+    sidebar?.style.setProperty("--activity-browser-height", `${height}px`);
+    resizer?.setAttribute("aria-valuenow", String(height));
+    if (persist) storePreference(heightKey, height);
+  }
 
   function showState() {
     for (const button of panel.querySelectorAll("[data-browser-action]")) {
@@ -55,8 +122,11 @@
   }
 
   function updateTabs(next) {
-    if (next.length === tabs.length && next.every((tab, i) => tab.id === tabs[i].id && tab.url === tabs[i].url)) return;
-    tabs = next;
+    const decorated = next.map(tab => ({ ...tab, label: active ? streamName(tab.streamId) : "" }));
+    const signature = JSON.stringify([active, decorated]);
+    if (signature === tabSignature) return;
+    tabSignature = signature;
+    tabs = decorated;
     if (!tabs.some(tab => tab.id === selected)) select(tabs[0]?.id ?? null);
     const activeElement = document.activeElement;
     const focused = list.contains(activeElement) ? activeElement.dataset.browserTabId : null;
@@ -83,7 +153,27 @@
       wrapper.append(button, close);
       return wrapper;
     });
-    list.replaceChildren(...elements);
+    if (active && elements.length) {
+      const groups = new Map();
+      for (let i = 0; i < tabs.length; i += 1) {
+        const tab = tabs[i];
+        let group = groups.get(tab.streamId);
+        if (!group) {
+          const label = document.createElement("span");
+          label.className = "browser-panel-group-name";
+          label.textContent = tab.label;
+          group = document.createElement("div");
+          group.className = "browser-panel-tab-group";
+          group.dataset.browserStreamGroup = tab.streamId ?? "";
+          group.setAttribute("role", "group");
+          group.setAttribute("aria-label", tab.label);
+          group.append(label);
+          groups.set(tab.streamId, group);
+        }
+        group.append(elements[i]);
+      }
+      list.replaceChildren(...groups.values());
+    } else list.replaceChildren(...elements);
     if (focused) {
       [...list.querySelectorAll("[data-browser-tab-id]")].find(button =>
         button.dataset.browserTabId === focused && button.dataset.browserTabRole === focusRole
@@ -94,7 +184,9 @@
     }
   }
 
-  function visible() { return active && !document.hidden && Boolean(transport); }
+  function visible() {
+    return !document.hidden && Boolean(transport) && (active || availableInChat());
+  }
 
   function schedule(delay) {
     clearTimeout(timer);
@@ -107,17 +199,19 @@
     polling = current;
     let quickRefresh = false;
     try {
-      const requested = selected;
-      const result = await transport({ action: "view", tabId: requested ?? undefined, frameId: frame?.id }, current.signal);
+      const requested = active || sidebarExpanded ? selected : null;
+      const result = await transport({ action: "view", tabId: requested ?? undefined,
+        frameId: requested ? frame?.id : undefined }, current.signal);
       if (current.signal.aborted) return;
       state = result.state;
-      updateTabs(result.tabs);
+      allTabs = Array.isArray(result.tabs) ? result.tabs : [];
+      renderLayout();
       quickRefresh = selected !== requested;
       if (!quickRefresh && result.frame) {
         frame = result.frame;
         image.src = "data:image/jpeg;base64," + frame.jpeg;
       }
-      if (state === "idle" || (state === "failed" && retryRequested)) {
+      if (active && (state === "idle" || (state === "failed" && retryRequested))) {
         retryRequested = false;
         const startup = await transport({ action: "start" }, current.signal);
         if (current.signal.aborted) return;
@@ -130,7 +224,8 @@
       }
     } finally {
       polling = null;
-      schedule(quickRefresh ? 0 : selected ? 400 : 800);
+      const displayingFrame = (active || sidebarExpanded) && selected;
+      schedule(quickRefresh ? 0 : displayingFrame ? 400 : active ? 800 : 1500);
     }
   }
 
@@ -140,7 +235,7 @@
     operations = operations.then(async () => {
       if (epoch !== generation || (input && tabId !== selected)) return;
       operationError = "";
-      const result = await transport({ action, tabId, ...params });
+      const result = await transport({ action, tabId, ...params, ...(action === "new" && streamId ? { streamId } : {}) });
       if (epoch !== generation) return;
       if (result.selected) select(result.selected);
       schedule(0);
@@ -214,6 +309,53 @@
     send("text", { text });
   });
 
+  sideToggle?.addEventListener("click", () => {
+    expanded = !expanded;
+    storePreference(expandedKey, expanded);
+    resetPoll();
+  });
+
+  if (resizer) {
+    applyHeight(height);
+    let resize;
+    resizer.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      resize = { id: event.pointerId, y: event.clientY, height, renderedHeight: sideHost.clientHeight };
+      resizer.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    resizer.addEventListener("pointermove", event => {
+      if (event.pointerId === resize?.id) applyHeight(resize.renderedHeight + event.clientY - resize.y);
+    });
+    resizer.addEventListener("pointerup", event => {
+      if (event.pointerId !== resize?.id) return;
+      applyHeight(height, true);
+      resize = null;
+    });
+    resizer.addEventListener("lostpointercapture", () => {
+      if (resize) applyHeight(resize.height);
+      resize = null;
+    });
+    resizer.addEventListener("keydown", event => {
+      const delta = { ArrowUp: -24, ArrowDown: 24 }[event.key];
+      if (!delta) return;
+      applyHeight(sideHost.clientHeight + delta, true);
+      event.preventDefault();
+    });
+    window.addEventListener("resize", resetPoll);
+    new MutationObserver(resetPoll).observe(root, { attributes: true,
+      attributeFilter: ["data-activity-rail-visibility", "data-surface"] });
+  }
+
+  function resetPoll() {
+    generation += 1;
+    clearTimeout(timer);
+    polling?.abort();
+    renderLayout();
+    showState();
+    schedule(0);
+  }
+
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       generation += 1;
@@ -226,17 +368,23 @@
       transport = request;
       schedule(0);
     },
-    setActive(value) {
-      if (active === value) return;
+    setActive(value, chatValue = false) {
+      if (active === value && chat === chatValue) return;
       active = value;
-      generation += 1;
-      if (!active) {
-        clearTimeout(timer);
-        polling?.abort();
-      } else {
-        showState();
-        schedule(0);
-      }
+      chat = chatValue;
+      resetPoll();
+    },
+    setStream(id, knownStreams, knownWorkspaces) {
+      const changed = streamId !== id;
+      const catalogChanged = streams !== knownStreams || workspaces !== knownWorkspaces;
+      if (!changed && !catalogChanged) return;
+      streamId = id;
+      streams = knownStreams;
+      workspaces = knownWorkspaces;
+      if (changed && chat) {
+        operationError = "";
+        resetPoll();
+      } else renderLayout();
     },
   });
 })();

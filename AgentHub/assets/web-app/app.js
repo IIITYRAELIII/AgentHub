@@ -3923,7 +3923,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
-  window.AgentHubBrowserPanel?.setActive(next === "browser");
+  window.AgentHubBrowserPanel?.setActive(next === "browser", next === "chat");
   if (leavingJournal) unmountJournal();
   resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
@@ -4457,15 +4457,24 @@ function renderStreamStatusCard(task, title, presentation) {
   ]);
 }
 
-function savedActivityRailCollapsed() {
+const BROWSER_STREAMS_COLLAPSED_KEY = "agent-hub:browser-streams-collapsed:v1";
+
+function savedActivityRailCollapsed(key) {
   try {
-    return localStorage.getItem(ACTIVITY_RAIL_COLLAPSED_KEY) === "true";
+    return localStorage.getItem(key) === "true";
   } catch {
     return false;
   }
 }
 
-let activityRailCollapsed = savedActivityRailCollapsed();
+const activityStreamsCollapsed = {
+  tasks: savedActivityRailCollapsed(ACTIVITY_RAIL_COLLAPSED_KEY),
+  browser: savedActivityRailCollapsed(BROWSER_STREAMS_COLLAPSED_KEY),
+};
+
+function activityRailMode() {
+  return root.hasAttribute("data-activity-browser-expanded") ? "browser" : "tasks";
+}
 let activityRailTraceContext = null;
 let observedRailCards = new Map();
 
@@ -4502,6 +4511,8 @@ function traceActivityRail() {
 }
 
 function applyActivityRailState({ persist = false } = {}) {
+  const mode = activityRailMode();
+  const activityRailCollapsed = activityStreamsCollapsed[mode];
   activityRail?.toggleAttribute("data-collapsed", activityRailCollapsed);
   activityRailToggle?.setAttribute("aria-expanded", String(!activityRailCollapsed));
   if (activityRailToggle) {
@@ -4511,7 +4522,8 @@ function applyActivityRailState({ persist = false } = {}) {
   }
   if (!persist) return;
   try {
-    localStorage.setItem(ACTIVITY_RAIL_COLLAPSED_KEY, String(activityRailCollapsed));
+    const key = mode === "browser" ? BROWSER_STREAMS_COLLAPSED_KEY : ACTIVITY_RAIL_COLLAPSED_KEY;
+    localStorage.setItem(key, String(activityRailCollapsed));
   } catch {
     // Недоступный localStorage не мешает сворачивать панель в текущей сессии.
   }
@@ -4526,6 +4538,7 @@ function renderActivityRail() {
     || !activityRecentEmpty
   ) return;
   const selectedTask = currentTask();
+  window.AgentHubBrowserPanel?.setStream(selectedTask?.streamId ?? null, state.tasks, state.workspaces);
   window.AgentHubTaskBoard?.setSelectedContext({
     workspaceId: String(selectedTask?.workspaceId ?? "").trim() || null,
     streamId: String(selectedTask?.streamId ?? "").trim() || null,
@@ -5254,8 +5267,10 @@ taskList.addEventListener("toggle", (event) => {
   persistCollapsedWorkspaceFolders();
 }, true);
 
+document.addEventListener("agenthub:activity-browser-layout", () => applyActivityRailState());
 activityRailToggle?.addEventListener("click", () => {
-  activityRailCollapsed = !activityRailCollapsed;
+  const mode = activityRailMode();
+  activityStreamsCollapsed[mode] = !activityStreamsCollapsed[mode];
   applyActivityRailState({ persist: true });
 });
 const selectActivityTask = (event) => {

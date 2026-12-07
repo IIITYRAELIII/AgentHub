@@ -7,6 +7,7 @@
     task: Object.freeze({ minimumWidth: 180, property: "--task-rail-width", selector: "[data-task-rail]", title: "Изменить ширину левой панели. Двойной клик — сбросить." }),
     activity: Object.freeze({ minimumWidth: 220, property: "--activity-rail-width", selector: "[data-activity-rail]", title: "Изменить ширину правой панели. Двойной клик — сбросить." }),
   });
+  const ACTIVITY_BROWSER_STORAGE_SIDE = "activityBrowser";
 
   function normalizedWidth(value) {
     const width = Number(value);
@@ -26,7 +27,7 @@
     try {
       const parsed = JSON.parse(storage?.getItem(STORAGE_KEY) || "{}");
       if (!parsed || typeof parsed !== "object") return {};
-      return Object.fromEntries(Object.keys(PANEL_CONFIG).flatMap((side) => {
+      return Object.fromEntries([...Object.keys(PANEL_CONFIG), ACTIVITY_BROWSER_STORAGE_SIDE].flatMap((side) => {
         const width = normalizedWidth(parsed[side]);
         return width === null ? [] : [[side, width]];
       }));
@@ -36,7 +37,7 @@
   }
 
   function persistWidth(storage, side, width) {
-    if (!PANEL_CONFIG[side]) return storedWidths(storage);
+    if (!PANEL_CONFIG[side] && side !== ACTIVITY_BROWSER_STORAGE_SIDE) return storedWidths(storage);
     const selectedWidth = normalizedWidth(width);
     if (selectedWidth === null) return storedWidths(storage);
     const widths = { ...storedWidths(storage), [side]: selectedWidth };
@@ -128,13 +129,19 @@
       return desktopChatWithTaskRail() && currentWindow.getComputedStyle(rails.activity).display !== "none";
     }
 
+    function storageSide(side) {
+      return side === "activity" && root.hasAttribute("data-activity-browser-expanded")
+        ? ACTIVITY_BROWSER_STORAGE_SIDE : side;
+    }
+
     function restoreWidths() {
       if (activeDrag) return;
       clearWidth(workspace, "task");
       clearWidth(workspace, "activity");
       if (!desktopChatWithTaskRail()) return;
       const saved = storedWidths(storage);
-      if (saved.task === undefined && saved.activity === undefined) return;
+      const activityWidth = saved[storageSide("activity")];
+      if (saved.task === undefined && activityWidth === undefined) return;
       const defaults = layout();
       const taskGap = Math.max(0, defaults.chat.left - defaults.task.right);
       if (root.dataset.activityRailVisibility === "hidden") {
@@ -147,13 +154,13 @@
         + Math.max(0, defaults.activity.left - defaults.chat.right);
       const fitted = fitPanelWidths({
         taskWidth: saved.task ?? defaults.task.width,
-        activityWidth: saved.activity ?? defaults.activity.width,
+        activityWidth: activityWidth ?? defaults.activity.width,
         availableWidth: defaults.workspace.width - gapWidth - CENTER_MINIMUM_WIDTH,
         customTask: saved.task !== undefined,
-        customActivity: saved.activity !== undefined,
+        customActivity: activityWidth !== undefined,
       });
       if (saved.task !== undefined) applyWidth(workspace, "task", fitted.task);
-      if (saved.activity !== undefined) applyWidth(workspace, "activity", fitted.activity);
+      if (activityWidth !== undefined) applyWidth(workspace, "activity", fitted.activity);
     }
 
     function schedulePositions() {
@@ -177,6 +184,7 @@
           maximumWidth: Math.max(PANEL_CONFIG[side].minimumWidth, sideRect.width + current.chat.width - CENTER_MINIMUM_WIDTH),
           pointerId: event.pointerId,
           side,
+          storageSide: storageSide(side),
           startWidth: sideRect.width,
           startX: event.clientX,
           width: baseWidthFromVisible(sideRect.width, widthScale),
@@ -201,7 +209,7 @@
       });
       function finishDrag(event) {
         if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
-        persistWidth(storage, activeDrag.side, activeDrag.width);
+        persistWidth(storage, activeDrag.storageSide, activeDrag.width);
         activeDrag.handle.releasePointerCapture?.(activeDrag.pointerId);
         activeDrag = null;
         delete root.dataset.sidePanelResizing;
@@ -210,7 +218,7 @@
       handle.addEventListener("pointerup", finishDrag);
       handle.addEventListener("pointercancel", finishDrag);
       handle.addEventListener("dblclick", (event) => {
-        forgetWidth(storage, side);
+        forgetWidth(storage, storageSide(side));
         restoreWidths();
         schedulePositions();
         event.preventDefault();
@@ -247,6 +255,14 @@
     restoreWidths();
     schedulePositions();
     currentWindow.addEventListener("resize", refreshLayout);
+    currentDocument.addEventListener("agenthub:activity-browser-layout", () => {
+      if (activeDrag?.side === "activity") {
+        activeDrag.handle.releasePointerCapture?.(activeDrag.pointerId);
+        activeDrag = null;
+        delete root.dataset.sidePanelResizing;
+      }
+      refreshLayout();
+    });
     currentWindow.addEventListener("scroll", schedulePositions, true);
     const mutationObserver = new currentWindow.MutationObserver(refreshLayout);
     mutationObserver.observe(root, {
