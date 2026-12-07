@@ -1,0 +1,12 @@
+{
+  "id": "nexus-sky",
+  "name": "Nexus Sky",
+  "color": "#dfedfa",
+  "order": 1,
+  "styles": "theme.css",
+  "backgrounds": [
+    { "id": "nexus-sky", "name": "Переплетение" },
+    { "id": "nexus-sky-refraction", "name": "Преломление" },
+    { "id": "nexus-sky-field", "name": "Поле" }
+  ]
+}
