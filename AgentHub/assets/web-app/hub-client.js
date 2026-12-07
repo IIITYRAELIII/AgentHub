@@ -177,6 +177,8 @@ const REMOTE_WAIT_MS = 0;
 const REMOTE_RESULT_FALLBACK_POLL_MS = 600;
 const DEFAULT_CONTROL_TIMEOUT_MS = 45_000;
 const LONG_CONTROL_TIMEOUT_MS = 180_000;
+const BOARD_MOVE_401_TRACE_TIMEOUT_MS = 250;
+const BOARD_MOVE_401_TRACE_MAX_BYTES = 16 * 1024;
 // Model discovery may use its separate 60s provider budget plus snapshot/persistence.
 const LONG_CONTROL_ACTIONS = new Set([
   "rotate-stream", "submit-bug-report", "browse-directory", "refresh-model-catalog",
@@ -2529,6 +2531,45 @@ async function readMeasuredHttpResponse(response, traceId, requestId, surface, {
   }
 }
 
+async function traceBoardMoveUnauthorized(response, traceId, requestId, deadline) {
+  const metadata = { httpRequestId: requestId, statusCode: response.status };
+  const measure = (action, operation, describeResult) => commandTrace.measure(
+    "ui-control", action, operation, traceId, describeResult, metadata,
+  );
+  const body = await measure("http-board-move-body", async () => {
+    const reader = response.body?.getReader();
+    if (!reader) return { text: "" };
+    const stopReading = () => { void reader.cancel().catch(() => {}); };
+    let remainingBytes = BOARD_MOVE_401_TRACE_MAX_BYTES;
+    let reachedEnd = false;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      stopReading();
+    }, Math.min(BOARD_MOVE_401_TRACE_TIMEOUT_MS, Math.max(0, deadline - performance.now())));
+    try {
+      const decoder = new TextDecoder();
+      let text = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (timedOut) return { decision: "body-timeout" };
+        if (done) {
+          reachedEnd = true;
+          return { text: text + decoder.decode() };
+        }
+        remainingBytes -= value.byteLength;
+        if (remainingBytes < 0) return { decision: "body-limit" };
+        text += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      window.clearTimeout(timer);
+      if (!reachedEnd && !timedOut) stopReading();
+      reader.releaseLock();
+    }
+  }, result => result.decision ? { outcome: "cancelled", metadata: { decision: result.decision } } : undefined);
+  if (body.text) measure("http-board-move-json-parse", () => JSON.parse(body.text));
+}
+
 function addressedHttpAttempt(traceRequestId, wireRequestId, { surface, query, trigger, exactTracePage = false }) {
   // Keep the observation addressable even when the shared resource timing buffer is full.
   const pathname = `/api/control?${query}=${encodeURIComponent(wireRequestId)}`;
@@ -2605,6 +2646,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     const transportTrace = attempt ?? addressedAttempt ?? params.clientTraceId;
     let outcome = "failed";
     let response;
+    let readingDiscardedBody = false;
     try {
       response = await hubFetchWithin(transportTrace?.pathname ?? "/api/control", {
         method: "POST",
@@ -2616,6 +2658,15 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
         body: JSON.stringify({ action, params: requestParams, commandId,
           ...(wireRequestId ? { clientHttpRequestId: wireRequestId } : {}) }),
       }, timeoutMs, transportTrace, { retrySession: !boardMove, deadline });
+      signal?.throwIfAborted();
+      if (boardMove && mayRefreshSession && response.status === 401 && window.AgentHubBrowserDevice?.ensureSession) {
+        // Authentication can retry as soon as the headers arrive. Diagnostics
+        // own the discarded body independently and cannot delay the retry.
+        readingDiscardedBody = true;
+        void traceBoardMoveUnauthorized(response, controlTraceId, wireRequestId, deadline)
+          .catch(() => {}).finally(() => addressedAttempt?.finish(response, "failed"));
+        return refreshDeviceSession;
+      }
       const readBody = () => {
         const options = { recordResource: !addressedAttempt };
         if (historyTraceId) return readMeasuredHttpResponse(response, historyTraceId, wireRequestId, "history", options);
@@ -2628,9 +2679,6 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
         return {};
       });
       signal?.throwIfAborted();
-      if (boardMove && mayRefreshSession && response.status === 401 && window.AgentHubBrowserDevice?.ensureSession) {
-        return refreshDeviceSession;
-      }
       if (!response.ok || result?.ok === false) throw httpControlError(response.status, result);
       if (boardMove && (!result?.result || typeof result.result !== "object" || Array.isArray(result.result))) {
         throw new Error("Сервер не подтвердил перенос задачи.");
@@ -2639,7 +2687,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
       return result;
     } finally {
       attempt?.finish(outcome, response?.status);
-      addressedAttempt?.finish(response, outcome);
+      if (!readingDiscardedBody) addressedAttempt?.finish(response, outcome);
     }
   };
   const payload = await retryConnectionFailure(async () => {

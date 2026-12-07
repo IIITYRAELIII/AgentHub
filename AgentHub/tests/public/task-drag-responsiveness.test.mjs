@@ -146,12 +146,14 @@ test("Dashboard move traces survive a collector outage and distinguish the sessi
     assert.notEqual(first.wire, retry.wire);
     for (const attempt of attempts) assert.equal(attempt.query, attempt.wire);
 
-    await page.waitForFunction(id => {
+    await page.waitForFunction(({ id, firstWire }) => {
       void window.AgentHubCommandTrace.flush();
       const saved = JSON.parse(localStorage.getItem("agent-hub-upload-trace-v1") ?? "[]");
-      return saved.some(event => event.commandId === id && event.outcome === "succeeded"
-        && event.metadata?.action === "board-move-settled-paint");
-    }, first.traceId);
+      const completed = saved.filter(event => event.commandId === id && event.outcome === "succeeded");
+      return completed.some(event => event.metadata?.action === "board-move-settled-paint")
+        && completed.some(event => event.metadata?.action === "http-board-move-json-parse"
+          && event.metadata?.httpRequestId === firstWire);
+    }, { id: first.traceId, firstWire: first.wire });
     await page.reload({ waitUntil: "load" });
     restored.push(...await page.evaluate(async () => {
       const events = [];
@@ -174,6 +176,65 @@ test("Dashboard move traces survive a collector outage and distinguish the sessi
     assert.equal(attempts.length, 2, "reloading telemetry does not replay the move");
   } finally { await browser.close(); }
 });
+
+for (const body of ["held", "oversized"]) {
+  test(`Dashboard retries after 401 with the response body ${body}`, { timeout: 20_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.view", "workspaces"));
+      const initial = { ...snapshot(), boardTasks: [movedTask] };
+      await openFixture(page, { surface: "web", fixtureSnapshot: initial });
+      await page.evaluate(({ body, result }) => {
+        const probe = window.board401 = { attempts: [], events: [], cancelled: false, refreshes: 0 };
+        window.AgentHubCommandTrace.bindReporter(async ({ events }) => probe.events.push(...events));
+        window.AgentHubBrowserDevice = { ...window.AgentHubBrowserDevice,
+          async ensureSession(force) {
+            if (force) {
+              probe.refreshes++;
+              probe.refreshBeforeCancellation = !probe.cancelled;
+            }
+          } };
+        const originalFetch = window.fetch;
+        window.fetch = function(input, init) {
+          const command = typeof input === "string" && input.startsWith("/api/control") && init?.method === "POST"
+            ? JSON.parse(init.body ?? "{}") : null;
+          if (command?.action !== "board-task-move") return originalFetch.apply(this, arguments);
+          probe.attempts.push({ id: command.commandId, wire: command.clientHttpRequestId, traceId: command.params.clientTraceId });
+          if (probe.attempts.length > 1) return Promise.resolve(Response.json({ ok: true, result }));
+          const stream = new ReadableStream({
+            start(controller) { if (body === "oversized") controller.enqueue(new Uint8Array(32 * 1024)); },
+            cancel() { probe.cancelled = true; },
+          });
+          return Promise.resolve(new Response(stream, { status: 401 }));
+        };
+        document.querySelector('[data-view-button="dashboard"]').click();
+      }, { body, result: { view: "task-board", workspaces: initial.workspaces, boardLayout: initial.boardLayout,
+        boardTasks: [{ ...movedTask, bucket: "notes", revision: 2 }],
+      } });
+      await dropTask(page, '[data-board-destination="notes"]');
+      await page.locator('[data-board-destination="notes"] [data-board-task-id="board-drag"]:not([aria-busy])')
+        .waitFor({ timeout: 5_000 });
+      await page.waitForFunction(() => {
+        void window.AgentHubCommandTrace.flush();
+        return window.board401.cancelled && window.board401.events.some(row =>
+          row.metadata?.action === "http-board-move-body" && row.outcome === "cancelled");
+      });
+      const probe = await page.evaluate(() => window.board401);
+      assert.equal(probe.refreshes, 1);
+      if (body === "held") assert.equal(probe.refreshBeforeCancellation, true);
+      assert.equal(probe.attempts.length, 2);
+      const [first, retry] = probe.attempts;
+      assert.equal(first.id, retry.id);
+      assert.notEqual(first.wire, retry.wire);
+      const rejectedBody = probe.events.find(row => row.commandId === first.traceId && row.metadata?.httpRequestId === first.wire
+        && row.metadata?.action === "http-board-move-body" && row.outcome === "cancelled");
+      assert.equal(rejectedBody?.metadata?.decision, body === "held" ? "body-timeout" : "body-limit");
+      assert.ok(!probe.events.some(row => row.metadata?.httpRequestId === first.wire
+        && row.metadata?.action === "http-board-move-json-parse"));
+    } finally { await browser.close(); }
+  });
+}
 
 test("Dashboard status drop keeps the current lane visibly pending until confirmed", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
