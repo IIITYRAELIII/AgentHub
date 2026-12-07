@@ -15,7 +15,7 @@
   let active = false;
   let polling;
   let timer;
-  let startRequested = false;
+  let retryRequested = false;
   let state = "idle";
   let selected = null;
   let frame = null;
@@ -107,10 +107,6 @@
     polling = current;
     let quickRefresh = false;
     try {
-      if (!startRequested) {
-        startRequested = true;
-        await transport({ action: "start" }, current.signal);
-      }
       const requested = selected;
       const result = await transport({ action: "view", tabId: requested ?? undefined, frameId: frame?.id }, current.signal);
       if (current.signal.aborted) return;
@@ -120,6 +116,12 @@
       if (!quickRefresh && result.frame) {
         frame = result.frame;
         image.src = "data:image/jpeg;base64," + frame.jpeg;
+      }
+      if (state === "idle" || (state === "failed" && retryRequested)) {
+        retryRequested = false;
+        const startup = await transport({ action: "start" }, current.signal);
+        if (current.signal.aborted) return;
+        state = startup.state;
       }
       showState();
     } catch (error) {
@@ -154,7 +156,7 @@
     button.addEventListener("click", () => {
       const action = button.dataset.browserAction;
       if (action === "retry") {
-        startRequested = false;
+        retryRequested = true;
         operationError = "";
         schedule(0);
       } else send(action);

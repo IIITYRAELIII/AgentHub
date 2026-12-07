@@ -891,6 +891,7 @@
         "src/interfaces/desktop/desktop-application-router.mjs",
         "assets/web-app/browser-panel.js",
         "assets/web-app/browser-panel.css",
+        "tests/interfaces/web/browser-panel-lifecycle.test.mjs",
         "tests/providers/codex/codex-embedded-browser.test.mjs",
         "src/application/release-operation-service.mjs",
         "src/application/task-lifecycle-service.mjs",
