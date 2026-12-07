@@ -78,6 +78,7 @@ async function browserFixture(t) {
     await rm(dataDir, { recursive: true, force: true });
   });
   await owner.manage(alpha, { action: "connect" });
+  await new Promise(setImmediate);
   await waitReady(owner);
   return { owner, context, openPlans, publishPage };
 }
@@ -180,6 +181,19 @@ test("disconnect and idle retirement proceed with an orphan page close still pen
   } finally {
     heldClose.resolve();
   }
+});
+
+test("joining the ready mode renews time for a first tab", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { owner } = await browserFixture(t);
+
+  t.mock.timers.tick(240);
+  assert.equal((await owner.manage(beta, { action: "connect" })).state, "ready");
+  t.mock.timers.tick(20);
+  await new Promise(setImmediate);
+  const first = await call(owner, beta, "browser_tabs", { action: "new" });
+  assert.equal(first.isError, undefined, resultText(first));
+  assert.match(resultText(first), /\(current\) about:blank/u);
 });
 
 test("switches the shared profile only after its current working tabs close", {

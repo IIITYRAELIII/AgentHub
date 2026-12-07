@@ -184,7 +184,11 @@ export class CodexEmbeddedBrowser {
     const requested = mode ?? this.#startingMode ?? (this.#closing ? "headless" : this.#mode ?? "headless");
     if (this.#starting) return requested === this.#startingMode ? this.#status() : this.#modeBusy(requested);
     if (this.#context && !this.#closing) {
-      if (this.#mode === requested) return this.#status();
+      if (this.#mode === requested) {
+        this.#cancelIdle();
+        this.#scheduleIdle();
+        return this.#status();
+      }
       if (this.#tabs.size || this.#work.size) return this.#modeBusy(requested);
     }
 
