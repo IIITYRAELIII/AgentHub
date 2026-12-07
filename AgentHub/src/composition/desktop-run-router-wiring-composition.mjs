@@ -293,6 +293,7 @@ export function createDesktopRunRouterWiring({
       openAttachment: desktop.openAttachment,
       uploadAttachment: desktop.uploadAttachment,
       browseDirectory: desktop.browseDirectory,
+      browserPanel: desktop.browserPanel,
       submitBugReport: desktop.submitBugReport,
       reportDiagnostic: desktop.reportDiagnostic,
       trustedDevices: desktop.trustedDevices,

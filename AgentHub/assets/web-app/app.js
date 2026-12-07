@@ -3975,6 +3975,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
   if (next !== "chat" && root.dataset.view === "chat") rememberChatPosition();
   const leavingJournal = next !== "journal" && root.dataset.view === "journal";
   root.dataset.view = next;
+  window.AgentHubBrowserPanel?.setActive(next === "browser");
   if (leavingJournal) unmountJournal();
   resetReadyEnds();
   for (const button of document.querySelectorAll("[data-view-button]")) {
@@ -3990,6 +3991,8 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
         ? "Stats"
         : next === "background"
           ? "Null"
+          : next === "browser"
+            ? "Браузер"
           : next === "server"
             ? "Server"
             : "Диалоги";
