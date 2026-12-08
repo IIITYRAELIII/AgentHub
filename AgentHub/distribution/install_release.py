@@ -2214,7 +2214,7 @@ def assert_launched(root, pid, created, web=None):
 INSTALL_MODES = {"wait": "Дождаться текущих ходов", "force": "Завершить все ходы"}
 MANUAL_STOP_PHASE = "installer-awaiting-user-stop"
 MANUAL_WAIT_INPUT_GUIDANCE = (
-    "Run the update with --mode wait in an interactive Windows terminal. "
+    "Rerun the update in an interactive Windows terminal with --mode wait and a new --operation-id. "
     "Let the current work finish, stop Hub normally, then press Enter in that terminal."
 )
 

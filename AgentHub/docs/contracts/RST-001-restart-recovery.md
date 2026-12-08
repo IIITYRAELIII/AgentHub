@@ -1098,7 +1098,9 @@ Noninteractive wait requires the authenticated automatic fence. Explicit
 force is available when the user accepts interruption.
 EOF or unavailable input at the manual confirmation prompt refuses the same
 original with a diagnostic that explains how to retry from an interactive
-terminal. Only a supplied response can confirm the stop or cancel it.
+terminal with a fresh explicit operation ID. The previous ID remains
+available for readback. Only a supplied response can confirm the stop or
+cancel it.
 See [ADR-HUB-674](../decisions/ADR-HUB-674-behavioral-legacy-wait.md).
 
 A proven refusal before the first maintenance admission attempt is terminal in
