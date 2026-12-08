@@ -54,15 +54,19 @@ function completedTextPart(event, item, output_index, content_index, text) {
   return part;
 }
 
-function multipartTextResponse(res, id, texts) {
+async function multipartTextResponse(res, id, texts, { phases = [], afterFirstPart } = {}) {
   const { event, done } = startResponse(res, id);
-  const completed = texts.map((text, output_index) => {
+  const completed = [];
+  for (const [output_index, text] of texts.entries()) {
     const item = { id: `msg_${id}_${output_index}`, type: "message", role: "assistant", status: "in_progress", content: [] };
     event("response.output_item.added", { output_index, item });
-    const result = { ...item, status: "completed", content: [completedTextPart(event, item, output_index, 0, text)] };
+    const phase = phases[output_index];
+    const result = { ...item, ...(phase ? { phase } : {}), status: "completed",
+      content: [completedTextPart(event, item, output_index, 0, text)] };
     if (output_index < texts.length - 1) event("response.output_item.done", { output_index, item: result });
-    return result;
-  });
+    completed.push(result);
+    if (output_index === 0 && afterFirstPart) await afterFirstPart;
+  }
   done(completed.at(-1), completed.slice(0, -1));
 }
 
@@ -491,6 +495,8 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
   const taskID = "7f647184-0bf6-46ce-86cb-ffa53b960376";
   const firstModel = Promise.withResolvers();
   const firstStep = Promise.withResolvers();
+  const finishAnswer = Promise.withResolvers();
+  const lastStepComment = "Comment after the tool, before the final";
   const cancelledModel = Promise.withResolvers();
   const cancelledBody = Promise.withResolvers();
   const raceModel = Promise.withResolvers();
@@ -546,8 +552,9 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
       return toolResponse(response, id, "hub_task_get", { task_id: taskID }, ':agent-annotation{index="1"} Before the tool');
     }
     if (id === 3) return multipartTextResponse(response, id, [
-      ':agent-annotation{index="1" batch="original-1"} V2 exact answer', "Second final part",
-    ]);
+      lastStepComment, ':agent-annotation{index="1" batch="original-1"} V2 exact answer',
+      "Another tagged comment", "Second final part",
+    ], { phases: ["commentary", "final_answer", "commentary", "final_answer"], afterFirstPart: finishAnswer.promise });
     if (input.includes("v2 other stream")) {
       if (!workShellStarted) {
         workShellStarted = true;
@@ -636,13 +643,21 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     assert.equal(calls.length, 1);
     firstStep.resolve();
     assert.deepEqual(await clarification, { turnId: first.turnId });
+    try {
+      await waitFor(() => first.responseText?.includes(lastStepComment)
+        || first.activityGroups?.some(group => group.reasoning === lastStepComment), "live tagged final-step commentary");
+      assert.equal(first.responseText?.includes(lastStepComment), false);
+      assert.equal(first.activityGroups.find(group => group.reasoning === lastStepComment)?.phase, "commentary");
+      assert.equal(terminals.has(first.turnId), false);
+    } finally { finishAnswer.resolve(); }
     const firstTerminal = await exactTerminal(first);
     assert.equal(firstTerminal.status, "completed");
     assert.equal(firstTerminal.answer, "Цитата 1\nV2 exact answer\nSecond final part");
     assert.equal(firstTerminal.responseAnnotationReferences[0]?.target?.clientUserMessageId, "original-1");
     assert.ok(firstTerminal.activityGroups.some(group => group.phase === "commentary" && group.reasoning === "Original step"));
     assert.deepEqual(firstTerminal.activityGroups.map(group => group.reasoning || group.activities[0].label),
-      ["Original step", ':agent-annotation{index="1"} Before the tool', "hub_task_get"]);
+      ["Original step", ':agent-annotation{index="1"} Before the tool', "hub_task_get",
+        lastStepComment, "Another tagged comment"]);
     assert.equal(firstTerminal.activityGroups[1]?.responseAnnotationTarget?.clientUserMessageId, "original-1");
     assert.deepEqual(await createProvider().readRunSnapshot({ ...first }), {
       ...firstTerminal, turnId: first.turnId, completed: true,
@@ -1044,7 +1059,9 @@ async function openCodeBrowserFixture(executable, v2, t) {
           return toolResponse(res, id, "shell", { command: `node -e "${program}"` }, "Managed worktree commentary");
         }
         managedToolOutputs.set(label, JSON.stringify(result));
-        return multipartTextResponse(res, id, [`Native worktree answer ${label}`, "Second part of answer"]);
+        return multipartTextResponse(res, id, [
+          "Managed worktree commentary before final", `Native worktree answer ${label}`, "Second part of answer",
+        ], { phases: ["commentary", "final_answer"] });
       }
       if (id === 6) {
         const parts = input.input.filter(message => message.role === "user").at(-1).content;
@@ -1521,6 +1538,8 @@ async function openCodeBrowserFixture(executable, v2, t) {
           item.completed && item.answer?.includes(`Native worktree answer ${label}`)), `managed OpenCode ${label} terminal`);
         assert.equal(turn.answer, `Native worktree answer ${label}\nSecond part of answer`);
         assert.ok(turn.activityGroups.some(group => group.phase === "commentary" && group.reasoning === "Managed worktree commentary"));
+        assert.ok(turn.activityGroups.some(group => group.phase === "commentary"
+          && group.reasoning === "Managed worktree commentary before final"));
         const { activityPage } = await read({ streamId: destinationId, activityPage: { scope: "grouped", turnId: turn.id } });
         assert.ok(activityPage.entries.some(activity => activity.label === "shell" && activity.status === "completed"));
         assert.deepEqual(turn.messages.filter(message => message.role === "agent").map(message => message.text), [turn.answer]);

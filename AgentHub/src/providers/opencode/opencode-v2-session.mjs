@@ -84,9 +84,10 @@ export async function readOpenCodeV2Turn(request, route, directory, original, si
 
 export function openCodeV2Response(result, { status, exchange } = {}) {
   const activityGroups = [];
+  const answerParts = [];
   const steps = result.steps;
   const last = steps.at(-1);
-  let answer = "", responseItemId, responseAnnotationReferences = [];
+  let answerAnnotationTarget;
   for (const step of steps) {
     const parts = step.content ?? [];
     // Each V2 assistant row is one native model step. Tool requests and any
@@ -100,10 +101,8 @@ export function openCodeV2Response(result, { status, exchange } = {}) {
       const text = textParts.join("\n");
       if (text.trim()) {
         if (textPhase === "answer") {
-          const projection = bindResponseAnnotationTarget(codexAssistantResponseProjection(text), annotationTarget);
-          answer = projection.text;
-          responseAnnotationReferences = projection.responseAnnotationReferences;
-          responseItemId = step.id;
+          answerParts.push(text);
+          answerAnnotationTarget = annotationTarget;
         } else {
           activityGroups.push({ id: `${textPhase}:${step.id}:${textStart}`,
             sourceItemId: step.id, phase: textPhase, reasoning: text, activities: [],
@@ -114,7 +113,9 @@ export function openCodeV2Response(result, { status, exchange } = {}) {
     };
     for (const [index, part] of parts.entries()) {
       if (part.type === "text") {
-        const phase = index < answerStart ? "commentary"
+        // Responses can label commentary within the final model step, even
+        // when there is no tool call between the commentary and the answer.
+        const phase = part.native?.phase === "commentary" || index < answerStart ? "commentary"
           : status && status !== "completed" ? "partial_answer" : "answer";
         if (phase !== textPhase) flush();
         if (!textParts.length) textStart = index;
@@ -133,7 +134,15 @@ export function openCodeV2Response(result, { status, exchange } = {}) {
     }
     flush();
   }
-  return { answer, responseItemId, responseAnnotationReferences, activityGroups };
+  const projection = bindResponseAnnotationTarget(
+    codexAssistantResponseProjection(answerParts.join("\n")), answerAnnotationTarget,
+  );
+  return {
+    answer: projection.text,
+    responseItemId: answerParts.length ? last.id : undefined,
+    responseAnnotationReferences: projection.responseAnnotationReferences,
+    activityGroups,
+  };
 }
 
 export function openCodeV2Final(result, exchange) {
