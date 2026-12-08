@@ -7992,14 +7992,10 @@ html[data-surface="mobile"]
   border: var(--stream-drop-stroke) solid currentColor;
   box-sizing: border-box;
   content: "";
-  mask-image: linear-gradient(var(--stream-drop-direction),
-    black 11px, transparent 12px calc(100% - 12px), black calc(100% - 11px));
   position: absolute;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator {
-  --stream-drop-direction: to bottom;
-  background: linear-gradient(currentColor 0 0) center / var(--stream-drop-stroke) calc(100% - 18px) no-repeat;
   inset-block: 0;
   width: 28px;
 }
@@ -8024,8 +8020,6 @@ html[data-surface="mobile"]
 }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
-  --stream-drop-direction: to right;
-  background: linear-gradient(currentColor 0 0) center / calc(100% - 18px) var(--stream-drop-stroke) no-repeat;
   height: 28px;
   inset-inline: 0;
   margin-inline: auto;
