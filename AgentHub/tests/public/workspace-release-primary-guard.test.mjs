@@ -52,6 +52,7 @@ test("release guard preserves independent auto-review tooltip rendering", async 
   const help = rendered.map((node) => node.textContent).join("\n");
   assert.match(help, /напрямую/u);
   assert.match(help, /того же провайдера.*моделью Astra исключаются/u);
+  assert.match(help, /OpenCode с моделью OpenAI и Codex.*OpenAI/u);
   assert.match(help, /только если пользователь прямо назвал этот поток/u);
   assert.match(help, /доступность потока и выбор тим-лида не отменяют/iu);
 });
