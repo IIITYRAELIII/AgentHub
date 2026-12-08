@@ -152,8 +152,9 @@ export class WorkspaceCatalogService {
     return this.#store.archiveStream(streamId);
   }
 
-  updateStreamSettings({ streamId, settings = {} } = {}) {
-    return this.#store.updateStreamSettings(streamId, settings);
+  updateStreamSettings({ streamId, settings = {}, mergeSettings = false } = {}) {
+    const next = mergeSettings === true ? { ...this.#store.stream(streamId)?.settings, ...settings } : settings;
+    return this.#store.updateStreamSettings(streamId, next);
   }
 
   streamDeveloperRules({ streamId } = {}) {

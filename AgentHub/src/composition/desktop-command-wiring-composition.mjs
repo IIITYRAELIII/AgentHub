@@ -17,6 +17,7 @@ export function createWorkspaceActions(services) {
     ),
     renameWorkspace: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.renameWorkspace(params),
+      { commandId: params?.clientTraceId, catalogReceipt: params?.catalogReceipt === true, stagePrefix: "workspace-rename" },
     ),
     updateWorkspaceSettings: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.updateWorkspaceSettings(params),
@@ -89,6 +90,7 @@ export function createWorkspaceActions(services) {
     ),
     renameStream: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.renameStream(params),
+      { commandId: params?.clientTraceId, catalogReceipt: params?.catalogReceipt === true, stagePrefix: "stream-rename" },
     ),
     archiveStream: (params) => services.workspaceMutation(
       () => {
@@ -117,7 +119,7 @@ export function createWorkspaceActions(services) {
         }
         return result;
       },
-      { commandId: params?.clientTraceId },
+      { commandId: params?.clientTraceId, catalogReceipt: params?.catalogReceipt === true },
     ),
   };
 }

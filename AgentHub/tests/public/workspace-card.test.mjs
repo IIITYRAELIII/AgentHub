@@ -19,13 +19,16 @@ async function withWorkspace(action) {
     await page.evaluate(() => {
       const original = window.__fixtureBridge.postMessage.bind(window.__fixtureBridge);
       window.__fixtureBridge.postMessage = (message) => {
-        if (!["update-workspace-settings", "rename-workspace", "board-column-comment", "board-column-move"].includes(message.action)) {
+        if (!["update-workspace-settings", "rename-workspace", "board-column-comment", "board-column-move",
+          "update-stream-settings", "rename-stream", "update-stream-rules"].includes(message.action)) {
           return original(message);
         }
         window.__agentHubFixture.log.push(structuredClone(message));
         localStorage.setItem("fixture:bridge-log", JSON.stringify(window.__agentHubFixture.log));
+        const refused = window.__refuseCardAction === message.action;
         setTimeout(() => window.dispatchEvent(new MessageEvent("message", { data: {
-          type: "agenthub:control-result", id: message.id, ok: true, result: window.__agentHubFixture.snapshot,
+          type: "agenthub:control-result", id: message.id, ok: !refused,
+          ...(refused ? { error: "Save refused" } : { result: window.__agentHubFixture.snapshot }),
         } })), 0);
       };
     });
@@ -66,6 +69,8 @@ test("Dialog settings replace the legacy Project picker with a Stream working di
   await page.locator('[data-dialog-settings-toggle]').click();
   assert.equal(await page.locator('[data-dialog-options="project"]').count(), 0);
   await directoryEdit(page, '[data-dialog-working-directory]', "D:\\streams\\current");
+  assert.deepEqual(await bridgeCalls(page, "update-stream-settings"), []);
+  await page.locator("[data-stream-card-submit]").click();
   await page.waitForFunction(() => window.__agentHubFixture.log.some((entry) => entry.action === "update-stream-settings"));
   const [call] = await bridgeCalls(page, "update-stream-settings");
   assert.equal(call.params.streamId, "stream-a");
@@ -128,6 +133,62 @@ test("workspace card saves through existing workspace and board commands", async
   assert.equal(move.columnId, "workspace:workspace-1");
   assert.equal(move.beforeColumnId, null);
 }));
+
+
+for (const scope of ["Workspace", "Stream"]) {
+  test(`${scope} settings confirm local changes and preserve a refused draft`, async () => withWorkspace(async (page) => {
+    const workspace = scope === "Workspace";
+    const open = workspace ? () => openWorkspace(page) : () => page.locator("[data-dialog-settings-toggle]").click();
+    const modal = page.locator(workspace ? "[data-workspace-card-modal]" : "[data-dialog-settings]");
+    const name = modal.locator(workspace ? "[data-workspace-card-name]" : "[data-dialog-stream-name]");
+    const close = modal.locator(workspace ? "[data-workspace-card-close]" : "[data-dialog-settings-close]");
+    const cancel = modal.locator(workspace ? "[data-workspace-card-cancel]" : "[data-stream-card-cancel]");
+    const submit = modal.locator(workspace ? "[data-workspace-card-submit]" : "[data-stream-card-submit]");
+    const confirm = page.locator("[data-settings-close-confirm]");
+    const action = workspace ? "rename-workspace" : "rename-stream";
+
+    await open();
+    const initial = await name.inputValue();
+    await name.fill("Temporary");
+    await name.fill(initial);
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+    assert.equal(await confirm.isVisible(), false);
+
+    await open();
+    await name.fill("Discard immediately");
+    await cancel.click();
+    await modal.waitFor({ state: "hidden" });
+    assert.equal(await confirm.isVisible(), false);
+    assert.deepEqual(await bridgeCalls(page, action), []);
+
+    await open();
+    assert.equal(await name.inputValue(), initial);
+    await name.fill("Keep during confirmation");
+    await page.keyboard.press("Escape");
+    await confirm.waitFor({ state: "visible" });
+    await confirm.getByRole("button", { name: "Отмена", exact: true }).click();
+    assert.equal(await name.inputValue(), "Keep during confirmation");
+    await close.click();
+    await confirm.getByRole("button", { name: "Нет", exact: true }).click();
+    await modal.waitFor({ state: "hidden" });
+    assert.deepEqual(await bridgeCalls(page, action), []);
+
+    await open();
+    await name.fill("Save from confirmation");
+    await close.click();
+    await page.evaluate((command) => { window.__refuseCardAction = command; }, action);
+    await confirm.getByRole("button", { name: "Да", exact: true }).click();
+    await modal.getByRole("alert").waitFor({ state: "visible" });
+    assert.match(await modal.getByRole("alert").innerText(), /Save refused/u);
+    assert.equal(await name.inputValue(), "Save from confirmation");
+    await page.evaluate(() => { delete window.__refuseCardAction; });
+    await submit.click();
+    await modal.waitFor({ state: "hidden" });
+    const attempts = await bridgeCalls(page, action);
+    assert.deepEqual(attempts.map(({ params }) => params.name), ["Save from confirmation", "Save from confirmation"]);
+  }));
+}
 
 test("workspace card no longer exposes the legacy release registry", async () => withWorkspace(async (page) => {
   await openWorkspace(page);

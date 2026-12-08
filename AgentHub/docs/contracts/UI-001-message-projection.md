@@ -62,6 +62,17 @@ and right panel controls. Stream prompt templates and composer shortcuts share
 the same section. Moving the controls preserves their existing local and
 selection-state owners and the conditions for the width and right panel options.
 
+Stream and Workspace cards keep field edits in a local draft. Their bottom
+Cancel discards the draft immediately. The close button and Escape compare
+with the local baseline and ask only when the form has changes. A rejected
+save keeps the draft open. The prompt template editor persists independently
+and keeps a title-only entry available for text input.
+
+Manual Stream dragging marks the projected insertion before drop. An empty
+Workspace is available as a drop destination. Drop projects the new order
+while the catalog request is pending. Rejection removes that projection and
+shows the error without undoing unrelated changes from newer snapshots.
+
 OpenCode chooses reasoning variants from the selected model's native catalog.
 The Stream keeps its stored choices across reopening and catalog changes.
 The model menu expands to fit one-line labels up to the viewport width.

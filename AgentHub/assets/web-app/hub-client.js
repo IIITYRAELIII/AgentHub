@@ -2612,7 +2612,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   const interactiveTrigger = boardMove ? action
     : action === "select-task" ? "stream-selection"
     : action === "cancel-run" ? "stop-run"
-    : action === "move-stream" ? "move-stream"
+    : ["move-stream", "rename-stream", "rename-workspace"].includes(action) ? action
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
     : action === "opencode-credentials" ? "opencode-account" : "";
@@ -5908,11 +5908,12 @@ agentHub.on("task:rename", ({ id, title }) => runAction(async () => {
   ));
   const action = task?.workspaceId ? "rename-workspace" : "rename-task";
   const params = task?.workspaceId ? { workspaceId: task.workspaceId, name: title } : { ...identity, title };
-  applySnapshot(await control(action, params));
+  if (action === "rename-workspace") await commitCatalogChange(action, params);
+  else applySnapshot(await control(action, params));
 }));
-agentHub.on("workspace:rename", ({ workspaceId, name }) => runAction(async () => applySnapshot(
-  await control("rename-workspace", { workspaceId, name }),
-)));
+agentHub.on("workspace:rename", ({ workspaceId, name }) => runAction(
+  () => commitCatalogChange("rename-workspace", { workspaceId, name }),
+));
 agentHub.workspaceFolders.configure({ control, applySnapshot, onImported: () => agentHub.acknowledgeWorkspaceFolderImport() });
 let folderImportStarted = false;
 function maybeImportLegacyWorkspaceFolders(snapshot) {
@@ -5946,6 +5947,7 @@ agentHub.on("workspace:delete-permanently", ({ workspaceId, confirmationName }) 
 }));
 agentHub.on("workspace:create", ({
   name, folderName, folderTarget, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled, beforeColumnId,
+  created, committed, resolve, reject,
 }) => runAction(async () => {
   let snapshot = await control("create-workspace", {
     name,
@@ -5961,8 +5963,12 @@ agentHub.on("workspace:create", ({
   });
   const workspaceId = snapshot.createdWorkspace?.workspace?.id;
   if (workspaceId) {
+    applySnapshot(snapshot);
+    created?.(snapshot.createdWorkspace.workspace);
     if (String(rules ?? "")) {
       snapshot = await control("update-workspace-rules", { workspaceId, content: String(rules) });
+      applySnapshot(snapshot);
+      committed?.("rules");
     }
     snapshot = await control("board-column-move", {
       columnId: `workspace:${workspaceId}`,
@@ -5970,65 +5976,66 @@ agentHub.on("workspace:create", ({
     });
   }
   applySnapshot(snapshot);
-}));
+  resolve?.();
+}, reject));
 agentHub.on("workspace:update", ({
   workspaceId, name, folderName, folderTarget, sourceFolderId, folderChangedByUser, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled,
-  beforeColumnId,
+  beforeColumnId, changed, committed, resolve, reject,
 }) => runAction(async () => {
   if (!lastSnapshot?.boardLayout) {
-    agentHub.toast("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
-    return;
+    throw new Error("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
   }
   const workspace = (lastSnapshot.workspaces ?? []).find((item) => item.id === workspaceId);
-  let snapshot = lastSnapshot;
+  if (!workspace) throw new Error("Workspace больше не доступен.");
+  const edited = (key) => !changed || changed.includes(key);
   const nextSettings = {
-    ...(workspace?.settings ?? {}),
-    workingDirectory: String(workingDirectory ?? "").trim(),
-    taskPrefix: String(taskPrefix ?? "").trim(),
-    releaseWorkflowEnabled: releaseWorkflowEnabled === true,
-    autoReviewEnabled: autoReviewEnabled === undefined
-      ? workspace?.settings?.autoReviewEnabled === true : autoReviewEnabled === true,
+    ...workspace.settings,
+    ...(edited("workingDirectory") ? { workingDirectory: String(workingDirectory ?? "").trim() } : {}),
+    ...(edited("taskPrefix") ? { taskPrefix: String(taskPrefix ?? "").trim() } : {}),
+    ...(edited("releaseWorkflowEnabled") ? { releaseWorkflowEnabled: releaseWorkflowEnabled === true } : {}),
+    ...(edited("autoReviewEnabled") && autoReviewEnabled !== undefined ? { autoReviewEnabled: autoReviewEnabled === true } : {}),
   };
   const moveTarget = folderTarget;
   const folderChanged = folderChangedByUser === true;
-  const settingsChanged = nextSettings.workingDirectory !== String(workspace?.settings?.workingDirectory ?? "")
-    || nextSettings.taskPrefix !== String(workspace?.settings?.taskPrefix ?? "")
-    || nextSettings.releaseWorkflowEnabled !== (workspace?.settings?.releaseWorkflowEnabled === true)
-    || nextSettings.autoReviewEnabled !== (workspace?.settings?.autoReviewEnabled === true);
+  const settingsChanged = ["workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled"]
+    .some((key) => nextSettings[key] !== workspace.settings?.[key]);
   if (settingsChanged) {
-    snapshot = await control("update-workspace-settings", {
-      workspaceId,
-      settings: nextSettings,
-    });
+    applySnapshot(await control("update-workspace-settings", { workspaceId, settings: nextSettings }));
+    committed?.("workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled");
   }
-  if (workspace?.kind !== "system" && name !== workspace?.name) {
-    snapshot = await control("rename-workspace", { workspaceId, name });
+  if (edited("name") && workspace.kind !== "system" && name !== workspace.name) {
+    await commitCatalogChange("rename-workspace", { workspaceId, name });
+    committed?.("name");
   }
-  if (comment !== String(workspace?.comment ?? "")) {
-    snapshot = await control("board-column-comment", { columnId: `workspace:${workspaceId}`, comment });
+  if (edited("comment") && comment !== String(workspace.comment ?? "")) {
+    applySnapshot(await control("board-column-comment", { columnId: `workspace:${workspaceId}`, comment }));
+    committed?.("comment");
   }
   const currentRuleValue = workspace?.developerRules ?? workspace?.rules;
   const currentRules = typeof currentRuleValue === "string"
     ? currentRuleValue
     : String(currentRuleValue?.content ?? "");
-  if (String(rules ?? "") !== currentRules) {
-    snapshot = await control("update-workspace-rules", { workspaceId, content: String(rules ?? "") });
+  if (edited("rules") && String(rules ?? "") !== currentRules) {
+    applySnapshot(await control("update-workspace-rules", { workspaceId, content: String(rules ?? "") }));
+    committed?.("rules");
   }
   const columnId = `workspace:${workspaceId}`;
-  const currentOrder = snapshot.boardLayout?.columnOrder ?? [];
+  const currentOrder = lastSnapshot.boardLayout?.columnOrder ?? [];
   const currentIndex = currentOrder.indexOf(columnId);
   const currentBeforeColumnId = currentIndex < 0 ? null : currentOrder[currentIndex + 1] ?? null;
-  if (beforeColumnId !== currentBeforeColumnId) {
-    snapshot = await control("board-column-move", { columnId, beforeColumnId });
+  if (edited("order") && beforeColumnId !== currentBeforeColumnId) {
+    applySnapshot(await control("board-column-move", { columnId, beforeColumnId }));
+    committed?.("order");
   }
-  applySnapshot(snapshot);
   if (folderChanged && (!folderName || moveTarget)) {
-    await agentHub.workspaceFolders.submit("move", {
+    const receipt = await agentHub.workspaceFolders.submit("move", {
       workspaceId, sourceFolderId,
       target: moveTarget ? { id: moveTarget.id, revision: moveTarget.revision } : null,
     }, { workspaceId, workspaceName: name, targetId: moveTarget?.id ?? null, targetName: String(folderName ?? ""), keyboard: true });
+    if (receipt?.status !== "succeeded") return reject?.(receipt?.error?.message);
   }
-}));
+  resolve?.();
+}, reject));
 function browseHostDirectory(initialPath) {
   return new Promise(resolve => {
     const dialog = document.createElement("dialog");
@@ -6223,15 +6230,33 @@ document.addEventListener("agenthub:board-action", (event) => {
 agentHub.on("workspace:create-from-stream", ({ streamId, name }) => runAction(async () => applySnapshot(
   await control("create-workspace-from-stream", { streamId, name }),
 )));
-agentHub.on("stream:rename", ({ streamId, name }) => runAction(async () => applySnapshot(
-  await control("rename-stream", { streamId, name }),
-)));
+async function commitCatalogChange(action, params) {
+  const started = commandTrace.now();
+  const clientTraceId = params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
+  const response = await control(action, { ...params, clientTraceId, catalogReceipt: true });
+  if (response?.catalogCommitted === true) {
+    commandTrace.record("ui-control", "catalog-commit-received", commandTrace.now() - started, clientTraceId);
+    await refresh({ afterCurrent: true, catalogTraceId: clientTraceId });
+  } else {
+    applySnapshot(response);
+  }
+  commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
+}
+
+agentHub.on("stream:rename", ({ streamId, name }) => runAction(
+  () => commitCatalogChange("rename-stream", { streamId, name }),
+));
 agentHub.on("stream:archive", ({ streamId }) => runAction(async () => applySnapshot(
   await control("archive-stream", { streamId }),
 )));
-agentHub.on("stream:move", ({ streamId, workspaceId, beforeStreamId }) => runAction(async () => applySnapshot(
-  await control("move-stream", { streamId, workspaceId, beforeStreamId }),
-)));
+let streamMoveQueue = Promise.resolve();
+agentHub.on("stream:move", ({ streamId, workspaceId, beforeStreamId, clientTraceId, finish }) => {
+  const queuedAt = commandTrace.now();
+  streamMoveQueue = streamMoveQueue.then(() => runAction(async () => {
+    commandTrace.record("ui-control", "stream-move-client-wait", commandTrace.now() - queuedAt, clientTraceId);
+    await commitCatalogChange("move-stream", { streamId, workspaceId, beforeStreamId, clientTraceId });
+  }, null, clientTraceId)).finally(() => finish?.());
+});
 agentHub.on("stream:rebirth", ({ streamId, provider, taskId: targetTaskId }) => runAction(async () => {
   beginNavigation();
   const identity = exactTaskParams(targetTaskId || selectedTaskId);
@@ -6307,9 +6332,21 @@ agentHub.on("stream:new", ({ workspaceId, streamName }) => {
   });
   return operation;
 });
-agentHub.on("stream:settings-save", ({ streamId, settings }) => runAction(async () => {
-  applySnapshot(await control("update-stream-settings", { streamId, settings }));
-}));
+agentHub.on("stream:save-card", ({ streamId, name, settings, rules, committed, resolve, reject }) => runAction(async () => {
+  if (settings) {
+    applySnapshot(await control("update-stream-settings", { streamId, settings, mergeSettings: true }));
+    committed?.("settings");
+  }
+  if (rules !== undefined) {
+    applySnapshot(await control("update-stream-rules", { streamId, content: rules }));
+    committed?.("rules");
+  }
+  if (name !== undefined) {
+    await commitCatalogChange("rename-stream", { streamId, name });
+    committed?.("name");
+  }
+  resolve?.();
+}, reject));
 let modelCatalogRefresh = null;
 agentHub.on("model-catalog:refresh", ({ manual = false } = {}) => {
   if (modelCatalogRefresh) return;
@@ -6325,10 +6362,6 @@ agentHub.on("model-catalog:refresh", ({ manual = false } = {}) => {
     agentHub.setModelCatalogRefreshing(false);
   });
 });
-agentHub.on("stream:rules-save", ({ streamId, rules }) => runAction(async () => {
-  applySnapshot(await control("update-stream-rules", { streamId, content: String(rules ?? "") }));
-  agentHub.toast("Правила Stream сохранены");
-}));
 agentHub.on("task:archive", ({ id } = {}) => runAction(async () => applySnapshot(
   await control("archive-task", id ? exactTaskParams(id) : exactSelectedTaskParams()),
 )));
@@ -8507,7 +8540,9 @@ function retainSnapshotReadbackTraces(flight) {
   for (const traceId of flight.queueReadbackTraces) pendingQueueReadbackTraces.add(traceId);
 }
 
-async function refresh({ reportError = false, afterSend = false, afterCurrent = false, startObservationId = "" } = {}) {
+async function refresh({
+  reportError = false, afterSend = false, afterCurrent = false, startObservationId = "", catalogTraceId = "",
+} = {}) {
   while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
     // A confirmed send may replace a background Web read once. Other callers
@@ -8537,7 +8572,7 @@ async function refresh({ reportError = false, afterSend = false, afterCurrent = 
     flight.queueReadbackTraces = [...pendingQueueReadbackTraces];
     pendingQueueReadbackTraces.clear();
     const [firstReadbackTrace, ...linkedReadbackTraces] = flight.queueReadbackTraces;
-    const requestTraceId = firstReadbackTrace || (startObservationId ? commandTrace.newId() : "");
+    const requestTraceId = firstReadbackTrace || catalogTraceId || (startObservationId ? commandTrace.newId() : "");
     if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
     for (const traceId of linkedReadbackTraces) {
       commandTrace.record("ui-control", "queue-steer-readback", 0, traceId, { requestTraceId });
