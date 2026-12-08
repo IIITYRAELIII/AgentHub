@@ -35,14 +35,22 @@ test("Whisper script resolves from the packaged Agent Hub root", async () => {
   assert.equal(controller(dataDir).transcribeScript, path.join(dataDir, "transcribe.py"));
 });
 
-test("Telegram transcription does not generate bytecode in its immutable body", async t => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "media-no-bytecode-"));
+test("Telegram transcription returns UTF-8 through a legacy environment without writing bytecode", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "Катя аудио-"));
   t.after(() => rm(directory, { recursive: true }));
-  const python = (await promisify(execFile)("python", ["-I", "-S", "-B", "-c", "import sys; print(sys.executable)"])).stdout.trim();
-  await writeFile(path.join(directory, "whisper_runtime.py"), "VALUE = 'local fixture transcript'\n");
-  await writeFile(path.join(directory, "transcribe.py"), "from whisper_runtime import VALUE\nprint(VALUE)\n");
-  const result = await controller(directory, { pythonExe: python }).runTranscription(path.join(directory, "unused.ogg"));
-  assert.equal(result.trim(), "local fixture transcript");
+  const python = JSON.parse((await promisify(execFile)("python",
+    ["-I", "-S", "-B", "-c", "import json, sys; print(json.dumps(sys.executable))"])).stdout);
++  await writeFile(path.join(directory, "whisper_runtime.py"), "VALUE = 'Проверка речи'\n");
+  await writeFile(path.join(directory, "transcribe.py"),
+    "import sys\nfrom pathlib import Path\nfrom whisper_runtime import VALUE\nprint(VALUE, Path(sys.argv[1]).name)\n");
+  const previous = process.env.PYTHONIOENCODING;
+  process.env.PYTHONIOENCODING = "cp1251";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PYTHONIOENCODING;
+    else process.env.PYTHONIOENCODING = previous;
+  });
+  const result = await controller(directory, { pythonExe: python }).runTranscription(path.join(directory, "Голос 1.ogg"));
+  assert.equal(result.trim(), "Проверка речи Голос 1.ogg");
   await assert.rejects(lstat(path.join(directory, "__pycache__")), { code: "ENOENT" });
 });
 

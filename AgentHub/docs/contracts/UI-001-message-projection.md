@@ -160,6 +160,10 @@ arrives. After a transient failure, a connected preview retries sequentially
 with backoff; this leaves the message, original attachment action, Task
 references and delivery state intact. A superseded source cannot render into a
 newer card.
+For a stored attachment, an unavailable thumbnail does not disable opening
+the original. The HTTP preview route distinguishes a missing original from a
+failed generator, and a subsequent preview request can recover.
+See [ADR-HUB-696](../decisions/ADR-HUB-696-windows-text-boundaries.md).
 
 The Task card's operation action exposes explicit interruption of a bound
 claim/workflow attempt, including pending and UNKNOWN. It reaches the same

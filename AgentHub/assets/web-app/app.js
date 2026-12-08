@@ -11150,6 +11150,11 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
       strip.append(renderQueueAttachmentThumbnail(thumb, item, source, queue, index));
       return;
     }
+    if (readOnly && image && !missing && source && source === item.thumbnailUrl) {
+      thumb.firstElementChild?.addEventListener("error", () => {
+        thumb.replaceChildren(el("span", { class: "attachment-load-label", text: "Открыть" }));
+      }, { once: true });
+    }
     if (readOnly && image && !source && item.id && !missing) observeAttachmentThumbnail(thumb, item, generatedFinal);
     if (!readOnly && removable) {
       thumb.append(el("button", {

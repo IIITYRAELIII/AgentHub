@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import path from "node:path";
 import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 
 import {
@@ -16,6 +16,7 @@ import {
   detectCodexHookExecutionOwner,
   resolveCodexTaskActivity,
   resolveCodexObservedExecutionOwner,
+  readWindowsProcessAncestry,
   readWindowsRolloutProcesses,
 } from "../../../src/providers/codex/codex-runtime-owner.mjs";
 import { TASK_EXECUTION_OWNERS } from "../../../src/domain/task-execution-owner.mjs";
@@ -23,6 +24,19 @@ import { TASK_EXECUTION_OWNERS } from "../../../src/domain/task-execution-owner.
 function snapshot(rootProcessIds, processes) {
   return { rootProcessIds, processes };
 }
+
+test("Windows Codex ancestry returns Unicode arguments from the real PowerShell pipe",
+  { skip: process.platform !== "win32" }, async t => {
+    const marker = "Катя ☃ путь с пробелами";
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1_000)", "--", marker], {
+      windowsHide: true, stdio: "ignore",
+    });
+    const closed = once(child, "close");
+    t.after(async () => { child.kill(); await closed; });
+    await once(child, "spawn");
+    const result = await readWindowsProcessAncestry(child.pid, { timeoutMs: 15_000 });
+    assert.ok(result.processes.find(process => process.processId === child.pid)?.commandLine.includes(marker));
+  });
 
 test("Restart Manager negotiates a growing native process buffer", { skip: process.platform !== "win32" }, async () => {
   const root = path.resolve(import.meta.dirname, "../../..");

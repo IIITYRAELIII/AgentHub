@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [string]$HubOrigin = "",
   [switch]$Uninstall
@@ -107,7 +107,7 @@ if ($action -eq "copy") {
 '@
 
 New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
-Set-Content -LiteralPath $bridgeFile -Value $bridgeScript -Encoding UTF8
+[IO.File]::WriteAllText($bridgeFile, $bridgeScript, [Text.UTF8Encoding]::new($true))
 @{ version = 1; hubOrigin = $normalizedOrigin } |
   ConvertTo-Json -Compress |
   Set-Content -LiteralPath $configFile -Encoding UTF8
