@@ -320,6 +320,19 @@ for (const view of ["chat", "dashboard"]) {
         assert.equal(await marker.count(), 1);
         assert.equal(await marker.evaluate((node) => getComputedStyle(node).pointerEvents), "none");
       }
+      const contour = await marker.evaluate((node) => {
+        const frame = node.parentElement.getBoundingClientRect();
+        const stroke = node.getBoundingClientRect();
+        return {
+          left: frame.left - stroke.left,
+          right: stroke.right - frame.right,
+          frameRadius: Number.parseFloat(getComputedStyle(node.parentElement).borderTopLeftRadius),
+          strokeRadius: Number.parseFloat(getComputedStyle(node, "::after").borderTopLeftRadius),
+        };
+      });
+      assert.equal(contour.left, 2.5);
+      assert.equal(contour.right, 2.5);
+      assert.equal(contour.strokeRadius, contour.frameRadius ? contour.frameRadius + 2.5 : 0);
       await page.keyboard.press("Escape");
       await page.mouse.up();
       await marker.waitFor({ state: "detached" });

@@ -807,6 +807,8 @@
     return {
       dropNode: anchor,
       markerOffset: (position - bounds.top - anchor.clientTop) + "px",
+      frameAbove: previous ?? anchor,
+      frameBelow: before ?? anchor,
       beforeId: before?.dataset.boardTaskId ?? null,
       afterId: before ? null : previous.dataset.boardTaskId,
     };
@@ -863,6 +865,17 @@
       } else {
         indicator ??= node("span", { class: "task-drop-indicator", "aria-hidden": "true" });
         indicator.style.setProperty("--task-drop-offset", offset);
+        const frame = windowTarget.getComputedStyle(dropNode);
+        const above = next.frameAbove && next.frameAbove !== dropNode ? windowTarget.getComputedStyle(next.frameAbove) : frame;
+        const below = next.frameBelow && next.frameBelow !== dropNode ? windowTarget.getComputedStyle(next.frameBelow) : frame;
+        for (const [property, value] of [
+          ["--task-drop-border-left", frame.borderLeftWidth],
+          ["--task-drop-border-right", frame.borderRightWidth],
+          ["--drop-corner-before", above.borderBottomLeftRadius],
+          ["--drop-corner-after", below.borderTopLeftRadius],
+        ]) {
+          indicator.style.setProperty(property, numericCssValue(value) + "px");
+        }
         dropNode.setAttribute("data-task-drop-marker", "");
         dropNode.append(indicator);
       }

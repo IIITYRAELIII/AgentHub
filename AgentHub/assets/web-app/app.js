@@ -6246,6 +6246,7 @@ function streamDropDestination(event) {
     const origin = pairedSeparators ? Math.floor(center) : center;
     visual = {
       target: rightGroup, marker: "between",
+      frames: [left, right],
       markerOffset: origin - rightBounds.left, markerPhase: center - origin,
       markerBlockStart: pairedSeparators ? Math.round(rightBounds.top) - rightBounds.top : 0,
       markerBlockEnd: pairedSeparators ? rightBounds.bottom - Math.round(rightBounds.bottom) : 0,
@@ -6310,12 +6311,20 @@ document.addEventListener("dragover", (event) => {
   }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  const { target, marker, markerOffset, markerPhase, markerBlockStart, markerBlockEnd } = destination;
+  const { target, marker, frames, markerOffset, markerPhase, markerBlockStart, markerBlockEnd } = destination;
   if (streamDropIndicator.parentElement !== target) {
     clearStreamDropMarker();
     target.append(streamDropIndicator);
   }
-  if (target.dataset.streamDropMarker !== marker) target.dataset.streamDropMarker = marker;
+  if (target.dataset.streamDropMarker !== marker) {
+    const horizontal = marker === "above" || marker === "below";
+    const before = getComputedStyle(frames?.[0] ?? target);
+    const after = frames ? getComputedStyle(frames[1]) : before;
+    streamDropIndicator.style.setProperty("--drop-corner-before",
+      (Number.parseFloat(horizontal ? before.borderBottomLeftRadius : before.borderTopRightRadius) || 0) + "px");
+    streamDropIndicator.style.setProperty("--drop-corner-after", (Number.parseFloat(after.borderTopLeftRadius) || 0) + "px");
+    target.dataset.streamDropMarker = marker;
+  }
   if (markerOffset != null) {
     for (const [property, value] of [
       ["--stream-drop-offset", markerOffset],
