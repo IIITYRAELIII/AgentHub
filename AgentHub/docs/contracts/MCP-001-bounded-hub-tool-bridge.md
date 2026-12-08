@@ -33,6 +33,37 @@ No `hub_release_*` request is admitted. Historical receipts are preserved; no
 release worker resumes them. The Task and generic original-receipt invariants
 below remain applicable. See REL-001 for the retained Task-only integration.
 
+## Codex Stream browser sessions
+
+An authenticated managed agent Stream starts the Hub-owned Chromium through
+`hub_browser_session connect`. An omitted mode starts headless or joins the
+current browser. An explicit headed request shows a window on the Hub machine's
+active Windows desktop. Both modes use the same persistent profile, with one
+Chromium owner at a time. A mode change requires no working tabs or admitted
+commands. The old process exits before the profile can be reopened. Status
+and schema discovery cannot start the browser.
+The user shells carry no Browser view, frame polling or browser-control command.
+An idle grace permits the first tab to open after startup. With no working
+tabs or admitted browser commands the context closes after that grace, once.
+Unverified popups cannot hold a Stream's close or delay idle retirement. A later
+connect uses the same profile. Hub shutdown closes the context even with
+working tabs, and the RuntimeHost Job owns its Windows process tree.
+
+The official Playwright MCP programmatic connection receives the selected
+Page from the shared context. Selection and last-listed indices belong to
+the Stream across turns and Thread rotation. A closed Page cannot redirect
+a command to another tab. Agent close and disconnect close only exact tabs
+opened by that Stream, including its popups. Named snapshots and screenshots
+stay in the Stream's output directory. Callers cannot choose a debugger
+endpoint, executable, profile path, or arbitrary host-side Playwright code.
+First use lazily installs the Chromium version pinned by the official MCP.
+See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
+
+OpenCode obtains the shared MCP tool catalog through its private native bridge.
+Hub supplies caller credentials after verifying the exact live native call.
+All providers use the same permission checks and durable mutation receipts.
+See [ADR-HUB-676: Shared agent tools](../decisions/ADR-HUB-676-shared-agent-tools.md).
+
 ## Bounded Task intake before a durable receipt
 
 Task submission retains the existing catalog queue and its unchanged contention

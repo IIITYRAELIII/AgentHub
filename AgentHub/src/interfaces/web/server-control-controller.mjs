@@ -9,13 +9,16 @@ import {
   setAgentHubAutostart,
   updateRootAgents,
 } from "./server-page.mjs";
-import { updateServerConfiguration } from "./server-configuration.mjs";
+import { bindInstalledOpenCode, updateServerConfiguration } from "./server-configuration.mjs";
+import { provisionOpenCode, supportsOpenCodeInstallation } from "../../providers/opencode/opencode-installation.mjs";
+import { OPEN_CODE_MANAGED_RELEASE } from "../../providers/opencode/opencode-release.mjs";
 
 export class ServerControlController {
   #pendingConfiguration = {};
   #configurationWrites = Promise.resolve();
   #settings = {};
   #settingsReads = new Map();
+  #openCodeInstallation = "available";
 
   constructor({
     config,
@@ -41,6 +44,8 @@ export class ServerControlController {
     providerLogin = null,
     githubAccount = null,
     openCodeCredentials = null,
+    installOpenCode = provisionOpenCode,
+    canInstallOpenCode = supportsOpenCodeInstallation(),
   } = {}) {
     if (!config) throw new TypeError("config is required");
     if (typeof desktopSnapshot !== "function") throw new TypeError("desktopSnapshot is required");
@@ -70,6 +75,8 @@ export class ServerControlController {
     this.providerLogin = providerLogin;
     this.githubAccount = githubAccount;
     this.openCodeCredentials = openCodeCredentials;
+    this.installOpenCode = installOpenCode;
+    this.canInstallOpenCode = canInstallOpenCode;
   }
 
   async snapshot({ activeCount = this.activeCount(), restart = null } = {}) {
@@ -106,7 +113,7 @@ export class ServerControlController {
   }
 
   projectSnapshot({ activeCount = this.activeCount(), restart = null } = {}) {
-    return this.createPageSnapshot({
+    const snapshot = this.createPageSnapshot({
       config: this.config,
       pendingConfiguration: this.#pendingConfiguration,
       processId: this.processId,
@@ -120,6 +127,32 @@ export class ServerControlController {
       accounts: this.providerLogin?.snapshot() ?? [],
       githubAccount: this.#settings.githubAccount,
     });
+    return this.canInstallOpenCode && !this.config.openCode
+      ? { ...snapshot, openCodeInstallation: this.#openCodeInstallation,
+        openCodeInstallationVersion: OPEN_CODE_MANAGED_RELEASE.version } : snapshot;
+  }
+
+  startOpenCodeInstallation(restartServer) {
+    if (!this.canInstallOpenCode || this.config.openCode) throw new Error("Установка OpenCode недоступна");
+    if (["installing", "restarting"].includes(this.#openCodeInstallation)) {
+      return { status: this.#openCodeInstallation };
+    }
+    this.#openCodeInstallation = "installing";
+    void this.#installAndRestartOpenCode(restartServer);
+    return { status: this.#openCodeInstallation };
+  }
+
+  async #installAndRestartOpenCode(restartServer) {
+    try {
+      const executable = await this.installOpenCode(this.config.configPath);
+      const bind = this.#configurationWrites.then(() => bindInstalledOpenCode(this.config.configPath, executable));
+      this.#configurationWrites = bind.catch(() => {});
+      await bind;
+      this.#openCodeInstallation = "restarting";
+      await restartServer();
+    } catch {
+      this.#openCodeInstallation = "failed";
+    }
   }
 
   #requireProviderLogin() {

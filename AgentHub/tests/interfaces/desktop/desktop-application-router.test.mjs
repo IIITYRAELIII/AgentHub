@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import { createServer, request } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { createDesktopApplicationRouter } from "../../../src/interfaces/desktop/desktop-application-router.mjs";
+import { createRuntimeHealth } from "../../../src/application/runtime-health.mjs";
+import { deviceSessionMessage, TrustedDeviceStore } from "../../../src/infrastructure/persistence/trusted-device-store.mjs";
+import { MiniAppServer } from "../../../src/interfaces/web/mini-app-server.mjs";
+import { createLocalWebviewSession } from "../../../src/interfaces/web/local-webview-session.mjs";
 
 function router(calls, { omit = [], overrides = {} } = {}) {
   const handler = async (params) => ({ params });
@@ -624,6 +633,83 @@ test("trusted devices may delegate enrollment and owner authority controls serve
       context: { source, userId: "7" },
     }));
   }
+});
+
+test("the browser panel command is unavailable to each desktop and web source", async () => {
+  const control = router([]);
+  for (const source of ["desktop-control", "local-mini-app", "local-vscode-webview",
+    "trusted-device", "telegram-mini-app", undefined]) {
+    await assert.rejects(control.handleDesktopControl({
+      action: "browser-panel", params: { action: "start" }, context: { source },
+    }), /Неизвестная desktop-команда/u);
+  }
+});
+
+test("paired domain, local Web and VS Code reject old browser commands", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-domain-browser-"));
+  const secret = "b".repeat(43);
+  const devices = new TrustedDeviceStore({ filePath: path.join(root, "devices.json") });
+  const health = createRuntimeHealth();
+  health.begin();
+  health.complete();
+  const control = router([]);
+  const service = new MiniAppServer({ port: 0, health, localAccessSecret: secret, deviceStore: devices,
+    journalDatabase: { subscribe: () => () => {}, version: "browser-fixture", html: () => "" },
+    controlHandler: control.handleDesktopControl });
+  let proxy;
+  t.after(async () => {
+    proxy?.closeAllConnections();
+    if (proxy?.listening) await new Promise(resolve => proxy.close(resolve));
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await devices.load();
+  const { url } = await service.start();
+  proxy = createServer((incoming, outgoing) => {
+    const upstream = request(new URL(incoming.url, url), { method: incoming.method, headers: {
+      ...incoming.headers, host: "hub-browser.test", "x-forwarded-for": "203.0.113.42", "x-forwarded-proto": "https",
+    } }, response => {
+      outgoing.writeHead(response.statusCode, response.headers);
+      response.pipe(outgoing);
+    });
+    outgoing.on("close", () => upstream.destroy());
+    upstream.on("error", () => outgoing.destroy());
+    incoming.pipe(upstream);
+  });
+  await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  const domain = `http://127.0.0.1:${proxy.address().port}`;
+  const controlAt = (base, headers, params, action = "browser-panel") => fetch(new URL("/api/control", base), {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ action, params }),
+  });
+  assert.equal((await controlAt(domain, {}, { action: "start", source: "local-mini-app" })).status, 401);
+  const origin = "https://hub-browser.test";
+  const keys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const pairing = await devices.createPairing("42");
+  const { device } = await devices.pair({ code: pairing.code, name: "Domain fixture", platform: "Windows",
+    publicKey: Buffer.from(await webcrypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url") });
+  const challenge = await devices.createChallenge({ deviceId: device.id, origin });
+  const proof = deviceSessionMessage({ ...challenge, origin, deviceId: device.id });
+  const signature = Buffer.from(await webcrypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" }, keys.privateKey, Buffer.from(proof),
+  )).toString("base64url");
+  const session = await devices.createSession({ deviceId: device.id, challengeId: challenge.challengeId, signature });
+  const headers = { Cookie: `agent_hub_device=${session.token}` };
+  const local = await fetch(new URL("/api/local-session", url), {
+    method: "POST", headers: { Authorization: `local ${secret}`, "Content-Type": "application/json" }, body: "{}",
+  });
+  const auth = { Cookie: local.headers.get("set-cookie").split(";", 1)[0] };
+  const webview = { Authorization: `webview ${createLocalWebviewSession(secret).token}` };
+  for (const [base, sessionHeaders] of [[url, auth], [url, webview], [domain, headers]]) {
+    assert.equal((await controlAt(base, sessionHeaders, {}, "snapshot")).status, 200);
+    for (const action of ["start", "view", "new", "navigate", "close"]) {
+      const response = await controlAt(base, sessionHeaders, { action });
+      assert.equal(response.status, 400);
+      assert.match((await response.json()).error, /Неизвестная desktop-команда/u);
+    }
+  }
+  assert.equal((await controlAt(domain, headers, {}, "update-server-configuration")).status, 400);
+  await devices.revoke("42", device.id);
+  assert.equal((await controlAt(domain, headers, { action: "view" })).status, 403);
 });
 
 test("remote sources keep listing and revoking trusted devices", async () => {

@@ -123,6 +123,22 @@ namespace AgentHub.RuntimeHost
         [DllImport("advapi32.dll")]
         private static extern bool IsTokenRestricted(IntPtr token);
         [DllImport("user32.dll")]
+        private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+        [DllImport("user32.dll")]
+        private static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetThreadDesktop(uint thread);
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value,
+            uint length, out uint required);
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool WTSQuerySessionInformation(IntPtr server, int session, int kind,
+            out IntPtr value, out int bytes);
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr value);
+        [DllImport("user32.dll")]
         private static extern IntPtr GetShellWindow();
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -517,9 +533,43 @@ namespace AgentHub.RuntimeHost
             return exit;
         }
 
+        private static bool IsDefaultDesktop(IntPtr desktop)
+        {
+            const int userObjectName = 2;
+            var name = new StringBuilder(256);
+            uint required;
+            return desktop != IntPtr.Zero
+                && GetUserObjectInformation(desktop, userObjectName, name, (uint)name.Capacity * sizeof(char), out required)
+                && String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool HasBrowserDesktop()
+        {
+            const int connectionState = 8;
+            const int active = 0;
+            const uint readDesktopObjects = 1;
+            int session;
+            using (Process self = Process.GetCurrentProcess()) session = self.SessionId;
+            if (session == 0 || !Environment.UserInteractive || !IsDefaultDesktop(GetThreadDesktop(GetCurrentThreadId())))
+                return false;
+            IntPtr state;
+            int bytes;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, session, connectionState, out state, out bytes))
+                return false;
+            try
+            {
+                if (state == IntPtr.Zero || bytes < sizeof(int) || Marshal.ReadInt32(state) != active) return false;
+            }
+            finally { WTSFreeMemory(state); }
+            IntPtr input = OpenInputDesktop(0, false, readDesktopObjects);
+            try { return IsDefaultDesktop(input); }
+            finally { if (input != IntPtr.Zero) CloseDesktop(input); }
+        }
+
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.Length == 1 && args[0] == "--check-browser-desktop") return HasBrowserDesktop() ? 0 : 2;
             if (args.Length > 0 && args[0] == "--publish-lock-directory") return PublishLockDirectoryMode(args);
             string runtimeRoot = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(
                 Path.DirectorySeparatorChar,

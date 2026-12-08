@@ -2556,7 +2556,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : action === "cancel-run" ? "stop-run"
     : action === "move-stream" ? "move-stream"
     : action === "deferred-input" ? "deferred-input"
-    : action === "send-message" ? "send-message" : "";
+    : action === "send-message" ? "send-message"
+    : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
     await commandTrace.measure("ui-control", "http-history-local-session", () => localSessionReady, historyTraceId);
@@ -2566,7 +2567,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
   } else {
     await localSessionReady;
   }
-  const commandId = previewAccess?.commandId ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
+  const commandId = previewAccess?.commandId
+    ?? (action === "submit-bug-report" && params.reportId ? params.reportId : crypto.randomUUID());
   const tracedControl = Boolean(interactiveTrigger)
     || ["send-message", "runtime-health", "snapshot", "open-turn", "workspace-message-open", "board-task-read"].includes(action);
   const controlTraceId = tracedControl ? params.clientTraceId : "";
@@ -2624,7 +2626,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     shouldRetry: (error) => !HTTP_CONTROL_NO_GATEWAY_RETRY.has(action) && !signal?.aborted
       && String(error?.code ?? "") === "AGENT_HUB_HTTP_GATEWAY",
   });
-  if (payload.receiptId === commandId) {
+  if (commandId && payload.receiptId === commandId) {
     void acknowledgeLocalControl(commandId).catch((error) => {
       console.warn(`Agent Hub control acknowledgement failed: ${error.message}`);
     });
@@ -3770,8 +3772,9 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     mode: settings.modeOptions ?? [],
   });
   agentHub.setOwnerAccess?.(snapshot.ownerAccess === true);
-  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true
-    && (snapshot.ownerAccess ?? localWorkspaceFilesAvailable));
+  const openCodeOwner = snapshot.ownerAccess ?? localWorkspaceFilesAvailable;
+  agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && openCodeOwner,
+    Boolean(snapshot.server?.openCodeInstallation) && openCodeOwner);
   const selectedDraft = tasks.find((task) => task.id === effectiveSelectedId && task.draftStream);
   agentHub.setSelection(window.AgentHubSnapshotTransport.selectionFromSnapshotSettings(
     settings,
@@ -7625,32 +7628,132 @@ async function openCodeOwnerAccess() {
   return lastSnapshot?.ownerAccess ?? await hasLocalWorkspaceFileAccess();
 }
 
-let openCodeRequest = null;
+let openCodeSaved = null;
+let openCodeCatalog = null;
+let openCodeSavedVersion = 0;
+let openCodeCatalogVersion = 0;
+let openCodeMutation = null;
+const openCodeReads = new Map();
+
+function publishOpenCodeAccounts(status, busy = false) {
+  const saved = new Map((openCodeSaved ?? []).map(provider => [provider.id, provider]));
+  const providers = (openCodeCatalog ?? []).flatMap(provider => {
+    const account = saved.get(provider.id);
+    if (account) {
+      saved.delete(provider.id);
+      return [{ ...provider, ...account, name: provider.name, available: provider.available,
+        connected: provider.connected, models: provider.models, saved: true }];
+    }
+    return provider.available === false ? [] : [{ ...provider, saved: false, connected: false, models: [] }];
+  });
+  providers.push(...saved.values());
+  if (openCodeCatalog) {
+    openCodeModels = window.AgentHubStreamTabs.openCodeModelOptions(providers);
+    agentHub.setOptions({ modelOptionsByProvider: {
+      ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
+    } });
+  }
+  agentHub.setOpenCodeProviders(openCodeSaved || openCodeCatalog ? providers : null, status, busy);
+}
+
+async function openCodeCredentialTransport(params, clientTraceId) {
+  if (!await openCodeOwnerAccess()) throw new Error();
+  return controlTransport("opencode-credentials", { ...params, clientTraceId });
+}
+
+function readOpenCodeSection(section, { clientTraceId = commandTrace.newId(),
+  started = commandTrace.now(), dialog = false } = {}) {
+  const saved = section === "saved";
+  const version = saved ? openCodeSavedVersion : openCodeCatalogVersion;
+  const isCurrent = () => version === (saved ? openCodeSavedVersion : openCodeCatalogVersion);
+  const existing = openCodeReads.get(section);
+  const request = existing?.version === version ? existing : { version, clientTraceId };
+  if (request === existing) {
+    if (clientTraceId !== request.clientTraceId) commandTrace.record("ui-control",
+      "opencode-account-read-join", 0, clientTraceId, { section, requestTraceId: request.clientTraceId });
+  } else {
+    if (saved && !openCodeSaved) publishOpenCodeAccounts("Загрузка…");
+    if (!saved) agentHub.setOpenCodeCatalogStatus("loading");
+    request.promise = commandTrace.measure("ui-control", "opencode-account-" + section,
+      () => openCodeCredentialTransport({ operation: "list", view: section }, clientTraceId), clientTraceId)
+      .then(({ providers }) => {
+        if (!isCurrent()) return false;
+        if (saved) {
+          openCodeSaved = providers.filter(provider => provider.saved || provider.connected);
+          publishOpenCodeAccounts("", Boolean(openCodeMutation));
+        } else {
+          openCodeCatalog = providers;
+          agentHub.setOpenCodeCatalogStatus("ready");
+          publishOpenCodeAccounts(undefined, Boolean(openCodeMutation));
+        }
+        return true;
+      }).catch(() => {
+        if (isCurrent()) {
+          if (saved) publishOpenCodeAccounts("Подключение OpenCode не обновилось", Boolean(openCodeMutation));
+          else agentHub.setOpenCodeCatalogStatus("error");
+        }
+        return false;
+      }).finally(() => {
+        if (openCodeReads.get(section) === request) openCodeReads.delete(section);
+      });
+    openCodeReads.set(section, request);
+  }
+  if (dialog) void request.promise.then(applied => {
+    if (applied) commandTrace.afterPaint("ui-render", "opencode-account-" + section + "-paint", started,
+      clientTraceId, { section }, null, () => isCurrent() && Boolean(document.querySelector("[data-opencode-providers]")?.open));
+  });
+  return request.promise;
+}
+
 function requestOpenCodeCredentials(params) {
-  if (openCodeRequest) return openCodeRequest;
-  agentHub.setOpenCodeProviders(null, "Загрузка…", true);
-  openCodeRequest = (async () => {
+  if (openCodeMutation) return openCodeMutation;
+  const clientTraceId = commandTrace.newId();
+  const changesKey = params.operation === "save" || params.operation === "remove";
+  ++openCodeSavedVersion;
+  if (changesKey) ++openCodeCatalogVersion;
+  publishOpenCodeAccounts("Загрузка…", true);
+  openCodeMutation = (async () => {
     try {
-      if (!await openCodeOwnerAccess()) throw new Error();
-      const { providers } = await controlTransport("opencode-credentials", params);
-      openCodeModels = window.AgentHubStreamTabs.openCodeModelOptions(providers);
-      agentHub.setOptions({ modelOptionsByProvider: {
-        ...lastSnapshot?.settings?.modelOptionsByProvider, opencode: openCodeModels,
-      } });
-      agentHub.setOpenCodeProviders(providers, params.operation === "remove" ? "Ключ удалён"
+      const { providers } = await openCodeCredentialTransport({ ...params, view: "saved" }, clientTraceId);
+      openCodeSaved = providers.filter(provider => provider.saved || provider.connected);
+      if (changesKey) {
+        openCodeCatalog = openCodeCatalog?.map(provider => provider.id === params.provider
+          ? { ...provider, connected: false, models: [] } : provider) ?? null;
+      }
+      publishOpenCodeAccounts(params.operation === "remove" ? "Ключ удалён"
         : params.operation === "set-budget" ? "Месячный ориентир сохранён"
         : params.operation === "save" ? "Ключ сохранён" : "");
     } catch (error) {
-      agentHub.setOpenCodeProviders(null,
+      publishOpenCodeAccounts(
         /^(?:Завершите активные ходы OpenCode|Введите сумму в USD|Выберите день сброса)/u.test(error?.message ?? "")
           ? error.message : "Подключение OpenCode не обновилось");
     }
-  })().finally(() => { openCodeRequest = null; });
-  return openCodeRequest;
+  })().finally(() => {
+    openCodeMutation = null;
+    if (changesKey) {
+      ++openCodeCatalogVersion;
+      void readOpenCodeSection("catalog", { clientTraceId });
+    }
+  });
+  return openCodeMutation;
 }
 agentHub.bindOpenCodeCredentialHandler(requestOpenCodeCredentials);
-agentHub.on("opencode:credentials", () => requestOpenCodeCredentials({ operation: "list" }));
-agentHub.on("opencode:models", () => requestOpenCodeCredentials({ operation: "list" }));
+agentHub.on("opencode:install", async () => {
+  try {
+    const result = await controlTransport("opencode-install");
+    agentHub.setOpenCodeInstallResult(result.status);
+  } catch {
+    agentHub.setOpenCodeInstallResult("failed");
+  }
+});
+agentHub.on("opencode:credentials", (options = {}) => {
+  if (!openCodeMutation) void readOpenCodeSection("saved", options);
+  if (options.dialog) void readOpenCodeSection("catalog", options);
+});
+agentHub.on("opencode:models", (options = {}) => {
+  if (!openCodeSaved && !openCodeMutation) void readOpenCodeSection("saved");
+  void readOpenCodeSection("catalog", options);
+});
 let openCodeUsageRequest = 0;
 agentHub.on("opencode:usage", async params => {
   const request = ++openCodeUsageRequest;

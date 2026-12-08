@@ -37,14 +37,15 @@ writer does not occupy the provider slot. Native external work keeps the queue b
 the existing command trace records the native activity read with the queued
 command ID.
 
-Both native Hub read tools retain the same Workspace, Stream, Thread and active
-invocation checks. The V2 plugin is release-owned and uses the existing private
-loopback bridge. OpenCode reads only the two registered tools. The plugin
-cannot broaden Hub tool permissions. It receives credentials for the private
-bridge from the server configuration, outside the message and model payload.
-The module strips private server and provider environment values before
-ordinary shell execution. A fresh managed turn requires the release-owned
-module to be active in that working directory.
+OpenCode V1 and V2 discover tools from the same Hub MCP catalog as other
+managed providers. The private loopback bridge removes the context token
+argument from the native schemas. Hub supplies that token only after exact
+Stream, session, turn, assistant item, native call ID and argument validation.
+A repeated delivery of the same active native call joins its original dispatch.
+Hub tool authorization and durable mutation receipts use the normal MCP handler.
+The V2 plugin is release-owned and strips private server and provider
+environment values before ordinary shell execution. A fresh managed V2 turn
+requires the module to be active in that working directory.
 
 The OpenCode selector measures the menu's natural width, caps it to the
 viewport, and wraps labels only when the available width runs out. The
@@ -52,6 +53,21 @@ selected value also wraps in its fixed settings column. Catalog sorting and
 model IDs remain independent of menu geometry.
 
 ## Upgrade and verification
+
+The Hub install button writes a relative path under
+`toolchains/opencode/<version>/opencode.exe` to identify a managed installation.
+Each Hub release selects the managed version, archive length, and SHA-256
+checksums for the official ZIP and its executable in `opencode-release.mjs`.
+The recipient installer uses the incoming runtime's pin before switching the
+Hub pointer. A retained relative path therefore also works after rollback.
+An external configured executable remains an explicit choice.
+
+The first release with the new installer keeps OpenCode 2.4.5 so a predecessor's
+Hub-hosted stopped handoff can install it with the existing binary. Later pin
+changes use the new handoff, which selects the incoming manager even after
+the verified package tree has already moved. The public recipient installer
+already loads the incoming manager and supports a direct update from earlier
+versions.
 
 The 2.4.5 OpenCode data lives in a versioned private directory under the Hub
 OpenCode profile. On first startup Hub uses SQLite backup to seed the new

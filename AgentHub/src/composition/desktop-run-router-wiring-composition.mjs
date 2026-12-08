@@ -272,7 +272,7 @@ export function createDesktopRunRouterWiring({
       deferredInput: runInputs.desktopDeferredInput,
       statusDetails: desktop.statusDetails,
       speakLastAnswer: desktop.speakLastAnswer,
-      restartServer: desktop.restartServer,
+      restartServer: () => desktop.restartServer(),
       restartPackage: desktop.restartPackage,
       resumePackage: desktop.resumePackage,
       setAutostart: services.setAutostart,
@@ -283,6 +283,9 @@ export function createDesktopRunRouterWiring({
       cancelGitHubLogin: services.cancelGitHubLogin,
       disconnectGitHub: services.disconnectGitHub,
       openCodeCredentials: services.openCodeCredentials,
+      startOpenCodeInstallation: () => services.startOpenCodeInstallation(
+        () => desktop.restartServer({ manualCutover: false }),
+      ),
       submitProviderLoginCode: services.submitProviderLoginCode,
       cancelProviderLogin: services.cancelProviderLogin,
       readPreTurnInstructions: services.readPreTurnInstructions,

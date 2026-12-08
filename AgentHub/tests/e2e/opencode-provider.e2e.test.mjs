@@ -19,6 +19,9 @@ import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../../src/providers/opencode/opencode-host-integrations.mjs";
+import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
+import { HubMcpServer } from "../../src/interfaces/mcp/hub-mcp-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
 import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
 import { launchBrowser } from "../public/composer-production.fixture.mjs";
@@ -325,6 +328,128 @@ test("native OpenCode applies a model variant and keeps Plan read-only before Wo
 
 const v2Executable = process.env.AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE;
 
+test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval to shell", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-host-tools-"));
+  const directory = path.join(root, "repo");
+  const home = path.join(root, "home");
+  const skill = path.join(home, ".agents", "skills", "fixture-skill");
+  const brokerDirectory = path.join(root, "Tyrael", "McpLazyShared");
+  const modelWires = [];
+  const mcpCalls = [];
+  const mcpAttempts = new Set();
+  const mcpTool = "1c-mcp_fixture_write";
+  const settings = { mode: "default", autoApprove: true };
+  const token = "synthetic-broker-token";
+  const upstream = createServer((request, response) => void (async () => {
+    if (request.url === "/api.json") {
+      const model = { id: OPEN_CODE_MODEL, name: "Synthetic tools", release_date: "2026-01-01",
+        reasoning: false, attachment: false, tool_call: true, cost: { input: 1, output: 1 },
+        limit: { context: 128_000, output: 8_192 } };
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: { id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai",
+          models: { [OPEN_CODE_MODEL]: model } },
+      }));
+      return;
+    }
+    if (request.method !== "POST") { response.writeHead(405).end(); return; }
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)).toString("utf8"));
+    if (request.url === "/mcp/1c-mcp") {
+      assert.equal(request.headers.authorization, "Bearer " + token);
+      if (body.id == null) { response.writeHead(202).end(); return; }
+      const results = {
+        initialize: { protocolVersion: "2025-06-18", capabilities: { tools: {} },
+          serverInfo: { name: "fixture-1c-mcp", version: "1.0.0" } },
+        "tools/list": { tools: [{ name: "fixture_write", description: "Increment a synthetic 1C counter",
+          annotations: { readOnlyHint: false, destructiveHint: true },
+          inputSchema: { type: "object", properties: {}, additionalProperties: false } }] },
+        "tools/call": { content: [{ type: "text", text: "BROKER-TOOL-OK" }] },
+      };
+      if (body.method === "tools/call") mcpCalls.push(body.params.name);
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: body.id, result: results[body.method] ?? {},
+      }));
+      return;
+    }
+    const tools = (body.tools ?? []).map(tool => tool.name);
+    const outputs = (body.input ?? []).filter(item => item.type === "function_call_output");
+    const id = modelWires.push({ tools, outputs });
+    if (id === 1 && tools.includes("shell")) {
+      const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
+      toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+    } else if (id === 2 && tools.includes("skill")) {
+      toolResponse(response, id, "skill", { id: "fixture-skill" });
+    } else if (tools.includes(mcpTool)) {
+      const mode = settings.mode === "plan" ? "plan" : settings.autoApprove ? "work-auto" : "work";
+      if (mcpAttempts.has(mode)) return textResponse(response, id, "Native capability checks finished");
+      mcpAttempts.add(mode);
+      toolResponse(response, id, mcpTool, {});
+    } else await textResponse(response, id, "Native capability checks finished");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const { port } = upstream.address();
+  const origin = "http://127.0.0.1:" + port;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable, allowTools: false }, profileDirectory: path.join(root, "profile"),
+    baseURL: origin + "/v1", modelsURL: origin,
+    hostIntegrations: () => readOpenCodeHostIntegrations({ home, localAppData: root }),
+  });
+  try {
+    await Promise.all([mkdir(directory), mkdir(skill, { recursive: true }), mkdir(brokerDirectory, { recursive: true })]);
+    await writeFile(path.join(skill, "SKILL.md"),
+      "---\nname: fixture-skill\ndescription: Check skill discovery\n---\n\nSKILL-INSTRUCTIONS-OK\n");
+    await writeFile(path.join(brokerDirectory, "config.json"), JSON.stringify({
+      host: "127.0.0.1", port, token, facades: [{ id: "1c-mcp" }],
+    }));
+    await server.vault.update("openai", "synthetic-only");
+    const terminals = new Map();
+    const provider = createOpenCodeProvider({
+      server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
+      resolveModel: connection => server.modelFor(connection, "openai/" + OPEN_CODE_MODEL, settings),
+      saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
+    });
+    const task = await provider.createTask();
+    const runTurn = async message => {
+      const run = createManagedTaskRun(task);
+      await provider.launchTurn(run, message);
+      assert.equal((await waitFor(() => terminals.get(run.turnId), message)).status, "completed");
+    };
+    await runTurn("Verify Work tools");
+    assert.ok(modelWires[0].tools.includes("shell"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
+    assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
+    assert.deepEqual(mcpCalls, ["fixture_write"]);
+    for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
+      assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
+    }
+    settings.mode = "plan";
+    await runTurn("Verify Plan tools");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Plan advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Plan receives the MCP result");
+    Object.assign(settings, { mode: "default", autoApprove: false });
+    await runTurn("Verify Work without auto-approval");
+    assert.equal(modelWires.at(-1).tools.includes("shell"), false);
+    assert.equal(modelWires.at(-1).tools.includes("patch"), false);
+    assert.ok(modelWires.at(-1).tools.includes(mcpTool), "Work without auto-approval advertises 1C MCP");
+    assert.ok(JSON.stringify(modelWires.at(-1).outputs).includes("BROKER-TOOL-OK"), "Work receives the MCP result");
+    assert.deepEqual(mcpCalls, ["fixture_write", "fixture_write", "fixture_write"]);
+    assert.deepEqual([...mcpAttempts], ["work-auto", "plan", "work"]);
+  } finally {
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
 test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact session", {
   skip: !v2Executable || process.platform !== "win32", timeout: 90_000,
 }, async t => {
@@ -429,9 +554,10 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
       return server.modelFor(connection, "openai/" + (settings.model ?? OPEN_CODE_MODEL), settings);
     },
     resolveSpendScope: run => ({ workspaceId: "fixture-workspace", streamId: run.streamId }),
-    callHubRead: async (run, name, args) => {
+    listHubTools: () => HubMcpService.prototype.tools.call({}),
+    callHubTool: async (run, name, args) => {
       toolReads.push({ stream: run.streamId, name, args });
-      return { result: "task-probe-success" };
+      return { content: [{ type: "text", text: "task-probe-success" }], isError: false };
     },
     saveState: async () => {}, reindexRun() {}, complete: async (run, result) => terminals.set(run.turnId, result),
   });
@@ -1075,10 +1201,40 @@ async function openCodeBrowserFixture(executable, v2, t) {
     };
     await openHubPage();
     assert.match(await page.title(), /Agent Hub/u);
+    const accountRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "saved");
     await openAccounts();
     await accountSummary.getByText("Ключи пока не добавлены").waitFor();
     assert.equal(await account.locator("input").count(), 0);
+    const catalogRead = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+      && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials"
+      && request.postDataJSON()?.params?.view === "catalog");
     await openProviderDialog();
+    const [savedTraceId, catalogTraceId] = (await Promise.all([accountRead, catalogRead]))
+      .map(request => request.postDataJSON().params.clientTraceId);
+    const accountTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+    try {
+      const readSpans = accountTrace.prepare("SELECT stage, outcome, monotonic_duration_ms AS ms, metadata_json AS metadata"
+        + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
+      const measured = await waitFor(() => {
+        const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
+        const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
+        const savedStages = new Set(saved.map(span => span.stage));
+        const catalogStages = new Set(catalog.map(span => span.stage));
+        return ["opencode-account-vault", "opencode-account-budget", "response-send"]
+          .every(stage => savedStages.has(stage))
+          && ["opencode-account-connect", "opencode-catalog-attempt", "response-send"]
+            .every(stage => catalogStages.has(stage))
+          && catalog.some(span => span.stage === "ui-render"
+            && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
+          && { saved, catalog };
+      }, "saved account and native catalog traces through first paint", 12_000);
+      t.diagnostic(JSON.stringify({ savedTraceId, catalogTraceId, stages: Object.fromEntries(
+        Object.entries(measured).map(([key, spans]) => [key, spans.map(({ stage, ms, metadata }) =>
+          [stage, ms, JSON.parse(metadata).action])]),
+      ) }));
+    } finally { accountTrace.close(); }
     if (!v2) {
       assert.equal(await keyInput.isVisible(), false);
       await providerSearch.fill("FIXTURE-VENDOR-80");
@@ -1540,14 +1696,16 @@ async function openCodeBrowserFixture(executable, v2, t) {
 }
 
 for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executable]]) {
-  test(`native Hub task tool reads from two managed OpenCode ${generation} Streams in the same directory`, {
-    skip: !toolExecutable || process.platform !== "win32", timeout: 45_000,
+  test(`native Hub catalog and durable tools work from two managed OpenCode ${generation} Streams in the same directory`, {
+    skip: !toolExecutable || process.platform !== "win32", timeout: 65_000,
   }, nativeHubToolFixture.bind(null, toolExecutable));
 }
 
 async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
-  const { HubMcpService } = await import("../../src/application/hub-mcp-service.mjs");
+  const { openCodeV2Route, readOpenCodeV2Turn } = await import("../../src/providers/opencode/opencode-v2-session.mjs");
+  const { CodexEmbeddedBrowser } = await import("../../src/providers/codex/codex-embedded-browser.mjs");
+  const { launchEmbeddedChromium } = await import("../../src/infrastructure/process/embedded-chromium.mjs");
   const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
   const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
   const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
@@ -1560,15 +1718,25 @@ async function nativeHubToolFixture(toolExecutable, t) {
   const taskStore = new TaskBoardStore({ databaseFile });
   const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
   await catalog.load();
+  const browserCache = process.env.AGENT_HUB_TEST_CHROMIUM_CACHE;
+  const browserSessions = new CodexEmbeddedBrowser({ dataDir: root,
+    ...(browserCache && { launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal, browserCache, options) }),
+  });
+  const stepsPerStream = browserCache ? 14 : 8;
   const hub = new HubMcpService({
+    browserSessions,
     workspaceCatalog: catalog, taskBoard: tasks, workLog: { threadTurns: () => [] },
     attachmentDirectory: root, secret: randomBytes(32).toString("base64url"), reconcilePendingOnStartup: false,
   });
+  const mcp = new HubMcpServer({ service: hub, secret: "synthetic-tool-endpoint" });
   const workspace = await catalog.createWorkspace({ name: "Synthetic workspace", settings: { workingDirectory: projectRoot } });
   const streams = await Promise.all(["First native Stream", "Second native Stream"].map(
     name => catalog.createStream({ workspaceId: workspace.id, name })));
   const task = await tasks.create({ text: "Synthetic native Task", bucket: "workspace", workspaceId: workspace.id });
   const observed = [];
+  const missingTaskId = "00000000-0000-0000-0000-000000000000";
+  const failedCalls = new Map();
+  let currentRun;
   const completed = new Map();
   let requests = 0;
   let providerServer, origin;
@@ -1579,7 +1747,8 @@ async function nativeHubToolFixture(toolExecutable, t) {
         npm: "@ai-sdk/openai", api: origin + "/v1", models: {
           [OPEN_CODE_MODEL]: {
             id: OPEN_CODE_MODEL, name: "Fixture model", release_date: "2026-01-01",
-            reasoning: false, attachment: false, tool_call: true, temperature: true,
+            reasoning: false, attachment: true, tool_call: true, temperature: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
             limit: { context: 128_000, output: 8_192 },
             provider: { npm: "@ai-sdk/openai", api: origin + "/v1" },
           },
@@ -1587,27 +1756,98 @@ async function nativeHubToolFixture(toolExecutable, t) {
       } }));
       return;
     }
+    if (req.method === "GET" && /^\/native-browser\/[01]$/u.test(req.url)) {
+      res.writeHead(200, { "content-type": "text/html" }).end(`<h1>Native browser marker ${req.url.at(-1)}</h1>`);
+      return;
+    }
     if (req.method !== "POST") { res.writeHead(404).end(); return; }
     assert.equal(req.url, "/v1/responses");
     const wire = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
-    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|context_token/u);
+    assert.doesNotMatch(JSON.stringify(wire), /eyJ2Ijox[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"context_token"\s*:/u);
     if (wire.input?.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
       return textResponse(res, "title", "Synthetic title");
     }
     requests++;
-    const step = requests % 3;
-    if (step === 1) {
-      const tools = wire.tools.map(item => item.name);
-      assert.ok(tools.includes("hub_context_get"));
-      assert.ok(tools.includes("hub_task_get"));
-      assert.ok(!tools.some(name => /hub_task_update|bash|apply_patch|shell|patch/u.test(name)));
+    const index = Math.floor((requests - 1) / stepsPerStream);
+    const step = (requests - 1) % stepsPerStream;
+    const stream = streams[index];
+    const requestId = "fixture-native-task-update-" + index;
+    const updatedTitle = "Updated by native Hub tool " + index;
+    const result = () => wire.input.filter(item => item.type === "function_call_output").at(-1)?.output;
+    if (step === 0) {
+      const names = new Set(wire.tools.map(item => item.name));
+      assert.deepEqual([...names].filter(name => name.startsWith("hub_")).sort(),
+        hub.tools().map(tool => tool.name).sort());
+      assert.ok(!["bash", "apply_patch", "shell", "patch"].some(name => names.has(name)));
+      const update = wire.tools.find(tool => tool.name === "hub_task_update");
+      assert.ok(update.parameters.required.includes("request_id"));
       toolResponse(res, requests, "hub_context_get", {});
+    } else if (step === 1) {
+      assert.ok(JSON.stringify(result()).includes(stream.name ?? stream.displayName));
+      toolResponse(res, requests, "hub_tasks_list", {});
     } else if (step === 2) {
-      const stream = streams[Math.floor((requests - 1) / 3)];
-      assert.ok(JSON.stringify(wire.input).includes(stream.name ?? stream.displayName));
+      assert.ok(JSON.stringify(result()).includes(task.id));
+      toolResponse(res, requests, "hub_task_get", { task_id: missingTaskId });
+    } else if (step === 3) {
+      assert.match(JSON.stringify(result()), /task not found|\u0417\u0430\u0434\u0430\u0447\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u0430/u);
+      const { sessionID, messageID, callID } = failedCalls.get(currentRun.threadId);
+      const connection = await providerServer.connect();
+      let errorPart;
+      if (connection.v2) {
+        const view = await readOpenCodeV2Turn(connection.request, openCodeV2Route(sessionID), projectRoot, currentRun.turnId);
+        errorPart = view.steps.find(item => item.id === messageID).content.find(part => part.id === callID);
+      } else {
+        const route = "/session/" + encodeURIComponent(sessionID) + "/message/" + encodeURIComponent(messageID);
+        const message = await connection.request(route, { directory: projectRoot });
+        errorPart = message.parts.find(part => part.callID === callID);
+      }
+      assert.equal(errorPart.state.status, "error");
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 4) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_update", { task_id: task.id, title: updatedTitle, request_id: requestId });
+    } else if (step === 5) {
+      assert.equal(JSON.parse(result()).taskOperation.requestId, requestId);
+      toolResponse(res, requests, "hub_task_operation_get", { operation_request_id: requestId });
+    } else if (step === 6) {
+      const receipt = JSON.parse(result());
+      assert.equal(receipt.taskOperation.status, "succeeded");
+      assert.equal(tasks.task(task.id).title, updatedTitle);
+      assert.equal(tasks.task(task.id).revision, task.revision + index + 1);
       toolResponse(res, requests, "hub_task_get", { task_id: task.id });
+    } else if (step === 7) {
+      assert.equal(JSON.parse(result()).title, updatedTitle);
+      if (!browserCache) return textResponse(res, requests, "Native tools completed");
+      toolResponse(res, requests, "hub_browser_session", { action: "connect", mode: "headless" });
+    } else if (step === 8) {
+      assert.equal(JSON.parse(result()).mode, "headless");
+      await waitFor(async () => (await browserSessions.manage({
+        provider: "opencode", streamId: stream.id, workspaceId: workspace.id,
+      }, { action: "status" })).state === "ready", "native Hub Chromium ready");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: { action: "new", url: origin + "/native-browser/" + index },
+      });
+    } else if (step === 9) {
+      assert.ok(JSON.stringify(result()).includes("/native-browser/" + index));
+      toolResponse(res, requests, "hub_browser_call", { name: "browser_snapshot", arguments: {} });
+    } else if (step === 10) {
+      assert.match(JSON.stringify(result()), new RegExp("Native browser marker " + index, "u"));
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_take_screenshot", arguments: { type: "png", filename: "native-tool.png" },
+      });
+    } else if (step === 11) {
+      assert.match(JSON.stringify(result()), /native-tool\.png/u);
+      const output = createHash("sha256").update(stream.id).digest("hex");
+      const screenshot = await readFile(path.join(browserSessions.directory, "outputs", output, "native-tool.png"));
+      assert.equal(screenshot.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+      toolResponse(res, requests, "hub_browser_call", {
+        name: "browser_tabs", arguments: index ? { action: "close", index: 0 } : { action: "list" },
+      });
+    } else if (step === 12) {
+      if (index) assert.match(JSON.stringify(result()), /close only tabs it opened/u);
+      toolResponse(res, requests, "hub_browser_session", { action: "status" });
     } else {
-      assert.ok(JSON.stringify(wire.input).includes("Synthetic native Task"));
+      assert.equal(JSON.parse(result()).state, "ready");
       await textResponse(res, requests, "Native tools completed");
     }
   })().catch(error => {
@@ -1625,18 +1865,35 @@ async function nativeHubToolFixture(toolExecutable, t) {
     const adapter = createOpenCodeProvider({
       server: providerServer, creationTarget: () => ({ projectRoot, title: "Native tool proof" }),
       saveState: async () => {}, reindexRun: () => {}, complete: async (run, value) => completed.set(run.id, value),
-      callHubRead: async (run, tool, args) => {
+      listHubTools: () => hub.tools(),
+      callHubTool: async (run, tool, args, callID) => {
         const owner = catalog.resolveThread({ provider: "opencode", threadId: run.threadId });
         assert.equal(owner.streamId, run.streamId);
         assert.equal(owner.workspaceId, workspace.id);
-        assert.equal(await providerServer.readHubTool({
-          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId,
+        assert.equal(await providerServer.callHubTool({
+          tool, arguments: args, sessionID: run.threadId, messageID: run.turnId, callID,
         }), null, "the native user item cannot stand in for the invoking assistant item");
         observed.push([run.streamId, tool]);
         const context_token = hub.contextToken({ provider: "opencode", streamId: run.streamId, threadId: run.threadId });
-        return hub.call(tool, { ...args, context_token });
+        const result = await mcp.callBoundTool(tool, { ...args, context_token }, callID);
+        if (tool === "hub_task_get" && args.task_id === missingTaskId) assert.equal(result.isError, true);
+        return result;
       },
     });
+    const invokeNative = providerServer.callHubTool;
+    providerServer.callHubTool = async input => {
+      if (!failedCalls.has(input.sessionID) && input.tool === "hub_task_get" && input.arguments.task_id === missingTaskId) {
+        failedCalls.set(input.sessionID, input);
+      }
+      if (input.tool !== "hub_task_update") return invokeNative(input);
+      assert.equal(await invokeNative({ ...input, callID: "different-native-call" }), null);
+      assert.equal(await invokeNative({
+        ...input, arguments: { ...input.arguments, title: "Wrong native arguments" },
+      }), null);
+      const [original, duplicate] = await Promise.all([invokeNative(input), invokeNative(input)]);
+      assert.deepEqual(duplicate, original);
+      return original;
+    };
     if (toolExecutable === v2Executable) {
       const connection = await providerServer.connect();
       await waitFor(async () => (await providerServer.providers(connection, { refresh: true }))
@@ -1646,22 +1903,26 @@ async function nativeHubToolFixture(toolExecutable, t) {
       const native = await adapter.createTask();
       await catalog.bindThread({ streamId: stream.id, provider: "opencode", threadId: native.threadId, projectRoot });
       const run = createManagedTaskRun({ ...native, streamId: stream.id, clientUserMessageId: "native-tool-" + index });
-      assert.equal(await providerServer.readHubTool({
-        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running",
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_task_get", arguments: { task_id: task.id }, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null);
+      currentRun = run;
       await adapter.launchTurn(run, "Read context and the exact synthetic task");
       await waitFor(() => completed.has(run.id), "native tool terminal");
       assert.equal(completed.get(run.id).answer, "Native tools completed");
-      assert.equal(await providerServer.readHubTool({
-        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running",
+      assert.equal(await providerServer.callHubTool({
+        tool: "hub_context_get", arguments: {}, sessionID: native.threadId, messageID: "msg_not_running", callID: "fixture-not-running",
       }), null, "terminal turns retire their read authority");
     }
-    assert.equal(requests, 6);
+    assert.equal(requests, 2 * stepsPerStream);
     assert.deepEqual(observed, streams.flatMap(stream => [
-      [stream.id, "hub_context_get"], [stream.id, "hub_task_get"],
-    ]));
+      "hub_context_get", "hub_tasks_list", "hub_task_get", "hub_task_update", "hub_task_update",
+      "hub_task_operation_get", "hub_task_get",
+      ...(browserCache ? ["hub_browser_session", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_call", "hub_browser_session"] : []),
+    ].map(tool => [stream.id, tool])));
   } finally {
     await providerServer?.close();
+    await browserSessions.stop();
     upstream.closeAllConnections();
     upstream.close();
     catalog.close();

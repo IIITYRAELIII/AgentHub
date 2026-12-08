@@ -60,6 +60,100 @@ test("current limits select Codex and Spark points for the current account", () 
   ]);
 });
 
+test("the OpenCode account offers installation and shows restart progress", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 360, height: 760 } });
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.ownerAccess = true;
+  fixtureSnapshot.server = { ...fixtureSnapshot.server, openCodeInstallation: "available",
+    openCodeInstallationVersion: "2.5.0" };
+  const installResponse = Promise.withResolvers();
+  t.after(() => installResponse.resolve());
+  let submissions = 0;
+  const errors = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action } = route.request().postDataJSON();
+      if (action !== "opencode-install") return route.fallback();
+      submissions++;
+      await installResponse.promise;
+      return route.fulfill({ json: { ok: true, result: { status: "restarting" } } });
+    }),
+  });
+  await page.locator('[data-mobile-dialogs-tab="more"]').click();
+  await page.locator('[data-mobile-more-sheet]').getByRole("button", { name: "Сервер", exact: true }).click();
+  const account = page.locator("[data-opencode-account]");
+  const button = account.getByRole("button", { name: "Установить", exact: true });
+  await button.click();
+  await account.getByRole("status").filter({ hasText: "Загрузка и установка OpenCode 2.5.0…" }).waitFor();
+  assert.equal(await button.isDisabled(), true);
+  assert.equal(await account.getByRole("button", { name: "API-провайдеры" }).isVisible(), false);
+  installResponse.resolve();
+  await account.getByRole("status").filter({ hasText: /OpenCode 2\.5\.0 установлен/u }).waitFor();
+  assert.equal(submissions, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("reopening during OpenCode key replacement cannot restore the retired catalog", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const startedSave = Promise.withResolvers(), releaseSave = Promise.withResolvers();
+  const startedOld = Promise.withResolvers(), releaseOld = Promise.withResolvers();
+  t.after(() => {
+    releaseSave.resolve();
+    releaseOld.resolve();
+    return browser.close();
+  });
+  let reads = 0;
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  const account = { ...openCodeAccount(50), id: "openai", available: true, connected: true, saved: true };
+  const errors = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "opencode-credentials") return route.fallback();
+      const reply = (name = "OpenAI") => route.fulfill({ json: { ok: true, result: {
+        providers: [{ ...account, name, models: [] }],
+      } } });
+      if (params.operation === "save") {
+        startedSave.resolve();
+        await releaseSave.promise;
+      }
+      if (params.view === "catalog") {
+        if (++reads === 1) return reply("Initial catalog");
+        if (reads === 2) {
+          startedOld.resolve();
+          await releaseOld.promise;
+          return reply("Retired catalog");
+        }
+        return reply("Replacement catalog");
+      }
+      return reply();
+    }),
+  });
+  const toggle = page.locator("[data-opencode-providers-toggle]");
+  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const saved = dialog.locator("[data-opencode-saved-list]");
+  await page.locator('[data-view-button="server"]').click();
+  await toggle.click();
+  await saved.getByRole("button", { name: "Initial catalog", exact: true }).click();
+  await dialog.getByLabel("API-ключ Initial catalog").fill("fixture-key");
+  await dialog.getByRole("button", { name: "Заменить ключ Initial catalog" }).click();
+  await startedSave.promise;
+  await page.keyboard.press("Escape");
+  await toggle.click();
+  await startedOld.promise;
+  releaseSave.resolve();
+  await dialog.getByText("Ключ сохранён", { exact: true }).waitFor();
+  await saved.getByRole("button", { name: "Replacement catalog", exact: true }).waitFor();
+  const retiredResponse = page.waitForResponse(response => response.request().postDataJSON()?.params?.view === "catalog");
+  releaseOld.resolve();
+  await (await retiredResponse).finished();
+  assert.equal(await saved.getByRole("button", { name: "Retired catalog", exact: true }).isVisible(), false);
+  assert.equal(reads, 3);
+  assert.deepEqual(errors, []);
+});
+
 test("current limits preserve legacy series-level account metadata", () => {
   const result = selectCurrentLimits({
     currentAccount: { key: "dark" },
@@ -105,7 +199,7 @@ async function openLimitsFixture(page, { initialView, localWeb = true, ownerAcce
   page.setDefaultTimeout(5000);
   await page.clock.setFixedTime(now);
   if (initialView) await page.addInitScript(view => localStorage.setItem("agent-hub-navigation-tab-v1", view), initialView);
-  const beforeNavigation = () => page.route("**/api/control", async route => {
+  const beforeNavigation = () => page.route("**/api/control*", async route => {
     const { action, params } = route.request().postDataJSON();
     let result;
     if (action === "rate-limit-history") result = {
@@ -284,4 +378,78 @@ test("paired domain owner can open OpenCode accounts without a local file sessio
   assert.equal((await listing).postDataJSON().params.operation, "list");
   assert.equal(fileSessionChecks, 0);
   assert.deepEqual(errors, []);
+});
+
+test("saved OpenCode account and budget stay usable while the provider catalog fails and retries", async t => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
+  const saved = Promise.withResolvers();
+  const firstCatalog = Promise.withResolvers();
+  const retryCatalog = Promise.withResolvers();
+  t.after(() => {
+    saved.resolve();
+    firstCatalog.resolve();
+    retryCatalog.resolve();
+    return browser.close();
+  });
+  const calls = [];
+  let catalogAttempts = 0;
+  let cents = 20_000;
+  const fixtureSnapshot = snapshot();
+  fixtureSnapshot.settings.openCodeEnabled = true;
+  const diagnostics = await openFixture(page, { surface: "desktop", localWeb: true, fixtureSnapshot,
+    beforeNavigation: () => page.route("**/api/control*", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "opencode-credentials") return route.fallback();
+      calls.push({ operation: params.operation, view: params.view, trace: params.clientTraceId, at: performance.now() });
+      if (params.view === "catalog") {
+        if (++catalogAttempts === 1) {
+          await firstCatalog.promise;
+          return route.fulfill({ status: 503, json: { ok: false, error: "fixture catalog unavailable" } });
+        }
+        await retryCatalog.promise;
+        return route.fulfill({ json: { ok: true, result: { providers: [{
+          id: "openai", name: "OpenAI", available: true, connected: true, saved: true, models: [],
+        }, { id: "another", name: "Another provider", available: true, saved: false, models: [] }] } } });
+      }
+      if (params.operation === "list") await saved.promise;
+      if (params.operation === "set-budget") cents = Number(params.amount) * 100;
+      return route.fulfill({ json: { ok: true, result: { providers: [{
+        ...openCodeAccount(50), monthlyBudget: { cents, resetDay: 18 },
+      }] } } });
+    }),
+  });
+  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode" });
+  const search = dialog.getByRole("searchbox");
+  await page.locator('[data-view-button="server"]').click();
+  const clicked = performance.now();
+  await page.locator("[data-opencode-providers-toggle]").click();
+  await search.fill("another");
+  await dialog.getByText("Загрузка каталога…", { exact: true }).waitFor();
+  saved.resolve();
+  await dialog.locator("[data-opencode-saved-list]").getByRole("button", { name: "OpenAI", exact: true }).click();
+  const appeared = performance.now();
+  const amount = dialog.locator("[data-opencode-budget]");
+  assert.equal(await amount.inputValue(), "200.00");
+  await amount.fill("210");
+  await dialog.getByRole("button", { name: "Сохранить ориентир" }).click();
+  await dialog.getByRole("status").filter({ hasText: "Месячный ориентир сохранён" }).waitFor();
+  assert.equal(await amount.inputValue(), "210.00");
+  const budgetSaved = performance.now();
+  firstCatalog.resolve();
+  await dialog.getByRole("button", { name: "Повторить загрузку каталога" }).click();
+  await amount.fill("225");
+  retryCatalog.resolve();
+  await dialog.getByRole("button", { name: "Another provider", exact: true }).waitFor();
+  assert.equal(await amount.inputValue(), "225");
+  assert.equal(cents, 21_000);
+  assert.deepEqual(calls.map(({ operation, view }) => [operation, view]), [
+    ["list", "saved"], ["list", "catalog"], ["set-budget", "saved"], ["list", "catalog"],
+  ]);
+  assert.ok(calls.every(call => call.trace));
+  t.diagnostic(JSON.stringify({ savedVisibleMs: appeared - clicked, budgetSavedWhileCatalogHeldMs: budgetSaved - clicked,
+    attempts: calls.map(({ operation, view, trace, at }) => ({ operation, view, trace, ms: at - clicked })) }));
+  assert.deepEqual(diagnostics, [
+    "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+  ]);
 });

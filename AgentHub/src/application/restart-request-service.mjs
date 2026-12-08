@@ -269,15 +269,15 @@ export class RestartRequestService {
     return operation;
   }
 
-  async fromDesktop() {
+  async fromDesktop({ manualCutover = true } = {}) {
     const target = normalizedTarget(this.desktopTarget());
-    const blockingCount = this.blockingWorkCount({ manualCutover: true });
+    const blockingCount = this.blockingWorkCount({ manualCutover });
     const notification = { ...this.#notification({
       messageId: null,
       minimumUpdateOffset: this.updateOffset(),
       notifyTelegram: false,
       blockingCount,
-    }), manualCutover: true };
+    }), manualCutover };
     const acquired = await this.#acquire(target, notification);
     const operation = acquired.operation;
     const existing = acquired.created ? null : operation;

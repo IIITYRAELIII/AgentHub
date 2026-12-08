@@ -1,6 +1,7 @@
 import path from "node:path";
 import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
+import { readOpenCodeHostIntegrations } from "../providers/opencode/opencode-host-integrations.mjs";
 import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
 import { resolveOpenCodeSystemInstructions } from "./hub-developer-instructions-composition.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
@@ -126,6 +127,7 @@ export async function createProviderApplicationComposition({
     workspaceCatalogStore,
     preTurnInstructions,
     hubMcpService,
+    hubMcpServer,
     mcpAdmissionCoordinator,
     codexRolloutContextSanitizer,
     providerTurnTelemetryStore,
@@ -589,6 +591,7 @@ export async function createProviderApplicationComposition({
     config: config.openCode,
     profileDirectory: path.join(config.dataDir, "opencode"),
     credential: () => process.env.AGENT_HUB_OPENCODE_API_KEY,
+    hostIntegrations: readOpenCodeHostIntegrations,
   });
   const openCodeTerminalProgress = new WeakMap();
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
@@ -601,11 +604,12 @@ export async function createProviderApplicationComposition({
       const settings = workspaceCatalogStore.stream(run.streamId)?.settings;
       return openCodeServer.modelFor(connection, settings?.model, settings);
     },
-    callHubRead: (run, tool, args) => {
+    listHubTools: () => hubMcpService.tools(),
+    callHubTool: (run, tool, args, callID) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
       if (!run.streamId || owner?.streamId !== run.streamId) return null;
       const context_token = hubMcpService.contextToken({ provider: "opencode", threadId: run.threadId, streamId: run.streamId });
-      return hubMcpService.call(tool, { ...args, context_token });
+      return hubMcpServer.callBoundTool(tool, { ...args, context_token }, callID);
     },
     resolveSpendScope: ({ threadId, streamId }) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId });
@@ -620,6 +624,10 @@ export async function createProviderApplicationComposition({
     measure: (run, stage, operation) => commandTraceService?.measureBestEffort({
       commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
       metadata: { provider: "opencode", threadId: run.threadId },
+    }, operation) ?? operation(),
+    measureAccount: ({ commandId, section }, stage, operation) => commandTraceService?.measureBestEffort({
+      commandId, stage, transport: "opencode-server",
+      metadata: { provider: "opencode", section },
     }, operation) ?? operation(),
     warn: message => console.warn(message),
     complete: async (run, { status, answer, responseItemId }) => {
