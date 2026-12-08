@@ -7972,74 +7972,103 @@ html[data-surface="mobile"]
 }
 
 [data-stream-drop-marker] > .stream-drop-indicator {
-  --stream-drop-light: color-mix(in oklab, var(--accent) 78%, var(--text));
-  --stream-drop-halo: color-mix(in srgb, var(--accent) 66%, transparent);
-  --stream-drop-bloom: color-mix(in srgb, var(--stream-drop-light) 44%, transparent);
-  color: var(--stream-drop-light);
-  filter: drop-shadow(0 0 2px var(--accent)) drop-shadow(0 0 5px var(--stream-drop-halo));
+  --stream-drop-flare: color-mix(in oklab, var(--accent) 37%, white);
+  --stream-drop-core: light-dark(var(--accent), var(--stream-drop-flare));
+  --stream-drop-glow: var(--accent);
+  --stream-drop-halo: color-mix(in srgb, var(--stream-drop-glow) 72%, transparent);
+  --stream-drop-soft-halo: color-mix(in srgb, var(--stream-drop-glow) 36%, transparent);
   pointer-events: none;
   position: absolute;
   z-index: 4;
 }
 
+@supports (color: oklch(from #000 l c h)) {
+  [data-stream-drop-marker] > .stream-drop-indicator {
+    --stream-drop-glow: light-dark(oklch(from var(--accent) max(l, 0.67) calc(c * 1.3) h), var(--accent));
+  }
+}
+
 [data-stream-drop-marker] > .stream-drop-indicator::before,
 [data-stream-drop-marker] > .stream-drop-indicator::after {
-  border: 1.5px solid currentColor;
-  box-sizing: border-box;
   content: "";
+  inset: 0;
   position: absolute;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator {
-  background:
-    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) top / 100% 14px no-repeat,
-    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) bottom / 100% 14px no-repeat;
   inset-block: 2px;
-  width: min(11rem, 150%);
+  width: min(15rem, 170%);
 }
 
 [data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; transform: translateX(-50%); }
 [data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::before {
-  border-left: 0;
-  border-radius: 0 11px 11px 0;
-  inset: 0 calc(50% - 1px) 0 0;
-  mask-image: linear-gradient(to right, transparent, black);
+  background:
+    radial-gradient(ellipse 42% 25% at 50% 12%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 42% 25% at 50% 88%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 19% 46% at center, var(--stream-drop-soft-halo), transparent);
+  inset: -7px -8px;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
-  border-right: 0;
-  border-radius: 11px 0 0 11px;
-  inset: 0 0 0 calc(50% - 1px);
-  mask-image: linear-gradient(to left, transparent, black);
+  background:
+    linear-gradient(var(--stream-drop-core) 0 0) center / 2px 100% no-repeat,
+    linear-gradient(90deg, transparent, var(--stream-drop-flare), transparent) top / 100% 1px no-repeat,
+    linear-gradient(90deg, transparent, var(--stream-drop-flare), transparent) bottom / 100% 1px no-repeat;
 }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
-  background:
-    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) left / 14px 100% no-repeat,
-    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) right / 14px 100% no-repeat;
-  height: min(3rem, 120%);
+  height: min(3.5rem, 140%);
   inset-inline: 0;
   margin-inline: auto;
-  width: min(12rem, 92%);
+  width: min(13rem, 92%);
 }
 
 [data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
 [data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::before {
-  border-top: 0;
-  border-radius: 0 0 11px 11px;
-  inset: 0 0 calc(50% - 1px);
-  mask-image: linear-gradient(to bottom, transparent, black);
+  background:
+    radial-gradient(ellipse 21% 47% at 9% 50%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 21% 47% at 91% 50%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 46% 22% at center, var(--stream-drop-soft-halo), transparent);
+  inset: -5px -9px;
 }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
-  border-bottom: 0;
-  border-radius: 11px 11px 0 0;
-  inset: calc(50% - 1px) 0 0;
-  mask-image: linear-gradient(to top, transparent, black);
+  background:
+    linear-gradient(var(--stream-drop-core) 0 0) center / 100% 2px no-repeat,
+    linear-gradient(transparent, var(--stream-drop-flare), transparent) left / 1px 100% no-repeat,
+    linear-gradient(transparent, var(--stream-drop-flare), transparent) right / 1px 100% no-repeat;
+}
+
+@supports (clip-path: shape(from 0 0, line to 100% 100%, close)) {
+  :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
+    background: linear-gradient(var(--stream-drop-flare), var(--stream-drop-core) 28% 72%, var(--stream-drop-flare));
+    clip-path: shape(from 0 0,
+      curve to 49.55% 28% with 40% 0 / 49.55% 0,
+      line to 49.55% 72%,
+      curve to 0 100% with 49.55% 100% / 40% 100%,
+      line to 100% 100%,
+      curve to 50.45% 72% with 60% 100% / 50.45% 100%,
+      line to 50.45% 28%,
+      curve to 100% 0 with 50.45% 0 / 60% 0,
+      close);
+  }
+
+  :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
+    background: linear-gradient(90deg, var(--stream-drop-flare), var(--stream-drop-core) 23% 77%, var(--stream-drop-flare));
+    clip-path: shape(from 100% 0,
+      curve to 77% 48.5% with 100% 36% / 100% 48.5%,
+      line to 23% 48.5%,
+      curve to 0 0 with 0 48.5% / 0 36%,
+      line to 0 100%,
+      curve to 23% 51.5% with 0 64% / 0 51.5%,
+      line to 77% 51.5%,
+      curve to 100% 100% with 100% 51.5% / 100% 64%,
+      close);
+  }
 }
 
 .dialog-settings-body {
