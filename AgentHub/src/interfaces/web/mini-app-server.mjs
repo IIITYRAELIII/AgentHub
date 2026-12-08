@@ -132,6 +132,8 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "cancel-run",
   "deferred-input",
   "move-stream",
+  "rename-stream",
+  "rename-workspace",
   "opencode-credentials",
   "opencode-install",
 ]);

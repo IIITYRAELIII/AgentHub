@@ -621,8 +621,6 @@
                     <output data-dialog-stream-rules-count>0 / 32 КиБ</output>
                   </span>
                 </label>
-                <button type="button" class="board-task-primary agent-rules-save"
-                  data-dialog-stream-rules-save>Сохранить правила потока</button>
               </div>
             </section>
             <section class="settings-section stream-card-actions-section">
@@ -642,6 +640,11 @@
                 role="menu" aria-label="Выбор Workspace для переноса"></div>
             </section>
           </div>
+          <p class="settings-card-error" data-settings-save-error role="alert" tabindex="-1" hidden></p>
+          <footer class="settings-card-footer">
+            <button type="button" class="board-task-quiet" data-stream-card-cancel>Отмена</button>
+            <button type="button" class="board-task-primary" data-stream-card-submit>Сохранить</button>
+          </footer>
       </dialog>
       </div>
       </div>
@@ -1267,9 +1270,21 @@
           </div>
         </section>
       </section>
+      <p class="settings-card-error" data-settings-save-error role="alert" tabindex="-1" hidden></p>
       <footer>
         <button type="button" class="board-task-quiet" data-workspace-card-cancel>Отмена</button>
         <button type="submit" class="board-task-primary" data-workspace-card-submit>Сохранить</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog class="settings-close-confirm" data-settings-close-confirm aria-labelledby="settings-close-title">
+    <form method="dialog">
+      <h2 id="settings-close-title">Сохранить изменения?</h2>
+      <footer class="settings-card-footer">
+        <button class="board-task-primary" value="save">Да</button>
+        <button class="board-task-quiet" value="discard">Нет</button>
+        <button class="board-task-quiet" value="cancel" autofocus>Отмена</button>
       </footer>
     </form>
   </dialog>

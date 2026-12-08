@@ -5584,7 +5584,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 .workspace-card-modal header,
-.workspace-card-modal footer {
+.workspace-card-modal footer,
+.settings-card-footer {
   align-items: center;
   display: flex;
   gap: 0.75rem;
@@ -5596,24 +5597,28 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   border-bottom: 1px solid var(--line);
 }
 
-.workspace-card-modal footer {
+.workspace-card-modal footer,
+.settings-card-footer {
   border-top: 1px solid var(--line);
   gap: 0.5rem;
   justify-content: flex-end;
 }
 
 /* «Отмена» остаётся тише «Сохранить», но обе кнопки одного размера. */
-.workspace-card-modal footer button {
+.workspace-card-modal footer button,
+.settings-card-footer button {
   min-height: 2.15rem;
 }
 
-.workspace-card-modal footer .board-task-quiet {
+.workspace-card-modal footer .board-task-quiet,
+.settings-card-footer .board-task-quiet {
   border-radius: var(--radius-md);
   font-size: 0.76rem;
   padding: 0.48rem 0.72rem;
 }
 
-.workspace-card-modal footer .board-task-quiet:hover {
+.workspace-card-modal footer .board-task-quiet:hover,
+.settings-card-footer .board-task-quiet:hover {
   color: var(--text);
 }
 
@@ -7935,6 +7940,34 @@ html[data-surface="mobile"]
   width: clamp(17rem, 28vw, 22rem);
   z-index: 20;
 }
+
+.settings-close-confirm {
+  background: var(--surface-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  padding: 0;
+}
+
+.settings-close-confirm h2 {
+  font-size: 1rem;
+  margin: 0;
+  padding: 1rem;
+}
+
+.settings-card-footer {
+  flex: 0 0 auto;
+}
+
+.settings-card-error {
+  color: var(--danger);
+  margin: 0.5rem 1rem;
+}
+
+[data-stream-drop-marker="before"] { box-shadow: inset 3px 0 var(--accent); }
+[data-stream-drop-marker="after"] { box-shadow: inset -3px 0 var(--accent); }
+[data-stream-drop-marker="above"] { box-shadow: inset 0 3px var(--accent); }
+[data-stream-drop-marker="below"] { box-shadow: inset 0 -3px var(--accent); }
 
 .dialog-settings-body {
   min-height: 0;

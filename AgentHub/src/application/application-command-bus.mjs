@@ -28,6 +28,7 @@ export class ApplicationCommandBus {
     mutating = false,
     target = "optional",
     lane = mutating ? "global" : "none",
+    startQueueWait = null,
   } = {}) {
     const commandType = nonEmpty(type, "command type");
     if (this.#commands.has(commandType)) throw new Error(`command already registered: ${commandType}`);
@@ -38,7 +39,7 @@ export class ApplicationCommandBus {
     if (!(typeof lane === "function" || ["none", "global", "target"].includes(lane))) {
       throw new TypeError(`${commandType}.lane is invalid`);
     }
-    this.#commands.set(commandType, Object.freeze({ handler, mutating: Boolean(mutating), target, lane }));
+    this.#commands.set(commandType, Object.freeze({ handler, mutating: Boolean(mutating), target, lane, startQueueWait }));
     return this;
   }
 
@@ -70,7 +71,11 @@ export class ApplicationCommandBus {
       ? nonEmpty(command.lane(envelope), `${commandType} lane`)
       : command.lane === "target" ? targetLane(taskTarget) : "global";
     const previous = this.#lanes.get(lane) ?? Promise.resolve();
-    const operation = previous.catch(() => {}).then(execute);
+    const finishQueueWait = command.startQueueWait?.(envelope);
+    const operation = previous.catch(() => {}).then(() => {
+      finishQueueWait?.();
+      return execute();
+    });
     const settled = operation.catch(() => {});
     this.#lanes.set(lane, settled);
     try {

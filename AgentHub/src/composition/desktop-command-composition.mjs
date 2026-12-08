@@ -20,6 +20,7 @@ export function createDesktopCommandComposition({
   application,
   telegramActions,
   workspaceActions,
+  commandTrace,
 }) {
   let desktopSettingsService;
 
@@ -62,6 +63,7 @@ export function createDesktopCommandComposition({
   const desktopUpdateSetting = (...args) => desktopSettingsService.update(...args);
 
   const applicationCommands = createApplicationCommandService({
+    commandTrace,
     handlers: {
       selectTask: desktopSelectTask,
       createTask: desktopNewTask,
