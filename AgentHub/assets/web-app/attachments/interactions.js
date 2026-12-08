@@ -199,6 +199,7 @@
 
   function unavailableAttachmentError(error) {
     if (error?.attachmentUnavailable === true) return true;
+    if (Number.isInteger(error?.statusCode)) return error.statusCode === 404;
     const code = String(error?.code ?? "").trim().toUpperCase();
     const message = String(error?.message ?? error ?? "").trim();
     return code === "ENOENT"

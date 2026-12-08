@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -947,19 +947,24 @@ test("Mini App serves only safe persistent message attachment names", async () =
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-message-attachment-"));
   const attachments = path.join(directory, "attachments");
   const thumbnail = path.join(directory, "thumbnail.webp");
+  let generatorFailed = false;
   const server = new MiniAppServer({
     host: "127.0.0.1",
     port: 0,
     journalDatabase: memoryJournal(),
     attachmentDirectory: attachments,
     attachmentThumbnails: {
-      create: async () => ({
-        etag: '"thumbnail-test"',
-        file: thumbnail,
-        type: "image/webp",
-        generationWaitMs: 1.25,
-        generationMs: 12.5,
-      }),
+      async create(source) {
+        await stat(source);
+        if (generatorFailed) throw Object.assign(new Error("Cannot spawn private interpreter"), { code: "ENOENT" });
+        return {
+          etag: '"thumbnail-test"',
+          file: thumbnail,
+          type: "image/webp",
+          generationWaitMs: 1.25,
+          generationMs: 12.5,
+        };
+      },
     },
   });
   try {
@@ -975,7 +980,21 @@ test("Mini App serves only safe persistent message attachment names", async () =
     assert.equal(image.headers.get("content-length"), "2784684");
     assert.equal(image.headers.get("server-timing"), null);
     assert.deepEqual(Buffer.from(await image.arrayBuffer()), body);
-    const preview = await fetch(`${address.url}api/message-attachment/message-1.png?preview=1`);
+    const previewUrl = `${address.url}api/message-attachment/message-1.png?preview=1`;
+    generatorFailed = true;
+    const failed = await fetch(previewUrl);
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await failed.json(), {
+      code: "attachment-preview-unavailable", error: "Не удалось создать миниатюру.",
+    });
+    const intact = await fetch(`${address.url}api/message-attachment/message-1.png`);
+    assert.equal(intact.status, 200);
+    assert.deepEqual(Buffer.from(await intact.arrayBuffer()), body);
+    const absent = await fetch(`${address.url}api/message-attachment/absent.png?preview=1`);
+    assert.equal(absent.status, 404);
+    await absent.body.cancel();
+    generatorFailed = false;
+    const preview = await fetch(previewUrl);
     assert.equal(preview.status, 200);
     assert.equal(preview.headers.get("content-type"), "image/webp");
     assert.equal(preview.headers.get("etag"), '"thumbnail-test"');
@@ -2052,6 +2071,7 @@ test("trusted browser receives one-time File Bridge transfer without generic fil
     const installer = await fetch(`${address.url}api/workspace-file/bridge-installer.ps1`, {
       headers: { Authorization: "device trusted-session" },
     });
+    const installerAsset = await fetch(`${address.url}assets/file-bridge/install.ps1`);
     const reveal = await fetch(`${address.url}api/workspace-file/reveal`, {
       method: "POST",
       headers,
@@ -2065,7 +2085,11 @@ test("trusted browser receives one-time File Bridge transfer without generic fil
     assert.match(ticket.downloadPath, /^\/api\/workspace-file\/transfer\/[A-Za-z0-9_-]{43}$/u);
     assert.equal(direct.status, 403);
     assert.equal(installer.status, 200);
-    assert.match(await installer.text(), /agenthub-file/u);
+    const installerBytes = Buffer.from(await installer.arrayBuffer());
+    assert.equal(installerBytes.subarray(0, 3).toString("hex"), "efbbbf");
+    assert.match(installerBytes.toString("utf8"), /agenthub-file/u);
+    assert.equal(installerAsset.status, 404);
+    await installerAsset.body.cancel();
     assert.equal(reveal.status, 200);
     assert.equal(revealed, await realpath(target));
     assert.equal(first.status, 200);

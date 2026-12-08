@@ -27,7 +27,7 @@ const client = new PersistentTtsWorkerClient({
     cwd: AGENT_HUB_ROOT,
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PYTHONUTF8: "1", TORCH_HOME: config.ttsCacheDir },
+    env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", TORCH_HOME: config.ttsCacheDir },
   }),
   timeoutMs: config.ttsRequestTimeoutSeconds * 1000,
   idleTimeoutMs: config.ttsIdleTimeoutSeconds * 1000,

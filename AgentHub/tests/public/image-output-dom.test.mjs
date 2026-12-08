@@ -307,6 +307,77 @@ test("shipped Desktop DOM renders every durable ImageGen output and a missing pl
   }
 });
 
+test("the VS Code chat can open an original when thumbnail generation fails and retry the thumbnail", async (t) => {
+  const { chromium } = await import("playwright");
+  const browser = process.platform === "win32"
+    ? await chromium.launch({ channel: "msedge", headless: true })
+    : await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    window.__agentHubDirectTransport = { ready: () => true, available: async () => true };
+    window.__agentHubVscode = {
+      postMessage(message) {
+        if (message.action !== "resolve-attachment") return;
+        window.dispatchEvent(new MessageEvent("message", { data: {
+          type: "agenthub:control-result", id: message.id, ok: true,
+          result: { id: message.params.id, url: `/api/message-attachment/${message.params.id}` },
+        } }));
+      },
+    };
+  });
+  let generatorFailed = true;
+  const reads = [];
+  await openProductionAssets(page, {
+    includeHubClient: true,
+    control: ({ action, params }) => action === "open-attachment"
+      ? { id: params.id, url: `/api/message-attachment/${params.id}?preview=1` } : TEST_SNAPSHOT,
+    resource: async (url, route) => {
+      if (!url.pathname.startsWith("/api/message-attachment/")) return false;
+      const preview = url.searchParams.has("preview");
+      reads.push({ name: url.pathname.split("/").at(-1), preview });
+      if (url.pathname.endsWith("/absent.png")) await route.fulfill({ status: 404, body: "{}" });
+      else if (preview && generatorFailed) await route.fulfill({ status: 503, body: "{}" });
+      else await route.fulfill({ status: 200, contentType: "image/png", body: ONE_PIXEL_PNG });
+      return true;
+    },
+  });
+  await page.evaluate(() => {
+    const taskId = "thumbnail-retry";
+    const message = {
+      id: "turn-preview", itemId: "turn-preview:agent:final", role: "agent", text: "Два вложения",
+      attachments: [
+        { id: "present.png", name: "Кадр 1.png", type: "image/png" },
+        { id: "absent.png", name: "Кадр 2.png", type: "image/png" },
+      ],
+    };
+    window.AgentHub.setWorkspaces([{ id: "workspace-1", name: "Workspace" }]);
+    window.AgentHub.setTasks([{
+      id: taskId, workspaceId: "workspace-1", streamId: "stream-1", title: "Images",
+      provider: "codex", status: "ready", selected: true,
+    }]);
+    window.renderThumbnailFixture = (show) => window.AgentHub.setMessages(taskId, show ? [message] : []);
+    window.renderThumbnailFixture(true);
+  });
+  const present = page.getByRole("button", { name: "Открыть Кадр 1.png", exact: true });
+  await present.scrollIntoViewIfNeeded();
+  await present.getByText("Открыть", { exact: true }).waitFor();
+  assert.equal(await present.isEnabled(), true);
+  await page.getByRole("button", { name: "Кадр 2.png недоступен", exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Кадр 2.png недоступен" }).isDisabled(), true);
+  await present.click();
+  await page.waitForFunction(() => document.querySelector("[data-attachment-viewer-image]")?.naturalWidth > 0);
+  assert.ok(reads.some(read => read.name === "present.png" && !read.preview));
+  await page.keyboard.press("Escape");
+  generatorFailed = false;
+  await page.evaluate(() => window.renderThumbnailFixture(false));
+  await present.waitFor({ state: "detached" });
+  await page.evaluate(() => window.renderThumbnailFixture(true));
+  await present.scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Открыть Кадр 1.png"] img')?.naturalWidth > 0);
+  assert.equal(reads.filter(read => read.name === "present.png" && read.preview).length, 2);
+});
+
 test("shipped remote viewer opens a production-sized image from its durable resource URL", async () => {
   const { chromium } = await import("playwright");
   const browser = process.platform === "win32"

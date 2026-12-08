@@ -22,15 +22,25 @@ function run(mode, input) {
       Buffer.from(script, "utf16le").toString("base64")], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
         AGENT_HUB_CAPTURE_SOURCE: source, AGENT_HUB_CAPTURE_INPUT: JSON.stringify(input) } });
-    let stdout = "", stderr = "", overflow = false, failure;
-    child.stdout.on("data", b => { if (stdout.length + b.length > 128 * 1024) overflow = true; else stdout += b.toString("utf8"); });
-    child.stderr.on("data", b => { if (stderr.length + b.length > 64 * 1024) overflow = true; else stderr += b.toString("utf8"); });
+    const stdout = [], stderr = [];
+    let stdoutBytes = 0, stderrBytes = 0, overflow = false, failure;
+    child.stdout.on("data", bytes => {
+      stdoutBytes += bytes.length;
+      if (stdoutBytes > 128 * 1024) overflow = true;
+      else stdout.push(bytes);
+    });
+    child.stderr.on("data", bytes => {
+      stderrBytes += bytes.length;
+      if (stderrBytes > 64 * 1024) overflow = true;
+      else stderr.push(bytes);
+    });
     child.on("error", e => { failure = e; });
     // Always drain/join the destructive child. No transport timeout kills it.
     child.on("close", (code, signal) => {
       if (failure) return reject(failure);
-      if (code !== 0 || signal || stderr.trim() || overflow) return reject(new Error("native-capture-outcome-unknown:" + code + ":" + stderr.slice(0, 4096)));
-      try { resolve(JSON.parse(stdout)); } catch { reject(new Error("native-capture-outcome-unknown:invalid-result")); }
+      const diagnostic = Buffer.concat(stderr).toString("utf8");
+      if (code !== 0 || signal || diagnostic.trim() || overflow) return reject(new Error("native-capture-outcome-unknown:" + code + ":" + diagnostic.slice(0, 4096)));
+      try { resolve(JSON.parse(Buffer.concat(stdout).toString("utf8"))); } catch { reject(new Error("native-capture-outcome-unknown:invalid-result")); }
     });
   });
 }

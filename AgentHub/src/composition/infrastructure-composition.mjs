@@ -420,7 +420,7 @@ export async function createHubInfrastructure({
   const attachmentThumbnails = new AttachmentThumbnailService({
     attachmentRoot: attachmentDirectory,
     pythonExe: config.pythonExe,
-    preparedPython: await preparedThumbnailPython(runtimeCommandRoot, agentHubRoot),
+    resolvePreparedPython: () => preparedThumbnailPython(runtimeCommandRoot, agentHubRoot),
   });
   const hubMcpSecret = await ensureLocalWebSecret(path.join(runtimeCommandRoot, "hub-mcp.secret"));
   const fileTransferPolicy = config.miniApp.fileTransfer;

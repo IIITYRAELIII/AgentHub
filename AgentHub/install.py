@@ -95,7 +95,6 @@ def require_embedded_sqlite() -> None:
             ["node", "-e", "require('node:sqlite')"],
             check=False,
             capture_output=True,
-            text=True,
         )
     except FileNotFoundError as error:
         raise RuntimeError("Node.js не найден; установите Node.js 22.5+ (рекомендуется 24+)") from error

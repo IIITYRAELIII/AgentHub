@@ -6938,6 +6938,13 @@ async function attachmentThumbnailUrl(attachment) {
   if (attachmentThumbnailUrls.has(id)) return attachmentThumbnailUrls.get(id);
   if (attachmentThumbnailLoads.has(id)) return attachmentThumbnailLoads.get(id);
   const operation = (async () => {
+    const transport = window.__agentHubDirectTransport;
+    if (vscode && (typeof transport?.ready === "function" ? !transport.ready() : !await transport?.available?.())) {
+      transport?.warmup?.();
+      const access = await bridgeCall("resolve-attachment", { id });
+      if (!access?.url) throw new Error("Ресурс превью не получен");
+      return access.url;
+    }
     const access = await control("open-attachment", { id, preview: true });
     const url = attachmentAccessUrl(access);
     if (!url || /id=$/u.test(url)) throw new Error("Миниатюра вложения недоступна");
@@ -6946,7 +6953,12 @@ async function attachmentThumbnailUrl(attachment) {
       headers: authorizationHeaders(),
       cache: "no-store",
     });
-    if (!response.ok) throw new Error(`Миниатюра вложения недоступна: HTTP ${response.status}`);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error(`Миниатюра вложения недоступна: HTTP ${response.status}`), {
+        statusCode: response.status,
+      });
+    }
     const blob = await response.blob();
     if (!String(blob.type).toLowerCase().startsWith("image/")) {
       throw new Error("Сервер вернул некорректную миниатюру");
