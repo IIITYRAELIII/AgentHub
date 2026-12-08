@@ -377,6 +377,10 @@ native retirement refusal before resuming the old Hub's queue; a timeout
 alone leaves admission closed.
 After proven retirement, keep the stopped-writer check if another Host starts;
 recovery cannot adopt that process as a stop target.
+Exercise the released Windows installer with stdin redirected to `NUL`. A
+handle may report itself as a terminal and still return EOF. Check the original
+terminal diagnostic and preserved runtime, and separately test an explicit
+cancel, an interactive Enter after stop, and automatic wait without stdin.
 
 ### R25. Immutable receipt rules are reused for mutable diagnostics
 Keep receipts immutable. Use the intended streaming reader for large pinned

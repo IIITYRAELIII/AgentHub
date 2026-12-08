@@ -288,6 +288,63 @@ class AutonomousInstallerTests(unittest.TestCase):
             with patch.object(sys,'argv',args), patch.object(installer,'independent_worker',side_effect=AssertionError('replay')):
                 installer.autonomous_main()
 
+    def test_wait_cli_reuses_refusal_until_given_a_new_operation_id(self):
+        for storage in ("sqlite", "pre-admission"):
+            with self.subTest(storage=storage), tempfile.TemporaryDirectory() as temp:
+                root, args = self.dispatch_cli_args(Path(temp))
+                args = [*args[:-3], "wait"]
+                dispatched = []
+
+                def dispatch(_arguments, cache, _environment, *, runtime_root):
+                    request = installer._read_record(cache/"request.json")
+                    dispatched.append(request["operationId"])
+                    if len(dispatched) == 1:
+                        diagnostic = ("Confirmation input is unavailable. " if storage == "sqlite" else
+                                      "This Hub cannot confirm wait-current mode. ") + installer.MANUAL_WAIT_INPUT_GUIDANCE
+                        if storage == "sqlite":
+                            original = dict(operationId=request["operationId"], kind="restart", status="failed",
+                                phase="installer-wait-refused", outcome="wait-refused",
+                                metadata=dict(autonomousInstaller=dict(legacyManualStop=True),
+                                              autonomousWaitError=dict(diagnostic=diagnostic)))
+                            with closing(sqlite3.connect(runtime_root/"data/runtime.sqlite")) as db, db:
+                                db.execute("CREATE TABLE maintenance_operations (operation_id TEXT PRIMARY KEY, operation_json TEXT)")
+                                db.execute("INSERT INTO maintenance_operations VALUES (?, ?)",
+                                           (request["operationId"], json.dumps(original)))
+                        else:
+                            installer._write_record(cache/"result.json", dict(operationId=request["operationId"],
+                                status="failed", phase="installer-refused-before-admission", outcome="refused",
+                                diagnostic=diagnostic, effectsAdmitted=False, effectsReplayed=False,
+                                requestSha256=installer.file_hash(cache/"request.json")))
+                    return dict(pid=123, outsideAllJobs=True)
+
+                def invoke(arguments):
+                    output = io.StringIO()
+                    with patch.object(sys, "argv", arguments), redirect_stdout(output):
+                        installer.autonomous_main()
+                    return [json.loads(line) for line in output.getvalue().splitlines()]
+
+                stdin = Mock()
+                stdin.isatty.return_value = False
+                with patch.object(sys, "stdin", stdin), patch.object(installer, "independent_worker", side_effect=dispatch), \
+                        patch.object(installer, "follow_wait_console") as follow_console:
+                    old_id = invoke(args)[0]["operationId"]
+                    stdin.isatty.return_value = True
+                    retry = invoke(args)[0]
+                    receipt = retry.get("result", retry)
+                    self.assertEqual(receipt["operationId"], old_id)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertIn("new --operation-id", receipt["diagnostic"])
+                    self.assertEqual(dispatched, [old_id])
+                    follow_console.assert_not_called()
+                    status_args = [*args[:-2], "--operation-id", old_id, "--update-status"]
+                    self.assertEqual(invoke(status_args), [receipt])
+
+                    fresh = invoke([*args, "--operation-id", "interactive-retry"])[0]
+                    self.assertEqual((fresh["operationId"], fresh["status"]), ("interactive-retry", "dispatched"))
+                    self.assertEqual(dispatched, [old_id, "interactive-retry"])
+                    follow_console.assert_called_once()
+                    self.assertEqual(invoke(status_args), [receipt])
+
     @unittest.skipUnless(shutil.which("node"), "Real installer owner and maintenance SQLite")
     def test_manual_wait_worker_reconciles_lost_owner_replies(self):
         run = subprocess.run
@@ -481,6 +538,60 @@ class AutonomousInstallerTests(unittest.TestCase):
                     self.assertEqual((result["state"], result["phase"]), ("unknown", installer.MANUAL_STOP_PHASE))
                 else:
                     self.assertEqual((result["status"], result["phase"]), ("failed", "installer-wait-refused"))
+
+    def test_manual_wait_console_distinguishes_enter_cancel_and_unavailable_input(self):
+        for answer, expected in (("", "input-unavailable"), (None, "input-unavailable"),
+                                 (OSError("bad handle"), "input-unavailable"),
+                                 (ValueError("closed stream"), "input-unavailable"),
+                                 ("cancel\n", "cancel"), ("\n", "stopped"), ("\r\n", "stopped")):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as temp:
+                root = cache = Path(temp)
+                request = dict(operationId="same-original", runtimeRoot=str(root))
+                installer._write_record(cache/"request.json", request)
+                worker = dict(pid=42, created="birth", image="worker.exe")
+                binding = dict(legacyManualStop=True, mode="wait", workerPid=worker["pid"],
+                    storageScope=dict(worker=worker, requestSha256=installer.file_hash(cache/"request.json")))
+                original = dict(operationId=request["operationId"], status="running",
+                    phase=installer.MANUAL_STOP_PHASE, streamId="agent-hub-installer", revision=1,
+                    metadata=dict(autonomousInstaller=binding))
+                stdin = None if answer is None else Mock()
+                if isinstance(answer, Exception):
+                    stdin.readline.side_effect = answer
+                elif stdin is not None:
+                    stdin.readline.return_value = answer
+                with patch.object(installer, "read_update_original", return_value=original), \
+                        patch.object(installer, "open_live_identity", return_value=77), \
+                        patch.object(installer, "process_exited", side_effect=[False, False, False, True]), \
+                        patch.object(installer.time, "sleep"), patch.object(sys, "stdin", stdin), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    installer.follow_wait_console(root, cache, request, worker)
+                expected_record = installer.manual_wait_decision(request, original, expected)
+                self.assertEqual(installer._read_record(cache/"manual-stop-decision.json"), expected_record)
+
+                inspect = Mock()
+                def wait_for_stop():
+                    return installer.wait_for_user_stop(root, cache, request, original,
+                        "console", ["host", "node"], exited=lambda _: True, inspect=inspect)
+
+                if expected == "stopped":
+                    self.assertEqual(wait_for_stop(), dict(revision=1, decision=expected_record))
+                    inspect.assert_called_once_with()
+                else:
+                    error = ("interactive Windows terminal.*press Enter" if expected == "input-unavailable"
+                             else "operator cancelled")
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        wait_for_stop()
+                    inspect.assert_not_called()
+
+    def test_wait_treats_missing_or_closed_stdin_as_noninteractive(self):
+        stream = io.StringIO()
+        stream.close()
+        for stdin in (None, stream, io.StringIO()):
+            with self.subTest(stdin=stdin), patch.object(sys, "stdin", stdin):
+                self.assertFalse(installer.has_interactive_input())
+                with self.assertRaisesRegex(ValueError, "Choose --mode"):
+                    installer.choose_install_mode(None)
+                self.assertEqual(installer.choose_install_mode("wait"), "wait")
 
     def test_legacy_wait_requires_exact_confirmation_and_all_owned_exits(self):
         request = dict(operationId="same-original")
