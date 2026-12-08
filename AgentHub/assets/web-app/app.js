@@ -4651,7 +4651,7 @@ function visibleWorkspaceStreamTasks() {
 
 let streamTabsOverflowFrame = 0;
 let activeStreamTabDrag = null;
-let streamDropMarker = null;
+const streamDropIndicator = el("span", { class: "stream-drop-indicator", "aria-hidden": "true" });
 let canonicalStreamMoveTasks = [];
 const pendingStreamMoves = new Map();
 const projectedCatalogNames = { workspace: new Map(), stream: new Map() };
@@ -6170,8 +6170,8 @@ streamTabs?.addEventListener("dragstart", (event) => {
   }
 });
 function clearStreamDropMarker() {
-  streamDropMarker?.removeAttribute("data-stream-drop-marker");
-  streamDropMarker = null;
+  streamDropIndicator.parentElement?.removeAttribute("data-stream-drop-marker");
+  streamDropIndicator.remove();
 }
 
 function streamDropDestination(event) {
@@ -6241,15 +6241,22 @@ function projectStreamMoves(tasks) {
 document.addEventListener("dragover", (event) => {
   if (!activeStreamTabDrag) return;
   const destination = streamDropDestination(event);
-  clearStreamDropMarker();
-  if (!destination) return;
+  if (!destination) {
+    clearStreamDropMarker();
+    return;
+  }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  streamDropMarker = destination.target;
-  streamDropMarker.setAttribute("data-stream-drop-marker", destination.marker);
+  const { target, marker } = destination;
+  if (streamDropIndicator.parentElement !== target) {
+    clearStreamDropMarker();
+    target.append(streamDropIndicator);
+  }
+  if (target.dataset.streamDropMarker !== marker) target.dataset.streamDropMarker = marker;
 });
 document.addEventListener("dragleave", (event) => {
-  if (streamDropMarker?.contains(event.target) && !streamDropMarker.contains(event.relatedTarget)) clearStreamDropMarker();
+  const target = streamDropIndicator.parentElement;
+  if (target?.contains(event.target) && !target.contains(event.relatedTarget)) clearStreamDropMarker();
 });
 document.addEventListener("drop", (event) => {
   const destination = streamDropDestination(event);

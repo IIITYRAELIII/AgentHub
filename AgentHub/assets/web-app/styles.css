@@ -7964,33 +7964,112 @@ html[data-surface="mobile"]
   margin: 0.5rem 1rem;
 }
 
-[data-stream-drop-marker] { position: relative; }
+:root[data-view="chat"] :is(.stream-tabs-track .stream-tab, .task-workspace-item, .stream-overflow-item)[data-stream-drop-marker] {
+  /* The light follows both sides of the insertion edge. */
+  overflow: visible !important;
+  position: relative;
+  z-index: 4;
+}
 
-[data-stream-drop-marker]::after {
-  background: var(--accent);
-  border-radius: 2px;
-  box-shadow: 0 0 0 1px var(--surface-1);
-  content: "";
+[data-stream-drop-marker] > .stream-drop-indicator {
+  --stream-drop-flare: color-mix(in oklab, var(--accent) 37%, white);
+  --stream-drop-core: light-dark(var(--accent), var(--stream-drop-flare));
+  --stream-drop-glow: var(--accent);
+  --stream-drop-halo: color-mix(in srgb, var(--stream-drop-glow) 72%, transparent);
+  --stream-drop-soft-halo: color-mix(in srgb, var(--stream-drop-glow) 36%, transparent);
   pointer-events: none;
   position: absolute;
   z-index: 4;
 }
 
-:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"])::after {
-  inset-block: 4px;
-  width: 4px;
+@supports (color: oklch(from #000 l c h)) {
+  [data-stream-drop-marker] > .stream-drop-indicator {
+    --stream-drop-glow: light-dark(oklch(from var(--accent) max(l, 0.67) calc(c * 1.3) h), var(--accent));
+  }
 }
 
-[data-stream-drop-marker="before"]::after { left: 2px; }
-[data-stream-drop-marker="after"]::after { right: 2px; }
-
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"])::after {
-  height: 4px;
-  inset-inline: 5px;
+[data-stream-drop-marker] > .stream-drop-indicator::before,
+[data-stream-drop-marker] > .stream-drop-indicator::after {
+  content: "";
+  inset: 0;
+  position: absolute;
 }
 
-[data-stream-drop-marker="above"]::after { top: 2px; }
-[data-stream-drop-marker="below"]::after { bottom: 2px; }
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator {
+  inset-block: 2px;
+  width: min(15rem, 170%);
+}
+
+[data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; transform: translateX(-50%); }
+[data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
+
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::before {
+  background:
+    radial-gradient(ellipse 42% 25% at 50% 12%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 42% 25% at 50% 88%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 19% 46% at center, var(--stream-drop-soft-halo), transparent);
+  inset: -7px -8px;
+}
+
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
+  background:
+    linear-gradient(var(--stream-drop-core) 0 0) center / 2px 100% no-repeat,
+    linear-gradient(90deg, transparent, var(--stream-drop-flare), transparent) top / 100% 1px no-repeat,
+    linear-gradient(90deg, transparent, var(--stream-drop-flare), transparent) bottom / 100% 1px no-repeat;
+}
+
+:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
+  height: min(3.5rem, 140%);
+  inset-inline: 0;
+  margin-inline: auto;
+  width: min(13rem, 92%);
+}
+
+[data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
+[data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
+
+:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::before {
+  background:
+    radial-gradient(ellipse 21% 47% at 9% 50%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 21% 47% at 91% 50%, var(--stream-drop-halo), transparent),
+    radial-gradient(ellipse 46% 22% at center, var(--stream-drop-soft-halo), transparent);
+  inset: -5px -9px;
+}
+
+:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
+  background:
+    linear-gradient(var(--stream-drop-core) 0 0) center / 100% 2px no-repeat,
+    linear-gradient(transparent, var(--stream-drop-flare), transparent) left / 1px 100% no-repeat,
+    linear-gradient(transparent, var(--stream-drop-flare), transparent) right / 1px 100% no-repeat;
+}
+
+@supports (clip-path: shape(from 0 0, line to 100% 100%, close)) {
+  :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
+    background: linear-gradient(var(--stream-drop-flare), var(--stream-drop-core) 28% 72%, var(--stream-drop-flare));
+    clip-path: shape(from 0 0,
+      curve to 49.55% 28% with 40% 0 / 49.55% 0,
+      line to 49.55% 72%,
+      curve to 0 100% with 49.55% 100% / 40% 100%,
+      line to 100% 100%,
+      curve to 50.45% 72% with 60% 100% / 50.45% 100%,
+      line to 50.45% 28%,
+      curve to 100% 0 with 50.45% 0 / 60% 0,
+      close);
+  }
+
+  :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
+    background: linear-gradient(90deg, var(--stream-drop-flare), var(--stream-drop-core) 23% 77%, var(--stream-drop-flare));
+    clip-path: shape(from 100% 0,
+      curve to 77% 48.5% with 100% 36% / 100% 48.5%,
+      line to 23% 48.5%,
+      curve to 0 0 with 0 48.5% / 0 36%,
+      line to 0 100%,
+      curve to 23% 51.5% with 0 64% / 0 51.5%,
+      line to 77% 51.5%,
+      curve to 100% 100% with 100% 51.5% / 100% 64%,
+      close);
+  }
+}
 
 .dialog-settings-body {
   min-height: 0;
