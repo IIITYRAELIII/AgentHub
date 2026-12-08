@@ -162,6 +162,7 @@ let connectionLatencyProbe = null;
 let connectionLatencyProbedAt = 0;
 let snapshotTransportPrepared = false;
 let pendingSelectionId = "";
+let chatSelectionAttempt = null;
 let coldSelectionRead = null;
 let resumeAddressedPaint = null;
 let resumeAddressedContext = null;
@@ -4635,25 +4636,41 @@ function replaceRoute(hash) {
   history.replaceState(history.state, "", hash);
 }
 
-function selectChatTask({ id, selectionStarted, selectionTraceId }) {
+function selectChatTask({ id, selectionStarted, selectionTraceId, selectionSource, reuseActiveChat }) {
   const identity = taskIdentity(id);
+  const streamRoute = `#/chat/stream/${encodeURIComponent(id)}`;
+  const canReuseActiveChat = reuseActiveChat && selectedTaskId === id
+    && (!pendingSelectionId || pendingSelectionId === id)
+    && (!location.hash || location.hash === streamRoute);
   if (!identity) {
     const draft = emptyStreamModels(lastSnapshot ?? {}, id).find((task) => task.id === id);
-    if (!draft) return null;
+    if (!draft || canReuseActiveChat) return null;
     beginNavigation();
     pendingSelectionId = id;
     rememberSelectedTaskId(id);
-    replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+    replaceRoute(streamRoute);
     agentHub.selectTask(id);
     return null;
   }
-  pendingSelectionId = id;
-  rememberSelectedTaskId(id);
   const page = historyPageByTask.get(id);
   const task = snapshotTask(lastSnapshot, id);
   const priority = priorityOnOpen(task);
   const saved = agentHub.savedChatPosition(id);
-  if (!saved && focusedHistoryWindowByTask.get(id)?.turnTarget) clearFocusedHistoryWindow(id);
+  const focusedTurn = focusedHistoryWindowByTask.get(id)?.turnTarget;
+  const selectionConfirmed = () => sameIdentity(chatSelectionAttempt?.identity, identity)
+    ? chatSelectionAttempt.confirmed
+    : sameIdentity(lastSnapshot?.tasks?.find(task => task.selected), identity);
+  if (canReuseActiveChat && !priority && !focusedTurn
+    && page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
+    && selectionConfirmed()
+    && (!saved?.anchor.id || saved.pinned || displayedHistory(id).some(message => message.id === saved.anchor.id))) return null;
+  // Painting history can succeed even when the independently ordered selection
+  // fails. Only the current navigation's committed response confirms it.
+  const attempt = { identity, confirmed: false };
+  chatSelectionAttempt = attempt;
+  pendingSelectionId = id;
+  rememberSelectedTaskId(id);
+  if (!saved && focusedTurn) clearFocusedHistoryWindow(id);
   const retained = page && sameIdentity(page.identity, identity) && historyWindowByTask.has(id)
     && (!focusedHistoryWindowByTask.has(id) || saved);
   const traceId = selectionTraceId || commandTrace.newId();
@@ -4664,10 +4681,11 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
   const traceSelectionRoute = () => {
     if (!selectionTraceId || routeTraced) return;
     routeTraced = true;
-    commandTrace.record("ui-navigation", "workspace-route", performance.now() - started, traceId, identity);
+    commandTrace.record("ui-navigation", selectionSource === "stream" ? "stream-route" : "workspace-route",
+      performance.now() - started, traceId, identity);
   };
   const replaceSelectionRoute = () => {
-    replaceRoute(`#/chat/stream/${encodeURIComponent(id)}`);
+    replaceRoute(streamRoute);
     traceSelectionRoute();
   };
   selectionTail = runNavigation(
@@ -4838,6 +4856,9 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
         presentOpenedTurn(result, result.openingPriority ?? priority);
       } else if (result.missingTurn) presentOpenedTurn(result);
       else applyOpened(result);
+      if (chatSelectionAttempt === attempt && sameIdentity(taskIdentity(id), identity)) {
+        attempt.confirmed = true;
+      }
       pendingSelectionId = "";
       const route = window.AgentHubNavigationTabs.resolvedChatRoute(result, identity);
       if (route.hash) {
@@ -4860,7 +4881,7 @@ function selectChatTask({ id, selectionStarted, selectionTraceId }) {
       }
     },
   ).finally(() => {
-    if (pendingSelectionId === id) pendingSelectionId = "";
+    if (chatSelectionAttempt === attempt && pendingSelectionId === id) pendingSelectionId = "";
   });
   return selectionTail;
 }

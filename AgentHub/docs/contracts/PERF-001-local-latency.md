@@ -1123,8 +1123,12 @@ uses its existing DOM card without a history read. Queue entries contain scalar 
 The terminal transaction maintains a chronological index, allowing the account cursor
 to seek directly to pending entries. The browser creates the first group of buttons
 on open and adds further groups as the reader approaches the end.
-An unchanged repeated selection uses the existing select-task mutation plus
-known-version task-history read instead of another full open-task history page.
+An ordinary repeated click on the visible active Workspace or Stream preserves
+its loaded chat without repainting history or sending select-task or task-history.
+A different selection, changed binding, missing history or anchor, unread target,
+or departure from an exact turn still uses the existing navigation and read paths.
+Workspace and Stream clicks share their interaction IDs with any resulting
+route, history request and paint. See [ADR-HUB-697](../decisions/ADR-HUB-697-repeat-active-chat.md).
 Layout notification yields to the synchronous selection intent before starting
 optional column hydration, avoiding a second cold read of the selected page.
 These spans and gated browser measurements distinguish removed I/O dependencies

@@ -3737,35 +3737,40 @@ function reconcileOpenStreams(workspaceId, streams) {
   return new Set(normalized);
 }
 
-function toggleOpenStream(workspaceId, streamId, streams, { additive = false, preserveClickTarget = false } = {}) {
+function toggleOpenStream(workspaceId, streamId, streams, { additive = false, selectionTrace } = {}) {
   restoreOpenStreams();
   const stream = streams.find((value) => value.id === streamId);
   const target = representativeStreamTask(stream);
   if (!target) return;
+  const select = (reuseActiveChat) => selectTaskFromUi(target.id, {
+    preserveStreamTabs: true, reuseActiveChat, selectionTrace,
+  });
+  const open = state.openStreamsByWorkspace.get(workspaceId) ?? [];
   if (surface === "mobile") {
+    if (open.length === 1 && open[0] === streamId) return select(!additive);
     state.openStreamsByWorkspace.set(workspaceId, [streamId]);
-    selectTaskFromUi(target.id, { preserveStreamTabs: preserveClickTarget });
-    return;
+    return select(false);
   }
   const available = new Set(streams.map((value) => value.id));
-  const selected = (state.openStreamsByWorkspace.get(workspaceId) ?? [])
-    .filter((id) => available.has(id));
+  const selected = open.filter((id) => available.has(id));
   const selection = window.AgentHubStreamTabs.applyOpenStreamSelection(selected, streamId, { additive });
   if (selection.limitReached) {
     showToast("Одновременно можно открыть не больше четырёх потоков.");
     return;
   }
   const next = selection.ids;
+  if (!additive && next.length === open.length && next.every((id, index) => id === open[index])) {
+    return select(true);
+  }
   state.openStreamsByWorkspace.set(workspaceId, next);
   state.configuredOpenStreamWorkspaces.add(workspaceId);
   persistOpenStreams();
   if (next.includes(streamId)) {
-    selectTaskFromUi(target.id, { preserveStreamTabs: preserveClickTarget });
-    return;
+    return select(false);
   }
   const fallback = representativeStreamTask(streams.find((value) => value.id === next[0]));
   emit("history:close", { id: target.id });
-  if (fallback) selectTaskFromUi(fallback.id, { preserveStreamTabs: preserveClickTarget });
+  if (fallback) selectTaskFromUi(fallback.id, { preserveStreamTabs: true, selectionTrace });
 }
 
 /* =========================================================== роутер видов */
@@ -5234,13 +5239,20 @@ function renderTaskItem(task, { workspaceGrouped = false } = {}) {
   return item;
 }
 
-function selectWorkspaceFromUi(workspaceId, event, preservePane) {
+function chatSelectionTrace(event, source) {
   const trace = window.AgentHubCommandTrace;
   const captured = trace.interactionFor(event);
-  const selectionTrace = captured ?? { commandId: trace.newId(), started: trace.now() };
+  return { ...(captured ?? { commandId: trace.newId(), started: trace.now() }), source };
+}
+
+function selectWorkspaceFromUi(workspaceId, event, preservePane) {
+  const trace = window.AgentHubCommandTrace;
+  const selectionTrace = chatSelectionTrace(event, "workspace");
   trace.measure("ui-interaction", "workspace-open", () => {
     const target = representativeWorkspaceTask(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-    if (target) selectTaskFromUi(target.id, { preserveTaskList: true, preservePane, selectionTrace });
+    if (target) selectTaskFromUi(target.id, {
+      preserveTaskList: true, preservePane, reuseActiveChat: true, selectionTrace,
+    });
   }, selectionTrace.commandId);
 }
 
@@ -5504,10 +5516,11 @@ streamTabs?.addEventListener("click", (event) => {
   streamTabs.querySelector("[data-stream-overflow-toggle]")?.setAttribute("aria-expanded", "false");
   const workspaceId = String(tab.dataset.workspaceId ?? "");
   const streams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  toggleOpenStream(workspaceId, String(tab.dataset.streamTabId ?? ""), streams, {
+  const selectionTrace = chatSelectionTrace(event, "stream");
+  window.AgentHubCommandTrace.measure("ui-interaction", "stream-open", () => toggleOpenStream(workspaceId, candidate.streamId, streams, {
     additive: event.ctrlKey || event.metaKey,
-    preserveClickTarget: true,
-  });
+    selectionTrace,
+  }), selectionTrace.commandId);
 });
 streamTabs?.addEventListener("dblclick", (event) => {
   const candidate = streamDblclickCandidate;
@@ -6188,19 +6201,29 @@ function selectTaskFromUi(id, {
   preserveTaskList = false,
   preserveStreamTabs = false,
   preservePane = false,
+  reuseActiveChat = false,
   selectionTrace = null,
 } = {}) {
   if (!id) return;
   const selectionStarted = selectionTrace?.started ?? performance.now();
-  const detail = { id, selectionStarted, selectionTraceId: selectionTrace?.commandId };
   const target = state.tasks.find(task => task.id === id);
+  const visibleActiveChat = reuseActiveChat && id === state.selectedId && id === activeChatId
+    && chatBinding(target) === activeChatHistoryBinding && chatLog.dataset.messageOwnerKey === id
+    && root.dataset.view === "chat" && (surface !== "mobile" || root.dataset.pane === "chat")
+    && !chatPane.hidden;
+  const detail = {
+    id, selectionStarted, selectionTraceId: selectionTrace?.commandId,
+    selectionSource: selectionTrace?.source, reuseActiveChat: visibleActiveChat,
+  };
+  const select = () => emit("task:select", detail, detail.selectionTraceId);
+  // The client still owns the canonical history, unread targets and route.
+  if (visibleActiveChat) return select();
   const saved = savedChatPosition(target);
   const hasSavedMessage = saved?.pinned || (saved && (!saved.anchor.id
     || state.messages.get(id)?.some(message => message.id === saved.anchor.id)));
   const fallbackAnswer = target?.readyAnswers?.[0] ?? (target?.readyFinal?.turnId !== target?.latestFinal?.turnId && target?.readyFinal);
   if ((!saved && target?.unread && fallbackAnswer) || (saved && !hasSavedMessage)) {
-    emit("task:select", detail);
-    return;
+    return select();
   }
   saveDraft();
   state.selectedId = id;
@@ -6217,7 +6240,7 @@ function selectTaskFromUi(id, {
   } else renderTasks();
   renderChat({ preserveStreamTabs });
   if (!preservePane) setPane("chat");
-  emit("task:select", detail);
+  select();
 }
 
 /* ================================================================== чат */
