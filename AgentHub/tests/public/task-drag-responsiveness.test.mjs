@@ -305,12 +305,20 @@ for (const view of ["chat", "dashboard"]) {
       assert.ok(first && second && start);
       const center = (first.y + first.height + second.y) / 2;
       const marker = list.locator(".task-drop-indicator");
-      const startDrag = async () => {
-        await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
+      const startDrag = async (card = start) => {
+        await page.mouse.move(card.x + card.width / 2, card.y + card.height / 2);
         await page.mouse.down();
-        await page.mouse.move(start.x + start.width / 2 + 20, start.y + start.height / 2, { steps: 4 });
+        await page.mouse.move(card.x + card.width / 2 + 20, card.y + card.height / 2, { steps: 4 });
       };
       await startDrag();
+      await page.mouse.move(first.x + first.width / 2, first.y + 4, { steps: 8 });
+      await page.mouse.move(first.x + first.width / 2 + 1, first.y + 4);
+      await marker.waitFor();
+      const listBounds = await list.boundingBox();
+      const top = await marker.boundingBox();
+      assert.ok(top.y < listBounds.y, "the first marker extends above its scroll area");
+      assert.ok(Math.abs(top.y + top.height / 2 - first.y) < 0.6);
+      assert.equal(await marker.evaluate((node) => node.matches(":popover-open")), true);
       for (const y of [first.y + first.height - 4, center, second.y + 4]) {
         await page.mouse.move(second.x + second.width / 2, y, { steps: 3 });
         await page.mouse.move(second.x + second.width / 2 + 1, y);
@@ -330,13 +338,25 @@ for (const view of ["chat", "dashboard"]) {
           strokeRadius: Number.parseFloat(getComputedStyle(node, "::after").borderTopLeftRadius),
         };
       });
-      assert.equal(contour.left, 2.5);
-      assert.equal(contour.right, 2.5);
-      assert.equal(contour.strokeRadius, contour.frameRadius ? contour.frameRadius + 2.5 : 0);
+      const space = Math.max(2.5, (second.y - first.y - first.height) / 2 + 1);
+      assert.ok(Math.abs(contour.left - space) < 0.02);
+      assert.ok(Math.abs(contour.right - space) < 0.02);
+      assert.ok(Math.abs(contour.strokeRadius - (contour.frameRadius ? contour.frameRadius + space : 0)) < 0.02);
       await page.keyboard.press("Escape");
       await page.mouse.up();
       await marker.waitFor({ state: "detached" });
       assert.equal(await page.evaluate(() => window.__taskMarkerMoves.length), 0);
+
+      await startDrag(first);
+      const tailY = start.y + start.height - 4;
+      await page.mouse.move(start.x + start.width / 2, tailY, { steps: 8 });
+      await page.mouse.move(start.x + start.width / 2 + 1, tailY);
+      await marker.waitFor();
+      const tail = await marker.boundingBox();
+      assert.ok(Math.abs(tail.y + tail.height / 2 - (start.y + start.height)) < 0.6);
+      await page.keyboard.press("Escape");
+      await page.mouse.up();
+      await marker.waitFor({ state: "detached" });
 
       await startDrag();
       await page.mouse.move(second.x + second.width / 2, center, { steps: 8 });

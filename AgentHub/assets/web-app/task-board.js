@@ -807,6 +807,7 @@
     return {
       dropNode: anchor,
       markerOffset: (position - bounds.top - anchor.clientTop) + "px",
+      frameSpace: before && previous ? Math.max(2.5, (bounds.top - previousBottom) / 2 + 1) : 2.5,
       frameAbove: previous ?? anchor,
       frameBelow: before ?? anchor,
       beforeId: before?.dataset.boardTaskId ?? null,
@@ -831,6 +832,8 @@
     let suppressClickTimer = null;
     let markedNode = null;
     let markedOffset = null;
+    let markedFrameSpace = 0;
+    let markedScrollArea = null;
     let indicator = null;
 
     function insideRoot(node) {
@@ -850,34 +853,52 @@
       return String(card?.dataset?.boardTaskId ?? "").trim();
     }
 
+    function positionDropIndicator() {
+      const frame = markedNode.getBoundingClientRect();
+      const center = markedOffset === "50%" ? frame.top + frame.height / 2
+        : frame.top + markedNode.clientTop + Number.parseFloat(markedOffset);
+      const scrollArea = markedScrollArea?.getBoundingClientRect();
+      indicator.style.visibility = scrollArea && (center < scrollArea.top || center > scrollArea.bottom)
+        ? "hidden" : "";
+      indicator.style.top = center + "px";
+      indicator.style.left = (frame.left - markedFrameSpace) + "px";
+      indicator.style.width = (frame.width + 2 * markedFrameSpace) + "px";
+    }
+
     function showDrop(next) {
       const dropNode = next?.dropNode ?? null;
       const offset = next?.markerOffset ?? null;
-      if (markedNode === dropNode && markedOffset === offset) return;
+      const frameSpace = next?.frameSpace ?? (dropNode?.matches?.(TASK_CARD) ? 2.5 : -1);
+      if (markedNode === dropNode && markedOffset === offset && markedFrameSpace === frameSpace) return;
       markedNode?.classList?.remove("is-dragover");
-      markedNode?.removeAttribute?.("data-task-drop-marker");
-      indicator?.remove();
+      if (indicator) {
+        windowTarget.removeEventListener("scroll", positionDropIndicator, true);
+        indicator.remove();
+      }
       markedNode = dropNode;
       markedOffset = offset;
+      markedFrameSpace = frameSpace;
       if (!dropNode) return;
       if (offset === null) {
         dropNode.classList?.add("is-dragover");
       } else {
-        indicator ??= node("span", { class: "task-drop-indicator", "aria-hidden": "true" });
-        indicator.style.setProperty("--task-drop-offset", offset);
+        indicator ??= node("span", { class: "task-drop-indicator", "aria-hidden": "true", popover: "manual" });
         const frame = windowTarget.getComputedStyle(dropNode);
         const above = next.frameAbove && next.frameAbove !== dropNode ? windowTarget.getComputedStyle(next.frameAbove) : frame;
         const below = next.frameBelow && next.frameBelow !== dropNode ? windowTarget.getComputedStyle(next.frameBelow) : frame;
         for (const [property, value] of [
-          ["--task-drop-border-left", frame.borderLeftWidth],
-          ["--task-drop-border-right", frame.borderRightWidth],
           ["--drop-corner-before", above.borderBottomLeftRadius],
           ["--drop-corner-after", below.borderTopLeftRadius],
         ]) {
           indicator.style.setProperty(property, numericCssValue(value) + "px");
         }
-        dropNode.setAttribute("data-task-drop-marker", "");
+        indicator.style.setProperty("--drop-frame-space", Math.max(0, frameSpace) + "px");
+        markedScrollArea = dropNode.closest(".workspace-task-list, .task-board-column-list");
+        positionDropIndicator();
         dropNode.append(indicator);
+        // Keep the full stroke visible at the edges of a scrolling task list.
+        indicator.showPopover();
+        windowTarget.addEventListener("scroll", positionDropIndicator, true);
       }
     }
 

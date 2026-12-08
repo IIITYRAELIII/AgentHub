@@ -3582,7 +3582,6 @@ html[data-surface="mobile"]
   min-height: 0;
   overscroll-behavior: contain;
   overflow-y: auto;
-  padding-inline: 3px;
 }
 
 .workspace-task-empty {
@@ -4203,23 +4202,20 @@ html[data-view="dashboard"] .task-board-view {
   opacity: 0.78;
 }
 
-[data-task-drop-marker] {
-  position: relative;
-  z-index: 4;
-}
-
-.task-drop-indicator {
+.task-drop-indicator:popover-open {
+  background: none;
+  border: 0;
   height: 28px;
-  inset-inline: 1px;
-  top: var(--task-drop-offset);
+  inset: auto;
+  margin: 0;
+  overflow: visible;
+  padding: 0;
+  position: fixed;
   transform: translateY(-50%);
 }
 
-.board-task-card > .task-drop-indicator {
-  --drop-frame-space: 2.5px;
+.board-task-card > .task-drop-indicator:popover-open {
   height: max(28px, calc(2 * max(var(--drop-radius-before), var(--drop-radius-after)) + 10px));
-  left: calc(-1 * (var(--task-drop-border-left) + var(--drop-frame-space)));
-  right: calc(-1 * (var(--task-drop-border-right) + var(--drop-frame-space)));
 }
 
 .board-task-card.is-pointer-dragging {
@@ -7999,8 +7995,11 @@ html[data-surface="mobile"]
     + clamp(0px, var(--drop-corner-after, 0px) * 100, var(--drop-frame-space, 0px)));
   filter: drop-shadow(0 0 3px color-mix(in srgb, currentColor 64%, transparent));
   pointer-events: none;
-  position: absolute;
   z-index: 4;
+}
+
+[data-stream-drop-marker] > .stream-drop-indicator {
+  position: absolute;
 }
 
 .stream-tab-group[data-stream-drop-marker="between"] {
