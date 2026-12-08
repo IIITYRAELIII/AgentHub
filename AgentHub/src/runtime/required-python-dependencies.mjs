@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { runtimeLayout } from "../infrastructure/filesystem/runtime-layout.mjs";
@@ -18,7 +19,16 @@ if PIL.__version__ != sys.argv[1]:
     raise SystemExit(1)
 with io.BytesIO() as preview:
     ImageOps.exif_transpose(Image.new("RGB", (1, 1))).save(preview, format="WEBP")
-print(sys.executable)
+`;
+const probeVenv = `
+import ensurepip, sys, venv
+if sys.version_info < (3, 10):
+    raise SystemExit(1)
+`;
+// The pipe is an ASCII subset of UTF-8 even under Python -I and a legacy ACP.
+const reportExecutable = `
+import json, sys
+sys.stdout.buffer.write(json.dumps(sys.executable, ensure_ascii=True).encode("ascii"))
 `;
 
 async function pillowPin(releaseRoot) {
@@ -39,27 +49,59 @@ async function readReceipt(file) {
   });
   if (!info) return null;
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("Unsafe runtime dependency receipt");
-  const { executable } = JSON.parse(await readFile(file, "utf8"));
-  if (!path.isAbsolute(executable ?? "")) throw new Error("Invalid runtime dependency interpreter");
-  return executable;
+  const contents = await readFile(file, "utf8");
+  try {
+    return { executable: JSON.parse(contents)?.executable };
+  } catch (error) {
+    if (error instanceof SyntaxError) return {};
+    throw error;
+  }
 }
 
 export async function preparedThumbnailPython(runtimeRoot, releaseRoot) {
-  return readReceipt(receiptFile(runtimeRoot, await pillowPin(releaseRoot)));
+  const version = await pillowPin(releaseRoot);
+  const receipt = await readReceipt(receiptFile(runtimeRoot, version));
+  if (!receipt) return null;
+  if (await availableExecutable(receipt.executable)) return receipt.executable;
+  return preparePillow(runtimeRoot, version);
 }
 
-async function compatiblePython(executable, version) {
-  const result = await execute(executable, ["-I", "-B", "-c", probePillow, version], {
-    windowsHide: true, encoding: "utf8", timeout: 10_000,
-  }).catch(() => null);
-  const resolved = result?.stdout.trim();
-  return path.isAbsolute(resolved ?? "") ? resolved : null;
+async function availableExecutable(executable) {
+  if (typeof executable !== "string" || executable.includes("\0") || !path.isAbsolute(executable)) return false;
+  try {
+    if (!(await stat(executable)).isFile()) return false;
+    await access(executable, constants.X_OK);
+    return true;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+async function probePython(executable, program, args) {
+  let resolved;
+  try {
+    const { stdout } = await execute(executable, ["-I", "-B", "-X", "utf8", "-c", program + reportExecutable, ...args], {
+      windowsHide: true, encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024,
+    });
+    resolved = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  return await availableExecutable(resolved) ? resolved : null;
+}
+
+function compatiblePython(executable, version) {
+  return probePython(executable, probePillow, [version]);
 }
 
 export async function prepareRequiredRuntimeDependencies({ runtimeRoot, releaseRoot, manifest }) {
   const files = new Set(manifest.files.map(file => file.path));
   if (!files.has(requiredPythonDependencyModule) || !files.has("attachment_thumbnail.py")) return;
-  const version = await pillowPin(releaseRoot);
+  await preparePillow(runtimeRoot, await pillowPin(releaseRoot));
+}
+
+async function preparePillow(runtimeRoot, version) {
   const file = receiptFile(runtimeRoot, version);
   const directory = path.dirname(file);
   const required = `Required runtime dependency Pillow==${version}`;
@@ -68,12 +110,14 @@ export async function prepareRequiredRuntimeDependencies({ runtimeRoot, releaseR
     const info = await lstat(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Unsafe dependency directory");
     const verify = async () => {
-      const saved = await readReceipt(file);
-      return saved && compatiblePython(saved, version);
+      const { executable } = await readReceipt(file) ?? {};
+      return await availableExecutable(executable) ? compatiblePython(executable, version) : null;
     };
-    if (await verify()) return;
-    await withInterprocessLocks([file], async lease => {
-      if (await verify()) return;
+    const prepared = await verify();
+    if (prepared) return prepared;
+    return await withInterprocessLocks([file], async lease => {
+      const prepared = await verify();
+      if (prepared) return prepared;
       await protectRuntimeDirectory(directory);
       const layout = runtimeLayout(runtimeRoot);
       const config = await readFile(layout.configFile, "utf8").then(JSON.parse, error => {
@@ -82,13 +126,17 @@ export async function prepareRequiredRuntimeDependencies({ runtimeRoot, releaseR
       });
       const configured = process.env.WHISPER_PYTHON ?? config.pythonExe;
       const bootstrap = process.env.AGENT_HUB_RUNTIME_DEPENDENCY_PYTHON || process.env.PYTHON;
+      const ownedEnvironments = (await readdir(directory, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory() && entry.name.startsWith(`pillow-${version}-`))
+        .map(entry => pythonIn(path.join(directory, entry.name)));
       const candidates = [...new Set([configured && path.resolve(layout.root, configured),
-        pythonIn(path.join(layout.root, "voice-venv")), bootstrap,
+        pythonIn(path.join(layout.root, "voice-venv")), ...ownedEnvironments, bootstrap,
         ...(process.platform === "win32" ? ["python", "py"] : ["python3", "python"]),
       ].filter(Boolean))];
       const publish = async executable => {
         await lease.assertOwned();
         await writeTextAtomic(file, JSON.stringify({ executable }) + "\n");
+        return executable;
       };
       for (const candidate of candidates) {
         const existing = await compatiblePython(candidate, version);
@@ -98,17 +146,17 @@ export async function prepareRequiredRuntimeDependencies({ runtimeRoot, releaseR
       if (!base) throw new Error("Python 3.10+ with venv is required");
       const owned = await mkdtemp(path.join(directory, `pillow-${version}-`));
       try {
-        await execute(base, ["-I", "-B", "-m", "venv", owned], {
+        await execute(base, ["-I", "-B", "-X", "utf8", "-m", "venv", owned], {
           windowsHide: true, timeout: 90_000, maxBuffer: 64 * 1024,
         });
         const python = pythonIn(owned);
-        await execute(python, ["-I", "-B", "-m", "pip", "install", "--no-input",
+        await execute(python, ["-I", "-B", "-X", "utf8", "-m", "pip", "install", "--no-input",
           "--disable-pip-version-check", "--only-binary=:all:", "--no-deps", `Pillow==${version}`], {
           windowsHide: true, timeout: 120_000, maxBuffer: 128 * 1024,
         });
         const installed = await compatiblePython(python, version);
         if (!installed) throw new Error("Installed Pillow cannot encode WebP");
-        await publish(installed);
+        return await publish(installed);
       } catch (error) {
         await rm(owned, { recursive: true, force: true }).catch(() => {});
         throw error;
@@ -124,12 +172,8 @@ export async function prepareRequiredRuntimeDependencies({ runtimeRoot, releaseR
 
 async function findVenvPython(candidates) {
   for (const candidate of candidates) {
-    const result = await execute(candidate, ["-I", "-B", "-c",
-      "import ensurepip, sys, venv; print(sys.executable) if sys.version_info >= (3, 10) else sys.exit(1)"], {
-      windowsHide: true, encoding: "utf8", timeout: 10_000,
-    }).catch(() => null);
-    const resolved = result?.stdout.trim();
-    if (path.isAbsolute(resolved ?? "")) return resolved;
+    const resolved = await probePython(candidate, probeVenv, []);
+    if (resolved) return resolved;
   }
   return null;
 }

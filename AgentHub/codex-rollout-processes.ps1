@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $probeClock = [System.Diagnostics.Stopwatch]::StartNew()
 
 Add-Type -TypeDefinition @'

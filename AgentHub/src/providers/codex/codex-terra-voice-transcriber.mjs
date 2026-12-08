@@ -139,6 +139,7 @@ export class CodexTerraVoiceTranscriber {
       env: {
         ...process.env,
         PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
         WHISPER_MODEL: this.whisperModel,
         WHISPER_MODEL_DIR: this.whisperModelDir,
         WHISPER_DEVICE: this.whisperDevice,

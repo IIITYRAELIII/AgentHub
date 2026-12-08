@@ -116,7 +116,7 @@ export class MediaController {
         cwd: this.agentHubRoot,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, PYTHONUTF8: "1", TORCH_HOME: this.config.ttsCacheDir },
+        env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", TORCH_HOME: this.config.ttsCacheDir },
       });
       },
       timeoutMs: this.config.ttsRequestTimeoutSeconds * 1000,
@@ -298,6 +298,7 @@ export class MediaController {
         env: {
           ...process.env,
           PYTHONUTF8: "1",
+          PYTHONIOENCODING: "utf-8",
           WHISPER_MODEL: this.config.whisperModel,
           WHISPER_MODEL_DIR: this.config.whisperModelDir,
           WHISPER_DEVICE: this.config.whisperDevice,

@@ -26,6 +26,9 @@ test("missing attachment failures are recognized without exposing transport deta
     new Error("ENOENT: no such file or directory, stat 'C:\\\\Users\\\\name\\\\AgentHub\\\\attachments\\\\gone.png'"),
   ), true);
   assert.equal(interactions.unavailableAttachmentError(new Error("Миниатюра вложения недоступна: HTTP 404")), true);
+  assert.equal(interactions.unavailableAttachmentError(
+    Object.assign(new Error("Миниатюра вложения недоступна: HTTP 503"), { statusCode: 503 }),
+  ), false);
   assert.equal(interactions.unavailableAttachmentError(new Error("Agent Hub не ответил вовремя")), false);
 });
 

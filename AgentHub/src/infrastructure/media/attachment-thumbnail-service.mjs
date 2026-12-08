@@ -27,10 +27,10 @@ async function generateWithPillow({ pythonExe, preparedPython, script, source, t
   let lastError = null;
   for (const candidate of candidates) {
     try {
-      await execFileAsync(candidate, [...(preparedPython ? ["-I", "-B"] : []),
+      await execFileAsync(candidate, [...(preparedPython ? ["-I", "-B"] : []), "-X", "utf8",
         script, source, target, String(maxEdge)], {
         encoding: "utf8",
-        env: { ...process.env, PYTHONUTF8: "1" },
+        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
         maxBuffer: 64 * 1024,
         timeout: 30_000,
         windowsHide: true,
@@ -63,6 +63,7 @@ export class AttachmentThumbnailService {
     attachmentRoot,
     pythonExe = "",
     preparedPython = null,
+    resolvePreparedPython = () => preparedPython,
     script = path.resolve(import.meta.dirname, "../../..", "attachment_thumbnail.py"),
     maxEdge = DEFAULT_MAX_EDGE,
     generateThumbnail = null,
@@ -72,9 +73,9 @@ export class AttachmentThumbnailService {
     this.#maxEdge = Math.max(64, Math.min(1_024, Math.trunc(Number(maxEdge) || DEFAULT_MAX_EDGE)));
     this.#generateThumbnail = typeof generateThumbnail === "function"
       ? generateThumbnail
-      : ({ source, target }) => generateWithPillow({
+      : async ({ source, target }) => generateWithPillow({
         pythonExe: String(pythonExe ?? "").trim(),
-        preparedPython,
+        preparedPython: await resolvePreparedPython(),
         script: path.resolve(script),
         source,
         target,

@@ -137,6 +137,7 @@ function Get-ClaudeOwnerSnapshot {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     try {
         $signatureJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RuntimeSignature))
         $signature = $signatureJson | ConvertFrom-Json

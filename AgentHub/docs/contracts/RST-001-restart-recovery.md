@@ -45,6 +45,11 @@ branch preparation owners verify or provision it before the retirement boundary.
 Installation checks the same requirements before pointer publication. Failure
 names the dependency and leaves the previous runtime and its settings in place.
 The existing dependency-free capability of historical packages is unchanged.
+The pinned Pillow probe reports its interpreter over encoding-independent JSON
+and verifies the returned executable before publishing the receipt. An unreadable
+interpreter path in a historical receipt is repaired under the same dependency
+lease when the first uncached thumbnail needs it. Verified environments and
+working receipts are reused. See [ADR-HUB-696](../decisions/ADR-HUB-696-windows-text-boundaries.md).
 Source installation submits its configuration to the runtime installation owner.
 The owner prepares dependencies before writing settings, carries the saved usage
 sync address into the new configuration, and publishes the pointer only after

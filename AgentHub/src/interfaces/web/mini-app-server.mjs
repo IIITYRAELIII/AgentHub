@@ -138,7 +138,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
 const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
-const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
+const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "assets", "file-bridge", "install.ps1");
 
 function attachmentHeaderName(request) {
   const value = String(request.headers["x-agent-hub-file-name"] ?? "").trim();
@@ -1835,12 +1835,14 @@ export class MiniAppServer {
         json(response, 503, { error: "Хранилище вложений недоступно." }, method);
         return;
       }
+      let target;
+      const previewRequested = url.searchParams.get("preview") === "1";
       try {
         const id = decodeURIComponent(url.pathname.slice("/api/message-attachment/".length)).trim();
         const metadata = attachmentMetadataFromId(id);
         if (!metadata) throw new Error("Некорректный идентификатор вложения");
-        const target = path.join(this.#attachmentDirectory, id);
-        if (url.searchParams.get("preview") === "1") {
+        target = path.join(this.#attachmentDirectory, id);
+        if (previewRequested) {
           if (!metadata.isImage || !this.#attachmentThumbnails) {
             throw new Error("Миниатюра недоступна");
           }
@@ -1853,7 +1855,7 @@ export class MiniAppServer {
               ...responseHeaders(thumbnail.type),
               "Cache-Control": "private, max-age=31536000, immutable",
               ETag: thumbnail.etag,
-                ...thumbnailTimings,
+              ...thumbnailTimings,
             });
             response.end();
             return;
@@ -1879,6 +1881,15 @@ export class MiniAppServer {
         }, timing);
       } catch (error) {
         if (response.headersSent) { response.destroy(error); return; }
+        if (previewRequested && target) {
+          // A missing generator or its output can also throw ENOENT. Check
+          // the original only on failure, keeping successful previews cached.
+          const original = await stat(target).catch(() => null);
+          if (original?.isFile() && original.size > 0 && original.size <= this.#attachmentUploadLimits.maxBytes) {
+            json(response, 503, { code: "attachment-preview-unavailable", error: "Не удалось создать миниатюру." }, method);
+            return;
+          }
+        }
         json(response, 404, { error: "Вложение не найдено." }, method);
       }
       return;
