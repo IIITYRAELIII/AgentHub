@@ -15,10 +15,62 @@ const drag = (page, first, target, edge) => page.evaluate(({ first, target, edge
   const event = (type) => new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer,
     clientX: rect.left + rect.width * edge, clientY: rect.top + rect.height / 2 });
   destination.dispatchEvent(event("dragover"));
-  const marker = destination.getAttribute("data-stream-drop-marker");
+  const marker = document.querySelector("[data-stream-drop-marker]")?.dataset.streamDropMarker;
   destination.dispatchEvent(event("drop"));
-  return { marker, cleared: !destination.hasAttribute("data-stream-drop-marker") };
+  return { marker, cleared: !document.querySelector("[data-stream-drop-marker]") };
 }, { first, target, edge });
+
+test("A held Stream drag shares one centered marker across both tabs and their gap", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    const data = snapshot();
+    data.tasks.push({ ...task("stream-c"), streamOrdinal: 3, selected: false });
+    data.workspaces[0].streams.push({
+      id: "stream-c", name: "Stream C", ordinal: 3, threads: [{ id: "thread-c" }],
+    });
+    const settings = { streamOrderMode: "manual", streamCardGapEnabled: true };
+    Object.assign(data.settings, settings);
+    const diagnostics = await openFixture(page, { fixtureSnapshot: data });
+    await page.evaluate((settings) => window.AgentHub.setSelection(settings), settings);
+    const { write } = await installHeldCatalogTransport(page);
+    const tab = (suffix) => page.locator(`[data-stream-tabs-track] .stream-tab[data-stream-tab-id="stream-${suffix}"]`);
+    const [left, right, source] = await Promise.all(["a", "b", "c"].map((suffix) => tab(suffix).boundingBox()));
+    const leftEdge = left.x + left.width;
+    const rightEdge = right.x;
+    assert.ok(rightEdge - leftEdge > 1, "The fixture must render a gap between the tabs");
+    const center = (leftEdge + rightEdge) / 2;
+    const y = left.y + left.height / 2;
+    const marker = page.locator(".stream-drop-indicator");
+    for (const cancel of [true, false]) {
+      await page.mouse.move(source.x + source.width / 2, y);
+      await page.mouse.down();
+      const positions = [["left tab", leftEdge - 4], ["right tab", rightEdge + 4], ["gap", center]];
+      for (const [label, x] of positions) {
+        await page.mouse.move(x, y, { steps: 4 });
+        await page.mouse.move(x, y + 1);
+        assert.equal(await marker.count(), 1, label);
+        const box = await marker.boundingBox();
+        assert.ok(box && Math.abs(box.x + box.width / 2 - center) <= 0.5,
+          `${label}: expected center ${center}, got ${box && box.x + box.width / 2}`);
+      }
+      if (cancel) await page.keyboard.press("Escape");
+      await page.mouse.up();
+      assert.equal(await marker.count(), 0);
+      if (cancel) {
+        assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
+        assert.equal(await page.evaluate(() => window.__catalogWrites.length), 0);
+      }
+    }
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-c", "stream-b"]);
+    await write(0, {}, "Move refused");
+    await page.waitForFunction(() => document.body.textContent.includes("Move refused"));
+    const anchors = await page.evaluate(() => window.__catalogWrites.map(({ params }) => params.beforeStreamId));
+    assert.deepEqual(anchors, ["stream-b"]);
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
 
 test("Stream drop paints the destination before acknowledgement and rolls back a refusal", async () => {
   const browser = await launchBrowser();
@@ -94,6 +146,71 @@ test("Stream drop paints the destination before acknowledgement and rolls back a
   } finally { await browser.close(); }
 });
 
+test("A pinned boundary accepts the same drop from both tabs and their gap", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    const data = snapshot();
+    data.tasks[1].streamOrdinal = 3;
+    data.workspaces[0].streams[1].ordinal = 3;
+    for (const [suffix, ordinal] of [["c", 2], ["d", 4]]) {
+      const id = `stream-${suffix}`;
+      data.tasks.push({ ...task(id), streamOrdinal: ordinal, selected: false });
+      data.workspaces[0].streams.push({
+        id, name: `Stream ${suffix.toUpperCase()}`, ordinal, threads: [{ id: `thread-${suffix}` }],
+      });
+    }
+    const settings = { streamOrderMode: "manual", streamCardGapEnabled: true,
+      pinnedWorkspaceStreams: { "workspace-1": ["stream-a", "stream-b"] } };
+    Object.assign(data.settings, settings);
+    const diagnostics = await openFixture(page, { fixtureSnapshot: data });
+    await page.evaluate((settings) => window.AgentHub.setSelection(settings), settings);
+    const { write } = await installHeldCatalogTransport(page);
+    const originalOrder = ["stream-a", "stream-b", "stream-c", "stream-d"];
+    const tab = (suffix) => page.locator(`[data-stream-tabs-track] .stream-tab[data-stream-tab-id="stream-${suffix}"]`);
+    const marker = page.locator(".stream-drop-indicator");
+    const centerOf = (box) => box.x + box.width / 2;
+    const start = async () => {
+      const source = await tab("a").boundingBox();
+      await page.mouse.move(centerOf(source), source.y + source.height / 2);
+      await page.mouse.down();
+    };
+    assert.deepEqual(await tabOrder(page), originalOrder);
+    const [left, right] = await Promise.all([tab("b").boundingBox(), tab("c").boundingBox()]);
+    const leftEdge = left.x + left.width;
+    const rightEdge = right.x;
+    assert.ok(rightEdge - leftEdge > 1, "The fixture must render a gap between the tabs");
+    const center = (leftEdge + rightEdge) / 2;
+    const y = left.y + left.height / 2;
+    const positions = [["pinned edge", leftEdge - 4], ["gap", center], ["ordinary edge", rightEdge + 4]];
+    for (const [index, [label, x]] of positions.entries()) {
+      await start();
+      await page.mouse.move(x, y, { steps: 8 });
+      await page.mouse.move(x, y + 1);
+      assert.equal(await marker.count(), 1, label);
+      const box = await marker.boundingBox();
+      assert.ok(box && Math.abs(centerOf(box) - center) <= 0.5, label);
+      await page.mouse.up();
+      assert.equal(await marker.count(), 0, label);
+      assert.deepEqual(await tabOrder(page), ["stream-b", "stream-a", "stream-c", "stream-d"], label);
+      const error = `Move refused at ${label}`;
+      await write(index, {}, error);
+      await page.waitForFunction((error) => document.body.textContent.includes(error), error);
+      assert.deepEqual(await tabOrder(page), originalOrder);
+    }
+    const insideOrdinaryGroup = rightEdge + right.width * 0.75;
+    await start();
+    await page.mouse.move(insideOrdinaryGroup, y, { steps: 8 });
+    await page.mouse.move(insideOrdinaryGroup, y + 1);
+    assert.equal(await marker.count(), 0);
+    await page.mouse.up();
+    assert.deepEqual(await tabOrder(page), originalOrder);
+    const anchors = await page.evaluate(() => window.__catalogWrites.map(({ params }) => params.beforeStreamId));
+    assert.deepEqual(anchors, ["stream-d", "stream-d", "stream-d"]);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
 test("Pinned Stream drops preserve catalog order and write through a held snapshot", async () => {
   const browser = await launchBrowser();
   try {
@@ -149,7 +266,7 @@ test("Pinned Stream drops preserve catalog order and write through a held snapsh
     const first = '[data-stream-tab-id="stream-a"]';
     const second = '[data-stream-tab-id="stream-b"]';
     assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
-    assert.equal((await drag(page, first, second, 0.75)).marker, "after");
+    assert.equal((await drag(page, first, second, 0.75)).marker, "between");
     assert.deepEqual(await tabOrder(page), ["stream-b", "stream-a", "stream-c"]);
     await page.waitForFunction(() => window.__catalogProbe.writes.length === 1);
 

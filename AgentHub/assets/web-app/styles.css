@@ -7982,6 +7982,10 @@ html[data-surface="mobile"]
   z-index: 4;
 }
 
+.stream-tab-group[data-stream-drop-marker="between"] {
+  z-index: 4;
+}
+
 [data-stream-drop-marker] > .stream-drop-indicator::before,
 [data-stream-drop-marker] > .stream-drop-indicator::after {
   border: 2px solid currentColor;
@@ -7992,7 +7996,7 @@ html[data-surface="mobile"]
   position: absolute;
 }
 
-:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator {
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator {
   --stream-drop-direction: to bottom;
   background: linear-gradient(var(--stream-drop-axis) 0 0) center / 1px calc(100% - 16px) no-repeat;
   inset-block: 1px;
@@ -8001,14 +8005,18 @@ html[data-surface="mobile"]
 
 [data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; transform: translateX(-50%); }
 [data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
+[data-stream-drop-marker="between"] > .stream-drop-indicator {
+  left: var(--stream-drop-offset);
+  transform: translateX(-50%);
+}
 
-:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::before {
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::before {
   border-left: 0;
   border-radius: 0 10px 10px 0;
   inset: 0 calc(50% + 0.5px) 0 0;
 }
 
-:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::after {
   border-right: 0;
   border-radius: 10px 0 0 10px;
   inset: 0 0 0 calc(50% + 0.5px);
