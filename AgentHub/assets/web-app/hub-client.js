@@ -6263,15 +6263,24 @@ function catalogContainsChange(snapshot, action, params, catalogName) {
 
 function settleCatalogReadbacks(snapshot, render) {
   const serverKey = snapshotServerKey(serverIdentity(snapshot));
-  for (const [traceId, { action, params, catalogName, revision, owner, finish }] of pendingCatalogReadbacks) {
+  const covered = new Set();
+  const completed = [];
+  // The write queue admits receipts in order. A newer confirmed effect covers
+  // earlier writes of the same kind to the same entity, even on legacy servers.
+  for (const [traceId, { action, params, catalogName, revision, owner, finish }] of
+    [...pendingCatalogReadbacks].reverse()) {
     if (owner && owner !== serverKey) continue;
+    const key = `${action}:${params.streamId || params.workspaceId}`;
     const confirmed = revision
       ? catalogRevisionCovers(snapshot?.catalogRevision, revision)
-      : catalogContainsChange(snapshot, action, params, catalogName);
+      : covered.has(key) || catalogContainsChange(snapshot, action, params, catalogName);
     if (!confirmed) continue;
+    covered.add(key);
     pendingCatalogReadbacks.delete(traceId);
-    finish(render);
+    completed.push(finish);
   }
+  // Release older projections first, so an unchanged snapshot cannot reveal one.
+  for (const finish of completed.reverse()) finish(render);
 }
 
 async function commitCatalogChange(action, params, finishMove, started = commandTrace.now()) {

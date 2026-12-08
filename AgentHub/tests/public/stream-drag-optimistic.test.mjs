@@ -177,6 +177,47 @@ test("Pinned Stream drops preserve catalog order and write through a held snapsh
   } finally { await browser.close(); }
 });
 
+
+async function installHeldCatalogTransport(page) {
+  await page.evaluate(() => {
+    window.AgentHub.setSelection({ streamOrderMode: "manual" });
+    const bridge = window.__fixtureBridge;
+    const send = bridge.postMessage.bind(bridge);
+    const writes = [], reads = [];
+    window.__catalogWrites = writes;
+    window.__catalogReads = reads;
+    window.__catalogReply = (id, result, error) => window.dispatchEvent(new MessageEvent("message", {
+      data: { type: "agenthub:control-result", id, ok: !error, error, result },
+    }));
+    bridge.postMessage = (message) => {
+      if (["rename-stream", "move-stream"].includes(message.action)) writes.push(message);
+      else if (message.action === "snapshot") reads.push(message);
+      else send(message);
+    };
+  });
+  const read = async (result) => {
+    await page.waitForFunction(() => window.__catalogReads.length > 0);
+    await page.evaluate((snapshot) => window.__catalogReply(window.__catalogReads.shift().id, snapshot), result);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  const askRead = () => page.evaluate(() => document.querySelector("[data-provider-connection-retry]").click());
+  const write = async (index, result, error) => {
+    await page.waitForFunction((index) => window.__catalogWrites.length > index, index);
+    await page.evaluate(({ index, result, error }) => (
+      window.__catalogReply(window.__catalogWrites[index].id, result, error)
+    ), { index, result, error });
+  };
+  const rename = async (name) => {
+    await page.locator("[data-dialog-settings-toggle]").click();
+    await page.locator("[data-dialog-stream-name]").fill(name);
+    await page.locator("[data-stream-card-submit]").click();
+  };
+  const tabs = page.locator("[data-stream-tabs]");
+  const first = "[data-stream-tab-id='stream-a']";
+  const name = () => tabs.locator(first).first().getAttribute("data-stream-name");
+  return { read, askRead, write, rename, tabs, first, name };
+}
+
 test("Catalog readback keeps Stream tabs through old snapshots and overlapping writes", async () => {
   const browser = await launchBrowser();
   try {
@@ -186,42 +227,7 @@ test("Catalog readback keeps Stream tabs through old snapshots and overlapping w
     original.settings.streamOrderMode = "manual";
     original.workspaces.push({ id: "empty", name: "Empty Workspace", kind: "project", streams: [] });
     const diagnostics = await openFixture(page, { fixtureSnapshot: original });
-    await page.evaluate(() => {
-      window.AgentHub.setSelection({ streamOrderMode: "manual" });
-      const bridge = window.__fixtureBridge;
-      const send = bridge.postMessage.bind(bridge);
-      const writes = [], reads = [];
-      window.__catalogWrites = writes;
-      window.__catalogReads = reads;
-      window.__catalogReply = (id, result, error) => window.dispatchEvent(new MessageEvent("message", {
-        data: { type: "agenthub:control-result", id, ok: !error, error, result },
-      }));
-      bridge.postMessage = (message) => {
-        if (["rename-stream", "move-stream"].includes(message.action)) writes.push(message);
-        else if (message.action === "snapshot") reads.push(message);
-        else send(message);
-      };
-    });
-    const read = async (result) => {
-      await page.waitForFunction(() => window.__catalogReads.length > 0);
-      await page.evaluate((snapshot) => window.__catalogReply(window.__catalogReads.shift().id, snapshot), result);
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    };
-    const askRead = () => page.evaluate(() => document.querySelector("[data-provider-connection-retry]").click());
-    const write = async (index, result, error) => {
-      await page.waitForFunction((index) => window.__catalogWrites.length > index, index);
-      await page.evaluate(({ index, result, error }) => (
-        window.__catalogReply(window.__catalogWrites[index].id, result, error)
-      ), { index, result, error });
-    };
-    const rename = async (name) => {
-      await page.locator("[data-dialog-settings-toggle]").click();
-      await page.locator("[data-dialog-stream-name]").fill(name);
-      await page.locator("[data-stream-card-submit]").click();
-    };
-    const tabs = page.locator("[data-stream-tabs]");
-    const first = "[data-stream-tab-id='stream-a']";
-    const name = () => tabs.locator(first).first().getAttribute("data-stream-name");
+    const { read, askRead, write, rename, tabs, first, name } = await installHeldCatalogTransport(page);
 
     await rename("Stream A1");
     assert.equal(await name(), "Stream A1");
@@ -273,6 +279,44 @@ test("Catalog readback keeps Stream tabs through old snapshots and overlapping w
     await askRead();
     await read({ ...renamed, version: "late-after-move-confirmation" });
     assert.equal(await tabs.getAttribute("data-workspace-id"), "empty");
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
+test("Legacy catalog readback discards earlier acknowledged names together", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(8_000);
+    const original = snapshot();
+    const diagnostics = await openFixture(page, { fixtureSnapshot: original });
+    const { read, askRead, write, rename, name } = await installHeldCatalogTransport(page);
+    const renameAck = (name) => ({ catalogCommitted: true, catalogName: { id: "stream-a", name } });
+
+    await rename("Stream A1");
+    await write(0, renameAck("Stream A1"));
+    await page.locator("[data-dialog-settings]").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.__catalogReads.length === 1);
+    await rename("Stream A2");
+    await write(1, renameAck("Stream A2"));
+    await page.locator("[data-dialog-settings]").waitFor({ state: "hidden" });
+    await read({ notModified: true, version: original.version });
+    assert.equal(await name(), "Stream A2");
+
+    const settled = structuredClone(original);
+    settled.version = "legacy-renamed";
+    Object.assign(settled.workspaces[0].streams[0], { name: "Stream A2", displayName: "Stream A2" });
+    Object.assign(settled.tasks[0], { streamName: "Stream A2", streamDisplayName: "Stream A2" });
+    await rename("Stream A3");
+    await read(settled);
+    assert.equal(await name(), "Stream A3");
+    await write(2, {}, "Rename refused");
+    await page.waitForFunction(() => document.body.textContent.includes("Rename refused"));
+    assert.equal(await name(), "Stream A2");
+    await page.locator("[data-stream-card-cancel]").click();
+    await askRead();
+    await read({ notModified: true, version: settled.version });
+    assert.equal(await name(), "Stream A2");
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
 });
