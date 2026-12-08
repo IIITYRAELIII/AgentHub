@@ -95,10 +95,13 @@
 
 .stream-run-compositor { display: none; }
 
-.stream-preferences .stream-effect-motion-note { display: none; }
-
+/* Reduced motion applies to the default until the user selects Dynamic. */
 @media (prefers-reduced-motion: reduce) {
-  :root[data-stream-status-effect="dynamic"] .stream-effect-motion-note { display: block; }
+  :root:not([data-stream-status-dynamic-selected]) {
+    --stream-running-animation: none;
+    --stream-running-svg-display: inline;
+    --stream-running-compositor-display: none;
+  }
 }
 
 @keyframes stream-sprite-clockwise {
@@ -106,66 +109,77 @@
 }
 
 @supports (mask-composite: exclude) and (background: conic-gradient(transparent, black)) {
-  @media (prefers-reduced-motion: no-preference) {
-    :root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
-      [data-running]:not([data-interstream-run]):has(> .stream-run-compositor[data-fitted])
-      > .stream-effect-layer > .stream-run-track {
-      display: none;
-      animation: none;
-    }
+  :root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
+    [data-running]:not([data-interstream-run]):has(> .stream-run-compositor[data-fitted])
+    > .stream-effect-layer > .stream-run-track {
+    display: var(--stream-running-svg-display, none);
+    animation: none;
+  }
 
-    :root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
-      [data-running]:not([data-interstream-run]) > .stream-run-compositor[data-fitted] {
-      display: block;
-      position: absolute;
-      left: var(--stream-run-left);
-      top: var(--stream-run-top);
-      width: var(--stream-run-width);
-      height: var(--stream-run-height);
-      box-sizing: border-box;
-      padding: 2px;
-      border-radius: inherit;
-      overflow: hidden;
-      pointer-events: none;
-      z-index: 3;
-      mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
-      mask-composite: exclude;
-    }
+  :root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
+    [data-running]:not([data-interstream-run]) > .stream-run-compositor[data-fitted] {
+    display: var(--stream-running-compositor-display, block);
+    position: absolute;
+    left: var(--stream-run-left);
+    top: var(--stream-run-top);
+    width: var(--stream-run-width);
+    height: var(--stream-run-height);
+    box-sizing: border-box;
+    padding: 2px;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 3;
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+  }
 
-    .stream-run-sprite {
-      position: absolute;
-      left: 50%;
-      top: 50%;
-      width: var(--stream-run-side);
-      height: var(--stream-run-side);
-      transform: translate(-50%, -50%) scale(var(--stream-run-scale-x), var(--stream-run-scale-y));
-    }
+  .stream-run-sprite {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: var(--stream-run-side);
+    height: var(--stream-run-side);
+    transform: translate(-50%, -50%) scale(var(--stream-run-scale-x), var(--stream-run-scale-y));
+  }
 
-    .stream-run-sprite::before {
-      content: "";
-      position: absolute;
-      /* Expand the square past its diagonal so it covers the ring at any angle. */
-      inset: -21%;
-      background: conic-gradient(from 105deg, transparent 235deg, var(--stream-run-color, var(--accent)));
-      will-change: transform;
-      animation: stream-sprite-clockwise 2s steps(60, end) infinite;
-    }
+  .stream-run-sprite::before {
+    content: "";
+    position: absolute;
+    /* Expand the square past its diagonal so it covers the ring at any angle. */
+    inset: -21%;
+    background: conic-gradient(from 105deg, transparent 235deg, var(--stream-run-color, var(--accent)));
+    will-change: transform;
+    animation: stream-sprite-clockwise 2s steps(60, end) infinite;
+  }
 
-    [data-stream-offscreen] > .stream-run-compositor .stream-run-sprite::before {
-      animation-play-state: paused;
-    }
+  [data-stream-offscreen] > .stream-run-compositor .stream-run-sprite::before {
+    animation-play-state: paused;
+  }
+}
+
+:root[data-stream-status-effect="dynamic"] [data-running] > .stream-effect-layer > .stream-run-track {
+  animation: var(--stream-running-animation, stream-track-clockwise) 2s steps(60, end) infinite;
+}
+:root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
+  [data-running][data-interstream-run] > .stream-effect-layer > .stream-run-track {
+  /* Sample the SVG dots less often while keeping the two-second lap. */
+  animation-timing-function: steps(30, end);
+}
+:root[data-stream-status-effect="dynamic"] [data-stream-offscreen] > .stream-effect-layer > .stream-run-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Override the global reduced-motion duration only on the selected running frame. */
+  :root[data-stream-status-dynamic-selected] [data-running] > .stream-effect-layer > .stream-run-track,
+  :root[data-stream-status-dynamic-selected] [data-running] > .stream-run-compositor > .stream-run-sprite::before {
+    animation-duration: 2s !important;
+    animation-iteration-count: infinite !important;
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :root[data-stream-status-effect="dynamic"] [data-running] > .stream-effect-layer > .stream-run-track {
-    animation: stream-track-clockwise 2s steps(60, end) infinite;
-  }
-  :root:is([data-theme="nexus"], [data-theme="nexus-sky"])[data-stream-status-effect="dynamic"]
-    [data-running][data-interstream-run] > .stream-effect-layer > .stream-run-track {
-    /* Sample the SVG dots less often while keeping the two-second lap. */
-    animation-timing-function: steps(30, end);
-  }
   :root[data-stream-status-effect="dynamic"] [data-maintenance] > .stream-effect-layer > .stream-maintenance-track {
     animation: stream-track-clockwise 10s linear infinite reverse;
   }
@@ -173,7 +187,7 @@
     animation: stream-answer-arrival .72s ease-out 2;
     transform-origin: center;
   }
-  :root[data-stream-status-effect="dynamic"] [data-stream-offscreen] > .stream-effect-layer > :is(.stream-run-track, .stream-maintenance-track) {
+  :root[data-stream-status-effect="dynamic"] [data-stream-offscreen] > .stream-effect-layer > .stream-maintenance-track {
     animation-play-state: paused;
   }
 }
