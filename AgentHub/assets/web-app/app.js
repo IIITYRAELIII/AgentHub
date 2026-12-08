@@ -6221,7 +6221,7 @@ function streamDropDestination(event) {
   const displayTier = (stream) => window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, stream.id)
     ? "pinned" : stream.name === "DashBot" ? "dashbot" : "ordinary";
   const tier = displayTier(streams[sourceIndex]);
-  if (tier === "dashbot" || (hovered && tier !== displayTier(streams[targetIndex]))) return null;
+  if (tier === "dashbot") return null;
   const rect = target.getBoundingClientRect();
   const vertical = target.classList.contains("stream-overflow-item");
   const after = Boolean(hovered) && (vertical
@@ -6249,6 +6249,8 @@ function streamDropDestination(event) {
       anchor = preceding;
       insertAfter = true;
     }
+  } else if (displayTier(anchor) !== tier) {
+    return null;
   }
   // Pins change the visible order, while the write inserts in catalog order.
   const remaining = catalogStreams.filter((stream) => stream.id !== drag.streamId);
