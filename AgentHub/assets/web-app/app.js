@@ -6236,8 +6236,13 @@ function streamDropDestination(event) {
   let insertAfter = after;
   if (group && left && right) {
     const rightGroup = right.parentElement;
-    const center = (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
-    visual = { target: rightGroup, marker: "between", markerOffset: center - rightGroup.getBoundingClientRect().left };
+    const rightGroupEdge = rightGroup.getBoundingClientRect().left;
+    // Paired separators sit inside the group edges. In compact mode the
+    // gap between the buttons consists of a single leading separator.
+    const center = group.closest('[data-stream-card-gap-mode="on"]')
+      ? (left.parentElement.getBoundingClientRect().right + rightGroupEdge) / 2
+      : (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
+    visual = { target: rightGroup, marker: "between", markerOffset: center - rightGroupEdge };
     // Both sides of a visible gap use the same insertion in catalog order.
     const following = streams[insertion];
     if (following && displayTier(following) === tier) {

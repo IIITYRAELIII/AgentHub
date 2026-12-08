@@ -20,6 +20,15 @@ const drag = (page, first, target, edge) => page.evaluate(({ first, target, edge
   return { marker, cleared: !document.querySelector("[data-stream-drop-marker]") };
 }, { first, target, edge });
 
+const gapSeparatorCenter = async (leftTab) => leftTab.evaluate((tab) => {
+  const leftGroup = tab.closest(".stream-tab-group");
+  const rightDivider = leftGroup.nextElementSibling.querySelector(".stream-tab-divider");
+  if (getComputedStyle(leftGroup, "::after").content === "none") {
+    throw new Error("The fixture must render the trailing separator");
+  }
+  return (leftGroup.getBoundingClientRect().right + rightDivider.getBoundingClientRect().left) / 2;
+});
+
 test("A held Stream drag shares one centered marker across both tabs and their gap", async () => {
   const browser = await launchBrowser();
   try {
@@ -39,7 +48,7 @@ test("A held Stream drag shares one centered marker across both tabs and their g
     const leftEdge = left.x + left.width;
     const rightEdge = right.x;
     assert.ok(rightEdge - leftEdge > 1, "The fixture must render a gap between the tabs");
-    const center = (leftEdge + rightEdge) / 2;
+    const center = await gapSeparatorCenter(tab("a"));
     const y = left.y + left.height / 2;
     const marker = page.locator(".stream-drop-indicator");
     for (const cancel of [true, false]) {
@@ -51,7 +60,7 @@ test("A held Stream drag shares one centered marker across both tabs and their g
         await page.mouse.move(x, y + 1);
         assert.equal(await marker.count(), 1, label);
         const box = await marker.boundingBox();
-        assert.ok(box && Math.abs(box.x + box.width / 2 - center) <= 0.5,
+        assert.ok(box && Math.abs(box.x + box.width / 2 - center) <= 0.05,
           `${label}: expected center ${center}, got ${box && box.x + box.width / 2}`);
       }
       if (cancel) await page.keyboard.press("Escape");
@@ -180,7 +189,7 @@ test("A pinned boundary accepts the same drop from both tabs and their gap", asy
     const leftEdge = left.x + left.width;
     const rightEdge = right.x;
     assert.ok(rightEdge - leftEdge > 1, "The fixture must render a gap between the tabs");
-    const center = (leftEdge + rightEdge) / 2;
+    const center = await gapSeparatorCenter(tab("b"));
     const y = left.y + left.height / 2;
     const positions = [["pinned edge", leftEdge - 4], ["gap", center], ["ordinary edge", rightEdge + 4]];
     for (const [index, [label, x]] of positions.entries()) {
@@ -189,7 +198,8 @@ test("A pinned boundary accepts the same drop from both tabs and their gap", asy
       await page.mouse.move(x, y + 1);
       assert.equal(await marker.count(), 1, label);
       const box = await marker.boundingBox();
-      assert.ok(box && Math.abs(centerOf(box) - center) <= 0.5, label);
+      assert.ok(box && Math.abs(centerOf(box) - center) <= 0.05,
+        `${label}: expected center ${center}, got ${box && centerOf(box)}`);
       await page.mouse.up();
       assert.equal(await marker.count(), 0, label);
       assert.deepEqual(await tabOrder(page), ["stream-b", "stream-a", "stream-c", "stream-d"], label);
