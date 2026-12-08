@@ -157,7 +157,7 @@ export function createDesktopApplicationRouter({
         if (!handlers.startProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.startProviderLogin(params, { remote: context?.source === "trusted-device" });
       },
-      // Credential input is consumed by the account owner without durable receipts.
+      // API keys cross local control only and never enter durable receipts.
       "opencode-credentials": (params, context) => {
         if (!handlers.openCodeCredentials) throw new Error("OpenCode выключен");
         return handlers.openCodeCredentials(params, context);
