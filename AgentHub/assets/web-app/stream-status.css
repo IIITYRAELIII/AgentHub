@@ -95,6 +95,12 @@
 
 .stream-run-compositor { display: none; }
 
+.stream-preferences .stream-effect-motion-note { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-stream-status-effect="dynamic"] .stream-effect-motion-note { display: block; }
+}
+
 @keyframes stream-sprite-clockwise {
   to { transform: rotate(1turn); }
 }
