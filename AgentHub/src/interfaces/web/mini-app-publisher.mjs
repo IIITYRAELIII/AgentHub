@@ -198,6 +198,7 @@ export class MiniAppPublisher {
   #snapshotSyncing = null;
   #controlPolling = null;
   #liveSnapshotCommands = new Map();
+  #voiceDictationCommands = new Map();
   #liveSnapshotAbortController = new AbortController();
   #controlReceipts;
   #controlResultOutbox;
@@ -750,7 +751,9 @@ export class MiniAppPublisher {
           }
           return value;
         },
-        reconcile: this.#controlReconciler
+        // Audio lives only in the recognizing runtime. An interrupted finish
+        // uses the receipt's unknown-outcome path without re-entering the effect.
+        reconcile: this.#controlReconciler && command.action !== "voice-dictation-finish"
           ? (receipt) => this.#controlReconciler({ action: command.action, params: command.params, context, receipt })
           : null,
       });
@@ -788,25 +791,34 @@ export class MiniAppPublisher {
   }
 
   #dispatchControlCommand(command, secret) {
-    if (command?.action !== "snapshot" || command.params?.workerSnapshotTransfer !== true) {
+    const dictation = command?.action === "voice-dictation-finish";
+    const liveSnapshot = command?.action === "snapshot" && command.params?.workerSnapshotTransfer === true;
+    if (!dictation && !liveSnapshot) {
       return this.#handleControlCommand(command, secret);
     }
     const id = String(command.id ?? "").trim();
     if (!id) return this.#handleControlCommand(command, secret);
-    if (this.#liveSnapshotCommands.has(id)) return { handled: true };
-    if (this.#liveSnapshotCommands.size >= this.#controlBatchSize) {
+    const operations = dictation ? this.#voiceDictationCommands : this.#liveSnapshotCommands;
+    if (operations.has(id)) return { handled: true };
+    if (operations.size >= this.#controlBatchSize) {
+      // Above the local dictation budget the Worker retains the original
+      // command and can redeliver it when the lease expires. Keep draining.
+      if (dictation) return { handled: true };
       return this.#handleControlCommand(command, secret, { liveSnapshotBusy: true });
     }
-    // The existing receipt and outbox still own the result. A foreground read
-    // waiting for bandwidth must release the pull lane for the next command.
-    const operation = this.#handleControlCommand(command, secret, {
+    // Both handlers retain the original receipt and outbox while allowing
+    // the next pull to take work that can finish independently.
+    const options = dictation ? undefined : {
       liveSnapshotSignal: this.#liveSnapshotAbortController.signal,
-    }).then(({ deliveryError }) => {
+    };
+    const operation = this.#handleControlCommand(command, secret, options).then(({ deliveryError }) => {
       if (deliveryError) throw deliveryError;
     }).catch((error) => {
-      if (!this.#closed) this.#logger.warn?.("Mini App live snapshot delivery failed", error);
-    }).finally(() => this.#liveSnapshotCommands.delete(id));
-    this.#liveSnapshotCommands.set(id, operation);
+      if (!this.#closed) {
+        this.#logger.warn?.(dictation ? "Mini App voice dictation delivery failed" : "Mini App live snapshot delivery failed", error);
+      }
+    }).finally(() => operations.delete(id));
+    operations.set(id, operation);
     return { handled: true };
   }
 
@@ -1461,7 +1473,7 @@ export class MiniAppPublisher {
     await this.#snapshotSyncing?.catch(() => {});
     await this.#controlLoop?.catch(() => {});
     await this.#controlPolling?.catch(() => {});
-    await Promise.allSettled(this.#liveSnapshotCommands.values());
+    await Promise.allSettled([...this.#liveSnapshotCommands.values(), ...this.#voiceDictationCommands.values()]);
     await this.#journalPublication?.close();
     this.#pendingJournalUpload = null;
     await this.#backgroundStateWrites.catch(() => {});
