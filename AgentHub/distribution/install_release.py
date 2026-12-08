@@ -2213,10 +2213,21 @@ def assert_launched(root, pid, created, web=None):
 
 INSTALL_MODES = {"wait": "Дождаться текущих ходов", "force": "Завершить все ходы"}
 MANUAL_STOP_PHASE = "installer-awaiting-user-stop"
+MANUAL_WAIT_INPUT_GUIDANCE = (
+    "Run the update with --mode wait in an interactive Windows terminal. "
+    "Let the current work finish, stop Hub normally, then press Enter in that terminal."
+)
 
 
 class UnfencedWait(RuntimeError):
     """The selected Ready Hub has no common maintenance-admission fence."""
+
+
+def has_interactive_input():
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (OSError, ValueError):
+        return False
 
 
 def choose_install_mode(value, chooser=None):
@@ -2227,7 +2238,7 @@ def choose_install_mode(value, chooser=None):
         value = chooser()
         if value not in INSTALL_MODES: raise ValueError("Installation mode was not selected")
         return value
-    if not sys.stdin.isatty():
+    if not has_interactive_input():
         raise ValueError("Choose --mode wait (requires fenced waiting) or --mode force")
     import tkinter as tk
     window = tk.Tk(); window.title("Обновление Agent Hub")
@@ -2271,7 +2282,7 @@ def select_wait_admission_protocol(health, root, previous):
     error = (f"This Hub cannot confirm wait-current mode (installed {version!s:.80}, "
              f"cutover protocol {protocol}): maintenance admission is unproved")
     if health.get("live") is True and health.get("ready") is True and not has_fenced_wait(state):
-        raise UnfencedWait(error + "; use an interactive wait session for the first update")
+        raise UnfencedWait(f"{error}. {MANUAL_WAIT_INPUT_GUIDANCE}")
     raise RuntimeError(error)
 
 
@@ -2341,6 +2352,8 @@ def wait_for_user_stop(root, cache, request, original, console, selected_handles
             continue
         if decision == manual_wait_decision(request, original, "cancel"):
             raise RuntimeError("The operator cancelled the manual stop")
+        if decision == manual_wait_decision(request, original, "input-unavailable"):
+            raise RuntimeError(f"Confirmation input is unavailable. {MANUAL_WAIT_INPUT_GUIDANCE}")
         if decision != manual_wait_decision(request, original, "stopped"):
             raise RuntimeError("The manual stop confirmation differs from the original")
         if not all(exited(handle) for handle in selected_handles):
@@ -2438,10 +2451,18 @@ def follow_wait_console(root, cache, request, worker):
                 print("Первое обновление: дождитесь окончания ходов и обслуживания, затем остановите Hub обычным способом. "
                       "После остановки нажмите Enter. Введите любой текст для отмены. "
                       "Установщик продолжит обновление сам.", file=sys.stderr, flush=True)
-                answer = sys.stdin.readline()
+                try:
+                    answer = sys.stdin.readline() if sys.stdin is not None else ""
+                except (OSError, ValueError):
+                    answer = ""
                 if process_exited(worker_handle):
                     break
-                decision = "stopped" if answer in ("\n", "\r\n") else "cancel"
+                if answer in ("\n", "\r\n"):
+                    decision = "stopped"
+                elif answer:
+                    decision = "cancel"
+                else:
+                    decision = "input-unavailable"
                 _write_record(cache/"manual-stop-decision.json", manual_wait_decision(request, original, decision))
             elif original and not shown:
                 # The guarded automatic route keeps its existing dispatch/readback.
@@ -3564,7 +3585,7 @@ def autonomous_main():
         cache.mkdir()
         _write_record(cache/'request.json',selection)
         request_written = True
-        interactive_wait = mode == "wait" and sys.stdin.isatty()
+        interactive_wait = mode == "wait" and has_interactive_input()
         if interactive_wait:
             _, _, kernel = native_api()
             _write_record(cache/"wait-console.json", dict(requestSha256=file_hash(cache/'request.json'),

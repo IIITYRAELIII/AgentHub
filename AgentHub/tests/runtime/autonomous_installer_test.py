@@ -482,6 +482,60 @@ class AutonomousInstallerTests(unittest.TestCase):
                 else:
                     self.assertEqual((result["status"], result["phase"]), ("failed", "installer-wait-refused"))
 
+    def test_manual_wait_console_distinguishes_enter_cancel_and_unavailable_input(self):
+        for answer, expected in (("", "input-unavailable"), (None, "input-unavailable"),
+                                 (OSError("bad handle"), "input-unavailable"),
+                                 (ValueError("closed stream"), "input-unavailable"),
+                                 ("cancel\n", "cancel"), ("\n", "stopped"), ("\r\n", "stopped")):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as temp:
+                root = cache = Path(temp)
+                request = dict(operationId="same-original", runtimeRoot=str(root))
+                installer._write_record(cache/"request.json", request)
+                worker = dict(pid=42, created="birth", image="worker.exe")
+                binding = dict(legacyManualStop=True, mode="wait", workerPid=worker["pid"],
+                    storageScope=dict(worker=worker, requestSha256=installer.file_hash(cache/"request.json")))
+                original = dict(operationId=request["operationId"], status="running",
+                    phase=installer.MANUAL_STOP_PHASE, streamId="agent-hub-installer", revision=1,
+                    metadata=dict(autonomousInstaller=binding))
+                stdin = None if answer is None else Mock()
+                if isinstance(answer, Exception):
+                    stdin.readline.side_effect = answer
+                elif stdin is not None:
+                    stdin.readline.return_value = answer
+                with patch.object(installer, "read_update_original", return_value=original), \
+                        patch.object(installer, "open_live_identity", return_value=77), \
+                        patch.object(installer, "process_exited", side_effect=[False, False, False, True]), \
+                        patch.object(installer.time, "sleep"), patch.object(sys, "stdin", stdin), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    installer.follow_wait_console(root, cache, request, worker)
+                expected_record = installer.manual_wait_decision(request, original, expected)
+                self.assertEqual(installer._read_record(cache/"manual-stop-decision.json"), expected_record)
+
+                inspect = Mock()
+                def wait_for_stop():
+                    return installer.wait_for_user_stop(root, cache, request, original,
+                        "console", ["host", "node"], exited=lambda _: True, inspect=inspect)
+
+                if expected == "stopped":
+                    self.assertEqual(wait_for_stop(), dict(revision=1, decision=expected_record))
+                    inspect.assert_called_once_with()
+                else:
+                    error = ("interactive Windows terminal.*press Enter" if expected == "input-unavailable"
+                             else "operator cancelled")
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        wait_for_stop()
+                    inspect.assert_not_called()
+
+    def test_wait_treats_missing_or_closed_stdin_as_noninteractive(self):
+        stream = io.StringIO()
+        stream.close()
+        for stdin in (None, stream, io.StringIO()):
+            with self.subTest(stdin=stdin), patch.object(sys, "stdin", stdin):
+                self.assertFalse(installer.has_interactive_input())
+                with self.assertRaisesRegex(ValueError, "Choose --mode"):
+                    installer.choose_install_mode(None)
+                self.assertEqual(installer.choose_install_mode("wait"), "wait")
+
     def test_legacy_wait_requires_exact_confirmation_and_all_owned_exits(self):
         request = dict(operationId="same-original")
         original = dict(revision=3, metadata={
