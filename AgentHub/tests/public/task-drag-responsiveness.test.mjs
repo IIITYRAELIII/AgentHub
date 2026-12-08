@@ -274,6 +274,70 @@ test("Dashboard status drop keeps the current lane visibly pending until confirm
   } finally { await browser.close(); }
 });
 
+for (const view of ["chat", "dashboard"]) {
+  test("Task insertion follows one visible boundary in " + view, { timeout: 30_000 }, async () => {
+    const browser = await launchBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 1200 } });
+      page.setDefaultTimeout(4_000);
+      await page.addInitScript(() => localStorage.setItem("agent-hub.dashboard.view", "workspaces"));
+      const initial = snapshot();
+      initial.boardTasks = ["one", "two", "three"].map((id) => ({
+        ...movedTask, id, title: "Task " + id, bucket: "workspace", workspaceId: "workspace-1",
+      }));
+      await openFixture(page, { fixtureSnapshot: initial });
+      await page.evaluate((targetView) => {
+        document.querySelector('[data-view-button="' + targetView + '"]').click();
+        window.__taskMarkerMoves = [];
+        const send = window.__agentHubVscode.postMessage;
+        window.__agentHubVscode.postMessage = (message) => {
+          if (message.action === "board-task-move") window.__taskMarkerMoves.push(message);
+          else send(message);
+        };
+      }, view);
+      if (view === "chat") await page.locator("[data-stream-task-toggle]").click();
+      const list = page.locator(view === "chat" ? "[data-workspace-task-list]"
+        : 'section[data-board-destination="workspace:workspace-1"] .task-board-column-list');
+      const source = list.locator('[data-board-task-id="three"]');
+      const first = await list.locator('[data-board-task-id="one"]').boundingBox();
+      const second = await list.locator('[data-board-task-id="two"]').boundingBox();
+      const start = await source.boundingBox();
+      assert.ok(first && second && start);
+      const center = (first.y + first.height + second.y) / 2;
+      const marker = list.locator(".task-drop-indicator");
+      const startDrag = async () => {
+        await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(start.x + start.width / 2 + 20, start.y + start.height / 2, { steps: 4 });
+      };
+      await startDrag();
+      for (const y of [first.y + first.height - 4, center, second.y + 4]) {
+        await page.mouse.move(second.x + second.width / 2, y, { steps: 3 });
+        await page.mouse.move(second.x + second.width / 2 + 1, y);
+        await marker.waitFor();
+        const rect = await marker.boundingBox();
+        assert.ok(Math.abs(rect.y + rect.height / 2 - center) < 0.6, "marker stays on the shared boundary");
+        assert.equal(await marker.count(), 1);
+        assert.equal(await marker.evaluate((node) => getComputedStyle(node).pointerEvents), "none");
+      }
+      await page.keyboard.press("Escape");
+      await page.mouse.up();
+      await marker.waitFor({ state: "detached" });
+      assert.equal(await page.evaluate(() => window.__taskMarkerMoves.length), 0);
+
+      await startDrag();
+      await page.mouse.move(second.x + second.width / 2, center, { steps: 8 });
+      await page.mouse.move(second.x + second.width / 2 + 1, center);
+      await marker.waitFor();
+      await page.mouse.up();
+      await marker.waitFor({ state: "detached" });
+      const moves = await page.evaluate(() => window.__taskMarkerMoves.map(({ params }) => params));
+      assert.equal(moves.length, 1);
+      assert.equal(moves[0].id, "three");
+      assert.equal(moves[0].beforeId, "two");
+    } finally { await browser.close(); }
+  });
+}
 
 for (const destination of ["board", "stream", "composer", "dashboard-composer"]) {
   test(`Native Task drag to ${destination} stays responsive with a populated board`, { timeout: 35_000 }, async () => {

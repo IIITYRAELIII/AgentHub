@@ -4202,9 +4202,16 @@ html[data-view="dashboard"] .task-board-view {
   opacity: 0.78;
 }
 
-.board-task-card.is-dragover {
-  border-color: var(--accent);
-  transform: translateY(2px);
+[data-task-drop-marker] {
+  position: relative;
+  z-index: 4;
+}
+
+.task-drop-indicator {
+  height: 28px;
+  inset-inline: 1px;
+  top: var(--task-drop-offset);
+  transform: translateY(-50%);
 }
 
 .board-task-card.is-pointer-dragging {
@@ -7972,7 +7979,7 @@ html[data-surface="mobile"]
   z-index: 4;
 }
 
-[data-stream-drop-marker] > .stream-drop-indicator {
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator) {
   color: var(--accent);
   color: light-dark(var(--accent), color-mix(in oklab, var(--accent) 84%, white));
   --stream-drop-stroke: 2px;
@@ -7987,8 +7994,8 @@ html[data-surface="mobile"]
   z-index: 4;
 }
 
-[data-stream-drop-marker] > .stream-drop-indicator::before,
-[data-stream-drop-marker] > .stream-drop-indicator::after {
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::before,
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::after {
   border: var(--stream-drop-stroke) solid currentColor;
   box-sizing: border-box;
   content: "";
@@ -8039,13 +8046,13 @@ html[data-surface="mobile"]
 [data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
 [data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
 
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::before {
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::before {
   border-top: 0;
   border-radius: 0 0 10px 10px;
   inset: 0 0 var(--stream-drop-joint);
 }
 
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::after {
   border-bottom: 0;
   border-radius: 10px 10px 0 0;
   inset: var(--stream-drop-joint) 0 0;
