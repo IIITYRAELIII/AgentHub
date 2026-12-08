@@ -35,23 +35,58 @@ function startResponse(res, id) {
   const response = { id: `resp_${id}`, object: "response", created_at: 1700000000, status: "in_progress",
     model: OPEN_CODE_MODEL, output: [], parallel_tool_calls: false };
   event("response.created", { response });
-  const done = item => {
-    event("response.output_item.done", { output_index: 0, item });
-    event("response.completed", { response: { ...response, status: "completed", output: [item],
+  const done = (item, earlier = []) => {
+    event("response.output_item.done", { output_index: earlier.length, item });
+    event("response.completed", { response: { ...response, status: "completed", output: [...earlier, item],
       usage: { input_tokens: 9, output_tokens: 4, total_tokens: 13 } } });
     res.end();
   };
   return { event, done };
 }
 
-function toolResponse(res, id, name, args) {
+function completedTextPart(event, item, output_index, content_index, text) {
+  const part = { type: "output_text", text, annotations: [] };
+  const address = { item_id: item.id, output_index, content_index };
+  event("response.content_part.added", { ...address, part: { ...part, text: "" } });
+  event("response.output_text.delta", { ...address, delta: text });
+  event("response.output_text.done", { ...address, text });
+  event("response.content_part.done", { ...address, part });
+  return part;
+}
+
+async function multipartTextResponse(res, id, texts, { phases = [], afterFirstPart } = {}) {
   const { event, done } = startResponse(res, id);
+  const completed = [];
+  for (const [output_index, text] of texts.entries()) {
+    const item = { id: `msg_${id}_${output_index}`, type: "message", role: "assistant", status: "in_progress", content: [] };
+    event("response.output_item.added", { output_index, item });
+    const phase = phases[output_index];
+    const result = { ...item, ...(phase ? { phase } : {}), status: "completed",
+      content: [completedTextPart(event, item, output_index, 0, text)] };
+    if (output_index < texts.length - 1) event("response.output_item.done", { output_index, item: result });
+    completed.push(result);
+    if (output_index === 0 && afterFirstPart) await afterFirstPart;
+  }
+  done(completed.at(-1), completed.slice(0, -1));
+}
+
+function toolResponse(res, id, name, args, preamble) {
+  const { event, done } = startResponse(res, id);
+  const earlier = [];
+  if (preamble) {
+    const message = { id: `msg_${id}`, type: "message", role: "assistant", status: "in_progress", content: [] };
+    event("response.output_item.added", { output_index: 0, item: message });
+    const item = { ...message, status: "completed", content: [completedTextPart(event, message, 0, 0, preamble)] };
+    event("response.output_item.done", { output_index: 0, item });
+    earlier.push(item);
+  }
+  const output_index = earlier.length;
   const item = { id: `fc_${id}`, type: "function_call", name, call_id: `call_${id}`, status: "in_progress", arguments: "" };
-  event("response.output_item.added", { output_index: 0, item });
+  event("response.output_item.added", { output_index, item });
   const serialized = JSON.stringify(args);
-  event("response.function_call_arguments.delta", { item_id: item.id, output_index: 0, delta: serialized });
-  event("response.function_call_arguments.done", { item_id: item.id, output_index: 0, arguments: serialized, name });
-  done({ ...item, status: "completed", arguments: serialized });
+  event("response.function_call_arguments.delta", { item_id: item.id, output_index, delta: serialized });
+  event("response.function_call_arguments.done", { item_id: item.id, output_index, arguments: serialized, name });
+  done({ ...item, status: "completed", arguments: serialized }, earlier);
 }
 
 async function textResponse(res, id, text, afterFirstDelta) {
@@ -377,7 +412,9 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
     const id = modelWires.push({ tools, outputs });
     if (id === 1 && tools.includes("shell")) {
       const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
-      toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+      const executable = process.execPath.replaceAll("\\", "/").replaceAll("'", "''");
+      const command = `& '${executable}' -e "${program}"; node -p 836279`;
+      toolResponse(response, id, "shell", { command, workdir: directory });
     } else if (id === 2 && tools.includes("skill")) {
       toolResponse(response, id, "skill", { id: "fixture-skill" });
     } else if (tools.includes(mcpTool)) {
@@ -408,6 +445,13 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
       host: "127.0.0.1", port, token, facades: [{ id: "1c-mcp" }],
     }));
     await server.vault.update("openai", "synthetic-only");
+    const inheritedPathExt = process.env.PATHEXT;
+    try {
+      delete process.env.PATHEXT;
+      await server.connect();
+    } finally {
+      if (inheritedPathExt !== undefined) process.env.PATHEXT = inheritedPathExt;
+    }
     const terminals = new Map();
     const provider = createOpenCodeProvider({
       server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
@@ -425,7 +469,11 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
     assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
     assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
     assert.deepEqual(mcpCalls, ["fixture_write"]);
-    for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
+    const shellOutput = modelWires[1].outputs[0]?.output;
+    assert.equal(typeof shellOutput, "string", JSON.stringify(shellOutput));
+    assert.deepEqual(shellOutput.trim().split(/\r?\n/u), ["712645", "836279"],
+      "shell captures an absolute executable and resolves a command by name");
+    for (const [index, marker] of [[2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
       assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
     }
     settings.mode = "plan";
@@ -460,7 +508,10 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
   const taskID = "7f647184-0bf6-46ce-86cb-ffa53b960376";
   const firstModel = Promise.withResolvers();
   const firstStep = Promise.withResolvers();
+  const finishAnswer = Promise.withResolvers();
+  const lastStepComment = "Comment after the tool, before the final";
   const cancelledModel = Promise.withResolvers();
+  const cancelledBody = Promise.withResolvers();
   const raceModel = Promise.withResolvers();
   const raceStep = Promise.withResolvers();
   const compactStarted = Promise.withResolvers();
@@ -511,8 +562,12 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     }
     if (/v2 clarify/u.test(input) && !/task-probe-success/u.test(input)
       && !input.includes("v2 current rules") && !input.includes("v2 cancel") && !input.includes("v2 race")) {
-      return toolResponse(response, id, "hub_task_get", { task_id: taskID });
+      return toolResponse(response, id, "hub_task_get", { task_id: taskID }, ':agent-annotation{index="1"} Before the tool');
     }
+    if (id === 3) return multipartTextResponse(response, id, [
+      lastStepComment, ':agent-annotation{index="1" batch="original-1"} V2 exact answer',
+      "Another tagged comment", "Second final part",
+    ], { phases: ["commentary", "final_answer", "commentary", "final_answer"], afterFirstPart: finishAnswer.promise });
     if (input.includes("v2 other stream")) {
       if (!workShellStarted) {
         workShellStarted = true;
@@ -524,9 +579,8 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     }
     if (input.includes("v2 cancel") && !cancellationStarted) {
       cancellationStarted = true;
-      startResponse(response, id);
       cancelledModel.resolve();
-      return;
+      return textResponse(response, id, "Unfinished continuation", cancelledBody.promise);
     }
     if (input.includes("v2 race") && !finishRaceStarted) {
       finishRaceStarted = true;
@@ -586,6 +640,9 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     };
     const exactTerminal = run => waitFor(() => terminals.get(run.turnId), "V2 terminal");
     const first = await start(main, "original-1", "v2 original prompt");
+    first.userMessages = [{ role: "user", clientUserMessageId: "original-1", responseAnnotations: [
+      { text: "Quoted source", annotation: "Respond to this quote" },
+    ] }];
     await firstModel.promise;
     assert.ok(calls[0].body.input.some(item => item.role === "developer" && item.content.includes("v2 initial rules")));
     assert.equal(calls[0].body.reasoning?.effort, "high");
@@ -599,7 +656,25 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     assert.equal(calls.length, 1);
     firstStep.resolve();
     assert.deepEqual(await clarification, { turnId: first.turnId });
-    assert.equal((await exactTerminal(first)).status, "completed");
+    try {
+      await waitFor(() => first.responseText?.includes(lastStepComment)
+        || first.activityGroups?.some(group => group.reasoning === lastStepComment), "live tagged final-step commentary");
+      assert.equal(first.responseText?.includes(lastStepComment), false);
+      assert.equal(first.activityGroups.find(group => group.reasoning === lastStepComment)?.phase, "commentary");
+      assert.equal(terminals.has(first.turnId), false);
+    } finally { finishAnswer.resolve(); }
+    const firstTerminal = await exactTerminal(first);
+    assert.equal(firstTerminal.status, "completed");
+    assert.equal(firstTerminal.answer, "Цитата 1\nV2 exact answer\nSecond final part");
+    assert.equal(firstTerminal.responseAnnotationReferences[0]?.target?.clientUserMessageId, "original-1");
+    assert.ok(firstTerminal.activityGroups.some(group => group.phase === "commentary" && group.reasoning === "Original step"));
+    assert.deepEqual(firstTerminal.activityGroups.map(group => group.reasoning || group.activities[0].label),
+      ["Original step", ':agent-annotation{index="1"} Before the tool', "hub_task_get",
+        lastStepComment, "Another tagged comment"]);
+    assert.equal(firstTerminal.activityGroups[1]?.responseAnnotationTarget?.clientUserMessageId, "original-1");
+    assert.deepEqual(await createProvider().readRunSnapshot({ ...first }), {
+      ...firstTerminal, turnId: first.turnId, completed: true,
+    });
     assert.deepEqual(await provider.findTurnByClientMessage({ ...main, steerTargetTurnId: first.turnId }, "steer-1"), { id: first.turnId });
     assert.equal(calls.length, 3);
     assert.ok(calls[1].input.includes("v2 clarify"));
@@ -658,8 +733,15 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
 
     const stopped = await start(main, "original-3", "v2 cancel");
     await cancelledModel.promise;
+    await waitFor(() => stopped.responseText.trim() === "Unfinished", "live partial before cancel");
     assert.equal((await provider.cancelRun(stopped)).accepted, true);
-    assert.equal((await exactTerminal(stopped)).status, "aborted");
+    const aborted = await exactTerminal(stopped);
+    assert.equal(aborted.status, "aborted");
+    assert.equal(aborted.answer, "");
+    assert.ok(aborted.activityGroups.some(group => group.phase === "partial_answer" && group.reasoning.trim() === "Unfinished"));
+    assert.deepEqual(await createProvider().readRunSnapshot({ ...stopped }), {
+      ...aborted, turnId: stopped.turnId, completed: true,
+    });
     const racing = await start(main, "original-4", "v2 race");
     await raceModel.promise;
     const pending = Promise.withResolvers();
@@ -724,6 +806,7 @@ test("OpenCode 2.4.5 keeps Hub rules, native tools and steer in the exact sessio
     assert.equal(replacement.monthlySpend.usd, null);
   } finally {
     firstStep.resolve();
+    cancelledBody.resolve();
     raceStep.resolve();
     finishCompact.resolve();
     await server.close();
@@ -900,6 +983,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
   const releaseModel = Promise.withResolvers();
   const releaseNextModel = Promise.withResolvers();
   const modelRequestedAt = new Map();
+  const managedToolOutputs = new Map();
   const upstream = createServer((req, res) => {
     void (async () => {
       if (req.method === "GET" && (req.url === "/api.json"
@@ -975,6 +1059,23 @@ async function openCodeBrowserFixture(executable, v2, t) {
       if (v2) modelRequestedAt.set(id, Date.now());
       openAIWire.set(id, observeWire(input, [input.instructions,
         ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
+      const managedProbe = v2 && /native-managed-(existing|new|transfer)/u.exec(
+        JSON.stringify(input.input.findLast(item => item.role === "user")));
+      if (managedProbe) {
+        const label = managedProbe[1];
+        const result = input.input.findLast(item => item.type === "function_call_output");
+        if (!result) {
+          assert.ok(input.tools.some(tool => tool.name === "shell"));
+          const program = "const f=require('node:fs');const g=require('node:child_process');"
+            + "console.log(g.execSync('git branch --show-current').toString().trim());"
+            + `const txt=f.readFileSync('app.txt','utf8');f.writeFileSync('app.txt',txt+'native-${label}\\n');console.log(txt+'native-${label}');`;
+          return toolResponse(res, id, "shell", { command: `node -e "${program}"` }, "Managed worktree commentary");
+        }
+        managedToolOutputs.set(label, JSON.stringify(result));
+        return multipartTextResponse(res, id, [
+          "Managed worktree commentary before final", `Native worktree answer ${label}`, "Second part of answer",
+        ], { phases: ["commentary", "final_answer"] });
+      }
       if (id === 6) {
         const parts = input.input.filter(message => message.role === "user").at(-1).content;
         assert.ok(parts.some(part => part.type === "input_image" && part.image_url?.startsWith("data:image/png;base64,")));
@@ -1019,7 +1120,12 @@ async function openCodeBrowserFixture(executable, v2, t) {
     await telegram.start();
     await mkdir(projectRoot);
     await mkdir(externalDirectory);
-    assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
+    if (v2) {
+      const { initializeTaskGitRepository } = await import("../helpers/task-git-unproven-process.mjs");
+      await initializeTaskGitRepository(projectRoot);
+    } else {
+      assert.equal(spawnSync("git", ["init", "-q"], { cwd: projectRoot, windowsHide: true }).status, 0);
+    }
     const dataDir = path.join(root, "data");
     const configFile = path.join(root, "config.json");
     const portProbe = createTcpServer();
@@ -1287,6 +1393,11 @@ async function openCodeBrowserFixture(executable, v2, t) {
           message.role === "agent" && message.text?.includes("desktop second answer"))) && result;
       }, "V2 completed as one original Hub turn", 20_000);
       assert.equal(history.items.filter(item => item.completed).length, 1);
+      const firstTerminal = history.items.find(item => item.id === turn.turnId && item.completed);
+      assert.equal(firstTerminal.answer, "desktop second answer");
+      assert.ok(firstTerminal.activityGroups.some(group => group.phase === "commentary" && group.reasoning === "desktop first answer"));
+      assert.deepEqual(firstTerminal.messages.filter(message => message.role === "agent").map(message => message.text),
+        ["desktop second answer"]);
       assert.ok(openAIWire.get(2).user.includes("real hub native steer probe"));
       assertRules(openAIWire.get(1), originalRule, "desktop first prompt");
       assert.equal(requests, 2);
@@ -1398,6 +1509,92 @@ async function openCodeBrowserFixture(executable, v2, t) {
       assert.equal(summaryRequests, 1);
       assert.equal(requests, 4);
       t.diagnostic("Edge /compact retained the native completion of the selected OpenCode session.");
+      const managed = [];
+      for (const label of ["existing", "new", "transfer"]) {
+        const marker = `native-managed-${label}`;
+        let taskId = managed[0]?.taskId;
+        if (label !== "transfer") {
+          const { taskOperation: creation } = await control("board-task-create", {
+            workspaceId, text: `Worktree fixture ${label}`, operationId: `${marker}-card`,
+          });
+          const card = await waitFor(async () => {
+            const { operation } = await control("board-task-read", {
+              operationRequestId: creation.requestId, argumentsHash: creation.argumentsHash,
+            });
+            if (!operation.taskOperation.terminal) return null;
+            assert.equal(operation.taskOperation.status, "succeeded", operation.taskOperation.error);
+            return operation.result;
+          }, "managed worktree fixture card");
+          taskId = card.id;
+        }
+        const started = await control("board-task-start", {
+          id: taskId, workspaceId, launchRequestId: marker, clientUserMessageId: marker, message: marker,
+          ...(label === "existing" ? { streamId } : label === "new" ? { streamName: "Native managed new", provider: "opencode" }
+            : { streamId: managed[1].streamId, reassign: true, allowAutomaticLaunch: true }),
+          settings: { provider: "opencode", mode: "default", autoApprove: true },
+        });
+        if (label === "transfer") assert.equal(started.taskAssignment.launchStatus, "submitted");
+        const destinationId = started.startedBoardTask.streamId;
+        const journal = new DatabaseSync(path.join(dataDir, "journal.sqlite"), { readOnly: true });
+        let target;
+        try {
+          target = journal.prepare(`SELECT provider, provider_thread_id AS threadId, project_root AS projectRoot FROM hub_threads
+            WHERE stream_id = ? AND detached_at_ms IS NULL ORDER BY position DESC LIMIT 1`).get(destinationId);
+        } finally { journal.close(); }
+        assert.equal(target?.provider, "opencode");
+        assert.notEqual(target.threadId, threadId);
+        assert.ok(target.projectRoot.includes(taskId));
+        const read = (params = {}) => control("task-history", {
+          provider: target.provider, threadId: target.threadId, limit: 10, ...params,
+        });
+        const turn = await waitFor(async () => (await read()).items.find(item =>
+          item.completed && item.answer?.includes(`Native worktree answer ${label}`)), `managed OpenCode ${label} terminal`);
+        assert.equal(turn.answer, `Native worktree answer ${label}\nSecond part of answer`);
+        assert.ok(turn.activityGroups.some(group => group.phase === "commentary" && group.reasoning === "Managed worktree commentary"));
+        assert.ok(turn.activityGroups.some(group => group.phase === "commentary"
+          && group.reasoning === "Managed worktree commentary before final"));
+        const { activityPage } = await read({ streamId: destinationId, activityPage: { scope: "grouped", turnId: turn.id } });
+        assert.ok(activityPage.entries.some(activity => activity.label === "shell" && activity.status === "completed"));
+        assert.deepEqual(turn.messages.filter(message => message.role === "agent").map(message => message.text), [turn.answer]);
+        const previous = label === "transfer" ? "native-existing\n" : "";
+        assert.equal(await readFile(path.join(target.projectRoot, "app.txt"), "utf8"), `main\n${previous}native-${label}\n`);
+        assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
+        const gitBranch = spawnSync("git", ["branch", "--show-current"], {
+          cwd: target.projectRoot, windowsHide: true, encoding: "utf8",
+        });
+        assert.equal(gitBranch.status, 0);
+        assert.ok(gitBranch.stdout.trim() && gitBranch.stdout.trim() !== "main");
+        assert.ok(managedToolOutputs.get(label)?.includes(gitBranch.stdout.trim()), "native shell ran on the exact Task branch");
+        const traces = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+        try {
+          const stages = traces.prepare("SELECT stage, outcome, observed_at_ms AS at FROM command_trace_spans "
+            + "WHERE command_id = ? ORDER BY sequence").all(marker);
+          const start = stages.find(span => span.stage === "message-target-resolution" && span.outcome === "started");
+          const end = stages.find(span => span.stage === "message-target-resolution" && span.outcome === "succeeded");
+          assert.ok(stages.some(span => span.stage === "message-target-opencode-binding" && span.outcome === "succeeded"));
+          assert.ok(stages.some(span => span.stage === "durable-intake-commit" && span.outcome === "succeeded"));
+          assert.ok(!stages.some(span => span.stage === "message-target-catalog-refresh"));
+          t.diagnostic(JSON.stringify({ commandId: marker, targetResolutionMs: end.at - start.at,
+            threadId: target.threadId, branch: gitBranch.stdout.trim(), terminalId: turn.id }));
+        } finally { traces.close(); }
+        managed.push({ read, turn, taskId, streamId: destinationId });
+      }
+      assert.equal(requests, 10);
+      await page.goto("about:blank");
+      await stopHub();
+      startHub();
+      await waitReady();
+      for (const { read, turn } of managed) {
+        const persisted = (await read()).items.find(item => item.id === turn.id);
+        assert.equal(persisted.answer, turn.answer);
+        assert.deepEqual(persisted.activityGroups, turn.activityGroups);
+        const messages = items => items.map(({ responseAnnotationRequest, ...message }) =>
+          responseAnnotationRequest ? { ...message, responseAnnotationRequest } : message);
+        assert.deepEqual(messages(persisted.messages), messages(turn.messages));
+      }
+      const oldHistory = await control("task-history", { provider, threadId, limit: 10 });
+      assert.equal(oldHistory.items.find(item => item.id === firstTerminal.id)?.answer, firstTerminal.answer);
+      assert.equal(requests, 10, "reopen reads the saved results without re-sending");
       assert.deepEqual(errors, []);
       return;
     }

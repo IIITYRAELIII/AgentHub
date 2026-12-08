@@ -355,10 +355,10 @@ export class TaskBoardService {
   claim({
     id, workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
-    expectedRevision = null,
+    expectedRevision = null, openCodeWorktreeStart = false,
   } = {}) {
     const result = this.store.claim(id, {
-      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission, expectedRevision,
+      workspaceId, streamId, provider, threadId, turnId, operationId, operationKind, gitBaseline, forwardCustodyRequestId, validateClaimAdmission, expectedRevision, openCodeWorktreeStart,
     });
     return this.#resolved(result, (task) => {
       const event = this.#event("task.claimed", task, { provider, threadId, turnId, operationId, operationKind });

@@ -1,3 +1,5 @@
+import { bindResponseAnnotationTarget, codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+
 export function openCodeV2Route(sessionID) {
   if (!/^ses_[\w-]+$/u.test(sessionID)) throw new Error("Invalid OpenCode session identity");
   return `/api/session/${encodeURIComponent(sessionID)}`;
@@ -61,29 +63,94 @@ export async function readOpenCodeV2Turn(request, route, directory, original, si
   }
   const steps = [];
   const steers = new Set();
+  const stepSteerCounts = new Map();
   let terminal;
   for (const message of messages.reverse()) {
     if (message.type === "user") {
       if (message.metadata?.agentHubTurnId !== original) break;
       steers.add(message.id);
     }
-    if (message.type === "assistant") steps.push(message);
+    if (message.type === "assistant") {
+      steps.push(message);
+      stepSteerCounts.set(message.id, steers.size);
+    }
     if (message.type === "idle") {
       terminal = message;
       break;
     }
   }
-  return { original: originalMessage, terminal, steps, steers };
+  return { original: originalMessage, terminal, steps, steers, stepSteerCounts };
 }
 
-export function openCodeV2Final(result) {
+export function openCodeV2Response(result, { status, exchange } = {}) {
+  const activityGroups = [];
+  const answerParts = [];
+  const steps = result.steps;
+  const last = steps.at(-1);
+  let answerAnnotationTarget;
+  for (const step of steps) {
+    const parts = step.content ?? [];
+    // Each V2 assistant row is one native model step. Tool requests and any
+    // subsequent model step supersede the preceding draft as the final answer.
+    const lastTool = parts.findLastIndex(part => part.type === "tool");
+    const answerStart = step !== last || step.finish === "tool-calls" ? parts.length : lastTool + 1;
+    const { annotationTarget, afterUser } = exchange?.(result.stepSteerCounts?.get(step.id) ?? 0) ?? {};
+    const placement = afterUser ? { exchangeAfterUser: afterUser } : {};
+    let textParts = [], textStart = 0, textPhase;
+    const flush = () => {
+      const text = textParts.join("\n");
+      if (text.trim()) {
+        if (textPhase === "answer") {
+          answerParts.push(text);
+          answerAnnotationTarget = annotationTarget;
+        } else {
+          activityGroups.push({ id: `${textPhase}:${step.id}:${textStart}`,
+            sourceItemId: step.id, phase: textPhase, reasoning: text, activities: [],
+            ...placement, ...(annotationTarget ? { responseAnnotationTarget: annotationTarget } : {}) });
+        }
+      }
+      textParts = [];
+    };
+    for (const [index, part] of parts.entries()) {
+      if (part.type === "text") {
+        // Responses can label commentary within the final model step, even
+        // when there is no tool call between the commentary and the answer.
+        const phase = part.native?.phase === "commentary" || index < answerStart ? "commentary"
+          : status && status !== "completed" ? "partial_answer" : "answer";
+        if (phase !== textPhase) flush();
+        if (!textParts.length) textStart = index;
+        textPhase = phase;
+        textParts.push(part.text);
+      } else if (part.type === "tool") {
+        flush();
+        const nativeStatus = part.state?.status;
+        activityGroups.push({ id: `tool:${step.id}:${part.id}`, sourceItemId: step.id, reasoning: "", ...placement,
+          activities: [{
+            id: `${step.id}:${part.id}`, sourceItemId: step.id, type: "tool", label: part.name,
+            status: nativeStatus === "completed" ? "completed" : nativeStatus === "error" ? "failed" : "running",
+            ...(Number.isFinite(part.time?.created) ? { time: new Date(part.time.created).toISOString() } : {}),
+          }] });
+      }
+    }
+    flush();
+  }
+  const projection = bindResponseAnnotationTarget(
+    codexAssistantResponseProjection(answerParts.join("\n")), answerAnnotationTarget,
+  );
+  return {
+    answer: projection.text,
+    responseItemId: answerParts.length ? last.id : undefined,
+    responseAnnotationReferences: projection.responseAnnotationReferences,
+    activityGroups,
+  };
+}
+
+export function openCodeV2Final(result, exchange) {
   if (!result?.terminal) return null;
   const status = { succeeded: "completed", failed: "failed", interrupted: "aborted" }[result.terminal.outcome];
   if (!status) return null;
-  const last = result.steps.at(-1);
   return {
     status,
-    answer: result.steps.flatMap(step => (step.content ?? []).filter(item => item.type === "text").map(item => item.text)).join("\n"),
-    responseItemId: last?.id,
+    ...openCodeV2Response(result, { status, exchange }),
   };
 }

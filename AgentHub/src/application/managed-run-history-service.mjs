@@ -95,6 +95,7 @@ export class ManagedRunHistoryService {
       advancePreparePhase?.("historyMergeMs");
       this.mergeActiveHistory(history, {
         active: true,
+        provider: run.provider,
         turnId,
         prompt: run.promptPreview,
         answer: projection.text,

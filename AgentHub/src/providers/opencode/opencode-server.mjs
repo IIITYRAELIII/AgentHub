@@ -25,6 +25,7 @@ export const OPEN_CODE_MODEL = "gpt-6.2-sol";
 export const OPEN_CODE_MODEL_LABEL = "GPT-6.2 Sol";
 const WINDOWS_X64_SHA256 = "f8c45bae73a8f1e2088023fdd34dc2fe0a7f93f505f073e0703e4e1a19afe8ff";
 const PROCESS_ENV = /^(PATH|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PATHEXT|COMSPEC|OS|TEMP|TMP|PROGRAMFILES|PROGRAMFILES\(X86\)|COMMONPROGRAMFILES)$/iu;
+const DEFAULT_WINDOWS_PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
 const CONTROL_TIMEOUT_MS = 15_000;
 const OPENAI_ENDPOINT = "https://api.openai.com/v1";
 const V2_HUB_PLUGIN_MODULE = new URL("./opencode-v2-hub-tool.mjs", import.meta.url);
@@ -325,6 +326,10 @@ export class OpenCodeServer {
     const version = v2Release?.version ?? OPEN_CODE_VERSION;
     const v2 = Boolean(v2Release);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PROCESS_ENV.test(name)));
+    const pathExtName = Object.keys(env).find(name => name.toUpperCase() === "PATHEXT") ?? "PATHEXT";
+    // PowerShell delegates unrecognised executable extensions to the Windows Shell.
+    // In a sparse launcher environment that can open a visible terminal and lose stdout.
+    if (!env[pathExtName]?.trim()) env[pathExtName] = DEFAULT_WINDOWS_PATHEXT;
     const password = randomBytes(32).toString("hex");
     Object.assign(env, {
       USERPROFILE: this.profileDirectory,
