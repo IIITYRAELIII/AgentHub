@@ -136,6 +136,70 @@ for (const surface of ["web", "vscode"]) {
   });
 }
 
+for (const action of ["workspace", "stream"]) {
+  test(`repeated ${action} selection retries an explicitly refused switch`, { timeout: 30_000 }, async () => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const fixtureSnapshot = snapshot();
+    if (action === "workspace") {
+      Object.assign(fixtureSnapshot.tasks[1], { workspaceId: "workspace-2", workspaceName: "Other workspace" });
+      const [streamB] = fixtureSnapshot.workspaces[0].streams.splice(1);
+      fixtureSnapshot.workspaces.push({
+        id: "workspace-2", name: "Other workspace", kind: "project", streams: [streamB],
+      });
+    }
+    try {
+      const errors = await openFixture(page, {
+        fixtureSnapshot, fixtureHistory: history("a"), initialHash: "#/chat/stream/stream-a",
+        assetOverrides, followSelection: true,
+      });
+      const log = page.locator("[data-chat-log]");
+      await log.locator('[data-turn-id="turn-a-11"]').first().waitFor();
+      await page.evaluate(b => {
+        const fixture = window.__agentHubFixture;
+        const bridge = window.__agentHubVscode;
+        const post = bridge.postMessage.bind(bridge);
+        window.__refusedSelection = [];
+        bridge.postMessage = message => {
+          if (message.params?.streamId === "stream-b") {
+            if (message.action === "task-history") fixture.history = b;
+            if (message.action === "select-task") {
+              const requests = window.__refusedSelection;
+              requests.push(message);
+              if (requests.length === 1) return; // Hold an older response across a newer attempt.
+              if (requests.length === 2) {
+                queueMicrotask(() => window.dispatchEvent(new MessageEvent("message", { data: {
+                  type: "agenthub:control-result", id: message.id, ok: false, error: "Fixture selection refused",
+                } })));
+                return;
+              }
+            }
+          }
+          return post(message);
+        };
+      }, history("b"));
+      const target = action === "workspace" ? page.locator('[data-workspace-select="workspace-2"]').first()
+        : page.locator('.stream-tabs-track [data-stream-tab-id="stream-b"]');
+      await target.click();
+      await log.locator('[data-turn-id="turn-b-11"]').first().waitFor();
+      await target.click();
+      await page.getByText("Fixture selection refused", { exact: true }).waitFor();
+      await page.evaluate(() => {
+        const [older] = window.__refusedSelection;
+        window.dispatchEvent(new MessageEvent("message", { data: {
+          type: "agenthub:control-result", id: older.id, ok: true,
+          result: { selectionChanged: true, snapshotDeferred: true },
+        } }));
+      });
+      assert.equal(await page.evaluate(() => window.__agentHubFixture.snapshot.selected.streamId), "stream-a");
+      await target.click();
+      await page.waitForFunction(() => window.__agentHubFixture.snapshot.selected.streamId === "stream-b");
+      assert.equal(await page.evaluate(() => window.__refusedSelection.length), 3);
+      assert.deepEqual(errors, []);
+    } finally { await browser.close(); }
+  });
+}
+
 test("a disjoint refresh keeps the visible reading anchor and pages through the gap", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
