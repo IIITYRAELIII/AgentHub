@@ -6182,10 +6182,29 @@ function clearStreamDropMarker() {
   streamDropIndicator.remove();
 }
 
+function visibleStreamTab(group) {
+  return group?.matches(".stream-tab-group:not([hidden])") ? group.querySelector(".stream-tab") : null;
+}
+
+function streamTabAfterGap(track, x) {
+  if (!track) return null;
+  let left = null;
+  for (const group of track.children) {
+    const right = visibleStreamTab(group);
+    if (!right) continue;
+    if (x <= right.getBoundingClientRect().left) {
+      return left && x >= left.getBoundingClientRect().right ? right : null;
+    }
+    left = right;
+  }
+  return null;
+}
+
 function streamDropDestination(event) {
   const drag = activeStreamTabDrag;
   if (!drag || streamOrderMode !== "manual" || TaskReferences.hasTransfer(event.dataTransfer)) return null;
-  const target = event.target.closest("[data-stream-tab-id][data-workspace-id], [data-workspace-select]");
+  const hovered = event.target.closest("[data-stream-tab-id][data-workspace-id], [data-workspace-select]");
+  const target = hovered ?? streamTabAfterGap(event.target.closest("[data-stream-tabs-track]"), event.clientX);
   if (!target) return null;
   const workspaceId = target.dataset.workspaceSelect ?? target.dataset.workspaceId;
   if (target.hasAttribute("data-workspace-select")) {
@@ -6202,18 +6221,40 @@ function streamDropDestination(event) {
   const displayTier = (stream) => window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, stream.id)
     ? "pinned" : stream.name === "DashBot" ? "dashbot" : "ordinary";
   const tier = displayTier(streams[sourceIndex]);
-  if (tier === "dashbot" || tier !== displayTier(streams[targetIndex])) return null;
+  if (tier === "dashbot" || (hovered && tier !== displayTier(streams[targetIndex]))) return null;
   const rect = target.getBoundingClientRect();
   const vertical = target.classList.contains("stream-overflow-item");
-  const after = vertical ? event.clientY > rect.top + rect.height / 2 : event.clientX > rect.left + rect.width / 2;
+  const after = Boolean(hovered) && (vertical
+    ? event.clientY > rect.top + rect.height / 2 : event.clientX > rect.left + rect.width / 2);
   const insertion = targetIndex + Number(after);
   if (insertion === sourceIndex || insertion === sourceIndex + 1) return null;
+  const group = target.closest(".stream-tab-group");
+  const left = after ? target : visibleStreamTab(group?.previousElementSibling);
+  const right = after ? visibleStreamTab(group?.nextElementSibling) : target;
+  let visual = { target, marker: vertical ? after ? "below" : "above" : after ? "after" : "before" };
+  let anchor = streams[targetIndex];
+  let insertAfter = after;
+  if (group && left && right) {
+    const rightGroup = right.parentElement;
+    const center = (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
+    visual = { target: rightGroup, marker: "between", markerOffset: center - rightGroup.getBoundingClientRect().left };
+    // Both sides of a visible gap use the same insertion in catalog order.
+    const following = streams[insertion];
+    if (following && displayTier(following) === tier) {
+      anchor = following;
+      insertAfter = false;
+    } else {
+      const preceding = streams[insertion - 1];
+      if (!preceding || displayTier(preceding) !== tier) return null;
+      anchor = preceding;
+      insertAfter = true;
+    }
+  }
   // Pins change the visible order, while the write inserts in catalog order.
   const remaining = catalogStreams.filter((stream) => stream.id !== drag.streamId);
-  const catalogIndex = remaining.findIndex((stream) => stream.id === targetId);
-  const beforeStreamId = remaining[catalogIndex + Number(after)]?.id ?? null;
-  return { target, workspaceId, beforeStreamId,
-    marker: vertical ? after ? "below" : "above" : after ? "after" : "before" };
+  const catalogIndex = remaining.findIndex((stream) => stream.id === anchor.id);
+  const beforeStreamId = remaining[catalogIndex + Number(insertAfter)]?.id ?? null;
+  return { ...visual, workspaceId, beforeStreamId };
 }
 
 function projectStreamMoves(tasks) {
@@ -6255,16 +6296,23 @@ document.addEventListener("dragover", (event) => {
   }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  const { target, marker } = destination;
+  const { target, marker, markerOffset } = destination;
   if (streamDropIndicator.parentElement !== target) {
     clearStreamDropMarker();
     target.append(streamDropIndicator);
   }
   if (target.dataset.streamDropMarker !== marker) target.dataset.streamDropMarker = marker;
+  if (markerOffset != null) {
+    const offset = `${markerOffset}px`;
+    if (streamDropIndicator.style.getPropertyValue("--stream-drop-offset") !== offset) {
+      streamDropIndicator.style.setProperty("--stream-drop-offset", offset);
+    }
+  }
 });
 document.addEventListener("dragleave", (event) => {
   const target = streamDropIndicator.parentElement;
-  if (target?.contains(event.target) && !target.contains(event.relatedTarget)) clearStreamDropMarker();
+  const zone = target?.closest("[data-stream-tabs-track]") ?? target;
+  if (zone?.contains(event.target) && !zone.contains(event.relatedTarget)) clearStreamDropMarker();
 });
 document.addEventListener("drop", (event) => {
   const destination = streamDropDestination(event);
