@@ -189,11 +189,18 @@ html[data-view="chat"][data-surface][data-theme] {
   overflow: hidden;
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"]
+  .stream-tabs-track:has(> [data-stream-drop-marker="between"]) {
+  clip-path: inset(-6px 0);
+  overflow: visible;
+}
+
 .stream-tab-group {
   align-items: stretch;
   display: flex;
   flex: 0 0 auto;
   min-width: 0;
+  position: relative;
 }
 
 .stream-tab-group[hidden] {
@@ -261,9 +268,9 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:first-child > .stream-tab::before,
+  .stream-tab-group:first-child::before,
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tabs-track .stream-tab::after {
+  .stream-tab-group::after {
   background: var(--dialog-hairline);
   bottom: 0;
   content: "";
@@ -274,12 +281,12 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:first-child > .stream-tab::before {
+  .stream-tab-group:first-child::before {
   left: 0;
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tabs-track .stream-tab::after {
+  .stream-tab-group::after {
   right: 0;
 }
 

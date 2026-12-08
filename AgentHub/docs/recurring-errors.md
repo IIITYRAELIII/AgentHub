@@ -132,6 +132,8 @@ that the second turn uses the same session and sees the first turn.
 Fix the owning cascade, sizing rule or token. Check computed geometry with
 contrasting themes, dense content and a small viewport. For animations, verify
 the loaded surface and its document policy across several frames.
+For aligned strokes, compare the painted gaps on both sides in a screenshot
+with fractional layout coordinates.
 Compute geometry only for visible Stream cards. In a dense Workspace, check
 that changing width or theme cannot measure hidden contours and that the
 overflow remains usable. Re-enter a card and verify its current geometry.

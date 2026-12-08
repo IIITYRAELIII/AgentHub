@@ -287,7 +287,8 @@ const dialogWorkingDirectory = document.querySelector("[data-dialog-working-dire
 const dialogWorkingDirectoryNote = document.querySelector("[data-dialog-working-directory-note]");
 const dialogStreamRules = document.querySelector("[data-dialog-stream-rules]");
 const dialogStreamRulesCount = document.querySelector("[data-dialog-stream-rules-count]");
-const dialogStreamRulesSave = document.querySelector("[data-dialog-stream-rules-save]");
+const streamCardSubmit = document.querySelector("[data-stream-card-submit]");
+const settingsCloseConfirm = document.querySelector("[data-settings-close-confirm]");
 const dialogStreamTaskAcceptance = document.querySelector("[data-dialog-stream-task-acceptance]");
 const dialogStreamTeamLead = document.querySelector("[data-dialog-stream-team-lead]");
 const dialogStreamTeamLeadTooltip = document.querySelector("[data-stream-team-lead-tooltip]");
@@ -3263,6 +3264,11 @@ function handleQuickMessageEditorInput(event, container) {
 function handleQuickMessageEditorChange(container, scope, scopeId) {
   if (quickMessageEditorBindings.get(container) !== quickMessageOwnerKey(scope, scopeId)) return;
   const entries = validQuickMessageEditorEntries(container);
+  if (entries.some((entry) => !entry.text)) {
+    const editorState = boundQuickMessageEditorState(container);
+    if (editorState) editorState.keepDraft = true;
+    return;
+  }
   saveQuickMessagesForScope(scope, scopeId, entries, { rerender: false, container });
   setQuickMessageEditorCount(container, boundQuickMessageEditorState(container)?.items.length ?? entries.length);
 }
@@ -4133,7 +4139,7 @@ function renderTasksContent() {
     || (surface === "mobile" && !vscodeMode && state.workspaces.length > 0);
   if (hasWorkspace) {
     const catalogGroups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, workspaceTasks, {
-      includeEmpty: surface === "mobile" && !vscodeMode, filter,
+      includeEmpty: Boolean(activeStreamTabDrag) || (surface === "mobile" && !vscodeMode), filter,
     });
     const groups = new Map(catalogGroups.map(group => [group.id, group]));
     visibleCount = groups.size + unassignedTasks.length;
@@ -4645,6 +4651,33 @@ function visibleWorkspaceStreamTasks() {
 
 let streamTabsOverflowFrame = 0;
 let activeStreamTabDrag = null;
+const streamDropIndicator = el("span", { class: "stream-drop-indicator", "aria-hidden": "true" });
+let canonicalStreamMoveTasks = [];
+const pendingStreamMoves = new Map();
+const projectedCatalogNames = { workspace: new Map(), stream: new Map() };
+let canonicalWorkspaceModels = [];
+
+function projectCatalogNames(tasks) {
+  if (!projectedCatalogNames.workspace.size && !projectedCatalogNames.stream.size) return tasks;
+  return tasks.map((task) => {
+    const workspace = projectedCatalogNames.workspace.get(workspaceKey(task))?.at(-1);
+    const stream = projectedCatalogNames.stream.get(streamKey(task))?.at(-1);
+    if (!workspace && !stream) return task;
+    return {
+      ...task,
+      ...(workspace ? { workspaceName: workspace.name } : {}),
+      ...(stream ? { streamName: stream.name, streamDisplayName: stream.displayName || stream.name } : {}),
+    };
+  });
+}
+
+function projectWorkspaceNames() {
+  const names = projectedCatalogNames.workspace;
+  return canonicalWorkspaceModels.map((workspace) => {
+    const record = names.get(workspace.id)?.at(-1);
+    return record ? { ...workspace, name: record.name } : workspace;
+  });
+}
 
 function scheduleStreamTabsOverflow() {
   const trace = window.AgentHubCommandTrace;
@@ -4702,6 +4735,7 @@ function renderStreamTabs() {
     for (const id of transientAnswerArrivalTaskIds) activeStreamTabDrag.arrivals.add(id);
     return;
   }
+  clearStreamDropMarker();
   activeStreamTabDrag = null;
   if (!selected || !String(selected.workspaceId ?? "").trim()) {
     streamTabs.hidden = true;
@@ -5608,7 +5642,50 @@ let workspaceCardReturnFocus = null;
 let streamCardReturnFocus = null;
 const AGENT_RULES_LIMIT_BYTES = 32 * 1024;
 const agentRulesEncoder = new TextEncoder();
-const streamRulesDrafts = new Map();
+let streamCardDraft = null;
+let workspaceCardDraft = null;
+
+function requestSettingsClose(dirty, save, close) {
+  if (!dirty) return close();
+  if (settingsCloseConfirm.open) return;
+  const returnFocus = document.activeElement;
+  settingsCloseConfirm.returnValue = "";
+  settingsCloseConfirm.addEventListener("close", () => {
+    if (settingsCloseConfirm.open) return;
+    if (settingsCloseConfirm.returnValue === "save") save();
+    else if (settingsCloseConfirm.returnValue === "discard") close();
+    else if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+  }, { once: true });
+  settingsCloseConfirm.showModal();
+}
+
+function saveSettingsCard(draft, dialog, intent, payload, isCurrent, close) {
+  if (draft.saving) return;
+  draft.saving = true;
+  const errorOutput = dialog.querySelector("[data-settings-save-error]");
+  errorOutput.hidden = true;
+  dialog.inert = true;
+  dialog.setAttribute("aria-busy", "true");
+  const finish = () => {
+    if (!isCurrent()) return false;
+    draft.saving = false;
+    dialog.inert = false;
+    dialog.removeAttribute("aria-busy");
+    return true;
+  };
+  const clientTraceId = window.AgentHubCommandTrace.newId();
+  emit(intent, {
+    ...payload,
+    clientTraceId,
+    resolve: () => { if (finish()) close(); },
+    reject: (error) => {
+      if (!finish()) return;
+      errorOutput.textContent = String(error?.message ?? error ?? "Не удалось сохранить изменения.");
+      errorOutput.hidden = false;
+      errorOutput.focus({ preventScroll: true });
+    },
+  }, clientTraceId);
+}
 
 function agentRulesText(value) {
   if (typeof value === "string") return value;
@@ -5634,17 +5711,11 @@ function updateAgentRulesLimit(input, output) {
 
 function renderStreamRulesPreview() {
   const task = currentTask();
-  const streamId = String(task?.streamId ?? "");
-  const serverRules = agentRulesText(task?.streamDeveloperRules ?? task?.streamRules);
-  const draft = streamRulesDrafts.get(streamId);
-  if (draft?.value === serverRules) streamRulesDrafts.delete(streamId);
-  const ownRules = streamRulesDrafts.get(streamId)?.value ?? serverRules;
-  if (dialogStreamRules && document.activeElement !== dialogStreamRules) dialogStreamRules.value = ownRules;
-  const valid = updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount);
-  if (dialogStreamRules) dialogStreamRules.disabled = !streamId;
-  if (dialogStreamRulesSave) {
-    dialogStreamRulesSave.disabled = !streamId || !valid || ownRules === serverRules;
-  }
+  const draft = streamCardDraft;
+  const rules = draft?.values.rules ?? agentRulesText(task?.streamDeveloperRules ?? task?.streamRules);
+  if (dialogStreamRules && document.activeElement !== dialogStreamRules) dialogStreamRules.value = rules;
+  updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount);
+  if (dialogStreamRules) dialogStreamRules.disabled = !task?.streamId;
 }
 
 function closeStreamContextMenu() {
@@ -5678,6 +5749,8 @@ function closeWorkspaceContextMenu() {
 }
 
 function closeWorkspaceCard() {
+  if (workspaceCardDraft?.saving) return;
+  workspaceCardDraft = null;
   const returnFocus = workspaceCardReturnFocus;
   workspaceCardId = "";
   workspaceCardMode = "edit";
@@ -5720,6 +5793,8 @@ function openWorkspaceCard(workspaceId) {
   }
   workspaceCardOrder.max = String(order.length);
   workspaceCardOrder.value = String(Math.max(1, order.indexOf(columnId) + 1));
+  workspaceCardDraft = { initial: readWorkspaceCard() };
+  workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
   (workspaceCardName.disabled ? workspaceCardComment : workspaceCardName).focus();
 }
@@ -5749,6 +5824,8 @@ function openNewWorkspaceCard() {
   if (workspaceCardArchive) workspaceCardArchive.hidden = true;
   workspaceCardOrder.max = String(order.length + 1);
   workspaceCardOrder.value = String((notesIndex < 0 ? order.length : notesIndex) + 1);
+  workspaceCardDraft = { initial: readWorkspaceCard() };
+  workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
   workspaceCardName.focus();
 }
@@ -6079,48 +6156,221 @@ streamTabs?.addEventListener("dragstart", (event) => {
     event.preventDefault();
     return;
   }
+  const showEmptyDestinations = state.workspaces.some((workspace) => (
+    !state.tasks.some((task) => workspaceKey(task) === workspace.id)
+  ));
   activeStreamTabDrag = {
     tab, streamId, workspaceId: tab.dataset.workspaceId,
-    renderPending: false, dropped: false, arrivals: new Set(),
+    renderPending: false, arrivals: new Set(), showEmptyDestinations,
   };
-  event.dataTransfer?.setData("text/plain", streamId);
+  if (showEmptyDestinations) renderTasks();
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", streamId);
+  }
 });
-streamTabs?.addEventListener("dragover", (event) => {
-  if (TaskReferences.hasTransfer(event.dataTransfer)) return;
-  const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
-  if (!activeStreamTabDrag || !target || target.dataset.workspaceId !== activeStreamTabDrag.workspaceId) return;
-  event.preventDefault();
-});
-streamTabs?.addEventListener("drop", (event) => {
-  if (TaskReferences.hasTransfer(event.dataTransfer)) return;
-  if (streamOrderMode !== "manual") return;
-  const target = event.target.closest("[data-stream-tab-id][data-workspace-id]");
+function clearStreamDropMarker() {
+  streamDropIndicator.parentElement?.removeAttribute("data-stream-drop-marker");
+  streamDropIndicator.remove();
+}
+
+function visibleStreamTab(group) {
+  return group?.matches(".stream-tab-group:not([hidden])") ? group.querySelector(".stream-tab") : null;
+}
+
+function streamTabAfterGap(track, x) {
+  if (!track) return null;
+  let left = null;
+  for (const group of track.children) {
+    const right = visibleStreamTab(group);
+    if (!right) continue;
+    if (x <= right.getBoundingClientRect().left) {
+      return left && x >= left.getBoundingClientRect().right ? right : null;
+    }
+    left = right;
+  }
+  return null;
+}
+
+function streamDropDestination(event) {
   const drag = activeStreamTabDrag;
-  if (!drag || drag.dropped || !target || target.dataset.workspaceId !== drag.workspaceId) return;
-  const { streamId, workspaceId } = drag;
-  drag.dropped = true;
-  event.preventDefault();
-  suppressStreamTabClick = true;
-  const targetId = String(target.dataset.streamTabId ?? "");
-  if (targetId === streamId) return;
-  const streams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
-  if (!streams.some((stream) => stream.id === streamId)) return;
-  const order = orderedWorkspaceStreams(streams, workspaceId).map((stream) => stream.id)
-    .filter((id) => id !== streamId);
-  const targetIndex = order.indexOf(targetId);
-  if (targetIndex < 0) return;
+  if (!drag || streamOrderMode !== "manual" || TaskReferences.hasTransfer(event.dataTransfer)) return null;
+  const hovered = event.target.closest("[data-stream-tab-id][data-workspace-id], [data-workspace-select]");
+  const target = hovered ?? streamTabAfterGap(event.target.closest("[data-stream-tabs-track]"), event.clientX);
+  if (!target) return null;
+  const workspaceId = target.dataset.workspaceSelect ?? target.dataset.workspaceId;
+  if (target.hasAttribute("data-workspace-select")) {
+    if (workspaceId === drag.workspaceId || !workspaceCatalogItem(workspaceId)) return null;
+    return { target, workspaceId, beforeStreamId: null, marker: "below" };
+  }
+  const targetId = target.dataset.streamTabId;
+  if (workspaceId !== drag.workspaceId || targetId === drag.streamId) return null;
+  const catalogStreams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+  const streams = orderedWorkspaceStreams(catalogStreams, workspaceId);
+  const targetIndex = streams.findIndex((stream) => stream.id === targetId);
+  const sourceIndex = streams.findIndex((stream) => stream.id === drag.streamId);
+  if (targetIndex < 0 || sourceIndex < 0) return null;
+  const displayTier = (stream) => window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, stream.id)
+    ? "pinned" : stream.name === "DashBot" ? "dashbot" : "ordinary";
+  const tier = displayTier(streams[sourceIndex]);
+  if (tier === "dashbot") return null;
   const rect = target.getBoundingClientRect();
-  const insertAfter = target.classList.contains("stream-overflow-item")
-    ? event.clientY > rect.top + rect.height / 2
-    : event.clientX > rect.left + rect.width / 2;
-  order.splice(Math.max(0, targetIndex + (insertAfter ? 1 : 0)), 0, streamId);
-  const beforeStreamId = order[order.indexOf(streamId) + 1] ?? null;
-  emit("stream:move", { streamId, workspaceId, beforeStreamId });
+  const vertical = target.classList.contains("stream-overflow-item");
+  const after = Boolean(hovered) && (vertical
+    ? event.clientY > rect.top + rect.height / 2 : event.clientX > rect.left + rect.width / 2);
+  const insertion = targetIndex + Number(after);
+  if (insertion === sourceIndex || insertion === sourceIndex + 1) return null;
+  const group = target.closest(".stream-tab-group");
+  const left = after ? target : visibleStreamTab(group?.previousElementSibling);
+  const right = after ? visibleStreamTab(group?.nextElementSibling) : target;
+  let visual = { target, marker: vertical ? after ? "below" : "above" : after ? "after" : "before" };
+  let anchor = streams[targetIndex];
+  let insertAfter = after;
+  if (group && left && right) {
+    const rightGroup = right.parentElement;
+    const rightBounds = rightGroup.getBoundingClientRect();
+    const pairedSeparators = group.closest('[data-stream-card-gap-mode="on"]');
+    // The dividers paint at snapped group edges. Apply a half-pixel
+    // remainder as a transform so the marker border keeps that phase.
+    const center = pairedSeparators
+      ? (Math.round(left.parentElement.getBoundingClientRect().right) + Math.round(rightBounds.left)) / 2
+      : (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
+    const origin = pairedSeparators ? Math.floor(center) : center;
+    visual = {
+      target: rightGroup, marker: "between",
+      frames: [left, right],
+      markerOffset: origin - rightBounds.left, markerPhase: center - origin,
+      markerBlockStart: pairedSeparators ? Math.round(rightBounds.top) - rightBounds.top : 0,
+      markerBlockEnd: pairedSeparators ? rightBounds.bottom - Math.round(rightBounds.bottom) : 0,
+    };
+    // Both sides of a visible gap use the same insertion in catalog order.
+    const following = streams[insertion];
+    if (following && displayTier(following) === tier) {
+      anchor = following;
+      insertAfter = false;
+    } else {
+      const preceding = streams[insertion - 1];
+      if (!preceding || displayTier(preceding) !== tier) return null;
+      anchor = preceding;
+      insertAfter = true;
+    }
+  } else if (displayTier(anchor) !== tier) {
+    return null;
+  }
+  // Pins change the visible order, while the write inserts in catalog order.
+  const remaining = catalogStreams.filter((stream) => stream.id !== drag.streamId);
+  const catalogIndex = remaining.findIndex((stream) => stream.id === anchor.id);
+  const beforeStreamId = remaining[catalogIndex + Number(insertAfter)]?.id ?? null;
+  return { ...visual, workspaceId, beforeStreamId };
+}
+
+function projectStreamMoves(tasks) {
+  let projected = tasks;
+  for (const { streamId, workspaceId, beforeStreamId } of pendingStreamMoves.values()) {
+    const moved = projected.find((task) => streamKey(task) === streamId);
+    const workspace = workspaceCatalogItem(workspaceId);
+    if (!moved || !workspace) continue;
+    const sourceId = workspaceKey(moved);
+    const destination = workspaceStreams(projected.filter((task) => workspaceKey(task) === workspaceId))
+      .map((stream) => stream.id).filter((id) => id !== streamId);
+    const index = beforeStreamId == null ? destination.length : destination.indexOf(beforeStreamId);
+    if (index < 0) continue;
+    destination.splice(index, 0, streamId);
+    const ordinals = new Map(destination.map((id, offset) => [id, offset + 1]));
+    if (sourceId !== workspaceId) {
+      workspaceStreams(projected.filter((task) => workspaceKey(task) === sourceId && streamKey(task) !== streamId))
+        .forEach((stream, offset) => ordinals.set(stream.id, offset + 1));
+    }
+    projected = projected.map((task) => {
+      const id = streamKey(task);
+      if (id === streamId && sourceId !== workspaceId) {
+        return { ...task, streamOrdinal: ordinals.get(id), workspaceId,
+          workspaceName: workspace.name, workspaceKind: workspace.kind };
+      }
+      return ordinals.has(id) && ordinals.get(id) !== task.streamOrdinal
+        ? { ...task, streamOrdinal: ordinals.get(id) } : task;
+    });
+  }
+  return projected;
+}
+
+document.addEventListener("dragover", (event) => {
+  if (!activeStreamTabDrag) return;
+  const destination = streamDropDestination(event);
+  if (!destination) {
+    clearStreamDropMarker();
+    return;
+  }
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  const { target, marker, frames, markerOffset, markerPhase, markerBlockStart, markerBlockEnd } = destination;
+  if (streamDropIndicator.parentElement !== target) {
+    clearStreamDropMarker();
+    target.append(streamDropIndicator);
+  }
+  if (target.dataset.streamDropMarker !== marker) {
+    const horizontal = marker === "above" || marker === "below";
+    const before = getComputedStyle(frames?.[0] ?? target);
+    const after = frames ? getComputedStyle(frames[1]) : before;
+    streamDropIndicator.style.setProperty("--drop-corner-before",
+      (Number.parseFloat(horizontal ? before.borderBottomLeftRadius : before.borderTopRightRadius) || 0) + "px");
+    streamDropIndicator.style.setProperty("--drop-corner-after", (Number.parseFloat(after.borderTopLeftRadius) || 0) + "px");
+    target.dataset.streamDropMarker = marker;
+  }
+  if (markerOffset != null) {
+    for (const [property, value] of [
+      ["--stream-drop-offset", markerOffset],
+      ["--stream-drop-phase", markerPhase],
+      ["--stream-drop-block-start", markerBlockStart],
+      ["--stream-drop-block-end", markerBlockEnd],
+    ]) {
+      const pixels = `${value}px`;
+      if (streamDropIndicator.style.getPropertyValue(property) !== pixels) {
+        streamDropIndicator.style.setProperty(property, pixels);
+      }
+    }
+  }
+});
+document.addEventListener("dragleave", (event) => {
+  const target = streamDropIndicator.parentElement;
+  const zone = target?.closest("[data-stream-tabs-track]") ?? target;
+  if (zone?.contains(event.target) && !zone.contains(event.relatedTarget)) clearStreamDropMarker();
+});
+document.addEventListener("drop", (event) => {
+  const destination = streamDropDestination(event);
+  clearStreamDropMarker();
+  if (!destination) return;
+  const drag = activeStreamTabDrag;
+  const { streamId } = drag;
+  const { workspaceId, beforeStreamId } = destination;
+  event.preventDefault();
+  const trace = window.AgentHubCommandTrace;
+  const started = trace.now();
+  finishStreamTabDrag(drag);
+  suppressStreamTabClick = true;
+  const clientTraceId = trace.newId();
+  const move = { streamId, workspaceId, beforeStreamId };
+  pendingStreamMoves.set(clientTraceId, move);
+  window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
+  trace.afterPaint("ui-render", "stream-move-optimistic-paint", started, clientTraceId);
+  emit("stream:move", {
+    ...move, clientTraceId, started,
+    finish: (rejected = false, render = true) => {
+      if (!pendingStreamMoves.delete(clientTraceId)) return;
+      if (render) window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
+      if (rejected) trace.afterPaint("ui-render", "stream-move-rollback-paint", started, clientTraceId);
+    },
+  }, clientTraceId);
 });
 document.addEventListener("dragend", (event) => {
   const drag = activeStreamTabDrag;
-  if (!drag || event.target.closest("[data-stream-tab-id]") !== drag.tab) return;
+  if (drag && event.target.closest("[data-stream-tab-id]") === drag.tab) finishStreamTabDrag(drag);
+}, true);
+
+function finishStreamTabDrag(drag) {
+  clearStreamDropMarker();
   activeStreamTabDrag = null;
+  if (drag.showEmptyDestinations) renderTasks();
   window.setTimeout(() => { suppressStreamTabClick = false; }, 0);
   if (!drag.renderPending) return;
   const arrivals = transientAnswerArrivalTaskIds;
@@ -6132,7 +6382,7 @@ document.addEventListener("dragend", (event) => {
   }
   try { renderStreamTabs(); }
   finally { transientAnswerArrivalTaskIds = arrivals; }
-}, true);
+}
 
 function ensureTaskStreamVisible(task) {
   if (!task || !String(task.workspaceId ?? "").trim()) return;
@@ -12207,15 +12457,23 @@ let settingsPanelReturnFocus = null;
 
 function setDialogSettingsOpen(open) {
   const task = currentTask();
-  if (!open && task?.draftStream) {
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-  }
-  const visible = Boolean(open && currentTask());
+  if (!open && streamCardDraft?.saving) return;
+  const visible = Boolean(open && task);
+  if (!visible) streamCardDraft = null;
   if (!visible && streamCardMoveMenu?.matches(":popover-open")) streamCardMoveMenu.hidePopover();
   chatPane.toggleAttribute("data-dialog-settings-open", visible);
   dialogSettingsToggle.setAttribute("aria-pressed", String(visible));
   if (visible) {
-    streamCardReturnFocus = document.activeElement;
+    if (!dialogSettings.open) {
+      streamCardReturnFocus = document.activeElement;
+      const initial = {
+        name: String(task.streamName ?? task.streamDisplayName ?? "").trim(),
+        rules: agentRulesText(task.streamDeveloperRules ?? task.streamRules),
+        settings: task.draftStream ? { provider: task.provider, ...task.streamSettings } : { ...task.streamSettings },
+      };
+      streamCardDraft = { streamId: task.streamId, initial, values: { ...initial, settings: { ...initial.settings } } };
+      dialogSettings.querySelector("[data-settings-save-error]").hidden = true;
+    }
     renderDialogSettings();
     if (task?.provider === "opencode") emit("opencode:models");
     dialogSettings.hidden = false;
@@ -12233,13 +12491,57 @@ function openDialogSettings() {
 }
 
 function toggleDialogSettings() {
-  setDialogSettingsOpen(!dialogSettings.open);
+  if (dialogSettings.open) requestStreamCardClose();
+  else setDialogSettingsOpen(true);
+}
+
+function requestStreamCardClose() {
+  const draft = streamCardDraft;
+  if (!draft || draft.saving) return;
+  const changes = streamCardChanges(draft);
+  requestSettingsClose(Object.keys(changes).length > 0, saveStreamCard, () => setDialogSettingsOpen(false));
+}
+
+function streamCardChanges(draft) {
+  const { initial, values } = draft;
+  const changes = {};
+  if (values.name.trim() !== initial.name) changes.name = values.name.trim();
+  if (values.rules !== initial.rules) changes.rules = values.rules;
+  const editedSettings = { ...values.settings };
+  if (streamWorkingDirectoryField?.root.dataset.mode === "editing") {
+    editedSettings.workingDirectory = dialogWorkingDirectory.value.trim();
+  }
+  const settings = Object.fromEntries(Object.entries(editedSettings).filter(([key, value]) => {
+    const previous = initial.settings[key];
+    return typeof value === "boolean" ? value !== Boolean(previous) : value !== (previous ?? "");
+  }));
+  if (Object.keys(settings).length) changes.settings = settings;
+  return changes;
+}
+
+function saveStreamCard() {
+  const draft = streamCardDraft;
+  if (!draft || draft.saving || draft.streamId !== currentTask()?.streamId) return;
+  const changes = streamCardChanges(draft);
+  if (changes.name === "") return dialogStreamName.focus();
+  if (!updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) return dialogStreamRules.reportValidity();
+  if (!Object.keys(changes).length) return setDialogSettingsOpen(false);
+  saveSettingsCard(draft, dialogSettings, "stream:save-card", {
+    streamId: draft.streamId, ...changes,
+    committed: (key) => {
+      if (key === "settings") Object.assign(draft.initial.settings, changes.settings);
+      else draft.initial[key] = changes[key];
+    },
+  },
+    () => streamCardDraft === draft, () => setDialogSettingsOpen(false));
 }
 
 dialogSettingsClose?.addEventListener("click", (event) => {
   event.stopPropagation();
-  setDialogSettingsOpen(false);
+  requestStreamCardClose();
 });
+dialogSettings.querySelector("[data-stream-card-cancel]")?.addEventListener("click", () => setDialogSettingsOpen(false));
+streamCardSubmit?.addEventListener("click", saveStreamCard);
 
 function openPanel() {
   if (settingsPanel.hidden) settingsPanelReturnFocus = document.activeElement;
@@ -12471,60 +12773,68 @@ promptTemplatesModal?.addEventListener("close", () => {
   promptTemplatesReturnFocus = null;
   if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
 });
-workspaceCardForm?.addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!updateAgentRulesLimit(workspaceCardRules, workspaceCardRulesCount)) {
-    workspaceCardRules.reportValidity();
-    return;
-  }
-  const name = workspaceCardName.value.trim();
-  if (!name) return workspaceCardName.focus();
-  const order = dashboardColumnOrder();
-  const requestedOrder = Math.round(Number(workspaceCardOrder.value));
-  if (workspaceCardMode === "create") {
-    const targetIndex = Math.max(0, Math.min(order.length, requestedOrder - 1));
-    emit("workspace:create", {
-      name,
-      folderName: workspaceCardFolder?.value ?? "",
-      folderTarget: workspaceCardFolderTarget(),
-      comment: workspaceCardComment.value.trim(),
-      workingDirectory: workspaceCardWorkingDirectory.value.trim(),
-      taskPrefix: workspaceCardTaskPrefix.value.trim(),
-      rules: workspaceCardRules.value,
-      releaseWorkflowEnabled: workspaceCardTaskWorkflow.checked,
-      autoReviewEnabled: workspaceCardAutoReview.checked,
-      beforeColumnId: order[targetIndex] ?? null,
-    });
-    closeWorkspaceCard();
-    return;
-  }
-  const workspace = workspaceCatalogItem(workspaceCardId);
-  if (!workspace) return closeWorkspaceCard();
-  const releaseWorkflowEnabled = workspaceCardTaskWorkflow.checked;
-  const columnId = `workspace:${workspace.id}`;
-  const remaining = order.filter((id) => id !== columnId);
-  const targetIndex = Math.max(0, Math.min(remaining.length, requestedOrder - 1));
-  emit("workspace:update", {
-    workspaceId: workspace.id,
-    name,
+function readWorkspaceCard() {
+  return {
+    name: workspaceCardName.value.trim(),
     folderName: workspaceCardFolder?.value ?? "",
-    folderTarget: workspaceCardFolderTarget(),
-    sourceFolderId: workspaceCardFolder?.dataset.sourceFolderId || null,
-    folderChangedByUser: workspaceCardFolder?.value !== workspaceCardFolder?.dataset.initialName,
     comment: workspaceCardComment.value.trim(),
     workingDirectory: workspaceCardWorkingDirectory.value.trim(),
     taskPrefix: workspaceCardTaskPrefix.value.trim(),
     rules: workspaceCardRules.value,
-    releaseWorkflowEnabled,
+    releaseWorkflowEnabled: workspaceCardTaskWorkflow.checked,
     autoReviewEnabled: workspaceCardAutoReview.checked,
-    beforeColumnId: remaining[targetIndex] ?? null,
-  });
-  closeWorkspaceCard();
+    order: workspaceCardOrder.value,
+  };
+}
+
+function requestWorkspaceCardClose() {
+  if (!workspaceCardDraft || workspaceCardDraft.saving) return;
+  requestSettingsClose(!sameData(readWorkspaceCard(), workspaceCardDraft.initial),
+    () => workspaceCardForm.requestSubmit(), closeWorkspaceCard);
+}
+
+workspaceCardForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const draft = workspaceCardDraft;
+  if (!draft || draft.saving) return;
+  if (!updateAgentRulesLimit(workspaceCardRules, workspaceCardRulesCount)) {
+    workspaceCardRules.reportValidity();
+    return;
+  }
+  const values = readWorkspaceCard();
+  const { order: position, ...fields } = values;
+  if (!fields.name) return workspaceCardName.focus();
+  const creating = workspaceCardMode === "create";
+  const workspaceId = workspaceCardId;
+  if (!creating && !workspaceCatalogItem(workspaceId)) return;
+  const order = dashboardColumnOrder().filter((id) => id !== `workspace:${workspaceId}`);
+  const targetIndex = Math.max(0, Math.min(order.length, Math.round(Number(position)) - 1));
+  saveSettingsCard(draft, workspaceCardModal, creating ? "workspace:create" : "workspace:update", {
+    ...fields,
+    workspaceId,
+    folderTarget: workspaceCardFolderTarget(),
+    sourceFolderId: workspaceCardFolder?.dataset.sourceFolderId || null,
+    folderChangedByUser: fields.folderName !== draft.initial.folderName,
+    beforeColumnId: order[targetIndex] ?? null,
+    changed: creating ? null : Object.keys(values).filter((key) => !Object.is(values[key], draft.initial[key])),
+    committed: (...keys) => {
+      for (const key of keys) draft.initial[key] = values[key];
+    },
+    created: (workspace) => {
+      if (workspaceCardDraft !== draft) return;
+      workspaceCardId = workspace.id;
+      workspaceCardMode = "edit";
+      workspaceCardTitle.textContent = "Редактирование Workspace";
+      workspaceCardSubmit.textContent = "Сохранить";
+      // The create receipt establishes the fields already committed by that command.
+      draft.initial = { ...readWorkspaceCard(), rules: "", order: null };
+    },
+  }, () => workspaceCardDraft === draft, closeWorkspaceCard);
 });
 workspaceCardRules?.addEventListener("input", () => {
   updateAgentRulesLimit(workspaceCardRules, workspaceCardRulesCount);
 });
-document.querySelector("[data-workspace-card-close]")?.addEventListener("click", closeWorkspaceCard);
+document.querySelector("[data-workspace-card-close]")?.addEventListener("click", requestWorkspaceCardClose);
 document.querySelector("[data-workspace-card-cancel]")?.addEventListener("click", closeWorkspaceCard);
 workspaceCardArchive?.addEventListener("click", () => {
   if (!workspaceCardId || workspaceCardArchive.disabled) return;
@@ -12535,9 +12845,13 @@ workspaceCardArchive?.addEventListener("click", () => {
 modalOverlays?.installDismissibleOverlay({
   dialog: workspaceCardModal,
   content: workspaceCardForm,
-  close: closeWorkspaceCard,
+  close: requestWorkspaceCardClose,
 });
 workspaceCardModal?.addEventListener("close", () => {
+  if (workspaceCardModal.open) return;
+  workspaceCardDraft = null;
+  workspaceCardModal.inert = false;
+  workspaceCardModal.removeAttribute("aria-busy");
   const returnFocus = workspaceCardReturnFocus;
   workspaceCardId = "";
   workspaceCardMode = "edit";
@@ -12797,9 +13111,15 @@ function selectTurnTimeMode(value) {
 
 function renderDialogSettings() {
   const task = currentTask();
+  if (streamCardDraft && streamCardDraft.streamId !== task?.streamId) {
+    setDialogSettingsOpen(false);
+    return;
+  }
+  const draft = streamCardDraft?.values;
+  const settings = draft?.settings ?? task?.streamSettings;
   const selection = task?.draftStream
-    ? { provider: task?.provider, ...(task?.streamSettings ?? {}) }
-    : { ...(task?.streamSettings ?? {}), provider: task?.provider };
+    ? { provider: task?.provider, ...settings }
+    : { ...settings, provider: task?.provider };
   const effectiveProvider = task?.draftStream ? selection.provider : task?.provider;
   const streamId = String(task?.streamId ?? "").trim();
   const workspaceId = workspaceKey(task);
@@ -12808,7 +13128,7 @@ function renderDialogSettings() {
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
   if (dialogStreamName && document.activeElement !== dialogStreamName) {
-    dialogStreamName.value = String(task?.streamName ?? task?.streamDisplayName ?? "").trim();
+    dialogStreamName.value = draft?.name ?? String(task?.streamName ?? task?.streamDisplayName ?? "").trim();
   }
   if (dialogStreamName) dialogStreamName.disabled = !streamId;
   const openCode = effectiveProvider === "opencode";
@@ -12891,7 +13211,9 @@ function renderDialogSettings() {
   if (dialogWorkingDirectory) {
     const workspaceDirectory = String(task?.workspaceSettings?.workingDirectory ?? "").trim();
     const currentDirectory = String(task?.sessionCwd ?? task?.projectRoot ?? "").trim();
-    streamWorkingDirectoryField?.setValue(String(task?.streamSettings?.workingDirectory ?? "").trim());
+    if (streamWorkingDirectoryField?.root.dataset.mode !== "editing") {
+      streamWorkingDirectoryField?.setValue(String(settings?.workingDirectory ?? ""));
+    }
     dialogWorkingDirectory.disabled = !task?.streamId;
     dialogWorkingDirectory.placeholder = workspaceDirectory
       ? `Workspace: ${workspaceDirectory}`
@@ -12901,14 +13223,13 @@ function renderDialogSettings() {
         ? "Будет использована после создания потока; пустое значение наследуется от Workspace."
         : "Новая директория начнёт использоваться после следующего запуска агента. Текущая работа продолжится в прежней директории.";
     }
-    streamWorkingDirectoryField?.refresh();
   }
   if (dialogStreamTaskAcceptance) {
-    dialogStreamTaskAcceptance.checked = streamRoleSettings.taskAcceptanceEnabled(task?.streamSettings);
+    dialogStreamTaskAcceptance.checked = streamRoleSettings.taskAcceptanceEnabled(settings);
     dialogStreamTaskAcceptance.disabled = !task?.streamId;
   }
   if (dialogStreamTeamLead) {
-    dialogStreamTeamLead.checked = streamRoleSettings.teamLeadEnabled(task?.streamSettings);
+    dialogStreamTeamLead.checked = streamRoleSettings.teamLeadEnabled(settings);
     dialogStreamTeamLead.disabled = !task?.streamId;
   }
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
@@ -12963,27 +13284,19 @@ function renderDialogSettings() {
 
 function selectDialogSetting(group, value) {
   const task = currentTask();
-  if (task?.draftStream) {
-    task.streamSettings[group] = value;
-    if (group === "provider") {
-      task.provider = value;
-      task.agentLabel = providerLabels[value] ?? value;
-      if (value === "opencode") emit("opencode:models");
-      const models = state.options.modelOptionsByProvider?.[value] ?? [];
-      if (!models.some((option) => option.value === task.streamSettings.model)) {
-        task.streamSettings.model = models[0]?.value ?? "";
-      }
-      const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
-      if (value !== "opencode" && !efforts.some((option) => option.value === task.streamSettings.reasoning)) {
-        task.streamSettings.reasoning = efforts[0]?.value ?? "";
-      }
+  const settings = streamCardDraft?.values.settings;
+  if (!settings || (group === "provider" && !task?.draftStream)) return;
+  settings[group] = value;
+  if (group === "provider") {
+    if (value === "opencode") emit("opencode:models");
+    const models = state.options.modelOptionsByProvider?.[value] ?? [];
+    if (!models.some((option) => option.value === settings.model)) settings.model = models[0]?.value ?? "";
+    const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
+    if (value !== "opencode" && !efforts.some((option) => option.value === settings.reasoning)) {
+      settings.reasoning = efforts[0]?.value ?? "";
     }
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-  } else {
-    task.streamSettings = { ...(task.streamSettings ?? {}), [group]: value };
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
   }
-  renderOptions();
+  renderDialogSettings();
 }
 
 function openStreamCardMoveMenu() {
@@ -13076,75 +13389,42 @@ dialogSettings.addEventListener("click", (event) => {
 });
 
 dialogSettings.addEventListener("change", (event) => {
-  const streamName = event.target.closest("[data-dialog-stream-name]");
-  if (streamName) {
-    const task = currentTask();
-    const name = String(streamName.value ?? "").trim();
-    if (!task?.streamId || !name) {
-      renderDialogSettings();
-      return;
-    }
-    if (name !== String(task.streamName ?? task.streamDisplayName ?? "")) {
-      emit("stream:rename", { streamId: task.streamId, name });
-    }
-    return;
-  }
+  const draft = streamCardDraft?.values;
+  if (!draft) return;
   const setting = event.target.closest("select[data-dialog-options]");
-  if (setting) {
-    selectDialogSetting(setting.dataset.dialogOptions, setting.value);
-    return;
+  if (setting) return selectDialogSetting(setting.dataset.dialogOptions, setting.value);
+  if (event.target === dialogStreamTaskAcceptance) {
+    draft.settings = streamRoleSettings.withTaskAcceptance(draft.settings, event.target.checked);
+  } else if (event.target === dialogStreamTeamLead) {
+    draft.settings = streamRoleSettings.withTeamLead(draft.settings, event.target.checked);
+  } else if (event.target.matches("[data-dialog-toggle]")) {
+    draft.settings[event.target.dataset.dialogToggle] = event.target.checked;
   }
-  const releaseManager = event.target.closest("[data-dialog-stream-task-acceptance]");
-  if (releaseManager) {
-    const task = currentTask();
-    if (!task?.streamId) return;
-    task.streamSettings = streamRoleSettings.withTaskAcceptance(task.streamSettings, releaseManager.checked);
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-    renderOptions();
-    return;
-  }
-  const teamLead = event.target.closest("[data-dialog-stream-team-lead]");
-  if (teamLead) {
-    const task = currentTask();
-    if (!task?.streamId) return;
-    task.streamSettings = streamRoleSettings.withTeamLead(task.streamSettings, teamLead.checked);
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-    renderOptions();
-    return;
-  }
-  const toggle = event.target.closest("[data-dialog-toggle]");
-  if (!toggle) return;
-  const key = toggle.dataset.dialogToggle;
-  const task = currentTask();
-  if (task?.draftStream) {
-    task.streamSettings[key] = toggle.checked;
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-  } else {
-    task.streamSettings = { ...(task.streamSettings ?? {}), [key]: toggle.checked };
-    emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
+});
+
+dialogSettings.addEventListener("input", (event) => {
+  const draft = streamCardDraft?.values;
+  if (!draft) return;
+  if (event.target === dialogStreamName) draft.name = event.target.value;
+  if (event.target === dialogStreamRules) {
+    draft.rules = event.target.value;
+    updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount);
   }
 });
 
 dialogSettings.addEventListener("directorycommit", (event) => {
-  const directory = event.target.closest("[data-dialog-working-directory]");
-  if (!directory) return;
-  const task = currentTask();
-  if (!task?.streamId) return;
-  task.streamSettings = {
-    ...(task.streamSettings ?? {}),
-    workingDirectory: directory.value.trim(),
-  };
-  emit("stream:settings-save", { streamId: task.streamId, settings: { ...task.streamSettings } });
-  renderOptions();
+  if (event.target === dialogWorkingDirectory && streamCardDraft) {
+    streamCardDraft.values.settings.workingDirectory = dialogWorkingDirectory.value.trim();
+  }
 });
 
-modalOverlays?.installDismissibleOverlay({
-  dialog: dialogSettings,
-  close: () => setDialogSettingsOpen(false),
-});
+modalOverlays?.installDismissibleOverlay({ dialog: dialogSettings, close: requestStreamCardClose });
 dialogSettings.addEventListener("close", () => {
   if (dialogSettings.open) return;
   const returnFocus = streamCardReturnFocus;
+  streamCardDraft = null;
+  dialogSettings.inert = false;
+  dialogSettings.removeAttribute("aria-busy");
   streamCardReturnFocus = null;
   dialogSettings.hidden = true;
   chatPane.toggleAttribute("data-dialog-settings-open", false);
@@ -13153,29 +13433,6 @@ dialogSettings.addEventListener("close", () => {
 });
 streamCardMoveMenu?.addEventListener("toggle", (event) => {
   streamCardMove?.setAttribute("aria-expanded", String(event.newState === "open"));
-});
-
-dialogStreamRules?.addEventListener("input", () => {
-  const task = currentTask();
-  const streamId = String(task?.streamId ?? "");
-  if (!streamId) return;
-  streamRulesDrafts.set(streamId, { value: dialogStreamRules.value });
-  renderStreamRulesPreview();
-});
-
-dialogStreamRulesSave?.addEventListener("click", () => {
-  const task = currentTask();
-  const streamId = String(task?.streamId ?? "");
-  if (!streamId || !updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) {
-    dialogStreamRules?.reportValidity();
-    return;
-  }
-  const rules = dialogStreamRules.value;
-  task.streamRules = rules;
-  task.streamDeveloperRules = rules;
-  streamRulesDrafts.delete(streamId);
-  renderStreamRulesPreview();
-  emit("stream:rules-save", { streamId, rules });
 });
 
 document.addEventListener("change", (event) => {
@@ -14162,7 +14419,8 @@ const AgentHub = {
    *  lastActivity, unread, running, selected }. */
   setTasks(tasks, railTraceContext = null) {
     activityRailTraceContext = railTraceContext;
-    const nextTasks = Array.isArray(tasks) ? tasks.slice() : [];
+    canonicalStreamMoveTasks = Array.isArray(tasks) ? tasks.slice() : [];
+    const nextTasks = projectCatalogNames(projectStreamMoves(canonicalStreamMoveTasks));
     const previousTasks = state.tasks;
     const selected = nextTasks.find((task) => task.selected);
     const nextSelectedId = selected?.id
@@ -14239,9 +14497,43 @@ const AgentHub = {
       transientAnswerArrivalTaskIds = new Set();
     }
   },
+  projectCatalogName(kind, { id, name, displayName }) {
+    const records = projectedCatalogNames[kind];
+    const record = { name, displayName: displayName || name };
+    const pending = records.get(id) ?? [];
+    pending.push(record);
+    records.set(id, pending);
+    const render = () => {
+      state.tasks = projectCatalogNames(projectStreamMoves(canonicalStreamMoveTasks));
+      if (kind === "workspace") state.workspaces = projectWorkspaceNames();
+      if (kind === "workspace" || taskFilter.value.trim()) renderTasks();
+      else renderActivityRail();
+      renderStreamTabs();
+      renderStreamChatHeader(currentTask());
+      renderStreamChatDeck();
+    };
+    render();
+    const release = (redraw = true) => {
+      const index = pending.indexOf(record);
+      if (index < 0) return;
+      const visible = index === pending.length - 1;
+      pending.splice(index, 1);
+      if (!pending.length) records.delete(id);
+      if (visible && redraw) render();
+    };
+    release.update = (catalogName) => {
+      const confirmedDisplayName = catalogName.displayName || catalogName.name;
+      if (record.name === catalogName.name && record.displayName === confirmedDisplayName) return;
+      record.name = catalogName.name;
+      record.displayName = confirmedDisplayName;
+      if (pending.at(-1) === record) render();
+    };
+    return release;
+  },
   setWorkspaces(workspaces, columnOrder = [], catalog = null) {
     const foldersChanged = folderCatalogController.setCatalog(catalog);
-    const nextWorkspaces = Array.isArray(workspaces) ? workspaces.slice() : [];
+    canonicalWorkspaceModels = Array.isArray(workspaces) ? workspaces.slice() : [];
+    const nextWorkspaces = projectWorkspaceNames();
     const nextColumnOrder = Array.isArray(columnOrder) ? columnOrder.slice() : [];
     if (!foldersChanged && sameData(state.workspaces, nextWorkspaces)
       && sameData(state.workspaceColumnOrder, nextColumnOrder)) return;

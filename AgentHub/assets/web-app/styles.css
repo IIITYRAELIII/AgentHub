@@ -4202,9 +4202,20 @@ html[data-view="dashboard"] .task-board-view {
   opacity: 0.78;
 }
 
-.board-task-card.is-dragover {
-  border-color: var(--accent);
-  transform: translateY(2px);
+.task-drop-indicator:popover-open {
+  background: none;
+  border: 0;
+  height: 28px;
+  inset: auto;
+  margin: 0;
+  overflow: visible;
+  padding: 0;
+  position: fixed;
+  transform: translateY(-50%);
+}
+
+.board-task-card > .task-drop-indicator:popover-open {
+  height: max(28px, calc(2 * max(var(--drop-radius-before), var(--drop-radius-after)) + 10px));
 }
 
 .board-task-card.is-pointer-dragging {
@@ -5584,7 +5595,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 .workspace-card-modal header,
-.workspace-card-modal footer {
+.workspace-card-modal footer,
+.settings-card-footer {
   align-items: center;
   display: flex;
   gap: 0.75rem;
@@ -5596,24 +5608,28 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   border-bottom: 1px solid var(--line);
 }
 
-.workspace-card-modal footer {
+.workspace-card-modal footer,
+.settings-card-footer {
   border-top: 1px solid var(--line);
   gap: 0.5rem;
   justify-content: flex-end;
 }
 
 /* «Отмена» остаётся тише «Сохранить», но обе кнопки одного размера. */
-.workspace-card-modal footer button {
+.workspace-card-modal footer button,
+.settings-card-footer button {
   min-height: 2.15rem;
 }
 
-.workspace-card-modal footer .board-task-quiet {
+.workspace-card-modal footer .board-task-quiet,
+.settings-card-footer .board-task-quiet {
   border-radius: var(--radius-md);
   font-size: 0.76rem;
   padding: 0.48rem 0.72rem;
 }
 
-.workspace-card-modal footer .board-task-quiet:hover {
+.workspace-card-modal footer .board-task-quiet:hover,
+.settings-card-footer .board-task-quiet:hover {
   color: var(--text);
 }
 
@@ -7934,6 +7950,123 @@ html[data-surface="mobile"]
   top: 0;
   width: clamp(17rem, 28vw, 22rem);
   z-index: 20;
+}
+
+.settings-close-confirm {
+  background: var(--surface-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  padding: 0;
+}
+
+.settings-close-confirm h2 {
+  font-size: 1rem;
+  margin: 0;
+  padding: 1rem;
+}
+
+.settings-card-footer {
+  flex: 0 0 auto;
+}
+
+.settings-card-error {
+  color: var(--danger);
+  margin: 0.5rem 1rem;
+}
+
+:root[data-view="chat"] :is(.stream-tabs-track .stream-tab, .task-workspace-item, .stream-overflow-item)[data-stream-drop-marker] {
+  /* Only the marker needs to cross the edge of the destination. */
+  overflow: clip !important;
+  overflow-clip-margin: border-box 18px;
+  position: relative;
+  z-index: 4;
+}
+
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator) {
+  color: var(--accent);
+  color: light-dark(var(--accent), color-mix(in oklab, var(--accent) 84%, white));
+  --stream-drop-stroke: 2px;
+  --stream-drop-joint: calc(50% - var(--stream-drop-stroke) / 2);
+  /* The offset follows curved frames while a zero-radius frame stays square. */
+  --drop-radius-before: calc(var(--drop-corner-before, 0px)
+    + clamp(0px, var(--drop-corner-before, 0px) * 100, var(--drop-frame-space, 0px)));
+  --drop-radius-after: calc(var(--drop-corner-after, 0px)
+    + clamp(0px, var(--drop-corner-after, 0px) * 100, var(--drop-frame-space, 0px)));
+  filter: drop-shadow(0 0 3px color-mix(in srgb, currentColor 64%, transparent));
+  pointer-events: none;
+  z-index: 4;
+}
+
+[data-stream-drop-marker] > .stream-drop-indicator {
+  position: absolute;
+}
+
+.stream-tab-group[data-stream-drop-marker="between"] {
+  z-index: 4;
+}
+
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::before,
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::after {
+  border: var(--stream-drop-stroke) solid currentColor;
+  box-sizing: border-box;
+  content: "";
+  position: absolute;
+}
+
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator {
+  inset-block: 0;
+  width: 28px;
+}
+
+[data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; transform: translateX(-50%); }
+[data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
+[data-stream-drop-marker="between"] > .stream-drop-indicator {
+  left: var(--stream-drop-offset);
+  transform: translateX(calc(-50% + var(--stream-drop-phase, 0px)));
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] [data-stream-drop-marker="between"] > .stream-drop-indicator {
+  --stream-drop-frame-gap: 0.5px;
+  --drop-frame-space: calc(var(--stream-drop-stroke) + var(--stream-drop-frame-gap));
+  /* Paint the borders on integral bounds, then place the half-pixel clearance. */
+  inset-block: calc(var(--stream-drop-block-start) - var(--stream-drop-stroke) - 2 * var(--stream-drop-frame-gap))
+    calc(var(--stream-drop-block-end) - var(--stream-drop-stroke));
+  translate: 0 var(--stream-drop-frame-gap);
+}
+
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::before {
+  border-left: 0;
+  border-radius: 0 var(--drop-radius-before) var(--drop-radius-before) 0;
+  inset: 0 var(--stream-drop-joint) 0 0;
+}
+
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::after {
+  border-right: 0;
+  border-radius: var(--drop-radius-after) 0 0 var(--drop-radius-after);
+  inset: 0 0 0 var(--stream-drop-joint);
+}
+
+:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
+  height: 28px;
+  inset-inline: 0;
+  margin-inline: auto;
+  width: min(6rem, 80%);
+}
+
+[data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
+[data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
+
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::before {
+  border-top: 0;
+  border-radius: 0 0 var(--drop-radius-before) var(--drop-radius-before);
+  inset: 0 0 var(--stream-drop-joint);
+}
+
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::after {
+  border-bottom: 0;
+  border-radius: var(--drop-radius-after) var(--drop-radius-after) 0 0;
+  inset: var(--stream-drop-joint) 0 0;
 }
 
 .dialog-settings-body {

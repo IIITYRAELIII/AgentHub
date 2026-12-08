@@ -1530,3 +1530,11 @@ physical-ID/net accounting remain mandatory. No new archive of disposable bodies
 is required; no background discovery, ordinary Task completion bypass, generic
 user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
 applicability keeps a group; other positive groups remain independent.
+
+Workspace and Stream rename and Stream move accept an opt-in catalog receipt.
+It confirms the catalog write and its required effects before returning,
+without waiting for a full desktop snapshot or a separate host-state flush.
+Older clients retain the full response. The current client correlates the
+control request, durable acknowledgement, snapshot readback and paint using
+the same interaction ID. Rename and Stream drop record the projected paint
+separately from the confirmed readback. A refused write clears its projection.

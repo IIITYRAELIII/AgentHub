@@ -321,6 +321,44 @@ test("правка в форме сохраняется по своей обла
   }
 });
 
+
+test("Workspace and Stream save title-first templates independently of the card", async () => {
+  const { context, page } = await openPage({ width: 1280, height: 900 });
+  try {
+    await seed(page, { global: [], workspaces: {}, streams: {} });
+    for (const scope of ["workspace", "stream"]) {
+      const openCard = async () => {
+        if (scope === "stream") await page.locator("[data-dialog-settings-toggle]").click();
+        else {
+          await page.locator('[data-workspace-heading="workspace-1"]').first().click({ button: "right" });
+          await page.locator('[data-workspace-menu-action="edit"]').click();
+        }
+      };
+      const count = await writeCount(page);
+      await openCard();
+      await openForm(page, scope);
+      await page.locator(`${EDITOR} [data-quick-message-add]`).click();
+      await page.locator(`${EDITOR} [data-quick-message-title]`).fill(`Title ${scope}`);
+      await page.locator(`${EDITOR} [data-quick-message-text]`).focus();
+      assert.equal(await writeCount(page), count, "blurring the title must not save an incomplete record");
+      await page.locator(`${EDITOR} [data-quick-message-text]`).fill(`Prompt ${scope}`);
+      await page.locator("[data-prompt-templates-done]").click();
+      const saved = await savedQuickMessages(page);
+      const key = scope === "workspace" ? "workspace-1" : "stream-1";
+      const field = scope === "workspace" ? "workspaces" : "streams";
+      assert.deepEqual(saved[field][key], [{ title: `Title ${scope}`, text: `Prompt ${scope}` }]);
+      const cancel = page.locator(scope === "workspace" ? "[data-workspace-card-cancel]" : "[data-stream-card-cancel]");
+      await cancel.click();
+      await openCard();
+      await openForm(page, scope);
+      assert.equal(await page.locator(`${EDITOR} [data-quick-message-title]`).inputValue(), `Title ${scope}`);
+      assert.equal(await page.locator(`${EDITOR} [data-quick-message-text]`).inputValue(), `Prompt ${scope}`);
+      await page.locator("[data-prompt-templates-done]").click();
+      await cancel.click();
+    }
+  } finally { await context.close(); }
+});
+
 test("непочатая область следует входящему обновлению снимка", async () => {
   const { context, page } = await openPage({ width: 1280, height: 900 });
   try {

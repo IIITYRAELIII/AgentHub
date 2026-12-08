@@ -1926,8 +1926,7 @@ html[data-theme="gothic"][data-surface="mobile"] .stream-tab[aria-pressed="true"
     min-width: 1.25rem !important;
   }
 
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tab-group,
-  html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tab-divider {
+  html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-tab-group {
     height: 100% !important;
   }
 
