@@ -269,9 +269,9 @@ export class RestartRequestService {
     return operation;
   }
 
-  async fromDesktop() {
+  async fromDesktop({ manualCutover = true } = {}) {
     const target = normalizedTarget(this.desktopTarget());
-    const origin = { restartSource: "desktop" };
+    const origin = { restartSource: "desktop", manualCutover };
     const blockingCount = this.blockingWorkCount(origin);
     const notification = { ...this.#notification({
       messageId: null,
