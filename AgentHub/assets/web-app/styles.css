@@ -4202,9 +4202,20 @@ html[data-view="dashboard"] .task-board-view {
   opacity: 0.78;
 }
 
-.board-task-card.is-dragover {
-  border-color: var(--accent);
-  transform: translateY(2px);
+.task-drop-indicator:popover-open {
+  background: none;
+  border: 0;
+  height: 28px;
+  inset: auto;
+  margin: 0;
+  overflow: visible;
+  padding: 0;
+  position: fixed;
+  transform: translateY(-50%);
+}
+
+.board-task-card > .task-drop-indicator:popover-open {
+  height: max(28px, calc(2 * max(var(--drop-radius-before), var(--drop-radius-after)) + 10px));
 }
 
 .board-task-card.is-pointer-dragging {
@@ -7972,23 +7983,31 @@ html[data-surface="mobile"]
   z-index: 4;
 }
 
-[data-stream-drop-marker] > .stream-drop-indicator {
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator) {
   color: var(--accent);
   color: light-dark(var(--accent), color-mix(in oklab, var(--accent) 84%, white));
   --stream-drop-stroke: 2px;
   --stream-drop-joint: calc(50% - var(--stream-drop-stroke) / 2);
+  /* The offset follows curved frames while a zero-radius frame stays square. */
+  --drop-radius-before: calc(var(--drop-corner-before, 0px)
+    + clamp(0px, var(--drop-corner-before, 0px) * 100, var(--drop-frame-space, 0px)));
+  --drop-radius-after: calc(var(--drop-corner-after, 0px)
+    + clamp(0px, var(--drop-corner-after, 0px) * 100, var(--drop-frame-space, 0px)));
   filter: drop-shadow(0 0 3px color-mix(in srgb, currentColor 64%, transparent));
   pointer-events: none;
-  position: absolute;
   z-index: 4;
+}
+
+[data-stream-drop-marker] > .stream-drop-indicator {
+  position: absolute;
 }
 
 .stream-tab-group[data-stream-drop-marker="between"] {
   z-index: 4;
 }
 
-[data-stream-drop-marker] > .stream-drop-indicator::before,
-[data-stream-drop-marker] > .stream-drop-indicator::after {
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::before,
+:is([data-stream-drop-marker] > .stream-drop-indicator, .task-drop-indicator)::after {
   border: var(--stream-drop-stroke) solid currentColor;
   box-sizing: border-box;
   content: "";
@@ -8009,8 +8028,7 @@ html[data-surface="mobile"]
 
 .stream-tabs[data-stream-card-gap-mode="on"] [data-stream-drop-marker="between"] > .stream-drop-indicator {
   --stream-drop-frame-gap: 0.5px;
-  --stream-drop-radius: calc(var(--shell-stream-tab-radius, var(--dialog-tab-radius, 3px))
-    + var(--stream-drop-stroke) + var(--stream-drop-frame-gap));
+  --drop-frame-space: calc(var(--stream-drop-stroke) + var(--stream-drop-frame-gap));
   /* Paint the borders on integral bounds, then place the half-pixel clearance. */
   inset-block: calc(var(--stream-drop-block-start) - var(--stream-drop-stroke) - 2 * var(--stream-drop-frame-gap))
     calc(var(--stream-drop-block-end) - var(--stream-drop-stroke));
@@ -8019,13 +8037,13 @@ html[data-surface="mobile"]
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::before {
   border-left: 0;
-  border-radius: 0 var(--stream-drop-radius, 10px) var(--stream-drop-radius, 10px) 0;
+  border-radius: 0 var(--drop-radius-before) var(--drop-radius-before) 0;
   inset: 0 var(--stream-drop-joint) 0 0;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::after {
   border-right: 0;
-  border-radius: var(--stream-drop-radius, 10px) 0 0 var(--stream-drop-radius, 10px);
+  border-radius: var(--drop-radius-after) 0 0 var(--drop-radius-after);
   inset: 0 0 0 var(--stream-drop-joint);
 }
 
@@ -8039,15 +8057,15 @@ html[data-surface="mobile"]
 [data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
 [data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
 
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::before {
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::before {
   border-top: 0;
-  border-radius: 0 0 10px 10px;
+  border-radius: 0 0 var(--drop-radius-before) var(--drop-radius-before);
   inset: 0 0 var(--stream-drop-joint);
 }
 
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
+:is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::after {
   border-bottom: 0;
-  border-radius: 10px 10px 0 0;
+  border-radius: var(--drop-radius-after) var(--drop-radius-after) 0 0;
   inset: var(--stream-drop-joint) 0 0;
 }
 

@@ -779,6 +779,42 @@
     }
   }
 
+  const TASK_CARD = "[data-board-task-id]";
+  const MOVABLE_TASK_CARD = TASK_CARD + '[data-board-task-movable="true"]';
+
+  function adjacentTaskCard(sibling, direction) {
+    while (sibling && !sibling.matches(TASK_CARD)) sibling = sibling[direction];
+    return sibling;
+  }
+
+  function taskListInsertion(list, hit, clientY) {
+    const card = hit.closest(TASK_CARD);
+    let before;
+    if (card?.parentElement === list) {
+      const bounds = card.getBoundingClientRect();
+      before = clientY > bounds.top + bounds.height / 2
+        ? adjacentTaskCard(card.nextElementSibling, "nextElementSibling") : card;
+    } else {
+      before = Array.from(list.children).find((child) => child.matches(TASK_CARD)
+        && child.getBoundingClientRect().top > clientY);
+    }
+    const previous = adjacentTaskCard(before ? before.previousElementSibling : list.lastElementChild, "previousElementSibling");
+    const anchor = before ?? previous;
+    if (!anchor) return { dropNode: list, markerOffset: "50%", beforeId: null };
+    const bounds = anchor.getBoundingClientRect();
+    const previousBottom = previous?.getBoundingClientRect().bottom ?? bounds.top;
+    const position = before ? (previousBottom + bounds.top) / 2 : bounds.bottom;
+    return {
+      dropNode: anchor,
+      markerOffset: (position - bounds.top - anchor.clientTop) + "px",
+      frameSpace: before && previous ? Math.max(2.5, (bounds.top - previousBottom) / 2 + 1) : 2.5,
+      frameAbove: previous ?? anchor,
+      frameBelow: before ?? anchor,
+      beforeId: before?.dataset.boardTaskId ?? null,
+      afterId: before ? null : previous.dataset.boardTaskId,
+    };
+  }
+
   function createTaskBoardPointerDrag({
     root,
     pointTargetAt = (x, y) => root?.ownerDocument?.elementFromPoint?.(x, y),
@@ -787,11 +823,18 @@
     windowTarget = window,
     threshold = 7,
     canDrop = () => true,
+    readNativeTask,
   } = {}) {
     let pointer = null;
     let nativeDragTaskId = null;
+    let nativeSource = null;
     let suppressClick = false;
     let suppressClickTimer = null;
+    let markedNode = null;
+    let markedOffset = null;
+    let markedFrameSpace = 0;
+    let markedScrollArea = null;
+    let indicator = null;
 
     function insideRoot(node) {
       return Boolean(node) && (typeof root?.contains !== "function" || root.contains(node));
@@ -803,18 +846,59 @@
     }
 
     function movableCard(node) {
-      return closest(node, '[data-board-task-id][data-board-task-movable="true"]');
+      return closest(node, MOVABLE_TASK_CARD);
     }
 
     function taskIdOf(card) {
       return String(card?.dataset?.boardTaskId ?? "").trim();
     }
 
-    function clearDropTarget(current) {
-      current?.dropNode?.classList?.remove("is-dragover");
-      if (current) {
-        current.dropNode = null;
-        current.drop = null;
+    function positionDropIndicator() {
+      const frame = markedNode.getBoundingClientRect();
+      const center = markedOffset === "50%" ? frame.top + frame.height / 2
+        : frame.top + markedNode.clientTop + Number.parseFloat(markedOffset);
+      const scrollArea = markedScrollArea?.getBoundingClientRect();
+      indicator.style.visibility = scrollArea && (center < scrollArea.top || center > scrollArea.bottom)
+        ? "hidden" : "";
+      indicator.style.top = center + "px";
+      indicator.style.left = (frame.left - markedFrameSpace) + "px";
+      indicator.style.width = (frame.width + 2 * markedFrameSpace) + "px";
+    }
+
+    function showDrop(next) {
+      const dropNode = next?.dropNode ?? null;
+      const offset = next?.markerOffset ?? null;
+      const frameSpace = next?.frameSpace ?? (dropNode?.matches?.(TASK_CARD) ? 2.5 : -1);
+      if (markedNode === dropNode && markedOffset === offset && markedFrameSpace === frameSpace) return;
+      markedNode?.classList?.remove("is-dragover");
+      if (indicator) {
+        windowTarget.removeEventListener("scroll", positionDropIndicator, true);
+        indicator.remove();
+      }
+      markedNode = dropNode;
+      markedOffset = offset;
+      markedFrameSpace = frameSpace;
+      if (!dropNode) return;
+      if (offset === null) {
+        dropNode.classList?.add("is-dragover");
+      } else {
+        indicator ??= node("span", { class: "task-drop-indicator", "aria-hidden": "true", popover: "manual" });
+        const frame = windowTarget.getComputedStyle(dropNode);
+        const above = next.frameAbove && next.frameAbove !== dropNode ? windowTarget.getComputedStyle(next.frameAbove) : frame;
+        const below = next.frameBelow && next.frameBelow !== dropNode ? windowTarget.getComputedStyle(next.frameBelow) : frame;
+        for (const [property, value] of [
+          ["--drop-corner-before", above.borderBottomLeftRadius],
+          ["--drop-corner-after", below.borderTopLeftRadius],
+        ]) {
+          indicator.style.setProperty(property, numericCssValue(value) + "px");
+        }
+        indicator.style.setProperty("--drop-frame-space", Math.max(0, frameSpace) + "px");
+        markedScrollArea = dropNode.closest(".workspace-task-list, .task-board-column-list");
+        positionDropIndicator();
+        dropNode.append(indicator);
+        // Keep the full stroke visible at the edges of a scrolling task list.
+        indicator.showPopover();
+        windowTarget.addEventListener("scroll", positionDropIndicator, true);
       }
     }
 
@@ -831,7 +915,7 @@
       const current = pointer;
       pointer = null;
       if (!current) return;
-      clearDropTarget(current);
+      showDrop(null);
       current.source?.classList?.remove("is-pointer-dragging");
       if (current.captured) {
         try {
@@ -843,33 +927,62 @@
       if (suppress && current.active) armClickSuppression();
     }
 
-    function resolveDropTarget(event) {
-      const hit = pointTargetAt(Number(event.clientX) || 0, Number(event.clientY) || 0);
+    function resolveDropTarget(hit, taskId, source, clientY, native = false) {
       const column = closest(hit, "[data-board-destination]");
       if (!column) return null;
       const destination = String(column.dataset?.boardDestination ?? "").trim();
-      if (!destination || !canDrop({ taskId: pointer?.taskId, target: column, destination })) return null;
+      if (!destination || !canDrop({ taskId, target: column, destination, native })) return null;
       const card = movableCard(hit);
       const beforeId = taskIdOf(card);
-      if (beforeId && beforeId === pointer?.taskId) return null;
+      if (beforeId && beforeId === taskId) return null;
       return mapDropTarget({
         destination,
         beforeId: beforeId || null,
         dropNode: beforeId ? card : column,
-      }, { source: pointer?.source, column, card, clientY: event.clientY });
+      }, { source, column, card, clientY, taskId, hit });
     }
 
     function updateDropTarget(event) {
-      const next = resolveDropTarget(event);
-      if (pointer?.dropNode === next?.dropNode) {
-        if (pointer) pointer.drop = next;
-        return;
+      const hit = pointTargetAt(event.clientX, event.clientY);
+      pointer.drop = resolveDropTarget(hit, pointer.taskId, pointer.source, event.clientY);
+      showDrop(pointer.drop);
+    }
+
+    function commitDrop(drop, taskId) {
+      const { destination, beforeId, afterId } = drop;
+      onMove?.(afterId ? { taskId, destination, beforeId, afterId } : { taskId, destination, beforeId });
+    }
+
+    function nativeDropTarget(event) {
+      const taskId = readNativeTask(event);
+      if (!taskId) return null;
+      const source = taskId === nativeDragTaskId ? nativeSource : null;
+      const drop = resolveDropTarget(event.target, taskId, source, event.clientY, true);
+      return drop ? { drop, taskId } : null;
+    }
+
+    function nativeOver(event) {
+      const target = nativeDropTarget(event);
+      showDrop(target?.drop);
+      if (target) {
+        event.preventDefault();
+        event.stopPropagation();
       }
-      clearDropTarget(pointer);
-      if (!pointer || !next) return;
-      pointer.drop = next;
-      pointer.dropNode = next.dropNode;
-      pointer.dropNode?.classList?.add("is-dragover");
+    }
+
+    function nativeLeave(event) {
+      const destination = closest(markedNode, "[data-board-destination]");
+      const hit = event.relatedTarget ?? pointTargetAt(event.clientX, event.clientY);
+      if (!destination?.contains(hit)) showDrop(null);
+    }
+
+    function nativeDrop(event) {
+      const target = nativeDropTarget(event);
+      showDrop(null);
+      if (!target) return;
+      event.preventDefault();
+      event.stopPropagation();
+      commitDrop(target.drop, target.taskId);
     }
 
     function start(event) {
@@ -892,7 +1005,6 @@
         active: false,
         captured: false,
         drop: null,
-        dropNode: null,
       };
     }
 
@@ -928,15 +1040,8 @@
         event.preventDefault?.();
         updateDropTarget(event);
       }
-      const moveDetail = current.active && current.drop
-        ? {
-          taskId: current.taskId,
-          destination: current.drop.destination,
-          beforeId: current.drop.beforeId,
-        }
-        : null;
       cleanup({ suppress: current.active });
-      if (moveDetail) onMove?.(moveDetail);
+      if (current.active && current.drop) commitDrop(current.drop, current.taskId);
     }
 
     function cancel(event) {
@@ -946,20 +1051,26 @@
 
     function blur() {
       nativeDragTaskId = null;
+      nativeSource = null;
       cleanup({ suppress: Boolean(pointer?.active) });
+      showDrop(null);
     }
 
     function nativeDragStart(event) {
-      const card = closest(event.target, "[data-board-task-id]");
+      const card = closest(event.target, TASK_CARD);
       const taskId = taskIdOf(card);
       if (!taskId) return;
       nativeDragTaskId = taskId;
+      nativeSource = card;
       cleanup({ suppress: Boolean(pointer?.active) });
     }
 
     function nativeDragEnd(event) {
-      const taskId = taskIdOf(closest(event.target, "[data-board-task-id]"));
-      if (!taskId || taskId === nativeDragTaskId) nativeDragTaskId = null;
+      const taskId = taskIdOf(closest(event.target, TASK_CARD));
+      if (!taskId || taskId === nativeDragTaskId) {
+        nativeDragTaskId = null;
+        nativeSource = null;
+      }
     }
 
     function blockAccidentalClick(event) {
@@ -981,23 +1092,25 @@
       ["dragend", nativeDragEnd, true],
       ["click", blockAccidentalClick, true],
     ];
+    if (readNativeTask) listeners.push(["dragenter", nativeOver, false], ["dragover", nativeOver, false],
+      ["dragleave", nativeLeave, false], ["drop", nativeDrop, false]);
     for (const [type, listener, capture] of listeners) root?.addEventListener?.(type, listener, capture);
     windowTarget?.addEventListener?.("blur", blur);
+    if (readNativeTask) windowTarget?.addEventListener?.("dragend", blur, true);
 
     return Object.freeze({
       cancelForRerender(changedTasks = null) {
         if (changedTasks && !changedTasks.has(nativeDragTaskId)
-          && !changedTasks.has(pointer?.taskId) && !changedTasks.has(pointer?.drop?.beforeId)) return;
-        nativeDragTaskId = null;
-        cleanup({ suppress: Boolean(pointer?.active) });
+          && !changedTasks.has(pointer?.taskId) && !changedTasks.has(taskIdOf(markedNode))) return;
+        blur();
       },
       destroy() {
-        nativeDragTaskId = null;
-        cleanup();
+        blur();
         for (const [type, listener, capture] of listeners) {
           root?.removeEventListener?.(type, listener, capture);
         }
         windowTarget?.removeEventListener?.("blur", blur);
+        if (readNativeTask) windowTarget?.removeEventListener?.("dragend", blur, true);
         if (suppressClickTimer != null) windowTarget.clearTimeout?.(suppressClickTimer);
         suppressClick = false;
         suppressClickTimer = null;
@@ -1542,7 +1655,7 @@
     });
   }
 
-  async function moveTask(task, destination, beforeId = null, { append = false } = {}) {
+  async function moveTask(task, destination, beforeId = null, { append = false, afterId = null } = {}) {
     if (boardMovePromptOpen || pendingBoardMoves.has(task.id) || state.savingStatusTaskId != null) return;
     let status = null;
     if (destination.startsWith("status:")) {
@@ -1552,8 +1665,8 @@
         const group = destination.slice("status:lane:".length, destination.lastIndexOf(":"));
         destination = decodeURIComponent(group);
       } else {
-        const beforeTask = state.tasks.find((item) => item.id === beforeId);
-        destination = beforeTask ? destinationValue(beforeTask)
+        const anchor = state.tasks.find((item) => item.id === (beforeId ?? afterId));
+        destination = anchor ? destinationValue(anchor)
           : task.bucket !== "backlog" ? destinationValue(task)
             : state.boardScope === "notes" || state.boardScope.startsWith("workspace:") ? state.boardScope : null;
       }
@@ -1595,47 +1708,57 @@
 
   const pointerTaskDrag = createTaskBoardPointerDrag({
     root: board,
-    canDrop: ({ taskId, target }) => !scopeStrip?.contains(target) || Boolean(scopeTaskDropTarget(target, taskId)),
-    onMove: ({ taskId, destination, beforeId }) => {
+    readNativeTask: taskMoveTransferId,
+    canDrop: ({ taskId, target, native }) => !scopeStrip?.contains(target)
+      || (!native && Boolean(scopeTaskDropTarget(target, taskId))),
+    mapDropTarget: (drop, { column, card, clientY, taskId, hit }) => {
+      const list = column.querySelector(".task-board-column-list");
+      if (!list) return column === card ? { ...drop, markerOffset: -card.clientTop + "px" } : drop;
+      const slot = taskListInsertion(list, hit, list.contains(hit) ? clientY : Infinity);
+      if (slot.dropNode === list && list.clientHeight === 0) slot.dropNode = column;
+      return slot.beforeId === taskId || slot.afterId === taskId ? null : { ...drop, ...slot };
+    },
+    onMove: ({ taskId, destination, beforeId, afterId }) => {
       const task = state.tasks.find((item) => item.id === taskId);
-      if (task && task.status !== "done") moveTask(task, destination, beforeId);
+      if (task && task.status !== "done") {
+        // A drop after the last visible card stays adjacent to it even when filters hide its successor.
+        const nextId = beforeId ?? taskAfter(afterId, taskId);
+        moveTask(task, destination, nextId, { append: Boolean(afterId), afterId });
+      }
     },
   });
 
-  let panelDragSource = null;
-
-  function panelDropTarget(source, card, clientY) {
-    const list = card?.parentElement;
-    if (!source?.isConnected || !list || source === card || source.parentElement !== list
-      || (list !== streamPanelList && list !== workspacePanelList)) return null;
-    const destination = list.dataset.boardDestination;
-    if (!destination) return null;
-    const targetId = card.dataset.boardTaskId;
-    let beforeId = targetId;
-    const bounds = clientY != null ? card.getBoundingClientRect() : null;
-    if (bounds && clientY > bounds.top + bounds.height / 2) {
-      // Resolve "after" in the full Workspace order so hidden tasks retain
-      // their relative positions too.
-      const workspaceTasks = workspaceTasksForPanel(state.tasks, state.selectedWorkspaceId);
-      const target = workspaceTasks.findIndex((task) => task.id === targetId);
-      if (target < 0) return null;
-      const next = workspaceTasks[target + 1];
-      if (next?.id === source.dataset.boardTaskId) return null;
-      beforeId = next?.id ?? null;
-    }
-    return { destination, beforeId, dropNode: card };
+  function taskMoveTransferId(event) {
+    if (hasColumnDrag(event.dataTransfer) || !TaskReferences.hasTransfer(event.dataTransfer)) return null;
+    const taskId = TaskReferences.fromTransfer(event.dataTransfer)?.taskId;
+    return state.tasks.some((task) => task.id === taskId && task.status !== "done" && !boardTaskPending(taskId))
+      ? taskId : null;
   }
 
-  function movePanelTask({ taskId, destination, beforeId }) {
+  function taskAfter(anchorId, taskId) {
+    if (!anchorId) return null;
+    const anchor = state.tasks.find((task) => task.id === anchorId);
+    if (!anchor) return null;
+    const sameLocation = state.tasks.filter((task) => task.id !== taskId
+      && task.status !== "done" && destinationValue(task) === destinationValue(anchor));
+    return sameLocation[sameLocation.indexOf(anchor) + 1]?.id ?? null;
+  }
+
+  function movePanelTask({ taskId, destination, beforeId, afterId }) {
     const task = state.tasks.find((item) => item.id === taskId);
     if (task && task.status !== "done" && destination === destinationValue(task)) {
-      moveTask(task, destination, beforeId, { append: true });
+      moveTask(task, destination, beforeId ?? taskAfter(afterId, taskId), { append: true });
     }
   }
 
   const pointerPanelTaskDrag = createTaskBoardPointerDrag({
     root: workspacePanel,
-    mapDropTarget: (_drop, { source, card, clientY }) => panelDropTarget(source, card, clientY),
+    readNativeTask: taskMoveTransferId,
+    mapDropTarget: (drop, { source, column, hit, clientY, taskId }) => {
+      if (source?.parentElement !== column || (column !== streamPanelList && column !== workspacePanelList)) return null;
+      const slot = taskListInsertion(column, hit, clientY);
+      return slot.beforeId === taskId || slot.afterId === taskId ? null : { ...drop, ...slot };
+    },
     onMove: movePanelTask,
   });
 
@@ -2432,7 +2555,7 @@
     event.dataTransfer.setDragImage(canvas, 18, 18);
   }
 
-  function taskCard(task, { compact = false, linked = false, movable = !compact, boardRow = false, panel = false } = {}) {
+  function taskCard(task, { compact = false, linked = false, movable = !compact, boardRow = false, panel = false, listRow = false } = {}) {
     const completed = task.status === "done";
     const pending = boardTaskPending(task.id);
     const movableCard = (movable || panel) && !completed && !pending;
@@ -2445,6 +2568,7 @@
       "aria-label": `Открыть задачу ${task.title || task.text}`,
       "data-board-task-id": task.id,
       "data-board-task-movable": movableCard ? "true" : null,
+      "data-board-destination": listRow && movableCard ? destinationValue(task) : null,
       "aria-busy": pending ? "true" : null,
       onclick: (event) => {
         event?.stopPropagation?.();
@@ -2459,14 +2583,12 @@
         openTaskCard(task, { modal: boardRow && event.shiftKey, sourceEvent: event });
       },
       ondragstart: attachable ? (event) => {
-        if (panel) panelDragSource = card;
         window.AgentHubCommandTrace.measure("ui-interaction", "task-drag-start", () => {
           TaskReferences.beginDrag(event.dataTransfer, task);
           setTaskDragImage(event, card);
         });
       } : null,
       ondragend: attachable ? () => {
-        if (panelDragSource === card) panelDragSource = null;
         TaskReferences.endDrag();
       } : null,
     });
@@ -2474,41 +2596,6 @@
       class: "board-task-meta", "data-board-task-pending": "", role: "status",
       text: "Сохраняется…",
     }));
-    if (movableCard) {
-      card.addEventListener("dragover", (event) => {
-        if (hasColumnDrag(event.dataTransfer)) return;
-        if (!TaskReferences.hasTransfer(event.dataTransfer)) return;
-        if (panel && !panelDropTarget(panelDragSource, card)) {
-          card.classList.remove("is-dragover");
-          return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        card.classList.add("is-dragover");
-      });
-      card.addEventListener("dragleave", () => card.classList.remove("is-dragover"));
-      card.addEventListener("drop", (event) => {
-        if (draggedColumnId(event.dataTransfer)) return;
-        const draggedId = TaskReferences.fromTransfer(event.dataTransfer)?.taskId;
-        if (!draggedId || draggedId === task.id) return;
-        card.classList.remove("is-dragover");
-        if (panel) {
-          if (panelDragSource?.dataset.boardTaskId !== draggedId) return;
-          const target = panelDropTarget(panelDragSource, card, event.clientY);
-          if (!target) return;
-          event.preventDefault();
-          event.stopPropagation();
-          movePanelTask({ ...target, taskId: draggedId });
-          return;
-        }
-        const draggedTask = state.tasks.find((item) => item.id === draggedId);
-        if (!draggedTask) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const columnDestination = card.closest("[data-board-destination]")?.dataset.boardDestination;
-        moveTask(draggedTask, columnDestination || destinationValue(task), task.id);
-      });
-    }
     const [numberSummary, executorSummary, statusSummary] = taskSummaryItems(
       task,
       state.workspaces,
@@ -2612,27 +2699,19 @@
       "data-board-column-id": id,
     });
     column.addEventListener("dragover", (event) => {
-      if (!acceptsTaskDrops) return;
-      if (hasColumnDrag(event.dataTransfer) && !movable) return;
+      if (!acceptsTaskDrops || !movable || !hasColumnDrag(event.dataTransfer)) return;
       event.preventDefault();
       column.classList.add("is-dragover");
     });
     column.addEventListener("dragleave", () => column.classList.remove("is-dragover"));
     column.addEventListener("drop", (event) => {
-      if (!acceptsTaskDrops) return;
-      event.preventDefault();
       column.classList.remove("is-dragover");
+      if (!acceptsTaskDrops || !movable) return;
       const movedColumnId = draggedColumnId(event.dataTransfer);
-      if (movedColumnId) {
-        if (!movable) return;
-        if (movedColumnId !== id) {
-          emit("move-column", { columnId: movedColumnId, beforeColumnId: id });
-        }
-        return;
+      if (movedColumnId && movedColumnId !== id) {
+        event.preventDefault();
+        emit("move-column", { columnId: movedColumnId, beforeColumnId: id });
       }
-      const taskId = TaskReferences.fromTransfer(event.dataTransfer)?.taskId;
-      const task = state.tasks.find((item) => item.id === taskId);
-      if (task && task.status !== "done") moveTask(task, id);
     });
     const controls = node("div", { class: "task-board-column-controls" }, [
       ...(workspace && !state.completedOnly ? [node("button", {
@@ -2680,7 +2759,7 @@
     if (!tasks.length && state.creatingWorkspaceId !== workspace?.id) {
       list.append(node("p", { class: "task-board-empty", text: emptyText }));
     } else {
-      for (const task of tasks) list.append(taskCard(task, { boardRow: true }));
+      for (const task of tasks) list.append(taskCard(task, { boardRow: true, listRow: id === "task-list" }));
     }
     column.append(list);
     if (laneCell) {
@@ -2887,6 +2966,7 @@
     if (event.key !== "Escape") return;
     clearScopeTaskDrop();
     pointerTaskDrag.cancelForRerender();
+    pointerPanelTaskDrag.cancelForRerender();
   });
 
   function scopeButton(scope, { folder = false } = {}) {
@@ -3045,7 +3125,7 @@
       trace.measure("ui-render", "task-board-card-update", () => {
         clearScopeTaskDrop();
         pointerTaskDrag.cancelForRerender(boardProjection.cards);
-        updateProjectedCards(boardColumnRegions.columns, boardProjection.cards, { boardRow: true });
+        updateProjectedCards(boardColumnRegions.columns, boardProjection.cards, { boardRow: true, listRow: state.boardView === "list" });
       }, commandId);
     }
     boardProjection.rebuild = false;
