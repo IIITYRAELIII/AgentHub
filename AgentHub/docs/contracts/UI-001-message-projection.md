@@ -1414,10 +1414,14 @@ inter-Stream turns and the other selects all ready finals. Both use the existing
 account-scoped read cursor and exact-revision receipt. Opening the current queue leaves it intact. A newer revision retains its own marker.
 
 Stream cards show running, compaction, unread final and outstanding question
-independently. The static and dynamic modes share their geometry. A verified
-inter-Stream root stays dotted only while every accepted user input in that turn
-has inter-Stream origin. Legacy finals without this evidence use the ordinary
-stroke. See ADR-HUB-420.
+independently. The static and dynamic modes share their geometry. Explicitly
+selecting Dynamic animates the running frame of Stream and Workspace cards even
+when the system requests reduced motion. Static leaves the frame still, and the
+default follows the system preference until the user makes a choice. Maintenance,
+answer arrival and background motion keep their own reduced-motion policies.
+A verified inter-Stream root stays dotted only while every accepted user input
+in that turn has inter-Stream origin. Legacy finals without this evidence use
+the ordinary stroke. See ADR-HUB-420 and ADR-HUB-698.
 
 An unread direct final takes priority over later inter-Stream-only finals in the
 same Thread. One retained final identity and the account cursor determine the

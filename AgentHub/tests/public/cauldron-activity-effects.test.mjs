@@ -396,6 +396,85 @@ test("The head leads a fading trail and the lower ready line fades at both ends"
   } finally { await browser.close(); }
 });
 
+test("Running frames follow the saved effect in both system motion modes", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+    await open(page);
+    await page.locator('[data-panel-open="settings"]').click();
+    const prefs = page.locator("[data-stream-preferences]");
+    const dynamic = prefs.getByRole("button", { name: "Динамичный" });
+    const stationary = prefs.getByRole("button", { name: "Статичный" });
+    const cards = [TAB, ".task-workspace-item[data-running]"];
+    const sample = (card, compositor) => card.evaluate((node, compositor) => {
+      const track = node.querySelector(".stream-run-track");
+      const sprite = node.querySelector(".stream-run-sprite");
+      const svgShown = getComputedStyle(track).display !== "none";
+      const compositorShown = sprite && getComputedStyle(sprite.parentElement).display !== "none";
+      if (svgShown === compositor || Boolean(compositorShown) !== compositor) {
+        throw new Error("Unexpected running frame layer");
+      }
+      const position = () => compositor
+        ? getComputedStyle(sprite, "::before").transform
+        : getComputedStyle(track).strokeDashoffset;
+      const before = position();
+      return new Promise(resolve => {
+        const start = performance.now();
+        function nextFrame(now) {
+          if (now - start < 100) requestAnimationFrame(nextFrame);
+          else resolve([before, position()]);
+        }
+        requestAnimationFrame(nextFrame);
+      });
+    }, compositor);
+    // With no saved choice, the default still follows reduced motion.
+    for (const selector of cards) {
+      const [before, after] = await sample(page.locator(selector).first(), false);
+      assert.equal(before, after, `${selector}: implicit default under reduce`);
+    }
+    // The default looks selected, but the first click must still be saved.
+    await dynamic.click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-stream-status-effect")), "dynamic");
+
+    for (const theme of ["cauldron", "nexus"]) {
+      await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+      for (const preference of ["reduce", "no-preference", "reduce"]) {
+        await page.emulateMedia({ reducedMotion: preference });
+        await frames(page);
+        assert.equal(await dynamic.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator('.stream-tab[data-stream-tab-id="stream-1"] .stream-run-track').isVisible(), false);
+        for (const selector of cards) {
+          const [before, after] = await sample(page.locator(selector).first(), theme === "nexus");
+          assert.notEqual(before, after, `${theme}/${preference}/${selector}: dynamic`);
+        }
+      }
+      await stationary.click();
+      for (const preference of ["reduce", "no-preference"]) {
+        await page.emulateMedia({ reducedMotion: preference });
+        for (const selector of cards) {
+          const [before, after] = await sample(page.locator(selector).first(), false);
+          assert.equal(before, after, `${theme}/${preference}/${selector}: static`);
+        }
+      }
+      assert.equal(await stationary.getAttribute("aria-pressed"), "true");
+      await dynamic.click();
+    }
+    const note = prefs.getByText("Эффект показан без анимации", { exact: false });
+    assert.equal(await note.count(), 0);
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.reload();
+    await page.waitForFunction(() => typeof window.AgentHub === "object");
+    await publish(page);
+    await page.locator("[data-theme-select]").selectOption("nexus", { force: true });
+    await frames(page);
+    for (const selector of cards) {
+      const [before, after] = await sample(page.locator(selector).first(), true);
+      assert.notEqual(before, after, `${selector}: saved dynamic after reload`);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus: the running highlight follows the full frame without resetting on snapshots", async () => {
   const browser = await launch();
   try {
@@ -440,9 +519,10 @@ test("Nexus: the running highlight follows the full frame without resetting on s
     assert.ok(await rail.locator(".stream-run-compositor").isVisible());
     await page.emulateMedia({ reducedMotion: "reduce" });
     await frames(page);
-    assert.equal(await rail.locator(".stream-run-compositor").isVisible(), false);
-    assert.ok(await rail.locator(".stream-run-track").isVisible());
-    assert.equal(await rail.evaluate(node => node.getAnimations({ subtree: true }).length), 0);
+    assert.ok(await rail.locator(".stream-run-compositor").isVisible());
+    assert.equal(await rail.locator(".stream-run-track").isVisible(), false);
+    assert.ok(await rail.evaluate(node =>
+      node.getAnimations({ subtree: true })[0]?.currentTime >= 6500));
   } finally { await browser.close(); }
 });
 
@@ -471,7 +551,7 @@ test("Inter-stream dots stay separated through a full lap under the server style
         const track = node.querySelector(".stream-run-track");
         const [animation] = track.getAnimations();
         const dot = track.querySelector(".stream-run-dot");
-        return [404, 418, 440].map(time => {
+        return [404, 418, 480].map(time => {
           animation.currentTime = time;
           return [track, dot].map(part => parseFloat(getComputedStyle(part).strokeDashoffset));
         });

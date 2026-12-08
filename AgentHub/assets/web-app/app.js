@@ -976,27 +976,6 @@ function applyActivityRailVisibility(value, { persist = false } = {}) {
   if (persist) activityRailPreference.persist(localStorage, selected);
 }
 
-function savedStreamStatusEffect() {
-  try {
-    const value = localStorage.getItem("agent-hub-stream-status-effect");
-    return window.AgentHubStreamTabs.normalizeStatusEffect(value);
-  } catch {
-    return "dynamic";
-  }
-}
-
-function applyStreamStatusEffect(value, { persist = false } = {}) {
-  const effect = window.AgentHubStreamTabs.normalizeStatusEffect(value);
-  root.dataset.streamStatusEffect = effect;
-  if (persist) {
-    try {
-      localStorage.setItem("agent-hub-stream-status-effect", effect);
-    } catch {
-      // Настройка останется активной до закрытия WebView.
-    }
-  }
-}
-
 function savedActivityStreamDetailedCards() {
   try {
     return localStorage.getItem(ACTIVITY_STREAM_DETAILED_CARDS_KEY) === "true";
@@ -1164,7 +1143,7 @@ const composerShortcuts = window.AgentHubComposerShortcuts.createSettings({
   document, storage: () => globalThis.localStorage, overlays: modalOverlays,
 });
 root.dataset.streamStatusStyle = "edge";
-applyStreamStatusEffect(savedStreamStatusEffect());
+window.AgentHubStreamTabs.restoreStatusEffect(root, window);
 applyActivityStreamDetailedCards(savedActivityStreamDetailedCards());
 applyStreamOrderMode("activity");
 applyActivityRecentPeriod(DEFAULT_ACTIVITY_RECENT_MINUTES);
@@ -15077,7 +15056,7 @@ document.addEventListener("agenthub:stream-view-settings-change", (event) => {
   const key = String(event.detail?.key ?? "");
   const value = event.detail?.value;
   if (key === "streamStatusEffect") {
-    applyStreamStatusEffect(value, { persist: true });
+    window.AgentHubStreamTabs.saveStatusEffect(root, window, value);
 
   } else if (key === "activityStreamDetailedCards") {
     applyActivityStreamDetailedCards(value, { persist: true });

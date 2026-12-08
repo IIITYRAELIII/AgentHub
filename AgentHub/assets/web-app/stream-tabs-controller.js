@@ -20,6 +20,23 @@
   function normalizeStatusEffect(value) {
     return ["static", "off", "calm"].includes(value) ? "static" : "dynamic";
   }
+
+  function applyStatusEffect(root, value) {
+    root.dataset.streamStatusEffect = normalizeStatusEffect(value);
+    root.toggleAttribute("data-stream-status-dynamic-selected", value === "dynamic");
+  }
+
+  function restoreStatusEffect(root, window) {
+    let saved;
+    try { saved = window.localStorage.getItem(STREAM_STATUS_EFFECT_KEY); } catch {}
+    applyStatusEffect(root, saved);
+  }
+
+  function saveStatusEffect(root, window, value) {
+    const mode = normalizeStatusEffect(value);
+    applyStatusEffect(root, mode);
+    try { window.localStorage.setItem(STREAM_STATUS_EFFECT_KEY, mode); } catch {}
+  }
   const STREAM_CARD_SETTINGS_CHANGE_EVENT = "agenthub:stream-card-settings-change";
   const STREAM_VIEW_SETTINGS_CHANGE_EVENT = "agenthub:stream-view-settings-change";
   const QUICK_MESSAGE_MAX_SCOPES = 200;
@@ -1320,10 +1337,8 @@
       wrapper.querySelectorAll("[data-stream-effect-mode]").forEach((button) => {
         button.addEventListener("click", () => {
           const mode = button.dataset.streamEffectMode;
-          if (mode !== normalizeStatusEffect(this.root.dataset.streamStatusEffect)) {
-            this.applyViewSetting("streamStatusEffect", mode);
-            this.update(wrapper);
-          }
+          this.applyViewSetting("streamStatusEffect", mode);
+          this.update(wrapper);
         });
       });
       const range = wrapper.querySelector("[data-stream-card-width]");
@@ -1392,10 +1407,7 @@
           this.window.localStorage.setItem(ACTIVITY_STREAM_DETAILED_CARDS_KEY, String(detailed));
         } catch {}
       } else if (key === "streamStatusEffect") {
-        this.root.dataset.streamStatusEffect = normalizeStatusEffect(value);
-        try {
-          this.window.localStorage.setItem(STREAM_STATUS_EFFECT_KEY, this.root.dataset.streamStatusEffect);
-        } catch {}
+        saveStatusEffect(this.root, this.window, value);
       }
       this.emitViewSetting(key, value);
     }
@@ -1623,6 +1635,8 @@
     streamRotationTransitions,
     streamIsPinned,
     normalizeStatusEffect,
+    restoreStatusEffect,
+    saveStatusEffect,
     streamStatusPresentation,
     streamStatusState,
     streamsAreDraggable,
