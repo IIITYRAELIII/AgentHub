@@ -6245,6 +6245,37 @@ agentHub.on("workspace:create-from-stream", ({ streamId, name }) => runAction(as
 const pendingCatalogReadbacks = new Map();
 let catalogWriteQueue = Promise.resolve();
 
+function catalogStreamOrder(workspace) {
+  return [...(workspace.streams ?? [])].sort((a, b) => a.ordinal - b.ordinal).map(stream => stream.id);
+}
+
+function expectedCatalogMove(snapshot, previous, { streamId, workspaceId, beforeStreamId }) {
+  if (previous && !previous.moveOrders) return null;
+  const orders = new Map(previous?.moveOrders);
+  const workspaces = snapshot?.workspaces ?? [];
+  const destination = workspaces.find(workspace => workspace.id === workspaceId);
+  const orderFor = workspace => orders.get(workspace.id) ?? catalogStreamOrder(workspace);
+  const source = workspaces.find(workspace => orderFor(workspace).includes(streamId));
+  if (!source || !destination) return null;
+
+  const targetOrder = orderFor(destination).filter(id => id !== streamId);
+  const index = beforeStreamId == null ? targetOrder.length : targetOrder.indexOf(beforeStreamId);
+  if (index < 0) return null;
+  targetOrder.splice(index, 0, streamId);
+  if (source !== destination) orders.set(source.id, orderFor(source).filter(id => id !== streamId));
+  orders.set(destination.id, targetOrder);
+  return orders;
+}
+
+function catalogMatchesMoveOrders(snapshot, orders) {
+  return orders && [...orders].every(([id, expected]) => {
+    const workspace = snapshot?.workspaces?.find(workspace => workspace.id === id);
+    if (!workspace) return false;
+    const actual = catalogStreamOrder(workspace);
+    return actual.length === expected.length && actual.every((id, index) => id === expected[index]);
+  });
+}
+
 function catalogContainsChange(snapshot, action, params, catalogName) {
   const workspaces = snapshot?.workspaces ?? [];
   if (action === "rename-workspace") {
@@ -6256,31 +6287,40 @@ function catalogContainsChange(snapshot, action, params, catalogName) {
       stream.id === params.streamId && stream.name === (catalogName?.name ?? params.name)));
   }
   const workspace = workspaces.find(item => item.id === params.workspaceId);
-  const streams = [...(workspace?.streams ?? [])].sort((a, b) => a.ordinal - b.ordinal);
-  const position = streams.findIndex(stream => stream.id === params.streamId);
-  return position >= 0 && (streams[position + 1]?.id ?? null) === (params.beforeStreamId ?? null);
+  if (!workspace) return false;
+  const streams = catalogStreamOrder(workspace);
+  const position = streams.indexOf(params.streamId);
+  return position >= 0 && (streams[position + 1] ?? null) === (params.beforeStreamId ?? null);
 }
 
-function settleCatalogReadbacks(snapshot, render) {
+function settleCatalogReadbacks(snapshot, notModified = false) {
+  if (!pendingCatalogReadbacks.size) return;
   const serverKey = snapshotServerKey(serverIdentity(snapshot));
+  const entries = [...pendingCatalogReadbacks].filter(([, entry]) => !entry.owner || entry.owner === serverKey);
+  const legacyMoves = entries.filter(([, entry]) => entry.action === "move-stream" && !entry.revision);
+  // A later move can move an earlier insertion anchor. Only a snapshot
+  // matching the resulting order proves the whole acknowledged prefix.
+  const confirmedMovePrefix = legacyMoves.findLastIndex(([, entry]) =>
+    (!notModified || appliedSnapshotGeneration > entry.moveSnapshotGeneration)
+    && (catalogMatchesMoveOrders(snapshot, entry.moveOrders)
+      || (legacyMoves.length === 1 && catalogContainsChange(snapshot, entry.action, entry.params))));
+  const confirmedMoves = new Set(legacyMoves.slice(0, confirmedMovePrefix + 1).map(([traceId]) => traceId));
   const covered = new Set();
   const completed = [];
-  // The write queue admits receipts in order. A newer confirmed effect covers
-  // earlier writes of the same kind to the same entity, even on legacy servers.
-  for (const [traceId, { action, params, catalogName, revision, owner, finish }] of
-    [...pendingCatalogReadbacks].reverse()) {
-    if (owner && owner !== serverKey) continue;
+  // A confirmed rename also covers older names of the same entity.
+  for (const [traceId, { action, params, catalogName, revision, finish }] of entries.reverse()) {
     const key = `${action}:${params.streamId || params.workspaceId}`;
     const confirmed = revision
       ? catalogRevisionCovers(snapshot?.catalogRevision, revision)
-      : covered.has(key) || catalogContainsChange(snapshot, action, params, catalogName);
+      : action === "move-stream" ? confirmedMoves.has(traceId)
+        : covered.has(key) || catalogContainsChange(snapshot, action, params, catalogName);
     if (!confirmed) continue;
     covered.add(key);
     pendingCatalogReadbacks.delete(traceId);
     completed.push(finish);
   }
   // Release older projections first, so an unchanged snapshot cannot reveal one.
-  for (const finish of completed.reverse()) finish(render);
+  for (const finish of completed.reverse()) finish(notModified);
 }
 
 async function commitCatalogChange(action, params, finishMove, started = commandTrace.now()) {
@@ -6292,7 +6332,16 @@ async function commitCatalogChange(action, params, finishMove, started = command
   if (kind) commandTrace.afterPaint("ui-render", "catalog-name-optimistic-paint", started, clientTraceId);
   const owner = snapshotServerKey(observedServerIdentity);
   const queuedAt = commandTrace.now();
+  let moveSnapshot;
+  let moveSnapshotGeneration;
+  let previousMove;
   const write = catalogWriteQueue.then(() => {
+    if (action === "move-stream") {
+      moveSnapshot = lastSnapshot;
+      moveSnapshotGeneration = appliedSnapshotGeneration;
+      previousMove = [...pendingCatalogReadbacks.values()].findLast(entry =>
+        entry.action === action && entry.owner === owner && !entry.revision);
+    }
     commandTrace.record("ui-control", "catalog-write-client-wait", commandTrace.now() - queuedAt, clientTraceId);
     return control(action, { ...params, clientTraceId, catalogReceipt: true });
   });
@@ -6311,6 +6360,9 @@ async function commitCatalogChange(action, params, finishMove, started = command
   if (response?.catalogName) releaseName?.update(response.catalogName);
   pendingCatalogReadbacks.set(clientTraceId, {
     action, params, owner, revision: response?.catalogRevision, catalogName: response?.catalogName,
+    moveSnapshotGeneration,
+    moveOrders: action === "move-stream" && !response?.catalogRevision
+      ? expectedCatalogMove(moveSnapshot, previousMove, params) : null,
     finish: (render) => {
       releaseName?.(render);
       finishMove?.(false, render);

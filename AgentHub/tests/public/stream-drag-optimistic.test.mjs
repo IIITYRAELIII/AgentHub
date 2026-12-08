@@ -320,3 +320,59 @@ test("Legacy catalog readback discards earlier acknowledged names together", asy
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
 });
+
+test("Legacy catalog readback settles dependent moves without dropping a pending move", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1660, height: 900 } });
+    page.setDefaultTimeout(8_000);
+    const original = snapshot();
+    for (const [suffix, ordinal] of [["c", 3], ["d", 4]]) {
+      const id = `stream-${suffix}`;
+      original.tasks.push({ ...task(id), streamOrdinal: ordinal, selected: false });
+      original.workspaces[0].streams.push({
+        id, name: `Stream ${suffix.toUpperCase()}`, ordinal, threads: [{ id: `thread-${suffix}` }],
+      });
+    }
+    original.settings.streamOrderMode = "manual";
+    const diagnostics = await openFixture(page, { fixtureSnapshot: original });
+    const { read, askRead, write } = await installHeldCatalogTransport(page);
+    const tab = suffix => `[data-stream-tabs] [data-stream-tab-id="stream-${suffix}"]`;
+    const assertOrder = async (...suffixes) => {
+      assert.deepEqual(await tabOrder(page), suffixes.map(suffix => `stream-${suffix}`));
+    };
+    const ack = { catalogCommitted: true };
+
+    await assertOrder("a", "b", "c", "d");
+    await drag(page, tab("d"), tab("b"), 0.25);
+    await write(0, ack);
+    await page.waitForFunction(() => window.__catalogReads.length === 1);
+    await drag(page, tab("b"), tab("c"), 0.75);
+    await write(1, ack);
+    await read({ notModified: true, version: original.version });
+    await assertOrder("a", "d", "c", "b");
+    await read({ ...original, version: "late-before-both-moves" });
+    await assertOrder("a", "d", "c", "b");
+
+    await drag(page, tab("a"), tab("c"), 0.75);
+    await assertOrder("d", "c", "a", "b");
+    const settled = structuredClone(original);
+    settled.version = "legacy-dependent-moves";
+    const streams = new Map(settled.workspaces[0].streams.map(stream => [stream.id, stream]));
+    settled.workspaces[0].streams = ["a", "d", "c", "b"].map((suffix, index) => {
+      const id = `stream-${suffix}`;
+      settled.tasks.find(item => item.streamId === id).streamOrdinal = index + 1;
+      return { ...streams.get(id), ordinal: index + 1 };
+    });
+    await askRead();
+    await read(settled);
+    await assertOrder("d", "c", "a", "b");
+    await write(2, {}, "Move refused");
+    await page.waitForFunction(() => document.body.textContent.includes("Move refused"));
+    await assertOrder("a", "d", "c", "b");
+    await askRead();
+    await read({ notModified: true, version: settled.version });
+    await assertOrder("a", "d", "c", "b");
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
