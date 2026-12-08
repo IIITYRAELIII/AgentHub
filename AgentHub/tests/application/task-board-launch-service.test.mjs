@@ -139,9 +139,9 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
       if (type === "task.select") return {};
       const target = {
         streamId: payload.streamId,
-        provider: "codex",
+        provider: payload.provider ?? "codex",
         threadId: "thread-1",
-        projectRoot: "D:/work",
+        projectRoot: payload.workingDirectory ?? "D:/work",
       };
       threads.set(payload.streamId, target);
       if (shouldInterrupt) {
@@ -335,6 +335,43 @@ test("TaskBoardLaunchService falls back from an empty Stream root to the Workspa
   assert.deepEqual(calls.find(([kind]) => kind === "git-worktree"), [
     "git-worktree", "board-1", "D:/workspace",
   ]);
+});
+
+test("Task Worktree Start preserves OpenCode and pins send to the returned Thread", async () => {
+  const { launch, calls, streams, threads } = fixture({ gitWorktree: true });
+  streams.set("stream-1", { id: "stream-1", workspaceId: "workspace-1", settings: { provider: "opencode" } });
+  threads.set("stream-1", {
+    streamId: "stream-1", provider: "opencode", threadId: "ses_old", projectRoot: "D:/historical",
+  });
+  const result = await launch.start({
+    id: "board-1", workspaceId: "workspace-1", streamId: "stream-1", launchRequestId: "worktree-continue",
+  });
+  const [, send, context] = calls.find(([kind]) => kind === "send");
+  assert.equal(send.provider, "opencode");
+  assert.equal(send.projectRoot, "D:/task-worktree");
+  assert.equal(send.followUpMode, "queue");
+  assert.equal(send.threadId, result.target.threadId);
+  assert.notEqual(send.threadId, "ses_old");
+  assert.deepEqual(context.taskBoardLaunchTarget, result.target);
+});
+
+test("OpenCode reassignment waits for the former executor and launches once from the Task worktree", async () => {
+  const activeRuns = [{ streamId: "stream-old" }];
+  const { launch, task, calls, streams, threads } = fixture({ gitWorktree: true, started: true, activeRuns });
+  launch.taskGitWorkspaces.managedRepositoryRoot = async () => null;
+  streams.set("stream-new", { id: "stream-new", workspaceId: "workspace-1", settings: { provider: "opencode" } });
+  threads.set("stream-new", { streamId: "stream-new", provider: "opencode", threadId: "ses_old", projectRoot: "D:/outside" });
+  const request = { id: task.id, workspaceId: "workspace-1", streamId: "stream-new" };
+  const assigned = await launch.start({ ...request, reassign: true, message: "Recorded handoff text", launchRequestId: "assign" });
+  assert.equal(assigned.assignment.messageStatus, "requires-worktree-start");
+  assert.equal(calls.some(([kind]) => kind === "send"), false);
+  Object.assign(task, { assignedStartPending: true, startHandoffStreamId: "stream-old" });
+  await assert.rejects(launch.start({ ...request, launchRequestId: "too-early" }), /Прежний Stream/u);
+  activeRuns.length = 0;
+  const started = await launch.start({ ...request, launchRequestId: "continue", message: "Recorded handoff text" });
+  assert.equal(started.target.provider, "opencode");
+  assert.equal(started.target.projectRoot, "D:/task-worktree");
+  assert.deepEqual(calls.filter(([kind]) => kind === "send").map(([, send]) => send.text), ["Recorded handoff text"]);
 });
 
 test("TaskBoardLaunchService does not blindly replay an attempt after provider effects were admitted", async () => {

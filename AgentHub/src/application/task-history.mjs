@@ -1139,6 +1139,19 @@ export function mergeActiveTaskHistory(history, activeTurn = {}) {
   }
   const projection = codexAssistantResponseProjection(activeTurn.answer, activeTurn.responseAnnotationReferences);
   const answer = projection.text.trim();
+  if (activeTurn.provider === "opencode" && Array.isArray(activeTurn.activityGroups)) {
+    const traceItems = new Set(activeTurn.activityGroups
+      .filter(group => group.phase === "commentary" || group.phase === "partial_answer")
+      .map(group => group.sourceItemId).filter(Boolean));
+    if (traceItems.size && Array.isArray(current.messages)) {
+      // The exact native item can move from the live answer to the trace after
+      // a tool, a follow-up step or an interrupt supplies its phase.
+      current.messages = current.messages.filter(message => message.role !== "agent"
+        || message.kind === "subagent" || !traceItems.has(message.itemId)
+        || (answer && message.itemId === activeTurn.responseItemId));
+      current.answer = answer;
+    }
+  }
   if (answer) {
     current.answer = answer;
     const messages = Array.isArray(current.messages) ? current.messages : [];

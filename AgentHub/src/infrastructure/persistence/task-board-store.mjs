@@ -2889,7 +2889,7 @@ export class TaskBoardStore {
   claim(id, {
     workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
-    expectedRevision = null,
+    expectedRevision = null, openCodeWorktreeStart = false,
   } = {}) {
     const taskId = String(id ?? "").trim();
     const identity = [provider, threadId, turnId, operationId].map((value) => String(value ?? "").trim());
@@ -2994,11 +2994,15 @@ export class TaskBoardStore {
       database.prepare(`
         UPDATE hub_board_tasks SET bucket = 'workspace', status = 'started', workflow_status = CASE WHEN workflow_status IN ('testing', 'awaiting_implementation', 'blocked') THEN workflow_status ELSE 'in_progress' END,
           workspace_id = ?, stream_id = ?, placement_source = 'manual',
-          start_handoff_stream_id = CASE WHEN start_request_id IS NULL THEN NULL ELSE start_handoff_stream_id END,
+          start_handoff_stream_id = CASE
+            WHEN start_request_id IS NOT NULL THEN start_handoff_stream_id
+            WHEN ? THEN COALESCE(start_handoff_stream_id, ?)
+            ELSE NULL END,
           started_at_ms = COALESCE(started_at_ms, ?), completed_at_ms = NULL, updated_at_ms = ?,
           row_revision = row_revision + ?
         WHERE id = ?
-      `).run(String(workspaceId), String(streamId), timestamp, timestamp, advanceRevision ? 1 : 0, taskId);
+      `).run(String(workspaceId), String(streamId), provider === "opencode" && openCodeWorktreeStart ? 1 : 0,
+        String(streamId), timestamp, timestamp, advanceRevision ? 1 : 0, taskId);
       const result = this.#taskWithRelease(
         database,
         database.prepare("SELECT * FROM hub_board_tasks WHERE id = ?").get(taskId),

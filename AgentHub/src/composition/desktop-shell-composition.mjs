@@ -689,6 +689,7 @@ export function createDesktopShellComposition({
       taskBoard,
       taskVoiceTranscriber,
       taskLifecycle,
+      taskGitWorkspaces,
       hubMcpService,
       streamMaintenance,
       attachmentDirectory,

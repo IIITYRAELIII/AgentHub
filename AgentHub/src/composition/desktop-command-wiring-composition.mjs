@@ -157,6 +157,13 @@ export function createDesktopCommandWiring({
       threadsForStream: services.threadsForStream,
       currentThread: services.currentThread,
       streamSettings: (streamId) => destinationStreamSettings(services.workspaceCatalog, streamId),
+      streamDetails: (streamId) => {
+        const stream = services.workspaceCatalog.stream(streamId);
+        const workspace = stream && services.workspaceCatalog.workspace(stream.workspaceId);
+        if (!workspace || workspace.archivedAtMs != null || stream.archivedAtMs != null) return null;
+        return { workspaceName: workspace?.name, streamName: stream?.displayName || stream?.name,
+          streamOrdinal: stream?.ordinal };
+      },
       samePath: services.samePath,
       chatId: state.chatId,
       warn: services.warn,

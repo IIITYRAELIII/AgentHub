@@ -113,6 +113,9 @@ export class TaskBoardLaunchService {
       ...params,
       ...(gitWorkspace ? { workingDirectory: gitWorkspace.projectRoot } : {}),
     };
+    if (requestedStreamId && this.#openCodeRebindBusy(requestedStreamId, gitWorkspace)) {
+      throw new TaskLifecycleBeginRejectedError("Поток назначения ещё выполняет ход или имеет очередь задач");
+    }
     return this.#resumeDurableLaunch({
       task, workspace, requestedStreamId, requestedStreamName, launchRequestId,
       params: launchParams, gitWorkspace, context, reassign,
@@ -161,6 +164,14 @@ export class TaskBoardLaunchService {
       if (!stillAssigned() || !message.trim()) return reply;
       const target = this.workspaceCatalog.activeThread(streamId);
       if (!target) return { ...reply, assignment: { ...reply.assignment, messageStatus: "requires-thread" } };
+      if (target.provider === "opencode" && taskProjectRoot({ workspace, stream: this.workspaceCatalog.stream(streamId) })
+          && this.taskGitWorkspaces?.managedRepositoryRoot
+          && !await this.taskGitWorkspaces.managedRepositoryRoot(target.projectRoot, {
+            taskId: task.id, taskNumber: task.taskNumber,
+          })) {
+        return { ...reply, target, assignment: { ...reply.assignment, messageStatus: "requires-worktree-start" } };
+      }
+      if (!stillAssigned()) return reply;
       const delivery = await this.#send(assigned.task, target, params, requestId, context, "context");
       return { ...reply, target, delivery };
     } catch (error) {
@@ -237,7 +248,15 @@ export class TaskBoardLaunchService {
     }
     if (stream.workspaceId !== workspace.id) throw new Error("Stream не найден в выбранном Workspace");
     assertLaunchOwner();
-    const target = await this.#selectTarget(admitted, workspace, stream, params, context);
+    const clientTraceId = String(params.clientUserMessageId ?? context.commandId ?? "").trim()
+      || `board-task:${task.id}:${launchRequestId}`;
+    if (this.#openCodeRebindBusy(stream.id, gitWorkspace)) {
+      await this.#mutation(() => this.taskBoard.cancelPreparedStart({
+        id: admitted.id, requestId: launchRequestId, attemptId, expectedRevision: admitted.revision,
+      }), launchRequestId);
+      throw new TaskLifecycleBeginRejectedError("Поток назначения ещё выполняет ход или имеет очередь задач");
+    }
+    const target = await this.#selectTarget(admitted, workspace, stream, params, { ...context, clientTraceId }, gitWorkspace);
     assertLaunchOwner();
     if (admitted.assignedStartPending
         && (this.#inFlightStarts.has(task.id) || this.#executorBusy(admitted.startHandoffStreamId))) {
@@ -249,7 +268,7 @@ export class TaskBoardLaunchService {
     this.#inFlightStarts.add(task.id);
     let delivery;
     try {
-      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start");
+      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start", gitWorkspace);
     } finally {
       this.#inFlightStarts.delete(task.id);
     }
@@ -270,34 +289,52 @@ export class TaskBoardLaunchService {
     };
   }
 
-  async #selectTarget(task, workspace, stream, params, context) {
+  async #selectTarget(task, workspace, stream, params, context, gitWorkspace) {
     let target = this.workspaceCatalog.activeThread(stream.id);
-    if (target && (!params.workingDirectory || samePath(target.projectRoot, params.workingDirectory))) {
+    const provider = params.provider || target?.provider || stream.settings?.provider;
+    const taskBoardOpenCode = provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
+    const selectionContext = taskBoardOpenCode ? { ...context, taskBoardOpenCode } : context;
+    if (target && (!taskBoardOpenCode || target.provider === provider)
+        && (!params.workingDirectory || samePath(target.projectRoot, params.workingDirectory))) {
       target = {
         streamId: stream.id,
         provider: target.provider,
         threadId: target.threadId,
         projectRoot: target.projectRoot,
       };
-      await this.dispatchCommand("task.select", { taskTitle: workspace.name }, context, { target });
+      await this.dispatchCommand("task.select", { taskTitle: workspace.name }, selectionContext, { target });
     } else {
       const created = await this.dispatchCommand("task.create", {
-        provider: params.provider,
+        provider,
         streamId: stream.id,
         taskId: task.id,
         taskNumber: task.taskNumber,
+        ...(taskBoardOpenCode ? { clientTraceId: context.clientTraceId } : {}),
         ...(params.settings ? { settings: params.settings } : {}),
         ...(params.workingDirectory ? {
           workingDirectory: params.workingDirectory,
           handoffReason: "Task Git worktree",
         } : {}),
-      }, context);
+      }, selectionContext);
       target = created.createdTask;
+    }
+    if (taskBoardOpenCode && (target?.provider !== provider
+        || !target.threadId || target.streamId !== stream.id
+        || !samePath(target.projectRoot, params.workingDirectory))) {
+      throw new Error("OpenCode не подтвердил рабочую директорию задачи");
     }
     return target;
   }
 
-  #send(task, target, params, requestId, context, intent) {
+  #openCodeRebindBusy(streamId, gitWorkspace) {
+    if (!gitWorkspace?.projectRoot) return false;
+    const current = this.workspaceCatalog.activeThread(streamId);
+    return current?.provider === "opencode" && !samePath(current.projectRoot, gitWorkspace.projectRoot)
+      && this.#executorBusy(streamId);
+  }
+
+  #send(task, target, params, requestId, context, intent, gitWorkspace = null) {
+    const managedOpenCode = target.provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
     return this.sendMessage({
       text: String(params.message ?? ""),
       displayText: `Task: ${taskDisplayTitle(task)}`,
@@ -308,7 +345,7 @@ export class TaskBoardLaunchService {
       projectRoot: target.projectRoot,
       clientUserMessageId: String(params.clientUserMessageId ?? context?.commandId ?? "").trim()
         || `board-task:${task.id}:${requestId}`,
-      followUpMode: String(params.followUpMode ?? "").trim(),
-    }, context);
+      followUpMode: managedOpenCode ? "queue" : String(params.followUpMode ?? "").trim(),
+    }, managedOpenCode ? { ...context, taskBoardLaunchTarget: target } : context);
   }
 }

@@ -55,6 +55,7 @@ export class DesktopTaskService {
     threadsForStream = () => [],
     currentThread = () => null,
     streamSettings = () => null,
+    streamDetails = () => null,
     samePath,
     chatId,
     warn = console.warn,
@@ -73,6 +74,7 @@ export class DesktopTaskService {
     this.threadsForStream = threadsForStream;
     this.currentThread = currentThread;
     this.streamSettings = streamSettings;
+    this.streamDetails = streamDetails;
     this.samePath = samePath;
     this.chatId = chatId;
     this.warn = warn;
@@ -126,16 +128,38 @@ export class DesktopTaskService {
     return entry;
   }
 
-  async resolveTarget(params, context = null) {
+  #boundOpenCodeEntry(streamId) {
+    const current = this.currentThread(streamId);
+    if (current?.provider !== "opencode" || !current.threadId || !current.projectRoot) return null;
+    const stream = this.streamDetails(streamId);
+    if (!stream) return null;
+    const binding = this.threadsForStream(streamId).find(thread => thread.provider === current.provider
+      && thread.threadId === current.threadId);
+    if (!binding || binding.detachedAtMs != null) return null;
+    return { ...stream, ...current, streamId };
+  }
+
+  async resolveTarget(params, context = null, measure = (_stage, operation) => operation()) {
     const reference = normalizedTaskReference(params);
-    let entry = reference.streamId
-      ? this.#findCurrentStream(reference.streamId)
-      : this.#find(params);
+    let entry = reference.streamId ? await measure("message-target-opencode-binding",
+      () => this.#boundOpenCodeEntry(reference.streamId)) : null;
+    const launchTarget = context?.taskBoardLaunchTarget;
+    if (launchTarget && (!entry || !entryMatchesReference(entry, launchTarget)
+      || !this.samePath(entry.projectRoot, launchTarget.projectRoot))) {
+      throw new Error("Рабочий поток задачи сменился до приёма сообщения");
+    }
     if (!entry) {
-      const refreshed = await this.refreshCatalog();
-      entry = reference.streamId
-        ? this.#findCurrentStream(reference.streamId, refreshed)
-        : this.#find(params, refreshed);
+      entry = await measure("message-target-catalog-lookup", () => reference.streamId
+        ? this.#findCurrentStream(reference.streamId)
+        : this.#find(params));
+    }
+    if (!entry) {
+      entry = await measure("message-target-catalog-refresh", async () => {
+        const refreshed = await this.refreshCatalog();
+        return reference.streamId
+          ? this.#boundOpenCodeEntry(reference.streamId) ?? this.#findCurrentStream(reference.streamId, refreshed)
+          : this.#find(params, refreshed);
+      });
     }
     if (!entry) throw new Error("Поток сообщения больше не существует в локальном каталоге");
     const binding = entry.streamId ? this.threadsForStream(entry.streamId).find((thread) => (
@@ -172,6 +196,17 @@ export class DesktopTaskService {
   async select(params, context = null) {
     const timing = context?.selectionTiming;
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
+    if (context?.taskBoardOpenCode && params.provider === "opencode") {
+      const entry = this.#boundOpenCodeEntry(params.streamId);
+      if (!entry || !entryMatchesReference(entry, params) || !this.samePath(entry.projectRoot, params.projectRoot)) {
+        throw new Error("Рабочий поток задачи сменился до выбора");
+      }
+      const activation = await measure("select-activate", () => this.activateBinding({
+        streamId: entry.streamId, provider: entry.provider, projectRoot: entry.projectRoot,
+        threadId: entry.threadId, taskTitle: taskDisplayTitle(entry),
+      }, timing));
+      return { selectionChanged: activation.changed };
+    }
     const lookup = (entries) => this.#find(params, entries);
     let entry = timing ? timing.sync("select-catalog-lookup", () => lookup()) : lookup();
     if (!entry) {

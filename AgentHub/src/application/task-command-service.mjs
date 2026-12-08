@@ -326,7 +326,8 @@ export class TaskCommandService {
     this.invalidateCatalog();
     await measure("task-create-state-save", () => this.saveState());
     return {
-      ...await measure("task-create-snapshot", () => this.snapshot({ refresh: true })),
+      ...(context.taskBoardOpenCode && provider === "opencode" ? {}
+        : await measure("task-create-snapshot", () => this.snapshot({ refresh: true }))),
       createdTask: {
         ...created,
         streamId: stream.id,
