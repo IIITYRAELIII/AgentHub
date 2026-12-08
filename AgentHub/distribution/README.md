@@ -156,6 +156,13 @@ automatic wait. Noninteractive wait requires the runtime fence. Explicit
 `--offline` remains available for an already stopped installation. Choose
 `--mode force` separately only to interrupt the selected installation.
 
+If the first-update prompt reaches EOF or cannot read the terminal, the
+original reports that confirmation input was unavailable. Open an interactive
+Windows terminal and rerun with `--mode wait` and an explicit, unused
+`--operation-id` (for example, `--operation-id wait-retry-1`). The previous
+ID still reads its original receipt with `--update-status`. Finish the
+current work, stop Hub normally, and press Enter in the retry terminal.
+
 `install_release.py` is the single-file recipient entry. It needs Windows,
 Python and Node.js with `node:sqlite` (22.5 or newer). It verifies the public
 package, starts an independent worker, retires the selected installation under
