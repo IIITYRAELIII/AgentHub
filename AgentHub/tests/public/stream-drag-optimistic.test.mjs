@@ -1,7 +1,24 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
+
+const tabOrder = (page) => page.locator("[data-stream-tabs] .stream-tab[data-stream-tab-id]").evaluateAll(
+  (tabs) => tabs.map((tab) => tab.dataset.streamTabId),
+);
+const drag = (page, first, target, edge) => page.evaluate(({ first, target, edge }) => {
+  const source = document.querySelector(first);
+  const dataTransfer = new DataTransfer();
+  source.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer }));
+  const destination = document.querySelector(target);
+  const rect = destination.getBoundingClientRect();
+  const event = (type) => new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer,
+    clientX: rect.left + rect.width * edge, clientY: rect.top + rect.height / 2 });
+  destination.dispatchEvent(event("dragover"));
+  const marker = destination.getAttribute("data-stream-drop-marker");
+  destination.dispatchEvent(event("drop"));
+  return { marker, cleared: !destination.hasAttribute("data-stream-drop-marker") };
+}, { first, target, edge });
 
 test("Stream drop paints the destination before acknowledgement and rolls back a refusal", async () => {
   const browser = await launchBrowser();
@@ -50,26 +67,10 @@ test("Stream drop paints the destination before acknowledgement and rolls back a
     const first = '[data-stream-tab-id="stream-a"]';
     const second = '[data-stream-tab-id="stream-b"]';
     const emptyWorkspace = '[data-workspace-select="empty"]';
-    const tabOrder = () => page.locator("[data-stream-tabs] .stream-tab[data-stream-tab-id]").evaluateAll(
-      (tabs) => tabs.map((tab) => tab.dataset.streamTabId),
-    );
-    const drag = (target, edge) => page.evaluate(({ first, target, edge }) => {
-      const source = document.querySelector(first);
-      const dataTransfer = new DataTransfer();
-      source.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer }));
-      const destination = document.querySelector(target);
-      const rect = destination.getBoundingClientRect();
-      const event = (type) => new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer,
-        clientX: rect.left + rect.width * edge, clientY: rect.top + rect.height / 2 });
-      destination.dispatchEvent(event("dragover"));
-      const marker = destination.getAttribute("data-stream-drop-marker");
-      destination.dispatchEvent(event("drop"));
-      return { marker, cleared: !destination.hasAttribute("data-stream-drop-marker") };
-    }, { first, target, edge });
 
-    assert.deepEqual(await tabOrder(), ["stream-a", "stream-b"]);
-    assert.deepEqual(await drag(second, 0.75), { marker: "after", cleared: true });
-    assert.deepEqual(await tabOrder(), ["stream-b", "stream-a"]);
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b"]);
+    assert.deepEqual(await drag(page, first, second, 0.75), { marker: "after", cleared: true });
+    assert.deepEqual(await tabOrder(page), ["stream-b", "stream-a"]);
     await page.waitForFunction(() => window.__heldMove);
     assert.deepEqual(await page.evaluate(() => {
       const { streamId, workspaceId, beforeStreamId } = window.__heldMove.params;
@@ -77,18 +78,101 @@ test("Stream drop paints the destination before acknowledgement and rolls back a
     }), { streamId: "stream-a", workspaceId: "workspace-1", beforeStreamId: null });
     await page.evaluate(() => window.__finishMove(false));
     await page.waitForFunction(() => document.body.textContent.includes("Move refused"));
-    assert.deepEqual(await tabOrder(), ["stream-a", "stream-b"]);
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b"]);
 
-    assert.deepEqual(await drag(emptyWorkspace, 0.5), { marker: "below", cleared: true });
+    assert.deepEqual(await drag(page, first, emptyWorkspace, 0.5), { marker: "below", cleared: true });
     assert.equal(await page.locator("[data-stream-tabs]").getAttribute("data-workspace-id"), "empty");
-    assert.deepEqual(await tabOrder(), ["stream-a"]);
+    assert.deepEqual(await tabOrder(page), ["stream-a"]);
     await page.waitForFunction(() => window.__heldMove);
     assert.equal(await page.evaluate(() => window.__heldMove.params.workspaceId), "empty");
     await page.evaluate(() => window.__finishMove(true));
     await page.waitForFunction(() => window.__agentHubFixture.snapshot.tasks[0].workspaceId === "empty");
     await page.reload();
     await page.waitForFunction(() => document.querySelector("[data-stream-tabs]")?.dataset.workspaceId === "empty");
-    assert.deepEqual(await tabOrder(), ["stream-a"]);
+    assert.deepEqual(await tabOrder(page), ["stream-a"]);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
+
+test("Pinned Stream drops preserve catalog order and write through a held snapshot", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(8_000);
+    const data = snapshot();
+    data.tasks[1].streamOrdinal = 3;
+    data.tasks.push({ ...task("stream-c"), streamOrdinal: 2, selected: false });
+    const streams = data.workspaces[0].streams;
+    streams[1].ordinal = 3;
+    streams.push({ id: "stream-c", name: "Stream C", ordinal: 2, threads: [{ id: "thread-c" }] });
+    Object.assign(data.settings, { streamOrderMode: "manual", pinnedWorkspaceStreams: {
+      "workspace-1": ["stream-a", "stream-b"],
+    } });
+    const diagnostics = await openFixture(page, { fixtureSnapshot: data });
+    await page.evaluate((settings) => {
+      window.AgentHub.setSelection(settings);
+      const fixture = window.__agentHubFixture;
+      const bridge = window.__fixtureBridge;
+      const original = bridge.postMessage.bind(bridge);
+      const writes = [], reads = [];
+      window.__catalogProbe = { writes, reads };
+      const respond = (id, result) => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id, ok: true, result },
+      }));
+      bridge.postMessage = (message) => {
+        if (message.action === "move-stream") writes.push(message);
+        else if (message.action === "snapshot" && writes.some((write) => (
+          write.params.clientTraceId === message.params.clientTraceId
+        ))) {
+          reads.push({ ...message, snapshot: structuredClone(fixture.snapshot) });
+        } else original(message);
+      };
+      window.__ackCatalogWrite = (index) => {
+        const { id, params } = writes[index];
+        const ordered = fixture.snapshot.workspaces[0].streams.slice().sort((a, b) => a.ordinal - b.ordinal);
+        const [item] = ordered.splice(ordered.findIndex((stream) => stream.id === params.streamId), 1);
+        const target = params.beforeStreamId == null ? ordered.length
+          : ordered.findIndex((stream) => stream.id === params.beforeStreamId);
+        ordered.splice(target, 0, item);
+        ordered.forEach((stream, position) => {
+          stream.ordinal = position + 1;
+          fixture.snapshot.tasks.find((candidate) => candidate.streamId === stream.id).streamOrdinal = stream.ordinal;
+        });
+        fixture.snapshot.workspaces[0].streams = ordered;
+        fixture.snapshot.version += "-moved";
+        localStorage.setItem("fixture:snapshot", JSON.stringify(fixture.snapshot));
+        respond(id, { catalogCommitted: true });
+        return ordered.map((stream) => stream.id);
+      };
+      window.__releaseCatalogRead = (index) => respond(reads[index].id, reads[index].snapshot);
+    }, { streamOrderMode: "manual", pinnedWorkspaceStreams: data.settings.pinnedWorkspaceStreams });
+    const first = '[data-stream-tab-id="stream-a"]';
+    const second = '[data-stream-tab-id="stream-b"]';
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
+    assert.equal((await drag(page, first, second, 0.75)).marker, "after");
+    assert.deepEqual(await tabOrder(page), ["stream-b", "stream-a", "stream-c"]);
+    await page.waitForFunction(() => window.__catalogProbe.writes.length === 1);
+
+    // Keep write 1 unacknowledged while drop 2 is projected.
+    assert.equal((await drag(page, first, second, 0.25)).marker, "before");
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
+    assert.equal(await page.evaluate(() => window.__catalogProbe.writes.length), 1);
+    assert.deepEqual(await page.evaluate(() => window.__ackCatalogWrite(0)), ["stream-c", "stream-b", "stream-a"]);
+    await page.waitForFunction(() => window.__catalogProbe.reads.length === 1);
+    // Keep the first snapshot pending while write 2 is sent and saved.
+    await page.waitForFunction(() => window.__catalogProbe.writes.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.__ackCatalogWrite(1)), ["stream-c", "stream-a", "stream-b"]);
+    await page.evaluate(() => window.__releaseCatalogRead(0));
+    await page.waitForFunction(() => window.__catalogProbe.reads.length === 2);
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
+    assert.deepEqual(await page.evaluate(() => {
+      const { writes, reads } = window.__catalogProbe;
+      return reads.map((read, index) => read.params.clientTraceId === writes[index].params.clientTraceId);
+    }), [true, true]);
+    await page.evaluate(() => window.__releaseCatalogRead(1));
+    await page.reload();
+    await page.waitForFunction(() => document.querySelectorAll("[data-stream-tabs] .stream-tab[data-stream-tab-id]").length === 3);
+    assert.deepEqual(await tabOrder(page), ["stream-a", "stream-b", "stream-c"]);
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
 });

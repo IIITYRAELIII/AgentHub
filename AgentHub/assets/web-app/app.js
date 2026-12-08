@@ -6194,9 +6194,8 @@ function streamDropDestination(event) {
   }
   const targetId = target.dataset.streamTabId;
   if (workspaceId !== drag.workspaceId || targetId === drag.streamId) return null;
-  const streams = orderedWorkspaceStreams(workspaceStreams(
-    state.tasks.filter((task) => workspaceKey(task) === workspaceId),
-  ), workspaceId);
+  const catalogStreams = workspaceStreams(state.tasks.filter((task) => workspaceKey(task) === workspaceId));
+  const streams = orderedWorkspaceStreams(catalogStreams, workspaceId);
   const targetIndex = streams.findIndex((stream) => stream.id === targetId);
   const sourceIndex = streams.findIndex((stream) => stream.id === drag.streamId);
   if (targetIndex < 0 || sourceIndex < 0) return null;
@@ -6209,7 +6208,11 @@ function streamDropDestination(event) {
   const after = vertical ? event.clientY > rect.top + rect.height / 2 : event.clientX > rect.left + rect.width / 2;
   const insertion = targetIndex + Number(after);
   if (insertion === sourceIndex || insertion === sourceIndex + 1) return null;
-  return { target, workspaceId, beforeStreamId: streams[insertion]?.id ?? null,
+  // Pins change the visible order, while the write inserts in catalog order.
+  const remaining = catalogStreams.filter((stream) => stream.id !== drag.streamId);
+  const catalogIndex = remaining.findIndex((stream) => stream.id === targetId);
+  const beforeStreamId = remaining[catalogIndex + Number(after)]?.id ?? null;
+  return { target, workspaceId, beforeStreamId,
     marker: vertical ? after ? "below" : "above" : after ? "after" : "before" };
 }
 

@@ -6268,8 +6268,9 @@ async function commitCatalogChange(action, params, finish) {
     release?.();
     commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
   });
-  const readback = refresh({ afterCurrent: true, catalogTraceId: clientTraceId });
-  if (finish) await readback;
+  // The write queue ends at the receipt. An in-flight snapshot owns only the
+  // projections registered before it started and queues a follow-up read.
+  void refresh();
 }
 
 agentHub.on("stream:rename", ({ streamId, name }) => runAction(
@@ -8572,7 +8573,7 @@ function retainSnapshotReadbackTraces(flight) {
 }
 
 async function refresh({
-  reportError = false, afterSend = false, afterCurrent = false, startObservationId = "", catalogTraceId = "",
+  reportError = false, afterSend = false, afterCurrent = false, startObservationId = "",
 } = {}) {
   while (afterCurrent && refreshFlight) await refreshFlight.finished;
   if (refreshFlight) {
@@ -8604,7 +8605,7 @@ async function refresh({
     pendingQueueReadbackTraces.clear();
     const catalogReadbacks = [...pendingCatalogReadbacks];
     const [firstReadbackTrace, ...linkedReadbackTraces] = flight.queueReadbackTraces;
-    const requestTraceId = firstReadbackTrace || catalogTraceId || catalogReadbacks[0]?.[0]
+    const requestTraceId = firstReadbackTrace || catalogReadbacks[0]?.[0]
       || (startObservationId ? commandTrace.newId() : "");
     if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
     for (const [traceId] of catalogReadbacks) {
