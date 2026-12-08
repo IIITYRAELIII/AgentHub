@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdir, writeFile, readFile, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { bridgeCalls, launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
@@ -25,6 +25,116 @@ const history = (suffix, revision = 1) => ({
         text: `Loaded answer ${suffix}/${index}${revision > 1 ? ` revision ${revision}` : ""}\n\n${"Retained complete text. ".repeat(30)}` }],
   })),
 });
+
+for (const surface of ["web", "vscode"]) {
+  test(`repeated active Workspace and Stream preserve the chat in ${surface}`, { timeout: 30_000 }, async t => {
+    const browser = await launchBrowser();
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const traces = [];
+    try {
+      const fixtureSnapshot = snapshot();
+      fixtureSnapshot.tasks.push({
+        ...task("stream-c"), workspaceId: "workspace-2", workspaceName: "Other workspace",
+      });
+      fixtureSnapshot.workspaces.push({
+        id: "workspace-2", name: "Other workspace", kind: "project",
+        streams: [{ id: "stream-c", name: "Stream C", ordinal: 1, threads: [{ id: "thread-c" }] }],
+      });
+      const errors = await openFixture(page, {
+        surface, fixtureSnapshot, fixtureHistory: history("a"), initialHash: "#/chat/stream/stream-a", assetOverrides,
+        beforeNavigation: () => page.route("**/api/command-trace/client-events", async route => {
+          traces.push(...route.request().postDataJSON().events);
+          await route.fulfill({ json: { ok: true } });
+        }),
+      });
+      const log = page.locator("[data-chat-log]");
+      const anchor = log.locator('[data-turn-id="turn-a-5"]').first();
+      const composer = page.locator("[data-composer-input]").first();
+      const tab = suffix => page.locator(`.stream-tabs-track [data-stream-tab-id="stream-${suffix}"]`);
+      const workspace = page.locator('[data-workspace-select="workspace-1"]').first();
+      await anchor.waitFor();
+      await composer.fill("Draft to keep");
+      await anchor.evaluate(node => {
+        const scroll = document.querySelector("[data-chat-scroll]");
+        scroll.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+        scroll.scrollTop += node.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        window.__repeatChatProbe = { node, scroll, changes: 0 };
+        new MutationObserver(records => { window.__repeatChatProbe.changes += records.length; })
+          .observe(node.parentNode, { childList: true });
+      });
+      const state = () => anchor.evaluate(node => {
+        const probe = window.__repeatChatProbe;
+        return { preserved: probe.node === node, scrollTop: probe.scroll.scrollTop, changes: probe.changes };
+      });
+      const requests = async () => ({
+        select: (await bridgeCalls(page, "select-task")).length,
+        history: (await bridgeCalls(page, "task-history")).length,
+        open: (await bridgeCalls(page, "open-task")).length,
+      });
+      const settle = async () => {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await page.waitForFunction(() => window.AgentHubCommandTrace.diagnostics().paintPending === 0);
+        for (let batch = 0; batch < 16; batch++) {
+          await page.waitForFunction(() => !window.AgentHubCommandTrace.diagnostics().flushing);
+          await page.evaluate(() => window.AgentHubCommandTrace.flush());
+          if (await page.evaluate(() => window.AgentHubCommandTrace.diagnostics().pending === 0)) break;
+        }
+      };
+      await settle();
+      const original = await state();
+      assert.ok(original.scrollTop > 0);
+      const measurements = [];
+      for (const [action, target] of [["workspace", workspace], ["stream", tab("a")]]) {
+        const before = await requests();
+        const traceIndex = traces.length;
+        await target.click();
+        await settle();
+        const after = await requests();
+        const clickTraces = traces.slice(traceIndex);
+        const events = clickTraces.filter(event => event.stage === "ui-render" && event.outcome === "succeeded");
+        const entry = {
+          action, select: after.select - before.select, history: after.history - before.history,
+          open: after.open - before.open,
+          chat: events.filter(event => event.metadata?.action === "chat").length,
+          paint: events.filter(event => ["stream-shell-paint", "history-page-paint"].includes(event.metadata?.action)).length,
+        };
+        const click = clickTraces.find(event => event.metadata?.action === action && event.metadata.trigger === "click");
+        measurements.push({ ...entry, correlated: clickTraces.some(event => Boolean(click)
+          && event.commandId === click.commandId && event.metadata?.action === `${action}-open`) });
+        t.diagnostic(JSON.stringify({ surface, ...entry, clickId: click?.commandId }));
+        assert.deepEqual(await state(), original);
+        assert.equal(await composer.inputValue(), "Draft to keep");
+      }
+      assert.deepEqual(measurements, ["workspace", "stream"].map(action => ({
+        action, select: 0, history: 0, open: 0, chat: 0, paint: 0, correlated: true,
+      })));
+
+      const previousSelection = (await requests()).select;
+      const traceIndex = traces.length;
+      await tab("b").click();
+      await page.waitForFunction(() => document.querySelector("[data-chat-log]").dataset.messageOwnerKey === "stream-b");
+      await settle();
+      assert.ok((await requests()).select > previousSelection);
+      const switchTrace = traces.slice(traceIndex);
+      const switchId = switchTrace.find(event => event.metadata?.action === "stream-open")?.commandId;
+      assert.ok(switchId);
+      assert.ok(switchTrace.some(event => event.commandId === switchId && event.metadata?.action === "history-page-paint"));
+      assert.ok((await bridgeCalls(page, "task-history")).some(call =>
+        call.params.streamId === "stream-b" && call.params.clientTraceId === switchId));
+      await page.locator('[data-workspace-select="workspace-2"]').first().click();
+      await page.waitForFunction(() => document.querySelector("[data-chat-log]").dataset.messageOwnerKey === "stream-c");
+      await workspace.click();
+      await page.waitForFunction(() => document.querySelector("[data-chat-log]").dataset.messageOwnerKey === "stream-b");
+      await tab("a").click();
+      await anchor.waitFor();
+      assert.equal(await composer.inputValue(), "Draft to keep");
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.unrouteAll({ behavior: "wait" });
+      await browser.close();
+    }
+  });
+}
 
 test("a disjoint refresh keeps the visible reading anchor and pages through the gap", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
