@@ -2071,6 +2071,7 @@ test("trusted browser receives one-time File Bridge transfer without generic fil
     const installer = await fetch(`${address.url}api/workspace-file/bridge-installer.ps1`, {
       headers: { Authorization: "device trusted-session" },
     });
+    const installerAsset = await fetch(`${address.url}assets/file-bridge/install.ps1`);
     const reveal = await fetch(`${address.url}api/workspace-file/reveal`, {
       method: "POST",
       headers,
@@ -2084,7 +2085,11 @@ test("trusted browser receives one-time File Bridge transfer without generic fil
     assert.match(ticket.downloadPath, /^\/api\/workspace-file\/transfer\/[A-Za-z0-9_-]{43}$/u);
     assert.equal(direct.status, 403);
     assert.equal(installer.status, 200);
-    assert.match(await installer.text(), /agenthub-file/u);
+    const installerBytes = Buffer.from(await installer.arrayBuffer());
+    assert.equal(installerBytes.subarray(0, 3).toString("hex"), "efbbbf");
+    assert.match(installerBytes.toString("utf8"), /agenthub-file/u);
+    assert.equal(installerAsset.status, 404);
+    await installerAsset.body.cancel();
     assert.equal(reveal.status, 200);
     assert.equal(revealed, await realpath(target));
     assert.equal(first.status, 200);

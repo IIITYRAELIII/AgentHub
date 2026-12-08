@@ -20,7 +20,7 @@ test("the downloaded File Bridge script keeps Cyrillic validation in Windows Pow
       "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64"),
     ], {
       windowsHide: true, encoding: "utf8",
-      env: { ...process.env, HUB_TEST_BRIDGE_INSTALLER: path.resolve(import.meta.dirname, "../../../FileBridge/install.ps1") },
+      env: { ...process.env, HUB_TEST_BRIDGE_INSTALLER: path.resolve(import.meta.dirname, "../../../assets/file-bridge/install.ps1") },
     }), error => error.code === 7 && error.stdout === "File Bridge принимает только HTTPS-адрес Agent Hub.");
   });
 

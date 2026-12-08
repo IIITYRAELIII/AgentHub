@@ -138,7 +138,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
 const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";
 const MOBILE_UPDATE_MANIFEST = "update.json";
-const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "FileBridge", "install.ps1");
+const FILE_BRIDGE_INSTALLER = path.join(AGENT_HUB_ROOT, "assets", "file-bridge", "install.ps1");
 
 function attachmentHeaderName(request) {
   const value = String(request.headers["x-agent-hub-file-name"] ?? "").trim();

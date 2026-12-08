@@ -29,4 +29,6 @@ attachment for a failed interpreter launch.
 - Windows PowerShell process probes declare UTF-8 at the writer. Pipe frames
   with Unicode paths are decoded across byte boundaries. File Bridge scripts
   carry a UTF-8 BOM so Windows PowerShell 5.1 recognizes their source text.
+  The installer travels in the packaged assets and uses the existing
+  authenticated download endpoint.
   Process-local configuration leaves the user's code page unchanged.
