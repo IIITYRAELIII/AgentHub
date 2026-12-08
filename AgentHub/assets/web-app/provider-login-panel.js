@@ -1,6 +1,6 @@
 /* Модель карточки входа в аккаунт провайдера на странице «Сервер».
-   Ссылка входа и поле кода есть только у локального клиента, запустившего эту
-   же попытку: общий снапшот их не содержит, а код не хранится нигде, кроме поля. */
+   Ссылку и код видит только клиент, запустивший текущую попытку входа.
+   Общий снапшот хранит только состояние. */
 (function () {
   const LABELS = Object.freeze({ codex: "Codex", claude: "Claude" });
   const STATUS = Object.freeze({
@@ -46,6 +46,7 @@
       error: (status === "failed" || pending) && account?.error ? String(account.error) : null,
       startText: pending ? "Войти заново" : "Войти",
       authUrl,
+      userCode: ownAttempt ? local?.userCode ?? null : null,
       canCancel: pending,
       acceptsCode: ownAttempt && provider === "claude",
       codeHint: "Если вход не завершился сам, откройте страницу входа и вставьте показанный код.",
@@ -71,7 +72,7 @@
   function renderKey(views) {
     return JSON.stringify((views ?? []).map((view) => [
       view.provider, view.attemptId, view.status, view.statusText, view.loginStatusText,
-      view.error, Boolean(view.authUrl), view.acceptsCode,
+      view.error, Boolean(view.authUrl), Boolean(view.userCode), view.acceptsCode,
     ]));
   }
 

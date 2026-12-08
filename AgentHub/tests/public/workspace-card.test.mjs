@@ -138,3 +138,53 @@ test("workspace card no longer exposes the legacy release registry", async () =>
   await page.locator('[data-workspace-card-cancel]').click();
   assert.equal(await page.locator('[data-workspace-card-modal]').isVisible(), false);
 }));
+
+
+test("paired web owner navigates the host directory picker from Stream settings", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(8_000);
+    const data = { ...snapshot(), ownerAccess: true };
+    const root = "D:/example";
+    const child = root + "/project";
+    const requested = [];
+    const diagnostics = await openFixture(page, {
+      fixtureSnapshot: data, surface: "desktop",
+      beforeNavigation: () => page.route("**/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (action !== "browse-directory" && action !== "update-stream-settings") return route.fallback();
+        requested.push({ action, params });
+        let result;
+        if (action === "update-stream-settings") {
+          const workspace = data.workspaces[0];
+          const streams = workspace.streams.map(stream => stream.id === params.streamId
+            ? { ...stream, settings: params.settings } : stream);
+          data.workspaces = [{ ...workspace, streams }];
+          data.version = "fixture-directory-saved";
+          result = data;
+        } else if (params.initialPath === child) {
+          result = { current: child, parent: root, directories: [], nextOffset: null };
+        } else {
+          result = { current: root, parent: "D:/", directories: [{ path: child, name: "project" }], nextOffset: null };
+        }
+        await route.fulfill({ json: { ok: true, result } });
+      }),
+    });
+    await page.locator('[data-dialog-settings-toggle]').click();
+    await page.locator('[data-dialog-settings] [data-directory-action="browse"]:visible').first().click();
+    const picker = page.locator(".hub-host-directory-picker");
+    await picker.getByRole("button", { name: "project", exact: true }).click();
+    await page.waitForFunction(path => document.querySelector(".hub-host-directory-picker input")?.value === path, child);
+    const saved = page.waitForRequest(request => request.method() === "POST"
+      && new URL(request.url()).pathname === "/api/control"
+      && request.postDataJSON().action === "update-stream-settings");
+    await picker.getByRole("button", { name: "Выбрать папку", exact: true }).click();
+    assert.equal((await saved).postDataJSON().params.settings.workingDirectory, child);
+    await picker.waitFor({ state: "detached" });
+    await page.waitForFunction(path => document.querySelector("[data-dialog-working-directory]")?.value === path, child);
+    assert.deepEqual(requested.filter(entry => entry.action === "browse-directory").map(entry => entry.params.list),
+      [true, true]);
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});

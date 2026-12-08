@@ -188,13 +188,15 @@ See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
 
 ## Server account cards
 
-Local sign-in replies carry their attempt and allowlisted account display only;
-they do not depend on the complete desktop snapshot fitting the IPC response.
-The paired client updates account cards before binding the starter's local URL,
-preserving unrelated state without a second full snapshot request. Protected
-local session/WebView proof takes precedence over coexisting device credentials
-only on the existing unforwarded local boundary. Provider sign-in remains local;
-GitHub browser sign-in uses the regular authenticated Hub control (ADR-HUB-610).
+Sign-in replies carry the initiating attempt and allowlisted account display.
+The client updates account cards before opening the initiation URL and
+preserves unrelated state without a second snapshot request. Protected
+session and WebView proof takes precedence over device credentials on the
+existing unforwarded local boundary. A paired session for the Hub owner
+can administer server accounts over direct HTTPS. Codex uses a device code
+when the initiating browser belongs to a paired device and keeps its
+loopback callback for local sign-in. Claude uses its existing code submission.
+GitHub uses regular authenticated Hub control (ADR-HUB-610). See ADR-HUB-683.
 
 - Account cards display the provider's current account email or authentication
   method, separately from the state of a login attempt. Idle/succeeded attempt
@@ -206,7 +208,7 @@ GitHub browser sign-in uses the regular authenticated Hub control (ADR-HUB-610).
   refreshed on snapshot access after 30 seconds, without blocking snapshots.
   Account-change notifications invalidate earlier reads before refreshing.
 - Shared snapshots contain only allowlisted display state, email and method,
-  never credentials, login URLs, account IDs or raw CLI output. This projection
+  never credentials, login URLs, device codes, account IDs or raw CLI output. This projection
   is not usage-attribution evidence and does not alter running turns or auth.
 
 See ADR-0067.

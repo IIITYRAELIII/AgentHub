@@ -1790,6 +1790,7 @@ const directoryBrowseAvailable = window.AgentHubResourceInteractions.localWorksp
 function createDirectoryField(input) {
   return input && window.AgentHubDirectoryField?.create(input, {
     browseAvailable: directoryBrowseAvailable,
+    browseMode: directoryBrowseAvailable ? "native" : "server",
     browse: ({ initialPath }) => new Promise((resolve, reject) => {
       emit("directory:browse", { initialPath, resolve, reject });
     }),
@@ -13475,7 +13476,7 @@ function renderServerStatus(payload = {}) {
 /* Вход идёт штатным способом провайдера: Hub только запускает его и показывает
    состояние. Повторное нажатие отменяет незавершённый вход, поэтому кнопка
    остаётся доступной и во время ожидания. */
-/* Ссылку входа знает только локальный клиент, запустивший вход: в общий снапшот
+/* Ссылку входа знает только клиент, запустивший вход: в общий снапшот
    она не попадает. */
 const providerLoginLocal = new Map();
 /* Черновик кода живёт только в памяти страницы, чтобы снапшот не стирал ввод. */
@@ -13544,6 +13545,7 @@ function renderServerAccounts(accounts) {
       el("span", { class: "server-component-status", text: view.statusText }),
       view.loginStatusText ? el("small", { text: view.loginStatusText }) : null,
       view.error ? el("small", { text: view.error }) : null,
+      view.userCode ? el("small", { text: "Код для страницы входа: " + view.userCode }) : null,
       el("div", { class: "server-account-actions" }, [start, open, cancel].filter(Boolean)),
       codeRow,
     ].filter(Boolean));
@@ -14766,6 +14768,11 @@ const AgentHub = {
   bindOpenCodeCredentialHandler(handler) {
     changeOpenCodeCredential = handler;
   },
+  setOwnerAccess(available) {
+    const canBrowse = directoryBrowseAvailable || available === true;
+    workspaceWorkingDirectoryField?.setBrowseAvailable(canBrowse);
+    streamWorkingDirectoryField?.setBrowseAvailable(canBrowse);
+  },
   setOpenCodeCatalogStatus(status) {
     openCodeCatalogStatus = status;
     if (openCodeDialog?.open) renderOpenCodeProviderSearch();
@@ -14841,10 +14848,10 @@ const AgentHub = {
   setGitHubLogin(login) {
     window.AgentHubGitHubAccountPanel?.setLogin(githubAccountPanel, login);
   },
-  /** Попытка и ссылка входа из локального ответа на запуск; снапшот их не содержит. */
-  setProviderLoginUrl(provider, { attemptId = null, authUrl = null } = {}) {
+  /** Только инициатор получает одноразовые данные текущего входа. */
+  setProviderLoginUrl(provider, { attemptId = null, authUrl = null, userCode = null } = {}) {
     providerLoginCodeDrafts.delete(provider);
-    if (attemptId) providerLoginLocal.set(provider, { attemptId: String(attemptId), authUrl });
+    if (attemptId) providerLoginLocal.set(provider, { attemptId: String(attemptId), authUrl, userCode });
     else providerLoginLocal.delete(provider);
     providerLoginRenderKey = "";
     if (root.dataset.view === "server" && lastServerPayload) renderServerStatus(lastServerPayload);

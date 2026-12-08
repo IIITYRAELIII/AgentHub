@@ -192,9 +192,10 @@ function codexLimits() {
   };
 }
 
-async function openLimitsFixture(page, { initialView, localWeb = true, ...options }) {
+async function openLimitsFixture(page, { initialView, localWeb = true, ownerAccess, ...options }) {
   const fixtureSnapshot = snapshot();
   fixtureSnapshot.settings.openCodeEnabled = true;
+  if (ownerAccess !== undefined) fixtureSnapshot.ownerAccess = ownerAccess;
   page.setDefaultTimeout(5000);
   await page.clock.setFixedTime(now);
   if (initialView) await page.addInitScript(view => localStorage.setItem("agent-hub-navigation-tab-v1", view), initialView);
@@ -356,6 +357,27 @@ test("remote settings show the OpenCode limit without requesting credentials or 
   assert.deepEqual(diagnostics, []);
   const screenshots = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
   if (screenshots) await limits.screenshot({ path: path.join(screenshots, "settings-opencode-remote-360.png") });
+});
+
+
+test("paired domain owner can open OpenCode accounts without a local file session", async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  let fileSessionChecks = 0;
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/api/local-session") fileSessionChecks += 1;
+  });
+  const errors = await openLimitsFixture(page, { surface: "desktop", localWeb: false, ownerAccess: true });
+  const listing = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+    && request.method() === "POST" && request.postDataJSON()?.action === "opencode-credentials");
+  await page.locator('[data-view-button="server"]').click();
+  await page.locator("[data-opencode-account]").getByRole("button", { name: "API-провайдеры" }).click();
+  const dialog = page.getByRole("dialog", { name: "API-провайдеры OpenCode", exact: true });
+  await dialog.getByRole("button", { name: "OpenAI", exact: true }).waitFor();
+  assert.equal((await listing).postDataJSON().params.operation, "list");
+  assert.equal(fileSessionChecks, 0);
+  assert.deepEqual(errors, []);
 });
 
 test("saved OpenCode account and budget stay usable while the provider catalog fails and retries", async t => {

@@ -119,7 +119,7 @@ export class ProviderLoginService {
    * first. Start, code, cancel and timeout of one provider run strictly one at a
    * time.
    */
-  start(providerName) {
+  start(providerName, { deviceCode = false } = {}) {
     const provider = normalizedProvider(providerName);
     const epoch = this.#admissionEpoch;
     const paused = this.#paused;
@@ -130,8 +130,9 @@ export class ProviderLoginService {
       const attempt = ++this.#attempt;
       const state = { provider, status: "pending", attempt, startedAt: new Date(this.#d.clock()).toISOString() };
       this.#states.set(provider, state);
+      let userCode = null;
       try {
-        if (provider === "codex") await this.#startCodex(state);
+        if (provider === "codex") userCode = await this.#startCodex(state, deviceCode);
         else await this.#startClaude(state);
       } catch (error) {
         if (this.#isCurrent(state)) this.#finish(state, "failed", error);
@@ -152,6 +153,7 @@ export class ProviderLoginService {
       return {
         ...this.#publicEntry(provider),
         authUrl: this.#isCurrent(state) ? state.authUrl || null : null,
+        ...(userCode && this.#isCurrent(state) ? { userCode } : {}),
       };
     });
   }
@@ -333,13 +335,18 @@ export class ProviderLoginService {
     this.#accountReads.set(provider, read);
   }
 
-  async #startCodex(state) {
-    const result = await this.#d.sendRpc("account/login/start", { type: "chatgpt" }, { timeoutMs: 15_000 });
+  async #startCodex(state, deviceCode) {
+    const type = deviceCode ? "chatgptDeviceCode" : "chatgpt";
+    const result = await this.#d.sendRpc("account/login/start", { type }, { timeoutMs: 15_000 });
     const loginId = String(result?.loginId ?? "").trim();
-    const authUrl = String(result?.authUrl ?? "").trim();
-    if (!loginId || !/^https:\/\//u.test(authUrl)) throw new Error("Codex App Server не вернул ссылку входа");
+    const authUrl = String((deviceCode ? result?.verificationUrl : result?.authUrl) ?? "").trim();
+    const userCode = deviceCode ? String(result?.userCode ?? "").trim() : null;
+    if (!loginId || !/^https:\/\//u.test(authUrl) || (deviceCode && !/^[A-Z0-9-]{4,32}$/iu.test(userCode))) {
+      throw new Error(deviceCode ? "Codex App Server не вернул код входа" : "Codex App Server не вернул ссылку входа");
+    }
     state.loginId = loginId;
     state.authUrl = authUrl;
+    return userCode;
   }
 
   async #startClaude(state) {

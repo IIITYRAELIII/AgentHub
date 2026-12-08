@@ -27,16 +27,9 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "reconcile-terminal-commands",
 ]);
 
-/**
- * Server configuration remains local. Provider sign-in is local too: its browser
- * callback reaches only the Hub machine. Device enrollment may also be delegated
- * by an already trusted device; Telegram and unnamed remote sources cannot mint
- * credentials.
- */
-const LOCAL_ONLY_ACTIONS = Object.freeze([
+const OWNER_ACTIONS = Object.freeze([
   "restart-package",
   "resume-package",
-  "attachment-upload",
   "update-server-configuration",
   "start-provider-login",
   "submit-provider-login-code",
@@ -160,9 +153,9 @@ export function createDesktopApplicationRouter({
       },
       "set-autostart": handlers.setAutostart,
       "update-server-configuration": handlers.updateServerConfiguration,
-      "start-provider-login": (params) => {
+      "start-provider-login": (params, context) => {
         if (!handlers.startProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
-        return handlers.startProviderLogin(params);
+        return handlers.startProviderLogin(params, { remote: context?.source === "trusted-device" });
       },
       // API keys cross local control only and never enter durable receipts.
       "opencode-credentials": (params, context) => {
@@ -264,7 +257,8 @@ export function createDesktopApplicationRouter({
     },
     mutationActions: MUTATION_ACTIONS,
     concurrentMutationActions: CONCURRENT_MUTATION_ACTIONS,
-    localOnlyActions: LOCAL_ONLY_ACTIONS,
+    ownerActions: OWNER_ACTIONS,
+    localOnlyActions: ["attachment-upload"],
     miniAppLimits: {
       source: "telegram-mini-app",
       limit: 10,

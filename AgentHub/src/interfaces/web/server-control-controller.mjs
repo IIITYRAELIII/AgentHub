@@ -189,13 +189,14 @@ export class ServerControlController {
   }
 
   /** Starts the official provider sign-in; the page opens the returned link. */
-  async startProviderLogin(params) {
-    const login = await this.#requireProviderLogin().start(params?.provider);
+  async startProviderLogin(params, { remote = false } = {}) {
+    const login = await this.#requireProviderLogin().start(params?.provider, { deviceCode: remote });
     return {
       accepted: true,
       message: login.provider === "claude"
         ? "Claude Code открывает браузер: если вход не завершится сам, вставьте код со страницы входа"
-        : "Завершите вход в открывшемся браузере",
+        : login.userCode ? "Откройте страницу входа и введите код из карточки Codex"
+          : "Завершите вход в открывшемся браузере",
       login,
       accounts: publicProviderAccounts(this.providerLogin.snapshot()),
     };

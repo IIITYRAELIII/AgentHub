@@ -170,7 +170,7 @@ test("Desktop model catalog refresh uses the local owner without changing Stream
   assert.deepEqual(calls, []);
   await assert.rejects(control.handleDesktopControl({
     action: "refresh-model-catalog", params: {}, context: { source: "trusted-device" },
-  }), /локаль|local/iu);
+  }), /доступна владельцу Agent Hub/u);
 });
 
 test("Desktop application router addresses mutations explicitly", async () => {
@@ -604,7 +604,7 @@ test("Desktop application router accepts a restart beside a blocked mutation", a
   await setting;
 });
 
-test("trusted devices may delegate enrollment while server configuration stays local", async () => {
+test("trusted devices may delegate enrollment and owner authority controls server configuration", async () => {
   const control = router([]);
   for (const source of ["telegram-mini-app", "shared-dashboard-bot", ""]) {
     await assert.rejects(
@@ -623,7 +623,7 @@ test("trusted devices may delegate enrollment while server configuration stays l
   for (const source of ["trusted-device", "telegram-mini-app", "shared-dashboard-bot", ""]) {
     await assert.rejects(
       () => control.handleDesktopControl({ action: "update-server-configuration", params: {}, context: { source, userId: "7" } }),
-      /только локальному Agent Hub/u,
+      /доступна владельцу Agent Hub/u,
     );
   }
   for (const source of ["desktop-control", "local-mini-app"]) {
