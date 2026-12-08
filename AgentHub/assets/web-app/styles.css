@@ -7964,17 +7964,19 @@ html[data-surface="mobile"]
   margin: 0.5rem 1rem;
 }
 
-:is(.stream-tabs-track .stream-tab, .task-workspace-item, .stream-overflow-item)[data-stream-drop-marker] {
-  /* The brackets straddle the edge even on themes that clip the tab. */
-  overflow: clip !important;
-  overflow-clip-margin: border-box 12px;
+:root[data-view="chat"] :is(.stream-tabs-track .stream-tab, .task-workspace-item, .stream-overflow-item)[data-stream-drop-marker] {
+  /* The light follows both sides of the insertion edge. */
+  overflow: visible !important;
   position: relative;
   z-index: 4;
 }
 
 [data-stream-drop-marker] > .stream-drop-indicator {
-  color: var(--accent);
-  filter: drop-shadow(0 1px 1px var(--bg)) drop-shadow(0 0 3px var(--accent));
+  --stream-drop-light: color-mix(in oklab, var(--accent) 78%, var(--text));
+  --stream-drop-halo: color-mix(in srgb, var(--accent) 66%, transparent);
+  --stream-drop-bloom: color-mix(in srgb, var(--stream-drop-light) 44%, transparent);
+  color: var(--stream-drop-light);
+  filter: drop-shadow(0 0 2px var(--accent)) drop-shadow(0 0 5px var(--stream-drop-halo));
   pointer-events: none;
   position: absolute;
   z-index: 4;
@@ -7982,48 +7984,62 @@ html[data-surface="mobile"]
 
 [data-stream-drop-marker] > .stream-drop-indicator::before,
 [data-stream-drop-marker] > .stream-drop-indicator::after {
-  border: 2px solid currentColor;
+  border: 1.5px solid currentColor;
   box-sizing: border-box;
   content: "";
   position: absolute;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator {
-  inset-block: 6px;
-  width: 20px;
+  background:
+    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) top / 100% 14px no-repeat,
+    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) bottom / 100% 14px no-repeat;
+  inset-block: 2px;
+  width: min(11rem, 150%);
 }
 
-[data-stream-drop-marker="before"] > .stream-drop-indicator { left: -10px; }
-[data-stream-drop-marker="after"] > .stream-drop-indicator { right: -10px; }
+[data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; transform: translateX(-50%); }
+[data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::before {
   border-left: 0;
-  inset: 0 12px 0 0;
+  border-radius: 0 11px 11px 0;
+  inset: 0 calc(50% - 1px) 0 0;
+  mask-image: linear-gradient(to right, transparent, black);
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator::after {
   border-right: 0;
-  inset: 0 0 0 12px;
+  border-radius: 11px 0 0 11px;
+  inset: 0 0 0 calc(50% - 1px);
+  mask-image: linear-gradient(to left, transparent, black);
 }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
-  height: 20px;
+  background:
+    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) left / 14px 100% no-repeat,
+    radial-gradient(ellipse at center, var(--stream-drop-bloom), transparent 68%) right / 14px 100% no-repeat;
+  height: min(3rem, 120%);
   inset-inline: 0;
   margin-inline: auto;
-  width: min(5rem, 80%);
+  width: min(12rem, 92%);
 }
 
-[data-stream-drop-marker="above"] > .stream-drop-indicator { top: -10px; }
-[data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: -10px; }
+[data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
+[data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::before {
   border-top: 0;
-  inset: 0 0 12px;
+  border-radius: 0 0 11px 11px;
+  inset: 0 0 calc(50% - 1px);
+  mask-image: linear-gradient(to bottom, transparent, black);
 }
 
 :is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator::after {
   border-bottom: 0;
-  inset: 12px 0 0;
+  border-radius: 11px 11px 0 0;
+  inset: calc(50% - 1px) 0 0;
+  mask-image: linear-gradient(to top, transparent, black);
 }
 
 .dialog-settings-body {
