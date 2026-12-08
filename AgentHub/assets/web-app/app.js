@@ -6228,13 +6228,20 @@ function streamDropDestination(event) {
   let insertAfter = after;
   if (group && left && right) {
     const rightGroup = right.parentElement;
-    const rightGroupEdge = rightGroup.getBoundingClientRect().left;
-    // Paired separators sit inside the group edges. In compact mode the
-    // gap between the buttons consists of a single leading separator.
-    const center = group.closest('[data-stream-card-gap-mode="on"]')
-      ? (left.parentElement.getBoundingClientRect().right + rightGroupEdge) / 2
+    const rightBounds = rightGroup.getBoundingClientRect();
+    const pairedSeparators = group.closest('[data-stream-card-gap-mode="on"]');
+    // The dividers paint at snapped group edges. Apply a half-pixel
+    // remainder as a transform so the marker border keeps that phase.
+    const center = pairedSeparators
+      ? (Math.round(left.parentElement.getBoundingClientRect().right) + Math.round(rightBounds.left)) / 2
       : (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
-    visual = { target: rightGroup, marker: "between", markerOffset: center - rightGroupEdge };
+    const origin = pairedSeparators ? Math.floor(center) : center;
+    visual = {
+      target: rightGroup, marker: "between",
+      markerOffset: origin - rightBounds.left, markerPhase: center - origin,
+      markerBlockStart: pairedSeparators ? Math.round(rightBounds.top) - rightBounds.top : 0,
+      markerBlockEnd: pairedSeparators ? rightBounds.bottom - Math.round(rightBounds.bottom) : 0,
+    };
     // Both sides of a visible gap use the same insertion in catalog order.
     const following = streams[insertion];
     if (following && displayTier(following) === tier) {
@@ -6295,16 +6302,23 @@ document.addEventListener("dragover", (event) => {
   }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  const { target, marker, markerOffset } = destination;
+  const { target, marker, markerOffset, markerPhase, markerBlockStart, markerBlockEnd } = destination;
   if (streamDropIndicator.parentElement !== target) {
     clearStreamDropMarker();
     target.append(streamDropIndicator);
   }
   if (target.dataset.streamDropMarker !== marker) target.dataset.streamDropMarker = marker;
   if (markerOffset != null) {
-    const offset = `${markerOffset}px`;
-    if (streamDropIndicator.style.getPropertyValue("--stream-drop-offset") !== offset) {
-      streamDropIndicator.style.setProperty("--stream-drop-offset", offset);
+    for (const [property, value] of [
+      ["--stream-drop-offset", markerOffset],
+      ["--stream-drop-phase", markerPhase],
+      ["--stream-drop-block-start", markerBlockStart],
+      ["--stream-drop-block-end", markerBlockEnd],
+    ]) {
+      const pixels = `${value}px`;
+      if (streamDropIndicator.style.getPropertyValue(property) !== pixels) {
+        streamDropIndicator.style.setProperty(property, pixels);
+      }
     }
   }
 });

@@ -26,7 +26,8 @@ const gapSeparatorCenter = async (leftTab) => leftTab.evaluate((tab) => {
   if (getComputedStyle(leftGroup, "::after").content === "none") {
     throw new Error("The fixture must render the trailing separator");
   }
-  return (leftGroup.getBoundingClientRect().right + rightDivider.getBoundingClientRect().left) / 2;
+  return (Math.round(leftGroup.getBoundingClientRect().right)
+    + Math.round(rightDivider.getBoundingClientRect().left)) / 2;
 });
 
 test("A held Stream drag shares one centered marker across both tabs and their gap", async () => {
