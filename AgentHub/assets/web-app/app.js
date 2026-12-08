@@ -14411,12 +14411,9 @@ const AgentHub = {
     records.set(id, record);
     const render = () => {
       state.tasks = projectCatalogNames(projectStreamMoves(canonicalStreamMoveTasks));
-      if (kind === "workspace") {
-        state.workspaces = projectWorkspaceNames();
-        renderTasks();
-      } else {
-        renderActivityRail();
-      }
+      if (kind === "workspace") state.workspaces = projectWorkspaceNames();
+      if (kind === "workspace" || taskFilter.value.trim()) renderTasks();
+      else renderActivityRail();
       renderStreamTabs();
       renderStreamChatHeader(currentTask());
       renderStreamChatDeck();

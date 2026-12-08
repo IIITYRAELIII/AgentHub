@@ -190,6 +190,30 @@ for (const scope of ["Workspace", "Stream"]) {
   }));
 }
 
+test("Projected Stream rename updates the active filter without replacing the chat", async () => withWorkspace(async (page) => {
+  const row = page.locator('[data-workspace-heading="workspace-1"]');
+  const filter = page.locator("[data-task-filter]");
+  const header = page.locator("[data-stream-header-name]");
+  await filter.fill("Stream A");
+  assert.equal(await row.count(), 1);
+  await page.evaluate(() => {
+    window.__chatNode = document.querySelector("[data-chat-log]").firstElementChild;
+    window.__releaseProjectedName = window.AgentHub.projectCatalogName("stream", {
+      id: "stream-a", name: "Review Stream",
+    });
+  });
+  assert.equal(await header.textContent(), "Review Stream");
+  assert.equal(await row.count(), 0);
+  await filter.fill("Review Stream");
+  assert.equal(await row.count(), 1);
+  await page.evaluate(() => window.__releaseProjectedName());
+  assert.equal(await header.textContent(), "Stream A");
+  assert.equal(await row.count(), 0);
+  assert.equal(await page.evaluate(() => (
+    document.querySelector("[data-chat-log]").firstElementChild === window.__chatNode
+  )), true);
+}));
+
 test("workspace card no longer exposes the legacy release registry", async () => withWorkspace(async (page) => {
   await openWorkspace(page);
   assert.equal(await page.locator('[data-workspace-card-name]').isVisible(), true);
