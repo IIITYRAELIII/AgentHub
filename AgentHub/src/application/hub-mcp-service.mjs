@@ -21,6 +21,7 @@ import { stoppedWorkflowReceipt, TaskOperationReconciliationService } from "./ta
 import { TaskIntegrationRejectedError } from "./task-lifecycle-service.mjs";
 import { createWorkspaceCatalogMutationOwner } from "./sqlite-mutation-owner.mjs";
 import { McpAdmissionContentionError } from "../domain/mcp-admission-contention.mjs";
+import { samePath } from "../infrastructure/filesystem/config.mjs";
 
 
 
@@ -806,7 +807,7 @@ export class HubMcpService {
         stream_id: { type: "string", description: "Existing Stream ID. Defaults to the current assignment for a pending handoff, otherwise the caller Stream." },
         new_stream_name: { type: "string", description: "Create a new Stream instead of using stream_id." },
         expected_task_revision: { type: "integer", minimum: 1, description: "Optional revision fence from the current card." },
-        provider: { type: "string", enum: ["codex", "claude"] },
+        provider: { type: "string", enum: ["codex", "claude", "opencode"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id"]),
@@ -816,7 +817,7 @@ export class HubMcpService {
         workspace_id: { type: "string", description: "Workspace for new_stream_name, or consistency check for stream_id." },
         stream_id: { type: "string", description: "Globally unique existing target Stream ID." },
         new_stream_name: { type: "string", description: "Create a new target Stream instead of using stream_id." },
-        provider: { type: "string", enum: ["codex", "claude"] },
+        provider: { type: "string", enum: ["codex", "claude", "opencode"] },
         message: { type: "string", description: "Optional assignment message delivered together with the Task reference." },
         confirm_launch: { type: "boolean", description: "Allow automatic launch when the previous executor is available. Omit to change only the assignment." },
       }, ["task_id"]),
@@ -826,7 +827,7 @@ export class HubMcpService {
         expected_task_revision: { type: "integer", minimum: 1 },
         confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id", "launch_request_id", "expected_task_revision"]),
-      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its dedicated Git branch/worktree, and make the current Stream its executor. Continue repository work only in the returned gitWorkspace.projectRoot.", {
+      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its Git worktree, and make the current Stream its executor. Work in gitWorkspace.projectRoot. If requiresWorktreeStart is true, the current OpenCode turn still runs in its original folder. Finish that turn and continue the Task in its assigned Stream through hub_task_start.", {
         task_id: { type: "string" },
         dependency_mode: { type: "string", enum: ["skip", "ensure", "verify"], description: "Default skip: prepare only Git. Before running dependency-dependent tests/builds use ensure; use verify for suspected dependency damage. Existing matching dependencies are reused." },
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
@@ -2215,6 +2216,8 @@ export class HubMcpService {
     this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
     const turnId = active.turnId;
     const gitBaseline = (gitWorkspace ? gitWorkspace.gitBaseline : active.gitBaseline) ?? null;
+    const openCodeWorktreeStart = context.provider === "opencode" && Boolean(gitWorkspace?.projectRoot)
+      && !samePath(gitWorkspace.projectRoot, active.projectRoot ?? "");
     const claimed = await this.measureOperation("task-binding", () => this.taskBoard.claim({
       id: task.id,
       workspaceId: context.workspaceId,
@@ -2225,7 +2228,7 @@ export class HubMcpService {
       operationId,
       operationKind: "claim",
       expectedRevision: task.revision,
-      gitBaseline, forwardCustodyRequestId,
+      gitBaseline, forwardCustodyRequestId, openCodeWorktreeStart,
       validateClaimAdmission: validateClaimAdmission ? () => {
         validateClaimAdmission(true);
         this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
@@ -2235,6 +2238,7 @@ export class HubMcpService {
     return {
       ...compactTask(claimed),
       claimedTurnId: turnId,
+      ...(openCodeWorktreeStart ? { requiresWorktreeStart: true } : {}),
       ...(forwardCustodyRequestId ? { claimCustody: { fenceRequestId: forwardCustodyRequestId,
         sourceReuse: "readonly", dependencyPreparation: "not-replayed" } } : {}),
       gitWorkspace: gitWorkspace ? {
@@ -2875,7 +2879,7 @@ export class HubMcpService {
     }
     const requestedWorkspaceId = String(workspaceId ?? "").trim();
     let targetWorkspace;
-    let targetStreamId;
+    let targetStreamId, destinationProvider;
     if (requestedStreamName) {
       targetWorkspace = this.#workspace(context, requestedWorkspaceId || context.workspaceId);
       targetStreamId = null;
@@ -2886,8 +2890,10 @@ export class HubMcpService {
       });
       targetWorkspace = target.workspace;
       targetStreamId = target.stream.id;
+      destinationProvider = this.workspaceCatalog.activeThread?.(targetStreamId)?.provider
+        || target.stream.settings?.provider;
     }
-    const targetProvider = String(provider ?? "").trim() || context.provider;
+    const targetProvider = String(provider ?? "").trim() || destinationProvider || context.provider;
     const sourceRun = this.#activeRuns().find((run) => (
       String(run?.provider ?? "").trim().toLowerCase() === context.provider
       && String(run?.threadId ?? "").trim() === String(context.threadId ?? "").trim()

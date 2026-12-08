@@ -94,6 +94,27 @@ test("Stream-only selection refuses a missing authoritative head instead of sele
   assert.equal(calls.some(([kind]) => kind === "activate"), false);
 });
 
+test("OpenCode sends from its new bound worktree while the retained catalog is stale", async () => {
+  const { service } = fixture();
+  const stale = { ...service.catalog()[0], provider: "opencode", threadId: "ses_old" };
+  const head = { ...stale, threadId: "ses_new", projectRoot: "C:\\worktree" };
+  service.catalog = () => [stale];
+  service.currentThread = () => head;
+  service.threadsForStream = () => [stale, head];
+  service.streamDetails = () => ({ workspaceName: "Agent HUB", streamName: "Themes" });
+  service.streamSettings = () => ({ provider: "opencode", model: "openai/fixture" });
+  service.refreshCatalog = () => assert.fail("send waited for the global catalog");
+  const stages = [];
+  const measure = (stage, operation) => { stages.push(stage); return operation(); };
+  const result = await service.resolveTarget(stale, null, measure);
+  assert.equal(result.threadId, head.threadId);
+  assert.equal(result.projectRoot, head.projectRoot);
+  assert.equal(result.modelId, "openai/fixture");
+  assert.deepEqual(stages, ["message-target-opencode-binding"]);
+  await assert.rejects(service.resolveTarget(stale, { taskBoardLaunchTarget: stale }), /сменился/u);
+  assert.equal((await service.resolveTarget(head, { taskBoardLaunchTarget: head })).threadId, head.threadId);
+});
+
 test("selection timing follows the exact activation and excludes a deferred snapshot", async () => {
   const { service, calls } = fixture();
   const stages = [];

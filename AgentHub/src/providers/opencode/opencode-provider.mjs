@@ -5,12 +5,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { attachmentContentType, attachmentDescriptor, imageMatchesContentType, nativeAttachmentInput } from "../../domain/attachment-files.mjs";
-import { appendRunActivity } from "../../domain/run-activity.mjs";
+import { appendRunActivity, replaceRunActivityGroups } from "../../domain/run-activity.mjs";
+import { normalizedResponseAnnotationTarget, responseAnnotationTargetForMessages } from "../../domain/codex-response-annotation.mjs";
+import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { openCodeBillingCycle, openCodeBudgetBalance, openCodeUsagePeriod } from "../../domain/opencode-billing-cycle.mjs";
 import { markProviderFirstEvent, markProviderTurnAccepted, markProviderTurnRequested, taskRunIsActive } from "../../domain/task-runs.mjs";
 import { unsupportedProviderSteer } from "../provider-turn-services.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "./opencode-server.mjs";
-import { openCodeV2Final, openCodeV2Input, openCodeV2Route, readOpenCodeV2Compaction,
+import { openCodeV2Final, openCodeV2Input, openCodeV2Response, openCodeV2Route, readOpenCodeV2Compaction,
   readOpenCodeV2Message, readOpenCodeV2Turn } from "./opencode-v2-session.mjs";
 import {
   DOCX_MIME, PDF_MIME, ZIP_MIME, openCodeArchiveText, openCodePdfText, requireOpenCodePdf, validateNativeOpenCodePdf,
@@ -617,35 +619,49 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     return readOpenCodeV2Turn(connection.request, openCodeV2Route(run.threadId), directory, turnId, signal);
   }
 
-  function updateV2Progress(state, view) {
-    if (!view?.steps.length) return;
-    const { run, turnId, v2ToolStatuses } = state;
-    markProviderFirstEvent(run, { turnId, method: "opencode-v2-message" });
-    let toolsChanged = false;
-    for (const step of view.steps) {
-      for (const part of step.content ?? []) {
-        if (part.type !== "tool") continue;
-        const id = `${step.id}:${part.id}`;
-        const nativeStatus = part.state?.status;
-        const status = nativeStatus === "completed" ? "completed" : nativeStatus === "error" ? "failed" : "running";
-        if (v2ToolStatuses.get(id) === status) continue;
-        v2ToolStatuses.set(id, status);
-        appendRunActivity(run, { id, type: "tool", label: part.name, status });
-        toolsChanged = true;
-      }
+  function v2Exchanges(run, view) {
+    const messages = (run.userMessages ?? []).filter(message => message.role === "user");
+    const original = messages.find(message => message.itemId === run.turnId
+      || (run.clientUserMessageId && message.clientUserMessageId === run.clientUserMessageId))
+      ?? { role: "user", itemId: run.turnId, clientUserMessageId: run.clientUserMessageId, text: run.rawPrompt };
+    const steersById = new Map(messages.filter(message => message.clientUserMessageId)
+      .map(message => [v2MessageId("steer", run.turnId, message.clientUserMessageId), message]));
+    const inputs = [original, ...Array.from(view.steers, id => steersById.get(id))].map(message =>
+      message && { ...message, ...responseAnnotationFields(message) });
+    return count => ({
+      annotationTarget: responseAnnotationTargetForMessages(inputs.slice(0, count + 1)),
+      afterUser: normalizedResponseAnnotationTarget(inputs[count]),
+    });
+  }
+
+  function applyV2Response(run, response) {
+    if (!response.activityGroups) return;
+    run.responseText = response.answer;
+    run.responseItemId = response.responseItemId;
+    run.responseAnnotationReferences = response.responseAnnotationReferences;
+    const groups = replaceRunActivityGroups(run, response.activityGroups);
+    for (const group of groups) {
+      for (const activity of group.activities) appendRunActivity(run, activity);
     }
-    const text = view.steps.flatMap(step => (step.content ?? [])
-      .filter(part => part.type === "text").map(part => part.text)).join("\n");
-    if (toolsChanged || text !== run.responseText) {
-      run.responseText = text;
+  }
+
+  function updateV2Progress(state, view, terminal = null) {
+    if (!view?.steps.length || state.settling) return;
+    const { run, turnId } = state;
+    markProviderFirstEvent(run, { turnId, method: "opencode-v2-message" });
+    const exchange = v2Exchanges(run, view);
+    const response = terminal ?? openCodeV2Final(view, exchange) ?? openCodeV2Response(view, { exchange });
+    if (!isDeepStrictEqual(response, state.v2Progress)) {
+      state.v2Progress = response;
+      applyV2Response(run, response);
       progress(run);
     }
   }
 
   function readV2Final(state, view) {
-    const terminal = openCodeV2Final(view);
+    const terminal = view?.terminal && openCodeV2Final(view, v2Exchanges(state.run, view));
     if (!terminal) return null;
-    updateV2Progress(state, view);
+    updateV2Progress(state, view, terminal);
     for (const step of view.steps) {
       if (step.model?.providerID !== "openai" || !step.time?.completed) continue;
       server.spend?.record(state.spendGeneration, {
@@ -689,6 +705,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     }
     const attempt = (async () => {
       await state.acceptance?.catch(() => {});
+      applyV2Response(run, state.confirmedTerminal);
       await complete(run, state.confirmedTerminal);
       state.uncertain = false;
       if (active.get(run.threadId) === state) active.delete(run.threadId);
@@ -798,7 +815,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const { spendGeneration, spendScope } = model.providerID === "openai" ? openAISpendState(connection, run) : {};
     const state = {
       run, turnId, connection, directory, accepted: false, assistantIds: new Set(), parts: new Map(),
-      spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null, model, v2ToolStatuses: new Map(),
+      spendGeneration, spendScope, spendAssistantStarts: spendGeneration ? new Map() : null, model,
       accept(at) {
         if (this.accepted) return;
         this.accepted = true;
@@ -1093,7 +1110,8 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         const view = await readOpenCodeV2Turn(connection.request, route, directory, id).catch(() => null);
         if (active.get(target.threadId) === state && server.ownsConnection(connection)) {
           state.accept(message.time?.created);
-          const terminal = state.connection === connection ? readV2Final(state, view) : openCodeV2Final(view);
+          const terminal = state.connection === connection ? readV2Final(state, view)
+            : view?.terminal && openCodeV2Final(view, v2Exchanges(state.run, view));
           if (terminal) await settleTurn(state, terminal);
         }
       }
@@ -1137,7 +1155,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         return readOpenCodeV2Turn(connection.request, openCodeV2Route(run.threadId), directory, run.turnId, signal);
       });
       if (!value?.original || !server.ownsConnection(connection)) return null;
-      const terminal = openCodeV2Final(value);
+      const terminal = openCodeV2Final(value, v2Exchanges(run, value));
       return terminal ? { ...terminal, turnId: run.turnId, completed: true }
         : { turnId: run.turnId, activityUnknown: true };
     },
@@ -1145,7 +1163,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     applyObservedSnapshot: () => {},
     applyActiveSnapshot: () => {},
     completeObservedRun: async () => {},
-    completeManagedRun: (run, { snapshot, ...terminal }) => complete(run, snapshot ?? terminal),
+    completeManagedRun: (run, { snapshot, ...terminal }) => {
+      const response = snapshot ?? terminal;
+      applyV2Response(run, response);
+      return complete(run, response);
+    },
     blocksRuntimeRestart: run => taskRunIsActive(run),
     stopManagedRunForShutdown: () => {},
   };

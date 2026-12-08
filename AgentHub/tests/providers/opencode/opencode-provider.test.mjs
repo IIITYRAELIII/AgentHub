@@ -446,9 +446,11 @@ test("V2 reconciles a late original after losing the prompt response without a s
   assert.equal(reopened.shouldObserveRun(adopted), true);
   assert.deepEqual(await reopened.readRunSnapshot(adopted), {
     turnId: subject.turnId, completed: true, status: "completed", answer: "Exact final", responseItemId: "msg_exact_final",
+    activityGroups: [], responseAnnotationReferences: [],
   });
   assert.equal(reopened.shouldObserveRun({ ...adopted, clientUserMessageId: "foreign-id" }), false);
-  assert.deepEqual(fixture.completed, [{ status: "completed", answer: "Exact final", responseItemId: "msg_exact_final" }]);
+  assert.deepEqual(fixture.completed, [{ status: "completed", answer: "Exact final", responseItemId: "msg_exact_final",
+    activityGroups: [], responseAnnotationReferences: [] }]);
   assert.equal((await provider.readTaskActivity(fixture.target)).state, "inactive");
   assert.equal(fixture.posts.length, 1);
 });

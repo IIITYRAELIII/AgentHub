@@ -649,6 +649,7 @@ export async function createProviderApplicationComposition({
           completedAt: checkpoint.completedAt, operationKind: "user-turn", model: run.modelId,
           prompt: run.promptPreview, rawPrompt: run.rawPrompt, clientUserMessageId: run.clientUserMessageId,
           userMessages: run.userMessages, messageOrigin: run.messageOrigin, finalAnswer: answer,
+          responseAnnotationReferences: run.responseAnnotationReferences,
         }, { run });
         run.providerTerminalStatus = status;
         run.terminalRevision = checkpoint.committed.terminal?.terminalRevision;

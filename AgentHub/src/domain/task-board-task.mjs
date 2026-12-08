@@ -41,6 +41,13 @@ export class TaskLifecycleBeginRejectedError extends Error {
   }
 }
 
+export class TaskBoardTargetChangedError extends Error {
+  constructor() {
+    super("Рабочий поток задачи сменился до приёма сообщения");
+    this.code = "TASK_BOARD_TARGET_CHANGED";
+  }
+}
+
 export class TaskLifecycleNoEffectError extends Error {
   constructor(evidence, { cause } = {}) {
     super(evidence.code === "WORKFLOW_AWAIT_NOT_ADMITTED" ? "Task Accept was not admitted; its original lifecycle is fenced"

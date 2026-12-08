@@ -605,6 +605,7 @@ async function composeAfterInfrastructure() {
       githubAccount,
       taskReleasePlanner,
       taskLifecycle,
+      taskGitWorkspaces,
       attachmentDirectory,
       usdRubRateStore, runtimeStateStore, taskReadStateStore, rateLimitHistoryStore, commandTraceService, runJournal,
     },

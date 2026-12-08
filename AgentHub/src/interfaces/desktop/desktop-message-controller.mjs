@@ -63,7 +63,7 @@ export function createDesktopMessageController({
       : null;
     let target;
     try {
-      target = await measure("message-target-resolution", () => resolveTarget(params, context));
+      target = await measure("message-target-resolution", () => resolveTarget(params, context, measure));
       if (commandMapping) target = commandMapping.target(target);
       if (requestedComposerTransfer && composerTransfers?.ready) {
         await measure("message-composer-ready", () => composerTransfers.ready());

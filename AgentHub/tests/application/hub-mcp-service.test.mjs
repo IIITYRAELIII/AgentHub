@@ -1203,6 +1203,16 @@ test("HubMcpService starts a Task from the target Stream working directory", asy
   assert.equal(taskGitPrepareCalls[0].projectRoot, targetWorkingDirectory);
 });
 
+test("HubMcpService keeps the destination OpenCode provider when Codex starts a Task there", async t => {
+  const { service, token, workspaceCatalog, taskLaunchCalls } = await fixture(t);
+  workspaceCatalog.activeThread = streamId => streamId === "stream-2"
+    ? { provider: "opencode", threadId: "ses_destination" } : null;
+  await service.call("hub_task_start", {
+    context_token: token, request_id: "start-opencode-destination", task_id: "task-current", stream_id: "stream-2",
+  });
+  assert.equal(taskLaunchCalls[0].provider, "opencode");
+});
+
 test("HubMcpService uses the Workspace working directory for a new Stream", async (context) => {
   const { service, token, workspaceWorkingDirectory, taskGitPrepareCalls, taskLaunchCalls } = await fixture(context);
   await service.call("hub_task_start", {

@@ -609,6 +609,29 @@ test("claim binds the turn without silently returning Test, Await or Blocked to 
   }
 });
 
+test("OpenCode Claim from another folder leaves an exact Task Continue available", async t => {
+  const store = await fixture(t);
+  const task = store.create({ text: "Managed OpenCode worktree", bucket: "workspace", workspaceId: "workspace" });
+  const source = { workspaceId: "workspace", streamId: "stream", provider: "opencode",
+    threadId: "ses_old", turnId: "msg_claim", operationId: "claim-outside" };
+  const claimed = store.claim(task.id, { ...source, openCodeWorktreeStart: true });
+  assert.equal(claimed.status, "started");
+  assert.equal(claimed.assignedStartPending, true);
+  assert.equal(claimed.startHandoffStreamId, source.streamId);
+  const requestId = "continue-worktree";
+  assert.throws(() => store.prepareStart(task.id, {
+    workspaceId: source.workspaceId, streamId: "foreign-stream", requestId, expectedRevision: claimed.revision,
+  }), /current Task assignment/u);
+  const prepared = store.prepareStart(task.id, {
+    workspaceId: source.workspaceId, streamId: source.streamId, requestId, expectedRevision: claimed.revision,
+  });
+  const admitted = store.admitPreparedStart(task.id, { requestId, attemptId: "only", expectedRevision: prepared.revision });
+  const started = store.markStarted(task.id, { requestId, attemptId: "only", expectedRevision: admitted.revision,
+    workspaceId: source.workspaceId, streamId: source.streamId });
+  assert.equal(started.assignedStartPending, undefined);
+  assert.equal(store.claimBindingForOperation(source.operationId).threadId, source.threadId);
+});
+
 test("workflow transition atomically CAS-commits status and exact Git references", async (t) => {
   const store = await fixture(t);
   const created = store.create({ text: "Atomic transition" });
