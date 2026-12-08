@@ -325,6 +325,7 @@ class AgentHubBridge {
         "browse-directory",
         "rotate-stream",
         "submit-bug-report",
+        "voice-dictation-finish",
         "usage-sync",
         "usage-sync-now",
         "usage-sync-invite",

@@ -14,6 +14,7 @@ const {
 const { openEditorFromActivityBar } = require("./activity-bar-launch.js");
 const { loadExtensionProfile } = require("./extension-profile.js");
 const { serveVisualizationFrame, sharedWebviewHtml } = require("./shared-webview.js");
+const { openVoiceCapture } = require("./voice-capture.js");
 
 const EXTENSION_PROFILE = loadExtensionProfile(__dirname);
 const VIEW_ID = EXTENSION_PROFILE.viewId;
@@ -227,7 +228,7 @@ class WorkLogViewProvider {
         void vscode.window.showInformationMessage(`${title} · ${message.stream}`);
       }
       if (message?.type === "agenthub:session") void this.handleSessionMessage(message, panel);
-      if (message?.type === "agenthub:control") void this.handleControlMessage(message);
+      if (message?.type === "agenthub:control") void this.handleControlMessage(message, panel);
       if (message?.type === "agenthub:http") void this.handleHttpMessage(message, panel);
       if (message?.type === "agenthub:runtime-changed") {
         void this.refreshPanelShellIfReleaseChanged({ clientReady: true }).catch(() => {});
@@ -339,11 +340,21 @@ class WorkLogViewProvider {
     return true;
   }
 
-  async handleControlMessage(message) {
+  async handleControlMessage(message, panel = this.panel) {
     const id = String(message?.id ?? "");
     try {
       const bridge = await this.currentBridge();
       const action = String(message.action ?? "");
+      if (action === "voice-dictation-window") {
+        const signal = AbortSignal.any([this.panelRender.signal, AbortSignal.timeout(175_000)]);
+        const result = await openVoiceCapture({
+          bridge, runtimeRoot: await bridge.runtimeReleaseRoot(),
+          openExternal: href => vscode.env.openExternal(vscode.Uri.parse(href)),
+          signal,
+        });
+        if (this.panel === panel) await panel.webview.postMessage({ type: "agenthub:control-result", id, ok: true, result });
+        return;
+      }
       if (action === "resolve-attachment") {
         const target = await bridge.attachmentPath(message.params?.id);
         await this.panel?.webview.postMessage({
@@ -427,7 +438,7 @@ class WorkLogViewProvider {
         result,
       });
     } catch (error) {
-      await this.panel?.webview.postMessage({
+      await (this.panel === panel ? panel : null)?.webview.postMessage({
         type: "agenthub:control-result",
         id,
         ok: false,

@@ -193,6 +193,8 @@ export function createDesktopApplicationRouter({
       "compact-context": handlers.compactContext,
       "open-attachment": handlers.openAttachment,
       "attachment-upload": handlers.uploadAttachment,
+      "voice-dictation-chunk": handlers.voiceDictationChunk,
+      "voice-dictation-finish": handlers.voiceDictationFinish,
       "browse-directory": handlers.browseDirectory,
       "submit-bug-report": handlers.submitBugReport,
       "report-diagnostic": handlers.reportDiagnostic,

@@ -314,6 +314,8 @@ const composer = document.querySelector("[data-composer]");
 const composerGrow = document.querySelector("[data-composer-grow]");
 const composerInput = document.querySelector("[data-composer-input]");
 const composerSend = document.querySelector("[data-composer-send]");
+const composerVoice = document.querySelector("[data-composer-voice]");
+let voiceRecording = null;
 const composerEmojiPicker = window.AgentHubComposerEmojiPicker?.create(composer, {
   onOpen: closeSlashMenu,
   onSelect: (emoji) => insertTextAtCaret(composerInput, emoji),
@@ -10537,10 +10539,72 @@ function updateSendState() {
   const preparing = currentAttachmentPreviews().length > 0;
   composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
     || preparing || Boolean(currentAnnotationPreview());
+  if (composerVoice) {
+    composerVoice.disabled = voiceRecording ? !voiceRecording.capture : !state.selectedId;
+  }
   composerQuickMessages?.querySelectorAll("button").forEach((button) => {
     button.disabled = !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
   });
 }
+
+function voiceRecordingLabel(label, recording = false) {
+  composerVoice.title = label;
+  composerVoice.setAttribute("aria-label", label);
+  composerVoice.setAttribute("aria-pressed", String(recording));
+  updateSendState();
+}
+
+composerVoice?.addEventListener("click", async () => {
+  if (voiceRecording) {
+    voiceRecording.capture?.stop();
+    return;
+  }
+  const task = captureComposerTaskOperation();
+  if (!task) return;
+  const target = { controller: new AbortController(), capture: null };
+  voiceRecording = target;
+  const { signal } = target.controller;
+  try {
+    let result;
+    if (window.__agentHubVscode) {
+      voiceRecordingLabel("Диктовка в окне браузера");
+      result = await window.AgentHubVoiceControl.openInBrowser();
+    } else {
+      voiceRecordingLabel("Подключаю микрофон…");
+      target.capture = await window.AgentHubVoiceCapture.open(signal);
+      voiceRecordingLabel("Завершить запись", true);
+      const audio = await target.capture.recording;
+      target.capture = null;
+      voiceRecordingLabel("Распознаю…");
+      result = await window.AgentHubVoiceCapture.upload(
+        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal,
+      );
+    }
+    signal.throwIfAborted();
+    const text = result?.text?.trim();
+    if (!text) {
+      showToast("Речь не распознана. Попробуй ещё раз.");
+      return;
+    }
+    if (!composerTaskOperationCurrent(task, { allowDraftEdits: true })) {
+      showToast(`Поток изменился. Распознано "${text}".`);
+      return;
+    }
+    const draft = composerDraftSnapshot(task.taskId);
+    const separator = draft.text && !/\s$/u.test(draft.text) ? " " : "";
+    composerDraftReconciliation.save(task.taskId, {
+      ...draft, text: draft.text + separator + text,
+    }, { userEdited: true });
+    if (state.selectedId === task.taskId) restoreDraft();
+    else showToast("Текст добавлен в исходный черновик.");
+  } catch (error) {
+    if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
+  } finally {
+    voiceRecording = null;
+    voiceRecordingLabel("Голосовой ввод");
+  }
+});
+window.addEventListener("pagehide", () => voiceRecording?.controller.abort());
 
 composerInput.addEventListener("input", () => {
   autosizeComposer();
@@ -12163,7 +12227,7 @@ function prepareForRuntimeReload() {
     draftsPersisted,
     drafts: drafts.values(),
     modalOpen,
-    requestPending: pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
+    requestPending: Boolean(voiceRecording) || pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
     bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim() || bugReportAttachments.length),
     bugReportSending,
   })) return false;

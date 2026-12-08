@@ -120,6 +120,7 @@ const GITHUB_OAUTH_CONTROL_ACTIONS = [
   "disconnect-github-account",
 ];
 const CONTROL_ACTIONS = new Set([
+  "voice-dictation-chunk", "voice-dictation-finish",
   ...GITHUB_OAUTH_CONTROL_ACTIONS,
   "snapshot",
   "task-history",
@@ -4698,6 +4699,8 @@ export class JournalStore extends DurableObject {
             : attachmentRecord);
         }
         command.status = payload.ok ? "completed" : "failed";
+        // The fingerprint can answer an exact replay after the audio is delivered.
+        if (command.action === "voice-dictation-chunk") delete command.params;
         command.updatedAt = now;
         const previousAvailabilityKey = command.availabilityKey;
         const previousExpiryKey = command.expiryKey;

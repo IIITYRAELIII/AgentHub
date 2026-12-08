@@ -741,6 +741,29 @@ function syncChunkRequest({
   });
 }
 
+test("Worker delivers a dictation chunk and keeps its receipt without the audio", async () => {
+  const { JournalStore } = await loadWorker();
+  const storage = new MemoryStorage();
+  const store = new JournalStore({ storage }, {});
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const command = {
+    id, action: "voice-dictation-chunk", userId: "42",
+    params: { id: "287a2612-3913-40e8-9d28-7ac0b2f3fdeb", index: 0, audio: "YXVkaW8=" },
+  };
+  const post = (route, value) => store.fetch(new Request("https://journal.internal/control/" + route, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
+  }));
+  assert.equal((await post("enqueue", command)).status, 202);
+  const pulled = await (await post("pull", { limit: 1 })).json();
+  assert.deepEqual(pulled.commands[0].params, command.params);
+  assert.equal((await post("result", { id, userId: "42", ok: true, result: { accepted: true } })).status, 200);
+  assert.equal((await storage.get(`control:command:${id}`)).params, undefined);
+  const repeated = await post("enqueue", command);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual((await repeated.json()).result, { accepted: true });
+  assert.deepEqual((await (await post("pull", { limit: 1 })).json()).commands, []);
+});
+
 test("Worker relay authenticates, isolates, executes once, and returns results", async () => {
   const workerModule = await loadWorker();
   const storage = new MemoryStorage();

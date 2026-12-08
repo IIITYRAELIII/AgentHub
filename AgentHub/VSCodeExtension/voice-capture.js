@@ -1,0 +1,96 @@
+"use strict";
+
+const { randomBytes, randomUUID } = require("node:crypto");
+const { once } = require("node:events");
+const { readFile } = require("node:fs/promises");
+const { createServer } = require("node:http");
+const path = require("node:path");
+
+const CHUNK_BYTES = 24 * 1024;
+const MAX_BYTES = 512 * 1024;
+
+async function transcribe(bridge, audio, signal) {
+  const id = randomUUID();
+  const count = Math.ceil(audio.length / CHUNK_BYTES);
+  for (let index = 0; index < count; index += 1) {
+    signal.throwIfAborted();
+    const data = audio.subarray(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES);
+    const receipt = await bridge.control("voice-dictation-chunk", { id, index, audio: data.toString("base64") });
+    if (!receipt?.accepted) throw new Error("Hub не подтвердил получение записи.");
+  }
+  signal.throwIfAborted();
+  return bridge.control("voice-dictation-finish", { id, count });
+}
+
+async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal }) {
+  const assets = path.join(runtimeRoot, "assets", "web-app");
+  const [html, script] = await Promise.all([
+    readFile(path.join(assets, "voice-capture.html")),
+    readFile(path.join(assets, "voice-capture.js")),
+  ]);
+  signal.throwIfAborted();
+  const base = "/" + randomBytes(24).toString("base64url") + "/";
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const cancelled = new AbortController();
+  const captureSignal = AbortSignal.any([signal, cancelled.signal]);
+  let origin;
+  let inFlight = false;
+  const server = createServer(async (request, response) => {
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+    if (request.method === "GET" && request.url === base) {
+      return response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
+    }
+    if (request.method === "GET" && request.url === base + "voice-capture.js") {
+      return response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(script);
+    }
+    if (request.method !== "POST" || request.headers.origin !== origin) {
+      return response.writeHead(404).end();
+    }
+    if (request.url === base + "cancel") {
+      response.writeHead(204).end();
+      cancelled.abort();
+      return;
+    }
+    if (request.url !== base + "audio") return response.writeHead(404).end();
+    if (inFlight) return response.writeHead(409).end();
+    inFlight = true;
+    try {
+      const fragments = [];
+      let size = 0;
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > MAX_BYTES) throw new Error("Запись превышает размер запроса Hub.");
+        fragments.push(chunk);
+      }
+      if (!size) throw new Error("Микрофон не записал звук.");
+      const result = await transcribe(bridge, Buffer.concat(fragments), captureSignal);
+      response.writeHead(200, { "Content-Type": "application/json" }).end("{}", () => resolve(result));
+    } catch (error) {
+      inFlight = false;
+      response.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: error.message }));
+    }
+  });
+  const abort = () => {
+    server.closeAllConnections();
+    reject(new Error("Окно диктовки закрылось или время ожидания вышло."));
+  };
+  captureSignal.addEventListener("abort", abort, { once: true });
+  void promise.catch(() => {});
+  try {
+    const listening = once(server, "listening", { signal: captureSignal });
+    server.listen(0, "127.0.0.1");
+    await listening;
+    server.unref();
+    origin = "http://127.0.0.1:" + server.address().port;
+    if (!await openExternal(origin + base)) throw new Error("Не удалось открыть окно записи в браузере.");
+    return await promise;
+  } finally {
+    captureSignal.removeEventListener("abort", abort);
+    server.close();
+  }
+}
+
+module.exports = { openVoiceCapture };

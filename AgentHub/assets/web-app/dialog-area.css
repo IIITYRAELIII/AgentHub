@@ -2219,6 +2219,32 @@ html[data-view="chat"][data-surface][data-theme] {
   width: 30px;
 }
 
+.composer-send-actions {
+  align-items: center;
+  display: flex;
+  gap: 4px;
+  grid-column: -2 / -1;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.composer-voice {
+  color: var(--dialog-text-2);
+  flex: none;
+  height: 30px;
+  width: 30px;
+}
+
+.composer-voice svg {
+  width: 19px;
+  height: 19px;
+}
+
+.composer-voice[aria-pressed="true"] {
+  color: var(--dialog-danger);
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+
 .composer-send:hover:not(:disabled),
 .composer-send:focus-visible:not(:disabled) {
   background: var(--dialog-accent-press);
