@@ -1532,5 +1532,5 @@ It confirms the catalog write and its required effects before returning,
 without waiting for a full desktop snapshot or a separate host-state flush.
 Older clients retain the full response. The current client correlates the
 control request, durable acknowledgement, snapshot readback and paint using
-the same interaction ID. Stream drop records the optimistic paint separately
-from the confirmed readback.
+the same interaction ID. Rename and Stream drop record the projected paint
+separately from the confirmed readback. A refused write clears its projection.

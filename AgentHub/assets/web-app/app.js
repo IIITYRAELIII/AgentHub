@@ -4670,14 +4670,14 @@ let activeStreamTabDrag = null;
 let streamDropMarker = null;
 let canonicalStreamMoveTasks = [];
 const pendingStreamMoves = new Map();
-const confirmedCatalogNames = { workspace: new Map(), stream: new Map() };
+const projectedCatalogNames = { workspace: new Map(), stream: new Map() };
 let canonicalWorkspaceModels = [];
 
 function projectCatalogNames(tasks) {
-  if (!confirmedCatalogNames.workspace.size && !confirmedCatalogNames.stream.size) return tasks;
+  if (!projectedCatalogNames.workspace.size && !projectedCatalogNames.stream.size) return tasks;
   return tasks.map((task) => {
-    const workspace = confirmedCatalogNames.workspace.get(workspaceKey(task));
-    const stream = confirmedCatalogNames.stream.get(streamKey(task));
+    const workspace = projectedCatalogNames.workspace.get(workspaceKey(task));
+    const stream = projectedCatalogNames.stream.get(streamKey(task));
     if (!workspace && !stream) return task;
     return {
       ...task,
@@ -4688,7 +4688,7 @@ function projectCatalogNames(tasks) {
 }
 
 function projectWorkspaceNames() {
-  const names = confirmedCatalogNames.workspace;
+  const names = projectedCatalogNames.workspace;
   return canonicalWorkspaceModels.map((workspace) => {
     const record = names.get(workspace.id);
     return record ? { ...workspace, name: record.name } : workspace;
@@ -14402,8 +14402,8 @@ const AgentHub = {
       transientAnswerArrivalTaskIds = new Set();
     }
   },
-  showConfirmedCatalogName(kind, { id, name, displayName }) {
-    const records = confirmedCatalogNames[kind];
+  projectCatalogName(kind, { id, name, displayName }) {
+    const records = projectedCatalogNames[kind];
     const record = { name, displayName };
     records.set(id, record);
     const render = () => {

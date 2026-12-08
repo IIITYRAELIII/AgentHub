@@ -6235,19 +6235,34 @@ const pendingCatalogReadbacks = new Map();
 async function commitCatalogChange(action, params, finish) {
   const started = commandTrace.now();
   const clientTraceId = params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
-  const response = await control(action, { ...params, clientTraceId, catalogReceipt: true });
+  const kind = action === "rename-workspace" ? "workspace" : action === "rename-stream" ? "stream" : "";
+  let release = finish;
+  if (kind) {
+    release = agentHub.projectCatalogName(kind, {
+      id: params.workspaceId || params.streamId, name: params.name,
+    });
+    commandTrace.afterPaint("ui-render", "catalog-name-optimistic-paint", started, clientTraceId);
+  }
+  let response;
+  try {
+    response = await control(action, { ...params, clientTraceId, catalogReceipt: true });
+  } catch (error) {
+    if (kind) {
+      release();
+      commandTrace.afterPaint("ui-render", "catalog-name-rollback-paint", started, clientTraceId);
+    }
+    throw error;
+  }
   if (response?.catalogCommitted !== true) {
     applySnapshot(response);
-    finish?.();
+    release?.();
     commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
     return;
   }
   commandTrace.record("ui-control", "catalog-commit-received", commandTrace.now() - started, clientTraceId);
-  let release = finish;
-  if (response.catalogName) {
-    const kind = action === "rename-workspace" ? "workspace" : "stream";
-    release = agentHub.showConfirmedCatalogName(kind, response.catalogName);
-    commandTrace.afterPaint("ui-render", "catalog-name-painted", started, clientTraceId);
+  if (response.catalogName && (response.catalogName.name !== params.name
+    || (response.catalogName.displayName && response.catalogName.displayName !== params.name))) {
+    release = agentHub.projectCatalogName(kind, response.catalogName);
   }
   pendingCatalogReadbacks.set(clientTraceId, () => {
     release?.();
