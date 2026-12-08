@@ -74,6 +74,7 @@ export function createDesktopReadSystemWiring({
       },
       board: {
         get snapshotRevision() { return services.taskBoardSnapshotRevision?.(); },
+        get catalogRevision() { return services.workspaceCatalogRevision?.(); },
         snapshot: services.taskBoardSnapshot,
         workspaces: services.taskBoardWorkspaces,
         workspaceFolderCatalog: services.workspaceFolderCatalog,
