@@ -4676,8 +4676,8 @@ let canonicalWorkspaceModels = [];
 function projectCatalogNames(tasks) {
   if (!projectedCatalogNames.workspace.size && !projectedCatalogNames.stream.size) return tasks;
   return tasks.map((task) => {
-    const workspace = projectedCatalogNames.workspace.get(workspaceKey(task));
-    const stream = projectedCatalogNames.stream.get(streamKey(task));
+    const workspace = projectedCatalogNames.workspace.get(workspaceKey(task))?.at(-1);
+    const stream = projectedCatalogNames.stream.get(streamKey(task))?.at(-1);
     if (!workspace && !stream) return task;
     return {
       ...task,
@@ -4690,7 +4690,7 @@ function projectCatalogNames(tasks) {
 function projectWorkspaceNames() {
   const names = projectedCatalogNames.workspace;
   return canonicalWorkspaceModels.map((workspace) => {
-    const record = names.get(workspace.id);
+    const record = names.get(workspace.id)?.at(-1);
     return record ? { ...workspace, name: record.name } : workspace;
   });
 }
@@ -6267,20 +6267,20 @@ document.addEventListener("drop", (event) => {
   const { streamId } = drag;
   const { workspaceId, beforeStreamId } = destination;
   event.preventDefault();
-  finishStreamTabDrag(drag);
-  suppressStreamTabClick = true;
   const trace = window.AgentHubCommandTrace;
   const started = trace.now();
+  finishStreamTabDrag(drag);
+  suppressStreamTabClick = true;
   const clientTraceId = trace.newId();
   const move = { streamId, workspaceId, beforeStreamId };
   pendingStreamMoves.set(clientTraceId, move);
   window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
   trace.afterPaint("ui-render", "stream-move-optimistic-paint", started, clientTraceId);
   emit("stream:move", {
-    ...move, clientTraceId,
-    finish: (rejected = false) => {
+    ...move, clientTraceId, started,
+    finish: (rejected = false, render = true) => {
       if (!pendingStreamMoves.delete(clientTraceId)) return;
-      window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
+      if (render) window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
       if (rejected) trace.afterPaint("ui-render", "stream-move-rollback-paint", started, clientTraceId);
     },
   }, clientTraceId);
@@ -14407,8 +14407,10 @@ const AgentHub = {
   },
   projectCatalogName(kind, { id, name, displayName }) {
     const records = projectedCatalogNames[kind];
-    const record = { name, displayName };
-    records.set(id, record);
+    const record = { name, displayName: displayName || name };
+    const pending = records.get(id) ?? [];
+    pending.push(record);
+    records.set(id, pending);
     const render = () => {
       state.tasks = projectCatalogNames(projectStreamMoves(canonicalStreamMoveTasks));
       if (kind === "workspace") state.workspaces = projectWorkspaceNames();
@@ -14419,11 +14421,22 @@ const AgentHub = {
       renderStreamChatDeck();
     };
     render();
-    return () => {
-      if (records.get(id) !== record) return;
-      records.delete(id);
-      render();
+    const release = (redraw = true) => {
+      const index = pending.indexOf(record);
+      if (index < 0) return;
+      const visible = index === pending.length - 1;
+      pending.splice(index, 1);
+      if (!pending.length) records.delete(id);
+      if (visible && redraw) render();
     };
+    release.update = (catalogName) => {
+      const confirmedDisplayName = catalogName.displayName || catalogName.name;
+      if (record.name === catalogName.name && record.displayName === confirmedDisplayName) return;
+      record.name = catalogName.name;
+      record.displayName = confirmedDisplayName;
+      if (pending.at(-1) === record) render();
+    };
+    return release;
   },
   setWorkspaces(workspaces, columnOrder = [], catalog = null) {
     const foldersChanged = folderCatalogController.setCatalog(catalog);

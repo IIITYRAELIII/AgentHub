@@ -219,6 +219,8 @@ export function createDesktopSnapshotFactory({
       return boardStateCache;
     }
     const state = {
+      // Capture before reading hierarchy so a racing writer cannot certify older data.
+      catalogRevision: board.catalogRevision ?? null,
       workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
       workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
       archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
@@ -971,6 +973,7 @@ export function createDesktopSnapshotFactory({
     }));
     const snapshot = {
       apiVersion: protocol,
+      catalogRevision: boardState.catalogRevision,
       workspaceFolders: boardState.workspaceFolders,
       workspaces,
       archivedWorkspaces,

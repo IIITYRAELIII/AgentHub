@@ -264,6 +264,7 @@ export function createDesktopShellComposition({
       archivedWorkspaces: () => workspaceCatalogStore.archivedWorkspaces(),
       taskBoardSnapshot: (options) => taskBoard.snapshot({ ...options, compactPresentation: true }),
       taskBoardSnapshotRevision: () => taskBoard.snapshotRevision,
+      workspaceCatalogRevision: () => workspaceCatalogStore.snapshotRevision,
       taskBoardWorkspaces: () => taskBoard.workspaces(),
       taskBoardLayout: () => taskBoard.layout(),
       catalogStale: () => taskCatalogService.stale,
@@ -368,6 +369,7 @@ export function createDesktopShellComposition({
     // the separate runtime-state flush and a new full snapshot in the response.
     if (catalogReceipt) return {
       catalogCommitted: true,
+      catalogRevision: workspaceCatalogStore.snapshotRevision,
       ...(rename ? { catalogName: { id: result.id, name: result.name, displayName: result.displayName } } : {}),
     };
     await measure(`${stagePrefix}-state-save`, () => saveState());

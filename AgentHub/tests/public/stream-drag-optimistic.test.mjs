@@ -176,3 +176,103 @@ test("Pinned Stream drops preserve catalog order and write through a held snapsh
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
 });
+
+test("Catalog readback keeps Stream tabs through old snapshots and overlapping writes", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    page.setDefaultTimeout(8_000);
+    const original = { ...snapshot(), catalogRevision: "4:1" };
+    original.settings.streamOrderMode = "manual";
+    original.workspaces.push({ id: "empty", name: "Empty Workspace", kind: "project", streams: [] });
+    const diagnostics = await openFixture(page, { fixtureSnapshot: original });
+    await page.evaluate(() => {
+      window.AgentHub.setSelection({ streamOrderMode: "manual" });
+      const bridge = window.__fixtureBridge;
+      const send = bridge.postMessage.bind(bridge);
+      const writes = [], reads = [];
+      window.__catalogWrites = writes;
+      window.__catalogReads = reads;
+      window.__catalogReply = (id, result, error) => window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "agenthub:control-result", id, ok: !error, error, result },
+      }));
+      bridge.postMessage = (message) => {
+        if (["rename-stream", "move-stream"].includes(message.action)) writes.push(message);
+        else if (message.action === "snapshot") reads.push(message);
+        else send(message);
+      };
+    });
+    const read = async (result) => {
+      await page.waitForFunction(() => window.__catalogReads.length > 0);
+      await page.evaluate((snapshot) => window.__catalogReply(window.__catalogReads.shift().id, snapshot), result);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+    const askRead = () => page.evaluate(() => document.querySelector("[data-provider-connection-retry]").click());
+    const write = async (index, result, error) => {
+      await page.waitForFunction((index) => window.__catalogWrites.length > index, index);
+      await page.evaluate(({ index, result, error }) => (
+        window.__catalogReply(window.__catalogWrites[index].id, result, error)
+      ), { index, result, error });
+    };
+    const rename = async (name) => {
+      await page.locator("[data-dialog-settings-toggle]").click();
+      await page.locator("[data-dialog-stream-name]").fill(name);
+      await page.locator("[data-stream-card-submit]").click();
+    };
+    const tabs = page.locator("[data-stream-tabs]");
+    const first = "[data-stream-tab-id='stream-a']";
+    const name = () => tabs.locator(first).first().getAttribute("data-stream-name");
+
+    await rename("Stream A1");
+    assert.equal(await name(), "Stream A1");
+    await askRead();
+    await read({ ...original, version: "read-before-ack" });
+    assert.equal(await name(), "Stream A1");
+
+    await write(0, { catalogCommitted: true, catalogRevision: "4:2",
+      catalogName: { id: "stream-a", name: "Stream A1" } });
+    await page.locator("[data-dialog-settings]").waitFor({ state: "hidden" });
+    await read({ notModified: true, version: "read-before-ack" });
+    assert.equal(await name(), "Stream A1");
+
+    await rename("Stream A2");
+    assert.equal(await name(), "Stream A2");
+    await write(1, {}, "Rename refused");
+    await page.waitForFunction(() => document.body.textContent.includes("Rename refused"));
+    assert.equal(await name(), "Stream A1");
+    await page.locator("[data-stream-card-cancel]").click();
+
+    await askRead();
+    await read({ ...original, version: "late-after-ack" });
+    assert.equal(await name(), "Stream A1");
+    const renamed = structuredClone(original);
+    renamed.catalogRevision = "4:2";
+    renamed.version = "renamed";
+    // The conversation mirror can still show the original name.
+    Object.assign(renamed.workspaces[0].streams[0], { name: "Stream A1", displayName: "Stream A1" });
+    await askRead();
+    await read(renamed);
+    assert.equal(await name(), "Stream A1");
+    await askRead();
+    await read({ ...original, version: "late-after-confirmation" });
+    assert.equal(await name(), "Stream A1");
+
+    assert.equal((await drag(page, first, "[data-workspace-select='empty']", 0.5)).marker, "below");
+    assert.equal(await tabs.getAttribute("data-workspace-id"), "empty");
+    await write(2, { catalogCommitted: true, catalogRevision: "5:2" });
+    await read({ ...renamed, version: "read-before-move" });
+    assert.equal(await tabs.getAttribute("data-workspace-id"), "empty");
+    const moved = structuredClone(renamed);
+    moved.catalogRevision = "5:2";
+    moved.version = "moved";
+    const movedStream = moved.workspaces[0].streams.shift();
+    moved.workspaces[1].streams.push(movedStream);
+    await askRead();
+    await read(moved);
+    assert.equal(await tabs.getAttribute("data-workspace-id"), "empty");
+    await askRead();
+    await read({ ...renamed, version: "late-after-move-confirmation" });
+    assert.equal(await tabs.getAttribute("data-workspace-id"), "empty");
+    assert.deepEqual(diagnostics, []);
+  } finally { await browser.close(); }
+});
