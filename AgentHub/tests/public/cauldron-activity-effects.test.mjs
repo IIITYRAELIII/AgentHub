@@ -396,6 +396,47 @@ test("The head leads a fading trail and the lower ready line fades at both ends"
   } finally { await browser.close(); }
 });
 
+test("Stream settings explain reduced motion only when it suppresses the selected effect", async () => {
+  const browser = await launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+    await open(page);
+    await page.locator('[data-panel-open="settings"]').click();
+    const prefs = page.locator("[data-stream-preferences]");
+    const note = prefs.getByRole("status", { includeHidden: true }).filter({ hasText: "уменьшение движения" });
+    const dynamic = prefs.getByRole("button", { name: "Динамичный" });
+    const stationary = prefs.getByRole("button", { name: "Статичный" });
+    for (const theme of ["cauldron", "nexus"]) {
+      await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+      await stationary.click();
+      await dynamic.click();
+      for (const preference of ["reduce", "no-preference", "reduce"]) {
+        await page.emulateMedia({ reducedMotion: preference });
+        await frames(page);
+        const reduced = preference === "reduce";
+        assert.equal(await dynamic.getAttribute("aria-pressed"), "true");
+        assert.equal(await page.evaluate(() => localStorage.getItem("agent-hub-stream-status-effect")), "dynamic");
+        assert.equal(await note.isVisible(), reduced);
+        assert.equal(await page.locator('.stream-tab[data-stream-tab-id="stream-1"] .stream-run-track').isVisible(), false);
+        for (const selector of [TAB, ".task-workspace-item[data-running]"]) {
+          const card = page.locator(selector).first();
+          const track = card.locator(".stream-run-track");
+          const sprite = card.locator(".stream-run-sprite");
+          assert.equal(await track.isVisible(), reduced || theme !== "nexus");
+          assert.equal(await track.evaluate(el => getComputedStyle(el).animationName),
+            !reduced && theme !== "nexus" ? "stream-track-clockwise" : "none");
+          if (theme === "nexus") assert.equal(await sprite.evaluate(el => getComputedStyle(el, "::before").animationName),
+            reduced ? "none" : "stream-sprite-clockwise");
+        }
+      }
+      if (process.env.AGENT_HUB_TEST_EVIDENCE_DIR) await evidence(`motion-settings-${theme}.png`, await prefs.screenshot());
+      await stationary.click();
+      assert.equal(await stationary.getAttribute("aria-pressed"), "true");
+      assert.equal(await note.isVisible(), false);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus: the running highlight follows the full frame without resetting on snapshots", async () => {
   const browser = await launch();
   try {
