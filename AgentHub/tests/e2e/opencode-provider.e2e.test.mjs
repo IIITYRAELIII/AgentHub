@@ -412,7 +412,9 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
     const id = modelWires.push({ tools, outputs });
     if (id === 1 && tools.includes("shell")) {
       const program = "console.log(Object.keys(process.env).some(k => /^(?:AGENT_HUB_KEY_|OPENCODE_CONFIG_CONTENT$|OPENCODE_SERVER_PASSWORD$)/i.test(k)) ? 0 : 712645)";
-      toolResponse(response, id, "shell", { command: `node -e "${program}"`, workdir: directory });
+      const executable = process.execPath.replaceAll("\\", "/").replaceAll("'", "''");
+      const command = `& '${executable}' -e "${program}"; node -p 836279`;
+      toolResponse(response, id, "shell", { command, workdir: directory });
     } else if (id === 2 && tools.includes("skill")) {
       toolResponse(response, id, "skill", { id: "fixture-skill" });
     } else if (tools.includes(mcpTool)) {
@@ -443,6 +445,13 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
       host: "127.0.0.1", port, token, facades: [{ id: "1c-mcp" }],
     }));
     await server.vault.update("openai", "synthetic-only");
+    const inheritedPathExt = process.env.PATHEXT;
+    try {
+      delete process.env.PATHEXT;
+      await server.connect();
+    } finally {
+      if (inheritedPathExt !== undefined) process.env.PATHEXT = inheritedPathExt;
+    }
     const terminals = new Map();
     const provider = createOpenCodeProvider({
       server, creationTarget: () => ({ projectRoot: directory, title: "Native host tools" }),
@@ -460,7 +469,11 @@ test("managed OpenCode uses 1C MCP across modes and applies Work auto-approval t
     assert.ok(modelWires[0].tools.includes("skill"), JSON.stringify(modelWires[0].tools));
     assert.ok(modelWires[0].tools.includes(mcpTool), JSON.stringify(modelWires[0].tools));
     assert.deepEqual(mcpCalls, ["fixture_write"]);
-    for (const [index, marker] of [[1, "712645"], [2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
+    const shellOutput = modelWires[1].outputs[0]?.output;
+    assert.equal(typeof shellOutput, "string", JSON.stringify(shellOutput));
+    assert.deepEqual(shellOutput.trim().split(/\r?\n/u), ["712645", "836279"],
+      "shell captures an absolute executable and resolves a command by name");
+    for (const [index, marker] of [[2, "SKILL-INSTRUCTIONS-OK"], [3, "BROKER-TOOL-OK"]]) {
       assert.ok(JSON.stringify(modelWires[index].outputs).includes(marker), marker);
     }
     settings.mode = "plan";
