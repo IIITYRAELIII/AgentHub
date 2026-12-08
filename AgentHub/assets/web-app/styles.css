@@ -8007,15 +8007,25 @@ html[data-surface="mobile"]
   transform: translateX(calc(-50% + var(--stream-drop-phase, 0px)));
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"] [data-stream-drop-marker="between"] > .stream-drop-indicator {
+  --stream-drop-frame-gap: 0.5px;
+  --stream-drop-radius: calc(var(--shell-stream-tab-radius, var(--dialog-tab-radius, 3px))
+    + var(--stream-drop-stroke) + var(--stream-drop-frame-gap));
+  /* Paint the borders on integral bounds, then place the half-pixel clearance. */
+  inset-block: calc(var(--stream-drop-block-start) - var(--stream-drop-stroke) - 2 * var(--stream-drop-frame-gap))
+    calc(var(--stream-drop-block-end) - var(--stream-drop-stroke));
+  translate: 0 var(--stream-drop-frame-gap);
+}
+
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::before {
   border-left: 0;
-  border-radius: 0 10px 10px 0;
+  border-radius: 0 var(--stream-drop-radius, 10px) var(--stream-drop-radius, 10px) 0;
   inset: 0 var(--stream-drop-joint) 0 0;
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::after {
   border-right: 0;
-  border-radius: 10px 0 0 10px;
+  border-radius: var(--stream-drop-radius, 10px) 0 0 var(--stream-drop-radius, 10px);
   inset: 0 0 0 var(--stream-drop-joint);
 }
 

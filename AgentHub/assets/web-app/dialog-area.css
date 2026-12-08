@@ -189,6 +189,12 @@ html[data-view="chat"][data-surface][data-theme] {
   overflow: hidden;
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"]
+  .stream-tabs-track:has(> [data-stream-drop-marker="between"]) {
+  clip-path: inset(-6px 0);
+  overflow: visible;
+}
+
 .stream-tab-group {
   align-items: stretch;
   display: flex;
