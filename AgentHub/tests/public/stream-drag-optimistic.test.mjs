@@ -92,4 +92,3 @@ test("Stream drop paints the destination before acknowledgement and rolls back a
     assert.deepEqual(diagnostics, []);
   } finally { await browser.close(); }
 });
-

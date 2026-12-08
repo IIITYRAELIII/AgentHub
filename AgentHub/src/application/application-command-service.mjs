@@ -19,7 +19,7 @@ export function commandTaskTarget(params) {
   };
 }
 
-export function createApplicationCommandService({ handlers }) {
+export function createApplicationCommandService({ handlers, commandTrace = null }) {
   if (!handlers || typeof handlers !== "object") throw new TypeError("command handlers are required");
   const required = [
     "selectTask", "createTask", "rotateStream", "renameTask", "archiveTask",
@@ -41,6 +41,13 @@ export function createApplicationCommandService({ handlers }) {
     return target;
   };
 
+  const startQueueWait = ({ payload, type }) => {
+    const span = commandTrace?.startBestEffortSpan?.({
+      commandId: payload.clientTraceId, stage: "catalog-command-queue", transport: "runtime",
+      metadata: { action: type.replace(".", "-") },
+    });
+    return () => span?.finish({ outcome: "succeeded" });
+  };
   const bus = new ApplicationCommandBus()
     .register("task.select", {
       mutating: true,
@@ -91,7 +98,7 @@ export function createApplicationCommandService({ handlers }) {
       handler: ({ payload }) => handlers.resolveApproval(payload),
     })
     .register("workspace.rename", {
-      mutating: true, target: "none", lane: "global",
+      mutating: true, target: "none", lane: "global", startQueueWait,
       handler: ({ payload }) => handlers.renameWorkspace(payload),
     })
     .register("workspace.settings.update", {
@@ -148,7 +155,7 @@ export function createApplicationCommandService({ handlers }) {
       handler: ({ payload }) => handlers.mergeWorkspaces(payload),
     })
     .register("stream.rename", {
-      mutating: true, target: "none", lane: "global",
+      mutating: true, target: "none", lane: "global", startQueueWait,
       handler: ({ payload }) => handlers.renameStream(payload),
     })
     .register("stream.archive", {
@@ -168,7 +175,7 @@ export function createApplicationCommandService({ handlers }) {
       handler: ({ payload }) => handlers.updateStreamDeveloperRules(payload),
     })
     .register("stream.move", {
-      mutating: true, target: "none", lane: "global",
+      mutating: true, target: "none", lane: "global", startQueueWait,
       handler: ({ payload }) => handlers.moveStream(payload),
     });
 

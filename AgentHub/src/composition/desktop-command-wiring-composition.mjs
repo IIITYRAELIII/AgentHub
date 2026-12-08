@@ -146,6 +146,7 @@ export function createDesktopCommandWiring({
   );
 
   commands = createDesktopCommandComposition({
+    commandTrace: services.commandTrace,
     taskService: {
       catalog: services.catalogEntries,
       refreshCatalog: services.refreshCatalog,

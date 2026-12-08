@@ -5681,8 +5681,10 @@ function saveSettingsCard(draft, dialog, intent, payload, isCurrent, close) {
     dialog.removeAttribute("aria-busy");
     return true;
   };
+  const clientTraceId = window.AgentHubCommandTrace.newId();
   emit(intent, {
     ...payload,
+    clientTraceId,
     resolve: () => { if (finish()) close(); },
     reject: (error) => {
       if (!finish()) return;
@@ -5690,7 +5692,7 @@ function saveSettingsCard(draft, dialog, intent, payload, isCurrent, close) {
       errorOutput.hidden = false;
       errorOutput.focus({ preventScroll: true });
     },
-  });
+  }, clientTraceId);
 }
 
 function agentRulesText(value) {

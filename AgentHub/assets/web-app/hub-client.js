@@ -5980,7 +5980,7 @@ agentHub.on("workspace:create", ({
 }, reject));
 agentHub.on("workspace:update", ({
   workspaceId, name, folderName, folderTarget, sourceFolderId, folderChangedByUser, comment, workingDirectory, taskPrefix, rules, releaseWorkflowEnabled, autoReviewEnabled,
-  beforeColumnId, changed, committed, resolve, reject,
+  beforeColumnId, changed, committed, resolve, reject, clientTraceId,
 }) => runAction(async () => {
   if (!lastSnapshot?.boardLayout) {
     throw new Error("Agent Hub завершает обновление runtime. Повторите действие через минуту.");
@@ -6004,7 +6004,7 @@ agentHub.on("workspace:update", ({
     committed?.("workingDirectory", "taskPrefix", "releaseWorkflowEnabled", "autoReviewEnabled");
   }
   if (edited("name") && workspace.kind !== "system" && name !== workspace.name) {
-    await commitCatalogChange("rename-workspace", { workspaceId, name });
+    await commitCatalogChange("rename-workspace", { workspaceId, name, clientTraceId });
     committed?.("name");
   }
   if (edited("comment") && comment !== String(workspace.comment ?? "")) {
@@ -6234,7 +6234,7 @@ const pendingCatalogReadbacks = new Map();
 
 async function commitCatalogChange(action, params, finish) {
   const started = commandTrace.now();
-  const clientTraceId = params.clientTraceId || commandTrace.newId();
+  const clientTraceId = params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
   const response = await control(action, { ...params, clientTraceId, catalogReceipt: true });
   if (response?.catalogCommitted !== true) {
     applySnapshot(response);
@@ -6346,7 +6346,9 @@ agentHub.on("stream:new", ({ workspaceId, streamName }) => {
   });
   return operation;
 });
-agentHub.on("stream:save-card", ({ streamId, name, settings, rules, committed, resolve, reject }) => runAction(async () => {
+agentHub.on("stream:save-card", ({
+  streamId, name, settings, rules, committed, resolve, reject, clientTraceId,
+}) => runAction(async () => {
   if (settings) {
     applySnapshot(await control("update-stream-settings", { streamId, settings, mergeSettings: true }));
     committed?.("settings");
@@ -6356,7 +6358,7 @@ agentHub.on("stream:save-card", ({ streamId, name, settings, rules, committed, r
     committed?.("rules");
   }
   if (name !== undefined) {
-    await commitCatalogChange("rename-stream", { streamId, name });
+    await commitCatalogChange("rename-stream", { streamId, name, clientTraceId });
     committed?.("name");
   }
   resolve?.();
