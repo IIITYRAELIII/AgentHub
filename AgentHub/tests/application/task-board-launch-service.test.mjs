@@ -6,6 +6,7 @@ import process from "node:process";
 import test from "node:test";
 
 import { TaskBoardLaunchService } from "../../src/application/task-board-launch-service.mjs";
+import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import {
   initializeTaskGitRepository,
   unprovenProcessTaskGit,
@@ -373,6 +374,68 @@ test("OpenCode reassignment waits for the former executor and launches once from
   assert.equal(started.target.projectRoot, "D:/task-worktree");
   assert.deepEqual(calls.filter(([kind]) => kind === "send").map(([, send]) => send.text), ["Recorded handoff text"]);
 });
+
+for (const change of ["stable", "thread", "worktree"]) {
+  test(`OpenCode assignment context is bound to the verified worktree: ${change}`, async () => {
+    const { launch, task, calls, streams, threads } = fixture({ gitWorktree: true, started: true });
+    const streamId = "stream-new";
+    streams.set(streamId, { id: streamId, workspaceId: "workspace-1", settings: { provider: "opencode" } });
+    const target = { streamId, provider: "opencode", threadId: "ses_verified", projectRoot: "D:/task-worktree" };
+    threads.set(streamId, target);
+    const lookupStarted = Promise.withResolvers();
+    const releaseLookup = Promise.withResolvers();
+    launch.taskGitWorkspaces.managedRepositoryRoot = async root => {
+      assert.equal(root, target.projectRoot);
+      lookupStarted.resolve();
+      return releaseLookup.promise;
+    };
+    const currentThread = () => threads.get(streamId);
+    const desktop = new DesktopTaskService({
+      catalog: () => [currentThread()],
+      currentThread,
+      threadsForStream: () => [currentThread()],
+      streamDetails: () => ({ workspaceName: "Agent HUB", streamName: "Destination" }),
+      samePath: (left, right) => left === right,
+      chatId: () => null,
+    });
+    const deliveries = [];
+    launch.sendMessage = async (params, context) => {
+      const route = await desktop.resolveTarget(params, context);
+      deliveries.push({ ...route, followUpMode: params.followUpMode, references: params.taskReferences });
+      return { accepted: true, threadId: route.threadId };
+    };
+
+    const turn = launch.start({ id: task.id, streamId, reassign: true, allowAutomaticLaunch: false,
+      launchRequestId: "assign-context", message: "Handoff context" });
+    await lookupStarted.promise;
+    if (change === "thread") threads.set(streamId, { ...target, threadId: "ses_other_task" });
+    if (change === "worktree") threads.set(streamId, { ...target, projectRoot: "D:/other-worktree" });
+    releaseLookup.resolve("D:/workspace");
+    const result = await turn;
+
+    assert.equal(result.task.streamId, streamId);
+    assert.equal(result.assignment.launchStatus, "separate-start");
+    assert.deepEqual(calls.map(([kind]) => kind), ["assign"]);
+    if (change === "stable") {
+      assert.equal(deliveries.length, 1);
+      assert.equal(deliveries[0].threadId, target.threadId);
+      assert.equal(deliveries[0].projectRoot, target.projectRoot);
+      assert.equal(deliveries[0].followUpMode, "queue");
+      assert.deepEqual(deliveries[0].references, [{ taskId: task.id, intent: "context" }]);
+    } else {
+      assert.deepEqual(deliveries, []);
+      assert.equal(result.delivery, null);
+      assert.equal(result.assignment.messageStatus, "target-changed");
+      Object.assign(task, { assignedStartPending: true, startHandoffStreamId: "stream-old" });
+      const continued = await launch.start({ id: task.id, streamId,
+        launchRequestId: "continue-after-change", message: "Handoff context" });
+      assert.equal(continued.target.projectRoot, target.projectRoot);
+      assert.equal(deliveries.length, 1);
+      assert.equal(deliveries[0].threadId, continued.target.threadId);
+      assert.deepEqual(deliveries[0].references, [{ taskId: task.id, intent: "start" }]);
+    }
+  });
+}
 
 test("TaskBoardLaunchService does not blindly replay an attempt after provider effects were admitted", async () => {
   const { launch, task, calls, streams } = fixture({ interruptAfterCreate: true });

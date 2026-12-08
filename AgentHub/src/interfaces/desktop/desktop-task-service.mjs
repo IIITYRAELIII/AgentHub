@@ -4,6 +4,7 @@ import {
   trustedInterstreamMessageDetails,
 } from "../../domain/interstream-message.mjs";
 import { taskDisplayTitle } from "../../domain/task-display-title.mjs";
+import { TaskBoardTargetChangedError } from "../../domain/task-board-task.mjs";
 
 const MAX_DESKTOP_RESPONSE_BYTES = 3_500_000;
 const MIN_HISTORY_RESPONSE_BYTES = 64 * 1_024;
@@ -146,7 +147,7 @@ export class DesktopTaskService {
     const launchTarget = context?.taskBoardLaunchTarget;
     if (launchTarget && (!entry || !entryMatchesReference(entry, launchTarget)
       || !this.samePath(entry.projectRoot, launchTarget.projectRoot))) {
-      throw new Error("Рабочий поток задачи сменился до приёма сообщения");
+      throw new TaskBoardTargetChangedError();
     }
     if (!entry) {
       entry = await measure("message-target-catalog-lookup", () => reference.streamId

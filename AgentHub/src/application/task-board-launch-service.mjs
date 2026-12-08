@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 
-import { TaskLifecycleBeginRejectedError, taskDisplayText, taskDisplayTitle } from "../domain/task-board-task.mjs";
+import { TaskBoardTargetChangedError, TaskLifecycleBeginRejectedError, taskDisplayText, taskDisplayTitle } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 
 function requiredMethod(value, name) {
@@ -164,16 +164,22 @@ export class TaskBoardLaunchService {
       if (!stillAssigned() || !message.trim()) return reply;
       const target = this.workspaceCatalog.activeThread(streamId);
       if (!target) return { ...reply, assignment: { ...reply.assignment, messageStatus: "requires-thread" } };
-      if (target.provider === "opencode" && taskProjectRoot({ workspace, stream: this.workspaceCatalog.stream(streamId) })
-          && this.taskGitWorkspaces?.managedRepositoryRoot
-          && !await this.taskGitWorkspaces.managedRepositoryRoot(target.projectRoot, {
-            taskId: task.id, taskNumber: task.taskNumber,
-          })) {
+      const verifyOpenCodeWorktree = target.provider === "opencode"
+        && Boolean(taskProjectRoot({ workspace, stream: this.workspaceCatalog.stream(streamId) }))
+        && typeof this.taskGitWorkspaces?.managedRepositoryRoot === "function";
+      if (verifyOpenCodeWorktree && !await this.taskGitWorkspaces.managedRepositoryRoot(target.projectRoot, {
+        taskId: task.id, taskNumber: task.taskNumber,
+      })) {
         return { ...reply, target, assignment: { ...reply.assignment, messageStatus: "requires-worktree-start" } };
       }
       if (!stillAssigned()) return reply;
-      const delivery = await this.#send(assigned.task, target, params, requestId, context, "context");
-      return { ...reply, target, delivery };
+      try {
+        const delivery = await this.#send(assigned.task, target, params, requestId, context, "context", verifyOpenCodeWorktree);
+        return { ...reply, target, delivery };
+      } catch (error) {
+        if (!(error instanceof TaskBoardTargetChangedError) || !verifyOpenCodeWorktree) throw error;
+        return { ...reply, assignment: { ...reply.assignment, messageStatus: "target-changed" } };
+      }
     } catch (error) {
       return { ...reply, assignment: { requestId, launchStatus: "unconfirmed",
         error: String(error?.message ?? error).slice(0, 500) } };
@@ -268,7 +274,8 @@ export class TaskBoardLaunchService {
     this.#inFlightStarts.add(task.id);
     let delivery;
     try {
-      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start", gitWorkspace);
+      const exactOpenCodeTarget = target.provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
+      delivery = await this.#send(admitted, target, params, launchRequestId, context, "start", exactOpenCodeTarget);
     } finally {
       this.#inFlightStarts.delete(task.id);
     }
@@ -333,8 +340,7 @@ export class TaskBoardLaunchService {
       && this.#executorBusy(streamId);
   }
 
-  #send(task, target, params, requestId, context, intent, gitWorkspace = null) {
-    const managedOpenCode = target.provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
+  #send(task, target, params, requestId, context, intent, exactOpenCodeTarget) {
     return this.sendMessage({
       text: String(params.message ?? ""),
       displayText: `Task: ${taskDisplayTitle(task)}`,
@@ -345,7 +351,7 @@ export class TaskBoardLaunchService {
       projectRoot: target.projectRoot,
       clientUserMessageId: String(params.clientUserMessageId ?? context?.commandId ?? "").trim()
         || `board-task:${task.id}:${requestId}`,
-      followUpMode: managedOpenCode ? "queue" : String(params.followUpMode ?? "").trim(),
-    }, managedOpenCode ? { ...context, taskBoardLaunchTarget: target } : context);
+      followUpMode: exactOpenCodeTarget ? "queue" : String(params.followUpMode ?? "").trim(),
+    }, exactOpenCodeTarget ? { ...context, taskBoardLaunchTarget: target } : context);
   }
 }
