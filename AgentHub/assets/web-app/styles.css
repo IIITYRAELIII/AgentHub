@@ -7966,31 +7966,31 @@ html[data-surface="mobile"]
 
 [data-stream-drop-marker] { position: relative; }
 
-[data-stream-drop-marker]::after {
-  background: var(--accent);
-  border-radius: 2px;
-  box-shadow: 0 0 0 1px var(--surface-1);
-  content: "";
+[data-stream-drop-marker] > .stream-drop-indicator {
+  background: #ffda38;
+  border: 2px solid #141414;
+  border-radius: 999px;
+  box-sizing: border-box;
   pointer-events: none;
   position: absolute;
   z-index: 4;
 }
 
-:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"])::after {
-  inset-block: 4px;
-  width: 4px;
+:is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"]) > .stream-drop-indicator {
+  inset-block: 1px;
+  width: 12px;
 }
 
-[data-stream-drop-marker="before"]::after { left: 2px; }
-[data-stream-drop-marker="after"]::after { right: 2px; }
+[data-stream-drop-marker="before"] > .stream-drop-indicator { left: 0; }
+[data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; }
 
-:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"])::after {
-  height: 4px;
-  inset-inline: 5px;
+:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
+  height: 12px;
+  inset-inline: 2px;
 }
 
-[data-stream-drop-marker="above"]::after { top: 2px; }
-[data-stream-drop-marker="below"]::after { bottom: 2px; }
+[data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; }
+[data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; }
 
 .dialog-settings-body {
   min-height: 0;
