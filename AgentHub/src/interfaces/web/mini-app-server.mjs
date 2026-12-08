@@ -1680,8 +1680,11 @@ export class MiniAppServer {
       }
       try {
         const body = await readJsonBody(request);
-        const file = await resolveWorkspaceFile(body.path);
-        await this.#revealWorkspaceFile(file.target);
+        const target = await realpath(workspaceFilePath(body.path)).catch((error) => {
+          if (error?.code === "ENOENT" || error?.code === "ENOTDIR") throw new Error("Путь не найден");
+          throw error;
+        });
+        await this.#revealWorkspaceFile(target);
         json(response, 200, { ok: true }, method);
       } catch (error) {
         json(response, 400, {
