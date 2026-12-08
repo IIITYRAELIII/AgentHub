@@ -376,6 +376,13 @@ public source-free manifest is a valid installed pin only when its complete raw
 manifest hash and physical release-root binding match the installer's existing
 current/rollback custody. Explicit invalid sourceRoot values, changed bindings
 and unselected/prepared source-free bodies remain unknown and block retirement.
+In explicit technical artifact disposal only, the signed live set may supply
+the exact original prepared manifest for an unselected source-free body.
+The owner verifies the original bytes against the packaged parent digest and
+the live release root binding, then follows the recovered source and its Git
+dependencies under the installation lease. This proves source reachability for
+that disposal, without admitting the runtime body for retirement or changing
+current/rollback custody. See ADR-HUB-685-prepared-source-proof.
 No whole-body rehash is added before each batch; installed custody, bounded
 manifest reads and the existing native per-batch content guards remain owners.
 An active lease may reuse its verified runtime native producer between batches,
@@ -1235,6 +1242,12 @@ runtime manifest is rewritten. See ADR-HUB-385-retired-generation-source-custody
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 
+The separate automatic native merge transport disposition (ADR-HUB-685)
+applies only to exact closed and published Task conflicts and completed
+main/dev deliveries. It protects current dependencies and retains the
+original Git journals while disposing of the temporary repository and
+transport. This scope does not extend the explicit artifact adapter.
+
 The user-authorized no-archive exception is a distinct typed disposition in the
 canonical Task artifact owner, described by
 ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
@@ -1250,3 +1263,13 @@ physical-ID/net accounting remain mandatory. No new archive of disposable bodies
 is required; no background discovery, ordinary Task completion bypass, generic
 user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
 applicability keeps a group; other positive groups remain independent.
+The native executor can stop at the boundary between ordinary files and
+hardlinks to the owned Git pool, including renamed aliases. A batch that only
+reports this boundary leaves the original cursor unchanged. Actual shared Git
+effects use the existing pool lease. Ordinary batches exclude pool publication
+through the membership lease, including while the native effect is joined.
+The existing SQLite checkpoint follows the completed or joined native effect.
+The obsolete dependency junction allowed by REL-001 is an ordinary native
+entry under that same checkpoint. Its absence is reusable only under the
+original intent and inventory. The target's contents contribute no allocation
+or removal counts.

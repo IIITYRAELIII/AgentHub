@@ -338,13 +338,17 @@ export class StorageRetentionService {
         state.summary.reasons[key] = (state.summary.reasons[key] ?? 0) + 1;
       }
     };
+    const attemptedBatches = new Set();
     const settle = async (owner, candidate, record = null, approvedBinding = null) => {
+      const key = owner.limitToOneBatchPerPass?.(candidate) ? JSON.stringify([owner.id, candidate.id]) : null;
+      if (key !== null && attemptedBatches.has(key)) return true;
       used += 1;
       const fresh = await this.#during("context", () => this.readContext(), { owner: owner.id });
       if (!available(fresh, owner)) return false;
       if (!approved && state.pending.some(p => retained.has(p.operationId) && p.owner === owner.id && p.candidate.id === candidate.id)) {
         return true;
       }
+      if (key !== null) attemptedBatches.add(key);
       let step = await this.#unit(owner, candidate, fresh, lease, record, approvedBinding);
       if (step.prepared) {
         const admission = await this.#during("context", () => this.readContext(), { owner: owner.id });

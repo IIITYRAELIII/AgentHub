@@ -31,7 +31,7 @@ const script = [
   "    $reply=@{kind='result';nonce=$init.nonce;sequence=$sequence}",
   "    if ($init.kind -eq 'capture') {",
   "      $b=ConvertFrom-Json ([string]$r.capture);$enteredCapture=$true",
-  "      if ($b.explicitDisposal -eq $true) {$reply.native=[AgentHubSealedNativeCapture]::DisposeConsumable([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)} else {$reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)}",
+  "      if ($b.explicitDisposal -eq $true) {$reply.native=[AgentHubSealedNativeCapture]::DisposeConsumable([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial,[string]$b.batchKind,[string]$b.dataDir,[string]$b.remainder)} else {$reply.native=[AgentHubSealedNativeCapture]::Retire([string]$b.root,[string]$b.plan,[string]$b.sha256,[bool]$b.allowPartial)}",
   "      $reply.timings=[AgentHubSealedNativeCapture]::LastRetirementTimings()",
   "    } elseif ($init.kind -eq 'backup') {",
   "      $b=$r.backup",

@@ -96,7 +96,7 @@ export async function readConfirmedManualDelivery({ dataDir, repositoryRoot, run
 export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBranch, identity,
   gitAt, readJson, writeJson, fence, beforeDelivery, afterDelivery,
   beforeCheckout = null, beforeRefUpdate = null, beforeReadback = null,
-  nativeResolutionReview = null, verifyManualReview = null, agreedMainRecovery = null }) {
+  nativeResolutionReview = null, verifyManualReview = null, agreedMainRecovery = null, recoveryPending = false }) {
   const git = (args, options) => gitAt(devRoot, args, options);
   const file = path.join(root, "merge.json");
   const previous = await readJson(file);
@@ -129,6 +129,8 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
   });
   let blockOwned = agreedMainRecovery?.blockOwned;
   const completedAgreedSync = agreedMainRecovery && !blockOwned && readbackMatches(delivery, devBranch);
+  const completedRetiredSync = !recoveryPending && readbackMatches(delivery, devBranch)
+    && !await lstat(path.join(root, "repository")).catch(optional);
   const requireOriginal = (journal) => {
     if (JSON.stringify(journal?.identity) !== JSON.stringify(identity)) {
       throw unknown("Agreed main synchronization original identity changed");
@@ -205,14 +207,15 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     }
   }
   await fence({ allowAdvancedMain: !!completedAgreedSync });
-  if (completedAgreedSync) {
+  if (completedAgreedSync || completedRetiredSync) {
+    requireOriginal(previous);
+    completedAgreedMainSyncTarget(previous, identity, devBranch);
     const state = await inspect(delivery.commit, { completed: true });
-    if (previous.head !== delivery.commit || previous.next !== 1 || previous.merging || previous.conflict
-        || await git(["rev-parse", `${delivery.commit}^{tree}`]) !== delivery.tree
+    if (await git(["rev-parse", `${delivery.commit}^{tree}`]) !== delivery.tree
         || await git(["merge-base", delivery.commit, state.ref]) !== delivery.commit) {
-      throw unknown("Agreed main synchronization completed dev identity changed");
+      throw unknown("Completed synchronization dev identity changed");
     }
-    await fence({ allowAdvancedMain: true });
+    await fence({ allowAdvancedMain: !!completedAgreedSync });
     return result("already_synchronized", delivery.commit, delivery.tree);
   }
   await inspect(delivery?.commit);
@@ -269,7 +272,7 @@ export async function synchronizePublishedDev({ root, sourceRoot, devRoot, devBr
     state = await inspect(composition.head);
     if (state.head !== composition.head || state.ref !== composition.head
         || state.branch !== `refs/heads/${devBranch}`) throw new Error("Published dev synchronization readback differs");
-    if ((identity.manualDelivery || identity.previousMainCommit) && !readbackMatches(delivery, devBranch)) {
+    if (!readbackMatches(delivery, devBranch)) {
       const journal = await readJson(file);
       if (journal?.delivery?.commit !== state.ref || journal.delivery.tree !== composition.tree) {
         throw new Error("Published dev synchronization readback journal changed");

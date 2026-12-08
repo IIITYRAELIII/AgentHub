@@ -34,6 +34,8 @@ import { MaintenanceOperationStore } from "../persistence/maintenance-operation-
 import { nativeCaptureRetirementEvidence } from "../persistence/native-capture-retirement-evidence.mjs";
 import { TaskGitArtifactRetention } from "./task-git-artifact-retention.mjs";
 import { TechnicalArtifactDisposal } from "./technical-artifact-disposal.mjs";
+import { readAutomaticNativeCapture } from "./native-automatic-disposal.mjs";
+import { assertDisposalUnreachable } from "./technical-disposal-live-set.mjs";
 import { assertTechnicalGroupProcessQuiescent } from "../process/technical-disposal-processes.mjs";
 import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
 import { withRuntimeInstallationLease } from "./runtime-installation-custody.mjs";
@@ -1634,10 +1636,101 @@ export class TaskGitWorkspaceService {
   }
 
   storageRetentionOwner({ taskBoard, isStopping, readGeneration } = {}) {
+    const runtimeRoot = path.dirname(this.dataDir);
+    const assertSourceUnpinned = root => assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration });
+    const readClaimCustodyNamespace = id => this.readClaimCustodyNamespace(id);
+    const tasks = { list: () => taskBoard.retentionTasks() };
+    const automaticOwner = (candidate, capture, action) =>
+      this.#withAutomaticNativeDisposal(candidate, capture, { taskBoard, tasks, runtimeRoot,
+        readClaimCustodyNamespace, isStopping, assertSourceUnpinned }, action);
     return new NativeMergeTransportRetention({ dataDir: this.dataDir, taskBoard, taskGitWorkspaces: this,
+      automaticOwner, disposalPorts: { taskBoard: tasks, assertSourceUnpinned, readClaimCustodyNamespace, recordTiming: this.recordTiming },
       isStopping, readGeneration, gitAt: (cwd, args, options = {}) => this.#runOwned(args, {
         ...options, cwd, guardRepositoryRoot: cwd, timeoutMs: 60_000,
       }) });
+  }
+
+  async #withAutomaticNativeDisposal(candidate, capture, ports, action) {
+    const { taskBoard, tasks, runtimeRoot, isStopping, assertSourceUnpinned, readClaimCustodyNamespace } = ports;
+    const repository = path.join(capture.root, "repository");
+    const missing = error => { if (error.code === "ENOENT") return null; throw error; };
+    const consume = (projectRoot, taskLease, prove) => this.#withClearDevLock(projectRoot, taskLease, devLease =>
+      this.withNativeRepositoryOwner({ sourceRoot: projectRoot, repositoryRoot: repository, timeoutMs: 250 }, scope =>
+        withRuntimeInstallationLease(runtimeRoot, async installation => {
+          const assertOwned = async () => {
+            await devLease.assertOwned();
+            await scope.lease.assertOwned();
+            await installation.assertOwned();
+            if (isStopping?.()) throw Error("Automatic native disposal owner stopping");
+          };
+          await assertOwned();
+          await this.#assertRepositoryProcessTreeClear(repository);
+          await assertTechnicalGroupProcessQuiescent(capture.root);
+          const block = await this.#integrationBlockFile(projectRoot);
+          if (await lstat(block).catch(missing)) throw Error("Native dev recovery is still present");
+          const saved = await prove(devLease);
+          const current = async () => {
+            await assertOwned();
+            const latest = await readAutomaticNativeCapture(this.dataDir, candidate);
+            if (latest.sha256 !== capture.sha256 || await lstat(block).catch(missing)
+                || !capture.sync && taskBoard.task(capture.identity.taskId)?.revision !== saved.taskRevision) {
+              throw Error("Automatic native source authority changed");
+            }
+            const graph = await assertDisposalUnreachable({ target: capture.target, dataDir: this.dataDir,
+              runtimeRoot, taskBoard: tasks, owningRepository: projectRoot, readClaimCustodyNamespace,
+              localUserRoot: process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "AgentHub") : null });
+            await assertSourceUnpinned(capture.target);
+            await assertOwned();
+            return { ...graph, capture: { sha256: latest.sha256, open: false }, original: saved };
+          };
+          const deadDependencyTarget = process.platform === "win32" && !capture.sync
+            ? path.join(this.dataDir, "task-worktrees", capture.identity.taskId, taskRepositoryKey(projectRoot), "AgentHub", "node_modules")
+            : null;
+          return action({ current, deadDependencyTarget, withSharedGitLease: effect => scope.objects.withLease(async () => {
+            await assertOwned();
+            return effect();
+          }) });
+        }, { timeoutMs: 250 })), { timeoutMs: 250 });
+    if (capture.sync) {
+      const { identity, state } = capture;
+      if (!path.isAbsolute(identity.repositoryRoot ?? "") || identity.devBranch !== this.devBranch
+          || typeof identity.operationId !== "string" || !identity.operationId) throw Error("Sync original repository unavailable");
+      const projectRoot = canonicalPath(identity.repositoryRoot);
+      return consume(projectRoot, null, async lease => {
+        const target = completedAgreedMainSyncTarget(state, identity, this.devBranch);
+        const git = args => this.#runOwned(["--no-lazy-fetch", "--no-replace-objects", ...args], { cwd: projectRoot, lease });
+        if (await git(["rev-parse", `${target.commit}^{tree}`]) !== target.tree) throw Error("Sync result tree differs");
+        await git(["merge-base", "--is-ancestor", target.commit, `refs/heads/${this.devBranch}`]);
+        await git(["merge-base", "--is-ancestor", identity.publishedRevision, target.commit]);
+        return { operationId: identity.operationId, result: target.readback };
+      });
+    }
+    return this.withTaskLock(capture.identity.taskId, async taskLease => {
+      const task = taskBoard.task(capture.identity.taskId);
+      if (task?.status !== "done" || task.workflowStatus !== "done" || !task.completedAt || !task.gitReferences?.length) {
+        throw Error("Conflicted capture still belongs to open Task work");
+      }
+      const roots = [...new Set(task.gitReferences.map(ref => canonicalPath(ref.projectRoot)))];
+      let projectRoot;
+      for (const root of roots) {
+        if ((await this.#legacyCloseIntegrateCaptures(task.id, [root])).includes(candidate.captureId)) {
+          if (projectRoot) throw Error("Conflicted capture has ambiguous Task ownership");
+          projectRoot = root;
+        }
+      }
+      if (!projectRoot) throw Error("Conflicted capture has no canonical Integrate original");
+      return consume(projectRoot, taskLease, async () => {
+        const publication = await this.cleanupPreview(task.id, {
+          gitReferences: task.gitReferences, squashAbsorbedBy: task.squashAbsorbedBy,
+        });
+        if (publication.dirty || publication.unpublished.length || !publication.gitReferences.length
+            || publication.gitReferences.some(ref => !ref.published || !ref.publishedRevision || !ref.publicationGeneration)) {
+          throw Error("Conflicted capture lacks published Task result");
+        }
+        return { taskId: task.id, taskRevision: task.revision,
+          results: publication.gitReferences.map(({ projectRoot, resultCommit }) => ({ projectRoot, resultCommit })) };
+      });
+    }, { timeoutMs: 250 });
   }
 
   artifactRetentionOwner({ taskBoard, isStopping, readGeneration, store } = {}) {
@@ -1665,7 +1758,8 @@ export class TaskGitWorkspaceService {
     owner.disposal = new TechnicalArtifactDisposal({ dataDir: this.dataDir,
       taskBoard: { list: () => taskBoard.retentionTasks() }, store: owner.store, isStopping,
       recordTiming: this.recordTiming, readClaimCustodyNamespace: id => this.readClaimCustodyNamespace(id),
-      assertSourceUnpinned: root => assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration }),
+      assertSourceUnpinned: (root, preparedRuntimeSources) =>
+        assertNativeCaptureNotSourcePinned(runtimeRoot, root, { readGeneration, preparedRuntimeSources }),
       withOwnedGroup: (candidate, target, action) => {
         const consume = taskLease => this.withNativeRepositoryOwner({ sourceRoot: candidate.repositoryRoot, repositoryRoot: target }, scope =>
           withRuntimeInstallationLease(runtimeRoot, installation => action({
@@ -1676,6 +1770,10 @@ export class TaskGitWorkspaceService {
               await this.#assertRepositoryProcessTreeClear(target);
               await assertTechnicalGroupProcessQuiescent(target);
             },
+            withSharedGitLease: effect => scope.objects.withLease(async () => {
+              await scope.lease.assertOwned(); await installation.assertOwned();
+              return effect();
+            }),
             assertOpenCaptureClean: async () => {
               if (await scope.gitAt(target, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"])) {
                 throw Error("Open Task native copy has uncommitted work");
@@ -3475,6 +3573,7 @@ export class TaskGitWorkspaceService {
     return this.withOperationTrace({ operationId: publishedSync.operationId }, () =>
       measureTaskOperation(previousMainCommit ? "agreed-main-dev-sync" : "published-dev-sync", () => synchronizePublishedDev({
         root, sourceRoot: mathRoot, devRoot, devBranch: this.devBranch, identity, readJson, writeJson,
+        recoveryPending: !!priorBlock,
         agreedMainRecovery: previousMainCommit ? {
           blockOwned: !!priorBlock,
           readMain: () => localMainCommit(repoRoot),

@@ -655,6 +655,12 @@ reviewed Git result. Historical failed/unknown runs keep their attribution.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 
+The separate automatic native merge transport disposition (ADR-HUB-685)
+applies only to exact closed and published Task conflicts and completed
+main/dev deliveries. It protects current dependencies and retains the
+original Git journals while disposing of the temporary repository and
+transport. This scope does not extend the explicit artifact adapter.
+
 The user-authorized no-archive exception is a distinct typed disposition in the
 canonical Task artifact owner, described by
 ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of
@@ -670,6 +676,31 @@ physical-ID/net accounting remain mandatory. No new archive of disposable bodies
 is required; no background discovery, ordinary Task completion bypass, generic
 user-folder cleaner, old-original replay or UNKNOWN settlement follows. Missing
 applicability keeps a group; other positive groups remain independent.
+An explicit live set may bind exact prepared source manifests to independently
+retained public runtime bodies under RST-001. Their recovered roots and object
+stores are checked with the same reachability rules as ordinary runtime sources.
+For managed dev and Task linked worktrees, an absent external repository and absent
+named registration are recorded separately from reachable object storage.
+Restoring either changes the dependency proof before the next batch.
+Explicit disposal and native object provisioning share the native Git object
+store lease only while an effect batch unlinks hardlinks to pool files.
+The native executor identifies these aliases by the file's volume-relative
+hardlink names under the owned pool, regardless of the name in the disposal plan.
+The native executor separates ordinary files and directory cleanup from those
+batches. Existing process and repository custody checks precede the pool
+lease, and unlink keeps the original inventory and file identity checks.
+Pool publication and each ordinary native batch share a membership lease so
+an inode cannot enter the pool between the batch's classification and unlink.
+Provision reads and links out of the pool under the existing pool lease alone.
+Publication acquires pool then membership. Ordinary disposal releases
+membership before dispatching a pool batch.
+
+A completed native Task capture may include one obsolete dependency junction
+at `AgentHub/node_modules` to that same closed Task's absent managed dependency
+directory. The explicit inventory binds the entry's own physical identity and
+exact destination. Allocation and each effect use the mount-point handle
+without walking the destination. A live, replaced, foreign or unrecognized
+reparse entry retains the group. Archive-preserving retirement remains strict.
 
 ## Retained Task maintenance after main-to-dev compatibility
 

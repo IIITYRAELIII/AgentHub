@@ -33,6 +33,17 @@ export async function readDisposalLiveSet(descriptor) {
     || value.roots.length < 1 || value.roots.length > 1024 || value.roots.some(item => !path.isAbsolute(item.path ?? "")
       || !["directory", "git-source", "object-store", "installation", "user-data"].includes(item.kind)
       || typeof item.reason !== "string" || !item.reason)) throw Error("Disposal live-set malformed");
+  if (value.preparedRuntimeSources !== undefined) {
+    const sources = value.preparedRuntimeSources;
+    if (!Array.isArray(sources) || sources.length > 256 || sources.some(item => {
+      const binding = item?.binding;
+      return !path.isAbsolute(item?.manifestFile ?? "") || !/^[a-z0-9][a-z0-9._-]{0,127}$/iu.test(binding?.releaseId ?? "")
+        || !/^[a-f0-9]{64}$/u.test(binding?.manifestSha256 ?? "")
+        || ["dev", "ino", "birthFileTime"].some(key => !/^\d+$/u.test(binding?.root?.[key] ?? ""));
+    }) || new Set(sources.map(item => item.binding.releaseId.toLowerCase())).size !== sources.length) {
+      throw Error("Prepared runtime source evidence malformed");
+    }
+  }
   return value;
 }
 
@@ -42,6 +53,22 @@ async function plainDirectory(root) {
   const resolved = await realpath(root);
   if (resolved.toLowerCase() !== path.resolve(root).toLowerCase()) throw Error("Live dependency has redirected ancestor");
   return nativePhysicalIdentity(info);
+}
+
+async function absentWorktreeRegistration(git, check) {
+  const gitCommon = path.dirname(path.dirname(git));
+  if (path.basename(path.dirname(git)).toLowerCase() !== "worktrees" || path.basename(gitCommon).toLowerCase() !== ".git") return null;
+  const source = path.dirname(gitCommon);
+  check(git);
+  check(source);
+  for (let cursor = source; ; cursor = path.dirname(cursor)) {
+    const info = await lstat(cursor).catch(missing);
+    if (info) {
+      await plainDirectory(cursor);
+      return cursor === source ? null : source;
+    }
+    if (path.dirname(cursor) === cursor) return null;
+  }
 }
 
 async function preparedCheckpoint(dataDir, projectRoot) {
@@ -66,13 +93,43 @@ async function preparedCheckpoint(dataDir, projectRoot) {
     manifestHash: value.manifestHash } };
 }
 
+async function nativeBorrowingStores(dataDir, target) {
+  const children = async (directory, pattern) =>
+    (await readdir(directory, { withFileTypes: true }).catch(error => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    })).filter(entry => pattern.test(entry.name) && entry.isDirectory() && !entry.isSymbolicLink())
+      .map(entry => path.join(directory, entry.name));
+  const releaseOwners = await children(path.join(dataDir, "release-repositories"), /^[a-f0-9]{12}$/u);
+  const parents = [path.join(dataDir, "task-native-merges"), ...releaseOwners.map(root => path.join(root, "native-merges"))];
+  const roots = [];
+  for (const parent of parents) {
+    for (const root of await children(parent, /^[a-f0-9]{24}$/u)) {
+      const store = path.join(root, "repository", ".git", "objects");
+      if (!disposalContains(target, store) && await lstat(path.join(store, "info", "alternates")).catch(missing)) {
+        roots.push({ path: store, kind: "object-store", reason: "native-capture-borrower" });
+      }
+    }
+  }
+  return roots;
+}
+
 // Only canonical roots and their Git metadata/alternates are read. Old audit
 // contents, detached objects, ZIPs and fixture payloads are not traversed here.
 export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, taskBoard, liveSet,
-  readClaimCustodyNamespace, localUserRoot, includeDependencies = false }) {
+  readClaimCustodyNamespace, localUserRoot, includeDependencies = false, owningRepository }) {
   if (typeof taskBoard?.list !== "function" || typeof readClaimCustodyNamespace !== "function") throw Error("Canonical disposal readers required");
-  const input = await readDisposalLiveSet(liveSet);
-  const roots = [...input.roots, { path: liveSet.path, kind: "directory", reason: "signed-live-set-input" }];
+  const input = owningRepository
+    ? { roots: [{ path: owningRepository, kind: "git-source", reason: "canonical-source" }] }
+    : await readDisposalLiveSet(liveSet);
+  const roots = [...input.roots];
+  if (!owningRepository) roots.push({ path: liveSet.path, kind: "directory", reason: "signed-live-set-input" });
+  else roots.push(...await nativeBorrowingStores(dataDir, target));
+  const preparedRuntimeSources = input.preparedRuntimeSources ?? [];
+  for (const { binding, manifestFile } of preparedRuntimeSources) {
+    roots.push({ path: manifestFile, kind: "directory", reason: "prepared-runtime-source-evidence" },
+      { path: path.join(runtimeRoot, "releases", binding.releaseId), kind: "directory", reason: "prepared-runtime-body" });
+  }
   const tasks = taskBoard.list({ includeDone: true });
   if (!Array.isArray(tasks)) throw Error("Canonical live Task census unavailable");
   for (const task of tasks) {
@@ -84,6 +141,16 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
         if (!entry.isDirectory() || entry.isSymbolicLink()) throw Error("Open Task source redirected");
         const root = path.join(parent, entry.name);
         if (await lstat(path.join(root, ".git")).catch(missing)) roots.push({ path: root, kind: "git-source", reason: "open-task-source" });
+      }
+      const integrate = path.join(parent, "integrate");
+      for (const entry of await readdir(integrate, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      })) {
+        if (!/^[a-f0-9]{24}$/u.test(entry.name)) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) throw Error("Open Task Integrate capture redirected");
+        const root = path.join(integrate, entry.name, "repository");
+        if (await lstat(path.join(root, ".git")).catch(missing)) roots.push({ path: root, kind: "git-source", reason: "open-task-integrate-source" });
       }
     }
     const namespace = await readClaimCustodyNamespace(task.id);
@@ -175,7 +242,7 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
     if (info.isSymbolicLink()) throw Error("Live dependency redirected");
     if (item.kind === "object-store") pending.push(item.path);
     if (item.kind === "git-source") {
-      let cursor = item.path, git;
+      let cursor = item.path, git, linkedMarker;
       for (;;) {
         const marker = path.join(cursor, ".git"), markerInfo = await lstat(marker).catch(missing);
         if (markerInfo) {
@@ -183,13 +250,24 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
           if (markerInfo.isDirectory()) git = marker;
           else {
             if (!markerInfo.isFile() || markerInfo.size > 8192) throw Error("Live Git marker malformed");
-            const match = /^gitdir: ([^\r\n]+)\r?\n?$/u.exec(await readFile(marker, "utf8"));
+            linkedMarker = await readFile(marker, "utf8");
+            const match = /^gitdir: ([^\r\n]+)\r?\n?$/u.exec(linkedMarker);
             if (!match) throw Error("Live Git marker malformed");
             git = path.resolve(cursor, match[1]);
           }
           break;
         }
         const parent = path.dirname(cursor); if (parent === cursor) throw Error("Live Git custody unavailable"); cursor = parent;
+      }
+      if (["canonical-dev-source", "open-task-source"].includes(item.reason)
+          && cursor === item.path && linkedMarker && !await lstat(git).catch(missing)) {
+        const retiredSource = await absentWorktreeRegistration(git, check);
+        if (retiredSource && !await lstat(git).catch(missing) && !await lstat(retiredSource).catch(missing)
+            && await readFile(path.join(cursor, ".git"), "utf8") === linkedMarker) {
+          records.push({ path: item.path, identity: nativePhysicalIdentity(info), reason: item.reason,
+            missingRegistration: git, missingSource: retiredSource, linkedMarkerSha256: hash(linkedMarker) });
+          continue;
+        }
       }
       await plainDirectory(git); check(git);
       const common = await readFile(path.join(git, "commondir"), "utf8").catch(missing);
@@ -221,6 +299,7 @@ export async function assertDisposalUnreachable({ target, dataDir, runtimeRoot, 
     const current = await preparedCheckpoint(dataDir, value.projectRoot);
     if (JSON.stringify(current.binding) !== JSON.stringify(value.binding)) throw Error("Prepared release references changed during disposal proof");
   }
-  return { inputSha256: liveSet.sha256, dependenciesSha256: hash(JSON.stringify(records)), liveRoots: records.length,
+  return { inputSha256: owningRepository ? hash(JSON.stringify(input)) : liveSet.sha256, dependenciesSha256: hash(JSON.stringify(records)), liveRoots: records.length,
+    ...(preparedRuntimeSources.length ? { preparedRuntimeSources } : {}),
     ...(includeDependencies ? { dependencies: records } : {}) };
 }

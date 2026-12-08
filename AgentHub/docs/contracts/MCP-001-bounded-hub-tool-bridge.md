@@ -1239,6 +1239,12 @@ old compacted success as if the recovery had finished. See ADR-HUB-434.
 
 ## Explicit consumable technical disposal (ADR-HUB-425)
 
+The separate automatic native merge transport disposition (ADR-HUB-685)
+applies only to exact closed and published Task conflicts and completed
+main/dev deliveries. It protects current dependencies and retains the
+original Git journals while disposing of the temporary repository and
+transport. This scope does not extend the explicit artifact adapter.
+
 The user-authorized no-archive exception is a distinct typed disposition in the
 canonical Task artifact owner, described by
 ADR-HUB-425-explicit-consumable-disposal. It replaces mandatory preservation of

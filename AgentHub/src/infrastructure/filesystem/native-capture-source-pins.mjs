@@ -1,9 +1,11 @@
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { taskRepositoryKey } from "../../domain/task-git-reference.mjs";
+import { preparedRuntimeVariantMatchesPublic } from "../../domain/runtime-package-identity.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
-import { readRuntimeManifest, readRuntimePointer, captureRuntimeReleaseBinding, sameRuntimeBinding } from "./runtime-installation-custody.mjs";
+import { MAX_RUNTIME_MANIFEST_BYTES, readRuntimeManifest, readRuntimePointer,
+  captureRuntimeReleaseBinding, sameRuntimeBinding } from "./runtime-installation-custody.mjs";
 import { runtimePreviousRelease } from "./runtime-release-retention-policy.mjs";
 const inside = (parent, child) => {
   const relative = path.relative(path.resolve(parent).toLowerCase(), path.resolve(child).toLowerCase());
@@ -58,12 +60,12 @@ function ordinarySourceHistory() {
     throw new Error("Retired source requires ordinary local Git source custody");
   }
 }
-async function stableJson(file) {
+async function stableJson(file, maxBytes = 1024 * 1024) {
   const before = await lstat(file, { bigint: true });
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > 1024n * 1024n) throw new Error("Retired source archive metadata unproven");
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw new Error("Retired source archive metadata unproven");
   const bytes = await readFile(file), after = await lstat(file, { bigint: true });
   if (BigInt(bytes.length) !== before.size || ["dev", "ino", "size", "mtimeNs", "ctimeNs", "nlink"].some(k => before[k] !== after[k])) throw new Error("Retired source archive metadata changed");
-  return { value: JSON.parse(bytes), sha256: digest(bytes) };
+  return { value: JSON.parse(bytes), sha256: digest(bytes), bytes };
 }
 async function plainDirectory(directory) {
   const s = await lstat(directory);
@@ -117,20 +119,32 @@ async function retiredGenerationSource(runtimeRoot, source, manifest, readGenera
 
 // Called under the SAME installation lease as runtime preparation/retirement.
 // Only manifests and their declared source/object chains, no disk/audit scan.
-export async function assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration } = {}) {
+export async function assertNativeCaptureNotSourcePinned(runtimeRoot, repository, { readGeneration, preparedRuntimeSources = [] } = {}) {
   const pointer = await readRuntimePointer(runtimeRoot);
   if (!pointer?.current) throw new Error("Current runtime source custody unavailable");
+  const selected = [pointer.current, runtimePreviousRelease(pointer), pointer.localWindowRelease];
   const retired = new Set((pointer.runtimeRetention?.retired || []).map(r => r.releaseId));
   for (const entry of await readdir(path.join(runtimeRoot, "releases"), { withFileTypes: true })) {
     if (retired.has(entry.name) && ![pointer.current, runtimePreviousRelease(pointer)].includes(entry.name)) continue;
     if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.includes(".staging-")) throw new Error("Runtime preparation is unresolved");
     const releaseRoot = path.join(runtimeRoot, "releases", entry.name);
-    const { manifest, sha256 } = await readRuntimeManifest(releaseRoot);
+    const { manifest: observed, sha256 } = await readRuntimeManifest(releaseRoot);
+    let manifest = observed;
     if (!Object.hasOwn(manifest, "sourceRoot")) {
       const installed = [pointer.runtimeRetention?.current, pointer.runtimeRetention?.previous].find(b => b?.releaseId === entry.name);
       const actual = await captureRuntimeReleaseBinding(releaseRoot, entry.name);
-      if (actual.manifestSha256 !== sha256 || !sameRuntimeBinding(actual, installed)) throw new Error("Prepared source-free runtime custody unavailable");
-      continue;
+      if (actual.manifestSha256 !== sha256) throw new Error("Prepared source-free runtime custody unavailable");
+      if (sameRuntimeBinding(actual, installed)) continue;
+      if (installed || selected.includes(entry.name)) throw new Error("Prepared source-free runtime custody unavailable");
+      const proof = preparedRuntimeSources.find(item => sameRuntimeBinding(actual, item.binding));
+      if (!proof || !samePath(await realpath(proof.manifestFile), proof.manifestFile)) {
+        throw new Error("Prepared source-free runtime custody unavailable");
+      }
+      const prepared = await stableJson(proof.manifestFile, MAX_RUNTIME_MANIFEST_BYTES);
+      if (!preparedRuntimeVariantMatchesPublic(prepared.bytes, JSON.stringify(observed))) {
+        throw new Error("Prepared runtime source manifest does not match the public variant");
+      }
+      manifest = prepared.value;
     }
     if (!path.isAbsolute(manifest.sourceRoot || "")) throw new Error("Runtime source pin is malformed");
     if (inside(repository, manifest.sourceRoot)) throw new Error("Native capture is a runtime/prepared source");
