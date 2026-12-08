@@ -8004,7 +8004,7 @@ html[data-surface="mobile"]
 [data-stream-drop-marker="after"] > .stream-drop-indicator { right: 0; transform: translateX(50%); }
 [data-stream-drop-marker="between"] > .stream-drop-indicator {
   left: var(--stream-drop-offset);
-  transform: translateX(-50%);
+  transform: translateX(calc(-50% + var(--stream-drop-phase, 0px)));
 }
 
 :is([data-stream-drop-marker="before"], [data-stream-drop-marker="after"], [data-stream-drop-marker="between"]) > .stream-drop-indicator::before {

@@ -6237,12 +6237,17 @@ function streamDropDestination(event) {
   if (group && left && right) {
     const rightGroup = right.parentElement;
     const rightGroupEdge = rightGroup.getBoundingClientRect().left;
-    // Paired separators sit inside the group edges. In compact mode the
-    // gap between the buttons consists of a single leading separator.
-    const center = group.closest('[data-stream-card-gap-mode="on"]')
-      ? (left.parentElement.getBoundingClientRect().right + rightGroupEdge) / 2
+    const pairedSeparators = group.closest('[data-stream-card-gap-mode="on"]');
+    // The dividers paint at snapped group edges. Apply a half-pixel
+    // remainder as a transform so the marker border keeps that phase.
+    const center = pairedSeparators
+      ? (Math.round(left.parentElement.getBoundingClientRect().right) + Math.round(rightGroupEdge)) / 2
       : (left.getBoundingClientRect().right + right.getBoundingClientRect().left) / 2;
-    visual = { target: rightGroup, marker: "between", markerOffset: center - rightGroupEdge };
+    const origin = pairedSeparators ? Math.floor(center) : center;
+    visual = {
+      target: rightGroup, marker: "between",
+      markerOffset: origin - rightGroupEdge, markerPhase: center - origin,
+    };
     // Both sides of a visible gap use the same insertion in catalog order.
     const following = streams[insertion];
     if (following && displayTier(following) === tier) {
@@ -6303,7 +6308,7 @@ document.addEventListener("dragover", (event) => {
   }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  const { target, marker, markerOffset } = destination;
+  const { target, marker, markerOffset, markerPhase } = destination;
   if (streamDropIndicator.parentElement !== target) {
     clearStreamDropMarker();
     target.append(streamDropIndicator);
@@ -6313,6 +6318,10 @@ document.addEventListener("dragover", (event) => {
     const offset = `${markerOffset}px`;
     if (streamDropIndicator.style.getPropertyValue("--stream-drop-offset") !== offset) {
       streamDropIndicator.style.setProperty("--stream-drop-offset", offset);
+    }
+    const phase = `${markerPhase}px`;
+    if (streamDropIndicator.style.getPropertyValue("--stream-drop-phase") !== phase) {
+      streamDropIndicator.style.setProperty("--stream-drop-phase", phase);
     }
   }
 });
