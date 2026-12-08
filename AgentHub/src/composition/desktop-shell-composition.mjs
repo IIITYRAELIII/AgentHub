@@ -357,7 +357,7 @@ export function createDesktopShellComposition({
     blockingRunForWorkspace,
   });
   const workspaceMutation = async (run, {
-    resultKey = "", commandId = "", catalogReceipt = false, stagePrefix = "workspace-move",
+    resultKey = "", commandId = "", catalogReceipt = false, stagePrefix = "workspace-move", rename = false,
   } = {}) => {
     const measure = (stage, operation) => commandId && commandTraceService?.measureBestEffort
       ? commandTraceService.measureBestEffort({ commandId, stage, transport: "runtime" }, operation)
@@ -366,7 +366,10 @@ export function createDesktopShellComposition({
     invalidateTaskCatalog();
     // These catalog commands are durable before this point. Only legacy callers need
     // the separate runtime-state flush and a new full snapshot in the response.
-    if (catalogReceipt) return { catalogCommitted: true };
+    if (catalogReceipt) return {
+      catalogCommitted: true,
+      ...(rename ? { catalogName: { id: result.id, name: result.name, displayName: result.displayName } } : {}),
+    };
     await measure(`${stagePrefix}-state-save`, () => saveState());
     const snapshot = await measure(`${stagePrefix}-snapshot`, () => desktopReadSystem.desktopSnapshot({ refresh: true }));
     return resultKey ? { ...snapshot, [resultKey]: result } : snapshot;

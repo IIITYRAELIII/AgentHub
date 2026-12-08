@@ -4670,6 +4670,30 @@ let activeStreamTabDrag = null;
 let streamDropMarker = null;
 let canonicalStreamMoveTasks = [];
 const pendingStreamMoves = new Map();
+const confirmedCatalogNames = { workspace: new Map(), stream: new Map() };
+let canonicalWorkspaceModels = [];
+
+function projectCatalogNames(tasks) {
+  if (!confirmedCatalogNames.workspace.size && !confirmedCatalogNames.stream.size) return tasks;
+  return tasks.map((task) => {
+    const workspace = confirmedCatalogNames.workspace.get(workspaceKey(task));
+    const stream = confirmedCatalogNames.stream.get(streamKey(task));
+    if (!workspace && !stream) return task;
+    return {
+      ...task,
+      ...(workspace ? { workspaceName: workspace.name } : {}),
+      ...(stream ? { streamName: stream.name, streamDisplayName: stream.displayName || stream.name } : {}),
+    };
+  });
+}
+
+function projectWorkspaceNames() {
+  const names = confirmedCatalogNames.workspace;
+  return canonicalWorkspaceModels.map((workspace) => {
+    const record = names.get(workspace.id);
+    return record ? { ...workspace, name: record.name } : workspace;
+  });
+}
 
 function scheduleStreamTabsOverflow() {
   const trace = window.AgentHubCommandTrace;
@@ -6249,9 +6273,10 @@ document.addEventListener("drop", (event) => {
   trace.afterPaint("ui-render", "stream-move-optimistic-paint", started, clientTraceId);
   emit("stream:move", {
     ...move, clientTraceId,
-    finish: () => {
-      pendingStreamMoves.delete(clientTraceId);
+    finish: (rejected = false) => {
+      if (!pendingStreamMoves.delete(clientTraceId)) return;
       window.AgentHub.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
+      if (rejected) trace.afterPaint("ui-render", "stream-move-rollback-paint", started, clientTraceId);
     },
   }, clientTraceId);
 });
@@ -12400,9 +12425,9 @@ function streamCardChanges(draft) {
 function saveStreamCard() {
   const draft = streamCardDraft;
   if (!draft || draft.saving || draft.streamId !== currentTask()?.streamId) return;
-  if (!draft.values.name.trim()) return dialogStreamName.focus();
-  if (!updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) return dialogStreamRules.reportValidity();
   const changes = streamCardChanges(draft);
+  if (changes.name === "") return dialogStreamName.focus();
+  if (!updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) return dialogStreamRules.reportValidity();
   if (!Object.keys(changes).length) return setDialogSettingsOpen(false);
   saveSettingsCard(draft, dialogSettings, "stream:save-card", {
     streamId: draft.streamId, ...changes,
@@ -14298,7 +14323,7 @@ const AgentHub = {
   setTasks(tasks, railTraceContext = null) {
     activityRailTraceContext = railTraceContext;
     canonicalStreamMoveTasks = Array.isArray(tasks) ? tasks.slice() : [];
-    const nextTasks = projectStreamMoves(canonicalStreamMoveTasks);
+    const nextTasks = projectCatalogNames(projectStreamMoves(canonicalStreamMoveTasks));
     const previousTasks = state.tasks;
     const selected = nextTasks.find((task) => task.selected);
     const nextSelectedId = selected?.id
@@ -14375,9 +14400,26 @@ const AgentHub = {
       transientAnswerArrivalTaskIds = new Set();
     }
   },
+  showConfirmedCatalogName(kind, { id, name, displayName }) {
+    const records = confirmedCatalogNames[kind];
+    const record = { name, displayName };
+    records.set(id, record);
+    const render = () => {
+      if (kind === "workspace") state.workspaces = projectWorkspaceNames();
+      this.setTasks(canonicalStreamMoveTasks, activityRailTraceContext);
+      if (kind === "workspace") renderTasks();
+    };
+    render();
+    return () => {
+      if (records.get(id) !== record) return;
+      records.delete(id);
+      render();
+    };
+  },
   setWorkspaces(workspaces, columnOrder = [], catalog = null) {
     const foldersChanged = folderCatalogController.setCatalog(catalog);
-    const nextWorkspaces = Array.isArray(workspaces) ? workspaces.slice() : [];
+    canonicalWorkspaceModels = Array.isArray(workspaces) ? workspaces.slice() : [];
+    const nextWorkspaces = projectWorkspaceNames();
     const nextColumnOrder = Array.isArray(columnOrder) ? columnOrder.slice() : [];
     if (!foldersChanged && sameData(state.workspaces, nextWorkspaces)
       && sameData(state.workspaceColumnOrder, nextColumnOrder)) return;

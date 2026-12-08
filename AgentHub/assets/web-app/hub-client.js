@@ -6230,17 +6230,31 @@ document.addEventListener("agenthub:board-action", (event) => {
 agentHub.on("workspace:create-from-stream", ({ streamId, name }) => runAction(async () => applySnapshot(
   await control("create-workspace-from-stream", { streamId, name }),
 )));
-async function commitCatalogChange(action, params) {
+const pendingCatalogReadbacks = new Map();
+
+async function commitCatalogChange(action, params, finish) {
   const started = commandTrace.now();
-  const clientTraceId = params.clientTraceId || commandTrace.currentId() || commandTrace.newId();
+  const clientTraceId = params.clientTraceId || commandTrace.newId();
   const response = await control(action, { ...params, clientTraceId, catalogReceipt: true });
-  if (response?.catalogCommitted === true) {
-    commandTrace.record("ui-control", "catalog-commit-received", commandTrace.now() - started, clientTraceId);
-    await refresh({ afterCurrent: true, catalogTraceId: clientTraceId });
-  } else {
+  if (response?.catalogCommitted !== true) {
     applySnapshot(response);
+    finish?.();
+    commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
+    return;
   }
-  commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
+  commandTrace.record("ui-control", "catalog-commit-received", commandTrace.now() - started, clientTraceId);
+  let release = finish;
+  if (response.catalogName) {
+    const kind = action === "rename-workspace" ? "workspace" : "stream";
+    release = agentHub.showConfirmedCatalogName(kind, response.catalogName);
+    commandTrace.afterPaint("ui-render", "catalog-name-painted", started, clientTraceId);
+  }
+  pendingCatalogReadbacks.set(clientTraceId, () => {
+    release?.();
+    commandTrace.afterPaint("ui-render", "catalog-change-painted", started, clientTraceId);
+  });
+  const readback = refresh({ afterCurrent: true, catalogTraceId: clientTraceId });
+  if (finish) await readback;
 }
 
 agentHub.on("stream:rename", ({ streamId, name }) => runAction(
@@ -6254,8 +6268,8 @@ agentHub.on("stream:move", ({ streamId, workspaceId, beforeStreamId, clientTrace
   const queuedAt = commandTrace.now();
   streamMoveQueue = streamMoveQueue.then(() => runAction(async () => {
     commandTrace.record("ui-control", "stream-move-client-wait", commandTrace.now() - queuedAt, clientTraceId);
-    await commitCatalogChange("move-stream", { streamId, workspaceId, beforeStreamId, clientTraceId });
-  }, null, clientTraceId)).finally(() => finish?.());
+    await commitCatalogChange("move-stream", { streamId, workspaceId, beforeStreamId, clientTraceId }, finish);
+  }, () => finish?.(true), clientTraceId));
 });
 agentHub.on("stream:rebirth", ({ streamId, provider, taskId: targetTaskId }) => runAction(async () => {
   beginNavigation();
@@ -8571,9 +8585,16 @@ async function refresh({
     const snapshotParams = window.AgentHubSnapshotTransport.requestParams(lastSnapshot);
     flight.queueReadbackTraces = [...pendingQueueReadbackTraces];
     pendingQueueReadbackTraces.clear();
+    const catalogReadbacks = [...pendingCatalogReadbacks];
     const [firstReadbackTrace, ...linkedReadbackTraces] = flight.queueReadbackTraces;
-    const requestTraceId = firstReadbackTrace || catalogTraceId || (startObservationId ? commandTrace.newId() : "");
+    const requestTraceId = firstReadbackTrace || catalogTraceId || catalogReadbacks[0]?.[0]
+      || (startObservationId ? commandTrace.newId() : "");
     if (requestTraceId) snapshotParams.clientTraceId = requestTraceId;
+    for (const [traceId] of catalogReadbacks) {
+      if (requestTraceId && traceId !== requestTraceId) {
+        commandTrace.record("ui-control", "catalog-readback-linked", 0, traceId, { requestTraceId });
+      }
+    }
     for (const traceId of linkedReadbackTraces) {
       commandTrace.record("ui-control", "queue-steer-readback", 0, traceId, { requestTraceId });
     }
@@ -8633,6 +8654,10 @@ async function refresh({
       applySnapshot(snapshot, { materialized: true });
     }
     if (!snapshot) return;
+    for (const [traceId, complete] of catalogReadbacks) {
+      pendingCatalogReadbacks.delete(traceId);
+      complete();
+    }
     observeStart = true;
     void refreshVisibleTaskHistories(previousSnapshot, snapshot, commandTrace.objectId(snapshotResult)).catch((error) => {
       console.error("Agent Hub visible history refresh failed", error);
