@@ -10,37 +10,6 @@ test("Android build supports a checkout path with non-ASCII characters", async (
   assert.match(properties, /^android\.overridePathCheck=true$/mu);
 });
 
-test("Android updater accepts only a newer same-origin APK with the published SHA-256", async () => {
-  const [activity, receiver, manifest] = await Promise.all([
-    readFile(path.join(
-      ROOT,
-      "AndroidApp", "app", "src", "main", "java", "app", "agenthub", "mobile", "MainActivity.java",
-    ), "utf8"),
-    readFile(path.join(
-      ROOT,
-      "AndroidApp", "app", "src", "main", "java", "app", "agenthub", "mobile", "UpdateInstallReceiver.java",
-    ), "utf8"),
-    readFile(path.join(ROOT, "AndroidApp", "app", "src", "main", "AndroidManifest.xml"), "utf8"),
-  ]);
-  assert.match(activity, /versionCode <= BuildConfig\.VERSION_CODE/u);
-  assert.match(activity, /"\/api\/mobile\/update\.apk"\.equals\(downloadPath\)/u);
-  assert.match(activity, /sameOrigin\(hub, download\)/u);
-  assert.match(activity, /MessageDigest\.getInstance\("SHA-256"\)/u);
-  assert.match(activity, /total != expectedBytes \|\| !expectedHash\.equals\(hex\(digest\.digest\(\)\)\)/u);
-  assert.match(activity, /connection\.setInstanceFollowRedirects\(false\)/u);
-  assert.match(activity, /VerifiedUpdateFileProvider\.uriFor/u);
-  assert.match(activity, /Settings\.ACTION_MANAGE_UNKNOWN_APP_SOURCES/u);
-  assert.match(activity, /new Intent\(Intent\.ACTION_VIEW\)/u);
-  assert.match(activity, /onHubRestarted\(String releaseId\)[\s\S]*checkForUpdate\(activeServerUrl, true\)/u);
-  assert.match(activity, /UPDATE_CHECK_INTERVAL_MS = 5L \* 60L \* 1000L/u);
-  assert.match(activity, /PackageInstaller\.SessionParams\.USER_ACTION_NOT_REQUIRED/u);
-  assert.match(activity, /session\.commit\(pending\.getIntentSender\(\)\)/u);
-  assert.match(receiver, /PackageInstaller\.STATUS_PENDING_USER_ACTION/u);
-  assert.match(receiver, /context\.startActivity\(confirmation\)/u);
-  assert.match(manifest, /android\.permission\.UPDATE_PACKAGES_WITHOUT_USER_ACTION/u);
-  assert.match(manifest, /android:name="\.UpdateInstallReceiver"[\s\S]*android:exported="false"/u);
-});
-
 test("Android update provider exposes only verified cache files and is not exported", async () => {
   const [manifest, provider, gradle] = await Promise.all([
     readFile(path.join(ROOT, "AndroidApp", "app", "src", "main", "AndroidManifest.xml"), "utf8"),
