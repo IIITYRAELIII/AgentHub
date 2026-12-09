@@ -291,10 +291,11 @@ Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
 Fast terminal projection wakes can repeatedly reclaim old completions whose
 journal project is unavailable. Apply the longer project lookup interval to
-that durable error before the batch limit. Check those rows on startup against
-the current configuration. Prove a fresh completion passes, the skipped
-terminal is still readable after reopen, and restoring project ownership lets
-its original revision settle.
+that durable error before the batch limit. Across startup pages, recheck
+failures predating startup against the current configuration. A fresh failure
+returns to the longer retry interval immediately. Prove a fresh completion
+passes, a skipped terminal is still readable after reopen, and a restored
+project lets the original revision settle.
 For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
@@ -321,6 +322,9 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
+Carry history-only writes through the worker's input projection. Replay an
+older terminal with a newer turn active, check the exact active owner and
+metadata, then repeat the same repair without duplicating that terminal.
 When off-thread snapshots and server receipts share runtime.sqlite, prove they
 wait for one file writer, while a warm committed read and unrelated preparation
 remain available. Exercise a separate live helper, its lost reply, old live

@@ -17,6 +17,7 @@ const NON_TERMINAL_STATUSES = new Set(["active", "inprogress", "running", "finis
 const COMPLETION_WRITER_REQUIRES_LOCK = Symbol("completion-writer-requires-lock");
 const TERMINAL_PAYLOAD_METADATA_MIGRATION_LIMIT = 200;
 const TERMINAL_PAYLOAD_METADATA_SAMPLE_CHARS = (2 * 1024 * 1024) + 1;
+const MISSING_JOURNAL_PROJECT_ERROR = "Cannot find journal project for *";
 
 // An empty outbox payload references the current terminal with the exact same
 // revision. Older revisions retain their own bytes in the outbox.
@@ -1054,18 +1055,18 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pendingProjections({ limit = 100, missingProjectRetryBefore = null } = {}) {
+  pendingProjections({ limit = 100, missingProjectRetryBefore = null, missingProjectStartupBefore = null } = {}) {
     return this.#read(database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
         ${CURRENT_TERMINAL_PAYLOAD}
         WHERE state = 'pending'
-          AND (? IS NULL OR last_error IS NULL OR last_error NOT GLOB 'Cannot find journal project for *'
-            OR updated_at <= ?)
+          AND (? IS NULL OR last_error IS NULL OR last_error NOT GLOB ?
+            OR updated_at <= ? OR updated_at < ?)
         ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
         LIMIT ?
-      `).all(missingProjectRetryBefore, missingProjectRetryBefore,
+      `).all(missingProjectRetryBefore, MISSING_JOURNAL_PROJECT_ERROR, missingProjectRetryBefore, missingProjectStartupBefore,
         Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
     });
   }
@@ -1077,9 +1078,10 @@ export class ProviderTurnTerminalStore {
         const now = new Date().toISOString();
         const result = database.prepare(`
           UPDATE provider_turn_terminal_outbox
-          SET state = 'pending', updated_at = ?
+          SET state = 'pending',
+              updated_at = CASE WHEN last_error GLOB ? THEN updated_at ELSE ? END
           WHERE state = 'projecting'
-        `).run(now);
+        `).run(MISSING_JOURNAL_PROJECT_ERROR, now);
         return Number(result.changes) || 0;
       } finally {
         database.close();

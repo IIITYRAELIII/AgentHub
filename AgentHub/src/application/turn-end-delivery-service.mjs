@@ -123,6 +123,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #startupProjectionRetryBefore = null;
   #projectionFollowup = null;
   #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
@@ -855,7 +856,12 @@ export class TurnEndDeliveryService {
     const trace = startupTraceId ? { startupTraceId } : {};
     const recoveringAfterStartup = this.terminalCommits && recoverProjecting && !this.recoveredOutbox;
     if (recoveringAfterStartup) {
+      // The store stamps renewed projection attempts with the system clock.
+      // Keep this cutoff across startup batches, so a failed attempt is not
+      // eligible for the startup exception a second time.
+      const startupRetryBefore = new Date().toISOString();
       await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
+      this.#startupProjectionRetryBefore = startupRetryBefore;
       this.recoveredOutbox = true;
     }
     const migrate = () => this.#migrateLegacyProjections(this.legacy.values(), { signal });
@@ -871,12 +877,15 @@ export class TurnEndDeliveryService {
     // A project lookup failure is durable, including rows written by older
     // versions. Fast wakes for unrelated turns must not reclaim those rows.
     // Startup can resolve the project with a new configuration or checkout.
-    const missingProjectRetryBefore = recoveringAfterStartup ? null
-      : new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString();
+    const missingProjectRetryBefore = new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString();
     const pending = [...new Map([
       ...migratedOutbox,
       ...await this.#measure("terminal-outbox-list", null,
-        () => this.terminalCommits.pendingProjections({ limit: 100, missingProjectRetryBefore }), trace),
+        () => this.terminalCommits.pendingProjections({
+          limit: 100,
+          missingProjectRetryBefore,
+          missingProjectStartupBefore: this.#startupProjectionRetryBefore,
+        }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {
       for (let offset = 0; offset < pending.length; offset += 16) {

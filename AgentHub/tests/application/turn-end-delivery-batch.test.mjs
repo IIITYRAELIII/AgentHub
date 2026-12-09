@@ -150,8 +150,37 @@ test("fast terminal projection wakes do not reclaim a missing journal project", 
   state.service.now = () => Date.parse(deferred.updatedAt) + 1;
   newProjectAvailable = true;
   assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  await new Promise(resolve => setTimeout(resolve, 5));
   assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 1 });
   assert.equal(state.rows().find(row => row.turn_id === afterRestart.outbox.turnId).state, "delivered");
+});
+
+test("startup rechecks missing-project rows across pages without retrying a new failure", async t => {
+  const state = await fixture(t, 0);
+  const unavailable = "retained-000";
+  for (let index = 0; index < 106; index++) {
+    const turnId = `retained-${String(index).padStart(3, "0")}`;
+    const { outbox } = await state.terminal.commit({
+      provider: "opencode", threadId: "startup-thread", turnId, projectRoot: state.root,
+      finalAnswer: "Retained answer", status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+    });
+    const claimed = await state.terminal.claim(outbox);
+    await state.terminal.retry(claimed, new Error("Cannot find journal project for a retained root"));
+    // Startup should also make an interrupted claim with the old error eligible.
+    if (index === 105) await state.terminal.claim(outbox);
+  }
+  const projectTurn = state.service.projectTurn;
+  state.service.projectTurn = (value, options) => {
+    if (value.turnId === unavailable) throw new Error("Cannot find journal project for a retained root");
+    return projectTurn(value, options);
+  };
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 100 });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 6 });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  const pending = await state.terminal.pendingProjections();
+  assert.deepEqual(pending.map(item => [item.turnId, item.attempts]), [[unavailable, 2]]);
+  assert.equal((await state.terminal.get(pending[0])).finalAnswer, "Retained answer");
 });
 
 async function completionRecoveryFixture(t) {
