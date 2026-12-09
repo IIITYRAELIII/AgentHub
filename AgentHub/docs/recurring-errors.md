@@ -300,6 +300,9 @@ Apply the same eligibility check when claiming the exact projection revision.
 A legacy notification can retain the same outbox entry after projection
 fails. Exercise its next wake and confirm Telegram can settle independently
 without changing the original retry time.
+Carry history-only writes through the worker's input projection. Replay an
+older terminal with a newer turn active, check the exact active owner and
+metadata, then repeat the same repair without duplicating that terminal.
 For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
@@ -326,9 +329,6 @@ in a dense Workspace, check both first paint and the native and visible option
 counts, then choose a same-Workspace Task using the keyboard.
 Hold the history writer through both the first and repeated latest-page reads.
 The committed page must stay available until recovery can supply a settled cursor.
-Carry history-only writes through the worker's input projection. Replay an
-older terminal with a newer turn active, check the exact active owner and
-metadata, then repeat the same repair without duplicating that terminal.
 When off-thread snapshots and server receipts share runtime.sqlite, prove they
 wait for one file writer, while a warm committed read and unrelated preparation
 remain available. Exercise a separate live helper, its lost reply, old live
