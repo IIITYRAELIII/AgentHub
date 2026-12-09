@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { McpAdmissionContentionError } from "../../domain/mcp-admission-contention.mjs";
@@ -1771,10 +1772,31 @@ export class WorkspaceCatalogStore {
   }
 
   createStream({
-    id = this.#idFactory(), workspaceId, name = null, ordinal = null, settings = {},
+    id, workspaceId, name = null, ordinal = null, settings = {}, creationId, rules = "",
   } = {}) {
-    const streamId = insertCatalogStream(this.#database, { id, workspaceId, name, ordinal, settings }, this.#nowMs());
-    return this.stream(streamId);
+    if (creationId === undefined) {
+      const streamId = insertCatalogStream(this.#database,
+        { id: id === undefined ? this.#idFactory() : id, workspaceId, name, ordinal, settings }, this.#nowMs());
+      return this.stream(streamId);
+    }
+
+    return this.#transaction(() => {
+      const existing = this.stream(creationId);
+      if (existing) {
+        if (existing.workspaceId !== workspaceId || existing.archivedAtMs != null) {
+          throw new Error("Созданный поток больше недоступен в этом Workspace");
+        }
+        if (existing.name !== normalizedStreamName(name) || !isDeepStrictEqual(existing.settings, settings)
+          || (this.streamDeveloperRules(creationId)?.content ?? "") !== String(rules ?? "")) {
+          throw new Error("Поток уже создан с другими параметрами. Открой его вкладку, чтобы изменить настройки.");
+        }
+        return existing;
+      }
+      const streamId = insertCatalogStream(this.#database,
+        { id: creationId, workspaceId, name, ordinal, settings }, this.#nowMs());
+      if (rules) this.updateStreamDeveloperRules(streamId, rules);
+      return this.stream(streamId);
+    });
   }
 
   stream(streamId) {

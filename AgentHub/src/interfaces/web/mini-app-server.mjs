@@ -137,6 +137,7 @@ const TRACED_CONTROL_ACTIONS = new Set([
   "opencode-credentials",
   "opencode-install",
   "save-provider-model-default",
+  "provider-model-default-outcome",
 ]);
 const SELECTION_CONTROL_ACTIONS = new Set(["select-task", "open-task", "open-turn", "workspace-message-open"]);
 const MOBILE_UPDATE_FILE = "AgentHub-Mobile.apk";

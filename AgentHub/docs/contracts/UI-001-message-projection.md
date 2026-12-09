@@ -378,7 +378,9 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   picker only after a complete response; failure leaves existing choices intact.
 - The model picker has a separate default action per selectable model. It
   saves a Hub preference per execution provider, independently of the Stream
-  form. New Streams opened from the chat use Codex and its available default.
+  form. The chat action for a new Stream opens a client-local form with Codex
+  and its available default. Saving creates one catalog Stream with the form
+  values. Explicit cancel and discard leave the catalog, tabs and Threads intact.
   Changing the agent in the draft uses that provider's available default.
   An older snapshot cannot remove an intent in flight or reverse a confirmed
   write. See [ADR-HUB-706](../decisions/ADR-HUB-706-provider-model-default.md).

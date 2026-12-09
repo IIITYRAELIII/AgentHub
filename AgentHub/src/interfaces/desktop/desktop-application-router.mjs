@@ -85,6 +85,7 @@ export function createDesktopApplicationRouter({
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
       "save-provider-model-default": handlers.saveProviderModelDefault,
+      "provider-model-default-outcome": handlers.providerModelDefaultOutcome,
       "runtime-health": ({ includeInstallerWaitScope, ...params }, context) => handlers.runtimeHealth({
         ...params,
         ...(includeInstallerWaitScope === true && context?.source === "desktop-control" ? { includeInstallerWaitScope: true } : {}),

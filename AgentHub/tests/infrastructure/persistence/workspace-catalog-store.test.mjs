@@ -16,6 +16,8 @@ import {
   WorkspaceCatalogStore,
 } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskBoardStore } from "../../../src/infrastructure/persistence/task-board-store.mjs";
+import { WorkspaceCatalogService } from "../../../src/application/workspace-catalog-service.mjs";
+import { createWorkspaceCatalogMutationOwner } from "../../../src/application/sqlite-mutation-owner.mjs";
 
 
 
@@ -34,6 +36,26 @@ async function fixture(t) {
   });
   return store;
 }
+
+test("new Stream settings and rules commit together and a repeated save reuses the result", async t => {
+  const store = await fixture(t);
+  const catalog = new WorkspaceCatalogService({ store: createWorkspaceCatalogMutationOwner(store) });
+  const workspace = store.createWorkspace({ name: "Workspace for a new Stream" });
+  const values = { workspaceId: workspace.id, creationId: "11111111-2222-4333-8444-555555555555",
+    name: "New Stream", rules: "Initial rules", settings: { provider: "claude", model: "opus" } };
+  await assert.rejects(catalog.createStream({ ...values, rules: "x".repeat(DEVELOPER_RULES_MAX_BYTES + 1) }), /rules exceed/u);
+  assert.equal(store.stream(values.creationId), null);
+  const [created, replay] = await Promise.all([catalog.createStream(values), catalog.createStream(values)]);
+  assert.deepEqual(replay, created);
+  assert.equal(created.id, values.creationId);
+  assert.deepEqual(created.settings, values.settings);
+  assert.equal(store.streamDeveloperRules(created.id).content, values.rules);
+  assert.equal(store.streamDeveloperRules(created.id).revision, 1);
+  await assert.rejects(catalog.createStream({ ...values, name: "Changed after commit" }), /уже создан/u);
+  const [persisted] = store.hierarchy().find(entry => entry.id === workspace.id).streams;
+  assert.equal(persisted.id, created.id);
+  assert.deepEqual(persisted.threads, []);
+});
 
 async function oldCatalogWithMissingFence(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-catalog-startup-"));
