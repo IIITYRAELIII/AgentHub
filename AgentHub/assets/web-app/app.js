@@ -316,6 +316,7 @@ const composerGrow = document.querySelector("[data-composer-grow]");
 const composerInput = document.querySelector("[data-composer-input]");
 const composerSend = document.querySelector("[data-composer-send]");
 const composerVoice = document.querySelector("[data-composer-voice]");
+const composerVoicePreview = document.querySelector("[data-composer-voice-preview]");
 const voiceLanguageSetting = document.querySelector("[data-voice-input-language]");
 const voiceLanguageDialog = document.querySelector("[data-voice-language-dialog]");
 let voiceRecording = null;
@@ -10973,8 +10974,11 @@ async function prepareVoiceLanguage(id, signal) {
   const control = window.AgentHubVoiceControl;
   for (;;) {
     voiceRecordingLabel("Проверяю язык диктовки…");
-    const admission = await control.request("voice-dictation-start", { id }, signal);
-    if (admission.admitted) return { id, language: admission.language, ticket: admission.ticket };
+    const streaming = Boolean(window.__agentHubVscode || window.AgentHubVoiceCapture?.canStream?.());
+    const admission = await control.request("voice-dictation-start", { id, streaming }, signal);
+    if (admission.admitted) {
+      return { id, language: admission.language, ticket: admission.ticket, streaming: admission.streaming === true };
+    }
     if (!admission.configured) {
       if (!await control.initializeLanguage(signal)) continue;
       const language = await askVoiceLanguage(admission.language);
@@ -11006,6 +11010,22 @@ voiceLanguageSetting?.addEventListener("change", async () => {
   }
 });
 
+function renderVoicePreview() {
+  if (!composerVoicePreview) return;
+  const voice = voiceRecording;
+  const visible = voice && voice.taskId === state.selectedId ? voice.preview ?? "" : "";
+  if (composerVoicePreview.textContent !== visible) {
+    composerVoicePreview.textContent = visible;
+    if (visible) composerVoicePreview.scrollTop = composerVoicePreview.scrollHeight;
+  }
+  composerVoicePreview.hidden = !visible;
+  if (visible && !voice.previewPaint) {
+    voice.previewPaint = true;
+    window.AgentHubCommandTrace?.afterPaint("ui-render", "voice-dictation-preview-paint",
+      voice.startedAt, voice.id, {}, null, () => voiceRecording === voice && state.selectedId === voice.taskId);
+  }
+}
+
 composerVoice?.addEventListener("click", async () => {
   if (voiceRecording) {
     voiceRecording.capture?.stop();
@@ -11013,11 +11033,12 @@ composerVoice?.addEventListener("click", async () => {
   }
   const task = captureComposerTaskOperation();
   if (!task) return;
-  const target = { controller: new AbortController(), capture: null };
+  const target = { controller: new AbortController(), capture: null, taskId: task.taskId,
+    id: crypto.randomUUID(), startedAt: performance.now() };
   voiceRecording = target;
   const { signal } = target.controller;
   try {
-    const id = crypto.randomUUID();
+    const { id } = target;
     const trace = window.AgentHubCommandTrace;
     const measure = (step, operation) => trace
       ? trace.measure("ui-control", "voice-dictation-" + step, operation, id)
@@ -11030,14 +11051,33 @@ composerVoice?.addEventListener("click", async () => {
       result = await measure("capture-window", () => window.AgentHubVoiceControl.openInBrowser(recording));
     } else {
       voiceRecordingLabel("Подключаю микрофон…");
-      target.capture = await measure("microphone", () => window.AgentHubVoiceCapture.open(signal));
+      const capture = window.AgentHubVoiceCapture;
+      const request = (action, params) => window.AgentHubVoiceControl.request(action, params, signal);
+      if (recording.streaming) {
+        const send = (action, params) => request(action, {
+          id, language: recording.language,
+          ...(action === "voice-dictation-chunk" ? { ticket: recording.ticket } : {}),
+          ...params,
+        });
+        target.cancel = () => window.AgentHubVoiceControl.request("voice-dictation-finish", {
+          id, language: recording.language, ticket: recording.ticket, cancel: true,
+        });
+        target.capture = await measure("microphone", () => capture.openLive(signal, send, preview => {
+          target.preview = preview;
+          renderVoicePreview();
+        }));
+      } else {
+        target.capture = await measure("microphone", () => capture.open(signal));
+      }
       voiceRecordingLabel("Завершить запись", true);
-      const audio = await measure("recording", () => target.capture.recording);
+      const currentCapture = target.capture;
+      const audio = await measure("recording", () => currentCapture.recording);
       target.capture = null;
       voiceRecordingLabel("Распознаю…");
-      result = await window.AgentHubVoiceCapture.upload(
-        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal, recording,
-      );
+      result = currentCapture.finish
+        ? await currentCapture.finish(operation => measure("frame-drain", operation))
+        : await capture.upload(audio, request, signal, recording);
+      target.cancel = null;
     }
     signal.throwIfAborted();
     const text = result?.text?.trim();
@@ -11067,7 +11107,9 @@ composerVoice?.addEventListener("click", async () => {
   } catch (error) {
     if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
   } finally {
+    if (target.cancel) void target.cancel().catch(() => {});
     voiceRecording = null;
+    renderVoicePreview();
     voiceRecordingLabel("Голосовой ввод");
   }
 });
@@ -12708,6 +12750,7 @@ function prepareForRuntimeReload() {
 
 function restoreDraft() {
   composerEmojiPicker?.close();
+  renderVoicePreview();
   const draft = drafts.get(state.selectedId) ?? {
     text: "", attachments: [], taskReferences: [], annotations: [],
   };

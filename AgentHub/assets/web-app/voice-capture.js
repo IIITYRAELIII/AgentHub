@@ -1,18 +1,32 @@
 (() => {
   const maxBytes = 512 * 1024;
   const chunkBytes = 24 * 1024;
+  const maxLiveChunks = 400;
+  const worklet = document.querySelector('link[rel="agent-hub-worklet"]')?.href
+    ?? new URL("./voice-pcm-worklet.js", document.currentScript.src);
 
-  async function open(signal) {
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder !== "function") {
+  function canStream() {
+    return typeof AudioWorkletNode === "function" && typeof AudioContext === "function"
+      && "audioWorklet" in AudioContext.prototype;
+  }
+
+  async function microphone() {
+    if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error("Для диктовки здесь нужен доступ браузера к микрофону.");
     }
-    let stream;
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } }); }
+    try { return await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } }); }
     catch (error) {
       if (error.name === "NotAllowedError") throw new Error("Разреши доступ к микрофону для диктовки.");
       if (error.name === "NotFoundError") throw new Error("Микрофон не найден.");
       throw error;
     }
+  }
+
+  async function open(signal) {
+    if (typeof MediaRecorder !== "function") {
+      throw new Error("Для диктовки здесь нужен доступ браузера к микрофону.");
+    }
+    const stream = await microphone();
     const release = () => stream.getTracks().forEach(track => track.stop());
     try {
       signal?.throwIfAborted();
@@ -47,6 +61,81 @@
     }
   }
 
+  async function openLive(signal, send, onPreview) {
+    const context = new AudioContext({ sampleRate: 16_000 });
+    let stream;
+    let node;
+    try {
+      await context.audioWorklet.addModule(worklet);
+      stream = await microphone();
+      signal?.throwIfAborted();
+      node = new AudioWorkletNode(context, "voice-pcm-capture", {
+        channelCount: 1, channelCountMode: "explicit",
+      });
+      context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+      await context.resume();
+      signal?.throwIfAborted();
+    } catch (error) {
+      stream?.getTracks().forEach(track => track.stop());
+      void context.close().catch(() => {});
+      throw error;
+    }
+    const captured = Promise.withResolvers();
+    let stopRequested = false;
+    let revision = 0;
+    let count = 0;
+    const uploads = [Promise.resolve(), Promise.resolve()];
+    let uploadError;
+    const stop = () => {
+      if (stopRequested) return;
+      stopRequested = true;
+      node.port.postMessage("stop");
+    };
+    const abort = () => captured.reject(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+
+    node.port.onmessage = ({ data }) => {
+      if (data === null) {
+        captured.resolve();
+        return;
+      }
+      if (count === maxLiveChunks) return;
+      const index = count++;
+      if (count === maxLiveChunks) stop();
+      const lane = index % uploads.length;
+      uploads[lane] = uploads[lane].then(async () => {
+        if (uploadError) throw uploadError;
+        signal?.throwIfAborted();
+        const audio = btoa(String.fromCharCode(...new Uint8Array(data)));
+        const receipt = await send("voice-dictation-chunk", { index, audio, streaming: true, after: revision });
+        if (receipt?.accepted !== true) throw new Error("Hub не подтвердил получение записи.");
+        if (receipt.revision > revision && receipt.preview) {
+          revision = receipt.revision;
+          onPreview(receipt.preview);
+        }
+      });
+      void uploads[lane].catch(error => {
+        uploadError ??= error;
+        captured.reject(error);
+      });
+    };
+    node.onprocessorerror = () => captured.reject(new Error("Прервалась запись микрофона."));
+    const recording = captured.promise.finally(() => {
+      signal?.removeEventListener("abort", abort);
+      stopRequested = true;
+      node.port.close();
+      stream.getTracks().forEach(track => track.stop());
+      void context.close().catch(() => {});
+    });
+    const finish = async (measure = operation => operation()) => {
+      await measure(() => Promise.all(uploads));
+      signal?.throwIfAborted();
+      if (!count) throw new Error("Микрофон не записал звук.");
+      return send("voice-dictation-finish", { count });
+    };
+    return { recording, stop, finish };
+  }
+
   async function upload(blob, control, signal, { id, language, ticket }) {
     const audio = new Uint8Array(await blob.arrayBuffer());
     const count = Math.ceil(audio.length / chunkBytes);
@@ -60,12 +149,14 @@
     return control("voice-dictation-finish", { id, count, language });
   }
 
-  window.AgentHubVoiceCapture = Object.freeze({ open, upload });
+  window.AgentHubVoiceCapture = Object.freeze({ open, upload, openLive, canStream });
 
   const standalone = document.querySelector("[data-voice-capture-window]");
   if (!standalone) return;
   const status = standalone.querySelector("[role=status]");
   const button = standalone.querySelector("button");
+  const preview = standalone.querySelector("[data-voice-preview]");
+  const streaming = standalone.dataset.streaming === "true" && canStream();
   const lifetime = new AbortController();
   let settled = false;
   window.addEventListener("pagehide", () => {
@@ -74,6 +165,25 @@
   }, { once: true });
   let capture;
   let submittedAudio;
+  let finishLive;
+  async function sendLive(action, params) {
+    const finish = action === "voice-dictation-finish";
+    let response;
+    let result;
+    try {
+      response = await fetch(finish ? "./live-finish" : "./live-chunk", {
+        method: "POST", body: JSON.stringify(params), headers: { "Content-Type": "application/json" },
+        signal: lifetime.signal,
+      });
+      result = await response.json();
+    } catch (error) {
+      const uncertain = !response || response.ok || response.status >= 500;
+      throw Object.assign(new Error(error.message), { retryLiveFinish: finish && uncertain && !lifetime.signal.aborted });
+    }
+    if (!response.ok) throw Object.assign(new Error(result.error), { retryLiveFinish: finish && result.retry === "finish" });
+    return result;
+  }
+
   button.addEventListener("click", async () => {
     if (capture) {
       capture.stop();
@@ -81,16 +191,27 @@
     }
     button.disabled = true;
     try {
-      if (!submittedAudio) {
-        capture = await open(lifetime.signal);
+      if (!submittedAudio && !finishLive) {
+        capture = streaming ? await openLive(lifetime.signal, sendLive, text => {
+          preview.hidden = false;
+          preview.textContent = text;
+        }) : await open(lifetime.signal);
         button.textContent = "Распознать";
         button.disabled = false;
         status.textContent = "Идёт запись";
         submittedAudio = await capture.recording;
+        finishLive = capture.finish;
         capture = null;
         button.disabled = true;
       }
       status.textContent = "Распознаю…";
+      if (finishLive) {
+        await finishLive();
+        settled = true;
+        preview.hidden = true;
+        status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
+        return;
+      }
       const response = await fetch("./audio", {
         method: "POST", body: submittedAudio, headers: { "Content-Type": submittedAudio.type || "application/octet-stream" },
         signal: lifetime.signal,
@@ -111,6 +232,20 @@
       submittedAudio = null;
       status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
     } catch (error) {
+      if (streaming) {
+        if (finishLive && error.retryLiveFinish) {
+          status.textContent = error.message;
+          button.textContent = "Повторить отправку";
+          button.disabled = false;
+          return;
+        }
+        if (!settled) navigator.sendBeacon("./cancel");
+        settled = true;
+        button.hidden = true;
+        preview.hidden = true;
+        status.textContent = error.message + " Новую запись можно начать в VS Code.";
+        return;
+      }
       status.textContent = error.message;
       button.textContent = submittedAudio ? "Повторить отправку" : "Записать";
       button.disabled = false;

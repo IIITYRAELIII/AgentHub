@@ -1,6 +1,7 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { launchEmbeddedChromium, waitForEmbeddedChromiumExit } from "./embedded-chromium.mjs";
+import { recognizeLiveOnPage } from "./chromium-dictation-live.mjs";
 import { DEFAULT_VOICE_INPUT_LANGUAGE, VOICE_INPUT_LANGUAGES } from "../../domain/voice-input-language.mjs";
 
 const origin = "http://127.0.0.1:48921";
@@ -344,6 +345,29 @@ export function createChromiumDictationEngine(dataDir) {
     await session.closed;
   }
 
+  async function useRecognitionPage(language, signal, trace, run) {
+    const session = prepared;
+    if (session?.language !== language || session.expired || session.page.isClosed()) {
+      await closePrepared();
+      if (!await chromiumDictationPackageAvailable({ dataDir, language })) {
+        throw new Error("Пакет диктовки ещё не загружен. Нажми микрофон, чтобы загрузить его.");
+      }
+      return withDictationProfile({ dataDir, language, signal, trace }, async context =>
+        run(() => openDictationPage(context)));
+    }
+    clearTimeout(session.timer);
+    trace?.("voice-dictation-warm-reuse", 0, "succeeded");
+    const abort = () => session.release();
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      return await run(() => session.page);
+    } finally {
+      signal.removeEventListener("abort", abort);
+      await closePrepared();
+    }
+  }
+
   return {
     async warm(language, signal, trace) {
       // Another language can take the profile for a real operation after Stop.
@@ -378,23 +402,14 @@ export function createChromiumDictationEngine(dataDir) {
       await closePrepared();
       return prepareChromiumDictation({ dataDir, language, signal, trace });
     },
-    async recognize(bytes, signal, language, trace) {
-      const session = prepared;
-      if (session?.language !== language || session.expired || session.page.isClosed()) {
-        await closePrepared();
-        return recognizeChromiumDictation({ dataDir, bytes, signal, language, trace });
-      }
-      clearTimeout(session.timer);
-      trace?.("voice-dictation-warm-reuse", 0, "succeeded");
-      const abort = () => session.release();
-      signal.addEventListener("abort", abort, { once: true });
-      try {
-        signal.throwIfAborted();
-        return await recognizeOnPage(() => session.page, bytes, language, signal, trace);
-      } finally {
-        signal.removeEventListener("abort", abort);
-        await closePrepared();
-      }
+    recognize(bytes, signal, language, trace) {
+      return useRecognitionPage(language, signal, trace,
+        getPage => recognizeOnPage(getPage, bytes, language, signal, trace));
+    },
+    recognizeLive(options) {
+      const { language, signal, trace } = options;
+      return useRecognitionPage(language, signal, trace,
+        async getPage => recognizeLiveOnPage(await getPage(), options));
     },
   };
 }
