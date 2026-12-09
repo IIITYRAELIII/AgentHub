@@ -302,7 +302,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child:not([data-current], [hidden])),
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child:not([hidden]) > .stream-tab:not([data-current])),
       .stream-tabs-track:has(> .stream-tab-group:not([hidden])))::after {
   background: var(--dialog-hairline);
   content: "";
@@ -321,7 +321,7 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-block: var(--stream-tab-divider-inset, 6px);
 }
 
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group[data-current] {
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:has(> .stream-tab[data-current]) {
   > .stream-tab-divider,
   &::after {
     visibility: hidden;
@@ -329,7 +329,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:has(+ .stream-tab-group[data-current]:not([hidden]))::after {
+  .stream-tab-group:has(+ .stream-tab-group:not([hidden]) > .stream-tab[data-current])::after {
   right: -1px;
 }
 
