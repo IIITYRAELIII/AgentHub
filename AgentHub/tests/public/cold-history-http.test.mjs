@@ -9,15 +9,12 @@ import test from "node:test";
 import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
-import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
-import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
-import { TurnEndNotificationRegistry } from "../../src/application/turn-end-notifications.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
-import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 
@@ -123,6 +120,13 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
           WHERE provider=? AND thread_id=? AND turn_id=?`).run(identity.provider, identity.threadId, identity.turnId);
       } finally { legacy.close(); }
       assert.equal(reader.citationPresence({ ...identity, revision: 1 }), null);
+      const [{ TerminalTurnCommitService }, { TurnEndDeliveryService }, { TurnEndNotificationRegistry },
+        { createDesktopHistoryProjection }] = await Promise.all([
+        import("../../src/application/terminal-turn-commit-service.mjs"),
+        import("../../src/application/turn-end-delivery-service.mjs"),
+        import("../../src/application/turn-end-notifications.mjs"),
+        import("../../src/interfaces/desktop/desktop-task-history.mjs"),
+      ]);
       const delivery = new TurnEndDeliveryService({ notifications: new TurnEndNotificationRegistry(),
         terminalCommits: new TerminalTurnCommitService({ store: terminalStore }) });
       ({ readCommittedCitation } = createDesktopHistoryProjection({ readStateStore: reader, turnEndDelivery: {
