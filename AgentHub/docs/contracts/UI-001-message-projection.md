@@ -63,7 +63,8 @@ the same section. Moving the controls preserves their existing local and
 selection-state owners and the conditions for the width and right panel options.
 The Streams section precedes Notifications. Its ready-answer acknowledgement
 mode sits immediately below Effect and uses the same width and segmented control
-style. See [ADR-HUB-711](../decisions/ADR-HUB-711-settings-layout.md).
+style. The shared voice input language follows the acknowledgement mode in the
+same section. See [ADR-HUB-711](../decisions/ADR-HUB-711-settings-layout.md).
 
 Stream and Workspace cards keep field edits in a local draft. Their bottom
 Cancel discards the draft immediately. The close button and Escape compare

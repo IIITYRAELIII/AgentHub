@@ -119,7 +119,9 @@ const GITHUB_OAUTH_CONTROL_ACTIONS = [
   "cancel-github-account-login",
   "disconnect-github-account",
 ];
+const VOICE_RECORDING_ACTIONS = new Set(["voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish"]);
 const CONTROL_ACTIONS = new Set([
+  ...VOICE_RECORDING_ACTIONS, "voice-dictation-package",
   ...GITHUB_OAUTH_CONTROL_ACTIONS,
   "snapshot",
   "task-history",
@@ -1431,6 +1433,15 @@ function timedControlRangeEnd(prefix, timestamp) {
 
 function controlCommandKey(id) {
   return `control:command:${id}`;
+}
+
+function controlOwnerMatches(command, userId, deviceId) {
+  if (command?.userId !== userId) return false;
+  if (!VOICE_RECORDING_ACTIONS.has(command.action)) return true;
+  // Legacy trusted-device recordings have no verified device owner.
+  return command.source === "trusted-device"
+    ? Boolean(deviceId) && command.deviceId === deviceId
+    : !deviceId;
 }
 
 function controlAvailableKey(command, availableAt = command.createdAt) {
@@ -3611,6 +3622,10 @@ export class JournalStore extends DurableObject {
         userId: command.userId,
         action: command.action,
         params: command.params,
+        ...(VOICE_RECORDING_ACTIONS.has(command.action) ? {
+          source: command.source ?? "telegram-mini-app",
+          deviceId: command.deviceId,
+        } : {}),
         createdAt: command.createdAt,
         expiresAt: command.expiresAt,
       }));
@@ -4519,6 +4534,7 @@ export class JournalStore extends DurableObject {
     if (request.method === "POST" && url.pathname === "/control/enqueue") {
       const payload = await request.json();
       const userId = String(payload?.userId ?? "");
+      const deviceId = String(payload?.deviceId ?? "");
       let command;
       try {
         command = validateControlCommand(payload);
@@ -4526,6 +4542,10 @@ export class JournalStore extends DurableObject {
         return json({ error: error.message }, 400);
       }
       if (!userId) return json({ error: "invalid control user" }, 400);
+      const voiceRecording = VOICE_RECORDING_ACTIONS.has(command.action);
+      if (voiceRecording && (command.source === "trusted-device" ? !DEVICE_ID_PATTERN.test(deviceId) : Boolean(deviceId))) {
+        return json({ error: "invalid dictation device" }, 400);
+      }
       const now = Date.now();
       const key = controlCommandKey(command.id);
       const attachmentIds = attachmentIdsFromParams(command.action, command.params);
@@ -4539,7 +4559,7 @@ export class JournalStore extends DurableObject {
         if (attachmentIds.length) await this.#cleanupAttachments(now, storage);
         const existing = await storage.get(key);
         if (existing) {
-          if (existing.userId !== userId || existing.requestHash !== requestHash) {
+          if (!controlOwnerMatches(existing, userId, deviceId) || existing.requestHash !== requestHash) {
             return json({ error: "control command id conflict" }, 409);
           }
           return json(this.#controlStatus(existing), 200);
@@ -4564,6 +4584,7 @@ export class JournalStore extends DurableObject {
         }
         const record = {
           ...command,
+          ...(voiceRecording && deviceId ? { deviceId } : {}),
           attachmentIds,
           userId,
           requestHash,
@@ -4601,13 +4622,14 @@ export class JournalStore extends DurableObject {
     if (request.method === "GET" && url.pathname === "/control/status") {
       const id = String(url.searchParams.get("id") ?? "").toLowerCase();
       const userId = String(url.searchParams.get("userId") ?? "");
+      const deviceId = String(url.searchParams.get("deviceId") ?? "");
       if (!CONTROL_ID_PATTERN.test(id) || !userId) return json({ error: "invalid control query" }, 400);
       const waitMs = Math.min(MAX_CONTROL_WAIT_MS, Math.max(0, Number(url.searchParams.get("waitMs")) || 0));
       const waiter = waitMs > 0 ? this.#controlResultWaiter(id, waitMs) : null;
       try {
         await this.#cleanupExpiredControlCommands();
         let command = await this.ctx.storage.get(controlCommandKey(id));
-        if (!command || command.userId !== userId) return json({ error: "control command not found" }, 404);
+        if (!controlOwnerMatches(command, userId, deviceId)) return json({ error: "control command not found" }, 404);
         if (Number(command.expiresAt ?? 0) <= Date.now()) {
           await this.ctx.storage.transaction(async (storage) => {
             const current = await storage.get(controlCommandKey(id));
@@ -4625,7 +4647,7 @@ export class JournalStore extends DurableObject {
           await waiter.promise;
           await this.#cleanupExpiredControlCommands();
           command = await this.ctx.storage.get(controlCommandKey(id));
-          if (!command || command.userId !== userId) return json({ error: "control command not found" }, 404);
+          if (!controlOwnerMatches(command, userId, deviceId)) return json({ error: "control command not found" }, 404);
         }
         return json({ ...this.#controlStatus(command), longPoll: waitMs > 0 });
       } finally {
@@ -4698,6 +4720,8 @@ export class JournalStore extends DurableObject {
             : attachmentRecord);
         }
         command.status = payload.ok ? "completed" : "failed";
+        // The fingerprint can answer an exact replay after the audio is delivered.
+        if (command.action === "voice-dictation-chunk") delete command.params;
         command.updatedAt = now;
         const previousAvailabilityKey = command.availabilityKey;
         const previousExpiryKey = command.expiryKey;
@@ -5877,7 +5901,7 @@ export default {
         const response = await store.fetch(new Request("https://journal.internal/control/enqueue", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...command, userId: String(user.id), source }),
+          body: JSON.stringify({ ...command, userId: String(user.id), source, deviceId: user.deviceId }),
         }));
         if (!response.ok) return response;
         return json({ ok: true, pending: true, id: command.id }, response.status);
@@ -5899,9 +5923,9 @@ export default {
       if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MAX_CONTROL_WAIT_MS) {
         return json({ error: "invalid control result wait" }, 400);
       }
-      const response = await store.fetch(new Request(
-        `https://journal.internal/control/status?id=${encodeURIComponent(id)}&userId=${encodeURIComponent(user.id)}&waitMs=${waitMs}`,
-      ));
+      const query = new URLSearchParams({ id, userId: String(user.id), waitMs: String(waitMs) });
+      if (user.deviceId) query.set("deviceId", user.deviceId);
+      const response = await store.fetch(new Request(`https://journal.internal/control/status?${query}`));
       if (!response.ok) return response;
       const payload = await response.json();
       if (payload.status === "pending" || payload.status === "running") {

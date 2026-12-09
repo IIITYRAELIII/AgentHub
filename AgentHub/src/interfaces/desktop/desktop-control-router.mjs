@@ -194,6 +194,9 @@ export function createDesktopControlRouter({
     if (action === "send-message" && context?.commandId && !resolvedParams.clientUserMessageId) {
       resolvedParams.clientUserMessageId = String(context.commandId);
     }
+    const ordinaryVoiceFrame = action === "voice-dictation-chunk" && resolvedParams.streaming === true
+      && resolvedParams.index > 0;
+    const controlTrace = ordinaryVoiceFrame ? null : commandTrace;
     const clientTraceId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(resolvedParams.clientTraceId ?? "")
       ? resolvedParams.clientTraceId : context?.commandId;
     const traceCommandId = String((["deferred-input", "move-stream"].includes(action) ? clientTraceId
@@ -213,9 +216,9 @@ export function createDesktopControlRouter({
       receivedAtMs,
       transport: traceTransport,
     })) {
-      commandTrace?.recordBestEffort?.({ ...span, metadata: { action, ...span.metadata } });
+      controlTrace?.recordBestEffort?.({ ...span, metadata: { action, ...span.metadata } });
     }
-    commandTrace?.recordBestEffort?.({
+    controlTrace?.recordBestEffort?.({
       commandId: traceCommandId,
       stage: "handler-enter",
       outcome: "succeeded",
@@ -227,7 +230,7 @@ export function createDesktopControlRouter({
         transportReceiveToHandlerMs: Math.max(0, handlerEnteredAtMs - receivedAtMs),
       },
     });
-    const responseSpan = commandTrace?.startBestEffortSpan?.({
+    const responseSpan = controlTrace?.startBestEffortSpan?.({
       commandId: traceCommandId,
       stage: "response-send",
       transport: traceTransport,
@@ -239,8 +242,8 @@ export function createDesktopControlRouter({
         commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
       })
       : handler(resolvedParams, context);
-    const measuredHandler = () => commandTrace?.measureBestEffort
-      ? commandTrace.measureBestEffort({
+    const measuredHandler = () => controlTrace?.measureBestEffort
+      ? controlTrace.measureBestEffort({
         commandId: traceCommandId, stage: "control-handler", transport: traceTransport,
         metadata: { action, ...(context?.traceWireId ? { wireRequestId: context.traceWireId } : {}) },
       }, invokeHandler)
@@ -350,6 +353,10 @@ export function createDesktopControlRouter({
       });
       return result;
     } catch (error) {
+      if (ordinaryVoiceFrame) commandTrace?.recordBestEffort?.({
+        commandId: resolvedParams.id, stage: "voice-dictation-frame-failed", outcome: "failed",
+        transport: traceTransport, monotonicDurationMs: Math.max(0, Date.now() - handlerEnteredAtMs),
+      });
       responseSpan?.finish?.({
         outcome: "failed",
         metadata: {

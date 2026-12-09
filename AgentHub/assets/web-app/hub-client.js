@@ -185,6 +185,7 @@ const BOARD_MOVE_401_TRACE_MAX_BYTES = 16 * 1024;
 // Model discovery may use its separate 60s provider budget plus snapshot/persistence.
 const LONG_CONTROL_ACTIONS = new Set([
   "rotate-stream", "submit-bug-report", "browse-directory", "refresh-model-catalog",
+  "voice-dictation-finish", "voice-dictation-window", "voice-dictation-package",
 ]);
 const VSCODE_MESSAGE_CONTROL_TIMEOUT_MS = LONG_CONTROL_TIMEOUT_MS;
 const VSCODE_MESSAGE_RETRY_DELAYS_MS = Object.freeze([150, 600]);
@@ -2891,7 +2892,8 @@ async function control(action, params = {}, { signal } = {}) {
 }
 
 async function controlTransport(action, params = {}, signal) {
-  const directTransport = window.__agentHubDirectTransport;
+  // VS Code uploads audio over Desktop IPC. Admission shares that authenticated origin.
+  const directTransport = action === "voice-dictation-start" ? null : window.__agentHubDirectTransport;
   let directAvailable = false;
   if (vscode && directTransport) {
     if (typeof directTransport.ready === "function") {
@@ -2913,6 +2915,34 @@ async function controlTransport(action, params = {}, signal) {
   }
   return httpControl(action, params, signal);
 }
+
+window.AgentHubVoiceControl = Object.freeze({
+  request(action, params, signal) {
+    if (action !== "voice-dictation-chunk" || params.streaming !== true || params.index === 0) {
+      return control(action, { ...params, clientTraceId: params.id }, { signal });
+    }
+    const started = performance.now();
+    return controlTransport(action, params, signal).catch(error => {
+      commandTrace.record("ui-control", action, performance.now() - started, params.id, {}, Date.now(), "failed");
+      throw error;
+    });
+  },
+  openInBrowser: ({ id, language, ticket, streaming }) => bridgeCall("voice-dictation-window",
+    { recordingId: id, language, ticket, streaming }),
+  async initializeLanguage(signal) {
+    const snapshot = await control("update-setting", { name: "voiceInputLanguage", value: "en-US", initialize: true }, { signal });
+    applySnapshot(snapshot);
+    if (!snapshot?.settings?.voiceInputLanguage) throw new Error("Hub не подтвердил язык диктовки.");
+    return snapshot.setting?.changed === true && snapshot.settings.voiceInputLanguage === "en-US";
+  },
+  async saveLanguage(value, signal) {
+    const snapshot = await control("update-setting", { name: "voiceInputLanguage", value }, { signal });
+    applySnapshot(snapshot);
+    if (snapshot?.settings?.voiceInputLanguage !== value) {
+      throw new Error("Hub не подтвердил сохранение языка диктовки.");
+    }
+  },
+});
 
 window.AgentHubWebDiagnostics?.bindReporter?.((event) => control("report-diagnostic", event));
 

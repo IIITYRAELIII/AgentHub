@@ -5,7 +5,8 @@ Accepted for UI-001. This supersedes the master-switch visibility rule in
 
 Place Streams before Notifications and move "Снятие отметок готовых ответов"
 under "Эффект", using the same segmented control style and width. The existing
-client-local mode, default and read protocol stay in use.
+client-local mode, default and read protocol stay in use. The shared voice input
+language follows that row in Streams and retains its server preference.
 
 Keep the notification master switch visible and put the remaining settings in
 an initially collapsed "Подробно" disclosure, using the same native disclosure

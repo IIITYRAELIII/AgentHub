@@ -230,6 +230,8 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
     streamCardFixedWidth: 240,
     streamCardGapEnabled: true,
     quickMessageActionMode: "send",
+    voiceInputLanguage: "ru-RU",
+    voiceInputLanguages: ["en-US", "ru-RU"],
     pinnedWorkspaceStreams: { "workspace-1": ["stream-release-manager"] },
     quickMessages: {
       global: [{ label: "Пинг", text: "пинг" }],
@@ -238,6 +240,7 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
     },
   }, {
     model: "stream-model",
+    voiceInputLanguage: "en-US",
   })), {
     provider: "codex",
     model: "stream-model",
@@ -251,6 +254,8 @@ test("snapshot transport maps persisted stream UI settings into selection", asyn
     streamCardFixedWidth: 240,
     streamCardGapEnabled: true,
     quickMessageActionMode: "send",
+    voiceInputLanguage: "ru-RU",
+    voiceInputLanguages: ["en-US", "ru-RU"],
     pinnedWorkspaceStreams: { "workspace-1": ["stream-release-manager"] },
     quickMessages: {
       global: [{ label: "Пинг", text: "пинг" }],
