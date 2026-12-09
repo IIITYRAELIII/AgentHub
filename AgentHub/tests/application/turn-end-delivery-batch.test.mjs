@@ -87,6 +87,166 @@ function seedMissingLegacyCompletion(dataDir, { provider, threadId, turnId, term
   } finally { database.close(); }
 }
 
+test("fast terminal projection wakes do not reclaim a missing journal project", async t => {
+  const state = await fixture(t, 2);
+  state.completions.length = 0;
+  const projectRetryMs = 5 * 60_000;
+  const unavailable = path.join(state.root, "unmapped-project");
+  let newProjectAvailable = false;
+  const runJournal = new RunJournalService({
+    findProject: root => root === unavailable && !newProjectAvailable ? null : { path: root },
+    usageStore: { recordAutomaticAndProject: async fields => {
+      state.events.push(["record", fields.turnId]);
+      return { projectionDeferred: true };
+    } },
+  });
+  state.service.projectTurn = (...args) => runJournal.projectTurn(...args);
+  const previous = await state.terminal.commit({
+    provider: "opencode", threadId: "local-thread", turnId: "unmapped-turn",
+    projectRoot: unavailable, finalAnswer: "Retained even when the journal cannot index it",
+    status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+  });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  const [pending] = await state.terminal.pendingProjections();
+  assert.match(pending.lastError, /^Cannot find journal project for /u);
+  assert.equal(pending.attempts, 1);
+  assert.equal(pending.state, "pending");
+  assert.deepEqual(await state.service.deliverOutbox(previous.outbox, { projectionOnly: true }),
+    { projection: false, telegram: null });
+
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) });
+  state.service.terminalCommits = terminal;
+  state.service.now = () => Date.parse(pending.updatedAt) + projectRetryMs - 1;
+  assert.deepEqual(await terminal.pendingProjections({ limit: 1,
+    missingProjectRetryBefore: new Date(state.service.now() - projectRetryMs).toISOString(),
+  }), []);
+  const fresh = await terminal.commit({
+    provider: "opencode", threadId: "next-thread", turnId: "new-turn", projectRoot: state.root,
+    finalAnswer: "Finishes before the old project is available",
+    status: "completed", completedAt: "2026-09-09T10:01:30.000Z",
+  });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  assert.equal(state.rows().find(row => row.turn_id === fresh.outbox.turnId).state, "delivered");
+  const [stillPending] = await terminal.pendingProjections();
+  assert.equal(stillPending.attempts, 1);
+  assert.equal(stillPending.updatedAt, pending.updatedAt);
+  assert.equal(stillPending.payload.completion.finalAnswer, previous.terminal.finalAnswer);
+
+  newProjectAvailable = true;
+  state.service.now = () => Date.parse(pending.updatedAt) + projectRetryMs;
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  const settled = await terminal.get(previous.outbox);
+  assert.equal(state.rows().find(row => row.turn_id === previous.outbox.turnId).state, "delivered");
+  assert.deepEqual(await terminal.pendingProjections(), []);
+  assert.equal(settled.terminalRevision, pending.terminalRevision);
+  assert.deepEqual(state.events.filter(([kind]) => kind === "record"), [
+    ["record", "new-turn"], ["record", "unmapped-turn"],
+  ]);
+
+  newProjectAvailable = false;
+  const afterRestart = await terminal.commit({
+    ...previous.outbox.payload.completion, turnId: "startup-turn", finalAnswer: "Project returns at startup",
+  });
+  const claimed = await terminal.claim(afterRestart.outbox);
+  const deferred = await terminal.retry(claimed, new Error(`Cannot find journal project for ${unavailable}`));
+  state.service.now = () => Date.parse(deferred.updatedAt) + 1;
+  newProjectAvailable = true;
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 1 });
+  assert.equal(state.rows().find(row => row.turn_id === afterRestart.outbox.turnId).state, "delivered");
+});
+
+test("the legacy notification registry cannot bypass backoff on an idempotent terminal commit", async t => {
+  const state = await fixture(t, 0);
+  const notifications = new TurnEndNotificationRegistry();
+  state.service.legacy.notifications = notifications;
+  const completion = notifications.recordCompletion({
+    provider: "opencode", threadId: "retained-thread", turnId: "retained-turn",
+    projectRoot: state.root, finalAnswer: "Retained response",
+    status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+  });
+  const journal = new RunJournalService({ findProject: () => null, usageStore: {} });
+  state.service.projectTurn = (...args) => journal.projectTurn(...args);
+  assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 1 });
+  const [failed] = await state.terminal.pendingProjections();
+  assert.match(failed.lastError, /^Cannot find journal project for /u);
+  assert.equal(failed.attempts, 1);
+  assert.equal(notifications.values().length, 1);
+  state.service.now = () => Date.parse(failed.updatedAt) + 10_000;
+
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  const [retained] = await state.terminal.pendingProjections();
+  assert.equal(retained.attempts, 1);
+  assert.equal(retained.updatedAt, failed.updatedAt);
+  assert.equal(retained.terminalRevision, failed.terminalRevision);
+  assert.equal((await state.terminal.get(completion)).finalAnswer, completion.finalAnswer);
+});
+
+test("Telegram can settle during projection backoff without changing the retry time", async t => {
+  const state = await fixture(t, 1);
+  const [completion] = state.completions.splice(0);
+  const { outbox } = await state.terminal.commit(completion, {
+    channelIntents: { telegram: {
+      requested: true, run: { ...completion, chatId: 7 }, message: completion.finalAnswer,
+    } },
+  });
+  const failed = await state.terminal.retry(await state.terminal.claim(outbox),
+    new Error("Cannot find journal project for a retained root"));
+  state.service.now = () => Date.parse(failed.updatedAt) + 10_000;
+  const delivered = [];
+  state.service.finalizeRunDelivery = async (_run, { message, terminalIntent }) => {
+    const deliveryId = "test-delivery";
+    if (!await state.terminal.authorizeTelegramOutboxAttempt(terminalIntent, { deliveryId })) return;
+    delivered.push(message);
+    await state.terminal.acknowledgeChannel(terminalIntent, { deliveryId });
+  };
+  await new Promise(resolve => setTimeout(resolve, 5));
+
+  assert.deepEqual(await state.service.deliverOutbox(outbox), { projection: false, telegram: undefined });
+  assert.deepEqual(await state.service.deliverOutbox(outbox), { projection: false, telegram: undefined });
+  assert.deepEqual(await state.service.retryPendingTelegram(), { processed: 0 });
+  assert.deepEqual(delivered, [completion.finalAnswer]);
+  const [pendingProjection] = await state.terminal.pendingProjections();
+  assert.equal(pendingProjection.attempts, 1);
+  assert.equal(pendingProjection.updatedAt, failed.updatedAt);
+  assert.equal(pendingProjection.channels.telegram.state, "acked");
+  assert.ok(pendingProjection.channels.telegram.updatedAt > failed.updatedAt);
+
+  state.service.now = () => Date.parse(failed.updatedAt) + 300_000;
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  assert.equal(state.rows()[0].state, "delivered");
+  assert.deepEqual(delivered, [completion.finalAnswer]);
+});
+
+test("startup rechecks missing-project rows across pages without retrying a new failure", async t => {
+  const state = await fixture(t, 0);
+  const unavailable = "retained-000";
+  for (let index = 0; index < 106; index++) {
+    const turnId = `retained-${String(index).padStart(3, "0")}`;
+    const { outbox } = await state.terminal.commit({
+      provider: "opencode", threadId: "startup-thread", turnId, projectRoot: state.root,
+      finalAnswer: "Retained answer", status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+    });
+    const claimed = await state.terminal.claim(outbox);
+    await state.terminal.retry(claimed, new Error("Cannot find journal project for a retained root"));
+    // Startup should also make an interrupted claim with the old error eligible.
+    if (index === 105) await state.terminal.claim(outbox);
+  }
+  const projectTurn = state.service.projectTurn;
+  state.service.projectTurn = (value, options) => {
+    if (value.turnId === unavailable) throw new Error("Cannot find journal project for a retained root");
+    return projectTurn(value, options);
+  };
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 100 });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 6 });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  const pending = await state.terminal.pendingProjections();
+  assert.deepEqual(pending.map(item => [item.turnId, item.attempts]), [[unavailable, 2]]);
+  assert.equal((await state.terminal.get(pending[0])).finalAnswer, "Retained answer");
+});
+
 async function completionRecoveryFixture(t) {
   let usage, worker, journal, telemetry;
   const state = await fixture(t, 0, async () => {

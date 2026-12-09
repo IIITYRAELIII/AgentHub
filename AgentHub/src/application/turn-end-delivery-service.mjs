@@ -9,6 +9,7 @@ import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-res
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
+const MISSING_JOURNAL_PROJECT_RETRY_MS = 5 * 60_000;
 const ATTACHMENT_RECOVERY_RETRY_MS = 30_000;
 
 function terminalTraceCommandId(item) {
@@ -122,6 +123,7 @@ export class TurnEndDeliveryService {
   #projectionRetryTimer = null;
   #projectionRecoveryEnabled = false;
   #projectionDrain = null;
+  #startupProjectionRetryBefore = null;
   #projectionFollowup = null;
   #readyAnswerRecovery = null;
   #readyAnswerBackfill = null;
@@ -434,7 +436,8 @@ export class TurnEndDeliveryService {
       { ...(startupTraceId ? { startupTraceId } : {}), ...metadata });
     try {
       if ((item.channels?.projection?.state ?? item.state) === "pending") {
-        claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
+        claimed = await measure("terminal-claim", item,
+          () => this.terminalCommits.claim(item, this.#projectionRetryCutoffs()));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
           const readRevision = typeof this.terminalCommits.getRevision === "function"
@@ -835,8 +838,9 @@ export class TurnEndDeliveryService {
         : this.deliver(completion, { run });
       await delivery.then((result) => {
         const outbox = result?.outbox;
-        if (outbox && ((outbox.channels?.projection?.state ?? outbox.state) === "pending"
-          || ["intent", "uncertain"].includes(outbox.channels?.telegram?.state))) {
+        // Existing revisions come from the durable eligible page. Keep new
+        // migrations even when that page is full of older work.
+        if (result?.created && outbox && (outbox.channels?.projection?.state ?? outbox.state) === "pending") {
           migratedOutbox.push(outbox);
         }
       }).catch((error) => {
@@ -850,10 +854,23 @@ export class TurnEndDeliveryService {
     return migratedOutbox;
   }
 
+  #projectionRetryCutoffs() {
+    return {
+      missingProjectRetryBefore: new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString(),
+      missingProjectStartupBefore: this.#startupProjectionRetryBefore,
+    };
+  }
+
   async #retryPendingProjections({ recoverProjecting, startupTraceId, signal }) {
     const trace = startupTraceId ? { startupTraceId } : {};
-    if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
+    const recoveringAfterStartup = this.terminalCommits && recoverProjecting && !this.recoveredOutbox;
+    if (recoveringAfterStartup) {
+      // The store stamps renewed projection attempts with the system clock.
+      // Keep this cutoff across startup batches, so a failed attempt is not
+      // eligible for the startup exception a second time.
+      const startupRetryBefore = new Date().toISOString();
       await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
+      this.#startupProjectionRetryBefore = startupRetryBefore;
       this.recoveredOutbox = true;
     }
     const migrate = () => this.#migrateLegacyProjections(this.legacy.values(), { signal });
@@ -866,10 +883,16 @@ export class TurnEndDeliveryService {
       }, migrate)
       : await migrate();
     if (!this.terminalCommits) return { processed: 0 };
+    // A project lookup failure is durable, including rows written by older
+    // versions. Fast wakes for unrelated turns must not reclaim those rows.
+    // Startup can resolve the project with a new configuration or checkout.
     const pending = [...new Map([
       ...migratedOutbox,
       ...await this.#measure("terminal-outbox-list", null,
-        () => this.terminalCommits.pendingProjections({ limit: 100 }), trace),
+        () => this.terminalCommits.pendingProjections({
+          limit: 100,
+          ...this.#projectionRetryCutoffs(),
+        }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {
       for (let offset = 0; offset < pending.length; offset += 16) {

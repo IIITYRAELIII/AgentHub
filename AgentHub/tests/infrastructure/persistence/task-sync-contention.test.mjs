@@ -67,6 +67,33 @@ test("active history never invents aliases for legacy users without an exact ide
   assert.equal(store.history(task)[0].messages.length, 1);
 });
 
+test("the history worker preserves current activity during an older terminal replay", async (t) => {
+  const { store, blocker } = await fixture(t);
+  const currentTask = { ...task, title: "Current title", model: "current-model" };
+  const active = activeHistory([occurrence("a")]);
+  const completed = {
+    id: "older-turn", status: "completed", completed: true, terminalRevision: 1,
+    messages: [{ role: "agent", phase: "final", itemId: "older-answer", text: "Recovered answer" }],
+  };
+  await store.recordHistory(currentTask, active, {
+    active: true, turnId: "active-turn", executionOwner: "current-owner",
+    activityAtMs: 200, stage: "Working", answer: "Live output",
+  }, 200);
+  const before = store.snapshot(currentTask, { nowMs: 300 });
+  assert.equal(before.active, true);
+
+  await store.recordHistory(task, [completed, ...active], { historyOnly: true }, 300);
+  assert.deepEqual(store.snapshot(currentTask, { nowMs: 300 }), before);
+  assert.equal(store.catalog()[0].title, currentTask.title);
+  assert.equal(store.catalog()[0].model, currentTask.model);
+  const recovered = store.history(task).find(turn => turn.id === completed.id);
+  assert.equal(recovered.messages.find(message => message.itemId === "older-answer").text, "Recovered answer");
+  assert.equal(blocker.prepare("SELECT COUNT(*) AS n FROM task_read_model_turns WHERE id = ?").get(completed.id).n, 1);
+  await store.recordHistory(task, [completed, ...active], { historyOnly: true }, 400);
+  assert.deepEqual(store.snapshot(currentTask, { nowMs: 400 }), before);
+  assert.equal(blocker.prepare("SELECT COUNT(*) AS n FROM task_read_model_turns WHERE id = ?").get(completed.id).n, 1);
+});
+
 test("history, snapshots and catalog wait for SQLite without blocking timers or losing write order", async (t) => {
   const { store, blocker } = await fixture(t);
   blocker.exec("BEGIN IMMEDIATE");
