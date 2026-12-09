@@ -55,7 +55,8 @@ export function observeAuthorizedUpload({ request, response, record, timings, re
     for (const [name, value] of Object.entries(timings)) {
       if (["auth", "body", "owner", "ownerQueue", "ownerLoopMax", "storageRead", "storageOpen",
         "storageWrite", "storageSync", "storageClose", "storageRename", "storagePublish", "storageCleanup",
-        "storageExpiryDetach", "storageReadyDetach", "storageStagingQuota"].includes(name)
+        "storageExpiryDetach", "storageReadyDetach", "storageStagingQuota", "storageReadyPrepare",
+        "storageReadyBytesPrepare", "storageReadyIndexPrepare"].includes(name)
           && Number.isFinite(value) && value >= 0 && value <= 86_400_000) {
         metadata[`server${name[0].toUpperCase()}${name.slice(1)}Ms`] = value;
       }

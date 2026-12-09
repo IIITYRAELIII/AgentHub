@@ -16,6 +16,7 @@ test("origin records an authenticated paired upload receipt with bounded timings
   const h = { ...headers(), authorization: "private-auth", cookie: "private-cookie", "x-agent-hub-file-name": "private-name" };
   const timings = { auth: 1, body: 2, owner: 3, ownerQueue: 4, storageRead: 5, storageSync: 6,
     ownerLoopMax: 7, storageWrite: -1, storageClose: Infinity, storagePublish: 86_400_001,
+    storageReadyPrepare: 25, storageReadyBytesPrepare: 23, storageReadyIndexPrepare: 18,
     privatePath: "private-diagnostic" };
   observeAuthorizedUpload({ request: { method: "PUT", url: "/api/attachment-upload?id=irrelevant&index=0&secret=private-query", headers: h },
     response, record: value => events.push(value), timings });
@@ -29,6 +30,9 @@ test("origin records an authenticated paired upload receipt with bounded timings
   assert.equal(events[1].metadata.serverStorageReadMs, 5);
   assert.equal(events[1].metadata.serverStorageSyncMs, 6);
   assert.equal(events[1].metadata.serverOwnerLoopMaxMs, 7);
+  assert.equal(events[1].metadata.serverStorageReadyPrepareMs, 25);
+  assert.equal(events[1].metadata.serverStorageReadyBytesPrepareMs, 23);
+  assert.equal(events[1].metadata.serverStorageReadyIndexPrepareMs, 18);
   for (const name of ["serverStorageWriteMs", "serverStorageCloseMs", "serverStoragePublishMs", "serverPrivatePathMs"]) {
     assert.equal(events[1].metadata[name], undefined);
   }
