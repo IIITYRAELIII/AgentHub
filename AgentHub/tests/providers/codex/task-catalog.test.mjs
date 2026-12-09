@@ -53,6 +53,7 @@ import {
   statusTaskEntries,
   taskCatalogCallback,
 } from "../../../src/interfaces/telegram/task-catalog-presentation.mjs";
+import { codexRolloutHistory } from "../../../src/interfaces/telegram/task-view-controller.mjs";
 
 const project = { name: "Основной", path: "C:\\Projects\\Main" };
 
@@ -2224,13 +2225,17 @@ test("exact rollout completion binds adjacent and interleaved user projections o
       freshnessMs: Number.POSITIVE_INFINITY,
     });
     assert.deepEqual(toolCompleted.userMessages[turns[0].turnId], []);
-    for (const options of [{}, { reparseTail: true }, { fullHistory: true }]) {
+    for (const options of [{}, { reparseTail: true }]) {
       const reread = await readCodexRolloutActivity(rollout, {
         ...options, freshnessMs: Number.POSITIVE_INFINITY,
       });
       assert.deepEqual(reread.userMessages[turns[0].turnId], []);
       assert.equal(reread.userMessageSnapshotAuthorityByTurnId[turns[0].turnId], "incremental");
     }
+    const historical = await readCodexRolloutActivity(rollout, { fullHistory: true });
+    const unpaired = historical.userMessages[turns[0].turnId][0];
+    assert.equal(unpaired.itemId, turns[0].responseItemId);
+    assert.equal(unpaired.clientUserMessageId, undefined);
     await appendFile(rollout, `${firstUser[3]}\n`, "utf8");
     const firstBound = await readCodexRolloutActivity(rollout, {
       freshnessMs: Number.POSITIVE_INFINITY,
@@ -2238,6 +2243,7 @@ test("exact rollout completion binds adjacent and interleaved user projections o
     assert.ok(firstBound.activeTurnIds.includes(turns[0].turnId));
     const occurrence = firstBound.userMessages[turns[0].turnId][0].sourceOccurrenceId;
     assert.ok(occurrence);
+    assert.equal(occurrence, unpaired.sourceOccurrenceId);
     assert.deepEqual(firstBound.userMessages[turns[0].turnId], [{
       itemId: turns[0].clientUserMessageId,
       clientUserMessageId: turns[0].clientUserMessageId,
@@ -2303,6 +2309,51 @@ test("a sequence boundary publishes an independent equal-text rollout user", asy
     assert.notEqual(users[0].sourceOccurrenceId, users[1].sourceOccurrenceId);
     await appendFile(rollout, record("event_msg", { type: "task_complete", turn_id: turn }));
     assert.deepEqual((await read({ fullHistory: true })).userMessages[turn], users);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an unfinished rollout retains its last native user in history", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-stopped-rollout-user-"));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const turn = "unfinished-turn";
+  const records = [
+    ["session_meta", { id: "unfinished-thread" }],
+    ["event_msg", { type: "task_started", turn_id: turn }],
+    ["response_item", { id: "native-independent", type: "message", role: "user",
+      content: [{ type: "input_text", text: "A standalone native input" }],
+      internal_chat_message_metadata_passthrough: { turn_id: turn } }],
+  ];
+  try {
+    const timestamp = new Date().toISOString();
+    await writeFile(rollout, records.map(([type, payload], ordinal) => (
+      JSON.stringify({ ordinal, timestamp, type, payload })
+    )).join("\n") + "\n");
+    const live = await readCodexRolloutActivity(rollout);
+    assert.equal(live.running, true);
+    assert.deepEqual(live.userMessages[turn], []);
+
+    const assertRetained = (activity) => {
+      const [historyTurn] = codexRolloutHistory(activity);
+      assert.equal(historyTurn?.id, turn);
+      assert.equal(historyTurn.completed, false);
+      assert.equal(activity.terminalStatusesByTurnId[turn], undefined);
+      const [user] = historyTurn.messages;
+      assert.equal(user.itemId, "native-independent");
+      assert.equal(user.clientUserMessageId, undefined);
+      assert.ok(user.sourceOccurrenceId);
+      return user.sourceOccurrenceId;
+    };
+    const nowMs = live.lastActivityAtMs + 11 * 60_000;
+    const expired = await readCodexRolloutActivity(rollout, { nowMs });
+    assert.equal(expired.running, false);
+    const occurrence = assertRetained(expired);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, { nowMs, fullHistory: true })), occurrence);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, {
+      nowMs, freshnessMs: Infinity, reparseTail: true,
+    })), occurrence);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, { nowMs, freshnessMs: Infinity })), occurrence);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

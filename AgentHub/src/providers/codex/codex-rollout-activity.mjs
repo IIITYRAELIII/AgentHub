@@ -289,7 +289,7 @@ function codexUserSnapshotAuthority(metadata, {
   };
 }
 
-function projectCodexRolloutUsers(cached) {
+function projectCodexRolloutUsers(cached, liveTurnIds = []) {
   const userMessages = Object.fromEntries(cached?.userMessages ?? []);
   const authority = {
     userMessageSnapshotAuthority: cached?.userMessageSnapshotAuthority ?? "incremental",
@@ -297,7 +297,7 @@ function projectCodexRolloutUsers(cached) {
   };
   const pending = cached?.pendingUserResponseProjection;
   if (!pending?.sourceOccurrenceId || pending.ambiguous
-    || !cached.activeTurnIds.includes(pending.turnId)) return { userMessages, ...authority };
+    || !liveTurnIds.includes(pending.turnId)) return { userMessages, ...authority };
 
   // An active rollout can end between the two native records of one input.
   // Keep the candidate in the append cache, but don't publish an independent
@@ -1788,6 +1788,10 @@ async function scanRolloutActivity(
       unscopedLatestMessage: cached?.unscopedLatestMessage || null,
     });
   }
+  // Reading an old source with freshness disabled is useful for history, but
+  // does not make its unfinished user sequence live. Neither history nor the
+  // freshness cutoff settles the native turn or discards the cached candidate.
+  const deferPendingUser = !fullHistory && nowMs - info.mtimeMs <= CODEX_ACTIVE_FRESHNESS_MS;
   // A complete history read cannot use, overwrite or evict a live activity entry.
   const identityCached = fullHistory
     ? codexHistoryActivityCache.get(normalized) : prior;
@@ -1829,7 +1833,7 @@ async function scanRolloutActivity(
         cached.finalMessages,
         new Map(cached.lastSeenAtByTurnId ?? []),
       ),
-       ...projectCodexRolloutUsers(cached),
+       ...projectCodexRolloutUsers(cached, deferPendingUser ? activity.activeTurnIds : []),
       generatedImageSources: Object.fromEntries(cached.generatedImageSources ?? []),
       ...pendingGeneratedImageOwners(cached.pendingGeneratedImageCalls),
       ...(cached.activityGroups?.length
@@ -2243,7 +2247,7 @@ async function scanRolloutActivity(
       ? { responseAnnotationReferences: Object.fromEntries(metadata.responseAnnotationReferences) }
       : {}),
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
-    ...projectCodexRolloutUsers(cacheEntry),
+    ...projectCodexRolloutUsers(cacheEntry, deferPendingUser ? activity.activeTurnIds : []),
     generatedImageSources: Object.fromEntries(metadata.generatedImageSources),
     ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.activityGroups.size
