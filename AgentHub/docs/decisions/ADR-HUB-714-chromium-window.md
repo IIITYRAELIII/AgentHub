@@ -43,6 +43,9 @@ the persisted claim prevents reopening on restart. The stable-file
 transaction uses that ownership proof to remove only unchanged app shortcuts
 when restoring a pre-app Host. Failed restore returns the displaced shortcut
 only to a free slot and otherwise keeps it alongside the user's replacement.
+The stable-file transaction verifies the displaced content and preserves a
+replacement found at move time. It can retire the exact unpublished staging
+file described by the Desktop proof, before retiring the proof itself.
 An unavailable Windows Desktop does not block the old Host restoration. A historical
 release selected while a supporting Host is still installed uses the existing
 local browser entry. No profile or persisted schema migrates.

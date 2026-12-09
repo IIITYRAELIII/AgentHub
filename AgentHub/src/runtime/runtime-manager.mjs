@@ -65,17 +65,37 @@ async function hashFile(target) {
   return createHash("sha256").update(await readFile(target)).digest("hex");
 }
 
+async function matchesObsoleteFile(target, digest, maxBytes = Infinity) {
+  try {
+    const file = await lstat(target);
+    return file.isFile() && file.size <= maxBytes && await hashFile(target) === digest;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function recordedObsoleteShortcut(target, proof, { optional = false } = {}) {
   try {
-    const [link, marker] = await Promise.all([lstat(target), lstat(proof)]);
-    if (!link.isFile() || link.size > 64 * 1024 || !marker.isFile() || marker.size > 128) return [];
+    const marker = await lstat(proof);
+    if (!marker.isFile() || marker.size > 128) return [];
     const proofBytes = await readFile(proof);
     const recorded = proofBytes.toString("utf8");
-    const obsoleteHash = /^([a-f0-9]{64})(?:\n(?:publishing:[a-f0-9]{32}|open-on-ready)\n)?$/u.exec(recorded)?.[1];
-    if (!obsoleteHash || await hashFile(target) !== obsoleteHash) return [];
-    const shortcut = { target, obsoleteHash, optional };
-    return [shortcut, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"),
-      optional, after: shortcut }];
+    const match = /^([a-f0-9]{64})(?:\n(?:publishing:([a-f0-9]{32})|open-on-ready)\n)?$/u.exec(recorded);
+    if (!match) return [];
+    const [, obsoleteHash, publicationId] = match;
+    const shortcuts = [];
+    const targets = [target];
+    if (publicationId) targets.push(path.join(path.dirname(target), `.agent-hub-window-${publicationId}.lnk`));
+    for (const candidate of targets) {
+      const maxBytes = 64 * 1024;
+      if (await matchesObsoleteFile(candidate, obsoleteHash, maxBytes)) {
+        shortcuts.push({ target: candidate, obsoleteHash, maxBytes, optional });
+      }
+    }
+    if (!shortcuts.length) return [];
+    return [...shortcuts, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"),
+      maxBytes: 128, optional, after: shortcuts }];
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -179,18 +199,23 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
   const files = [...obsolete, ...stableRuntimeFiles(layout, releaseRoot)];
   await mkdir(staging, { recursive: true });
   let settled = false;
+  const restoreObsolete = async (file, { retain = false } = {}) => {
+    try {
+      await copyFile(file.displaced, file.target, constants.COPYFILE_EXCL);
+      if (!retain && await matchesObsoleteFile(file.displaced, file.obsoleteHash, file.maxBytes)) {
+        await rm(file.displaced, { force: true });
+        file.displaced = null;
+      }
+    } catch (error) {
+      console.warn(`Retained previous ${path.basename(file.target)} at ${file.displaced}: ${error.code ?? error.message}`);
+    }
+  };
   const rollback = async () => {
     await Promise.all(files.map(async (file) => {
       if (!file.changed) return;
       if (file.displaced) {
         if (file.obsoleteHash) {
-          try {
-            await copyFile(file.displaced, file.target, constants.COPYFILE_EXCL);
-            await rm(file.displaced, { force: true });
-            file.displaced = null;
-          } catch (error) {
-            console.warn(`Retained previous ${path.basename(file.target)} at ${file.displaced}: ${error.code ?? error.message}`);
-          }
+          await restoreObsolete(file);
           return;
         }
         await rm(file.target, { force: true }).catch(() => {});
@@ -206,9 +231,17 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     if (settled) return;
     settled = true;
     if (removeDisplaced) {
-      await Promise.all(files.map((file) => (
-        file.displaced ? rm(file.displaced, { force: true }).catch(() => {}) : undefined
-      )));
+      for (const file of files) {
+        if (!file.displaced || file.replacementRetained) continue;
+        if (file.obsoleteHash) {
+          const exact = await matchesObsoleteFile(file.displaced, file.obsoleteHash, file.maxBytes).catch(() => false);
+          if (!exact || (file.after && !file.after.every(shortcut => shortcut.retired))) {
+            await restoreObsolete(file, { retain: !exact });
+            continue;
+          }
+        }
+        file.retired = await rm(file.displaced, { force: true }).then(() => true, () => false);
+      }
     }
     await rm(staging, { recursive: true, force: true });
   };
@@ -228,15 +261,19 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     try {
       for (const file of files) {
         if (file.obsoleteHash) {
-          if (file.after && !file.after.changed) continue;
+          if (file.after && !file.after.every(shortcut => shortcut.changed)) continue;
           try {
-            const current = await lstat(file.target);
-            if (current.isFile() && await hashFile(file.target) === file.obsoleteHash) {
+            if (await matchesObsoleteFile(file.target, file.obsoleteHash, file.maxBytes)) {
               const displaced = path.join(path.dirname(file.target),
                 `.agent-hub-recovery-${randomUUID()}${path.extname(file.target)}`);
               await rename(file.target, displaced);
               file.displaced = displaced;
-              file.changed = true;
+              // The public name could have changed between the read and move.
+              file.changed = await matchesObsoleteFile(displaced, file.obsoleteHash, file.maxBytes).catch(() => false);
+              if (!file.changed) {
+                file.replacementRetained = true;
+                await restoreObsolete(file, { retain: true });
+              }
             }
           } catch (error) {
             if (error.code !== "ENOENT") {

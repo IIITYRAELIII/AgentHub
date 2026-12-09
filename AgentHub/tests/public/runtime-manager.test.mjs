@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import fsPromises from "node:fs/promises";
 import { copyFile, cp, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -128,6 +129,31 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.deepEqual(await readFile(path.join(desktop, displaced[0])), initialDesktop);
   await writeFile(desktopLink, initialDesktop);
 
+  const originalRename = fsPromises.rename;
+  let replacedAtMove = false;
+  const moveHook = t.mock.method(fsPromises, "rename", async (source, target) => {
+    if (source === desktopLink && path.basename(target).startsWith(".agent-hub-recovery-")) {
+      await writeFile(desktopLink, "user replacement before move");
+      replacedAtMove = true;
+    }
+    return originalRename(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    await install("old");
+  } finally {
+    moveHook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(replacedAtMove);
+  assert.deepEqual(await readFile(host), legacyHost);
+  assert.equal(await readFile(desktopLink, "utf8"), "user replacement before move");
+  assert.ok((await readFile(desktopProof, "ascii")).startsWith(initialDigest));
+  const recoveryCopies = (await readdir(desktop)).filter(name => /^\.agent-hub-recovery-.*\.lnk$/u.test(name));
+  assert.ok((await Promise.all(recoveryCopies.map(name => readFile(path.join(desktop, name), "utf8"))))
+    .includes("user replacement before move"));
+  await writeFile(desktopLink, initialDesktop);
+
   await install("old");
   assert.deepEqual(await readFile(host), legacyHost);
   await assert.rejects(stat(appLink), { code: "ENOENT" });
@@ -136,7 +162,17 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.equal(await readFile(legacyLink, "utf8"), "untouched legacy shortcut");
 
   await install("new");
-  await readFile(desktopLink); // A recovered failed attempt does not consume the one-time creation.
+  const pendingDigest = (await readFile(desktopProof, "ascii")).slice(0, 64);
+  await rename(desktopLink, staged);
+  await writeFile(desktopProof, `${pendingDigest}\npublishing:${attemptId}\n`);
+  await install("old");
+  assert.deepEqual(await readFile(host), legacyHost);
+  await assert.rejects(stat(staged), { code: "ENOENT" });
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopProof), { code: "ENOENT" });
+
+  await install("new");
+  await readFile(desktopLink); // Rolling back a failed attempt does not consume the one-time creation.
   const newDesktopDigest = (await readFile(desktopProof, "ascii")).slice(0, 64);
   await unlink(desktopLink);
   await install("new");
@@ -160,6 +196,11 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   }
   assert.deepEqual(await readFile(host), legacyHost);
   assert.equal(await readFile(desktopLink, "utf8"), "user-owned");
+  await writeFile(desktopProof, `${newDesktopDigest}\npublishing:${attemptId}\n`);
+  await writeFile(staged, "not the staged shortcut recorded in the proof");
+  await install("old");
+  assert.equal(await readFile(staged, "utf8"), "not the staged shortcut recorded in the proof");
+  assert.equal(await readFile(desktopProof, "ascii"), `${newDesktopDigest}\npublishing:${attemptId}\n`);
 });
 
 test("runtime updates prepare the incoming managed OpenCode pin before switching and preserve rollback", {

@@ -34,6 +34,9 @@ file transaction removes only shortcut bytes whose creation proof still matches.
 If a user takes the old shortcut's name during recovery, rollback preserves the
 user file and retains the displaced shortcut. Unavailable Desktop cleanup does
 not block restoration of the older Host.
+The installer verifies displaced bytes before retiring them. Restoring an older
+Host can retire an exact staged shortcut from an interrupted publication even
+if the final shortcut was never moved into place.
 See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
