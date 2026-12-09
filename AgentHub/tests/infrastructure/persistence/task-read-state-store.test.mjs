@@ -52,10 +52,18 @@ test("exact citation reads skip large uncited terminals and survive recovery and
     negative("old-ordinary", "before backfill");
     assert.deepEqual(reader.committedAnswer(identities["new-cited"]).responseAnnotationReferences, refs);
     assert.equal(reader.committedAnswer(identities["old-cited"]), null);
+    assert.equal(reader.citationPresence(identities["old-cited"]), null);
+    const missStarted = performance.now();
+    const legacyRead = writer.recoverLegacyCitation(identities["old-cited"]);
+    assert.equal(writer.recoverLegacyCitation(identities["old-cited"]), legacyRead);
+    assert.deepEqual((await legacyRead).responseAnnotationReferences, refs);
+    t.diagnostic(`legacy cited exact miss with 16 MiB payload: ${(performance.now() - missStarted).toFixed(1)} ms`);
+    assert.equal(reader.citationPresence(identities["old-cited"]), true);
     await writer.backfillReadyAnswerTitles();
     negative("old-ordinary", "after backfill");
     const check = () => {
       assert.deepEqual(reader.committedAnswer(identities["old-cited"]).responseAnnotationReferences, refs);
+      assert.equal(reader.citationPresence(identities["old-ordinary"]), false);
       assert.equal(reader.committedAnswer({ ...identities["old-cited"], revision: 2 }), null);
       assert.equal(reader.committedAnswer({ ...identities["old-ordinary"], citedOnly: false }).text, "Ordinary result");
     };

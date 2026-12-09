@@ -192,6 +192,7 @@ export function createDesktopReadSystemWiring({
         waitForRecovery: services.waitForHistoryRecovery,
         readCodexAnnotationSource: services.readCodexAnnotationSource,
         committedAnswer: services.committedAnswer,
+        readCommittedCitation: services.readCommittedCitation,
         supersededAnswer: services.supersededAnswer,
         readVisualization: services.readVisualization,
         readPage: services.readHistoryPage,

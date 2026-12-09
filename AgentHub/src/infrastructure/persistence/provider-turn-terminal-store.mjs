@@ -358,6 +358,7 @@ export class ProviderTurnTerminalStore {
   #mutations;
   #mutationTimeoutMs;
   #configured = false;
+  #legacyCitationReads = new Map();
 
   constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
@@ -438,47 +439,74 @@ export class ProviderTurnTerminalStore {
     await this.#backfillCitationPresence(signal);
   }
 
+  recoverLegacyCitation(value) {
+    const key = { ...identity(value), revision: value.revision };
+    if (key.provider !== "codex" || !Number.isSafeInteger(key.revision) || key.revision <= 0) return;
+    const id = JSON.stringify([key.provider, key.threadId, key.turnId, key.revision]);
+    const pending = this.#legacyCitationReads.get(id);
+    if (pending) return pending;
+    const operation = this.#readCitationPage({ key }).then(async ({ records }) => {
+      const [record] = records;
+      if (!record || !await this.#saveCitationPresence(records)) return undefined;
+      return record.projection ?? null;
+    }).finally(() => this.#legacyCitationReads.delete(id));
+    this.#legacyCitationReads.set(id, operation);
+    return operation;
+  }
+
   async #backfillCitationPresence(signal) {
     let after = ["", ""];
     while (after) {
-      signal?.throwIfAborted();
-      const page = await new Promise((resolve, reject) => {
-        const worker = new Worker(new URL("./terminal-citation-backfill-worker.mjs", import.meta.url), {
-          workerData: { file: runtimeDatabasePath(this.#dataDir), after, timeout: Math.ceil(this.#mutationTimeoutMs) },
-          execArgv: [],
-        });
-        let result, failure;
-        const abort = () => { void worker.terminate(); };
-        signal?.addEventListener("abort", abort, { once: true });
-        if (signal?.aborted) abort();
-        worker.once("message", value => { result = value; });
-        worker.once("error", error => { failure = error; });
-        worker.once("exit", code => {
-          signal?.removeEventListener("abort", abort);
-          if (signal?.aborted) reject(signal.reason);
-          else if (failure || code !== 0 || !result) reject(failure ?? new Error(`Terminal citation reader exited (${code})`));
-          else resolve(result);
-        });
-      });
-      if (page.records.length) await this.#enqueue(() => {
-        signal?.throwIfAborted();
-        const db = this.#database();
-        try {
-          db.exec("BEGIN IMMEDIATE");
-          const insert = db.prepare(`
-            INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited)
-            SELECT provider,thread_id,turn_id,terminal_revision,$cited
-            FROM provider_turn_terminals INDEXED BY terminal_current_revision
-            WHERE provider=$provider AND thread_id=$threadId AND turn_id=$turnId AND terminal_revision=$revision
-            ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited
-            WHERE ready_answer_citation.revision<excluded.revision
-          `);
-          for (const record of page.records) insert.run(record);
-          db.exec("COMMIT");
-        } finally { db.close(); }
-      });
+      const page = await this.#readCitationPage({ after, signal });
+      if (page.records.length) await this.#saveCitationPresence(page.records, signal);
       after = page.next;
     }
+  }
+
+  #readCitationPage({ after, key, signal }) {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./terminal-citation-backfill-worker.mjs", import.meta.url), {
+        workerData: { file: runtimeDatabasePath(this.#dataDir), after, key, timeout: Math.ceil(this.#mutationTimeoutMs) },
+        execArgv: [],
+      });
+      let result, failure;
+      const abort = () => { void worker.terminate(); };
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
+      worker.once("message", value => { result = value; });
+      worker.once("error", error => { failure = error; });
+      worker.once("exit", code => {
+        signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) reject(signal.reason);
+        else if (failure || code !== 0 || !result) reject(failure ?? new Error(`Terminal citation reader exited (${code})`));
+        else resolve(result);
+      });
+    });
+  }
+
+  #saveCitationPresence(records, signal) {
+    return this.#enqueue(() => {
+      signal?.throwIfAborted();
+      const db = this.#database();
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        const insert = db.prepare(`
+          INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited)
+          SELECT provider,thread_id,turn_id,terminal_revision,?
+          FROM provider_turn_terminals INDEXED BY terminal_current_revision
+          WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision=?
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited
+          WHERE ready_answer_citation.revision<excluded.revision
+        `);
+        let changed = 0;
+        for (const { cited, provider, threadId, turnId, revision } of records) {
+          changed += Number(insert.run(cited, provider, threadId, turnId, revision).changes);
+        }
+        db.exec("COMMIT");
+        return changed;
+      } finally { db.close(); }
+    });
   }
 
   async #repairStaleReadyAnswers(signal) {

@@ -218,10 +218,13 @@ final and a browser frame with working cards are separate observations.
   revision. Its negative path never opens the terminal payload row. New
   rows publish the index in the same commit; retained rows are indexed by
   the existing post-Ready recovery, with the payload read off the main
-  thread. Before that recovery, retained history and exact known citations
-  keep their existing read paths. The backfill is needed while supported
-  installations can still contain terminals written without the index.
-  Check fresh and retained large payloads and close/reopen the same reader.
+  thread. If an opened exact revision still has no index entry, its bounded
+  history read joins one worker lookup for that revision before showing it.
+  It does not wait for the background scan or block another indexed final.
+  Persist the exact result and retain the fallback while supported
+  installations can contain terminals written without the index. Hold the
+  background scan and exact lookup, then check Ready, an independent final,
+  the first old cited frame and reopening without a repeated payload read.
   Test with the complete history still held, a second same-index batch,
   an ordinary label and thin rereads after explicit source and reference clears.
 - **Terminal history and retained source rows.** The first ordinary history

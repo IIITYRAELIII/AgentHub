@@ -415,7 +415,7 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
-export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
+export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, readStateStore, warn = () => {} }) {
   const recovering = new Map();
   const recoveringPages = new Map();
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
@@ -429,6 +429,18 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
     return operation;
   };
   return {
+    async readCommittedCitation(identity) {
+      const presence = readStateStore.citationPresence(identity);
+      if (presence === false) return null;
+      if (presence === null) {
+        const recovered = await turnEndDelivery.recoverLegacyCitation(identity);
+        const current = readStateStore.citationPresence(identity);
+        if (current === null) throw new Error("Exact terminal citation projection is still unresolved");
+        if (!current) return null;
+        if (recovered) return recovered;
+      }
+      return readStateStore.committedAnswer({ ...identity, citedOnly: true });
+    },
     async readExactHistoryTurn(identity) {
       const retained = taskSyncStore.historyTurn(identity);
       if (retained) return taskSyncStore.repairRetainedHistoryTurn?.(identity, retained) ?? retained;
@@ -1223,9 +1235,18 @@ export function createDesktopTaskHistoryFactory({
           && (projectedReferences === null || missingCitationPackets)));
       const citedOnly = priorFinal?.itemId === syntheticItemId && completedHistoryTurn(priorTurn)
         && projectedReferences === null && !completed.responseAnnotationReferences?.length;
-      const terminal = needsTerminalProjection ? committedOpening ? completed
-        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId,
-          ...(citedOnly ? { citedOnly: true, revision: completed.terminalRevision } : {}) }) : null;
+      let terminal = null;
+      if (needsTerminalProjection) {
+        const identity = { provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId };
+        if (committedOpening) terminal = completed;
+        else if (citedOnly && historyReader.readCommittedCitation) {
+          terminal = await measure("history-committed-answer", () => historyReader.readCommittedCitation({
+            ...identity, revision: completed.terminalRevision,
+          }));
+        } else {
+          terminal = readCommitted({ ...identity, ...(citedOnly ? { citedOnly: true, revision: completed.terminalRevision } : {}) });
+        }
+      }
       const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
         && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
         && terminal.text === completed.text;

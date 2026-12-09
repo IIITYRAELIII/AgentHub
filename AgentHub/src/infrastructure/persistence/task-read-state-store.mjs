@@ -96,6 +96,7 @@ export class TaskReadStateStore {
   #readyWithPending;
   #answerRecord;
   #citedAnswerRecord;
+  #citationPresence;
   #terminalRevision;
   #terminalStatus;
   #dataDir;
@@ -181,6 +182,18 @@ export class TaskReadStateStore {
     this.#terminalStatus ??= this.#database.prepare(`SELECT status FROM provider_turn_terminals
       WHERE provider=? AND thread_id=? AND turn_id=?`);
     return providerRunTerminalStatusSupported(this.#terminalStatus.get(provider, threadId, turnId)?.status);
+  }
+
+  citationPresence({ provider, threadId, turnId, revision }) {
+    if (!this.#citationPresence && !this.#hasTerminalStore()) return false;
+    this.#citationPresence ??= this.#database.prepare(`SELECT c.cited
+      FROM provider_turn_terminals t INDEXED BY terminal_current_revision
+      LEFT JOIN ready_answer_citation c ON c.provider=t.provider AND c.thread_id=t.thread_id
+        AND c.turn_id=t.turn_id AND c.revision=t.terminal_revision
+      WHERE t.provider=? AND t.thread_id=? AND t.turn_id=? AND t.terminal_revision=?`);
+    const row = this.#citationPresence.get(provider, threadId, turnId, revision);
+    if (row?.cited === null) return null;
+    return Boolean(row?.cited);
   }
 
   committedAnswer({ provider, threadId, turnId, revision, citedOnly = false }) {
@@ -409,6 +422,7 @@ export class TaskReadStateStore {
     this.#readyWithPending = null;
     this.#answerRecord = null;
     this.#citedAnswerRecord = null;
+    this.#citationPresence = null;
     this.#terminalRevision = null;
     this.#terminalStatus = null;
   }

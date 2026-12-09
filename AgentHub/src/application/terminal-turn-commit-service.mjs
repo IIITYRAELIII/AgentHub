@@ -576,6 +576,10 @@ export class TerminalTurnCommitService {
     return this.store.backfillReadyAnswerTitles(options);
   }
 
+  recoverLegacyCitation(identity) {
+    return this.store.recoverLegacyCitation(identity);
+  }
+
   recoverProjecting() {
     return this.store.recoverProjecting();
   }

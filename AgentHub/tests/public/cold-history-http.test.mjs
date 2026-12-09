@@ -6,13 +6,18 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { AgentHubStartupCoordinator } from "../../src/application/agent-hub-startup-coordinator.mjs";
+import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
+import { TerminalTurnCommitService } from "../../src/application/terminal-turn-commit-service.mjs";
+import { TurnEndDeliveryService } from "../../src/application/turn-end-delivery-service.mjs";
+import { TurnEndNotificationRegistry } from "../../src/application/turn-end-notifications.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
-import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 
@@ -83,6 +88,19 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
   let server;
   let releaseFollowup;
   const followup = new Promise(resolve => { releaseFollowup = resolve; });
+  const background = Promise.withResolvers();
+  const backgroundStarted = Promise.withResolvers();
+  const exact = Promise.withResolvers();
+  const exactStarted = Promise.withResolvers();
+  const health = bodyOnly === "legacy" ? createRuntimeHealth() : null;
+  const ordinary = { provider: "codex", threadId: state.tasks[0].threadId, turnId: "ordinary-indexed",
+    terminalRevision: 1, text: "Ordinary answer while legacy citation is held", updatedAt: completedAt };
+  const ordinaryHistory = [{ id: ordinary.turnId, status: "completed", completed: true, terminalRevision: 1,
+    messages: [{ role: "user", itemId: "ordinary-source", text: "Unrelated question" },
+      { role: "agent", itemId: `${ordinary.turnId}:agent:final`, phase: "final", text: ordinary.text }] }];
+  let exactReads = 0;
+  let readCommittedCitation;
+  let startup;
   let reads = 0;
   const committedReads = [];
   let firstHistory;
@@ -95,22 +113,37 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
         history: { responseText: text, responseItemId: itemId, clientUserMessageId,
           userMessages: [thinSource ? { ...user, responseAnnotations: annotations } : user] },
       } });
-    if (bodyOnly === "legacy") {
+    if (health) {
+      await terminalStore.commit({ ...ordinary, status: "completed", finalAnswer: ordinary.text,
+        lastMessage: { text: ordinary.text, updatedAt: completedAt },
+        payload: { completion: { finalAnswer: ordinary.text, completedAt, responseAnnotationReferences: [] } } });
       const legacy = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
       try {
         legacy.prepare(`DELETE FROM ready_answer_citation
           WHERE provider=? AND thread_id=? AND turn_id=?`).run(identity.provider, identity.threadId, identity.turnId);
       } finally { legacy.close(); }
-      await terminalStore.backfillReadyAnswerTitles();
+      assert.equal(reader.citationPresence({ ...identity, revision: 1 }), null);
+      const delivery = new TurnEndDeliveryService({ notifications: new TurnEndNotificationRegistry(),
+        terminalCommits: new TerminalTurnCommitService({ store: terminalStore }) });
+      ({ readCommittedCitation } = createDesktopHistoryProjection({ readStateStore: reader, turnEndDelivery: {
+        async recoverLegacyCitation(key) {
+          exactReads += 1;
+          assert.deepEqual(key, { ...identity, revision: 1 });
+          exactStarted.resolve();
+          await exact.promise;
+          return delivery.recoverLegacyCitation(key);
+        },
+      } }));
     }
     const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
       selection: { activeProvider: () => "codex", threadId: () => state.tasks[0].threadId, chatId: () => 1 },
       catalog: { entries: () => state.tasks },
-      latestMessage: binding => binding.threadId === identity.threadId ? row : null,
+      latestMessage: binding => binding.threadId === identity.threadId ? row : health ? ordinary : null,
       historyReader: {
         read: async binding => ({ history: binding.threadId === identity.threadId
-          ? structuredClone(previousHistory) : [turn("startup")] }),
+          ? structuredClone(previousHistory) : health ? structuredClone(ordinaryHistory) : [turn("startup")] }),
+        readCommittedCitation,
         committedAnswer: (key) => {
           const record = reader.committedAnswer(key);
           committedReads.push({ key, matched: Boolean(record) });
@@ -143,9 +176,27 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
       },
     } });
     server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
-      health: { snapshot: () => ({ live: true, ready: true, status: "ready", capabilities: [] }) },
+      health: health ?? { snapshot: () => ({ live: true, ready: true, status: "ready", capabilities: [] }) },
       journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl });
     const { url } = await server.start();
+    if (health) {
+      const noOp = async () => {};
+      startup = new AgentHubStartupCoordinator({
+        health, telegramEnabled: false, startMiniApp: async () => ({ url }),
+        startDesktopControl: noOp, startRuntimeCommand: noOp, startHubMcp: noOp, sanitizeRollouts: noOp,
+        initializeProvider: noOp, providerIsRunning: () => true, backfillProviderMetadata: noOp,
+        markReady: noOp, hasPendingRestart: () => false,
+        startTimers: noOp, readyMessage: () => "", waitForever: noOp, log: () => {},
+        retryTerminalProjections: async ({ signal }) => {
+          backgroundStarted.resolve();
+          await background.promise;
+          await terminalStore.backfillReadyAnswerTitles({ signal });
+        },
+      });
+      await startup.start();
+      await backgroundStarted.promise;
+      assert.equal(health.snapshot().ready, true);
+    }
     browser = await launchBrowser();
     const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
     const session = await context.request.post(url + "api/local-session", {
@@ -169,6 +220,25 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
     }, cited ? "Result" : text);
     await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
     const final = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"]').first();
+    if (health) {
+      await exactStarted.promise;
+      assert.equal(await final.count(), 0, "the exact legacy answer cannot paint a plain label while its citation is loading");
+      assert.equal(health.snapshot().ready, true);
+      const another = await browser.newContext();
+      const login = await another.request.post(url + "api/local-session", {
+        headers: { Authorization: "local " + secret }, data: {},
+      });
+      assert.equal(login.status(), 200);
+      const ordinaryPage = await another.newPage();
+      await ordinaryPage.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+      await ordinaryPage.goto(url, { waitUntil: "load" });
+      const ordinaryFinal = ordinaryPage.locator('[data-chat-pane] [data-role="agent"][data-turn-id="ordinary-indexed"]');
+      await ordinaryFinal.getByText(ordinary.text, { exact: true }).waitFor({ timeout: 5_000 });
+      assert.equal(await ordinaryFinal.locator("button[data-response-citation-target]").count(), 0);
+      await another.close();
+      assert.equal(exactReads, 1);
+      exact.resolve();
+    }
     await final.waitFor();
     assert.deepEqual(await page.evaluate(() => window.firstCitedFrame), { cards: Number(cited), plain: cited && Boolean(bodyOnly) });
     const [item] = firstHistory.items;
@@ -185,12 +255,22 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
       await button.click();
       await page.locator(".msg-annotation-content.is-citation-target").waitFor({ timeout: 4000 });
     }
-    assert.deepEqual(committedReads, [{
+    if (health) {
+      assert.deepEqual(committedReads, []);
+      releaseFollowup();
+      await page.reload();
+      await button.click();
+      await page.locator(".msg-annotation-content.is-citation-target").waitFor();
+      assert.equal(exactReads, 1);
+    } else assert.deepEqual(committedReads, [{
       key: { ...identity, ...(bodyOnly ? { revision: 1, citedOnly: true } : {}) },
       matched: cited,
     }]);
   } finally {
     releaseFollowup();
+    exact.resolve();
+    background.resolve();
+    await startup?.waitForBackgroundWork();
     await browser?.close();
     await server?.close();
     await reader.close();
@@ -200,7 +280,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
 
 test("a completed body-only history projection shows its committed citation in the first chat frame",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "cited" }));
-test("a retained body-only projection shows indexed citations in its first chat frame after recovery",
+test("a retained body-only projection shows citations right after Ready while background recovery is held",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy" }));
 test("an ordinary body-only projection skips the full committed answer payload",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "uncited" }));
