@@ -223,7 +223,26 @@ test('overflow Stream can be dragged into visible manual tab order', { timeout: 
       });
     });
     await page.waitForFunction(() => document.documentElement.dataset.streamOrderMode === 'manual');
-    await page.locator('[data-stream-overflow-toggle]').click();
+    const tabs = page.locator('[data-stream-tabs]:visible');
+    const toggle = tabs.locator('[data-stream-overflow-toggle]');
+    for (const width of [1100, 1440, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await toggle.waitFor();
+      await page.waitForFunction(() => {
+        const bar = document.querySelector('[data-stream-tabs]');
+        const track = bar.querySelector('[data-stream-tabs-track]');
+        const overflow = bar.querySelector('[data-stream-tabs-overflow]');
+        const more = overflow.querySelector('[data-stream-overflow-toggle]');
+        const lastTab = track.querySelector('.stream-tab-group:not([hidden]):has(+ [hidden])');
+        const style = getComputedStyle(bar);
+        const contentRight = bar.getBoundingClientRect().right
+          - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
+        return overflow === bar.lastElementChild
+          && Math.abs(more.getBoundingClientRect().right - contentRight) < 1
+          && lastTab && lastTab.getBoundingClientRect().right <= track.getBoundingClientRect().right + 1;
+      });
+    }
+    await toggle.click();
     const source = page.locator('.stream-overflow-item:visible').first();
     const destination = page.locator('.stream-tab:visible[data-stream-tab-id]').first();
     const streamId = await source.getAttribute('data-stream-tab-id');
@@ -240,6 +259,18 @@ test('overflow Stream can be dragged into visible manual tab order', { timeout: 
     await page.mouse.down();
     await page.mouse.move(from.x + from.width / 2 - 20, from.y + from.height / 2, { steps: 4 });
     await page.waitForFunction(() => Boolean(window.__nativeStreamDragSource));
+    const overflowDestination = tabs.locator('.stream-overflow-item:visible').nth(3);
+    const hover = await overflowDestination.boundingBox();
+    await page.mouse.move(hover.x + hover.width / 2, hover.y + 3, { steps: 8 });
+    await page.mouse.move(hover.x + hover.width / 2 + 1, hover.y + 3);
+    assert.equal(await overflowDestination.getAttribute('data-stream-drop-marker'), 'above');
+    const marker = await overflowDestination.locator('.stream-drop-indicator').boundingBox();
+    const [menuLeft, menuRight] = await tabs.locator('[data-stream-tabs-overflow-menu]').evaluate(menu => {
+      const left = menu.getBoundingClientRect().left + menu.clientLeft;
+      return [left, left + menu.clientWidth];
+    });
+    assert.ok(Math.abs(marker.x - menuLeft) < 1 && Math.abs(marker.x + marker.width - menuRight) < 1);
+    assert.equal(await page.evaluate(() => window.__streamMoves.length), 0);
     await page.evaluate(({ streamId }) => {
       const fixture = window.__agentHubFixture.snapshot;
       const tasks = fixture.tasks.map((task) => ({
@@ -250,7 +281,13 @@ test('overflow Stream can be dragged into visible manual tab order', { timeout: 
           streamDisplayName: 'Updated during drag',
         } : {}),
       }));
-      window.__agentHubFixture.snapshot = { ...fixture, version: 'drag-update', tasks };
+      const workspaces = fixture.workspaces.map(workspace => ({
+        ...workspace,
+        streams: workspace.streams.map(stream => stream.id === streamId
+          ? { ...stream, name: 'Updated during drag', displayName: 'Updated during drag' }
+          : stream),
+      }));
+      window.__agentHubFixture.snapshot = { ...fixture, version: 'drag-update', tasks, workspaces };
       window.AgentHub.setTasks(tasks);
     }, { streamId });
     assert.equal(await page.evaluate(() => window.__nativeStreamDragSource.isConnected), true,
