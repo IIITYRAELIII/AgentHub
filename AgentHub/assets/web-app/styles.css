@@ -11150,6 +11150,84 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   opacity: 0.42;
 }
 
+.themed-select-model-row {
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: max(1px, calc(var(--radius-sm) - 1px));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  padding-inline-end: 0.3rem;
+}
+
+.themed-select-model-row:hover,
+.themed-select-model-row:focus-within {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.themed-select-model-row[data-selected] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.themed-select-model-row .themed-select-option {
+  background: transparent;
+  text-align: start;
+}
+
+.themed-select-model-row .themed-select-option[aria-pressed="true"] {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.themed-select-model-default {
+  align-items: center;
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--text-soft);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 0.72rem;
+  gap: 0.28rem;
+  line-height: 1.25;
+  min-height: 1.55rem;
+  opacity: 0;
+  padding: 0.2rem 0.45rem;
+  white-space: nowrap;
+}
+
+.themed-select-model-row:hover .themed-select-model-default,
+.themed-select-model-row:has(:focus-visible) .themed-select-model-default,
+.themed-select-model-default[aria-pressed="true"] {
+  opacity: 1;
+}
+
+.themed-select-model-default:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.themed-select-model-default[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0.5rem color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--accent);
+}
+
+.themed-select-model-default svg {
+  fill: none;
+  flex: 0 0 0.85rem;
+  height: 0.85rem;
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-width: 1.7;
+  width: 0.85rem;
+}
+
+.themed-select-model-default[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+
 .themed-select-action {
   background: transparent;
   border-top: 1px solid var(--line-strong);

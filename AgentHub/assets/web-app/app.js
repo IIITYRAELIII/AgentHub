@@ -1193,6 +1193,32 @@ let themedSelectSequence = 0;
 let openThemedSelect = null;
 let modelCatalogRefreshing = false;
 
+function defaultModelForAgent(provider, models) {
+  const saved = state.options.defaultModelsByProvider?.[provider];
+  const codexFallback = provider === "codex" ? state.options.codexStreamModelFallback : "";
+  const available = value => value && models.some(option => (option.value ?? option) === value);
+  if (available(saved)) return saved;
+  if (available(codexFallback)) return codexFallback;
+  return models[0]?.value ?? models[0] ?? "";
+}
+
+function modelDefaultButton(option) {
+  const button = el("button", {
+    class: "themed-select-model-default", type: "button", tabindex: "-1",
+    "aria-label": `По умолчанию: ${option.label}`,
+    "aria-pressed": "false",
+    "data-default-model": option.value,
+  });
+  const star = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  star.setAttribute("viewBox", "0 0 24 24");
+  star.setAttribute("aria-hidden", "true");
+  const outline = document.createElementNS(star.namespaceURI, "path");
+  outline.setAttribute("d", "m12 2.8 2.9 5.9 6.5.9-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z");
+  star.append(outline);
+  button.append(star, document.createTextNode("По умолчанию"));
+  return button;
+}
+
 function themedSelectOptions(select) {
   const items = [...select.options].map((option, index) => ({
     disabled: select.disabled || option.disabled,
@@ -1268,7 +1294,7 @@ function enhanceThemedSelect(select) {
     option?.focus({ preventScroll: true });
     if (!option) return;
     if (menu.getAttribute("role") === "listbox") menu.setAttribute("aria-activedescendant", option.id);
-    const optionTop = option.offsetTop;
+    const optionTop = option.getBoundingClientRect().top - menu.getBoundingClientRect().top + menu.scrollTop;
     const optionBottom = optionTop + option.offsetHeight;
     if (optionTop < menu.scrollTop) menu.scrollTop = optionTop;
     else if (optionBottom > menu.scrollTop + menu.clientHeight) {
@@ -1321,48 +1347,74 @@ function enhanceThemedSelect(select) {
     select.dispatchEvent(new Event("change", { bubbles: true }));
     close({ restoreFocus: true });
   };
+  const updateModelDefaults = () => {
+    const provider = select.dataset.modelDefaultProvider;
+    if (!provider) return;
+    const buttons = [...menu.querySelectorAll("[data-default-model]")];
+    const model = defaultModelForAgent(provider, buttons.map(button => button.dataset.defaultModel));
+    for (const button of buttons) {
+      button.setAttribute("aria-pressed", String(button.dataset.defaultModel === model));
+    }
+  };
   const render = () => {
     const focused = menu.contains(document.activeElement) ? document.activeElement : null;
     const focusedAction = focused?.dataset.selectAction;
     const focusedValue = focused?.dataset.value;
-    const fitLabels = select.dataset.openCodeModelCatalog === "true";
+    const focusedDefault = focused?.dataset.defaultModel;
+    const modelDefaults = Boolean(select.dataset.modelDefaultProvider);
+    const fitLabels = modelDefaults || select.dataset.openCodeModelCatalog === "true";
     shell.toggleAttribute("data-fit-labels", fitLabels);
     menu.toggleAttribute("data-fit-labels", fitLabels);
     fittedWidth = 0;
     const items = options();
     const hasActions = items.some((item) => item.action);
-    if (hasActions) menu.removeAttribute("aria-activedescendant");
-    menu.setAttribute("role", hasActions ? "dialog" : "listbox");
-    button.setAttribute("aria-haspopup", hasActions ? "dialog" : "listbox");
+    const popupRole = hasActions || modelDefaults ? "dialog" : "listbox";
+    if (popupRole === "dialog") menu.removeAttribute("aria-activedescendant");
+    menu.setAttribute("role", popupRole);
+    button.setAttribute("aria-haspopup", popupRole);
     const list = hasActions ? document.createElement("div") : menu;
     if (hasActions) {
-      list.setAttribute("role", "listbox");
-      list.setAttribute("aria-label", button.getAttribute("aria-label"));
+      if (!modelDefaults) {
+        list.setAttribute("role", "listbox");
+        list.setAttribute("aria-label", button.getAttribute("aria-label"));
+      }
     }
     menu.replaceChildren();
     if (hasActions) menu.append(list);
     for (const option of items) {
-      const item = document.createElement(option.action ? "button" : "div");
+      const item = document.createElement(option.action || modelDefaults ? "button" : "div");
       item.className = option.action ? "themed-select-option themed-select-action" : "themed-select-option";
       item.dataset.optionIndex = String(option.index);
       item.id = `${menu.id}-option-${option.index}`;
       item.tabIndex = -1;
       item.textContent = option.label;
       if (fitLabels) item.title = option.label;
-      if (option.action) {
+      if (item instanceof HTMLButtonElement) {
         item.type = "button";
-        item.dataset.selectAction = option.action;
         item.disabled = option.disabled;
+      }
+      if (option.action) {
+        item.dataset.selectAction = option.action;
         item.setAttribute("aria-busy", String(option.disabled));
       } else {
         item.dataset.value = option.value;
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", String(option.selected));
+        if (modelDefaults) item.setAttribute("aria-pressed", String(option.selected));
+        else {
+          item.setAttribute("role", "option");
+          item.setAttribute("aria-selected", String(option.selected));
+        }
       }
       item.setAttribute("aria-disabled", String(option.disabled));
       if (option.disabled) item.dataset.disabled = "true";
-      (option.action ? menu : list).append(item);
+      if (modelDefaults && !option.action) {
+        const row = el("div", { class: "themed-select-model-row", "data-selected": option.selected ? "" : null }, [item]);
+        if (option.value && !option.disabled) row.append(modelDefaultButton(option));
+        list.append(row);
+      } else {
+        (option.action ? menu : list).append(item);
+      }
     }
+    updateModelDefaults();
     const selected = items.find((option) => option.selected) ?? items.find((option) => !option.action);
     value.textContent = selected?.label ?? "";
     if (fitLabels) value.title = value.textContent;
@@ -1371,6 +1423,12 @@ function enhanceThemedSelect(select) {
     if (!menu.hidden) {
       positionMenu();
       if (focused) {
+        const defaultButton = [...menu.querySelectorAll("[data-default-model]")]
+          .find(item => item.dataset.defaultModel === focusedDefault);
+        if (defaultButton) {
+          defaultButton.focus({ preventScroll: true });
+          return;
+        }
         const retained = items.find((item) => !item.disabled && (focusedAction
           ? item.action === focusedAction : !item.action && item.value === focusedValue));
         focusOption(retained?.index ?? enabledFrom(items.length - 1, 1));
@@ -1418,11 +1476,26 @@ function enhanceThemedSelect(select) {
     requestAnimationFrame(() => focusOption(target));
   });
   menu.addEventListener("click", (event) => {
+    const defaultButton = event.target.closest("[data-default-model]");
+    if (defaultButton) {
+      if (defaultButton.getAttribute("aria-pressed") !== "true") {
+        const model = defaultButton.dataset.defaultModel;
+        const provider = select.dataset.modelDefaultProvider;
+        emit("provider-model-default:set", {
+          provider, model,
+          isDisplayed: () => !menu.hidden && select.dataset.modelDefaultProvider === provider
+            && menu.querySelector('[data-default-model][aria-pressed="true"]')?.dataset.defaultModel === model,
+        });
+      }
+      return;
+    }
     const option = event.target.closest("[data-option-index]");
     if (option) choose(Number(option.dataset.optionIndex));
   });
   menu.addEventListener("keydown", (event) => {
-    const current = Number(document.activeElement?.dataset?.optionIndex ?? select.selectedIndex);
+    const focused = document.activeElement;
+    const rowOption = focused.closest?.(".themed-select-model-row")?.querySelector("[data-option-index]");
+    const current = Number(focused.dataset?.optionIndex ?? rowOption?.dataset.optionIndex ?? select.selectedIndex);
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -1430,10 +1503,22 @@ function enhanceThemedSelect(select) {
       return;
     }
     if (event.key === "Tab") {
+      if (select.dataset.modelDefaultProvider) {
+        const controls = [...menu.querySelectorAll("button:not(:disabled)")];
+        const index = controls.indexOf(focused) + (event.shiftKey ? -1 : 1);
+        if (controls[index]) {
+          event.preventDefault();
+          controls[index].focus();
+          return;
+        }
+        close({ restoreFocus: true });
+        return;
+      }
       close();
       return;
     }
     if (event.key === "Enter" || event.key === " ") {
+      if (focused.dataset?.defaultModel) return;
       event.preventDefault();
       choose(current);
       return;
@@ -1458,6 +1543,7 @@ function enhanceThemedSelect(select) {
   };
   state.position = positionMenu;
   state.render = render;
+  state.updateModelDefaults = updateModelDefaults;
   render();
 }
 
@@ -13132,6 +13218,10 @@ function renderDialogSettings() {
   }
   if (dialogStreamName) dialogStreamName.disabled = !streamId;
   const openCode = effectiveProvider === "opencode";
+  if (streamCardDraft?.waitingForModelCatalog && state.options.modelOptionsByProvider?.[effectiveProvider]?.length) {
+    selection.model = settings.model = defaultModelForAgent(effectiveProvider, state.options.modelOptionsByProvider[effectiveProvider]);
+    streamCardDraft.waitingForModelCatalog = false;
+  }
   const openCodeModel = String(selection.model || state.options.openCodeDefaultModel || "");
   const openCodeVariantOptions = openCode && state.options.modelOptionsByProvider?.opencode?.find(option =>
     option.value === (openCodeModel.includes("/") ? openCodeModel : `openai/${openCodeModel}`))?.reasoning;
@@ -13150,6 +13240,7 @@ function renderDialogSettings() {
     if (group === "model") {
       container.dataset.modelCatalogRefresh = String(effectiveProvider === "codex");
       container.dataset.openCodeModelCatalog = String(effectiveProvider === "opencode");
+      container.dataset.modelDefaultProvider = state.options.defaultModelsByProvider ? effectiveProvider ?? "" : "";
     }
     container.replaceChildren();
     const configured = String(selection?.[group] ?? "").trim();
@@ -13290,7 +13381,9 @@ function selectDialogSetting(group, value) {
   if (group === "provider") {
     if (value === "opencode") emit("opencode:models");
     const models = state.options.modelOptionsByProvider?.[value] ?? [];
-    if (!models.some((option) => option.value === settings.model)) settings.model = models[0]?.value ?? "";
+    settings.model = defaultModelForAgent(value, models);
+    streamCardDraft.waitingForModelCatalog = !models.length;
+    if (value === "opencode") settings.reasoning = "";
     const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
     if (value !== "opencode" && !efforts.some((option) => option.value === settings.reasoning)) {
       settings.reasoning = efforts[0]?.value ?? "";
@@ -14949,6 +15042,12 @@ const AgentHub = {
     if (sameData(state.options, next)) return;
     state.options = next;
     renderOptions();
+  },
+  setDefaultModelsByProvider(defaultModelsByProvider) {
+    const hadDefaults = Boolean(state.options.defaultModelsByProvider);
+    state.options.defaultModelsByProvider = defaultModelsByProvider;
+    if (!hadDefaults) renderDialogSettings();
+    else dialogSettings.querySelector('select[data-dialog-options="model"]')?.__themedSelect?.updateModelDefaults();
   },
   setModelCatalogRefreshing(refreshing) {
     modelCatalogRefreshing = Boolean(refreshing);

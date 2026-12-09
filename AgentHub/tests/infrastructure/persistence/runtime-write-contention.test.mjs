@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
-import { openRuntimeDatabase } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { openRuntimeDatabase, RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { RestartRequestService } from "../../../src/application/restart-request-service.mjs";
 import { recoverRestartOperation } from "../../../src/application/restart-operation-mutations.mjs";
@@ -45,6 +45,40 @@ async function whileBusy(blocker, action, inspectPending = () => {}) {
   }
   return pending;
 }
+
+test("provider defaults are published after commit and coexist with legacy runtime state", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(store.providerModelDefaults(), {});
+    await store.save({ codexModel: "explicit-stream-model" });
+    const codex = await whileBusy(blocker,
+      () => store.saveProviderModelDefault("codex", "first"),
+      () => assert.deepEqual(store.providerModelDefaults(), {}));
+    assert.deepEqual(codex, { model: "first", revision: 1 });
+    const [claude, latestCodex, repeatedCodex] = await Promise.all([
+      store.saveProviderModelDefault("claude", "opus"),
+      store.saveProviderModelDefault("codex", "latest"),
+      store.saveProviderModelDefault("codex", "latest"),
+      store.save({ codexModel: "another-explicit-stream-model" }),
+    ]);
+    assert.deepEqual(claude, { model: "opus", revision: 1 });
+    assert.deepEqual(latestCodex, { model: "latest", revision: 2 });
+    assert.deepEqual(repeatedCodex, latestCodex);
+  } finally {
+    await store.close();
+  }
+  const reopened = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(reopened.providerModelDefaults(), {
+      claude: { model: "opus", revision: 1 },
+      codex: { model: "latest", revision: 2 },
+    });
+    assert.equal(reopened.read().codexModel, "another-explicit-stream-model");
+  } finally {
+    await reopened.close();
+  }
+});
 
 function restartService(operationStore) {
   let request = null;

@@ -18,6 +18,7 @@ import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOp
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
 import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import { validClaudeModel } from "../domain/agent-runtime-settings.mjs";
 
 export function createDesktopShellComposition({
   config, server = {}, diagnostics, limits, models, state, catalog,
@@ -169,6 +170,16 @@ export function createDesktopShellComposition({
     return workspaceCatalogStore.threadsForStream(streamId)
       .filter(thread => !background?.thread(thread) || background.stream(streamId));
   };
+  const providerModelDefaults = () => runtimeStateStore.providerModelDefaults();
+  const codexModelIds = () => models.codexModels.map(option => option.value);
+  const codexStreamModelFallback = () => {
+    const catalog = codexModelIds();
+    return catalog.length && !catalog.includes("gpt-5.6-terra") ? catalog[0] : "gpt-5.6-terra";
+  };
+  const defaultCodexStreamModel = () => {
+    const model = providerModelDefaults().codex?.model;
+    return codexModelIds().includes(model) ? model : codexStreamModelFallback();
+  };
   const desktopReadSystem = createDesktopReadSystemWiring({
     config,
     models,
@@ -191,6 +202,8 @@ export function createDesktopShellComposition({
     services: {
       preferences: (targetProvider) => agentPreferences.current(targetProvider),
       preferencesSnapshot: () => agentPreferences.snapshot(),
+      providerModelDefaults,
+      codexStreamModelFallback,
       formattedRateLimits: (targetProvider) => rateLimitTelemetry.formatted(targetProvider),
       activeRunCount: () => {
         const background = workspaceCatalogStore.backgroundVisibility?.().thread;
@@ -240,6 +253,7 @@ export function createDesktopShellComposition({
         taskRuns,
         selectionStore,
         agentPreferences,
+        providerModelDefaults,
         modelCatalogRevision: models.modelCatalogRevision,
         taskBoard,
         lastTaskMessageRevision: () => runtime.lastTaskMessageRevision(),
@@ -356,6 +370,7 @@ export function createDesktopShellComposition({
     store: workspaceCatalogStore,
     taskBoard,
     blockingRunForWorkspace,
+    defaultCodexStreamModel,
   });
   const workspaceMutation = async (run, {
     resultKey = "", commandId = "", catalogReceipt = false, stagePrefix = "workspace-move", rename = false,
@@ -710,6 +725,25 @@ export function createDesktopShellComposition({
     },
     desktop: {
       snapshot: desktopReadSystem.desktopSnapshot,
+      saveProviderModelDefault: async ({ provider, model, clientTraceId }, context) => {
+        const valid = provider === "opencode" && config.openCode
+          ? typeof model === "string" && model.length <= 256 && /^[^/\s]+\/[^\s]+$/u.test(model)
+          : provider === "claude" ? typeof model === "string" && model === model.trim() && validClaudeModel(model)
+          : provider === "codex" && codexModelIds().includes(model);
+        if (!valid) throw new Error("Модель агента больше недоступна");
+        const saved = await runtimeStateStore.saveProviderModelDefault(provider, model, {
+          requestId: clientTraceId,
+          onTiming: ({ queueDepth, queueWaitMs, persistenceMs, contentionWaitMs, attempts, outcome }) => {
+            commandTraceService?.recordBestEffort?.({
+              commandId: clientTraceId, stage: "provider-model-default-save", transport: context?.source ?? "runtime",
+              outcome: outcome === "ok" ? "succeeded" : "failed",
+              monotonicDurationMs: persistenceMs,
+              metadata: { queueDepth, queueWaitMs, contentionWaitMs, attempts },
+            });
+          },
+        });
+        return { provider, ...saved };
+      },
       refreshModelCatalog: async () => ({
         refreshed: await models.refreshCodexModels(),
         snapshot: await desktopReadSystem.desktopSnapshot(),

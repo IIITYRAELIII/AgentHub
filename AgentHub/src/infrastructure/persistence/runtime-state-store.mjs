@@ -15,6 +15,7 @@ import {
 } from "./message-command-ledger-store.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
+const PROVIDER_MODEL_DEFAULT_KEY_PREFIX = "provider-model-default:";
 
 function recoverableDatabaseError(error) {
   return /(?:file is not a database|database disk image is malformed|malformed database schema)/iu
@@ -384,6 +385,35 @@ export class RuntimeStateStore {
 
   read() {
     return this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(readMergedRuntimeState(this.#database)));
+  }
+
+  providerModelDefaults() {
+    const rows = this.#database.prepare(`
+      SELECT key, value_json FROM runtime_state
+      WHERE key BETWEEN 'provider-model-default:' AND 'provider-model-default;'
+      ORDER BY key
+    `).all();
+    return Object.fromEntries(rows.map(row => [
+      row.key.slice(PROVIDER_MODEL_DEFAULT_KEY_PREFIX.length), parseStateRow(row),
+    ]));
+  }
+
+  saveProviderModelDefault(provider, model, options) {
+    return this.#writerMutations.run(() => {
+      const row = this.#database.prepare(`
+        INSERT INTO runtime_state (key, value_json, updated_at)
+        VALUES (?, json_object('model', ?, 'revision', 1), ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_json = json_object(
+            'model', json_extract(excluded.value_json, '$.model'),
+            'revision', json_extract(runtime_state.value_json, '$.revision')
+              + (json_extract(runtime_state.value_json, '$.model') <> json_extract(excluded.value_json, '$.model'))
+          ),
+          updated_at = excluded.updated_at
+        RETURNING value_json
+      `).get(PROVIDER_MODEL_DEFAULT_KEY_PREFIX + provider, model, new Date().toISOString());
+      return parseStateRow(row);
+    }, options);
   }
 
   save(value, timing = null) {
