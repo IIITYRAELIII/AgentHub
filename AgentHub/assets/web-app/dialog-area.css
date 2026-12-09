@@ -114,6 +114,10 @@ html[data-view="chat"][data-surface][data-theme] {
   padding: 0 10px 0 12px;
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
+  border-right-color: transparent;
+}
+
 .stream-tab-utility {
   align-items: center;
   appearance: none;
@@ -279,7 +283,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  padding-inline-start: 2px;
+  padding-inline-start: 4px;
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
