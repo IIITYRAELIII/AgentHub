@@ -18,6 +18,7 @@ import { mergeUsageLimitSamples } from "../../domain/usage-facts.mjs";
 import { displayUserPrompt } from "../../application/task-history.mjs";
 
 const rolloutPathIndexes = new Map();
+const pendingUniqueRolloutPathIndexes = new Map();
 const rolloutSessionCache = new Map();
 const DEFAULT_ROLLOUT_SESSION_CACHE_LIMIT = 128;
 const DEFAULT_ROLLOUT_SESSION_CACHE_BYTES = 32 * 1024 * 1024;
@@ -1659,14 +1660,16 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   return result;
 }
 
-async function buildCodexRolloutPathIndex(codexHome, readdirImpl) {
+async function buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique) {
   const paths = new Map();
   const ambiguousThreadIds = new Set();
-  const visit = async (directory) => {
+  let complete = true;
+  const visit = async (directory, optionalRoot = false) => {
     let entries;
     try {
       entries = await readdirImpl(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (requireUnique && !(optionalRoot && error?.code === "ENOENT")) complete = false;
       return;
     }
     for (const entry of entries) {
@@ -1680,13 +1683,13 @@ async function buildCodexRolloutPathIndex(codexHome, readdirImpl) {
         .exec(entry.name);
       if (!match) continue;
       const threadId = match[1].toLowerCase();
-      if (paths.has(threadId)) ambiguousThreadIds.add(threadId);
+      if (requireUnique && paths.has(threadId)) ambiguousThreadIds.add(threadId);
       paths.set(threadId, candidate);
     }
   };
-  await visit(path.join(codexHome, "sessions"));
-  await visit(path.join(codexHome, "archived_sessions"));
-  return { paths, ambiguousThreadIds };
+  await visit(path.join(codexHome, "sessions"), true);
+  await visit(path.join(codexHome, "archived_sessions"), true);
+  return { paths, ambiguousThreadIds, complete };
 }
 
 export async function discoverCodexRollouts({
@@ -1738,17 +1741,16 @@ export async function discoverCodexSubagentRollouts(options = {}) {
     .filter((session) => session.parentThreadId);
 }
 
-async function codexRolloutPathIndex(codexHome, readdirImpl, { refresh = false } = {}) {
-  if (readdirImpl !== readdir) return buildCodexRolloutPathIndex(codexHome, readdirImpl);
+async function codexRolloutPathIndex(codexHome, readdirImpl, requireUnique) {
+  if (readdirImpl !== readdir) return buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
   const key = path.resolve(codexHome).toLowerCase();
-  const cached = rolloutPathIndexes.get(key);
-  if (cached && (!refresh || !cached.settled)) return cached.promise;
-  const entry = { settled: false };
-  entry.promise = buildCodexRolloutPathIndex(codexHome, readdirImpl).finally(() => {
-    entry.settled = true;
-  });
-  rolloutPathIndexes.set(key, entry);
-  return entry.promise;
+  // Share an active proof scan without reusing it for later reads or changing the ordinary index.
+  const indexes = requireUnique ? pendingUniqueRolloutPathIndexes : rolloutPathIndexes;
+  if (!indexes.has(key)) {
+    const scan = buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
+    indexes.set(key, requireUnique ? scan.finally(() => indexes.delete(key)) : scan);
+  }
+  return indexes.get(key);
 }
 
 export async function findCodexRolloutPath(threadId, startedAt, {
@@ -1785,12 +1787,9 @@ export async function findCodexRolloutPath(threadId, startedAt, {
     }
   }
   if (candidates.length) return candidates.at(-1);
-  // When proving uniqueness, include changes since a previous directory scan.
-  const { paths, ambiguousThreadIds } = await codexRolloutPathIndex(codexHome, readdirImpl, {
-    refresh: requireUnique,
-  });
+  const { paths, ambiguousThreadIds, complete } = await codexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
   const key = normalizedThreadId.toLowerCase();
-  if (requireUnique && ambiguousThreadIds.has(key)) return "";
+  if (requireUnique && (!complete || ambiguousThreadIds.has(key))) return "";
   return paths.get(key) ?? "";
 }
 
