@@ -18,6 +18,24 @@ const COMPLETION_WRITER_REQUIRES_LOCK = Symbol("completion-writer-requires-lock"
 const TERMINAL_PAYLOAD_METADATA_MIGRATION_LIMIT = 200;
 const TERMINAL_PAYLOAD_METADATA_SAMPLE_CHARS = (2 * 1024 * 1024) + 1;
 const MISSING_JOURNAL_PROJECT_ERROR = "Cannot find journal project for *";
+const PENDING_PROJECTION_ELIGIBILITY = `
+  state = 'pending'
+  AND ($retryBefore IS NULL OR last_error IS NULL OR last_error NOT GLOB $missingProjectError
+    OR updated_at <= $retryBefore OR updated_at < $startupBefore)
+`;
+// The channel already has a separate timestamp. Its acknowledgement must not
+// postpone projection retry or move a row out of the startup scan.
+const PROJECTION_TIMESTAMP_AFTER_CHANNEL_UPDATE = `
+  CASE WHEN state = 'pending' AND last_error GLOB ? THEN updated_at ELSE ? END
+`;
+
+function projectionRetryParameters({ missingProjectRetryBefore = null, missingProjectStartupBefore = null }) {
+  return {
+    retryBefore: missingProjectRetryBefore,
+    startupBefore: missingProjectStartupBefore,
+    missingProjectError: MISSING_JOURNAL_PROJECT_ERROR,
+  };
+}
 
 // An empty outbox payload references the current terminal with the exact same
 // revision. Older revisions retain their own bytes in the outbox.
@@ -1055,18 +1073,16 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pendingProjections({ limit = 100, missingProjectRetryBefore = null, missingProjectStartupBefore = null } = {}) {
+  pendingProjections({ limit = 100, ...retry } = {}) {
     return this.#read(database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
         ${CURRENT_TERMINAL_PAYLOAD}
-        WHERE state = 'pending'
-          AND (? IS NULL OR last_error IS NULL OR last_error NOT GLOB ?
-            OR updated_at <= ? OR updated_at < ?)
+        WHERE ${PENDING_PROJECTION_ELIGIBILITY}
         ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
         LIMIT ?
-      `).all(missingProjectRetryBefore, MISSING_JOURNAL_PROJECT_ERROR, missingProjectRetryBefore, missingProjectStartupBefore,
+      `).all(projectionRetryParameters(retry),
         Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
     });
   }
@@ -1089,7 +1105,7 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  claim(value) {
+  claim(value, retry = {}) {
     const key = { ...identity(value), terminalRevision: Number(value?.terminalRevision) };
     if (!Number.isSafeInteger(key.terminalRevision) || key.terminalRevision < 1) {
       throw new Error("terminal outbox claim requires terminalRevision");
@@ -1102,8 +1118,8 @@ export class ProviderTurnTerminalStore {
           UPDATE provider_turn_terminal_outbox
           SET state = 'projecting', attempt_count = attempt_count + 1, updated_at = ?
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
-            AND state = 'pending'
-        `).run(now, key.provider, key.threadId, key.turnId, key.terminalRevision);
+            AND ${PENDING_PROJECTION_ELIGIBILITY}
+        `).run(projectionRetryParameters(retry), now, key.provider, key.threadId, key.turnId, key.terminalRevision);
         return Number(result.changes) === 1 ? selectOutbox(database, key) : null;
       } finally {
         database.close();
@@ -1140,11 +1156,11 @@ export class ProviderTurnTerminalStore {
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
           SET telegram_state = ?, telegram_delivery_id = COALESCE(?, telegram_delivery_id),
-              telegram_last_error = ?, telegram_updated_at = ?, updated_at = ?
+              telegram_last_error = ?, telegram_updated_at = ?, updated_at = ${PROJECTION_TIMESTAMP_AFTER_CHANNEL_UPDATE}
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             AND telegram_state IN (${placeholders})
         `).run(
-          state, deliveryId || null, error || null, now, now,
+          state, deliveryId || null, error || null, now, MISSING_JOURNAL_PROJECT_ERROR, now,
           key.provider, key.threadId, key.turnId, key.terminalRevision,
           ...allowed,
         );
@@ -1166,12 +1182,13 @@ export class ProviderTurnTerminalStore {
         const now = new Date().toISOString();
         database.prepare(`
           UPDATE provider_turn_terminal_outbox
-          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?, updated_at = ?,
+          SET command_state = 'acked', command_last_error = ?, command_updated_at = ?,
+              updated_at = ${PROJECTION_TIMESTAMP_AFTER_CHANNEL_UPDATE},
               command_client_user_message_id = COALESCE(command_client_user_message_id, NULLIF(?, ''))
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
             AND (command_state IN ('intent', 'acked') OR (command_state = 'not-required' AND ? <> ''))
         `).run(
-          error || null, now, now, recoveredClientUserMessageId,
+          error || null, now, MISSING_JOURNAL_PROJECT_ERROR, now, recoveredClientUserMessageId,
           key.provider, key.threadId, key.turnId, key.terminalRevision, recoveredClientUserMessageId,
         );
         return readback ? selectOutbox(database, key) : null;

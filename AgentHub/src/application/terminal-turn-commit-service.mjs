@@ -580,8 +580,8 @@ export class TerminalTurnCommitService {
     return this.store.recoverProjecting();
   }
 
-  claim(identity) {
-    return this.store.claim(identity);
+  claim(identity, options) {
+    return this.store.claim(identity, options);
   }
 
   precedingProjectionCompletedAt(identity) {

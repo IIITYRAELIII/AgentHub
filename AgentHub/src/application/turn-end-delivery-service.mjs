@@ -436,7 +436,8 @@ export class TurnEndDeliveryService {
       { ...(startupTraceId ? { startupTraceId } : {}), ...metadata });
     try {
       if ((item.channels?.projection?.state ?? item.state) === "pending") {
-        claimed = await measure("terminal-claim", item, () => this.terminalCommits.claim(item));
+        claimed = await measure("terminal-claim", item,
+          () => this.terminalCommits.claim(item, this.#projectionRetryCutoffs()));
         if (claimed) {
           const terminalRevision = claimed.terminalRevision;
           const readRevision = typeof this.terminalCommits.getRevision === "function"
@@ -837,8 +838,9 @@ export class TurnEndDeliveryService {
         : this.deliver(completion, { run });
       await delivery.then((result) => {
         const outbox = result?.outbox;
-        if (outbox && ((outbox.channels?.projection?.state ?? outbox.state) === "pending"
-          || ["intent", "uncertain"].includes(outbox.channels?.telegram?.state))) {
+        // Existing revisions come from the durable eligible page. Keep new
+        // migrations even when that page is full of older work.
+        if (result?.created && outbox && (outbox.channels?.projection?.state ?? outbox.state) === "pending") {
           migratedOutbox.push(outbox);
         }
       }).catch((error) => {
@@ -850,6 +852,13 @@ export class TurnEndDeliveryService {
       });
     }
     return migratedOutbox;
+  }
+
+  #projectionRetryCutoffs() {
+    return {
+      missingProjectRetryBefore: new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString(),
+      missingProjectStartupBefore: this.#startupProjectionRetryBefore,
+    };
   }
 
   async #retryPendingProjections({ recoverProjecting, startupTraceId, signal }) {
@@ -877,14 +886,12 @@ export class TurnEndDeliveryService {
     // A project lookup failure is durable, including rows written by older
     // versions. Fast wakes for unrelated turns must not reclaim those rows.
     // Startup can resolve the project with a new configuration or checkout.
-    const missingProjectRetryBefore = new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString();
     const pending = [...new Map([
       ...migratedOutbox,
       ...await this.#measure("terminal-outbox-list", null,
         () => this.terminalCommits.pendingProjections({
           limit: 100,
-          missingProjectRetryBefore,
-          missingProjectStartupBefore: this.#startupProjectionRetryBefore,
+          ...this.#projectionRetryCutoffs(),
         }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {

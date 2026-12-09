@@ -296,6 +296,10 @@ failures predating startup against the current configuration. A fresh failure
 returns to the longer retry interval immediately. Prove a fresh completion
 passes, a skipped terminal is still readable after reopen, and a restored
 project lets the original revision settle.
+Apply the same eligibility check when claiming the exact projection revision.
+A legacy notification can retain the same outbox entry after projection
+fails. Exercise its next wake and confirm Telegram can settle independently
+without changing the original retry time.
 For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
