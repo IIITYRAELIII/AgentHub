@@ -1,7 +1,9 @@
 # ADR-HUB-714 — Agent Hub Windows app window
 
 The installed RuntimeHost adds an Agent Hub Window shortcut alongside the
-existing browser shortcut. The shortcut asks the running Hub over the existing
+existing browser shortcut and once on the current Windows Desktop. The entry
+targets the installed local Hub; there is no URL setting or trusted-device
+pairing. The shortcut asks the running Hub over the existing
 authenticated Desktop IPC. The running Hub owns the Chromium context and its
 process stays in the RuntimeHost Job. An unavailable or older running release
 uses the original browser entry and its independent emergency panel fallback.
@@ -14,6 +16,9 @@ existing readiness proof before establishing the existing local Web session
 directly in Chromium's cookie jar. No bootstrap secret goes into the launch
 arguments, page URL or browser MCP results. Local and domain Web entry points
 keep their existing authentication.
+Reopening a valid session focuses the current page without reloading it.
+Reopening a rejected session repeats the authenticated local bootstrap before
+reloading the existing Hub page, preserving its route.
 
 RuntimeHost brands the app's native window in its owned Chromium process
 with the installed Hub icon, display name and taskbar identity. The window
@@ -23,7 +28,10 @@ on the existing browser tools to operate on that exact page. The Stream cannot
 open or close the app window using tab or disconnect tools. Omitting the
 surface still uses the ordinary browser.
 
-The new shortcut is additive. No profile or persisted schema migrates; an
-existing installation gets the new shortcut when a supporting release starts.
-The fallback when a selected historical release lacks the app command remains
-supported as long as selecting those releases is supported.
+Setup adds the shortcuts on installation or on startup of a supporting
+release. It records their hashes before publishing them. The stable-file
+transaction uses that ownership proof to remove only unchanged app shortcuts
+when restoring a pre-app Host. Failed restore rolls those removals back with
+the stable files; a user-modified shortcut is preserved. A historical
+release selected while a supporting Host is still installed uses the existing
+local browser entry. No profile or persisted schema migrates.

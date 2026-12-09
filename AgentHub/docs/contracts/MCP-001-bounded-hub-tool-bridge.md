@@ -65,6 +65,8 @@ installation, a separate persistent profile and the same private Playwright MCP
 adapter. Only the installed local shortcut opens the window and establishes its
 local Web session. Discovering tools, connecting or disconnecting through MCP
 does not open or close that window. The single app page has no Stream owner;
+reopening from the shortcut restores an expired local session without pairing,
+and preserves the current page without reloading when the session is still valid.
 Stream tab creation and close remain available on the ordinary browser surface.
 The user's app window closing retires its context, including any popups. An
 ordinary browser mode change, tab close or idle retirement does not affect it.

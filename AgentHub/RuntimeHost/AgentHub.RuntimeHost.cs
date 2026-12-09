@@ -32,6 +32,9 @@ namespace AgentHub.RuntimeHost
         private const string AutostartShortcutName = "Agent Hub.lnk";
         private const string AppUserModelId = "IIITYRAELIII.AgentHub";
         private const string ChromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
+        private const string ChromiumAppShortcutProof = ".agent-hub-window-shortcut.sha256";
+        private const string ChromiumDesktopShortcutProof = ".agent-hub-desktop-window-shortcut.sha256";
+        private const string ChromiumAppShortcutName = "Agent Hub Window.lnk";
         private static readonly Regex ReleaseIdPattern = new Regex(
             "^[A-Za-z0-9][A-Za-z0-9._-]*$",
             RegexOptions.CultureInvariant);
@@ -614,6 +617,13 @@ namespace AgentHub.RuntimeHost
                     return OpenLocalBrowser(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-chromium-app")
                     return OpenChromiumApp(runtimeRoot);
+                if (args.Length == 1 && args[0] == "--install-chromium-app-shortcuts")
+                {
+                    string release = ReadCurrentRelease(runtimeRoot);
+                    if (!ManifestDeclares(InstalledReleaseDirectory(runtimeRoot, release), ChromiumAppEntry)) return 2;
+                    InstallChromiumAppShortcuts(runtimeRoot);
+                    return 0;
+                }
                 if (args.Length == 2 && args[0] == "--brand-chromium-app")
                     return BrandChromiumApp(runtimeRoot, args[1]);
                 if (args.Length >= 4 && args[0] == "--local-window-worker")
@@ -742,31 +752,15 @@ namespace AgentHub.RuntimeHost
                 runtimeJob = CreateRuntimeJob(AcceptanceObjectName(runtimeRoot));
                 LeaveAcceptanceGate(ref acceptanceGate);
             }
-            string currentFile = Path.Combine(runtimeRoot, "current.json");
-            EnsureRegularFile(currentFile, "Agent Hub current.json is missing or unsafe");
-            Dictionary<string, object> pointer = MeasureStartup(runtimeRoot, "current-pointer", "io", delegate { return ReadJsonObject(currentFile); });
-            string current = RequiredString(pointer, "current");
+            string current = MeasureStartup(runtimeRoot, "current-pointer", "io", delegate { return ReadCurrentRelease(runtimeRoot); });
             if (localRelease != null && current != localRelease)
                 throw new InvalidOperationException("The selected local release changed before native launch");
-            if (current == "." || current == ".." || !ReleaseIdPattern.IsMatch(current))
-            {
-                throw new InvalidOperationException("Agent Hub has no valid current runtime release");
-            }
-
-            string releasesRoot = Path.GetFullPath(Path.Combine(runtimeRoot, "releases"));
-            EnsureDirectoryWithoutReparsePoint(releasesRoot, "Agent Hub releases directory is missing or unsafe");
-            string releaseRoot = Path.GetFullPath(Path.Combine(releasesRoot, current));
-            string releasePrefix = releasesRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!releaseRoot.StartsWith(releasePrefix, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidOperationException("Agent Hub runtime release resolves outside releases");
-            }
-            EnsureDirectoryWithoutReparsePoint(releaseRoot, "Agent Hub runtime release is missing or unsafe");
+            string releaseRoot = InstalledReleaseDirectory(runtimeRoot, current);
             MeasureStartup(runtimeRoot, "manifest-verify", "io", delegate { VerifyManifest(releaseRoot, current, runtimeRoot); });
             if (!checkOnly && ManifestDeclares(releaseRoot, "src/composition/local-window-web/panel-server.mjs"))
                 InstallLocalBrowserShortcut(runtimeRoot);
             if (!checkOnly && ManifestDeclares(releaseRoot, ChromiumAppEntry))
-                InstallChromiumAppShortcut(runtimeRoot);
+                InstallChromiumAppShortcuts(runtimeRoot);
 
             string packageEntry = Path.Combine(releaseRoot, "src", "runtime", "runtime-package-handoff.mjs");
             bool packageHandoffAvailable = MeasureStartup(runtimeRoot, "package-manifest", "io", delegate {
@@ -1408,14 +1402,33 @@ namespace AgentHub.RuntimeHost
             throw new InvalidOperationException("The local Agent Hub management panel did not respond");
         }
 
+        private static string ReadCurrentRelease(string root)
+        {
+            string currentFile = Path.Combine(root, "current.json");
+            EnsureRegularFile(currentFile, "Agent Hub current.json is missing or unsafe");
+            return RequiredString(ReadJsonObject(currentFile), "current");
+        }
+
+        private static string InstalledReleaseDirectory(string root, string release)
+        {
+            if (release == "." || release == ".." || !ReleaseIdPattern.IsMatch(release))
+                throw new InvalidOperationException("Agent Hub has no valid current runtime release");
+            string releasesRoot = Path.GetFullPath(Path.Combine(root, "releases"));
+            EnsureDirectoryWithoutReparsePoint(releasesRoot, "Agent Hub releases directory is missing or unsafe");
+            string directory = Path.GetFullPath(Path.Combine(releasesRoot, release));
+            string prefix = releasesRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!directory.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Agent Hub runtime release resolves outside releases");
+            EnsureDirectoryWithoutReparsePoint(directory, "Agent Hub runtime release is missing or unsafe");
+            return directory;
+        }
+
         private static int OpenChromiumApp(string root)
         {
             try
             {
-                var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
-                string release = RequiredString(pointer, "current");
-                CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
-                string directory = Path.Combine(root, "releases", release);
+                string release = ReadCurrentRelease(root);
+                string directory = InstalledReleaseDirectory(root, release);
                 if (ManifestDeclares(directory, ChromiumAppEntry))
                 {
                     VerifyManifest(directory, release);
@@ -3036,12 +3049,68 @@ namespace AgentHub.RuntimeHost
             catch (Exception error) { WriteFailure(runtimeRoot, error); }
         }
 
-        private static void InstallChromiumAppShortcut(string runtimeRoot)
+        private static void InstallChromiumAppShortcuts(string runtimeRoot)
         {
-            string shortcut = Path.Combine(runtimeRoot, "Agent Hub Window.lnk");
-            if (File.Exists(shortcut)) return;
-            try { WriteShortcut(runtimeRoot, shortcut, "--open-chromium-app"); }
+            try
+            {
+                string physicalRoot = Path.GetDirectoryName(StableHostImage(runtimeRoot));
+                using (var gate = new Mutex(false, AcceptanceObjectName(physicalRoot) + ".chromium-shortcuts"))
+                {
+                    bool held;
+                    try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
+                    if (!held) return;
+                    try
+                    {
+                        InstallChromiumAppShortcut(runtimeRoot, runtimeRoot, ChromiumAppShortcutProof, false);
+                        string proof = Path.Combine(runtimeRoot, ChromiumDesktopShortcutProof);
+                        if (File.Exists(proof)) return; // Respect a shortcut the user removed.
+                        bool isolated = Environment.GetEnvironmentVariable("AGENT_HUB_ISOLATED_ACCEPTANCE") == "1" ||
+                            ReadAcceptanceMarker(runtimeRoot) != null;
+                        string desktop = isolated ? Path.Combine(runtimeRoot, "data", "acceptance-desktop")
+                            : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                        if (!String.IsNullOrEmpty(desktop))
+                            InstallChromiumAppShortcut(runtimeRoot, desktop, ChromiumDesktopShortcutProof, true);
+                    }
+                    finally { gate.ReleaseMutex(); }
+                }
+            }
             catch (Exception error) { WriteFailure(runtimeRoot, error); }
+        }
+
+        private static void InstallChromiumAppShortcut(string runtimeRoot, string directory, string proofName, bool once)
+        {
+            string shortcut = Path.Combine(directory, ChromiumAppShortcutName);
+            string proof = Path.Combine(runtimeRoot, proofName);
+            if (File.Exists(shortcut) || (once && File.Exists(proof))) return;
+            string id = Guid.NewGuid().ToString("N");
+            string stagedShortcut = Path.Combine(directory, ".agent-hub-window-" + id + ".lnk");
+            string stagedProof = proof + "-" + id;
+            string digest = null;
+            bool proofPublished = false;
+            bool linkPublished = false;
+            try
+            {
+                Directory.CreateDirectory(directory);
+                WriteShortcut(runtimeRoot, stagedShortcut, "--open-chromium-app");
+                digest = ComputeSha256(stagedShortcut);
+                File.WriteAllText(stagedProof, digest, Encoding.ASCII);
+                // Make the exact cleanup proof available before publishing the shortcut.
+                if (!MoveFileExW(stagedProof, proof, once ? 0U : 1U)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                proofPublished = true;
+                File.Move(stagedShortcut, shortcut);
+                linkPublished = true;
+            }
+            catch (Exception error) { WriteFailure(runtimeRoot, error); }
+            finally
+            {
+                try
+                {
+                    if (proofPublished && !linkPublished && File.ReadAllText(proof) == digest) File.Delete(proof);
+                    File.Delete(stagedProof);
+                    File.Delete(stagedShortcut);
+                }
+                catch (Exception error) { WriteFailure(runtimeRoot, error); }
+            }
         }
 
         private static void InstallAutostart(string runtimeRoot)

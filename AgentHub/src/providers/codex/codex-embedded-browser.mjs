@@ -123,6 +123,7 @@ export class CodexEmbeddedBrowser {
   #error;
   #accepting = true;
   #appPage;
+  #reopening;
 
   constructor({ dataDir, launch = (directory, signal, options) => launchEmbeddedChromium(directory, signal, undefined, options),
     idleGraceMs = 15_000, app = null }) {
@@ -136,8 +137,14 @@ export class CodexEmbeddedBrowser {
 
   async openApp() {
     if (!this.app) throw new Error("The Agent Hub window is unavailable");
-    if (this.#appPage && !this.#appPage.isClosed() && !this.#closing) {
-      await this.#appPage.bringToFront();
+    if (!this.#accepting) throw new Error("The Hub browser is stopping");
+    const page = this.#appPage;
+    if (page && !page.isClosed() && !this.#closing) {
+      this.#reopening ??= (async () => {
+        await this.app.restoreSession(this.#context, page);
+        await page.bringToFront();
+      })().finally(() => { this.#reopening = null; });
+      await this.#reopening;
     } else {
       this.#start(null, "headed");
       await this.#starting;
@@ -152,7 +159,7 @@ export class CodexEmbeddedBrowser {
     await this.#starting;
     // Closing the context also releases pending page operations and the process.
     await (this.#closing ?? (this.#profileOwner && this.#retire(this.#profileOwner)));
-    await Promise.allSettled(this.#work.values());
+    await Promise.allSettled([...this.#work.values(), this.#reopening]);
     await this.#closeClients();
     this.#tabs.clear();
     this.#error = null;

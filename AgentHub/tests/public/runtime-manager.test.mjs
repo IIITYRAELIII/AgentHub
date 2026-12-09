@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, cp, mkdtemp, mkdir, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -31,6 +31,93 @@ import { managedOpenCodeExecutable, OPEN_CODE_MANAGED_RELEASE } from "../../src/
 import { zipFixture } from "../fixtures/document-fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
+
+test("Windows app shortcuts are added once and removed on recovery to a pre-app Host", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const { buildWindowsRuntimeHost } = await import("../helpers/external-runtime-builder.fixture.mjs");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-app-rollback-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const priorIsolation = process.env.AGENT_HUB_ISOLATED_ACCEPTANCE;
+  process.env.AGENT_HUB_ISOLATED_ACCEPTANCE = "1";
+  t.after(() => {
+    if (priorIsolation === undefined) delete process.env.AGENT_HUB_ISOLATED_ACCEPTANCE;
+    else process.env.AGENT_HUB_ISOLATED_ACCEPTANCE = priorIsolation;
+  });
+  const chromiumEntry = "src/infrastructure/process/open-chromium-app.mjs";
+  const legacyHost = Buffer.from("historical Host without the app command");
+  for (const releaseId of ["old", "new"]) {
+    const directory = path.join(runtimeRoot, "releases", releaseId);
+    await mkdir(directory, { recursive: true });
+    const host = path.join(directory, "AgentHub.RuntimeHost.exe");
+    if (releaseId === "new") await buildWindowsRuntimeHost({ sourceRoot: ROOT, outputFile: host });
+    else await writeFile(host, legacyHost);
+    const fixture = {
+      "package.json": JSON.stringify({ name: "agent-hub", version: "2.5.1" }),
+      "agent-hub-main.mjs": "process.exitCode = 7;",
+      "codex-stop-hook-launcher.mjs": "export {};",
+      "AgentHub.RuntimeHost.source.sha256": `${"a".repeat(64)}\n`,
+      "AgentHub.RuntimeHost.exe.sha256": `${createHash("sha256").update(await readFile(host)).digest("hex")}\n`,
+      ...(releaseId === "new" && { [chromiumEntry]: "export {};" }),
+    };
+    for (const [relative, contents] of Object.entries(fixture)) {
+      const file = path.join(directory, relative);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, contents);
+    }
+    const files = await Promise.all([...Object.keys(fixture), "AgentHub.RuntimeHost.exe"].map(async relative => {
+      const bytes = await readFile(path.join(directory, relative));
+      return { path: relative, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    await writeFile(path.join(directory, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.5.1", files }));
+  }
+  const install = releaseId => installPreparedRuntime({ runtimeRoot, releaseId });
+  const host = path.join(runtimeRoot, "AgentHub.RuntimeHost.exe");
+  const appLink = path.join(runtimeRoot, "Agent Hub Window.lnk");
+  const desktopLink = path.join(runtimeRoot, "data", "acceptance-desktop", "Agent Hub Window.lnk");
+  const legacyLink = path.join(runtimeRoot, "Agent Hub.lnk");
+  await writeFile(legacyLink, "untouched legacy shortcut");
+  await install("old");
+  await install("new");
+  const initialDesktop = await readFile(desktopLink);
+  const initialApp = await readFile(appLink);
+  await assert.rejects(promisify(execFile)(host, [], { windowsHide: true }), { code: 7 });
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.deepEqual(await readFile(appLink), initialApp);
+
+  const current = path.join(runtimeRoot, "releases", "new");
+  const redirected = path.join(runtimeRoot, "redirected-release");
+  await rename(current, redirected);
+  await symlink(redirected, current, "junction");
+  try {
+    await assert.rejects(promisify(execFile)(host, ["--install-chromium-app-shortcuts"], { windowsHide: true }), { code: 1 });
+    assert.match(await readFile(path.join(runtimeRoot, "launcher-error.log"), "utf8"), /runtime release is missing or unsafe/u);
+  } finally {
+    await rm(current, { force: true });
+    await rename(redirected, current);
+  }
+
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "old",
+    beforePointerCommit() { throw new Error("fixture pointer failure"); },
+  }), /fixture pointer failure/u);
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.deepEqual(await readFile(appLink), initialApp);
+
+  await install("old");
+  assert.deepEqual(await readFile(host), legacyHost);
+  await assert.rejects(stat(appLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  assert.equal(await readFile(legacyLink, "utf8"), "untouched legacy shortcut");
+
+  await install("new");
+  await readFile(desktopLink); // A recovered failed attempt does not consume the one-time creation.
+  await unlink(desktopLink);
+  await install("new");
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  await writeFile(desktopLink, "user-owned");
+  await install("old");
+  assert.equal(await readFile(desktopLink, "utf8"), "user-owned");
+});
 
 test("runtime updates prepare the incoming managed OpenCode pin before switching and preserve rollback", {
   skip: process.platform !== "win32" || process.arch !== "x64",

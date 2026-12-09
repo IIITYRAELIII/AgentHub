@@ -22,6 +22,10 @@ The separate Agent Hub Window shortcut requests the branded Chromium app from
 the Ready local Hub over authenticated Desktop IPC. Older selected releases
 and unavailable app sessions use the existing local browser entry, including
 its independent panel fallback. Neither shortcut submits a runtime action.
+The Windows installation also creates one Desktop shortcut for the fixed local
+entry. Repeated installs preserve an existing shortcut and respect user removal.
+When recovery restores a Host that lacks the app command, the existing stable
+file transaction removes only shortcut bytes whose creation proof still matches.
 See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
