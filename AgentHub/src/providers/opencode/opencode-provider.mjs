@@ -166,7 +166,7 @@ function finishFromMessage(message, threadId, turnId) {
   };
 }
 
-export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions,
+export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions, worktreeRecovery,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
@@ -455,6 +455,40 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       connection.request(`${route}/inbox`, { directory, signal }),
     ]);
     return Boolean((activity && activity !== "idle") || !Array.isArray(inbox.data) || inbox.data.length);
+  }
+
+  async function relocateClosedWorktree({ threadId, from, to }, { authorize, admitted, trace }, mayRecoverWorktree) {
+    const directory = await server.assertDirectory(to);
+    if (path.relative(to, directory) !== "") return "refused";
+    const connection = await trace("opencode-worktree-connect", () => server.connect());
+    if (!connection.v2) return "refused";
+    const route = openCodeV2Route(threadId);
+    const signal = AbortSignal.timeout(10_000);
+    const readLocation = () => trace("opencode-worktree-read", async () => {
+      const { data } = await connection.request(route, { directory, signal });
+      return data?.id === threadId && path.isAbsolute(data.location?.directory ?? "") ? data.location.directory : null;
+    });
+    try {
+      const location = await readLocation();
+      if (!server.ownsConnection(connection)) return "waiting";
+      if (!location) return "refused";
+      if (path.relative(location, directory) === "") return admitted ? "confirmed" : "refused";
+      if (path.relative(location, from) !== "") return "refused";
+      if (reservesAdmission(active.get(threadId))
+          || await trace("opencode-worktree-idle", () => v2SessionBusy(connection, threadId, directory, signal))) return "waiting";
+      if (!await authorize()) return "refused";
+      if (!mayRecoverWorktree() || !server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) return "waiting";
+      await trace("opencode-worktree-move", () => connection.request(`${route}/move`, {
+        method: "POST", directory, body: { directory, delivery: "queue" }, signal,
+      }));
+      const moved = await readLocation();
+      if (!server.ownsConnection(connection)) return "waiting";
+      if (moved && path.relative(moved, directory) === "") return "confirmed";
+      return moved && path.relative(moved, from) === "" ? "waiting" : "refused";
+    } catch (error) {
+      if ([400, 403, 404, 405, 501].includes(error.status)) return "refused";
+      throw error;
+    }
   }
 
   async function storeCompactionOutcome(threadId, id, result) {
@@ -765,7 +799,12 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       let textParts;
       route = endpoint(run.threadId);
       if (reservesAdmission(active.get(run.threadId))) throw new Error("OpenCode session already has a managed turn");
-      directory = await server.assertDirectory(run.projectRoot);
+      try {
+        directory = await server.assertDirectory(run.projectRoot);
+      } catch (error) {
+        if (worktreeRecovery && error.code === "ENOENT") error.code = "ERR_OPENCODE_DIRECTORY_MISSING";
+        throw error;
+      }
       system = await resolveSystemInstructions(run);
       do {
         prepared = await measure(run, "opencode-connect", () => readBeforeDispatch(
@@ -1117,12 +1156,27 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       }
       return { id };
     },
-    readTaskActivity: async (target, { admissionTrace } = {}) => {
+    readTaskActivity: async (target, { admissionTrace, mayRecoverWorktree } = {}) => {
       if (!target?.threadId) return { state: "unknown" };
-      const directory = await server.assertDirectory(target.projectRoot);
+      target = worktreeRecovery?.resolveTarget(target) ?? target;
+      let directory;
+      try {
+        directory = await server.assertDirectory(target.projectRoot);
+      } catch (error) {
+        if (!worktreeRecovery || error.code !== "ENOENT") throw error;
+        // Passive activity reads must not move a session. Admission examines
+        // the exact durable queue head and has already checked the Hub run.
+        if (!mayRecoverWorktree) return { state: "unknown", waitReason: "opencode-directory-missing" };
+        if (!mayRecoverWorktree()) return { state: "unknown" };
+        const recovered = await worktreeRecovery.recoverMissing(target,
+          (move, options) => relocateClosedWorktree(move, options, mayRecoverWorktree),
+          admissionTrace ?? ((_stage, operation) => operation()));
+        if (!recovered.directory) return { state: "unknown", waitReason: recovered.waitReason };
+        directory = await server.assertDirectory(recovered.directory);
+      }
       const state = active.get(target.threadId);
-      if (state && path.relative(directory, state.directory) !== "") return { state: "unknown" };
       if (reservesAdmission(state)) {
+        if (path.relative(directory, state.directory) !== "") return { state: "unknown" };
         return { state: "active", ...(state.accepted ? { turnId: state.turnId } : {}) };
       }
       const readNative = () => readBeforeDispatch(async (connection, signal) => {

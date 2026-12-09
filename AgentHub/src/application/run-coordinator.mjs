@@ -178,7 +178,10 @@ export class RunCoordinator {
         run: null,
       };
     }
-    const external = await this.externalActivity(target, { admissionTrace });
+    const external = await this.externalActivity(target, {
+      admissionTrace,
+      mayRecoverWorktree: () => !this.admissionBarrier(target) && !this.activeRun(target),
+    });
     if (this.activeRun(target)) return this.deferredOccupancy(target, admissionTrace);
     return {
       key: identity.key,
@@ -414,7 +417,7 @@ export class RunCoordinator {
       ...(messageOrigin ? { messageOrigin } : {}),
       deferredInput: item,
     };
-    const run = await this.beginRun(item.input, target);
+    const run = await this.beginRun(item.input, this.resolveDeferredLaunchTarget?.(target) ?? target);
     const admittedBarrier = this.admissionBarrier(target);
     if (admittedBarrier) {
       await this.rollbackAdmission(run);

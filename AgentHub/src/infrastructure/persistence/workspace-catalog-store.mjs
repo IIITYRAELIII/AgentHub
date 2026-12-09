@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { McpAdmissionContentionError } from "../../domain/mcp-admission-contention.mjs";
@@ -2133,6 +2134,43 @@ export class WorkspaceCatalogStore {
       SELECT * FROM hub_threads WHERE stream_id = ? AND detached_at_ms IS NULL
       ORDER BY position DESC LIMIT 1
     `).get(id));
+  }
+
+  #openCodeWorktreeMoveKey(threadId) {
+    const identity = normalizedThreadIdentity({ provider: "opencode", threadId });
+    return `opencode.worktree-move:${createHash("sha256").update(identity.threadId).digest("hex")}`;
+  }
+
+  openCodeWorktreeMove(threadId) {
+    return JSON.parse(this.meta(this.#openCodeWorktreeMoveKey(threadId)) ?? "null");
+  }
+
+  checkpointOpenCodeWorktreeMove(move, state) {
+    return this.#transaction(() => {
+      const stream = this.stream(move.streamId);
+      const workspace = this.workspace(move.workspaceId);
+      const current = this.activeThread(move.streamId);
+      const saved = this.openCodeWorktreeMove(move.threadId);
+      const reserved = { ...move, state: "reserved" };
+      if (!["reserved", "confirmed"].includes(state)
+          || !stream || stream.archivedAtMs != null || stream.workspaceId !== move.workspaceId
+          || !workspace || workspace.archivedAtMs != null || workspace.settings?.workingDirectory?.trim() !== move.to
+          || !current || current.provider !== "opencode" || current.threadId !== move.threadId
+          || current.linkedAtMs !== move.linkedAtMs
+          || (saved && !isDeepStrictEqual({ ...saved, state: "reserved" }, reserved))) return false;
+      const streamDirectory = stream.settings?.workingDirectory?.trim();
+      if (streamDirectory && path.relative(streamDirectory, move.from) !== "" && path.relative(streamDirectory, move.to) !== "") return false;
+      if (saved?.state === "confirmed") return state === "confirmed" && current.projectRoot === move.to;
+      if (current.projectRoot !== move.from || (state === "confirmed" && saved?.state !== "reserved")) return false;
+      if (state === "confirmed") {
+        this.#database.prepare(`
+          UPDATE hub_threads SET project_root = ?, updated_at_ms = ?
+          WHERE provider = 'opencode' AND provider_thread_id = ? AND stream_id = ?
+        `).run(move.to, this.#nowMs(), move.threadId, move.streamId);
+      }
+      this.setMeta(this.#openCodeWorktreeMoveKey(move.threadId), JSON.stringify({ ...move, state }));
+      return true;
+    });
   }
 
   threadsForStream(streamId) {

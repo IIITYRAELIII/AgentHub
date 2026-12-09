@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer as createTcpServer } from "node:net";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +16,7 @@ import { CHAT_ID, cleanupE2eTemporaryRoot, E2eChildProcessOwner, FakeTelegramApi
 import { attachmentDescriptor, createAttachmentStorageName, messageInputWithAttachments } from "../../src/domain/attachment-files.mjs";
 import { createManagedTaskRun } from "../../src/domain/task-runs.mjs";
 import { prependStreamHandoff } from "../../src/domain/stream-handoff.mjs";
+import { responseAnnotationSourceMessageKey } from "../../src/domain/response-annotation-source.mjs";
 import { AgentProviderRegistry } from "../../src/providers/agent-provider-registry.mjs";
 import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { OpenCodeServer, OPEN_CODE_MODEL } from "../../src/providers/opencode/opencode-server.mjs";
@@ -919,7 +920,11 @@ for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
   }, openCodeBrowserFixture.bind(null, binary, generation === "V2"));
 }
 
-async function openCodeBrowserFixture(executable, v2, t) {
+test("OpenCode retains queued input and history after ordinary Close and restart", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
+}, (t) => openCodeBrowserFixture(v2Executable, true, t, { closeWorktree: true }));
+
+async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
@@ -946,6 +951,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
   let browser;
   let page;
   let requests = 0;
+  const closePrompts = [];
   let anthropicRequests = 0;
   let summaryRequests = 0;
   const globalRule = "fixture-global-rule";
@@ -1056,6 +1062,13 @@ async function openCodeBrowserFixture(executable, v2, t) {
         return textResponse(res, "compact-summary", "## Objective\n- Retain the fixture context.");
       }
       const id = ++requests;
+      if (closeWorktree) {
+        const current = JSON.stringify(input.input.findLast(item => item.role === "user"));
+        closePrompts.push({ current, context: JSON.stringify(input.input) });
+        const annotation = current.includes("close-fixture-cold-queued")
+          ? ':agent-annotation{index="1" batch="close-fixture-cold-queued"} ' : "";
+        return textResponse(res, id, `${annotation}Close fixture answer ${id}`);
+      }
       if (v2) modelRequestedAt.set(id, Date.now());
       openAIWire.set(id, observeWire(input, [input.instructions,
         ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
@@ -1151,6 +1164,10 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const idleProof = path.join(root, "queue-idle-proof.json");
     const releaseProjection = path.join(root, "release-queue-projection");
     const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
+    const closeQueueGate = path.join(root, "close-queue-gate");
+    const closeMoveProof = path.join(root, "close-move-proof.jsonl");
+    const closePromptProof = path.join(root, "close-prompt-proof.jsonl");
+    const loseCloseMoveReply = path.join(root, "close-lose-move-reply");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
@@ -1159,7 +1176,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
       import { mock } from "node:test";
-      import { appendFile, stat, writeFile } from "node:fs/promises";
+       import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
       import { setTimeout as delay } from "node:timers/promises";
       const module = await import(${JSON.stringify(vendor)});
       const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
@@ -1190,15 +1207,36 @@ async function openCodeBrowserFixture(executable, v2, t) {
             const connection = await super.connect();
             if (!connection.v2 || connection.recordsFixtureSteer) return connection;
             nativeConnection = connection;
-            connection.recordsFixtureSteer = true;
-            const request = connection.request;
-            connection.request = async (endpoint, options) => {
-              const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
+             connection.recordsFixtureSteer = true;
+             const request = connection.request;
+             let lostMoveRoute;
+             connection.request = async (endpoint, options) => {
+               if (${closeWorktree} && endpoint === "/api/session/active") {
+                 const blocked = await readFile(${JSON.stringify(closeQueueGate)}, "utf8").catch(() => "");
+                 if (blocked && blocked.toLowerCase() === options.directory?.toLowerCase()) {
+                   throw new Error("Fixture: hold the exact owned queue before provider dispatch");
+                 }
+               }
+               if (${closeWorktree} && endpoint === lostMoveRoute && !options.method) {
+                 throw Object.assign(new Error("Fixture: hold move readback until Hub restarts"), { code: "ECONNRESET" });
+               }
+               const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
+               if (${closeWorktree} && ordinaryPrompt) {
+                 await appendFile(${JSON.stringify(closePromptProof)}, JSON.stringify({
+                   endpoint, id: options.body.id, directory: options.directory,
+                 }) + "\\n");
+               }
               const queuePrompt = ordinaryPrompt && options.body?.text === ${JSON.stringify(queueCommand)};
               const recordQueuePrompt = (phase, id) => appendFile(${JSON.stringify(queueAdmissionProof)},
                 JSON.stringify({ phase, id, at: Date.now() }) + ${JSON.stringify("\n")});
               if (queuePrompt) await recordQueuePrompt("request", options.body.id);
-              const value = await request(endpoint, options);
+               const value = await request(endpoint, options);
+               if (${closeWorktree} && endpoint.endsWith("/move")) {
+                 const loseReply = await stat(${JSON.stringify(loseCloseMoveReply)}).catch(() => false);
+                 if (loseReply) lostMoveRoute = endpoint.slice(0, -5);
+                 await appendFile(${JSON.stringify(closeMoveProof)}, JSON.stringify({ endpoint, directory: options.directory }) + "\\n");
+                 if (loseReply) throw Object.assign(new Error("Fixture: OpenCode moved the session but the reply was lost"), { code: "ECONNRESET" });
+               }
               if (ordinaryPrompt) directory = options.directory;
               if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
               if (endpoint.endsWith("/prompt") && options.body?.resume === false) {
@@ -1366,6 +1404,161 @@ async function openCodeBrowserFixture(executable, v2, t) {
     assert.equal(provider, "opencode");
     assert.ok(streamId && threadId);
     const ref = { provider, streamId, threadId };
+    if (closeWorktree) {
+      const settledOperation = async ({ taskOperation }) => waitFor(async () => {
+        const { operation } = await control("board-task-read", {
+          operationRequestId: taskOperation.requestId, argumentsHash: taskOperation.argumentsHash,
+        });
+        if (!operation.taskOperation.terminal) return null;
+        assert.equal(operation.taskOperation.status, "succeeded", operation.taskOperation.error);
+        return operation.result;
+      }, taskOperation.requestId);
+      const activeBinding = () => {
+        const db = new DatabaseSync(path.join(dataDir, "journal.sqlite"), { readOnly: true });
+        try {
+          return db.prepare(`SELECT provider_thread_id AS threadId, project_root AS projectRoot FROM hub_threads
+            WHERE stream_id = ? AND provider = 'opencode' AND detached_at_ms IS NULL
+            ORDER BY position DESC LIMIT 1`).get(streamId);
+        } finally { db.close(); }
+      };
+      const restart = async () => {
+        await page.goto("about:blank");
+        await stopHub();
+        startHub();
+        await waitReady();
+      };
+      const moves = async () => (await readFile(closeMoveProof, "utf8").catch(() => ""))
+        .trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      let foreignWorktree;
+      for (const cold of [false, true]) {
+        const label = cold ? "close-fixture-cold" : "close-fixture-warm";
+        const initialRequests = requests;
+        const card = await settledOperation(await control("board-task-create", {
+          workspaceId, text: label, operationId: `${label}-card`,
+        }));
+        await control("board-task-start", {
+          id: card.id, workspaceId, streamId, launchRequestId: `${label}-start`,
+          clientUserMessageId: `${label}-start`, message: `${label}-start`,
+          settings: { provider: "opencode", mode: "default" },
+        });
+        const bound = await waitFor(() => {
+          const current = activeBinding();
+          return current?.projectRoot.includes(card.id) && current;
+        }, "Close fixture worktree bound");
+        const target = { streamId, provider, threadId: bound.threadId };
+        if (!cold) {
+          foreignWorktree = (await control("new-task", {
+            provider, workspaceId, settings: { workingDirectory: bound.projectRoot },
+          })).createdTask;
+          assert.notEqual(foreignWorktree.streamId, streamId);
+        }
+        const history = () => control("task-history", { ...target, projectRoot: activeBinding()?.projectRoot, limit: 10 });
+        const original = await waitFor(async () => (await history()).items.find(item =>
+          item.completed && item.answer === `Close fixture answer ${initialRequests + 1}`), "original Close fixture turn");
+        await writeFile(closeQueueGate, bound.projectRoot);
+        const submit = (clientUserMessageId, extra = {}) => control("send-message", {
+          ...target, clientUserMessageId, text: clientUserMessageId, ...extra,
+        });
+        const cancelId = `${label}-cancelled`;
+        const cancelled = await submit(cancelId);
+        assert.equal(cancelled.queued, true);
+        await waitFor(async () => (await control("snapshot")).deferredInputs.some(item =>
+          item.id === cancelled.id && item.waitReason === "provider-temporarily-unavailable"), "cancellable held input");
+        await control("deferred-input", { id: cancelled.id, action: "cancel", clientUserMessageId: cancelId });
+        const article = original.messages.find(message => message.role === "agent");
+        const address = { provider, threadId: bound.threadId, turnId: original.id, itemId: article.itemId, role: "agent" };
+        assert.ok(address.itemId, "original final has an exact citation address");
+        const hash = `sha256:${createHash("sha256").update(article.text).digest("hex")}`;
+        const source = { version: 2, ...address, messageKey: responseAnnotationSourceMessageKey(address),
+          surfaceKind: "message-body", surfaceIndex: 0, start: 0, end: article.text.length,
+          contentHash: hash, surfaceHash: hash, selectionHash: hash };
+        const annotations = [{ text: article.text, annotation: "Retain the address to this answer", source }];
+        const queuedId = `${label}-queued`;
+        const queued = await submit(queuedId, { responseAnnotations: annotations });
+        assert.equal(queued.queued, true);
+        await waitFor(async () => (await control("snapshot")).deferredInputs.some(item =>
+          item.id === queued.id && item.waitReason === "provider-temporarily-unavailable"), "queued input held before Close");
+        if (!cold) {
+          await openHubPage();
+          await page.locator('[data-view-button="chat"]').click();
+          await page.locator(`[data-stream-tab-id="${streamId}"]:visible`).click();
+          const queueCard = page.locator(`.queue-item[data-queue-id="${queued.id}"]`);
+          await queueCard.getByText("Связь с OpenCode временно недоступна", { exact: false }).first().waitFor();
+          assert.doesNotMatch(await queueCard.innerText(), /Codex/u);
+        }
+        if (cold) await writeFile(loseCloseMoveReply, "");
+        const closed = await settledOperation(await control("board-task-complete", {
+          id: card.id, operationId: `${label}-ordinary-close`,
+        }));
+        assert.ok(closed.completedAt);
+        await assert.rejects(stat(bound.projectRoot), { code: "ENOENT" });
+        if (cold) {
+          await waitFor(async () => (await moves()).length === 2, "move committed natively before the lost reply");
+          assert.equal(requests, initialRequests + 1, "no prompt before the move is confirmed by Hub");
+          await restart();
+        }
+        const delivered = await waitFor(async () => (await history()).items.find(item =>
+          item.completed && item.answer?.includes(`Close fixture answer ${initialRequests + 2}`)),
+        "original queued input after Close", 12_000).catch(async error => {
+          const item = (await control("snapshot")).deferredInputs.find(item => item.id === queued.id);
+          const trace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+          try {
+            const spans = trace.prepare(`SELECT stage, outcome, metadata_json FROM command_trace_spans
+              WHERE command_id = ? AND (stage LIKE 'opencode-%' OR stage LIKE 'deferred-%' OR stage = 'dispatch')
+              ORDER BY sequence`).all(queuedId);
+            t.diagnostic(JSON.stringify({ waitReason: item?.waitReason, lastError: item?.lastError, attempts: item?.attempts, requests,
+              moves: await moves(), stages: spans.map(({ stage, outcome, metadata_json }) => {
+                const { state, errorCode } = JSON.parse(metadata_json);
+                return { stage, outcome, state, errorCode };
+              }) }));
+          } finally { trace.close(); }
+          throw error;
+        });
+        const user = delivered.messages.find(message => message.clientUserMessageId === queuedId);
+        assert.deepEqual(user?.responseAnnotations, annotations);
+        const meaningfulMessages = messages => messages.map(({ responseAnnotationRequest, ...message }) =>
+          responseAnnotationRequest ? { ...message, responseAnnotationRequest } : message);
+        const retained = (await history()).items.find(item => item.id === original.id);
+        assert.deepEqual(meaningfulMessages(retained.messages), meaningfulMessages(original.messages));
+        const exactSource = await control("task-history", { ...target, projectRoot, annotationSource: source });
+        assert.equal(exactSource.annotationSource?.text, article.text);
+        assert.equal(exactSource.annotationSource?.itemId, article.itemId);
+        if (cold) assert.equal(delivered.messages.find(message => message.role === "agent")
+          ?.responseAnnotationReferences?.[0]?.target?.clientUserMessageId, queuedId);
+        assert.equal(activeBinding().threadId, bound.threadId);
+        assert.equal(activeBinding().projectRoot, projectRoot);
+        assert.equal(requests, initialRequests + 2);
+        assert.match(closePrompts.at(-1).current, new RegExp(queuedId, "u"));
+        assert.ok(closePrompts.at(-1).context.includes(original.answer));
+        assert.equal(closePrompts.some(message => message.current.includes(cancelId)), false);
+        assert.equal((await moves()).filter(move => move.endpoint.includes(bound.threadId)).length, 1);
+        const duplicate = await submit(queuedId, { responseAnnotations: annotations });
+        assert.equal(duplicate.id, queued.id);
+        assert.equal(duplicate.threadId, bound.threadId);
+        assert.equal(duplicate.turnId, delivered.id);
+        const posts = (await readFile(closePromptProof, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+          .filter(post => post.endpoint.includes(bound.threadId));
+        assert.equal(posts.length, 2);
+        assert.equal(posts[1].id, delivered.id);
+        assert.equal(posts[1].directory, projectRoot);
+        await assert.rejects(stat(bound.projectRoot), { code: "ENOENT" });
+        t.diagnostic(JSON.stringify({ commandId: queuedId, restartedAfterLostMoveReply: cold,
+          sessionId: bound.threadId, retainedTurnId: original.id, deliveredTurnId: delivered.id,
+          nativeMoves: 1, nativePromptsForQueuedInput: 1 }));
+      }
+      const foreign = (await control("new-task", { provider, workspaceId, settings: { workingDirectory: externalDirectory } })).createdTask;
+      await rmdir(externalDirectory);
+      for (const [index, target] of [foreign, foreignWorktree].entries()) {
+        const blocked = await control("send-message", { ...target,
+          clientUserMessageId: `close-fixture-foreign-${index}`, text: "Foreign path" });
+        const refusal = await waitFor(async () => (await control("snapshot")).deferredInputs.find(item =>
+          item.id === blocked.id && item.state === "paused"), "unproven directory stays paused");
+        assert.match(refusal.lastError, /Рабочая папка OpenCode недоступна.*Продолжить/u);
+      }
+      assert.equal((await moves()).length, 2);
+      assert.equal(requests, 4);
+      return;
+    }
     await control("update-stream-rules", { streamId, content: originalRule });
     const activeTask = async () => {
       const snapshot = await control("snapshot");

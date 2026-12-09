@@ -1,0 +1,104 @@
+import { lstat, realpath } from "node:fs/promises";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { taskRepositoryKey } from "../domain/task-git-reference.mjs";
+
+function sameDirectory(left, right) {
+  return path.isAbsolute(left ?? "") && path.isAbsolute(right ?? "") && path.relative(left, right) === "";
+}
+
+function managedCheckout(root, directory) {
+  if (!path.isAbsolute(directory ?? "")) return null;
+  const [taskId, repositoryKey] = path.relative(root, directory).split(path.sep);
+  if (!/^[a-z0-9][a-z0-9._-]{2,79}$/u.test(taskId) || !/^[a-f0-9]{12}$/u.test(repositoryKey ?? "")) return null;
+  return { taskId, repositoryKey, checkout: path.join(root, taskId, repositoryKey) };
+}
+
+async function fileInfo(directory) {
+  return lstat(directory).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+}
+
+export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, taskBoard }) {
+  const worktrees = path.join(dataDir, "task-worktrees");
+  const inFlight = new Map();
+
+  function resolveTarget(target) {
+    if (target.provider !== "opencode" || !target.streamId || !target.threadId
+        || !managedCheckout(worktrees, target.projectRoot)) return target;
+    const move = workspaceCatalog.openCodeWorktreeMove(target.threadId);
+    if (move?.state !== "confirmed" || move.streamId !== target.streamId
+        || !sameDirectory(target.projectRoot, move.from)) return target;
+    const current = workspaceCatalog.activeThread(move.streamId);
+    const stream = workspaceCatalog.stream(move.streamId);
+    if (current?.provider !== "opencode" || current.threadId !== move.threadId
+        || stream?.workspaceId !== move.workspaceId || stream.archivedAtMs != null
+        || current.linkedAtMs !== move.linkedAtMs || !sameDirectory(current.projectRoot, move.to)) return target;
+    return { ...target, projectRoot: current.projectRoot, sessionCwd: null };
+  }
+
+  async function proveClose(target) {
+    const ownership = managedCheckout(worktrees, target.projectRoot);
+    if (!ownership || !target.streamId) return { waitReason: "opencode-directory-missing" };
+    const { taskId, repositoryKey, checkout } = ownership;
+    if (await fileInfo(checkout)) return { waitReason: "opencode-directory-missing" };
+    const binding = workspaceCatalog.activeThread(target.streamId);
+    const stream = workspaceCatalog.stream(target.streamId);
+    if (!stream || stream.archivedAtMs != null || binding?.provider !== "opencode"
+        || binding.threadId !== target.threadId || !sameDirectory(binding.projectRoot, target.projectRoot)) {
+      return { waitReason: "opencode-directory-missing" };
+    }
+    const close = taskBoard.closedWorktreeEvidence({ taskId, streamId: stream.id, workspaceId: stream.workspaceId });
+    if (close?.pending) return { waitReason: "opencode-worktree-closing" };
+    if (!(close?.removedWorktrees ?? []).some(directory => sameDirectory(directory, checkout))
+        || close.completedAtMs < binding.linkedAtMs) return { waitReason: "opencode-directory-missing" };
+
+    const workspace = workspaceCatalog.workspace(stream.workspaceId);
+    const to = workspace?.settings?.workingDirectory?.trim();
+    const streamDirectory = stream.settings?.workingDirectory?.trim();
+    if (!path.isAbsolute(to ?? "") || workspace.archivedAtMs != null
+        || !(close.repositories ?? []).some(repository => sameDirectory(repository, to) && taskRepositoryKey(repository) === repositoryKey)
+        || (streamDirectory && !sameDirectory(streamDirectory, to) && !sameDirectory(streamDirectory, binding.projectRoot))
+        || !(await fileInfo(to))?.isDirectory() || !sameDirectory(await realpath(to), to)) {
+      return { waitReason: "opencode-worktree-closed" };
+    }
+    return { move: { streamId: stream.id, workspaceId: workspace.id, threadId: binding.threadId,
+      linkedAtMs: binding.linkedAtMs, checkout, from: binding.projectRoot, to, closeOperationId: close.operationId } };
+  }
+
+  async function recover(target, relocate, trace) {
+    const resolved = resolveTarget(target);
+    if (resolved !== target) return { directory: resolved.projectRoot };
+    const proof = await trace("opencode-worktree-proof", () => proveClose(target),
+      result => ({ state: result.waitReason ?? "eligible" }));
+    if (!proof.move) return proof;
+    const { move } = proof;
+    const saved = workspaceCatalog.openCodeWorktreeMove(move.threadId);
+    const admitted = isDeepStrictEqual(saved, { ...move, state: "reserved" });
+    if (saved && !admitted) return { waitReason: "opencode-worktree-closed" };
+    const authorize = async () => {
+      if (await fileInfo(move.checkout) || !sameDirectory(await realpath(move.to), move.to)) return false;
+      return trace("opencode-worktree-reserve", () => workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"));
+    };
+    const state = await relocate(move, { authorize, admitted, trace });
+    if (state !== "confirmed") {
+      return { waitReason: state === "waiting" ? "opencode-worktree-moving" : "opencode-worktree-closed" };
+    }
+    const committed = await trace("opencode-worktree-commit", () =>
+      workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "confirmed"));
+    return committed ? { directory: move.to } : { waitReason: "opencode-worktree-closed" };
+  }
+
+  function recoverMissing(target, relocate, trace) {
+    const key = `${target.streamId}\0${target.threadId}\0${target.projectRoot}`;
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const work = recover(target, relocate, trace).finally(() => inFlight.delete(key));
+    inFlight.set(key, work);
+    return work;
+  }
+
+  return { resolveTarget, recoverMissing };
+}

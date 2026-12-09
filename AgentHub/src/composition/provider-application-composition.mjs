@@ -3,6 +3,7 @@ import { taskRunIsActive } from "../domain/task-runs.mjs";
 import { OpenCodeServer } from "../providers/opencode/opencode-server.mjs";
 import { readOpenCodeHostIntegrations } from "../providers/opencode/opencode-host-integrations.mjs";
 import { createOpenCodeProvider } from "../providers/opencode/opencode-provider.mjs";
+import { createOpenCodeWorktreeRecovery } from "../application/opencode-worktree-recovery.mjs";
 import { resolveOpenCodeSystemInstructions } from "./hub-developer-instructions-composition.mjs";
 import { createStoppedTurnRolloutReader } from "../providers/codex/codex-stopped-turn-rollout.mjs";
 import { providerRunTerminalIdentity } from "../domain/provider-run-terminal.mjs";
@@ -596,8 +597,12 @@ export async function createProviderApplicationComposition({
     hostIntegrations: readOpenCodeHostIntegrations,
   });
   const openCodeTerminalProgress = new WeakMap();
+  const openCodeWorktreeRecovery = openCodeServer && createOpenCodeWorktreeRecovery({
+    dataDir: config.dataDir, workspaceCatalog: workspaceCatalogStore, taskBoard: infrastructure.taskBoard,
+  });
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
+    worktreeRecovery: openCodeWorktreeRecovery,
     compactions: codexObservability.compactions,
     resolveSystemInstructions: ({ threadId, streamId }) => resolveOpenCodeSystemInstructions({
       threadId, streamId, workspaceCatalogStore, preTurnInstructions,
@@ -738,6 +743,7 @@ export async function createProviderApplicationComposition({
 
   return {
     openCodeServer,
+    openCodeWorktreeRecovery,
     openCodeCredentials: openCodeProvider?.credentials,
     currentOpenCodeLimit: openCodeProvider?.currentOpenCodeLimit,
     runtimeTimers,
