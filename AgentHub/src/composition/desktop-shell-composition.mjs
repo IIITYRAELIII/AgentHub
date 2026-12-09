@@ -164,6 +164,15 @@ export function createDesktopShellComposition({
     resolveMessage: (identity) => taskSyncStore.durableMessageCandidate(identity),
   });
 
+  const streamDetails = (streamId) => {
+    const stream = workspaceCatalogStore.stream(streamId);
+    const workspace = stream && workspaceCatalogStore.workspace(stream.workspaceId);
+    if (!workspace || workspace.archivedAtMs != null || stream.archivedAtMs != null) return null;
+    return { workspaceName: workspace.name, streamName: stream.displayName || stream.name,
+      streamOrdinal: stream.ordinal };
+  };
+  const currentThread = (streamId) => workspaceCatalogStore.activeThread(streamId);
+
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
   const visibleThreadsForStream = (streamId) => {
@@ -217,6 +226,8 @@ export function createDesktopShellComposition({
       readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
       refreshCatalog: refreshTaskCatalog,
       threadsForStream: visibleThreadsForStream,
+      currentThread,
+      streamDetails,
       searchTurns: (...args) => workLogUsageStore.searchTurns(...args),
       searchMessages: (...args) => taskSyncStore.searchMessages(...args),
       messageSearchStatus: (...args) => taskSyncStore.messageSearchStatus(...args),
@@ -465,7 +476,8 @@ export function createDesktopShellComposition({
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
       threadsForStream: visibleThreadsForStream,
-      currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
+      currentThread,
+      streamDetails,
       samePath,
       warn: (...args) => console.warn(...args),
       pinTitle: pinTaskTitle,
