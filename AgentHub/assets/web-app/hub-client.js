@@ -6555,13 +6555,17 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
       await commandTrace.measure("ui-control", "provider-model-default-queued", () => previous.saved, clientTraceId);
     }
     const saved = await control("save-provider-model-default", { provider, model, clientTraceId });
+    if (saved?.outcome === "not-applied" && saved.operationId === clientTraceId
+      && saved.provider === provider && saved.model === model) {
+      throw Object.assign(new Error(saved.message || "Сервер отклонил запись модели"), { providerModelDefaultNotApplied: true });
+    }
     if (saved?.provider !== provider || saved.model !== model || !Number.isSafeInteger(saved.revision)) {
       throw new Error("Сервер не подтвердил модель по умолчанию");
     }
     confirmProviderModelDefault(provider, saved);
     unresolvedProviderModelDefaults.delete(provider);
   }, (error) => {
-    if (!error?.agentHubCommandRejected || error.statusCode >= 500) {
+    if (!error?.providerModelDefaultNotApplied) {
       unresolvedProviderModelDefaults.set(provider, { clientTraceId, model, readback: null });
     } else if (pendingProviderModelDefaults.get(provider) === pending) {
       void refresh();

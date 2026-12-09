@@ -726,23 +726,29 @@ export function createDesktopShellComposition({
     desktop: {
       snapshot: desktopReadSystem.desktopSnapshot,
       saveProviderModelDefault: async ({ provider, model, clientTraceId }, context) => {
+        const notApplied = message => ({ provider, model, operationId: clientTraceId, outcome: "not-applied", message });
         const valid = provider === "opencode" && config.openCode
           ? typeof model === "string" && model.length <= 256 && /^[^/\s]+\/[^\s]+$/u.test(model)
           : provider === "claude" ? typeof model === "string" && model === model.trim() && validClaudeModel(model)
           : provider === "codex" && codexModelIds().includes(model);
-        if (!valid) throw new Error("Модель агента больше недоступна");
-        const saved = await runtimeStateStore.saveProviderModelDefault(provider, model, {
-          requestId: clientTraceId,
-          onTiming: ({ queueDepth, queueWaitMs, persistenceMs, contentionWaitMs, attempts, outcome }) => {
-            commandTraceService?.recordBestEffort?.({
-              commandId: clientTraceId, stage: "provider-model-default-save", transport: context?.source ?? "runtime",
-              outcome: outcome === "ok" ? "succeeded" : "failed",
-              monotonicDurationMs: persistenceMs,
-              metadata: { queueDepth, queueWaitMs, contentionWaitMs, attempts },
-            });
-          },
-        });
-        return { provider, ...saved };
+        if (!valid) return notApplied("Модель агента больше недоступна");
+        try {
+          const saved = await runtimeStateStore.saveProviderModelDefault(provider, model, {
+            requestId: clientTraceId,
+            onTiming: ({ queueDepth, queueWaitMs, persistenceMs, contentionWaitMs, attempts, outcome }) => {
+              commandTraceService?.recordBestEffort?.({
+                commandId: clientTraceId, stage: "provider-model-default-save", transport: context?.source ?? "runtime",
+                outcome: outcome === "ok" ? "succeeded" : "failed",
+                monotonicDurationMs: persistenceMs,
+                metadata: { queueDepth, queueWaitMs, contentionWaitMs, attempts },
+              });
+            },
+          });
+          return { provider, ...saved };
+        } catch (error) {
+          if (!error?.providerModelDefaultNotApplied) throw error;
+          return notApplied(error.message);
+        }
       },
       providerModelDefaultOutcome: ({ provider, operationId }) =>
         runtimeStateStore.providerModelDefaultOutcome(operationId, provider),

@@ -425,14 +425,17 @@ export class RuntimeStateStore {
     const requestId = options?.requestId;
     if (!requestId) return this.#writerMutations.run(write, options);
     if (typeof requestId !== "string" || !PROVIDER_MODEL_DEFAULT_COMMAND_ID.test(requestId)) {
-      throw new Error("Некорректный идентификатор записи модели");
+      throw Object.assign(new Error("Некорректный идентификатор записи модели"), { providerModelDefaultNotApplied: true });
     }
     return this.#writerMutations.run(() => {
-      this.#database.exec("BEGIN IMMEDIATE");
+      let receiptAbsent = false;
+      let commitAttempted = false;
       try {
+        this.#database.exec("BEGIN IMMEDIATE");
         const existing = this.#database.prepare(`
           SELECT provider, model, revision FROM runtime_provider_model_default_receipts WHERE command_id = ?
         `).get(requestId);
+        receiptAbsent = !existing;
         if (existing && (existing.provider !== provider || existing.model !== model)) {
           throw new Error("Идентификатор записи модели уже использован для другого запроса");
         }
@@ -449,10 +452,13 @@ export class RuntimeStateStore {
             )
           `).run(PROVIDER_MODEL_DEFAULT_RECEIPT_LIMIT);
         }
+        commitAttempted = true;
         this.#database.exec("COMMIT");
         return saved;
       } catch (error) {
-        if (this.#database.isTransaction) this.#database.exec("ROLLBACK");
+        const canRollback = this.#database.isTransaction;
+        if (canRollback) this.#database.exec("ROLLBACK");
+        if (receiptAbsent && (canRollback || !commitAttempted)) error.providerModelDefaultNotApplied = true;
         throw error;
       }
     }, options);

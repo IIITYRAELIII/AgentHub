@@ -3,6 +3,9 @@ import test from "node:test";
 import { launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const modelOptions = (...values) => values.map(value => ({ value, label: value }));
+const notApplied = ({ provider, model, clientTraceId }, message) => ({
+  ok: true, result: { outcome: "not-applied", provider, model, operationId: clientTraceId, message },
+});
 
 for (const [outcome, saveBeforeResult, expected] of [
   ["confirmed", true, "Codex-B"],
@@ -12,6 +15,7 @@ for (const [outcome, saveBeforeResult, expected] of [
   ["lost reply", true, "Codex-B"],
   ["lost reply and readback", true, "Codex-C"],
   ["late commit", true, "Codex-B"],
+  ["post-commit HTTP 400", true, "Codex-B"],
 ]) {
   test(`new draft saves ${expected} when the default write is ${outcome} (early save: ${saveBeforeResult})`,
     { timeout: 30_000 }, async () => {
@@ -22,7 +26,8 @@ for (const [outcome, saveBeforeResult, expected] of [
       const readbackStarted = Promise.withResolvers();
       const releaseReadback = Promise.withResolvers();
       const lateCommit = outcome === "late commit";
-      const losesReply = outcome.startsWith("lost reply") || lateCommit;
+      const postCommitError = outcome === "post-commit HTTP 400";
+      const needsReadback = outcome.startsWith("lost reply") || lateCommit || postCommitError;
       let originalWriteId;
       try {
         const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -41,14 +46,17 @@ for (const [outcome, saveBeforeResult, expected] of [
             originalWriteId = params.clientTraceId;
             started.resolve();
             await release.promise;
-            if (losesReply) {
+            if (needsReadback) {
               if (!lateCommit) catalog.settings.providerModelDefaults.codex = { model: "Codex-B", revision: 2 };
+              if (postCommitError) {
+                return route.fulfill({ status: 400, json: { ok: false, error: "Outer receipt failed after commit" } });
+              }
               return route.abort("connectionreset");
             }
             if (outcome === "confirmed") {
               return route.fulfill({ json: { ok: true, result: { provider: "codex", model: "Codex-B", revision: 2 } } });
             }
-            return route.fulfill({ status: 409, json: { ok: false, error: "Synthetic default refusal" } });
+            return route.fulfill({ json: notApplied(params, "Synthetic default refusal") });
           }
           if (action === "provider-model-default-outcome") {
             assert.equal(params.provider, "codex");
@@ -100,7 +108,7 @@ for (const [outcome, saveBeforeResult, expected] of [
           assert.equal(await card.getAttribute("aria-busy"), "true");
           assert.deepEqual(writes, []);
           release.resolve();
-          if (losesReply) {
+          if (needsReadback) {
             await readbackStarted.promise;
             if (lateCommit) {
               assert.equal(catalog.settings.providerModelDefaults.codex.model, "Codex-A");
@@ -168,7 +176,7 @@ test("the model star follows the latest intent and rolls back only to a confirme
         return route.fulfill({ json: { ok: true, result: { provider: "codex", model: "Codex-B", revision: 2 } } });
       }
       await secondWrite.promise;
-      return route.fulfill({ status: 409, json: { ok: false, error: "Synthetic persistence refusal" } });
+      return route.fulfill({ json: notApplied(params, "Synthetic persistence refusal") });
     });
     await page.locator('[data-action="stream-create"]:visible').first().click();
     const settings = page.locator("[data-dialog-settings]");
@@ -221,7 +229,7 @@ test("the model star follows the latest intent and rolls back only to a confirme
     await settings.getByRole("button", { name: "Codex", exact: true }).click();
     assert.equal(await model.inputValue(), "Codex-B");
     assert.equal(settingsWrites, 0);
-    assert.deepEqual(errors, ["Failed to load resource: the server responded with a status of 409 (Conflict)"]);
+    assert.deepEqual(errors, []);
   } finally {
     firstWrite.resolve();
     secondWrite.resolve();

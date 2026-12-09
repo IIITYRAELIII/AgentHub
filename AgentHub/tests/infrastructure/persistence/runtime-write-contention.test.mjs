@@ -111,6 +111,27 @@ test("the original provider default receipt waits for its write and survives lat
   }
 });
 
+test("a rolled-back provider default write reports that it had no effect", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  const requestId = "refused-default-write";
+  try {
+    const previous = await store.saveProviderModelDefault("codex", "A");
+    blocker.exec(`
+      CREATE TRIGGER reject_provider_default_receipt BEFORE INSERT ON runtime_provider_model_default_receipts
+      BEGIN SELECT RAISE(FAIL, 'provider default receipt refused'); END
+    `);
+    await assert.rejects(store.saveProviderModelDefault("codex", "B", { requestId }), {
+      message: /provider default receipt refused/u,
+      providerModelDefaultNotApplied: true,
+    });
+    assert.deepEqual(store.providerModelDefaults().codex, previous);
+    assert.equal(await store.providerModelDefaultOutcome(requestId, "codex"), null);
+  } finally {
+    await store.close();
+  }
+});
+
 function restartService(operationStore) {
   let request = null;
   const effects = [];

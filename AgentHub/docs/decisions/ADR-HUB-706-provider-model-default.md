@@ -44,3 +44,6 @@ before automatic creation for that provider. The runtime commits the receipt
 and preference together. The read runs through the same writer queue and
 returns the receipt alongside the current preference. A draft can retry the
 read or use an explicit model if the receipt is absent or unreadable.
+Only a refusal issued by the preference owner before any change, or after a
+confirmed rollback, resolves the operation as not applied. Transport errors
+can follow a committed preference even when their HTTP status is 400.
