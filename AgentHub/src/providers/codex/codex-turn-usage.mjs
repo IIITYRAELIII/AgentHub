@@ -17,7 +17,7 @@ import { addTokenUsage, captureMeasuredTokenUsage, emptyTokenUsage, isGpt62Usage
 import { mergeUsageLimitSamples } from "../../domain/usage-facts.mjs";
 import { displayUserPrompt } from "../../application/task-history.mjs";
 
-const rolloutPathIndexPromises = new Map();
+const rolloutPathIndexes = new Map();
 const rolloutSessionCache = new Map();
 const DEFAULT_ROLLOUT_SESSION_CACHE_LIMIT = 128;
 const DEFAULT_ROLLOUT_SESSION_CACHE_BYTES = 32 * 1024 * 1024;
@@ -1661,6 +1661,7 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
 
 async function buildCodexRolloutPathIndex(codexHome, readdirImpl) {
   const paths = new Map();
+  const ambiguousThreadIds = new Set();
   const visit = async (directory) => {
     let entries;
     try {
@@ -1677,12 +1678,15 @@ async function buildCodexRolloutPathIndex(codexHome, readdirImpl) {
       if (!entry.isFile()) continue;
       const match = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/iu
         .exec(entry.name);
-      if (match) paths.set(match[1].toLowerCase(), candidate);
+      if (!match) continue;
+      const threadId = match[1].toLowerCase();
+      if (paths.has(threadId)) ambiguousThreadIds.add(threadId);
+      paths.set(threadId, candidate);
     }
   };
   await visit(path.join(codexHome, "sessions"));
   await visit(path.join(codexHome, "archived_sessions"));
-  return paths;
+  return { paths, ambiguousThreadIds };
 }
 
 export async function discoverCodexRollouts({
@@ -1734,24 +1738,29 @@ export async function discoverCodexSubagentRollouts(options = {}) {
     .filter((session) => session.parentThreadId);
 }
 
-async function codexRolloutPathIndex(codexHome, readdirImpl) {
+async function codexRolloutPathIndex(codexHome, readdirImpl, { refresh = false } = {}) {
   if (readdirImpl !== readdir) return buildCodexRolloutPathIndex(codexHome, readdirImpl);
   const key = path.resolve(codexHome).toLowerCase();
-  if (!rolloutPathIndexPromises.has(key)) {
-    rolloutPathIndexPromises.set(key, buildCodexRolloutPathIndex(codexHome, readdirImpl));
-  }
-  return rolloutPathIndexPromises.get(key);
+  const cached = rolloutPathIndexes.get(key);
+  if (cached && (!refresh || !cached.settled)) return cached.promise;
+  const entry = { settled: false };
+  entry.promise = buildCodexRolloutPathIndex(codexHome, readdirImpl).finally(() => {
+    entry.settled = true;
+  });
+  rolloutPathIndexes.set(key, entry);
+  return entry.promise;
 }
 
 export async function findCodexRolloutPath(threadId, startedAt, {
   codexHome = process.env.CODEX_HOME || path.join(homedir(), ".codex"),
   readdirImpl = readdir,
+  requireUnique = false,
 } = {}) {
   const normalizedThreadId = String(threadId ?? "").trim();
   const timestamp = Date.parse(String(startedAt ?? ""));
   if (!normalizedThreadId) return "";
   const candidates = [];
-  if (Number.isFinite(timestamp)) {
+  if (!requireUnique && Number.isFinite(timestamp)) {
     for (const offsetDays of [0, -1, 1]) {
       const date = new Date(timestamp + offsetDays * 86_400_000);
       const directory = path.join(
@@ -1776,8 +1785,13 @@ export async function findCodexRolloutPath(threadId, startedAt, {
     }
   }
   if (candidates.length) return candidates.at(-1);
-  const index = await codexRolloutPathIndex(codexHome, readdirImpl);
-  return index.get(normalizedThreadId.toLowerCase()) ?? "";
+  // When proving uniqueness, include changes since a previous directory scan.
+  const { paths, ambiguousThreadIds } = await codexRolloutPathIndex(codexHome, readdirImpl, {
+    refresh: requireUnique,
+  });
+  const key = normalizedThreadId.toLowerCase();
+  if (requireUnique && ambiguousThreadIds.has(key)) return "";
+  return paths.get(key) ?? "";
 }
 
 const exactTurnReads = {

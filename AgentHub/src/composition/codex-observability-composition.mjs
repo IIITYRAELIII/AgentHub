@@ -135,10 +135,13 @@ export function createCodexObservabilityComposition({
       : null;
   }
 
-  async function knownRolloutPath(providerTaskId, startedAt = "") {
+  async function knownRolloutPath(providerTaskId, startedAt = "", { allowColdDiscovery = false } = {}) {
     const key = String(providerTaskId ?? "").trim();
     const known = String(rolloutPathsByProviderTaskId.get(key) ?? "").trim();
     if (known) return known;
+    // Explicit trace reads can address a resumed Thread whose rollout predates this process.
+    // The worker still has to verify this candidate, so do not remember it as a runtime hint.
+    if (allowColdDiscovery) return findCodexRolloutPath(key, "", { requireUnique: true });
     if (!String(startedAt ?? "").trim()) return "";
     const discovered = await findCodexRolloutPath(key, startedAt);
     if (discovered) setBounded(rolloutPathsByProviderTaskId, key, discovered, 5_000);
