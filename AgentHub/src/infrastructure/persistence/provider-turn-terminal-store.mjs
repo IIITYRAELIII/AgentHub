@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
-import { openRuntimeDatabase } from "./runtime-state-store.mjs";
+import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
 const TELEGRAM_STATES = new Set(["not-requested", "intent", "uncertain", "acked", "failed", "superseded", "superseded-uncertain"]);
@@ -376,6 +377,7 @@ export class ProviderTurnTerminalStore {
   #mutations;
   #mutationTimeoutMs;
   #configured = false;
+  #legacyCitationReads = new Map();
 
   constructor({ dataDir, mutationTimeoutMs = 5_000, lookupInterstreamOrigin }) {
     this.lookupInterstreamOrigin = lookupInterstreamOrigin;
@@ -453,6 +455,78 @@ export class ProviderTurnTerminalStore {
       if (changed === 8) await new Promise(resolve => setImmediate(resolve));
     } while (changed === 8);
     await this.#backfillPendingAnswers(signal);
+    await this.#backfillCitationPresence(signal);
+  }
+
+  recoverLegacyCitation(value) {
+    const key = { ...identity(value), revision: value.revision };
+    if (key.provider !== "codex" || !Number.isSafeInteger(key.revision) || key.revision <= 0) return;
+    const id = JSON.stringify([key.provider, key.threadId, key.turnId, key.revision]);
+    const pending = this.#legacyCitationReads.get(id);
+    if (pending) return pending;
+    const operation = this.#readCitationPage({ key }).then(async ({ records }) => {
+      const [record] = records;
+      if (!record) return undefined;
+      // Another reader can have indexed this revision in the meantime. The
+      // caller still validates the current revision and bit before reusing it.
+      await this.#saveCitationPresence(records);
+      return record.projection ?? null;
+    }).finally(() => this.#legacyCitationReads.delete(id));
+    this.#legacyCitationReads.set(id, operation);
+    return operation;
+  }
+
+  async #backfillCitationPresence(signal) {
+    let after = ["", ""];
+    while (after) {
+      const page = await this.#readCitationPage({ after, signal });
+      if (page.records.length) await this.#saveCitationPresence(page.records, signal);
+      after = page.next;
+    }
+  }
+
+  #readCitationPage({ after, key, signal }) {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const worker = new Worker(new URL("./terminal-citation-backfill-worker.mjs", import.meta.url), {
+        workerData: { file: runtimeDatabasePath(this.#dataDir), after, key, timeout: Math.ceil(this.#mutationTimeoutMs) },
+        execArgv: [],
+      });
+      let result, failure;
+      const abort = () => { void worker.terminate(); };
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
+      worker.once("message", value => { result = value; });
+      worker.once("error", error => { failure = error; });
+      worker.once("exit", code => {
+        signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) reject(signal.reason);
+        else if (failure || code !== 0 || !result) reject(failure ?? new Error(`Terminal citation reader exited (${code})`));
+        else resolve(result);
+      });
+    });
+  }
+
+  #saveCitationPresence(records, signal) {
+    return this.#enqueue(() => {
+      signal?.throwIfAborted();
+      const db = this.#database();
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        const insert = db.prepare(`
+          INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited)
+          SELECT provider,thread_id,turn_id,terminal_revision,?
+          FROM provider_turn_terminals INDEXED BY terminal_current_revision
+          WHERE provider=? AND thread_id=? AND turn_id=? AND terminal_revision=?
+          ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited
+          WHERE ready_answer_citation.revision<excluded.revision
+        `);
+        for (const { cited, provider, threadId, turnId, revision } of records) {
+          insert.run(cited, provider, threadId, turnId, revision);
+        }
+        db.exec("COMMIT");
+      } finally { db.close(); }
+    });
   }
 
   async #repairStaleReadyAnswers(signal) {
@@ -789,6 +863,12 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
+        if (key.provider === "codex") {
+          const cited = Number(Boolean(committedAnswerReferences(revisionLastMessage, payload)?.length));
+          database.prepare(`INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited) VALUES (?,?,?,?,?)
+            ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited`)
+            .run(key.provider, key.threadId, key.turnId, terminalRevision, cited);
+        }
         indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox

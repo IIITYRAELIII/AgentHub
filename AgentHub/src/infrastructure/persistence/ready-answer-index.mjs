@@ -10,6 +10,9 @@ export function configureTerminalReadIndexes(database) {
     CREATE INDEX IF NOT EXISTS terminal_pending_read_keys_by_turn
       ON provider_turn_terminal_outbox(provider,thread_id,turn_id,terminal_revision,state)
       WHERE state IN ('pending','projecting');
+    CREATE TRIGGER IF NOT EXISTS ready_answer_citation_deleted AFTER DELETE ON provider_turn_terminals BEGIN
+      DELETE FROM ready_answer_citation WHERE provider=OLD.provider AND thread_id=OLD.thread_id AND turn_id=OLD.turn_id;
+    END;
   `);
   if (database.prepare("SELECT 1 FROM sqlite_schema WHERE name='stale_ready_answer'").get()) return;
   database.exec("SAVEPOINT stale_ready_schema");
@@ -66,6 +69,11 @@ export function configureReadyAnswers(database) {
     CREATE TABLE IF NOT EXISTS ready_answer_revision (
       singleton INTEGER PRIMARY KEY CHECK (singleton=1), revision INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ready_answer_citation (
+      provider TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      revision INTEGER NOT NULL, cited INTEGER NOT NULL,
+      PRIMARY KEY (provider, thread_id, turn_id)
+    ) WITHOUT ROWID;
     INSERT OR IGNORE INTO ready_answer_revision VALUES (1,0);
     CREATE INDEX IF NOT EXISTS ready_answer_order
       ON ready_answer_index(provider, thread_id, completed_ms, turn_id);
@@ -108,6 +116,17 @@ export function configureReadyAnswers(database) {
     database.exec("ROLLBACK TO ready_title_schema; RELEASE ready_title_schema");
     throw error;
   }
+}
+
+export function committedAnswerReferences(message, payload) {
+  const completion = payload?.completion;
+  const history = payload?.history;
+  const text = String(message?.text ?? "").trim();
+  if (!text) return undefined;
+  const sameBodyReferences = (references, body) => Array.isArray(references) && typeof body === "string"
+    && body.trim() === text ? references : undefined;
+  return sameBodyReferences(completion?.responseAnnotationReferences, completion?.finalAnswer)
+    ?? sameBodyReferences(history?.responseAnnotationReferences, history?.responseText);
 }
 
 export function readyAnswerIsInterstream(key, payload, lookupOrigin) {

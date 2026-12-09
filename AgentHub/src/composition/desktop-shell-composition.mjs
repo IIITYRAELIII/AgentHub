@@ -334,7 +334,7 @@ export function createDesktopShellComposition({
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
       ...createDesktopHistoryProjection({
-        taskSyncStore, turnEndDelivery, warn: (...args) => console.warn(...args),
+        taskSyncStore, turnEndDelivery, readStateStore: taskReadStateStore, warn: (...args) => console.warn(...args),
       }),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();

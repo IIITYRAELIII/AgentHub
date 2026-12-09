@@ -236,3 +236,130 @@ test("the first body-only terminal revision keeps the displayed live citations",
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+for (const targetSlot of ["root", "steer"]) test(`a thin terminal page keeps the exact ${targetSlot} citation beside the plain label`, { timeout: 30_000 }, async t => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    const command = "10000000-0000-4000-8000-000000000001";
+    const source = { ...users[0], clientUserMessageId: command };
+    const other = users[1];
+    const target = targetSlot === "root" ? source : other;
+    const neighbor = target === source ? other : source;
+    const [{ annotation: comment, text: selection }] = target.responseAnnotations;
+    const text = `${headline}\n\nЦитата 1\nAnswer.\n\nPlain label:\n\nЦитата 1`;
+    const start = text.indexOf("Цитата 1");
+    const references = [{ index: 1, position: { start, end: start + "Цитата 1".length },
+      target: { clientUserMessageId: target.clientUserMessageId, explicitBatch: true, batchScoped: true } }];
+    const itemId = "msg_exact_final";
+    const initial = snapshot();
+    initial.version = "live-exact-citation";
+    Object.assign(initial.tasks[0], { running: true, run: {
+      turnId, clientUserMessageId: command, operationKind: "user-turn",
+      projectionState: "active", startedAt: new Date().toISOString(), userMessages: [source, other],
+      response: text, responsePhase: "final_answer", responseItemId: itemId,
+      responseFinalItemCompleted: true, responseAnnotationReferences: references,
+    } });
+    const provisional = pageOf("provisional-terminal", [
+      { role: "agent", itemId: `${turnId}:agent:final`, phase: "final", text },
+    ], true);
+    const errors = await openFixture(page, { fixtureSnapshot: initial,
+      fixtureHistory: provisional });
+    const live = page.locator("[data-chat-live] button[data-response-citation-target]");
+    const bodies = '[data-chat-log] [data-role="agent"] > .msg-body';
+    const quote = page.locator(`${bodies} button[data-response-citation-target]`);
+    await live.getByText(comment).waitFor();
+    await page.evaluate(() => {
+      window.__citationHandoffSpans = [];
+      window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__citationHandoffSpans.push(...events));
+    });
+
+    const terminal = structuredClone(initial);
+    terminal.version = "compact-complete";
+    delete terminal.tasks[0].run;
+    Object.assign(terminal.tasks[0], { running: false, lastAnswer: "", lastAnswerTurnId: turnId,
+      lastAnswerRevision: 1, latestFinal: { ...identity, turnId, revision: 1 } });
+    await capture(page);
+    await applyFixtureSnapshot(page, terminal);
+    const firstFrame = await page.evaluate(() => window.__firstFinalPaint);
+    const paint = await page.evaluate(async command => {
+      for (let frame = 0; frame < 24; frame++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        await window.AgentHubCommandTrace.flush();
+        const paint = window.__citationHandoffSpans.find(event => event.commandId === command
+          && event.metadata?.action === "terminal-citation-paint" && event.metadata.source === "snapshot-final"
+          && event.outcome !== "started");
+        if (paint) return paint;
+      }
+      return null;
+    }, command);
+    t.diagnostic(JSON.stringify({ firstFrame, paint: paint && {
+      outcome: paint.outcome, textRendered: paint.metadata.textRendered,
+      cards: paint.metadata.citationCount, fallback: paint.metadata.citationFallbackCount,
+    } }));
+    assert.deepEqual(firstFrame, { version: "provisional-terminal", citations: [comment] });
+    assert.equal(await page.locator(bodies).evaluate(body => body.parentElement.dataset.itemId), `${turnId}:agent:final`);
+    assert.ok(paint, "the exact promoted final must report its first paint");
+    const { outcome, metadata } = paint;
+    assert.deepEqual([outcome, metadata.citationItemId, metadata.terminalRevision,
+      metadata.textRendered, metadata.citationCount, metadata.citationFallbackCount], ["succeeded", itemId, 1, true, 1, 0]);
+
+    const readHistory = async (version, sourceRows, references) => {
+      const final = { role: "agent", itemId, phase: "final_answer", text,
+        ...(references ? { responseAnnotationReferences: references } : {}) };
+      const sentinel = { role: "user", itemId: "read-sentinel", clientUserMessageId: "read-sentinel",
+        turnUserSlot: "root", text: version };
+      const history = pageOf(version, [...sourceRows, final], true);
+      history.items.unshift({ id: "read-marker-turn", completed: true, status: "completed", messages: [sentinel] });
+      Object.assign(history, { end: 2, total: 2, messageTotal: history.messageTotal + 1 });
+      await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
+      await page.evaluate(({ selector, version }) => {
+        window.__historyFrame = new Promise(resolve => {
+          const read = () => {
+            const log = document.querySelector("[data-chat-log]");
+            const body = document.querySelector(selector);
+            if (!body?.getClientRects().length || !log.textContent.includes(version)) return requestAnimationFrame(read);
+            resolve({
+              cards: [...body.querySelectorAll("button[data-response-citation-target] .msg-response-citation-quote")]
+                .map(node => node.textContent),
+              fallback: body.querySelectorAll(".msg-response-citation.is-fallback").length,
+              marker: [...body.querySelectorAll("p")].some(node => node.textContent === "Цитата 1"),
+            });
+          };
+          requestAnimationFrame(read);
+        });
+      }, { selector: bodies, version });
+      await page.locator("[data-stream-task-id='stream-b']").first().click();
+      await page.locator("[data-stream-task-id='stream-a']").first().click();
+      await page.locator("[data-chat-log]").getByText(version, { exact: true }).waitFor({ state: "attached" });
+      return page.evaluate(() => window.__historyFrame);
+    };
+    const { responseAnnotations, ...thinTarget } = target;
+    const assertCard = async (frame) => {
+      assert.deepEqual(frame, { cards: [comment], fallback: 0, marker: true });
+      await quote.click();
+      await page.locator(`[data-item-id="${target.itemId}"] .msg-annotation-content.is-citation-target`)
+        .getByText(selection, { exact: true }).waitFor();
+      assert.equal(await page.locator(`[data-item-id="${neighbor.itemId}"] .is-citation-target`).count(), 0);
+    };
+    if (targetSlot === "root") {
+      const clearedReferences = { cards: [], fallback: 0, marker: true };
+      assert.deepEqual(await readHistory("References cleared without users", [], []), clearedReferences);
+      assert.deepEqual(await readHistory("References omitted without users", []), clearedReferences);
+      await assertCard(await readHistory("References restored without users", [], references));
+    } else {
+      await assertCard(await readHistory("Root arrived without addressed steer", [source], references));
+      await assertCard(await readHistory("Root still without addressed steer", [source]));
+    }
+    const sourceRows = targetSlot === "root" ? [thinTarget, neighbor] : [neighbor, thinTarget];
+    await assertCard(await readHistory("First thin terminal page", sourceRows));
+    await assertCard(await readHistory("Second thin terminal page", sourceRows));
+    const clearedRows = sourceRows.map(row => row === thinTarget ? { ...row, responseAnnotations: [] } : row);
+    const noCard = { cards: [], fallback: 1, marker: true };
+    assert.deepEqual(await readHistory("Source explicitly cleared", clearedRows, references), noCard);
+    assert.deepEqual(await readHistory("Thin page after the clear", sourceRows, references), noCard);
+    await assertCard(await readHistory("Complete terminal page", [source, other], references));
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

@@ -404,6 +404,10 @@ export class TurnEndDeliveryService {
     return projected?.turn;
   }
 
+  recoverLegacyCitation(identity) {
+    return this.terminalCommits?.recoverLegacyCitation(identity);
+  }
+
   async prepareStartupCommandAdmission() {
     if (!this.terminalCommits) return { reconciled: 0 };
     // Legacy entries without a message command can be migrated by the background drain.

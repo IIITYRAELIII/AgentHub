@@ -415,7 +415,7 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
-export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, warn = () => {} }) {
+export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, readStateStore, warn = () => {} }) {
   const recovering = new Map();
   const recoveringPages = new Map();
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
@@ -429,6 +429,20 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
     return operation;
   };
   return {
+    async readCommittedCitation(identity) {
+      const presence = readStateStore.citationPresence(identity);
+      if (presence === undefined) return undefined;
+      if (presence === false) return null;
+      if (presence === null) {
+        const recovered = await turnEndDelivery.recoverLegacyCitation(identity);
+        const current = readStateStore.citationPresence(identity);
+        if (current === undefined) return undefined;
+        if (current === false && recovered === null) return null;
+        if (current === true && recovered) return recovered;
+        throw new Error("Exact terminal citation projection is still unresolved");
+      }
+      return readStateStore.committedAnswer({ ...identity, citedOnly: true }) ?? undefined;
+    },
     async readExactHistoryTurn(identity) {
       const retained = taskSyncStore.historyTurn(identity);
       if (retained) return taskSyncStore.repairRetainedHistoryTurn?.(identity, retained) ?? retained;
@@ -485,6 +499,12 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
       return { ...page, recoveryDeferred: true };
     },
   };
+}
+
+function changedCitationRevision() {
+  return Object.assign(new Error("Terminal citation revision changed; repeat the history read"), {
+    code: "ERR_HISTORY_TERMINAL_REVISION_CHANGED",
+  });
 }
 
 function completedHistoryTurn(turn) {
@@ -702,7 +722,7 @@ export function createDesktopTaskHistoryFactory({
       .finally(() => { catalogRefresh = null; });
   }
 
-  return async function desktopTaskHistory(params, context) {
+  return async function desktopTaskHistory(params, context, staleCitation = null) {
     const traceStarted = params.tracePage || params.visualization ? performance.now() : null;
     const visualizationTraceId = params.visualization && (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
       ? params.clientTraceId : context?.commandId);
@@ -1190,6 +1210,22 @@ export function createDesktopTaskHistoryFactory({
     const matchingTurnVisible = completedTurnId && history.some((item) => (
       String(item?.id ?? "").trim() === completedTurnId
     ));
+    if (staleCitation) {
+      // An outbox can still be publishing the replacement; never return
+      // its superseded body-only row from the one fresh history read.
+      for (const item of history) {
+        const source = historySources.get(item) ?? binding;
+        if (item.id !== staleCitation.turnId || source.provider !== staleCitation.provider
+          || source.threadId !== staleCitation.threadId) continue;
+        const revision = Number(item.terminalRevision ?? item.completedAtRevision);
+        const newer = revision > staleCitation.revision;
+        const synthetic = item.messages?.find(message => message.role === "agent" && message.itemId === `${item.id}:agent:final`);
+        const currentSummary = completedTurnId === item.id && completed.terminalRevision === revision;
+        if (!newer || (synthetic && !Array.isArray(synthetic.responseAnnotationReferences) && !currentSummary)) {
+          throw changedCitationRevision();
+        }
+      }
+    }
     const unrelatedActiveTurnVisible = history.some((item) => (
       item?.active === true && String(item?.id ?? "").trim() !== completedTurnId
     ));
@@ -1213,15 +1249,16 @@ export function createDesktopTaskHistoryFactory({
       const priorTurn = matchingTurns[0];
       const priorRevision = Number(priorTurn?.terminalRevision ?? priorTurn?.completedAtRevision);
       const syntheticItemId = `${completedTurnId}:agent:final`;
-      const committedCitationHint = committedOpening || completed.responseAnnotationReferences?.length > 0;
       const mayNeedTerminalProjection = binding.provider === "codex" && params.before == null
         && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
         && (!priorRevision || priorRevision === completed.terminalRevision)
         && matchingTurns.length <= 1 && matchingTurns.every(item => {
           const source = historySources.get(item);
+          // A completed turn can still contain the provisional last-answer row.
+          // Its exact committed revision owns omitted citation fields.
           return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
-            && (!completedHistoryTurn(item) || committedCitationHint && item.messages?.some(message => message.role === "agent"
-              && message.itemId === syntheticItemId && !Array.isArray(message.responseAnnotationReferences)));
+            && (!completedHistoryTurn(item) || item.messages?.some(message => message.role === "agent"
+              && message.itemId === syntheticItemId));
         });
       const priorAgents = mayNeedTerminalProjection && Array.isArray(priorTurn?.messages)
         ? priorTurn.messages.filter(message => message?.role === "agent"
@@ -1248,8 +1285,24 @@ export function createDesktopTaskHistoryFactory({
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
           && (projectedReferences === null || missingCitationPackets)));
-      const terminal = needsTerminalProjection ? committedOpening ? completed
-        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
+      const citedOnly = priorFinal?.itemId === syntheticItemId && completedHistoryTurn(priorTurn)
+        && projectedReferences === null && !completed.responseAnnotationReferences?.length;
+      let terminal = null;
+      if (needsTerminalProjection) {
+        const identity = { provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId };
+        if (committedOpening) terminal = completed;
+        else if (citedOnly && historyReader.readCommittedCitation) {
+          const exact = { ...identity, revision: completed.terminalRevision };
+          terminal = await measure("history-committed-answer", () => historyReader.readCommittedCitation(exact));
+          const superseded = historyReader.supersededAnswer?.(exact);
+          if (terminal === undefined || superseded) {
+            if (staleCitation || !superseded) throw changedCitationRevision();
+            return desktopTaskHistory(params, context, exact);
+          }
+        } else {
+          terminal = readCommitted({ ...identity, ...(citedOnly ? { citedOnly: true, revision: completed.terminalRevision } : {}) });
+        }
+      }
       const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
         && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
         && terminal.text === completed.text;
