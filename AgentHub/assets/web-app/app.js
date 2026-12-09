@@ -4959,13 +4959,17 @@ function renderStreamTabs() {
       hidden: oldOverflowItem?.hidden ?? true,
     }, content());
     if (oldGroup) {
+      oldGroup.toggleAttribute("data-current", task?.id === selected.id);
       if (button !== oldButton) oldGroup.append(button);
       oldOverflowItem.replaceWith(overflowItem);
       updated = true;
       return oldGroup;
     }
     overflowItems.push(overflowItem);
-    return el("span", { class: "stream-tab-group" }, [
+    return el("span", {
+      class: "stream-tab-group",
+      "data-current": task?.id === selected.id ? "" : null,
+    }, [
       index > 0 ? el("span", { class: "stream-tab-divider", "aria-hidden": "true" }) : null,
       button,
     ]);
