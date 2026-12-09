@@ -162,19 +162,20 @@ export function createDesktopShellComposition({
     resolveMessage: (identity) => taskSyncStore.durableMessageCandidate(identity),
   });
 
-  const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
-
-  const visibleThreadsForStream = (streamId) => {
-    const background = workspaceCatalogStore.backgroundVisibility?.();
-    return workspaceCatalogStore.threadsForStream(streamId)
-      .filter(thread => !background?.thread(thread) || background.stream(streamId));
-  };
   const streamDetails = (streamId) => {
     const stream = workspaceCatalogStore.stream(streamId);
     const workspace = stream && workspaceCatalogStore.workspace(stream.workspaceId);
     if (!workspace || workspace.archivedAtMs != null || stream.archivedAtMs != null) return null;
     return { workspaceName: workspace.name, streamName: stream.displayName || stream.name,
       streamOrdinal: stream.ordinal };
+  };
+
+  const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
+
+  const visibleThreadsForStream = (streamId) => {
+    const background = workspaceCatalogStore.backgroundVisibility?.();
+    return workspaceCatalogStore.threadsForStream(streamId)
+      .filter(thread => !background?.thread(thread) || background.stream(streamId));
   };
   const desktopReadSystem = createDesktopReadSystemWiring({
     config,
