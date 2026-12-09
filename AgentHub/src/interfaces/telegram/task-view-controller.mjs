@@ -601,7 +601,7 @@ export class TaskViewController {
       const started = performance.now();
       let file;
       try {
-        file = await d.findCodexRolloutPath?.(binding.threadId, "");
+        file = await d.findCodexRolloutPath?.(binding.threadId, "", { allowColdDiscovery: true });
         if (!file) throw new Error("Trace source unavailable");
       } catch (error) {
         traceTiming?.("trace-source-locate", "failed", performance.now() - started);
