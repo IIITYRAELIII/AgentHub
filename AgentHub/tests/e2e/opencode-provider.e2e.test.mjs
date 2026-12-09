@@ -923,7 +923,7 @@ test("configured OpenCode warms after Ready and shares the cold catalog with Str
   skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, t => openCodeBrowserFixture(v2Executable, true, t, { catalogOnly: true }));
 
-test("legacy OpenCode catalog stays readable during metadata reconnect and is fenced by key changes", {
+test("legacy OpenCode catalog survives failed metadata reconnects and is fenced by key changes", {
   skip: !v2Executable || process.platform !== "win32", timeout: 40_000,
 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-catalog-reconnect-"));
@@ -938,7 +938,9 @@ test("legacy OpenCode catalog stays readable during metadata reconnect and is fe
   const server = new OpenCodeServer({
     config: { executable: v2Executable }, profileDirectory: root, modelsURL: origin, baseURL: origin + "/v1",
     hostIntegrations: async () => {
-      if (++starts === 2) await startReplacement.promise;
+      starts += 1;
+      if (starts === 2) await startReplacement.promise;
+      if (starts === 2 || starts === 3) throw new Error("OpenCode replacement startup refused");
       return {};
     },
   });
@@ -968,8 +970,15 @@ test("legacy OpenCode catalog stays readable during metadata reconnect and is fe
     assert.deepEqual(await Promise.race([concurrent, nextTurn()]), cached,
       "a second caller receives the catalog with the replacement process still held");
     startReplacement.resolve();
-    await refresh;
+    await assert.rejects(refresh, /replacement startup refused/u);
+    assert.deepEqual(await provider.credentials(preferCached), cached);
     assert.equal(starts, 2);
+    await assert.rejects(provider.credentials({ view: "catalog" }), /replacement startup refused/u);
+    assert.deepEqual(await provider.credentials(preferCached), cached);
+    assert.equal(starts, 3);
+    await server.connect();
+    assert.equal(starts, 4);
+    assert.deepEqual(await provider.credentials(preferCached), cached);
 
     const update = server.vault.update.bind(server.vault);
     t.mock.method(server.vault, "update", async (...args) => {
