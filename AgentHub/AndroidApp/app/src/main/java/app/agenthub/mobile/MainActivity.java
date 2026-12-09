@@ -4,13 +4,11 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
-import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -18,7 +16,6 @@ import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
-import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.view.ActionMode;
@@ -80,20 +77,18 @@ public final class MainActivity extends Activity {
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final long MAX_UPDATE_BYTES = 100L * 1024L * 1024L;
     private static final long UPDATE_CHECK_INTERVAL_MS = 5L * 60L * 1000L;
-    private static final int REQUEST_UNKNOWN_SOURCES = 1201;
     private static final int REQUEST_IMAGE_CHOOSER = 1202;
     private static final int REQUEST_SAVE_RESOURCE = 1203;
     private static final int REQUEST_MICROPHONE = 1204;
     private static final int MAX_RESOURCE_BYTES = 20 * 1024 * 1024;
     private static final int MENU_ANNOTATE_SELECTION = 0x41485542;
-    private static final String APK_TYPE = "application/vnd.android.package-archive";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile String accessToken = "";
     private volatile boolean updateCheckInFlight = false;
     private volatile long lastUpdateCheckAt = 0L;
     private volatile String activeServerUrl = "";
-    private File pendingUpdateFile;
+    private String shownUpdateState = "";
     private WebView webView;
     private PermissionRequest pendingMicrophone;
     private ValueCallback<Uri[]> pendingFileChooser;
@@ -123,6 +118,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        UpdateInstaller.pause(this);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -136,7 +132,7 @@ public final class MainActivity extends Activity {
             pendingFileChooser = null;
         }
         pendingResourceBytes = null;
-        worker.shutdownNow();
+        UpdateInstallWork.cancelReturned(worker.shutdownNow());
         super.onDestroy();
     }
 
@@ -188,14 +184,11 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        if (requestCode != REQUEST_UNKNOWN_SOURCES || pendingUpdateFile == null) return;
-        File update = pendingUpdateFile;
-        pendingUpdateFile = null;
-        if (android.os.Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
-            installVerifiedUpdate(update);
-        } else {
-            Toast.makeText(this, "Установка обновления не разрешена.", Toast.LENGTH_LONG).show();
+        if (requestCode == UpdateInstaller.SOURCE_PERMISSION) {
+            try { UpdateInstaller.sourcePermissionResult(this); }
+            catch (Exception error) { UpdateInstaller.diagnostic("SOURCE_PERMISSION_RESULT_UNAVAILABLE"); }
         }
+        if (requestCode >= 4096) UpdateInstaller.externalResult(this, requestCode, resultCode);
     }
 
     @Override
@@ -566,7 +559,14 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        UpdateInstaller.onActivityResume(this);
         if (!activeServerUrl.isBlank() && !accessToken.isBlank()) checkForUpdate(activeServerUrl, false);
+    }
+
+    @Override
+    protected void onPause() {
+        UpdateInstaller.pause(this);
+        super.onPause();
     }
 
     private boolean sameOrigin(Uri left, Uri right) {
@@ -584,13 +584,20 @@ public final class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         if (updateCheckInFlight || serverUrl.isBlank() || accessToken.isBlank()) return;
         if (!force && now - lastUpdateCheckAt < UPDATE_CHECK_INTERVAL_MS) return;
+        try { if (UpdateInstaller.blocksCheck(this)) return; }
+        catch (Exception error) { UpdateInstaller.diagnostic("RECEIPT_UNREADABLE"); return; }
         updateCheckInFlight = true;
         lastUpdateCheckAt = now;
+        String checkId = java.util.UUID.randomUUID().toString();
         worker.execute(() -> {
             try {
+                UpdateInstaller.checkStage(this, checkId, "MANIFEST");
                 JSONObject manifest = getJson(serverUrl + "/api/mobile/update");
                 int versionCode = manifest.getInt("versionCode");
-                if (versionCode <= BuildConfig.VERSION_CODE) return;
+                if (versionCode <= BuildConfig.VERSION_CODE || !UpdateInstaller.needsVersion(this, versionCode)) {
+                    UpdateInstaller.checkStage(this, checkId, "NO_NEW_TARGET");
+                    return;
+                }
                 String versionName = manifest.getString("versionName").trim();
                 if (!MobileVersion.allowsUpgrade(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, versionName, versionCode)) return;
                 String expectedHash = manifest.getString("sha256").trim().toLowerCase();
@@ -607,11 +614,16 @@ public final class MainActivity extends Activity {
                 URL hub = new URL(serverUrl);
                 URL download = new URL(hub, downloadPath);
                 if (!sameOrigin(hub, download)) throw new SSLException("Источник обновления не доверен.");
+                UpdateInstaller.checkStage(this, checkId, "DOWNLOAD");
                 File apk = downloadVerifiedUpdate(download, versionCode, expectedBytes, expectedHash);
+                UpdateInstaller.prepare(this, apk, versionCode, expectedBytes, expectedHash);
+                UpdateInstaller.checkVerified(this, checkId, versionCode, expectedHash);
                 if (isFinishing() || isDestroyed()) return;
-                runOnUiThread(() -> handleDownloadedUpdate(versionName, apk));
-            } catch (Exception ignored) {
-                // Обновление не должно мешать подключению к уже работающему Hub.
+                runOnUiThread(() -> UpdateInstaller.resume(this));
+            } catch (Exception error) {
+                // Diagnostics are bounded; raw transport errors may contain private URLs or credentials.
+                UpdateInstaller.diagnostic("CHECK_OR_DOWNLOAD_" + UpdateInstaller.reason(error));
+                UpdateInstaller.checkStage(this, checkId, "FAILED_" + UpdateInstaller.reason(error));
             } finally {
                 updateCheckInFlight = false;
             }
@@ -633,7 +645,7 @@ public final class MainActivity extends Activity {
         HttpURLConnection connection = trustedGet(download);
         try {
             int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) throw new IllegalStateException("HTTP " + status);
+            if (status < 200 || status >= 300) throw new IllegalStateException("HTTP_" + status);
             long advertisedBytes = connection.getContentLengthLong();
             if (advertisedBytes != -1 && advertisedBytes != expectedBytes) {
                 throw new IllegalStateException("Размер APK не совпадает с manifest.");
@@ -671,104 +683,89 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void handleDownloadedUpdate(String versionName, File update) {
-        if (Build.VERSION.SDK_INT >= 31 && getPackageManager().canRequestPackageInstalls()) {
-            Toast.makeText(this, "Обновление " + versionName + " загружено", Toast.LENGTH_SHORT).show();
-            installVerifiedUpdate(update);
-            return;
-        }
-        showUpdateReady(versionName, update);
-    }
+    void runUpdateWorker(Runnable operation) { worker.execute(operation); }
 
-    private void showUpdateReady(String versionName, File update) {
-        new AlertDialog.Builder(this)
-            .setTitle("Обновление Agent Hub")
-            .setMessage("Версия " + versionName + " загружена и проверена.")
-            .setNegativeButton("Позже", null)
-            .setPositiveButton("Установить", (dialog, which) -> requestUpdateInstallation(update))
-            .show();
-    }
-
-    private void requestUpdateInstallation(File update) {
-        if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            pendingUpdateFile = update;
+    private synchronized void restoreUpdateArtifact(UpdateInstallState state) {
+        if (updateCheckInFlight || activeServerUrl.isBlank() || accessToken.isBlank()) return;
+        updateCheckInFlight = true;
+        String server = activeServerUrl;
+        worker.execute(() -> {
             try {
-                startActivityForResult(
-                    new Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:" + BuildConfig.APPLICATION_ID)
-                    ),
-                    REQUEST_UNKNOWN_SOURCES
-                );
-            } catch (ActivityNotFoundException error) {
-                pendingUpdateFile = null;
-                Toast.makeText(this, "Откройте разрешение установки приложений вручную.", Toast.LENGTH_LONG).show();
-            }
-            return;
-        }
-        installVerifiedUpdate(update);
+                // Restore only the original bytes. A changed same-version server artifact cannot replace this identity.
+                URL origin = new URL(server);
+                URL download = new URL(origin, "/api/mobile/update.apk");
+                if (!sameOrigin(origin, download)) throw new SSLException("Untrusted update origin");
+                downloadVerifiedUpdate(download, state.version, state.bytes, state.sha256);
+                UpdateInstaller.artifactRestored(this, state);
+                runOnUiThread(() -> { shownUpdateState = ""; UpdateInstaller.resume(this); });
+            } catch (Exception error) {
+                UpdateInstaller.diagnostic("RESTORE_" + UpdateInstaller.reason(error));
+                runOnUiThread(() -> Toast.makeText(this,
+                    "Не удалось загрузить исходный APK. Новая установка не запущена; получи согласованный APK у владельца Hub.", Toast.LENGTH_LONG).show());
+            } finally { updateCheckInFlight = false; }
+        });
     }
 
-    private void installVerifiedUpdate(File update) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            worker.execute(() -> {
-                try {
-                    installWithPackageInstaller(update);
-                } catch (Exception error) {
-                    runOnUiThread(() -> launchPackageInstaller(update));
-                }
+    void showUpdateState(UpdateInstallState state) {
+        String key = state.id + ":" + state.stage + ":" + state.code;
+        if (isFinishing() || isDestroyed() || shownUpdateState.equals(key)) return;
+        shownUpdateState = key;
+        if (state.stage == UpdateInstallState.Stage.SUCCESS) return;
+        if (state.stage == UpdateInstallState.Stage.READY && Build.VERSION.SDK_INT >= 31
+            && getPackageManager().canRequestPackageInstalls()) {
+            UpdateInstaller.request(this, state.id, false);
+            return;
+        }
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setTitle("Обновление Agent Hub")
+            .setNegativeButton("Позже", null)
+            .setNeutralButton("Копировать диагностику", (item, which) -> {
+                android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+                clipboard.setPrimaryClip(ClipData.newPlainText("Agent Hub update", state.diagnostic(Build.VERSION.SDK_INT)));
+                Toast.makeText(this, "Диагностика скопирована: без ключей и содержимого чата.", Toast.LENGTH_SHORT).show();
             });
-            return;
+        switch (state.stage) {
+            case READY:
+                dialog.setMessage("Новая версия загружена. Размер, SHA-256, пакет и подпись проверены. Android может запросить подтверждение.")
+                    .setPositiveButton("Установить", (item, which) -> requestUpdateFromDialog(key, state.id, false));
+                break;
+            case PERMISSION:
+                dialog.setMessage("Разреши установку из Agent Hub в системных настройках. Данные приложения сохраняются.")
+                    .setPositiveButton("Продолжить", (item, which) -> requestUpdateFromDialog(key, state.id, state.external));
+                break;
+            case USER_ACTION:
+                dialog.setMessage("Android ожидает подтверждение в системном установщике. Если приложение было закрыто, открой уведомление обновления.")
+                    .setPositiveButton("Подтвердить", (item, which) -> UpdateInstaller.openConfirmation(this, state.id));
+                break;
+            case FAILED:
+                String failure = state.status > 0 ? "Android отказал в обновлении. " : "Не удалось подготовить обновление. ";
+                if ("ACTIVITY_NOT_VISIBLE".equals(state.code)) {
+                    failure = "Agent Hub был свёрнут до открытия системного установщика. ";
+                }
+                dialog.setMessage(failure
+                    + "Можно открыть проверенный APK в системном установщике. Если отказ повторится, скопируй диагностику. Удалять Agent Hub не нужно.")
+                    .setPositiveButton("Открыть APK", (item, which) -> requestUpdateFromDialog(key, state.id, true));
+                if (state.code.matches("APK_(PATH|SIZE|HASH|PARSE)")) {
+                    dialog.setPositiveButton("Загрузить APK", (item, which) -> restoreUpdateArtifact(state));
+                }
+                break;
+            default:
+                dialog.setMessage("Результат установки пока неизвестен. Повторная установка автоматически не запускается. "
+                    + "Вернись после завершения системной установки. Если она не завершилась — скопируй диагностику; не удаляй приложение.");
+                if (!state.external && state.session >= 0) {
+                    dialog.setPositiveButton("Отменить установку", (item, which) -> new AlertDialog.Builder(this)
+                        .setMessage("Отменить незавершённое обновление? Приложение и данные не удаляются. Перед повтором нужно дождаться результата от Android.")
+                        .setNegativeButton("Оставить", null)
+                        .setPositiveButton("Отменить", (confirm, button) -> UpdateInstaller.cancelOwnedSession(this, state.id)).show());
+                }
         }
-        launchPackageInstaller(update);
+        dialog.show();
     }
 
-    private void installWithPackageInstaller(File update) throws Exception {
-        PackageInstaller installer = getPackageManager().getPackageInstaller();
-        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
-            PackageInstaller.SessionParams.MODE_FULL_INSTALL
-        );
-        params.setAppPackageName(BuildConfig.APPLICATION_ID);
-        params.setSize(update.length());
-        params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
-        int sessionId = installer.createSession(params);
-        try (PackageInstaller.Session session = installer.openSession(sessionId)) {
-            try (
-                FileInputStream input = new FileInputStream(update);
-                OutputStream output = session.openWrite("base.apk", 0, update.length())
-            ) {
-                byte[] buffer = new byte[32 * 1024];
-                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
-                session.fsync(output);
-            }
-            Intent status = new Intent(this, UpdateInstallReceiver.class)
-                .setAction(UpdateInstallReceiver.ACTION_INSTALL_STATUS);
-            PendingIntent pending = PendingIntent.getBroadcast(
-                this,
-                sessionId,
-                status,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE
-            );
-            session.commit(pending.getIntentSender());
-        }
-    }
-
-    private void launchPackageInstaller(File update) {
-        Uri uri;
-        try {
-            uri = VerifiedUpdateFileProvider.uriFor(this, update);
-        } catch (Exception error) {
-            Toast.makeText(this, "Файл обновления недоступен.", Toast.LENGTH_LONG).show();
-            return;
-        }
-        Intent install = new Intent(Intent.ACTION_VIEW)
-            .setDataAndType(uri, APK_TYPE)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivity(install);
-        } catch (ActivityNotFoundException error) {
-            Toast.makeText(this, "Системный установщик APK недоступен.", Toast.LENGTH_LONG).show();
-        }
+    private void requestUpdateFromDialog(String displayedKey, String operationId, boolean external) {
+        // The button dismisses this dialog; the original receipt may need to be shown again unchanged.
+        if (shownUpdateState.equals(displayedKey)) shownUpdateState = "";
+        UpdateInstaller.request(this, operationId, external);
     }
 
     private JSONObject getJson(String endpoint) throws Exception {

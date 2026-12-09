@@ -1051,6 +1051,19 @@
         "src/infrastructure/filesystem/config.mjs",
         "src/interfaces/web/server-configuration.mjs"
       ]
+    },
+    {
+      "id": "UPD-002",
+      "title": "Bound Android in-place update installation",
+      "document": "UPD-002-android-update.md",
+      "paths": [
+        "AndroidApp/**",
+        "docs/decisions/ADR-HUB-236-android-install-operation-and-bootstrap.md",
+        "tests/public/android-install-behavior.test.mjs",
+        "tests/public/android-install-recovery.test.mjs",
+        "tests/public/android-update.test.mjs",
+        "tests/public/android-version-policy.test.mjs"
+      ]
     }
   ]
 }
