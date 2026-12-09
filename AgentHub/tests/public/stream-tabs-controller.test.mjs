@@ -494,6 +494,36 @@ test("OpenCode model menu fits complete labels and orders release date before ti
   } finally { await browser.close(); }
 });
 
+test("the open Stream draft shows a catalog failure after switching to OpenCode", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage();
+    await openStreamTabsDomFixture(page);
+    await page.evaluate(() => {
+      const hub = window.AgentHub;
+      hub.setWorkspaces([{ id: "workspace-draft", name: "Draft Workspace", settings: {} }]);
+      hub.setOptions({
+        provider: [{ value: "codex", label: "Codex" }, { value: "opencode", label: "OpenCode" }],
+        modelOptionsByProvider: { codex: [], opencode: [] }, reasoningOptionsByProvider: {}, mode: [],
+      });
+      hub.setSelection({ provider: "codex" });
+      hub.setTasks([{
+        id: "stream-draft", selected: true, streamId: "stream-draft", streamName: "Draft",
+        workspaceId: "workspace-draft", provider: "codex", draftStream: true, streamSettings: { provider: "codex" },
+      }]);
+      hub.on("opencode:models", () => hub.setOpenCodeCatalogStatus("loading"));
+      hub.openDialogSettings();
+    });
+    const settings = page.locator("[data-dialog-settings][open]");
+    await settings.locator('[data-dialog-options="provider"]').getByRole("button", { name: "OpenCode" }).click();
+    const option = (group) => settings.locator(`[data-dialog-options="${group}"] option:checked`);
+    for (const group of ["model", "reasoning"]) assert.match(await option(group).textContent(), /Загрузка каталога/u);
+    await page.evaluate(() => window.AgentHub.setOpenCodeCatalogStatus("error"));
+    for (const group of ["model", "reasoning"]) assert.match(await option(group).textContent(), /Каталог недоступен/u);
+  } finally { await browser.close(); }
+});
+
 test("existing Stream dialog selects and saves Stream model, not global or captured turn model", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);

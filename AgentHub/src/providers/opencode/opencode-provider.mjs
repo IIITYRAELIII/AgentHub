@@ -315,6 +315,31 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     return { providers: details };
   }
 
+  let catalogRead = null;
+  function readCatalog(commandId, section) {
+    const timed = (stage, work, requestTraceId) => commandId
+      ? measureAccount({ commandId, section, requestTraceId }, stage, work) : work();
+    if (catalogRead) {
+      const pending = catalogRead;
+      return timed("opencode-account-catalog-join", () => pending.promise, pending.commandId);
+    }
+    const pending = { commandId };
+    pending.promise = (async () => {
+      const connection = await timed("opencode-account-connect", () => server.connect());
+      const providers = await timed("opencode-account-catalog",
+        () => server.refreshProviders(connection, canConfigureServer, timed));
+      const current = await timed("opencode-account-recheck", () => server.connect());
+      const catalog = current === connection ? providers : await timed("opencode-account-catalog",
+        () => server.providers(current, { measure: timed }));
+      if (!server.ownsConnection(current)) throw new Error("Подключение OpenCode изменилось. Повторите операцию.");
+      return { connection: current, providers: catalog };
+    })().finally(() => {
+      if (catalogRead === pending) catalogRead = null;
+    });
+    catalogRead = pending;
+    return pending.promise;
+  }
+
   async function readBeforeDispatch(read) {
     const connection = await server.connect();
     const canReconnect = () => !hasAdmissionReservations() && !creating && !hasNativeCompaction();
@@ -1023,7 +1048,10 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun, currentOpenCodeLimit,
-    async credentials({ operation = "list", view, provider, key, amount, resetDay, range, fromDay, throughDay,
+    async warmCatalog(commandId) {
+      if (!server.cachedProviders()) await readCatalog(commandId, "startup-catalog");
+    },
+    async credentials({ operation = "list", view, preferCached, provider, key, amount, resetDay, range, fromDay, throughDay,
       workspaceId, streamId, clientTraceId } = {}, context = {}) {
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(clientTraceId ?? "") ? clientTraceId : context?.commandId;
       const section = operation === "list" && (view === "saved" || view === "catalog") ? view
@@ -1035,6 +1063,12 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
         if (!saved.has(provider)) throw new Error("Выберите сохранённое подключение OpenCode");
         await timed("opencode-account-budget-write", () => server.budgets.set(provider, amount, resetDay));
         return savedAccountDetails(timed, saved);
+      }
+      if (operation === "list") {
+        const cached = view === "catalog" && preferCached === true && server.cachedProviders();
+        if (cached) return { providers: cached, cached: true };
+        const { connection, providers } = await readCatalog(commandId, section);
+        return view === "catalog" ? { providers } : connectedAccountDetails(connection, providers, timed);
       }
       const connection = await timed("opencode-account-connect", () => server.connect());
       if (operation === "usage") {
@@ -1048,15 +1082,6 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           streamId: String(streamId ?? "").slice(0, 300) || null,
         });
         return { usage: server.ownsConnection(connection) ? usage : null };
-      }
-      if (operation === "list") {
-        const providers = await timed("opencode-account-catalog", () => server.refreshProviders(connection, canConfigureServer, timed));
-        const current = await timed("opencode-account-recheck", () => server.connect());
-        const catalog = current === connection ? providers : await timed("opencode-account-catalog",
-          () => server.providers(current, { measure: timed }));
-        if (view !== "catalog") return connectedAccountDetails(current, catalog, timed);
-        if (!server.ownsConnection(current)) throw new Error("Подключение OpenCode изменилось. Повторите операцию.");
-        return { providers: catalog };
       }
       if (operation === "set-budget") {
         const providers = await server.providers(connection);
@@ -1073,6 +1098,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
           })).some(item => item.id === provider && item.available !== false);
       if (!valid) throw new Error("Укажите API-провайдера и ключ");
       if (!canConfigureServer()) throw new Error("Завершите активные ходы OpenCode перед заменой ключей");
+      catalogRead = null;
       await server.changeCredential(connection, provider, operation === "remove" ? null : key.trim());
       if (view === "saved") return savedAccountDetails(timed);
       const replacement = await server.connect();

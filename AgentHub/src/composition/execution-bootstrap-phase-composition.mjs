@@ -384,6 +384,9 @@ export function createExecutionBootstrapPhase({
     sanitizeRollouts: () => provider.codexContextMaintenance.runPeriodic({ reschedule: false }),
     initializeProvider: api.initializeProvider,
     providerIsRunning: () => clients.codexTransport.running,
+    warmOpenCodeCatalog: provider.warmOpenCodeCatalog && (commandId => {
+      if (!selection.hostState.stopping) return provider.warmOpenCodeCatalog(commandId);
+    }),
     backfillProviderMetadata: async ({ signal } = {}) => {
       signal?.throwIfAborted();
       const trace = infrastructure.commandTraceService;

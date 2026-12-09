@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { backup, DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { prepareOpenCodeHubPluginConfig, startOpenCodeHubToolBridge } from "./opencode-hub-tool-bridge.mjs";
 import { stopProcessTree } from "../../infrastructure/process/process-tree.mjs";
 import { protectRuntimeDirectory } from "../../infrastructure/filesystem/runtime-security.mjs";
@@ -231,6 +232,7 @@ export class OpenCodeServer {
   #starting = null;
   #stopping = null;
   #reconnecting = null;
+  #pendingCatalog = null;
   #closing = false;
   #changingCredential = null;
 
@@ -272,6 +274,13 @@ export class OpenCodeServer {
       && this.#connection === connection && !connection.lifetime.aborted;
   }
 
+  cachedProviders() {
+    if (this.#closing || this.#changingCredential) return;
+    const connection = this.#connection;
+    if (connection && this.ownsConnection(connection)) return connection.providerCatalog;
+    return this.#pendingCatalog?.providers;
+  }
+
   async readSavedAccounts() {
     const records = await this.vault.read();
     const accounts = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
@@ -298,13 +307,24 @@ export class OpenCodeServer {
     return this.#connection ?? (this.#starting ??= this.#start().finally(() => { this.#starting = null; }));
   }
 
-  reconnect(previous) {
+  reconnect(previous, { preserveCatalog = false } = {}) {
     if (this.#closing) throw new Error("OpenCode is shutting down");
     if (this.#changingCredential || this.#reconnecting || this.#connection !== previous) return this.connect();
+    // Keep metadata available across failed replacements. The next healthy
+    // connection takes ownership only if its configured accounts still match.
+    if (preserveCatalog && previous.providerCatalog) {
+      this.#pendingCatalog = {
+        providers: previous.providerCatalog, configured: previous.configured,
+        credentialGenerations: previous.credentialGenerations,
+      };
+    }
     this.#reconnecting = this.#stop().then(() => {
       if (this.#closing) throw new Error("OpenCode is shutting down");
       return this.#connect();
-    }).finally(() => { this.#reconnecting = null; });
+    }).finally(() => {
+      if (this.#connection === previous && !previous.lifetime.aborted) this.#pendingCatalog = null;
+      this.#reconnecting = null;
+    });
     return this.#reconnecting;
   }
 
@@ -450,8 +470,14 @@ export class OpenCodeServer {
       // the connection is replaced. Never use or persist a hash of the raw key.
       const credentialGenerations = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
         .map(([id, encrypted]) => [id, credentialGeneration(id, encrypted)]));
+      const configured = new Set(credentials.keys());
+      const pendingCatalog = this.#pendingCatalog;
+      this.#pendingCatalog = null;
       this.#connection = {
-        request, v2, lifetime: lifetime.signal, configured: new Set(credentials.keys()), credentialGenerations, catalogVersion,
+        request, v2, lifetime: lifetime.signal, configured, credentialGenerations, catalogVersion,
+        ...(pendingCatalog && isDeepStrictEqual(pendingCatalog.configured, configured)
+          && isDeepStrictEqual(pendingCatalog.credentialGenerations, credentialGenerations)
+          ? { providerCatalog: pendingCatalog.providers } : {}),
         ...(v2 ? { assertHubPlugin: directory => assertV2HubPlugin(request, directory, lifetime.signal, v2PluginDirectory) } : {}),
       };
       return this.#connection;
@@ -496,7 +522,8 @@ export class OpenCodeServer {
     const version = await measure("opencode-catalog-version", () => this.#catalogVersion())
       .catch(() => connection.catalogVersion);
     if (version !== connection.catalogVersion && this.ownsConnection(connection) && canReconnect()) {
-      connection = await measure("opencode-catalog-reconnect", () => this.reconnect(connection));
+      connection = await measure("opencode-catalog-reconnect",
+        () => this.reconnect(connection, { preserveCatalog: true }));
     }
     return this.providers(connection, { refresh: true, measure });
   }
@@ -564,6 +591,7 @@ export class OpenCodeServer {
     if (key !== null && (typeof key !== "string" || !/^[!-~]{1,1024}$/u.test(key))) {
       throw new Error("Введите API-ключ OpenCode без пробелов");
     }
+    this.#pendingCatalog = null;
     this.#changingCredential = (async () => {
       await this.#stop();
       if (this.#closing) throw new Error("OpenCode is shutting down");
@@ -591,6 +619,7 @@ export class OpenCodeServer {
 
   async close() {
     this.#closing = true;
+    this.#pendingCatalog = null;
     await this.#stop();
     await this.#reconnecting?.catch(() => {});
     await this.spend.close();
