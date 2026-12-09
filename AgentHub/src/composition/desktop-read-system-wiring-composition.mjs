@@ -97,6 +97,8 @@ export function createDesktopReadSystemWiring({
       },
       catalog: {
         entries: services.catalogEntries,
+        currentThread: services.currentThread,
+        streamDetails: services.streamDetails,
         hierarchy: services.workspaceHierarchy,
         stale: services.catalogStale,
         refresh: services.refreshCatalog,
@@ -187,6 +189,7 @@ export function createDesktopReadSystemWiring({
         entries: services.catalogEntries,
         refresh: services.refreshCatalog,
         threadsForStream: services.threadsForStream,
+        streamDetails: services.streamDetails,
       },
       historyReader: {
         read: services.readCachedHistory,

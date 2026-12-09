@@ -733,12 +733,20 @@ export function createDesktopTaskHistoryFactory({
     // The retained catalog contains several Threads per Stream. Its first row
     // is not head authority; the lineage owner returns them in position order.
     const head = selectedStreamThreads.findLast((thread) => thread.detachedAtMs == null);
-    const entry = entries.find((item) => (
+    let entry = entries.find((item) => (
       (selectedStreamId && item.streamId === selectedStreamId
         && (!hasStreamLineage || (head
           && item.provider === head.provider && item.threadId === head.threadId)))
       || (!selectedStreamId && item.provider === provider && item.threadId === selectedThreadId)
     ));
+    if (!entry && head && selectedStreamThreads.some((thread) => (
+      thread.detachedAtMs == null && thread.provider === provider && thread.threadId === selectedThreadId
+    ))) {
+      // Provider discovery enriches the catalog, but the SQLite binding is
+      // already enough to read the current Stream, including its active turn.
+      const details = catalog.streamDetails?.(selectedStreamId);
+      if (details) entry = { ...details, ...head, streamId: selectedStreamId };
+    }
     if (!entry) throw new Error("Поток не найден в локальном каталоге");
 
     const binding = {

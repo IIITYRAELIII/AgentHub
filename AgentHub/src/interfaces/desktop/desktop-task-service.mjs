@@ -88,7 +88,10 @@ export class DesktopTaskService {
     if (reference.streamId && !reference.provider && !reference.threadId) {
       return this.#findCurrentStream(reference.streamId, entries);
     }
-    return entries.find((entry) => entryMatchesReference(entry, reference)) ?? null;
+    const cached = entries.find((entry) => entryMatchesReference(entry, reference));
+    if (cached || !reference.streamId || reference.provider !== "opencode") return cached ?? null;
+    const bound = this.#boundOpenCodeEntry(reference.streamId);
+    return bound && entryMatchesReference(bound, reference) ? bound : null;
   }
 
   #findCurrentStream(streamId, entries = this.catalog()) {
@@ -98,7 +101,7 @@ export class DesktopTaskService {
       String(entry?.streamId ?? "") === String(streamId)
       && String(entry?.provider ?? "") === String(current.provider ?? "")
       && String(entry?.threadId ?? "") === String(current.threadId ?? "")
-    )) ?? null;
+    )) ?? this.#boundOpenCodeEntry(streamId, current);
   }
 
   #findHistoricalThread(params, entries = this.catalog()) {
@@ -129,8 +132,7 @@ export class DesktopTaskService {
     return entry;
   }
 
-  #boundOpenCodeEntry(streamId) {
-    const current = this.currentThread(streamId);
+  #boundOpenCodeEntry(streamId, current = this.currentThread(streamId)) {
     if (current?.provider !== "opencode" || !current.threadId || !current.projectRoot) return null;
     const stream = this.streamDetails(streamId);
     if (!stream) return null;
