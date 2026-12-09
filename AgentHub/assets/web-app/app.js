@@ -29,6 +29,7 @@ const {
   nativeSelectionMenuRequired,
   domRangeFromOffsets,
   domRangeOffsets,
+  domUntrimmedRangeOffsets,
   highlightResponseAnnotationRange,
   normalizedResponseAnnotationSource,
   quotableSelectionScope,
@@ -59,6 +60,7 @@ const expandedUserMessageIds = new Set();
 const responseCitationSources = new WeakMap();
 const retainedAnnotationCards = new WeakMap();
 const responseAnnotationBodyOwners = new WeakMap();
+let chatSelectionRender = null;
 let activeSourceCitationCleanup = null;
 let sourceCitationNavigation = 0;
 let recoveredCitationSource = null;
@@ -5014,6 +5016,7 @@ function renderStreamChatPreview(task) {
     "data-stream-chat-task-id": task.id,
     "data-stream-chat-provider": String(task.provider ?? ""),
     "data-stream-chat-thread-id": String(task.threadId ?? ""),
+    "data-chat-selection-binding": chatBinding(task),
   });
   preview.addEventListener("click", (event) => {
     if (event.target.closest("a, button, input, textarea, select, summary")) return;
@@ -5103,8 +5106,11 @@ function renderStreamChatPreview(task) {
 
 let renderedStreamChatDeckKey = "";
 
-function renderStreamChatDeck() {
-  const { force = false, refreshTaskId = "" } = arguments[0] ?? {};
+function renderStreamChatDeck({ force = false, refreshTaskId = "" } = {}) {
+  return preserveChatSelection(() => renderStreamChatDeckContent({ force, refreshTaskId }));
+}
+
+function renderStreamChatDeckContent({ force, refreshTaskId }) {
   if (!streamChatColumns) return;
   const selected = currentTask();
   const visible = visibleWorkspaceStreamTasks();
@@ -6796,7 +6802,8 @@ function renderStreamChatHeader(task, now = Date.now()) {
 }
 
 function renderChat({ preserveStreamTabs = false } = {}) {
-  return window.AgentHubCommandTrace.measure("ui-render", "chat", () => renderChatContent({ preserveStreamTabs }));
+  return window.AgentHubCommandTrace.measure("ui-render", "chat",
+    () => preserveChatSelection(() => renderChatContent({ preserveStreamTabs })));
 }
 
 function renderChatContent({ preserveStreamTabs = false } = {}) {
@@ -7951,7 +7958,8 @@ function createRenderedMessage(spec) {
 function renderMessages(options = {}, commandId) {
   chatHistoryRenderGeneration++;
   renderedChatHistory = null;
-  window.AgentHubCommandTrace.measure("ui-render", "messages", () => renderMessagesContent(options), commandId);
+  window.AgentHubCommandTrace.measure("ui-render", "messages",
+    () => preserveChatSelection(() => renderMessagesContent(options)), commandId);
   const task = currentTask();
   if (task && !options.tailLimit) {
     const limit = state.messageRenderLimits.get(task.id) ?? INITIAL_MESSAGE_RENDER_LIMIT;
@@ -8959,6 +8967,7 @@ function visibleTurnTraceGroups(groups) {
 }
 
 const traceDetailSources = new WeakMap();
+const traceSelectionSources = new WeakMap();
 
 function traceCitationPresentation(group, identity) {
   const presentation = group.responseAnnotationPresentation;
@@ -8986,6 +8995,18 @@ function traceGroupWithCitationContext(group, identity) {
   return target ? { ...group, responseAnnotationTarget: target } : group;
 }
 
+function traceSelectionSource(group, owner) {
+  const source = responseAnnotationSourceIdentity({ ...owner, itemId: group.sourceItemId, role: "agent" });
+  const groupId = String(group.id ?? "");
+  if (!source || !groupId) return null;
+  // OpenCode's native step and text-part position survive a phase change.
+  const phasePrefix = `${group.phase}:${source.itemId}:`;
+  const part = groupId.startsWith(phasePrefix) ? groupId.slice(phasePrefix.length) : "";
+  const groupKey = source.provider === "opencode" && ["partial_answer", "commentary"].includes(group.phase)
+    && /^(?:0|[1-9]\d*)$/u.test(part) ? ["text-part", part] : ["group", groupId];
+  return { key: JSON.stringify([source.messageKey, "trace", ...groupKey]), text: String(group.reasoning ?? "") };
+}
+
 function traceReasoningNode(group, identity = null) {
   const node = el("div", { class: "turn-trace-reasoning", "data-trace-group-id": group.id });
   const presentation = traceCitationPresentation(group, identity).responseAnnotationPresentation;
@@ -8994,6 +9015,8 @@ function traceReasoningNode(group, identity = null) {
     renderAgentResponseBody(node, message, presentation.text);
   } else renderMarkdown(node, group.reasoning);
   traceDetailSources.set(node, group);
+  const source = traceSelectionSource(group, identity);
+  if (source) traceSelectionSources.set(node, source);
   return node;
 }
 
@@ -9125,6 +9148,7 @@ function savedTurnHistoryNode(history, owner, options) {
   } else {
     configureDeferredDisclosure(details, content, render);
   }
+  preserveSelectedTurnHistory(details, content, history, owner, options.task);
   if (actions) {
     configureActionDisclosure(details, actions, owner, actionOptions.scope, "", undefined, { inline: true });
   }
@@ -9462,7 +9486,7 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
     ...(subagent ? { "data-subagent-response": true } : {}),
   });
 
-  if (!readOnly) bindResponseAnnotationBody(article, message, task?.id);
+  bindResponseAnnotationBody(article, message, task?.id);
   const author = renderedMessageAuthor(message, role);
   const head = el(subagent ? "summary" : "div", { class: "msg-head" }, [
     subagent
@@ -10366,6 +10390,10 @@ function populateLiveCard(node, live, fallbackAuthor = "Агент", task = curr
 }
 
 function renderLive(previousLive = null) {
+  return preserveChatSelection(() => renderLiveContent(previousLive));
+}
+
+function renderLiveContent(previousLive) {
   // Решение о прилипающей прокрутке принимаем до изменения высоты live-блока.
   // Иначе большой очередной фрагмент уже отодвинет низ дальше порога.
   const scrollController = chatScrollControllers.get(chatScroll);
@@ -11796,6 +11824,129 @@ function selectionBoundary(node) {
     message: surface?.closest?.("[data-role]") ?? null,
     surface,
   };
+}
+
+function chatSelectionSource(surface) {
+  const trace = traceSelectionSources.get(surface);
+  if (trace) return trace;
+  if (!surface.matches(".msg-body")) return null;
+  const owner = responseAnnotationBodyOwners.get(surface.closest("[data-role]"));
+  return owner?.identity ? { key: owner.identity.messageKey, text: owner.text } : null;
+}
+
+function chatSelectionColumn(saved) {
+  if (saved.inMainChat) {
+    return activeChatId === saved.taskId && activeChatHistoryBinding === saved.binding ? chatPane : null;
+  }
+  return [...streamChatColumns.querySelectorAll(".stream-chat-preview")]
+    .find(node => node.dataset.streamChatTaskId === saved.taskId
+      && node.dataset.chatSelectionBinding === saved.binding);
+}
+
+function captureChatSelection() {
+  const selection = window.getSelection();
+  if (selection?.rangeCount !== 1 || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  const start = selectionBoundary(range.startContainer).surface;
+  const end = selectionBoundary(range.endContainer).surface;
+  // Chromium sometimes includes an empty edge in the adjacent row. Accept
+  // only a range that the existing surface parser can bound without clipping
+  // text outside that one source.
+  let surface = start ?? end;
+  let offsets = domUntrimmedRangeOffsets(surface, range);
+  if (!offsets && end && end !== surface) {
+    surface = end;
+    offsets = domUntrimmedRangeOffsets(surface, range);
+  }
+  if (!offsets) return null;
+  const column = surface?.closest("[data-chat-pane], .stream-chat-preview");
+  if (!column || column.closest("[hidden]") || !surface.getClientRects().length) return null;
+  const inMainChat = column === chatPane;
+  const taskId = column.dataset.streamChatTaskId;
+  const binding = inMainChat ? activeChatHistoryBinding : column.dataset.chatSelectionBinding;
+  if (!binding || !taskId) return null;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  return {
+    surface, inMainChat, taskId, binding, offsets, anchorNode, anchorOffset, focusNode, focusOffset,
+    backward: focusNode === range.startContainer && focusOffset === range.startOffset,
+    rawText: range.toString(), surfaceText: surface.textContent, source: chatSelectionSource(surface),
+    live: Boolean(surface.closest(".msg-live")),
+  };
+}
+
+function chatSelectionTextAgrees(saved, before, after) {
+  return after === before || (saved.live && after.startsWith(before));
+}
+
+function verifiedChatSelectionRange(surface, saved) {
+  const source = chatSelectionSource(surface);
+  if (source?.key !== saved.source.key || !chatSelectionTextAgrees(saved, saved.source.text, source.text)
+    || !chatSelectionTextAgrees(saved, saved.surfaceText, surface.textContent)) return null;
+  const { start, end } = saved.offsets;
+  const range = domRangeFromOffsets(surface, start, end);
+  return range?.toString() === saved.surfaceText.slice(start, end) ? range : null;
+}
+
+function preserveSelectedTurnHistory(details, content, history, owner, task) {
+  const saved = chatSelectionRender;
+  if (!saved?.source || !saved.surface.matches(".turn-trace-reasoning")
+    || saved.taskId !== task?.id || saved.binding !== chatBinding(task)) return;
+  const matches = history.items.filter(({ group }) => group && traceSelectionSource(group, owner)?.key === saved.source.key);
+  if (matches.length !== 1 || !chatSelectionTextAgrees(saved, saved.source.text, String(matches[0].group.reasoning ?? ""))) return;
+  // A user reading a selected live stage is already viewing this timeline.
+  // Keep just that exact retained disclosure open, with verified visible text.
+  details.open = true;
+  syncDeferredDisclosure(details);
+  const surfaces = [...content.querySelectorAll(".turn-trace-reasoning")]
+    .filter(surface => chatSelectionSource(surface)?.key === saved.source.key);
+  if (surfaces.length !== 1 || !verifiedChatSelectionRange(surfaces[0], saved)) {
+    details.open = false;
+    syncDeferredDisclosure(details);
+  }
+}
+
+function restoreChatSelection(saved) {
+  const selection = window.getSelection();
+  const column = chatSelectionColumn(saved);
+  const oldSource = chatSelectionSource(saved.surface);
+  if (column?.contains(saved.surface) && !saved.surface.closest("[hidden]")
+    && oldSource?.key === saved.source?.key
+    && (!oldSource || chatSelectionTextAgrees(saved, saved.source.text, oldSource.text))
+    && selection.rangeCount === 1 && selection.anchorNode === saved.anchorNode
+    && selection.anchorOffset === saved.anchorOffset && selection.focusNode === saved.focusNode
+    && selection.focusOffset === saved.focusOffset && selection.getRangeAt(0).toString() === saved.rawText
+    && chatSelectionTextAgrees(saved, saved.surfaceText, saved.surface.textContent)) return;
+
+  if (column && saved.source) {
+    const candidates = [...column.querySelectorAll(QUOTABLE_SURFACE_SELECTOR)]
+      .filter(surface => chatSelectionSource(surface)?.key === saved.source.key
+        && !surface.closest("[hidden]") && surface.getClientRects().length > 0);
+    // Identity establishes the candidate. Text only verifies the original
+    // boundary; an append is allowed for the same native live source.
+    const range = candidates.length === 1 && verifiedChatSelectionRange(candidates[0], saved);
+    if (range) {
+      if (saved.backward) selection.setBaseAndExtent(range.endContainer, range.endOffset, range.startContainer, range.startOffset);
+      else selection.setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
+      return;
+    }
+  }
+  selection.removeAllRanges();
+  lastAnnotationSelection = null;
+}
+
+function preserveChatSelection(render) {
+  if (chatSelectionRender) return render();
+  const saved = captureChatSelection();
+  if (!saved) return render();
+  // Capture only the actual Selection for this synchronous projection. A
+  // subsequent click/touch or navigation cannot revive an earlier range.
+  chatSelectionRender = saved;
+  try {
+    return render();
+  } finally {
+    chatSelectionRender = null;
+    restoreChatSelection(saved);
+  }
 }
 
 function intersectedQuotableSelection(range) {
@@ -14616,6 +14767,7 @@ const AgentHub = {
       renderStreamChatHeader(currentTask());
     } else refreshSupplementaryStreamChat(taskId);
   },
+  preserveChatSelection,
   savedChatPosition(id) {
     return savedChatPosition(state.tasks.find(task => task.id === id));
   },

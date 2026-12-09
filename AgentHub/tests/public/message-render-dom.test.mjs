@@ -13,6 +13,7 @@ import { codexTraceEntry, parseCodexRolloutActivity } from "../../src/providers/
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { row, message, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
+import { applyFixtureSnapshot, openFixture, snapshot } from "./composer-production.fixture.mjs";
 
 const WEB_APP_ROOT = new URL("../../assets/web-app/", import.meta.url);
 const TEST_THEME_CATALOG = JSON.stringify([{
@@ -125,6 +126,244 @@ test.before(async () => {
 
 test.after(async () => {
   await browser?.close();
+});
+
+async function textCaret(paragraph, offset) {
+  return paragraph.evaluate((node, offset) => {
+    const range = document.createRange();
+    range.setStart(node.firstChild, offset);
+    range.collapse(true);
+    const rect = range.getBoundingClientRect();
+    return { x: rect.left, y: (rect.top + rect.bottom) / 2 };
+  }, offset);
+}
+
+async function dragTextSelection(page, paragraph, { start = 7, end = 18, backward = false, endParagraph = paragraph } = {}) {
+  await paragraph.scrollIntoViewIfNeeded();
+  const [left, right] = await Promise.all([textCaret(paragraph, start), textCaret(endParagraph, end)]);
+  const [anchor, focus] = backward ? [right, left] : [left, right];
+  await page.mouse.move(anchor.x, anchor.y);
+  await page.mouse.down();
+  await page.mouse.move(focus.x, focus.y, { steps: 6 });
+  await page.mouse.up();
+}
+
+async function browserSelection(page) {
+  return page.evaluate(() => {
+    const selection = getSelection();
+    const boundary = (node, offset) => {
+      const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      const surface = element.closest(".msg-body, .turn-trace-reasoning");
+      return {
+        node: node.nodeName, offset,
+        item: surface?.dataset.traceGroupId || surface?.closest("[data-item-id]")?.dataset.itemId || null,
+      };
+    };
+    return {
+      text: selection.toString(),
+      anchor: selection.anchorNode ? boundary(selection.anchorNode, selection.anchorOffset) : null,
+      focus: selection.focusNode ? boundary(selection.focusNode, selection.focusOffset) : null,
+    };
+  });
+}
+
+test("mouse selection in an OpenCode intermediate answer survives live timeline updates", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  try {
+    await openWebApp(page);
+    const turn = { provider: "opencode", threadId: "thread-1", turnId: "turn-1" };
+    const user = { ...turn, id: "prompt", itemId: "prompt", role: "user", text: "Prompt" };
+    await seedMessages(page, [user], { provider: "opencode", agentLabel: "OpenCode" });
+    const selected = { id: "partial_answer:part-1:0", sourceItemId: "part-1", phase: "partial_answer",
+      reasoning: "Before exact range after.", activities: [] };
+    const live = { ...turn, itemId: "answer", author: "OpenCode", activityGroups: [selected] };
+    const body = page.locator('[data-live-trace] [data-trace-group-id="partial_answer:part-1:0"] p');
+    const applyLive = (value) => page.evaluate(value => window.AgentHub.setLive("task-1", value), value);
+    await applyLive(live);
+    await dragTextSelection(page, body, { backward: true });
+    const expected = {
+      text: "exact range",
+      anchor: { node: "#text", offset: 18, item: selected.id },
+      focus: { node: "#text", offset: 7, item: selected.id },
+    };
+    assert.deepEqual(await browserSelection(page), expected);
+    const later = { id: "partial_answer:part-2:0", sourceItemId: "part-2", phase: "partial_answer",
+      reasoning: "Later intermediate text.", activities: [] };
+    await applyLive({ ...live, activityGroups: [selected, later] });
+    await page.getByText("Later intermediate text.", { exact: true }).waitFor();
+    const afterAppend = await browserSelection(page);
+    t.diagnostic(`Intermediate answer after live update: ${JSON.stringify(afterAppend)}`);
+    assert.deepEqual(afterAppend, expected, "selection after adding a later timeline item");
+    const commentary = { ...selected, id: "commentary:part-1:0", phase: "commentary" };
+    const service = { ...turn, id: "steer", itemId: "steer", role: "user", turnUserSlot: "steer",
+      kind: "interstream", text: "Service follow-up below." };
+    await applyLive({ ...live, activityGroups: [commentary, later] });
+    await page.evaluate(rows => window.AgentHub.setMessagesPreservingScroll("task-1", rows), [user, service]);
+    await page.getByText("Service follow-up below.", { exact: true }).waitFor();
+    assert.deepEqual(await browserSelection(page), {
+      text: expected.text, anchor: { ...expected.anchor, item: commentary.id },
+      focus: { ...expected.focus, item: commentary.id },
+    });
+    await page.evaluate(({ turn, user, service, commentary }) => {
+      const app = window.AgentHub;
+      app.preserveChatSelection(() => {
+        app.setLive("task-1", null);
+        app.setMessagesPreservingScroll("task-1", [user, service, {
+          ...turn, id: "final", itemId: "answer", role: "agent", terminalRevision: 1,
+          text: "Durable final below.", activityGroups: [commentary],
+        }]);
+      });
+    }, { turn, user, service, commentary });
+    const retained = page.locator(`[data-chat-log] [data-trace-group-id="${commentary.id}"] p`);
+    await retained.waitFor();
+    assert.deepEqual(await browserSelection(page), {
+      text: expected.text, anchor: { ...expected.anchor, item: commentary.id },
+      focus: { ...expected.focus, item: commentary.id },
+    }, "completed turn keeps the selected intermediate source visible");
+    await retained.click();
+    assert.equal((await browserSelection(page)).text, "", "an ordinary click clears the selection");
+  } finally {
+    await page.close();
+  }
+});
+
+test("mouse selection in a completed OpenCode answer survives history refresh and new messages", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  try {
+    await openWebApp(page);
+    const turn = { provider: "opencode", threadId: "thread-1", turnId: "old-turn" };
+    const answer = { ...turn, id: "completed", itemId: "native-final", role: "agent",
+      terminalRevision: 1, text: "Before exact range after." };
+    await seedMessages(page, [answer], { provider: "opencode", agentLabel: "OpenCode" });
+    const body = page.locator('[data-message-id="completed"] .msg-body p');
+    await dragTextSelection(page, body);
+    const expected = {
+      text: "exact range",
+      anchor: { node: "#text", offset: 7, item: "native-final" },
+      focus: { node: "#text", offset: 18, item: "native-final" },
+    };
+    assert.deepEqual(await browserSelection(page), expected);
+    const originalRange = await page.evaluateHandle(() => getSelection().getRangeAt(0));
+    const next = { ...turn, id: "next", turnId: "next-turn", itemId: "next", role: "user", text: "Next prompt" };
+    const refresh = (messages) => page.evaluate(
+      messages => window.AgentHub.setMessagesPreservingScroll("task-1", messages), messages,
+    );
+    await refresh([answer, next]);
+    await page.getByText("Next prompt", { exact: true }).waitFor();
+    assert.deepEqual(await browserSelection(page), expected, "plain append keeps both endpoints");
+    assert.equal(await originalRange.evaluate(range => getSelection().getRangeAt(0) === range), true);
+    await originalRange.dispose();
+    await refresh([{ ...answer, activityGroups: [{ id: "tool-result", reasoning: "Retained details" }] }, next]);
+    const afterRefresh = await browserSelection(page);
+    t.diagnostic(`Completed answer after history replacement: ${JSON.stringify(afterRefresh)}`);
+    assert.deepEqual(afterRefresh, expected, "history hydration replaces the card around the same body");
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
+    await page.keyboard.press("Control+C");
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected.text);
+    const point = await textCaret(body, 11);
+    await page.mouse.click(point.x, point.y, { button: "right" });
+    await page.locator('[data-annotation-context-menu] [data-action="annotate-selection"]').click();
+    await page.getByText(expected.text, { exact: true }).waitFor();
+    await dragTextSelection(page, body);
+    await refresh([{ ...answer, text: "Other! exact range after." }, next]);
+    assert.equal((await browserSelection(page)).text, "", "a rewritten original body does not inherit the range");
+    await dragTextSelection(page, body);
+    await refresh([{ ...answer, itemId: "foreign", text: "Other! exact range after." }, next]);
+    assert.equal((await browserSelection(page)).text, "", "the same text in another native item does not inherit the range");
+  } finally {
+    await page.close();
+  }
+});
+
+test("mouse selection in the last line does not grow into newly inserted history rows", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+  try {
+    await openWebApp(page);
+    const turn = { provider: "opencode", threadId: "thread-1", turnId: "old-turn" };
+    const answer = { ...turn, id: "completed", itemId: "native-final", role: "agent",
+      traceOnly: true, terminalRevision: 1, text: "Before exact range" };
+    const tail = { ...turn, id: "tail", itemId: "tail-marker", turnId: "marker", role: "system",
+      kind: "maintenance", text: "Tail marker" };
+    await seedMessages(page, [answer, tail], { provider: "opencode", agentLabel: "OpenCode" });
+    const paragraph = (id) => page.locator(`[data-message-id="${id}"] .msg-body p`);
+    await dragTextSelection(page, paragraph("completed"), { end: 0, endParagraph: paragraph("tail") });
+    assert.deepEqual(await browserSelection(page), {
+      text: "exact range\n\n",
+      anchor: { node: "#text", offset: 7, item: "native-final" },
+      focus: { node: "P", offset: 0, item: "tail-marker" },
+    });
+    assert.equal(await page.evaluate(() => getSelection().getRangeAt(0).toString()), "exact range");
+    const next = { ...turn, id: "next", turnId: "next-turn", itemId: "next", role: "user", text: "Next prompt" };
+    const later = { ...next, id: "later", itemId: "later", role: "agent", text: "Later response" };
+    await page.evaluate(messages => window.AgentHub.setMessagesPreservingScroll("task-1", messages),
+      [answer, next, later, tail]);
+    await page.getByText("Later response", { exact: true }).waitFor();
+    const afterInsert = await browserSelection(page);
+    t.diagnostic(`Last line after inserted rows: ${JSON.stringify(afterInsert)}`);
+    assert.deepEqual(afterInsert, {
+      text: "exact range",
+      anchor: { node: "#text", offset: 7, item: "native-final" },
+      focus: { node: "#text", offset: 18, item: "native-final" },
+    });
+  } finally {
+    await page.close();
+  }
+});
+
+test("mouse selection in a live OpenCode final survives the durable history response on a narrow viewport", {
+  timeout: 15_000,
+}, async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(4_000);
+  try {
+    const value = snapshot();
+    const binding = { provider: "opencode", threadId: "thread-a", streamId: "stream-a" };
+    const text = "Before exact range after.";
+    const turnId = "open-code-finished";
+    const user = { role: "user", itemId: "prompt", clientUserMessageId: "client-prompt", text: "Prompt" };
+    const final = { role: "agent", itemId: "answer", phase: "final", text };
+    Object.assign(value.tasks[0], binding, { running: true, run: {
+      turnId, operationKind: "user-turn", projectionState: "active", responsePhase: "final_answer",
+      responseItemId: final.itemId, response: text, clientUserMessageId: user.clientUserMessageId,
+      userMessages: [user],
+    } });
+    Object.assign(value.selected, binding);
+    const activeHistory = { ...binding, version: "active", start: 0, end: 1, total: 1, messageTotal: 1,
+      items: [{ id: turnId, active: true, completed: false, messages: [user] }] };
+    const errors = await openFixture(page, { fixtureSnapshot: value, fixtureHistory: activeHistory });
+    await page.locator('[data-mobile-button="chat"]').click();
+    const live = page.locator("[data-chat-live] [data-live-body] p");
+    await live.waitFor();
+    await dragTextSelection(page, live);
+    const before = await browserSelection(page);
+    assert.equal(before.text, "exact range");
+    assert.equal(before.anchor.offset, 7);
+    assert.equal(before.focus.offset, 18);
+
+    const history = { ...activeHistory, version: "durable", messageTotal: 2,
+      items: [{ id: turnId, completed: true, terminalRevision: 1, messages: [user, final] }] };
+    await page.evaluate(history => {
+      window.__agentHubFixture.history = history;
+      location.hash = "#/chat/opencode/thread-a";
+    }, history);
+    await page.locator('[data-chat-log] [data-item-id="answer"] .msg-body p').waitFor();
+    assert.equal(await page.locator("[data-chat-live]").isVisible(), false);
+    assert.deepEqual(await browserSelection(page), {
+      text: before.text, anchor: { ...before.anchor, item: final.itemId }, focus: { ...before.focus, item: final.itemId },
+    });
+    const next = structuredClone(value);
+    next.version = "settled";
+    next.tasks[0].running = false;
+    delete next.tasks[0].run;
+    await applyFixtureSnapshot(page, next);
+    assert.equal((await browserSelection(page)).text, before.text);
+    await page.reload();
+    assert.equal((await browserSelection(page)).text, "");
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.close();
+  }
 });
 
 test("rollout citation controls survive SQLite, Desktop history and cold mobile reopen", { timeout: 30_000 }, async () => {

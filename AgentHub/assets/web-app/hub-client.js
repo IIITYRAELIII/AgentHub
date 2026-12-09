@@ -1962,13 +1962,15 @@ function flushBatchedMessageRenders() {
 }
 
 function runBatchedMessageRenders(operation) {
-  messageRenderBatchDepth += 1;
-  try {
-    return operation();
-  } finally {
-    messageRenderBatchDepth -= 1;
-    flushBatchedMessageRenders();
-  }
+  return agentHub.preserveChatSelection(() => {
+    messageRenderBatchDepth += 1;
+    try {
+      return operation();
+    } finally {
+      messageRenderBatchDepth -= 1;
+      flushBatchedMessageRenders();
+    }
+  });
 }
 
 function clearNonUserLiveProjection(taskIdValue) {
@@ -4223,7 +4225,12 @@ function firstCurrentLatestHistory(result, id) {
   });
 }
 
-function applyOpened(result, {
+function applyOpened(result, options) {
+  // The live card is retired before its durable replacement is painted.
+  return agentHub.preserveChatSelection(() => applyOpenedContent(result, options));
+}
+
+function applyOpenedContent(result, {
   preserveScroll = false,
   skipSnapshot = false,
   selectTask = true,

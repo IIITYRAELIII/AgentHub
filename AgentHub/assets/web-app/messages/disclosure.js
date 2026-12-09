@@ -212,11 +212,18 @@
     }
   }
 
-  function domRangeOffsets(surface, selectedRange) {
+  function domUntrimmedRangeOffsets(surface, selectedRange) {
     const range = domRangeWithinSurface(surface, selectedRange);
     const start = domTextOffset(surface, range?.startContainer, range?.startOffset);
     const end = domTextOffset(surface, range?.endContainer, range?.endOffset);
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) return null;
+    return { start, end };
+  }
+
+  function domRangeOffsets(surface, selectedRange) {
+    const offsets = domUntrimmedRangeOffsets(surface, selectedRange);
+    if (!offsets) return null;
+    const { start, end } = offsets;
     const text = String(surface?.textContent ?? "");
     const selected = text.slice(start, end);
     const leading = selected.match(/^\s*/u)?.[0].length ?? 0;
@@ -453,6 +460,7 @@
     nativeSelectionMenuRequired,
     domRangeFromOffsets,
     domRangeOffsets,
+    domUntrimmedRangeOffsets,
     highlightResponseAnnotationRange,
     normalizedResponseAnnotationSource,
     quotableSelectionScope,

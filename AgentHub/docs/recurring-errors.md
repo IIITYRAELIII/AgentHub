@@ -147,6 +147,12 @@ and unscoped accounting views.
 Keep initial defaults, explicit client choices and incoming snapshots distinct.
 Test collapse, selection and scroll through a late snapshot, new messages,
 reload and Task changes on desktop and mobile.
+A live timeline replacement and a keyed retained-card replacement can collapse
+the native Range. Insertion before its empty endpoint in the next row can
+instead extend the Range through the new cards without changing either DOM
+endpoint. Reproduce with real mouse selection; compare both boundaries, direction
+and selected text after insertion and replacement. Equal text in another item
+must not inherit the selection.
 
 ### R35. A model is only partly wired into usage accounting
 Carry canonical model identity through one pricing owner and its consumers.
