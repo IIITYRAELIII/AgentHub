@@ -95,7 +95,10 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
         workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"));
       return reserved && await verifyDestination();
     };
-    const state = await relocate(move, { authorize, admitted, trace });
+    const state = await relocate(move, {
+      authorize, admitted, trace,
+      ownsReservation: () => workspaceCatalog.ownsOpenCodeWorktreeMoveReservation(move),
+    });
     if (state !== "confirmed") {
       return { waitReason: state === "waiting" ? "opencode-worktree-moving" : "opencode-worktree-closed" };
     }

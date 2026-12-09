@@ -457,7 +457,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     return Boolean((activity && activity !== "idle") || !Array.isArray(inbox.data) || inbox.data.length);
   }
 
-  async function relocateClosedWorktree({ threadId, from, to }, { authorize, admitted, trace }, mayRecoverWorktree) {
+  async function relocateClosedWorktree({ threadId, from, to }, { authorize, admitted, trace, ownsReservation }, mayRecoverWorktree) {
     const directory = await server.assertDirectory(to);
     if (path.relative(to, directory) !== "") return "refused";
     const connection = await trace("opencode-worktree-connect", () => server.connect());
@@ -486,10 +486,17 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       // reservation, recovery can observe the original effect but cannot send it.
       if (admitted || busy || !mayRecoverWorktree() || reservesAdmission(active.get(threadId))) return "waiting";
       if (!await authorize()) return "refused";
-      if (!mayRecoverWorktree() || !server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) return "waiting";
-      await trace("opencode-worktree-move", () => connection.request(`${route}/move`, {
-        method: "POST", directory, body: { directory, delivery: "queue" }, signal,
-      }));
+      const dispatch = await trace("opencode-worktree-move", async () => {
+        if (!mayRecoverWorktree() || !server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) return "waiting";
+        // The last Git read can yield to a catalog mutation. Check the exact
+        // binding again in the same synchronous step that invokes native POST.
+        if (!ownsReservation()) return "refused";
+        await connection.request(`${route}/move`, {
+          method: "POST", directory, body: { directory, delivery: "queue" }, signal,
+        });
+        return "sent";
+      }, state => ({ state }));
+      if (dispatch !== "sent") return dispatch;
       const moved = await readLocation();
       if (!server.ownsConnection(connection)) return "waiting";
       if (moved && path.relative(moved, directory) === "") return "confirmed";

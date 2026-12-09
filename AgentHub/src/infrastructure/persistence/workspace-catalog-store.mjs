@@ -2145,21 +2145,33 @@ export class WorkspaceCatalogStore {
     return JSON.parse(this.meta(this.#openCodeWorktreeMoveKey(threadId)) ?? "null");
   }
 
+  #openCodeWorktreeMoveBinding(move) {
+    const stream = this.stream(move.streamId);
+    const workspace = this.workspace(move.workspaceId);
+    const current = this.activeThread(move.streamId);
+    if (!stream || stream.archivedAtMs != null || stream.workspaceId !== move.workspaceId
+        || !workspace || workspace.archivedAtMs != null || workspace.settings?.workingDirectory?.trim() !== move.to
+        || !current || current.provider !== "opencode" || current.threadId !== move.threadId
+        || current.linkedAtMs !== move.linkedAtMs) return null;
+    const streamDirectory = stream.settings?.workingDirectory?.trim();
+    if (streamDirectory && path.relative(streamDirectory, move.from) !== ""
+        && path.relative(streamDirectory, move.to) !== "") return null;
+    return current;
+  }
+
+  ownsOpenCodeWorktreeMoveReservation(move) {
+    const saved = this.openCodeWorktreeMove(move.threadId);
+    return isDeepStrictEqual(saved, { ...move, state: "reserved" })
+      && this.#openCodeWorktreeMoveBinding(move)?.projectRoot === move.from;
+  }
+
   checkpointOpenCodeWorktreeMove(move, state) {
     return this.#transaction(() => {
-      const stream = this.stream(move.streamId);
-      const workspace = this.workspace(move.workspaceId);
-      const current = this.activeThread(move.streamId);
+      const current = this.#openCodeWorktreeMoveBinding(move);
       const saved = this.openCodeWorktreeMove(move.threadId);
       const reserved = { ...move, state: "reserved" };
-      if (!["reserved", "confirmed"].includes(state)
-          || !stream || stream.archivedAtMs != null || stream.workspaceId !== move.workspaceId
-          || !workspace || workspace.archivedAtMs != null || workspace.settings?.workingDirectory?.trim() !== move.to
-          || !current || current.provider !== "opencode" || current.threadId !== move.threadId
-          || current.linkedAtMs !== move.linkedAtMs
+      if (!["reserved", "confirmed"].includes(state) || !current
           || (saved && !isDeepStrictEqual({ ...saved, state: "reserved" }, reserved))) return false;
-      const streamDirectory = stream.settings?.workingDirectory?.trim();
-      if (streamDirectory && path.relative(streamDirectory, move.from) !== "" && path.relative(streamDirectory, move.to) !== "") return false;
       if (saved?.state === "confirmed") return state === "confirmed" && current.projectRoot === move.to;
       if (current.projectRoot !== move.from || (state === "confirmed" && saved?.state !== "reserved")) return false;
       // "reserved" is a one-shot native authorization, including after restart.
