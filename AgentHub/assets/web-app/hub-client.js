@@ -2631,7 +2631,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : ["move-stream", "rename-stream", "rename-workspace"].includes(action) ? action
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
-    : action === "save-provider-model-default" ? action
+    : ["save-provider-model-default", "provider-model-default-outcome"].includes(action) ? action
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
@@ -6521,15 +6521,20 @@ function projectedProviderModelDefaults() {
 function reconcileProviderModelDefault(provider) {
   const unresolved = unresolvedProviderModelDefaults.get(provider);
   if (!unresolved) return null;
-  unresolved.readback ??= control("snapshot", { clientTraceId: unresolved.clientTraceId }, {
+  unresolved.readback ??= control("provider-model-default-outcome", {
+    provider, operationId: unresolved.clientTraceId, clientTraceId: unresolved.clientTraceId,
+  }, {
     signal: AbortSignal.timeout(DEFAULT_CONTROL_TIMEOUT_MS),
-  }).then(snapshot => {
-    const defaults = snapshot?.settings?.providerModelDefaults;
-    if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) {
-      throw new Error("Сервер не подтвердил текущую модель агента");
+  }).then(outcome => {
+    const receipt = outcome?.receipt;
+    const current = outcome?.current;
+    if (receipt?.provider !== provider || receipt.model !== unresolved.model
+      || !Number.isSafeInteger(receipt.revision) || !Number.isSafeInteger(current?.revision)
+      || current.revision < receipt.revision || typeof current.model !== "string") {
+      throw new Error("Сервер ещё не подтвердил запись модели агента");
     }
     if (unresolvedProviderModelDefaults.get(provider) !== unresolved) return;
-    confirmProviderModelDefault(provider, defaults[provider]);
+    confirmProviderModelDefault(provider, current);
     unresolvedProviderModelDefaults.delete(provider);
     agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
   }).finally(() => { unresolved.readback = null; });
@@ -6557,7 +6562,7 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
     unresolvedProviderModelDefaults.delete(provider);
   }, (error) => {
     if (!error?.agentHubCommandRejected || error.statusCode >= 500) {
-      unresolvedProviderModelDefaults.set(provider, { clientTraceId, readback: null });
+      unresolvedProviderModelDefaults.set(provider, { clientTraceId, model, readback: null });
     } else if (pendingProviderModelDefaults.get(provider) === pending) {
       void refresh();
     }
@@ -6565,8 +6570,8 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
     if (pendingProviderModelDefaults.get(provider) === pending) {
       pendingProviderModelDefaults.delete(provider);
       agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
-      // Reconcile from a read started after the ambiguous response. Automatic
-      // creation joins it, and can retry the read if the connection is still down.
+      // Automatic creation joins the original receipt read. A snapshot can
+      // pass a write waiting for SQLite and does not settle that command.
       void reconcileProviderModelDefault(provider)?.catch(() => {});
     }
   });

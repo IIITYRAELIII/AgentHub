@@ -80,6 +80,37 @@ test("provider defaults are published after commit and coexist with legacy runti
   }
 });
 
+test("the original provider default receipt waits for its write and survives later changes", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  const requestId = "pending-default-write";
+  const receipt = { provider: "codex", model: "B", revision: 2 };
+  try {
+    await store.saveProviderModelDefault("codex", "A");
+    const [saved, outcome] = await whileBusy(blocker, () => Promise.all([
+      store.saveProviderModelDefault("codex", "B", { requestId }),
+      store.providerModelDefaultOutcome(requestId, "codex"),
+    ]), () => assert.deepEqual(store.providerModelDefaults().codex, { model: "A", revision: 1 }));
+    assert.deepEqual(saved, { model: "B", revision: 2 });
+    assert.deepEqual(outcome, { receipt, current: saved });
+    assert.equal(await store.providerModelDefaultOutcome(requestId, "claude"), null);
+    assert.equal(await store.providerModelDefaultOutcome("missing-write", "codex"), null);
+    await store.saveProviderModelDefault("codex", "C");
+    assert.deepEqual(await store.saveProviderModelDefault("codex", "B", { requestId }), saved);
+    await assert.rejects(store.saveProviderModelDefault("codex", "D", { requestId }), /другого запроса/u);
+  } finally {
+    await store.close();
+  }
+  const reopened = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(await reopened.providerModelDefaultOutcome(requestId, "codex"), {
+      receipt, current: { model: "C", revision: 3 },
+    });
+  } finally {
+    await reopened.close();
+  }
+});
+
 function restartService(operationStore) {
   let request = null;
   const effects = [];

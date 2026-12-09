@@ -11,6 +11,7 @@ for (const [outcome, saveBeforeResult, expected] of [
   ["manual", true, "Codex-C"],
   ["lost reply", true, "Codex-B"],
   ["lost reply and readback", true, "Codex-C"],
+  ["late commit", true, "Codex-B"],
 ]) {
   test(`new draft saves ${expected} when the default write is ${outcome} (early save: ${saveBeforeResult})`,
     { timeout: 30_000 }, async () => {
@@ -20,8 +21,9 @@ for (const [outcome, saveBeforeResult, expected] of [
       const created = Promise.withResolvers();
       const readbackStarted = Promise.withResolvers();
       const releaseReadback = Promise.withResolvers();
-      const losesReply = outcome.startsWith("lost reply");
-      let defaultCommitted = false;
+      const lateCommit = outcome === "late commit";
+      const losesReply = outcome.startsWith("lost reply") || lateCommit;
+      let originalWriteId;
       try {
         const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
         page.setDefaultTimeout(5_000);
@@ -33,28 +35,31 @@ for (const [outcome, saveBeforeResult, expected] of [
           codexStreamModelFallback: "Codex-A", providerModelDefaults: { codex: { model: "Codex-A", revision: 1 } } });
         await openFixture(page, { fixtureSnapshot: catalog, surface: "browser", localWeb: true });
         const writes = [];
-        await page.route(url => url.pathname === "/api/snapshot", async route => {
-          if (!defaultCommitted) return route.fallback();
-          readbackStarted.resolve();
-          await releaseReadback.promise;
-          if (outcome === "lost reply and readback") return route.abort("connectionreset");
-          return route.fulfill({ json: catalog });
-        });
         await page.route(url => url.pathname === "/api/control", async route => {
           const { action, params } = route.request().postDataJSON();
           if (action === "save-provider-model-default") {
+            originalWriteId = params.clientTraceId;
             started.resolve();
             await release.promise;
             if (losesReply) {
-              catalog.settings.providerModelDefaults.codex = { model: "Codex-B", revision: 2 };
-              catalog.version = "default-committed-before-reply-loss";
-              defaultCommitted = true;
+              if (!lateCommit) catalog.settings.providerModelDefaults.codex = { model: "Codex-B", revision: 2 };
               return route.abort("connectionreset");
             }
             if (outcome === "confirmed") {
               return route.fulfill({ json: { ok: true, result: { provider: "codex", model: "Codex-B", revision: 2 } } });
             }
             return route.fulfill({ status: 409, json: { ok: false, error: "Synthetic default refusal" } });
+          }
+          if (action === "provider-model-default-outcome") {
+            assert.equal(params.provider, "codex");
+            assert.equal(params.operationId, originalWriteId);
+            assert.equal(params.clientTraceId, originalWriteId);
+            readbackStarted.resolve();
+            await releaseReadback.promise;
+            if (outcome === "lost reply and readback") return route.abort("connectionreset");
+            const current = catalog.settings.providerModelDefaults.codex = { model: "Codex-B", revision: 2 };
+            const receipt = { provider: "codex", ...current };
+            return route.fulfill({ json: { ok: true, result: { receipt, current } } });
           }
           if (action !== "create-stream") return route.fallback();
           writes.push(params.settings.model);
@@ -97,6 +102,13 @@ for (const [outcome, saveBeforeResult, expected] of [
           release.resolve();
           if (losesReply) {
             await readbackStarted.promise;
+            if (lateCommit) {
+              assert.equal(catalog.settings.providerModelDefaults.codex.model, "Codex-A");
+              await page.evaluate(value => {
+                window.__agentHubFixture.snapshot = value;
+                document.querySelector("[data-provider-connection-retry]").click();
+              }, { ...catalog, version: "older-snapshot-during-write" });
+            }
             assert.deepEqual(writes, []);
             releaseReadback.resolve();
             if (outcome === "lost reply and readback") {

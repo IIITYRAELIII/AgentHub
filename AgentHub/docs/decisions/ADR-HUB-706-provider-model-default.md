@@ -39,6 +39,8 @@ The draft follows the automatically selected model until an explicit model
 choice. Saving an automatic choice waits for any in-flight default write for
 that provider and resolves the effective model again. An explicit choice is
 submitted unchanged, including when a preference write fails.
-An ambiguous preference response requires a fresh read of the authoritative
-settings before automatic creation for that provider. A failed read leaves
-the draft available for another save attempt or an explicit model choice.
+An ambiguous preference response requires the original command's receipt
+before automatic creation for that provider. The runtime commits the receipt
+and preference together. The read runs through the same writer queue and
+returns the receipt alongside the current preference. A draft can retry the
+read or use an explicit model if the receipt is absent or unreadable.

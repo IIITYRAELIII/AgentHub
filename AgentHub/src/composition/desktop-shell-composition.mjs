@@ -744,6 +744,8 @@ export function createDesktopShellComposition({
         });
         return { provider, ...saved };
       },
+      providerModelDefaultOutcome: ({ provider, operationId }) =>
+        runtimeStateStore.providerModelDefaultOutcome(operationId, provider),
       refreshModelCatalog: async () => ({
         refreshed: await models.refreshCodexModels(),
         snapshot: await desktopReadSystem.desktopSnapshot(),
