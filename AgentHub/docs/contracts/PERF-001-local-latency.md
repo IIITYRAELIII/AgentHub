@@ -379,6 +379,23 @@ handler enter, receipt lock wait, durable intake enqueue/start/commit, response
 send, client ACK, dispatch, admission, provider RPC/accept, first
 event/content/visible, terminal commit and projection visibility.
 
+For Codex, the first-event clock is the Hub event handler's entry time. An
+exact user-item echo can supply that observation, but cannot supply first
+content. `first-content` and the legacy `first-visible` field measure local
+receipt of nonempty provider text and answer text respectively. A text-bearing
+item or terminal notification can supply the first receipt when no deltas
+arrived. Provider lifecycle clocks keep their own meaning. Unknown timestamps
+stay null; historical zero timestamps denote missing observations.
+The receipt boundary is recorded when that specific milestone is measured and
+stays with the original timestamp. An older timestamp without that provenance
+is retained but does not acquire a Hub-receipt label. A known partial answer
+with an omitted phase on completion remains trace text, including in a
+terminal snapshot; it does not supply the first answer-text receipt.
+Only notifications buffered by actual Thread hydration are replay. Their
+provenance survives the ordinary drain, including on completion; it excludes
+fresh receipt metrics without preventing content or lifecycle reconciliation.
+Coalescing keeps same-item replay and live segments separate and ordered.
+
 Cross-process timestamps use UTC epoch; durations inside one process use a
 monotonic clock. Every blocking span reports outcome, queue depth and relevant
 lock or SQLite wait.
@@ -516,9 +533,18 @@ Selected-Stream visibility diagnostics retain the original snapshot request
 identity across the server's bounded run-source/gate observation, the client's
 accepted or rejected snapshot decision, and its later rendered viewport state.
 The client records only document identity and predecessor, selected provider,
-Thread, Stream, turn and command IDs, run/provider-start presence, exact final
-revision, model-link state, and whether the live card is in view, offscreen or
-absent. A code marker identifies a loaded client path only when release evidence
+Thread, Stream, turn, run and command IDs, run/provider-start presence, receipt
+presence for the exact turn, exact final revision, model-link state, and whether
+the live card is in view, offscreen or absent. The existing first-response paint
+trace separately checks rendered Codex commentary, reasoning or answer in the
+selected chat viewport after the frame boundary, with the same original command
+and run identity. It does not infer visibility from an active card or a server
+timestamp. Returning to a shown chat or scrolling its text into the viewport
+can supply this observation from the already applied live projection without
+another snapshot. Offscreen scrolling does not start repeated paint attempts.
+No new polling or timer is needed. Missing events cannot identify
+provider queueing, retries, context processing, network time or generation as
+the cause of the interval. A code marker identifies a loaded client path only when release evidence
 maps it to one reviewed immutable asset digest; a server release ID alone is
 not evidence of client bytes. A missing trace can mean a page close, failed
 transport or diagnostic backpressure, not an idle provider.
