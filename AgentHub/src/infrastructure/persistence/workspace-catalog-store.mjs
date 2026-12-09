@@ -2162,6 +2162,8 @@ export class WorkspaceCatalogStore {
       if (streamDirectory && path.relative(streamDirectory, move.from) !== "" && path.relative(streamDirectory, move.to) !== "") return false;
       if (saved?.state === "confirmed") return state === "confirmed" && current.projectRoot === move.to;
       if (current.projectRoot !== move.from || (state === "confirmed" && saved?.state !== "reserved")) return false;
+      // "reserved" is a one-shot native authorization, including after restart.
+      if (state === "reserved" && saved) return false;
       if (state === "confirmed") {
         this.#database.prepare(`
           UPDATE hub_threads SET project_root = ?, updated_at_ms = ?

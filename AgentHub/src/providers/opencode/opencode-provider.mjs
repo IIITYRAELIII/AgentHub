@@ -474,8 +474,17 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
       if (!location) return "refused";
       if (path.relative(location, directory) === "") return admitted ? "confirmed" : "refused";
       if (path.relative(location, from) !== "") return "refused";
-      if (reservesAdmission(active.get(threadId))
-          || await trace("opencode-worktree-idle", () => v2SessionBusy(connection, threadId, directory, signal))) return "waiting";
+      if (reservesAdmission(active.get(threadId))) return "waiting";
+      const busy = await trace("opencode-worktree-idle", () => v2SessionBusy(connection, threadId, directory, signal));
+      // A queued move can take effect as the inbox drains. Read its actual
+      // location again; an empty inbox has no authority to clear a lost POST.
+      const latest = await readLocation();
+      if (!server.ownsConnection(connection)) return "waiting";
+      if (latest && path.relative(latest, directory) === "") return admitted ? "confirmed" : "refused";
+      if (!latest || path.relative(latest, from) !== "") return "refused";
+      // The native move API does not take an idempotency key. With a durable
+      // reservation, recovery can observe the original effect but cannot send it.
+      if (admitted || busy || !mayRecoverWorktree() || reservesAdmission(active.get(threadId))) return "waiting";
       if (!await authorize()) return "refused";
       if (!mayRecoverWorktree() || !server.ownsConnection(connection) || reservesAdmission(active.get(threadId))) return "waiting";
       await trace("opencode-worktree-move", () => connection.request(`${route}/move`, {

@@ -1,4 +1,4 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { taskRepositoryKey } from "../domain/task-git-reference.mjs";
@@ -21,7 +21,7 @@ async function fileInfo(directory) {
   });
 }
 
-export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, taskBoard }) {
+export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, taskBoard, taskGitWorkspaces }) {
   const worktrees = path.join(dataDir, "task-worktrees");
   const inFlight = new Map();
 
@@ -60,12 +60,19 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
     const streamDirectory = stream.settings?.workingDirectory?.trim();
     if (!path.isAbsolute(to ?? "") || workspace.archivedAtMs != null
         || !(close.repositories ?? []).some(repository => sameDirectory(repository, to) && taskRepositoryKey(repository) === repositoryKey)
-        || (streamDirectory && !sameDirectory(streamDirectory, to) && !sameDirectory(streamDirectory, binding.projectRoot))
-        || !(await fileInfo(to))?.isDirectory() || !sameDirectory(await realpath(to), to)) {
+        || (streamDirectory && !sameDirectory(streamDirectory, to) && !sameDirectory(streamDirectory, binding.projectRoot))) {
       return { waitReason: "opencode-worktree-closed" };
     }
+    const identity = close.repositoryIdentities?.find(entry => sameDirectory(entry.repository, to))?.identity;
+    if (close.repositoryIdentities != null && !identity) return { waitReason: "opencode-worktree-closed" };
+    const legacyCommit = identity ? null : close.gitReferences?.find(ref => sameDirectory(ref.projectRoot, to))?.resultCommit;
+    const repositoryIdentity = await taskGitWorkspaces.closedWorktreeDestination(to, {
+      identity, legacyCommit, closedAtMs: close.completedAtMs,
+    });
+    if (!repositoryIdentity) return { waitReason: "opencode-worktree-closed" };
     return { move: { streamId: stream.id, workspaceId: workspace.id, threadId: binding.threadId,
-      linkedAtMs: binding.linkedAtMs, checkout, from: binding.projectRoot, to, closeOperationId: close.operationId } };
+      linkedAtMs: binding.linkedAtMs, checkout, from: binding.projectRoot, to,
+      closeOperationId: close.operationId, repositoryIdentity } };
   }
 
   async function recover(target, relocate, trace) {
@@ -78,15 +85,21 @@ export function createOpenCodeWorktreeRecovery({ dataDir, workspaceCatalog, task
     const saved = workspaceCatalog.openCodeWorktreeMove(move.threadId);
     const admitted = isDeepStrictEqual(saved, { ...move, state: "reserved" });
     if (saved && !admitted) return { waitReason: "opencode-worktree-closed" };
+    const verifyDestination = () => trace("opencode-worktree-verify-repository", async () =>
+      !await fileInfo(move.checkout) && Boolean(await taskGitWorkspaces.closedWorktreeDestination(move.to, {
+        identity: move.repositoryIdentity,
+      })));
     const authorize = async () => {
-      if (await fileInfo(move.checkout) || !sameDirectory(await realpath(move.to), move.to)) return false;
-      return trace("opencode-worktree-reserve", () => workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"));
+      if (!await verifyDestination()) return false;
+      const reserved = await trace("opencode-worktree-reserve", () =>
+        workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "reserved"));
+      return reserved && await verifyDestination();
     };
     const state = await relocate(move, { authorize, admitted, trace });
     if (state !== "confirmed") {
       return { waitReason: state === "waiting" ? "opencode-worktree-moving" : "opencode-worktree-closed" };
     }
-    const committed = await trace("opencode-worktree-commit", () =>
+    const committed = await verifyDestination() && await trace("opencode-worktree-commit", () =>
       workspaceCatalog.checkpointOpenCodeWorktreeMove(move, "confirmed"));
     return committed ? { directory: move.to } : { waitReason: "opencode-worktree-closed" };
   }

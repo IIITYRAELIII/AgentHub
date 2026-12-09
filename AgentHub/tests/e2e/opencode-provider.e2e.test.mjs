@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer as createTcpServer } from "node:net";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, readFile, rmdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -921,7 +921,7 @@ for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
 }
 
 test("OpenCode retains queued input and history after ordinary Close and restart", {
-  skip: !v2Executable || process.platform !== "win32", timeout: 120_000,
+  skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, (t) => openCodeBrowserFixture(v2Executable, true, t, { closeWorktree: true }));
 
 async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false } = {}) {
@@ -1167,7 +1167,7 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
     const closeQueueGate = path.join(root, "close-queue-gate");
     const closeMoveProof = path.join(root, "close-move-proof.jsonl");
     const closePromptProof = path.join(root, "close-prompt-proof.jsonl");
-    const loseCloseMoveReply = path.join(root, "close-lose-move-reply");
+    const closeMoveBehavior = path.join(root, "close-move-behavior");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
@@ -1210,6 +1210,7 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
              connection.recordsFixtureSteer = true;
              const request = connection.request;
              let lostMoveRoute;
+             let lateMove;
              connection.request = async (endpoint, options) => {
                if (${closeWorktree} && endpoint === "/api/session/active") {
                  const blocked = await readFile(${JSON.stringify(closeQueueGate)}, "utf8").catch(() => "");
@@ -1219,6 +1220,30 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
                }
                if (${closeWorktree} && endpoint === lostMoveRoute && !options.method) {
                  throw Object.assign(new Error("Fixture: hold move readback until Hub restarts"), { code: "ECONNRESET" });
+               }
+               if (lateMove && endpoint === lateMove.route + "/inbox") {
+                 // First reconcile while the old location is still known and its move is pending.
+                 if (!lateMove.seenInbox) {
+                   lateMove.seenInbox = true;
+                   return { data: [{ type: "move" }] };
+                 }
+                 // The original takes effect after reading the old location but
+                 // before the inbox is observed empty.
+                 const retained = lateMove;
+                 lateMove = null;
+                 await request(retained.route + "/move", retained.options);
+               }
+               const behavior = ${closeWorktree} ? await readFile(${JSON.stringify(closeMoveBehavior)}, "utf8").catch(() => "") : "";
+               if (behavior === "replace:" + endpoint && options.directory === ${JSON.stringify(projectRoot)}) {
+                 throw Object.assign(new Error("Fixture: hold recovery until the closed repository is replaced"), { code: "ECONNRESET" });
+               }
+               const moving = ${closeWorktree} && endpoint.endsWith("/move");
+               if (moving) {
+                 await appendFile(${JSON.stringify(closeMoveProof)}, JSON.stringify({ endpoint, directory: options.directory }) + "\\n");
+                 if (behavior === "late" && !lateMove) {
+                   lateMove = { route: endpoint.slice(0, -5), options: { ...options, signal: undefined } };
+                   throw Object.assign(new Error("Fixture: move reply lost before applying the accepted operation"), { code: "ECONNRESET" });
+                 }
                }
                const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
                if (${closeWorktree} && ordinaryPrompt) {
@@ -1231,11 +1256,10 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
                 JSON.stringify({ phase, id, at: Date.now() }) + ${JSON.stringify("\n")});
               if (queuePrompt) await recordQueuePrompt("request", options.body.id);
                const value = await request(endpoint, options);
-               if (${closeWorktree} && endpoint.endsWith("/move")) {
-                 const loseReply = await stat(${JSON.stringify(loseCloseMoveReply)}).catch(() => false);
-                 if (loseReply) lostMoveRoute = endpoint.slice(0, -5);
-                 await appendFile(${JSON.stringify(closeMoveProof)}, JSON.stringify({ endpoint, directory: options.directory }) + "\\n");
-                 if (loseReply) throw Object.assign(new Error("Fixture: OpenCode moved the session but the reply was lost"), { code: "ECONNRESET" });
+               if (moving && behavior === "cold") {
+                 lostMoveRoute = endpoint.slice(0, -5);
+                 await writeFile(${JSON.stringify(closeMoveBehavior)}, "cold-applied");
+                 throw Object.assign(new Error("Fixture: OpenCode moved the session but the reply was lost"), { code: "ECONNRESET" });
                }
               if (ordinaryPrompt) directory = options.directory;
               if (queuePrompt) await recordQueuePrompt("accepted", value?.data?.id);
@@ -1430,8 +1454,9 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
       const moves = async () => (await readFile(closeMoveProof, "utf8").catch(() => ""))
         .trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
       let foreignWorktree;
-      for (const cold of [false, true]) {
-        const label = cold ? "close-fixture-cold" : "close-fixture-warm";
+      for (const scenario of ["warm", "cold", "late", "replaced"]) {
+        const cold = scenario === "cold";
+        const label = `close-fixture-${scenario}`;
         const initialRequests = requests;
         const card = await settledOperation(await control("board-task-create", {
           workspaceId, text: label, operationId: `${label}-card`,
@@ -1446,7 +1471,7 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
           return current?.projectRoot.includes(card.id) && current;
         }, "Close fixture worktree bound");
         const target = { streamId, provider, threadId: bound.threadId };
-        if (!cold) {
+        if (scenario === "warm") {
           foreignWorktree = (await control("new-task", {
             provider, workspaceId, settings: { workingDirectory: bound.projectRoot },
           })).createdTask;
@@ -1478,7 +1503,7 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
         assert.equal(queued.queued, true);
         await waitFor(async () => (await control("snapshot")).deferredInputs.some(item =>
           item.id === queued.id && item.waitReason === "provider-temporarily-unavailable"), "queued input held before Close");
-        if (!cold) {
+        if (scenario === "warm") {
           await openHubPage();
           await page.locator('[data-view-button="chat"]').click();
           await page.locator(`[data-stream-tab-id="${streamId}"]:visible`).click();
@@ -1486,14 +1511,41 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
           await queueCard.getByText("Связь с OpenCode временно недоступна", { exact: false }).first().waitFor();
           assert.doesNotMatch(await queueCard.innerText(), /Codex/u);
         }
-        if (cold) await writeFile(loseCloseMoveReply, "");
+        await writeFile(closeMoveBehavior, scenario === "replaced" ? `replace:/api/session/${bound.threadId}` : scenario);
         const closed = await settledOperation(await control("board-task-complete", {
           id: card.id, operationId: `${label}-ordinary-close`,
         }));
         assert.ok(closed.completedAt);
         await assert.rejects(stat(bound.projectRoot), { code: "ENOENT" });
+        if (scenario === "replaced") {
+          await page.goto("about:blank");
+          await stopHub();
+          const retainedRepository = path.join(root, "original-repository");
+          await rename(projectRoot, retainedRepository);
+          await mkdir(projectRoot);
+          try {
+            await writeFile(closeMoveBehavior, "");
+            startHub();
+            await waitReady();
+            const refused = await waitFor(async () => (await control("snapshot")).deferredInputs.find(item =>
+              item.id === queued.id && item.state === "paused"), "replacement at the registered path leaves the input saved");
+            assert.match(refused.lastError, /Рабочая копия OpenCode закрыта.*Изменить/u);
+            assert.equal((await moves()).filter(move => move.endpoint.includes(bound.threadId)).length, 0);
+            assert.equal(activeBinding().projectRoot, bound.projectRoot);
+            assert.equal(requests, initialRequests + 1);
+            t.diagnostic(JSON.stringify({ commandId: queuedId, replacementRefused: true, nativeMoves: 0, nativePromptsForQueuedInput: 0 }));
+          } finally {
+            await stopHub();
+            await rmdir(projectRoot);
+            await rename(retainedRepository, projectRoot);
+          }
+          startHub();
+          await waitReady();
+          continue;
+        }
         if (cold) {
-          await waitFor(async () => (await moves()).length === 2, "move committed natively before the lost reply");
+          await waitFor(async () => (await readFile(closeMoveBehavior, "utf8")) === "cold-applied",
+            "move committed natively before the lost reply");
           assert.equal(requests, initialRequests + 1, "no prompt before the move is confirmed by Hub");
           await restart();
         }
@@ -1542,7 +1594,7 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
         assert.equal(posts[1].id, delivered.id);
         assert.equal(posts[1].directory, projectRoot);
         await assert.rejects(stat(bound.projectRoot), { code: "ENOENT" });
-        t.diagnostic(JSON.stringify({ commandId: queuedId, restartedAfterLostMoveReply: cold,
+        t.diagnostic(JSON.stringify({ commandId: queuedId, scenario, restartedAfterLostMoveReply: cold,
           sessionId: bound.threadId, retainedTurnId: original.id, deliveredTurnId: delivered.id,
           nativeMoves: 1, nativePromptsForQueuedInput: 1 }));
       }
@@ -1555,8 +1607,8 @@ async function openCodeBrowserFixture(executable, v2, t, { closeWorktree = false
           item.id === blocked.id && item.state === "paused"), "unproven directory stays paused");
         assert.match(refusal.lastError, /Рабочая папка OpenCode недоступна.*Продолжить/u);
       }
-      assert.equal((await moves()).length, 2);
-      assert.equal(requests, 4);
+      assert.equal((await moves()).length, 3);
+      assert.equal(requests, 7);
       return;
     }
     await control("update-stream-rules", { streamId, content: originalRule });

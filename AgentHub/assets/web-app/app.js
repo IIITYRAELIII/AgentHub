@@ -10671,6 +10671,8 @@ function renderQueueForTask(taskId, container) {
         ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })
         : entry.waitReason === "provider-temporarily-unavailable"
           ? el("div", { class: "queue-status", text: `Связь с ${waitingProvider || "провайдером"} временно недоступна; сообщение сохранено и будет отправлено автоматически.` })
+          : entry.waitReason === "opencode-worktree-moving"
+            ? el("div", { class: "queue-status", text: 'Hub проверяет перенос сессии OpenCode. Сообщение сохранено. Чтобы вернуть его в поле ввода, нажми "Изменить".' })
           : ["queued", "pending", "paused"].includes(entry.state)
             && (entry.waitReason || entry.conflictKind) === "runtime-restart"
             ? el("div", { class: "queue-status", text: "Ожидает перезапуска Hub; сообщение сохранено в очереди." })

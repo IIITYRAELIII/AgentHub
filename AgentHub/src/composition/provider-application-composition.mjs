@@ -599,6 +599,7 @@ export async function createProviderApplicationComposition({
   const openCodeTerminalProgress = new WeakMap();
   const openCodeWorktreeRecovery = openCodeServer && createOpenCodeWorktreeRecovery({
     dataDir: config.dataDir, workspaceCatalog: workspaceCatalogStore, taskBoard: infrastructure.taskBoard,
+    taskGitWorkspaces: infrastructure.taskGitWorkspaces,
   });
   const openCodeProvider = openCodeServer && createOpenCodeProvider({
     server: openCodeServer,
