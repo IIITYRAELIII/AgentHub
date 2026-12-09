@@ -13383,7 +13383,6 @@ function selectDialogSetting(group, value) {
     const models = state.options.modelOptionsByProvider?.[value] ?? [];
     settings.model = defaultModelForAgent(value, models);
     streamCardDraft.waitingForModelCatalog = !models.length;
-    if (value === "opencode") settings.reasoning = "";
     const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
     if (value !== "opencode" && !efforts.some((option) => option.value === settings.reasoning)) {
       settings.reasoning = efforts[0]?.value ?? "";
@@ -15044,10 +15043,8 @@ const AgentHub = {
     renderOptions();
   },
   setDefaultModelsByProvider(defaultModelsByProvider) {
-    const hadDefaults = Boolean(state.options.defaultModelsByProvider);
     state.options.defaultModelsByProvider = defaultModelsByProvider;
-    if (!hadDefaults) renderDialogSettings();
-    else dialogSettings.querySelector('select[data-dialog-options="model"]')?.__themedSelect?.updateModelDefaults();
+    dialogSettings.querySelector('select[data-dialog-options="model"]')?.__themedSelect?.updateModelDefaults();
   },
   setModelCatalogRefreshing(refreshing) {
     modelCatalogRefreshing = Boolean(refreshing);

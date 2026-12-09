@@ -3866,6 +3866,12 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
   });
   const settings = snapshot.settings ?? {};
+  if (settings.providerModelDefaults) {
+    providerModelDefaultsSupported = true;
+    for (const [provider, saved] of Object.entries(settings.providerModelDefaults)) {
+      confirmProviderModelDefault(provider, saved);
+    }
+  }
   agentHub.setOptions({
     provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
       ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
@@ -3874,17 +3880,11 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     codexStreamModelFallback: settings.codexStreamModelFallback,
     modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
       : settings.modelOptionsByProvider ?? {},
+    ...(providerModelDefaultsSupported ? { defaultModelsByProvider: projectedProviderModelDefaults() } : {}),
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
   });
-  if (settings.providerModelDefaults) {
-    providerModelDefaultsSupported = true;
-    for (const [provider, saved] of Object.entries(settings.providerModelDefaults)) {
-      confirmProviderModelDefault(provider, saved);
-    }
-    publishProviderModelDefaults();
-  }
   agentHub.setOwnerAccess?.(snapshot.ownerAccess === true);
   const openCodeOwner = snapshot.ownerAccess ?? localWorkspaceFilesAvailable;
   agentHub.setOpenCodeAvailable?.(settings.openCodeEnabled === true && openCodeOwner,
@@ -6519,11 +6519,11 @@ function confirmProviderModelDefault(provider, saved) {
   }
 }
 
-function publishProviderModelDefaults() {
-  agentHub.setDefaultModelsByProvider(Object.fromEntries([
+function projectedProviderModelDefaults() {
+  return Object.fromEntries([
     ...[...confirmedProviderModelDefaults].map(([provider, saved]) => [provider, saved.model]),
     ...[...pendingProviderModelDefaults].map(([provider, pending]) => [provider, pending.model]),
-  ]));
+  ]);
 }
 
 agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => {
@@ -6532,7 +6532,7 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
   const previous = pendingProviderModelDefaults.get(provider);
   const pending = { model, saved: null };
   pendingProviderModelDefaults.set(provider, pending);
-  publishProviderModelDefaults();
+  agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
   commandTrace.afterPaint("ui-render", "provider-model-default-paint", started, clientTraceId,
     { serverReleaseId: lastSnapshot?.server?.process?.releaseId }, null, isDisplayed);
   pending.saved = runAction(async () => {
@@ -6549,7 +6549,7 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
   }, clientTraceId).finally(() => {
     if (pendingProviderModelDefaults.get(provider) === pending) {
       pendingProviderModelDefaults.delete(provider);
-      publishProviderModelDefaults();
+      agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
     }
   });
 });

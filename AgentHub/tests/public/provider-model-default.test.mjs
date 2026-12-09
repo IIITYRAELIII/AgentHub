@@ -102,3 +102,58 @@ test("the model star follows the latest intent and rolls back only to a confirme
     await browser.close();
   }
 });
+
+test("a delayed model catalog supplies the confirmed default from the same snapshot", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    const catalog = snapshot();
+    const workspace = catalog.workspaces[0];
+    const codexModels = modelOptions("Codex-A");
+    Object.assign(catalog.settings, {
+      models: codexModels,
+      codexStreamModelFallback: "Codex-A",
+      modelOptionsByProvider: { codex: codexModels, claude: [] },
+      providerModelDefaults: { claude: { model: "Claude-A", revision: 1 } },
+    });
+    const errors = await openFixture(page, { fixtureSnapshot: catalog, surface: "browser", localWeb: true });
+    await page.route(url => url.pathname === "/api/control", async route => {
+      const { action, params } = route.request().postDataJSON();
+      if (action !== "create-stream") return route.fallback();
+      const stream = { id: "new-codex", name: "New Codex", ordinal: 3, threads: [],
+        settings: { ...params.settings, model: "Codex-A" } };
+      workspace.streams.push(stream);
+      catalog.version = "fixture-created-codex";
+      await page.evaluate(value => { window.__agentHubFixture.snapshot = value; }, catalog);
+      return route.fulfill({ json: { ok: true, result: { ...catalog, createdStream: stream } } });
+    });
+    await page.locator('[data-action="stream-create"]:visible').first().click();
+    const settings = page.locator("[data-dialog-settings]");
+    await settings.getByRole("button", { name: "Claude", exact: true }).click();
+    const model = settings.locator('select[data-dialog-options="model"]');
+    assert.equal(await model.isDisabled(), true);
+
+    catalog.version = "fixture-late-claude-catalog";
+    catalog.settings.modelOptionsByProvider.claude = modelOptions("Claude-A", "Claude-B");
+    catalog.settings.providerModelDefaults.claude = { model: "Claude-B", revision: 2 };
+    await page.evaluate(value => {
+      window.__agentHubFixture.snapshot = value;
+      document.querySelector("[data-provider-connection-retry]").click();
+    }, catalog);
+    await model.locator('[value="Claude-B"]').waitFor({ state: "attached" });
+    await settings.getByRole("button", { name: "Модель", exact: true }).click();
+    const marker = page.locator('.themed-select-menu:popover-open [data-default-model][aria-pressed="true"]');
+    assert.equal(await marker.getAttribute("data-default-model"), "Claude-B");
+    assert.equal(await model.inputValue(), "Claude-B");
+    await page.keyboard.press("Escape");
+
+    const saved = page.waitForRequest(request => request.url().endsWith("/api/control")
+      && request.postDataJSON()?.action === "update-stream-settings");
+    await settings.locator("[data-stream-card-submit]").click();
+    assert.equal((await saved).postDataJSON().params.settings.model, "Claude-B");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
