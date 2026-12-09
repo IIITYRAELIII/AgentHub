@@ -48,8 +48,8 @@ for (const terminalArrival of ["creation", "settings close"]) {
           case "update-stream-settings":
             assert.equal(params.streamId, streamId);
             settingsWrites.push(params.settings.model);
-            stream.settings = params.settings;
-            if (terminalArrival === "settings close" && settingsWrites.length === 2) {
+            stream.settings = { ...stream.settings, ...params.settings };
+            if (terminalArrival === "settings close") {
               completeTask(catalog.tasks[1], "neighbor-turn", "Neighbor answer");
             }
             result = {};
@@ -95,18 +95,18 @@ for (const terminalArrival of ["creation", "settings close"]) {
       const model = settings.locator('select[data-dialog-options="model"]');
       assert.equal(await model.inputValue(), defaultModel);
       await settings.getByRole("button", { name: "Модель", exact: true }).click();
-      const saved = page.waitForResponse(response => response.url().endsWith("/api/control")
-        && response.request().postDataJSON()?.action === "update-stream-settings");
       await page.locator(`.themed-select-menu:popover-open .themed-select-option[data-value="${chosenModel}"]`).click();
-      await saved;
+      assert.equal(await model.inputValue(), chosenModel);
+      assert.deepEqual(settingsWrites, []);
+      await settings.locator("[data-dialog-settings-close]").click();
       const closing = page.waitForResponse(response => response.url().endsWith("/api/control")
         && response.request().postDataJSON()?.action === "update-stream-settings");
-      await settings.locator("[data-dialog-settings-close]").click();
+      await page.locator("[data-settings-close-confirm]").getByRole("button", { name: "Да", exact: true }).click();
       await closing;
       await settings.waitFor({ state: "hidden" });
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await assertNoCompletionError();
-      assert.deepEqual(settingsWrites, [chosenModel, chosenModel]);
+      assert.deepEqual(settingsWrites, [chosenModel]);
       assert.equal(await page.locator("[data-chat-log] [data-role=agent]").count(), 0);
       await page.locator("[data-composer-input]").fill("First question");
       await page.locator("[data-composer-send]").click();

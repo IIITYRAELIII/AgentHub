@@ -194,7 +194,11 @@ const HTTP_CONTROL_RETRY_DELAYS_MS = Object.freeze([150, 600, 1_500]);
 // These commands have no durable result to reconcile if the gateway loses the reply.
 const HTTP_CONTROL_NO_GATEWAY_RETRY = new Set([
   "opencode-credentials", "start-provider-login", "cancel-provider-login", "submit-provider-login-code",
+  "save-provider-model-default",
 ]);
+const confirmedProviderModelDefaults = new Map();
+const pendingProviderModelDefaults = new Map();
+let providerModelDefaultsSupported = false;
 const backgroundHttpScheduler = window.AgentHubBackgroundHttpScheduler.create({ maxConcurrent: 2 });
 const HISTORY_CATCH_UP_TIMEOUT_MS = 120_000;
 const CONNECTION_OFFLINE_FAILURES = 3;
@@ -2628,6 +2632,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : ["move-stream", "rename-stream", "rename-workspace"].includes(action) ? action
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
+    : action === "save-provider-model-default" ? action
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
@@ -3881,13 +3886,21 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
   });
   const settings = snapshot.settings ?? {};
+  if (settings.providerModelDefaults) {
+    providerModelDefaultsSupported = true;
+    for (const [provider, saved] of Object.entries(settings.providerModelDefaults)) {
+      confirmProviderModelDefault(provider, saved);
+    }
+  }
   agentHub.setOptions({
     provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
       ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
     openCodeDefaultModel: settings.openCodeDefaultModel,
+    codexStreamModelFallback: settings.codexStreamModelFallback,
     modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
       : settings.modelOptionsByProvider ?? {},
+    ...(providerModelDefaultsSupported ? { defaultModelsByProvider: projectedProviderModelDefaults() } : {}),
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
@@ -6471,14 +6484,15 @@ agentHub.on("stream:new", ({ workspaceId, streamName }) => {
   if (existing) return existing;
   beginNavigation();
   const operation = runAction(async () => {
+    await pendingProviderModelDefaults.get("codex")?.saved;
     const settings = lastSnapshot?.settings ?? {};
     const result = await control("create-stream", {
       workspaceId,
       name: streamName,
       settings: {
-        provider: settings.provider ?? "codex",
-        model: (settings.provider ?? "codex") === "codex" ? "gpt-5.6-terra" : settings.model ?? "",
-        reasoning: (settings.provider ?? "codex") === "codex" ? "high" : settings.reasoning ?? "",
+        provider: "codex",
+        ...(providerModelDefaultsSupported ? {} : { model: "gpt-5.6-terra" }),
+        reasoning: "high",
         mode: settings.mode ?? "",
         workingDirectory: "",
         autoApprove: settings.approvalMode === "auto",
@@ -6518,6 +6532,49 @@ agentHub.on("stream:save-card", ({
   }
   resolve?.();
 }, reject));
+
+function confirmProviderModelDefault(provider, saved) {
+  const confirmed = confirmedProviderModelDefaults.get(provider);
+  if ((confirmed?.revision ?? 0) < saved?.revision) {
+    confirmedProviderModelDefaults.set(provider, saved);
+  }
+}
+
+function projectedProviderModelDefaults() {
+  return Object.fromEntries([
+    ...[...confirmedProviderModelDefaults].map(([provider, saved]) => [provider, saved.model]),
+    ...[...pendingProviderModelDefaults].map(([provider, pending]) => [provider, pending.model]),
+  ]);
+}
+
+agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => {
+  const clientTraceId = commandTrace.currentId() || commandTrace.newId();
+  const started = commandTrace.now();
+  const previous = pendingProviderModelDefaults.get(provider);
+  const pending = { model, saved: null };
+  pendingProviderModelDefaults.set(provider, pending);
+  agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+  commandTrace.afterPaint("ui-render", "provider-model-default-paint", started, clientTraceId,
+    { serverReleaseId: lastSnapshot?.server?.process?.releaseId }, null, isDisplayed);
+  pending.saved = runAction(async () => {
+    if (previous) {
+      await commandTrace.measure("ui-control", "provider-model-default-queued", () => previous.saved, clientTraceId);
+    }
+    const saved = await control("save-provider-model-default", { provider, model, clientTraceId });
+    if (saved?.provider !== provider || saved.model !== model || !Number.isSafeInteger(saved.revision)) {
+      throw new Error("Сервер не подтвердил модель по умолчанию");
+    }
+    confirmProviderModelDefault(provider, saved);
+  }, () => {
+    if (pendingProviderModelDefaults.get(provider) === pending) void refresh();
+  }, clientTraceId).finally(() => {
+    if (pendingProviderModelDefaults.get(provider) === pending) {
+      pendingProviderModelDefaults.delete(provider);
+      agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+    }
+  });
+});
+
 let modelCatalogRefresh = null;
 agentHub.on("model-catalog:refresh", ({ manual = false } = {}) => {
   if (modelCatalogRefresh) return;

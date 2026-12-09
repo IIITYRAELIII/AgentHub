@@ -115,6 +115,8 @@ export function createDesktopReadSystemWiring({
           openCodeEnabled: Boolean(config.openCode),
           activeProjectRoot: state.activeProjectRoot(),
           ...services.preferencesSnapshot(),
+          providerModelDefaults: services.providerModelDefaults?.(),
+          codexStreamModelFallback: services.codexStreamModelFallback?.(),
           autoApprove: state.autoApprove(),
           codexModels: models.codexModels,
           codexModelLabel: models.codexModelLabel,

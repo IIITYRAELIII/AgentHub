@@ -15,10 +15,12 @@ export class WorkspaceCatalogService {
     store,
     taskBoard = null,
     blockingRunForWorkspace = () => null,
+    defaultCodexStreamModel = () => "gpt-5.6-terra",
   } = {}) {
     this.#store = requiredStore(store);
     this.taskBoard = taskBoard;
     this.blockingRunForWorkspace = blockingRunForWorkspace;
+    this.defaultCodexStreamModel = defaultCodexStreamModel;
   }
 
   hierarchy() {
@@ -138,7 +140,7 @@ export class WorkspaceCatalogService {
 
   createStream({ workspaceId, name = null, settings = {} } = {}) {
     const next = settings?.provider === "codex"
-      ? { ...settings, model: settings.model || "gpt-5.6-terra",
+      ? { ...settings, model: settings.model || this.defaultCodexStreamModel(),
         reasoning: settings.reasoning || "high" }
       : settings;
     return this.#store.createStream({ workspaceId, name, settings: next });

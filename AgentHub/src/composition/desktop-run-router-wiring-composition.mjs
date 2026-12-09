@@ -265,6 +265,7 @@ export function createDesktopRunRouterWiring({
     handlers: {
       snapshot: desktop.snapshot,
       refreshModelCatalog: desktop.refreshModelCatalog,
+      saveProviderModelDefault: desktop.saveProviderModelDefault,
       runtimeHealth: desktop.runtimeHealth,
       claimInstallerWaitCutover: desktop.claimInstallerWaitCutover,
       runtimeMaintenanceCheckpoint: desktop.runtimeMaintenanceCheckpoint,
