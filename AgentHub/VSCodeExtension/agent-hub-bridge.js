@@ -326,6 +326,7 @@ class AgentHubBridge {
         "rotate-stream",
         "submit-bug-report",
         "voice-dictation-finish",
+        "voice-dictation-package",
         "usage-sync",
         "usage-sync-now",
         "usage-sync-invite",

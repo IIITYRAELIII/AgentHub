@@ -120,7 +120,7 @@ const GITHUB_OAUTH_CONTROL_ACTIONS = [
   "disconnect-github-account",
 ];
 const CONTROL_ACTIONS = new Set([
-  "voice-dictation-chunk", "voice-dictation-finish",
+  "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package",
   ...GITHUB_OAUTH_CONTROL_ACTIONS,
   "snapshot",
   "task-history",

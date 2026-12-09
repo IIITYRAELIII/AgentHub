@@ -1188,6 +1188,11 @@ html[data-view="chat"][data-surface][data-theme] {
   margin: auto;
 }
 
+.voice-language-dialog > section {
+  display: grid;
+  gap: 12px;
+}
+
 .message-pins-modal::backdrop,
 .message-pins-clear-modal::backdrop {
   background: color-mix(in srgb, black 36%, transparent);

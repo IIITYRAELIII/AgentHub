@@ -315,7 +315,10 @@ const composerGrow = document.querySelector("[data-composer-grow]");
 const composerInput = document.querySelector("[data-composer-input]");
 const composerSend = document.querySelector("[data-composer-send]");
 const composerVoice = document.querySelector("[data-composer-voice]");
+const voiceLanguageSetting = document.querySelector("[data-voice-input-language]");
+const voiceLanguageDialog = document.querySelector("[data-voice-language-dialog]");
 let voiceRecording = null;
+let savingVoiceLanguage = false;
 const composerEmojiPicker = window.AgentHubComposerEmojiPicker?.create(composer, {
   onOpen: closeSlashMenu,
   onSelect: (emoji) => insertTextAtCaret(composerInput, emoji),
@@ -10554,6 +10557,73 @@ function voiceRecordingLabel(label, recording = false) {
   updateSendState();
 }
 
+function voiceLanguageLabel(language) {
+  const locale = language === "cmn-Hans-CN" ? "zh-Hans" : language === "cmn-Hant-TW" ? "zh-Hant" : language.split("-")[0];
+  const name = new Intl.DisplayNames(["ru"], { type: "language" }).of(locale);
+  return name[0].toLocaleUpperCase("ru") + name.slice(1);
+}
+
+function renderVoiceLanguage(select, selected) {
+  if (!select) return;
+  const languages = state.selection.voiceInputLanguages?.length ? state.selection.voiceInputLanguages : ["en-US"];
+  if (!sameData(Array.from(select.options, option => option.value), languages)) {
+    select.replaceChildren(...languages.map(language => new Option(voiceLanguageLabel(language), language)));
+  }
+  select.value = selected;
+  select.__themedSelect?.render();
+}
+
+function askVoiceLanguage(language, download = false) {
+  const select = voiceLanguageDialog.querySelector("[data-voice-language-choice]");
+  const copy = voiceLanguageDialog.querySelector("[data-voice-language-copy]");
+  const accept = voiceLanguageDialog.querySelector("[data-voice-language-accept]");
+  voiceLanguageDialog.querySelector("[data-voice-language-title]").textContent =
+    download ? "Загрузить пакет диктовки?" : "Язык голосового ввода";
+  select.form.hidden = download;
+  copy.hidden = !download;
+  copy.textContent = download ? voiceLanguageLabel(language) + ". Пакет загрузится на сервер Hub." : "";
+  accept.textContent = download ? "Загрузить" : "Сохранить";
+  if (!download) renderVoiceLanguage(select, language);
+  voiceLanguageDialog.returnValue = "";
+  voiceLanguageDialog.showModal();
+  return new Promise(resolve => voiceLanguageDialog.addEventListener("close", () => {
+    resolve(voiceLanguageDialog.returnValue === "accept" ? (download ? language : select.value) : null);
+  }, { once: true }));
+}
+
+async function prepareVoiceLanguage(signal) {
+  const control = window.AgentHubVoiceControl;
+  voiceRecordingLabel("Проверяю язык диктовки…");
+  let packageStatus = await control.request("voice-dictation-package", {}, signal);
+  if (!packageStatus.configured) {
+    const language = await askVoiceLanguage(packageStatus.language);
+    if (!language) return null;
+    await control.saveLanguage(language, signal);
+    packageStatus = await control.request("voice-dictation-package", {}, signal);
+  }
+  if (!packageStatus.installed) {
+    const download = await askVoiceLanguage(packageStatus.language, true);
+    if (!download) return null;
+    voiceRecordingLabel("Загружаю пакет диктовки…");
+    packageStatus = await control.request("voice-dictation-package", { download }, signal);
+    if (!packageStatus.installed) throw new Error("Пакет диктовки ещё не загружен.");
+  }
+  return packageStatus.language;
+}
+
+voiceLanguageSetting?.addEventListener("change", async () => {
+  const value = voiceLanguageSetting.value;
+  savingVoiceLanguage = true;
+  voiceLanguageSetting.disabled = true;
+  voiceLanguageSetting.__themedSelect?.render();
+  try { await window.AgentHubVoiceControl.saveLanguage(value); }
+  catch (error) { showToast(error.message); }
+  finally {
+    savingVoiceLanguage = false;
+    renderOptions();
+  }
+});
+
 composerVoice?.addEventListener("click", async () => {
   if (voiceRecording) {
     voiceRecording.capture?.stop();
@@ -10565,10 +10635,12 @@ composerVoice?.addEventListener("click", async () => {
   voiceRecording = target;
   const { signal } = target.controller;
   try {
+    const language = await prepareVoiceLanguage(signal);
+    if (!language) return;
     let result;
     if (window.__agentHubVscode) {
       voiceRecordingLabel("Диктовка в окне браузера");
-      result = await window.AgentHubVoiceControl.openInBrowser();
+      result = await window.AgentHubVoiceControl.openInBrowser(language);
     } else {
       voiceRecordingLabel("Подключаю микрофон…");
       target.capture = await window.AgentHubVoiceCapture.open(signal);
@@ -10577,7 +10649,7 @@ composerVoice?.addEventListener("click", async () => {
       target.capture = null;
       voiceRecordingLabel("Распознаю…");
       result = await window.AgentHubVoiceCapture.upload(
-        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal,
+        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal, language,
       );
     }
     signal.throwIfAborted();
@@ -12812,6 +12884,10 @@ modalOverlays?.installScrimDismiss({ scrim: panelScrim, close: closePanel });
 
 function renderOptions() {
   renderDialogSettings();
+  if (voiceLanguageSetting) {
+    voiceLanguageSetting.disabled = savingVoiceLanguage;
+    renderVoiceLanguage(voiceLanguageSetting, state.selection.voiceInputLanguage ?? "en-US");
+  }
   renderQuickMessageActionModeSetting();
   renderGlobalQuickMessagesSettings();
   renderTurnTimeModeOptions();

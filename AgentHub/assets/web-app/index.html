@@ -1147,6 +1147,20 @@
     </footer>
   </dialog>
 
+  <dialog class="message-pins-clear-modal voice-language-dialog" data-voice-language-dialog aria-labelledby="voice-language-title">
+    <section>
+      <h2 id="voice-language-title" data-voice-language-title>Язык голосового ввода</h2>
+      <form method="dialog" id="voice-language-form">
+        <select data-voice-language-choice aria-label="Язык голосового ввода"></select>
+      </form>
+      <p data-voice-language-copy hidden></p>
+    </section>
+    <footer>
+      <button type="submit" form="voice-language-form" class="chip-button" value="cancel">Отмена</button>
+      <button type="submit" form="voice-language-form" class="chip-button" value="accept" data-voice-language-accept>Сохранить</button>
+    </footer>
+  </dialog>
+
   <dialog class="task-start-modal" data-task-start-modal>
     <header>
       <div>
@@ -2238,6 +2252,12 @@
               <button type="button" data-stream-effect-mode="static">Статичный</button>
               <button type="button" data-stream-effect-mode="dynamic">Динамичный</button>
             </span>
+          </div>
+          <div class="setting-row stream-preference-row">
+            <span class="setting-name">Язык голосового ввода</span>
+            <select data-voice-input-language aria-label="Язык голосового ввода">
+              <option value="en-US">Английский</option>
+            </select>
           </div>
           <details class="stream-preference-group">
             <summary>Верхняя панель</summary>

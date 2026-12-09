@@ -2,6 +2,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DesktopSettingsService } from "../../../src/interfaces/desktop/desktop-settings-service.mjs";
 
+test("Desktop settings service saves the dictation language independently of Stream selection", async () => {
+  let language;
+  const saved = [];
+  const noop = () => {};
+  const service = new DesktopSettingsService({
+    isSelected: () => false, selectedTask: () => ({}), switchProvider: noop, isCodex: noop,
+    threadId: noop, isCompacting: noop, switchCodexModel: noop, switchClaudeModel: noop,
+    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: async () => { saved.push(language); },
+    getCodexReasoning: noop, setCodexReasoning: noop, getClaudeReasoning: noop, setClaudeReasoning: noop,
+    getCodexMode: noop, setCodexMode: noop, getClaudeMode: noop, setClaudeMode: noop,
+    getAutoApprove: noop, setAutoApprove: noop, getIncludeClaudeUsage: noop, setIncludeClaudeUsage: noop,
+    getActivityRecentMinutes: noop, setActivityRecentMinutes: noop, getStreamOrderMode: noop, setStreamOrderMode: noop,
+    getStreamCardWidthMode: noop, setStreamCardWidthMode: noop, getStreamCardFixedWidth: noop, setStreamCardFixedWidth: noop,
+    getStreamCardGapEnabled: noop, setStreamCardGapEnabled: noop,
+    getPinnedWorkspaceStreams: noop, setPinnedWorkspaceStreams: noop,
+    getQuickMessages: noop, setQuickMessages: noop, getQuickMessageActionMode: noop, setQuickMessageActionMode: noop,
+    projectUsage: noop, findProjectIndex: noop, switchProject: noop,
+    snapshot: async () => ({ settings: { voiceInputLanguage: language } }),
+    preferences: { setVoiceInputLanguage(value) { language = value; return { changed: true }; } },
+  });
+  const result = await service.update({ name: "voiceInputLanguage", value: "ru-RU", streamId: "old-stream" });
+  assert.deepEqual(saved, ["ru-RU"]);
+  assert.equal(result.settings.voiceInputLanguage, "ru-RU");
+});
+
 test("Desktop settings service rejects a stale task-scoped mutation", async () => {
   const noop = () => {};
   const service = new DesktopSettingsService({

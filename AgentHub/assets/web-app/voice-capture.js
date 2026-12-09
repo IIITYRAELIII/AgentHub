@@ -47,7 +47,7 @@
     }
   }
 
-  async function upload(blob, control, signal) {
+  async function upload(blob, control, signal, language) {
     const id = crypto.randomUUID();
     const audio = new Uint8Array(await blob.arrayBuffer());
     const count = Math.ceil(audio.length / chunkBytes);
@@ -58,7 +58,7 @@
       if (result?.accepted !== true) throw new Error("Hub не подтвердил получение записи.");
     }
     signal?.throwIfAborted();
-    return control("voice-dictation-finish", { id, count });
+    return control("voice-dictation-finish", { id, count, language });
   }
 
   window.AgentHubVoiceCapture = Object.freeze({ open, upload });

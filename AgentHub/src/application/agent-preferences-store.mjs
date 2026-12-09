@@ -1,4 +1,5 @@
 import { isCodexPriorityModel } from "../domain/codex-model-order.mjs";
+import { VOICE_INPUT_LANGUAGES } from "../domain/voice-input-language.mjs";
 
 function oneOf(value, allowed, fallback) {
   return allowed.has(value) ? value : fallback;
@@ -202,6 +203,7 @@ export class AgentPreferencesStore {
   get pinnedWorkspaceStreams() { return structuredClone(this.values.pinnedWorkspaceStreams); }
   get quickMessages() { return structuredClone(this.values.quickMessages); }
   get quickMessageActionMode() { return this.values.quickMessageActionMode; }
+  get voiceInputLanguage() { return this.values.voiceInputLanguage; }
   get defaultCodexModel() { return this.defaults.codexModel; }
   get defaultCodexReasoningEffort() { return this.defaults.codexReasoningEffort; }
   get defaultCodexCollaborationMode() { return this.defaults.codexCollaborationMode; }
@@ -289,6 +291,11 @@ export class AgentPreferencesStore {
 
   setQuickMessageActionMode(value) {
     return this.#set("quickMessageActionMode", quickMessageActionMode(value));
+  }
+
+  setVoiceInputLanguage(value) {
+    if (!VOICE_INPUT_LANGUAGES.includes(value)) throw new Error("Неизвестный язык голосового ввода");
+    return this.#set("voiceInputLanguage", value);
   }
 
   #set(name, value) {
@@ -405,6 +412,7 @@ export class AgentPreferencesStore {
       pinnedWorkspaceStreams: pinnedWorkspaceStreams(snapshot.pinnedWorkspaceStreams),
       quickMessages: quickMessages(snapshot.quickMessages),
       quickMessageActionMode: quickMessageActionMode(snapshot.quickMessageActionMode),
+      voiceInputLanguage: VOICE_INPUT_LANGUAGES.includes(snapshot.voiceInputLanguage) ? snapshot.voiceInputLanguage : null,
       codexCatalogInitialized: snapshot.codexCatalogInitialized === true,
       codexCatalogSeen: modelIds(snapshot.codexCatalogSeen),
       codexCatalogNovel: modelIds(snapshot.codexCatalogNovel),

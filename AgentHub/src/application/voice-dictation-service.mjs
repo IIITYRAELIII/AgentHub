@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DEFAULT_VOICE_INPUT_LANGUAGE } from "../domain/voice-input-language.mjs";
 
 const chunkLimit = 24 * 1024;
 const recordingLimit = 512 * 1024;
@@ -14,9 +15,31 @@ function keyFor(id, context) {
   return JSON.stringify([context.source, context.userId ?? "", context.deviceId ?? "", id]);
 }
 
-export function createVoiceDictationService({ recognize }) {
+export function createVoiceDictationService({
+  recognize, getLanguage = () => null, packageAvailable, preparePackage,
+}) {
   const recordings = new Map();
   let profile = Promise.resolve();
+
+  function runOnProfile(effect) {
+    const signal = AbortSignal.timeout(retentionMs);
+    const result = profile.then(() => {
+      signal.throwIfAborted();
+      return effect(signal);
+    });
+    profile = result.then(() => {}, () => {});
+    return result;
+  }
+
+  async function languagePackage({ download } = {}) {
+    const configuredLanguage = getLanguage();
+    const language = configuredLanguage ?? DEFAULT_VOICE_INPUT_LANGUAGE;
+    if (download != null) {
+      if (download !== configuredLanguage) throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
+      await runOnProfile(signal => preparePackage(language, signal));
+    }
+    return { language, configured: configuredLanguage != null, installed: await packageAvailable(language) };
+  }
 
   function retain(key, record) {
     clearTimeout(record.expiry);
@@ -53,7 +76,7 @@ export function createVoiceDictationService({ recognize }) {
     return { accepted: true };
   }
 
-  function finish({ id, count }, context) {
+  function finish({ id, count, language }, context) {
     const key = keyFor(id, context);
     const record = recordings.get(key);
     if (!record) throw new Error("Запись диктовки не получена.");
@@ -61,21 +84,26 @@ export function createVoiceDictationService({ recognize }) {
       || Array.from({ length: count }, (_value, index) => index).some(index => !record.hashes.has(index))) {
       throw new Error("Получена неполная запись диктовки.");
     }
-    if (record.result) return record.result;
+    if (record.result) {
+      if (language && language !== record.language) throw new Error("Язык этой диктовки уже выбран.");
+      return record.result;
+    }
+    const configuredLanguage = getLanguage() ?? DEFAULT_VOICE_INPUT_LANGUAGE;
+    if (language && language !== configuredLanguage) {
+      throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
+    }
+    record.language = configuredLanguage;
     const bytes = Buffer.concat(Array.from({ length: count }, (_value, index) => record.chunks.get(index)));
     record.chunks.clear();
     clearTimeout(record.expiry);
     // The dedicated Chromium profile can be open in only one process.
-    const signal = AbortSignal.timeout(retentionMs);
-    record.result = profile.then(async () => {
-      signal.throwIfAborted();
-      const text = await recognize(bytes, signal);
+    record.result = runOnProfile(async signal => {
+      const text = await recognize(bytes, signal, record.language);
       return { text };
     });
-    profile = record.result.then(() => {}, () => {});
     void profile.then(() => retain(key, record));
     return record.result;
   }
 
-  return { chunk, finish };
+  return { chunk, finish, languagePackage };
 }
