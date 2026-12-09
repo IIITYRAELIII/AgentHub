@@ -3945,12 +3945,21 @@ test("Worker and Hub bind dictation and its receipt to the authenticated device"
   const attempts = [];
   const contexts = [];
   const delivered = new Map();
+  const previewReady = Promise.withResolvers();
   const service = createVoiceDictationService({
     getLanguage: () => "en-US",
     packageAvailable: () => true,
     recognize(bytes) {
       attempts.push(bytes.toString());
       return "synthetic transcript";
+    },
+    async recognizeLive({ frames, signal, onPreview }) {
+      for await (const frame of frames(signal)) {
+        attempts.push(frame.readInt16LE());
+        onPreview("partial");
+        previewReady.resolve();
+      }
+      return "complete";
     },
   });
   const publisher = new MiniAppPublisher({
@@ -4041,6 +4050,24 @@ test("Worker and Hub bind dictation and its receipt to the authenticated device"
       ["voice-dictation-finish", secondDevice],
       ["voice-dictation-finish", firstDevice],
     ].map(([action, { device }]) => ({ action, source: "trusted-device", userId: "42", deviceId: device.id })));
+
+    const liveId = randomUUID();
+    const live = await run({ id: randomUUID(), action: "voice-dictation-start", params: { id: liveId, streaming: true } }, first);
+    assert.equal(live.result.streaming, true);
+    const livePart = (index, audio) => ({
+      id: randomUUID(), action: "voice-dictation-chunk",
+      params: { id: liveId, index, audio, streaming: true, language: "en-US", ticket: live.result.ticket },
+    });
+    const initial = livePart(0, "AQA=");
+    assert.deepEqual((await run(initial, first)).result, { accepted: true });
+    await previewReady.promise;
+    const next = livePart(1, "AgA=");
+    assert.deepEqual((await run(next, first)).result, { accepted: true, preview: "partial", revision: 1 });
+    assert.equal((await storage.get(`control:command:${next.id}`)).params, undefined);
+    assert.equal((await receipt(next.id, second)).status, 404);
+    const liveFinish = { id: randomUUID(), action: "voice-dictation-finish", params: { id: liveId, count: 2, language: "en-US" } };
+    assert.deepEqual((await run(liveFinish, first)).result, { text: "complete" });
+    assert.deepEqual(attempts, ["audio", 1, 2]);
   } finally {
     await publisher.close();
     await rm(root, { recursive: true, force: true });

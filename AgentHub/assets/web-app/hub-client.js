@@ -2903,8 +2903,18 @@ async function controlTransport(action, params = {}, signal) {
 }
 
 window.AgentHubVoiceControl = Object.freeze({
-  request: (action, params, signal) => control(action, { ...params, clientTraceId: params.id }, { signal }),
-  openInBrowser: ({ id, language, ticket }) => bridgeCall("voice-dictation-window", { recordingId: id, language, ticket }),
+  request(action, params, signal) {
+    if (action !== "voice-dictation-chunk" || params.streaming !== true || params.index === 0) {
+      return control(action, { ...params, clientTraceId: params.id }, { signal });
+    }
+    const started = performance.now();
+    return controlTransport(action, params, signal).catch(error => {
+      commandTrace.record("ui-control", action, performance.now() - started, params.id, {}, Date.now(), "failed");
+      throw error;
+    });
+  },
+  openInBrowser: ({ id, language, ticket, streaming }) => bridgeCall("voice-dictation-window",
+    { recordingId: id, language, ticket, streaming }),
   async initializeLanguage(signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value: "en-US", initialize: true }, { signal });
     applySnapshot(snapshot);

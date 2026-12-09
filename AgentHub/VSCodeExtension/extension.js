@@ -352,6 +352,7 @@ class WorkLogViewProvider {
           recordingId: message.params?.recordingId,
           language: message.params?.language,
           ticket: message.params?.ticket,
+          streaming: message.params?.streaming === true,
           openExternal: href => vscode.env.openExternal(vscode.Uri.parse(href)),
           signal,
         });

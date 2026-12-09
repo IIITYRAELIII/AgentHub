@@ -8,6 +8,7 @@ const path = require("node:path");
 
 const CHUNK_BYTES = 24 * 1024;
 const MAX_BYTES = 512 * 1024;
+const MAX_LIVE_JSON_BYTES = CHUNK_BYTES * 4 / 3 + 1024;
 
 async function transcribe(bridge, audio, signal, { recordingId, language, ticket }) {
   const id = recordingId;
@@ -24,11 +25,24 @@ async function transcribe(bridge, audio, signal, { recordingId, language, ticket
   return bridge.control("voice-dictation-finish", { id, count, language, clientTraceId: id });
 }
 
-async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, recordingId, language, ticket }) {
+async function readCaptureBody(request, limit) {
+  const fragments = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw new Error("Запись превышает размер запроса Hub.");
+    fragments.push(chunk);
+  }
+  if (!size) throw new Error("Микрофон не записал звук.");
+  return Buffer.concat(fragments);
+}
+
+async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, recordingId, language, ticket, streaming = false }) {
   const assets = path.join(runtimeRoot, "assets", "web-app");
-  const [html, script] = await Promise.all([
-    readFile(path.join(assets, "voice-capture.html")),
+  const [html, script, worklet] = await Promise.all([
+    readFile(path.join(assets, "voice-capture.html"), "utf8"),
     readFile(path.join(assets, "voice-capture.js")),
+    streaming && readFile(path.join(assets, "voice-pcm-worklet.js")),
   ]);
   signal.throwIfAborted();
   const base = "/" + randomBytes(24).toString("base64url") + "/";
@@ -39,16 +53,21 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
   let origin;
   let inFlight = false;
   let submittedAudio;
+  let liveStarted = false;
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("X-Content-Type-Options", "nosniff");
-    response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
     if (request.method === "GET" && request.url === base) {
-      return response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
+      return response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+        .end(streaming ? html.replace("data-voice-capture-window", 'data-voice-capture-window data-streaming="true"') : html);
     }
     if (request.method === "GET" && request.url === base + "voice-capture.js") {
       return response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(script);
+    }
+    if (request.method === "GET" && worklet && request.url === base + "voice-pcm-worklet.js") {
+      return response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" }).end(worklet);
     }
     if (request.method !== "POST" || request.headers.origin !== origin) {
       return response.writeHead(404).end();
@@ -58,20 +77,37 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
       cancelled.abort();
       return;
     }
-    if (request.url !== base + "audio") return response.writeHead(404).end();
     const reply = (code, body) => response.writeHead(code, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+    const liveChunk = streaming && request.url === base + "live-chunk";
+    const liveFinish = streaming && request.url === base + "live-finish";
+    if (liveChunk || liveFinish) {
+      try {
+        captureSignal.throwIfAborted();
+        const { index, audio, after, count } = JSON.parse(await readCaptureBody(request, MAX_LIVE_JSON_BYTES));
+        const id = recording.recordingId;
+        liveStarted = true;
+        const params = liveChunk ? { index, audio, after, ticket, streaming: true } : { count };
+        const result = await bridge.control(liveChunk ? "voice-dictation-chunk" : "voice-dictation-finish", {
+          ...params, id, language, clientTraceId: id,
+        });
+        if (liveFinish) {
+          liveStarted = false;
+          if (!response.destroyed) reply(200, {});
+          resolve(result);
+        } else if (!response.destroyed) {
+          reply(200, result);
+        }
+      } catch (error) {
+        if (!response.destroyed) reply(400, { error: error.message, terminal: true });
+        reject(error);
+      }
+      return;
+    }
+    if (request.url !== base + "audio" || liveStarted) return response.writeHead(404).end();
     if (inFlight) return reply(409, { error: "Hub ещё обрабатывает запись.", retry: "upload" });
     inFlight = true;
     try {
-      const fragments = [];
-      let size = 0;
-      for await (const chunk of request) {
-        size += chunk.length;
-        if (size > MAX_BYTES) throw new Error("Запись превышает размер запроса Hub.");
-        fragments.push(chunk);
-      }
-      if (!size) throw new Error("Микрофон не записал звук.");
-      const audio = Buffer.concat(fragments);
+      const audio = await readCaptureBody(request, MAX_BYTES);
       if (submittedAudio && !submittedAudio.equals(audio)) {
         return reply(409, { error: "Можно повторить отправку только исходной записи.", retry: "upload" });
       }
@@ -107,6 +143,10 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
   } finally {
     captureSignal.removeEventListener("abort", abort);
     server.close();
+    if (liveStarted) {
+      const id = recording.recordingId;
+      void bridge.control("voice-dictation-finish", { id, cancel: true, clientTraceId: id }).catch(() => {});
+    }
   }
 }
 

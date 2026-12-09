@@ -2233,6 +2233,16 @@ html[data-view="chat"][data-surface][data-theme] {
   justify-self: end;
 }
 
+.composer-voice-preview {
+  color: var(--dialog-text-2);
+  font-size: 13px;
+  line-height: 1.4;
+  max-height: 4.2em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 6px;
+}
+
 .composer-voice {
   color: var(--dialog-text-2);
   flex: none;

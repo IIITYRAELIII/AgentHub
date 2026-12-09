@@ -4,6 +4,9 @@ import { DEFAULT_VOICE_INPUT_LANGUAGE, VOICE_INPUT_LANGUAGES } from "../domain/v
 const chunkLimit = 24 * 1024;
 const recordingLimit = 512 * 1024;
 const maxChunks = Math.ceil(recordingLimit / chunkLimit);
+const liveChunkLimit = 12_800; // 400 ms of mono PCM at 16 kHz.
+const maxLiveChunks = 400;
+const liveIdleMs = 30_000;
 const retentionMs = 180_000;
 const maxRecordings = 24;
 const recordingId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
@@ -16,7 +19,7 @@ function keyFor(id, context) {
 }
 
 export function createVoiceDictationService({
-  recognize, getLanguage = () => null, packageAvailable, preparePackage, warmRecognizer, commandTrace,
+  recognize, recognizeLive, getLanguage = () => null, packageAvailable, preparePackage, warmRecognizer, commandTrace,
 }) {
   const recordings = new Map();
   const admissionSecret = randomBytes(32);
@@ -67,7 +70,18 @@ export function createVoiceDictationService({
 
   function retain(key, record) {
     clearTimeout(record.expiry);
-    record.expiry = setTimeout(() => recordings.delete(key), retentionMs).unref();
+    const active = record.live && !record.result && !record.live.error;
+    record.expiry = setTimeout(() => {
+      if (active) abandonLive(key, record, new Error("Прервалась передача записи диктовки."));
+      else recordings.delete(key);
+    }, active ? liveIdleMs : retentionMs).unref();
+  }
+
+  function abandonLive(key, record, error) {
+    record.live.error = error;
+    record.chunks.clear();
+    record.live.controller.abort(error);
+    retain(key, record);
   }
 
   function registerRecording(key, language) {
@@ -78,7 +92,7 @@ export function createVoiceDictationService({
     return record;
   }
 
-  async function start({ id }, context) {
+  async function start({ id, streaming }, context) {
     const key = keyFor(id, context);
     for (;;) {
       const configured = getLanguage();
@@ -91,17 +105,74 @@ export function createVoiceDictationService({
         const trace = traceFor(id, context);
         void runOnProfile(signal => warmRecognizer(language, signal, trace), trace).catch(() => {});
       }
-      return { admitted: true, language, ticket: admissionTicket(key, language) };
+      return {
+        admitted: true, language, ticket: admissionTicket(key, language),
+        ...(streaming === true && recognizeLive ? { streaming: true } : {}),
+      };
     }
   }
 
-  function chunk({ id, index, audio, language, ticket }, context) {
+  async function* pcmFrames(record, signal) {
+    let index = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const frame = record.chunks.get(index);
+      if (frame) {
+        record.chunks.delete(index);
+        index += 1;
+        yield frame;
+        continue;
+      }
+      if (record.result) return;
+      const ready = Promise.withResolvers();
+      record.live.wake = ready.resolve;
+      signal.addEventListener("abort", ready.resolve, { once: true });
+      try { await ready.promise; }
+      finally {
+        signal.removeEventListener("abort", ready.resolve);
+        record.live.wake = null;
+      }
+    }
+  }
+
+  function startLive(record, trace) {
+    const live = { controller: new AbortController(), revision: 0 };
+    record.live = live;
+    const started = performance.now();
+    live.done = runOnProfile(async profileSignal => {
+      const signal = AbortSignal.any([profileSignal, live.controller.signal]);
+      signal.throwIfAborted();
+      const text = await recognizeLive({
+        language: record.language, signal, frames: nextSignal => pcmFrames(record, nextSignal), trace,
+        onPreview(text) {
+          if (!text || text === live.text) return;
+          if (!live.revision) {
+            live.firstPreviewAt = performance.now();
+            trace?.("voice-dictation-preview-ready", live.firstPreviewAt - started, "succeeded");
+          }
+          live.text = text;
+          live.revision += 1;
+        },
+      });
+      return { text };
+    }, trace);
+    void live.done.catch(error => {
+      live.error = error;
+      record.chunks.clear();
+      trace?.("voice-dictation-live-settle", performance.now() - started, "failed",
+        { reason: live.controller.signal.aborted ? "cancelled-or-idle" : "recognizer-error" });
+    });
+  }
+
+  function chunk({ id, index, audio, language, ticket, streaming = false, after }, context) {
     const key = keyFor(id, context);
-    if (!Number.isInteger(index) || index < 0 || index >= maxChunks || typeof audio !== "string"
+    const live = streaming === true;
+    if (!Number.isInteger(index) || index < 0 || index >= (live ? maxLiveChunks : maxChunks) || typeof audio !== "string"
       || !audio.length || audio.length > chunkLimit * 4 / 3 || audio.length % 4
       || !/^[a-z0-9+/]+={0,2}$/iu.test(audio)) {
       throw new Error("Повреждён фрагмент записи диктовки.");
     }
+    if (live && (!recognizeLive || !ticket)) throw new Error("Потоковая диктовка недоступна.");
     if (ticket != null || language != null) {
       if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(ticket) || !VOICE_INPUT_LANGUAGES.includes(language)
         || !timingSafeEqual(Buffer.from(ticket), Buffer.from(admissionTicket(key, language)))) {
@@ -109,27 +180,56 @@ export function createVoiceDictationService({
       }
     }
     // Chunks from earlier clients omit the admission ticket and language.
-    const record = recordings.get(key) ?? registerRecording(key, language);
-    if (ticket != null && record.language !== language) throw new Error("Язык этой диктовки уже выбран.");
     const bytes = Buffer.from(audio, "base64");
+    if (live && (bytes.length > liveChunkLimit || bytes.length % 2 !== 0)) {
+      throw new Error("Повреждён фрагмент записи диктовки.");
+    }
+    let record = recordings.get(key);
+    if (!record) {
+      record = registerRecording(key, language);
+      if (live) {
+        const trace = traceFor(id, context);
+        trace?.("voice-dictation-live-first-frame", 0, "succeeded", { encodedBytes: bytes.length });
+        startLive(record, trace);
+      }
+    }
+    if (ticket != null && record.language !== language) throw new Error("Язык этой диктовки уже выбран.");
+    if (Boolean(record.live) !== live) throw new Error("Формат этой диктовки уже выбран.");
+    const preview = record.live;
+    const receipt = () => {
+      if (!(preview?.revision > (Number.isSafeInteger(after) ? after : 0))) return { accepted: true };
+      if (!preview.sentPreview) {
+        preview.sentPreview = true;
+        traceFor(id, context)?.("voice-dictation-preview-response", performance.now() - preview.firstPreviewAt, "succeeded");
+      }
+      return { accepted: true, preview: preview.text, revision: preview.revision };
+    };
     const hash = createHash("sha256").update(bytes).digest("hex");
     if (record.hashes.has(index)) {
       if (record.hashes.get(index) !== hash) throw new Error("Фрагмент диктовки был заменён.");
-      return { accepted: true };
+      return receipt();
     }
-    if (record.result || record.size + bytes.length > recordingLimit) {
+    if (record.live?.error) throw record.live.error;
+    if (record.result || (!live && record.size + bytes.length > recordingLimit)) {
       throw new Error("Запись диктовки уже принята или превышает размер запроса Hub.");
     }
     record.chunks.set(index, bytes);
     record.hashes.set(index, hash);
     record.size += bytes.length;
     retain(key, record);
-    return { accepted: true };
+    preview?.wake?.();
+    return receipt();
   }
 
-  function finish({ id, count, language }, context) {
+  function finish({ id, count, language, cancel }, context) {
     const key = keyFor(id, context);
     const record = recordings.get(key);
+    if (cancel === true) {
+      if (record?.live && !record.result && !record.live.error) {
+        abandonLive(key, record, new Error("Диктовка отменена."));
+      }
+      return { cancelled: true };
+    }
     if (!record) throw new Error("Запись диктовки не получена.");
     if (!Number.isInteger(count) || count < 1 || count !== record.hashes.size
       || Array.from({ length: count }, (_value, index) => index).some(index => !record.hashes.has(index))) {
@@ -143,11 +243,22 @@ export function createVoiceDictationService({
     }
     if (record.result) return record.result;
     record.language = recordingLanguage;
-    const bytes = Buffer.concat(Array.from({ length: count }, (_value, index) => record.chunks.get(index)));
-    record.chunks.clear();
     clearTimeout(record.expiry);
     const trace = traceFor(id, context);
-    trace?.("voice-dictation-audio-ready", 0, "succeeded", { encodedBytes: bytes.length, chunks: count });
+    trace?.("voice-dictation-audio-ready", 0, "succeeded", { encodedBytes: record.size, chunks: count });
+    if (record.live) {
+      const stopped = performance.now();
+      record.result = record.live.done;
+      record.live.wake?.();
+      const settled = outcome => {
+        trace?.("voice-dictation-live-finish", performance.now() - stopped, outcome);
+        retain(key, record);
+      };
+      void record.result.then(() => settled("succeeded"), () => settled("failed"));
+      return record.result;
+    }
+    const bytes = Buffer.concat(Array.from({ length: count }, (_value, index) => record.chunks.get(index)));
+    record.chunks.clear();
     // The dedicated Chromium profile can be open in only one process.
     record.result = runOnProfile(async signal => {
       const text = await recognize(bytes, signal, record.language, trace);

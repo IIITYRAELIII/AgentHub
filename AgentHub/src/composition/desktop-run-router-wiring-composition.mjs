@@ -33,6 +33,7 @@ export function createDesktopRunRouterWiring({
     warmRecognizer: dictationEngine.warm,
     preparePackage: dictationEngine.preparePackage,
     recognize: dictationEngine.recognize,
+    recognizeLive: dictationEngine.recognizeLive,
   });
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))

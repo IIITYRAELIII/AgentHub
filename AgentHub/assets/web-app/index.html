@@ -34,6 +34,7 @@
   <script src="/composer-shortcuts.js" defer></script>
   <script src="/composer-emoji-picker.js" defer></script>
   <script src="/voice-capture.js" defer></script>
+  <link rel="agent-hub-worklet" href="/voice-pcm-worklet.js">
   <script src="/background-motion-preference.js" defer></script>
   <script src="/activity-rail-preference.js" defer></script>
   <script src="/background-image-resolver.js" defer></script>
@@ -655,6 +656,7 @@
           <div class="composer-quick-messages" data-composer-quick-messages hidden
             aria-label="Prompt-шаблоны"></div>
           <div class="attachments" data-attachments hidden aria-label="Вложения"></div>
+          <div class="composer-voice-preview" data-composer-voice-preview hidden></div>
           <div class="composer-main">
             <button type="button" class="icon-button chat-back" data-action="pane-tasks" title="К списку задач">
               <svg data-phosphor-icon="caret-left" viewBox="0 0 256 256" aria-hidden="true">

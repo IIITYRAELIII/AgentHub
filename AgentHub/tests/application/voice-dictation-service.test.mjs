@@ -137,3 +137,71 @@ test("recognizer warmup overlaps capture without delaying admission or stacking 
   assert.deepEqual(await result, { text: "Текст" });
   assert.deepEqual(steps, [["warm", "ru-RU"], ["recognize", "ru-RU"]]);
 });
+
+test("live dictation returns a preview before Stop and feeds each ordered frame once", async () => {
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const actor = { source: "trusted-device", deviceId: "a" };
+  const framesSeen = [];
+  const previewReady = Promise.withResolvers();
+  const traceSpans = [];
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    commandTrace: { recordBestEffort: span => traceSpans.push(span) },
+    async recognizeLive({ frames, signal, onPreview }) {
+      for await (const frame of frames(signal)) {
+        framesSeen.push(frame.readInt16LE());
+        onPreview("мои слова");
+        previewReady.resolve();
+      }
+      return "мои слова целиком";
+    },
+  });
+  const { streaming, language, ticket } = await service.start({ id, streaming: true }, actor);
+  assert.equal(streaming, true);
+  const part = (index, audio, after) => ({ id, index, audio, after, streaming: true, language, ticket });
+  assert.throws(() => service.chunk(part(0, "AQA="), { ...actor, deviceId: "b" }), /недоступен/u);
+  service.chunk(part(1, "AgA="), actor);
+  service.chunk(part(0, "AQA="), actor);
+  await previewReady.promise;
+  assert.deepEqual(service.chunk(part(0, "AQA="), actor), { accepted: true, preview: "мои слова", revision: 1 });
+  assert.deepEqual(service.chunk(part(1, "AgA=", 1), actor), { accepted: true });
+  assert.throws(() => service.chunk(part(1, "AwA="), actor), /заменён/u);
+  assert.throws(() => service.finish({ id, count: 3, language }, actor), /неполная/u);
+  const final = service.finish({ id, count: 2, language }, actor);
+  assert.equal(service.finish({ id, count: 2, language }, actor), final);
+  assert.deepEqual(await final, { text: "мои слова целиком" });
+  assert.deepEqual(framesSeen, [1, 2]);
+  assert.deepEqual(traceSpans.map(span => span.stage), [
+    "voice-dictation-live-first-frame", "voice-dictation-profile-wait", "voice-dictation-preview-ready",
+    "voice-dictation-preview-response", "voice-dictation-audio-ready", "voice-dictation-live-finish",
+  ]);
+  assert.ok(traceSpans.every(span => span.commandId === id));
+  assert.doesNotMatch(JSON.stringify(traceSpans), /мои слова/u);
+});
+
+test("cancelling live capture releases the profile and never feeds a replayed frame", async () => {
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const other = "0142c7af-443d-4c8f-a269-8428a650e62a";
+  const actor = { source: "trusted-device", deviceId: "a" };
+  const started = Promise.withResolvers();
+  const traceSpans = [];
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    commandTrace: { recordBestEffort: span => traceSpans.push(span) },
+    async recognizeLive({ frames, signal }) {
+      for await (const _frame of frames(signal)) started.resolve();
+    },
+    recognize: () => "другая запись",
+  });
+  const { language, ticket } = await service.start({ id, streaming: true }, actor);
+  const first = { id, language, ticket, streaming: true, index: 0, audio: "AQA=" };
+  service.chunk(first, actor);
+  await started.promise;
+  assert.deepEqual(service.finish({ id, cancel: true }, actor), { cancelled: true });
+  assert.throws(() => service.chunk({ ...first, index: 1 }, actor), /отменена/u);
+  service.chunk({ id: other, index: 0, audio: "YXVkaW8=" }, actor);
+  assert.deepEqual(await service.finish({ id: other, count: 1 }, actor), { text: "другая запись" });
+  assert.ok(traceSpans.some(span => span.commandId === id && span.stage === "voice-dictation-live-settle" && span.outcome === "failed"));
+});
