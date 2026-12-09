@@ -4699,18 +4699,21 @@ function syncStreamTabsOverflow() {
   if (!track || !overflow || !count) return;
   groups.forEach((group) => { group.hidden = false; });
   overflow.hidden = true;
-  if (track.scrollWidth <= track.clientWidth + 1) {
+  const trailingDividerSpace = groups.length && streamTabs.dataset.streamCardGapMode === "on"
+    ? (parseFloat(getComputedStyle(track).columnGap) || 0) + 1
+    : 0;
+  const fits = trailingDividerSpace
+    ? groups.at(-1).getBoundingClientRect().right + trailingDividerSpace <= track.getBoundingClientRect().right
+    : track.scrollWidth <= track.clientWidth + 1;
+  if (fits) {
     menuItems.forEach((item) => { item.hidden = true; });
     return;
   }
   overflow.hidden = false;
-  const availableWidth = track.clientWidth;
-  const widths = groups.map(group => group.getBoundingClientRect().width);
-  let used = 0;
+  const availableRight = track.getBoundingClientRect().right - trailingDividerSpace;
   let visible = 0;
-  for (const width of widths) {
-    if (visible && used + width > availableWidth) break;
-    used += width;
+  for (const group of groups) {
+    if (visible && group.getBoundingClientRect().right > availableRight) break;
     visible += 1;
   }
   groups.forEach((group, index) => { group.hidden = index >= visible; });
