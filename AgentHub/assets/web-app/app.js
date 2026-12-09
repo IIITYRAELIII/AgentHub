@@ -1202,6 +1202,13 @@ function defaultModelForAgent(provider, models) {
   return models[0]?.value ?? models[0] ?? "";
 }
 
+function newStreamModelForAgent(provider) {
+  const models = state.options.modelOptionsByProvider?.[provider]
+    ?? (provider === "codex" ? state.options.model : []);
+  return defaultModelForAgent(provider, models)
+    || (provider === "codex" ? state.options.codexStreamModelFallback || "gpt-5.6-terra" : "");
+}
+
 function modelDefaultButton(option) {
   const button = el("button", {
     class: "themed-select-model-default", type: "button", tabindex: "-1",
@@ -12583,17 +12590,15 @@ function openDialogSettings() {
 
 function openNewStreamCard(workspaceId) {
   if (dialogSettings.open || !workspaceCatalogItem(workspaceId)) return;
-  const models = state.options.modelOptionsByProvider?.codex ?? state.options.model;
   streamCardReturnFocus = document.activeElement;
   streamCardDraft = {
     workspaceId,
-    waitingForModelCatalog: !models.length,
+    modelChosen: false,
     values: {
       name: "",
       rules: "",
       settings: {
         provider: "codex",
-        model: defaultModelForAgent("codex", models) || state.options.codexStreamModelFallback || "gpt-5.6-terra",
         reasoning: "high",
         mode: state.options.newStreamMode ?? "",
         workingDirectory: "",
@@ -12648,6 +12653,7 @@ function saveStreamCard() {
       name: name.trim() || null,
       rules,
       settings: { ...settings, workingDirectory: dialogWorkingDirectory.value.trim() },
+      automaticModel: draft.modelChosen ? undefined : () => newStreamModelForAgent(settings.provider),
     }, () => streamCardDraft === draft, () => setDialogSettingsOpen(false));
     return;
   }
@@ -13269,7 +13275,10 @@ function renderDialogSettings() {
     dialogStreamName.required = !newStream;
   }
   const openCode = effectiveProvider === "opencode";
-  if (streamCardDraft?.waitingForModelCatalog && state.options.modelOptionsByProvider?.[effectiveProvider]?.length) {
+  if (newStream && !streamCardDraft.modelChosen) {
+    selection.model = settings.model = newStreamModelForAgent(effectiveProvider);
+  } else if (!newStream && streamCardDraft?.waitingForModelCatalog
+    && state.options.modelOptionsByProvider?.[effectiveProvider]?.length) {
     selection.model = settings.model = defaultModelForAgent(effectiveProvider, state.options.modelOptionsByProvider[effectiveProvider]);
     streamCardDraft.waitingForModelCatalog = false;
   }
@@ -13430,11 +13439,16 @@ function selectDialogSetting(group, value) {
   const settings = streamCardDraft?.values.settings;
   if (!settings || (group === "provider" && !streamCardDraft.workspaceId && !task?.draftStream)) return;
   settings[group] = value;
+  if (group === "model" && streamCardDraft.workspaceId) streamCardDraft.modelChosen = true;
   if (group === "provider") {
     if (value === "opencode") emit("opencode:models");
-    const models = state.options.modelOptionsByProvider?.[value] ?? [];
-    settings.model = defaultModelForAgent(value, models);
-    streamCardDraft.waitingForModelCatalog = !models.length;
+    if (streamCardDraft.workspaceId) {
+      streamCardDraft.modelChosen = false;
+    } else {
+      const models = state.options.modelOptionsByProvider?.[value] ?? [];
+      settings.model = defaultModelForAgent(value, models);
+      streamCardDraft.waitingForModelCatalog = !models.length;
+    }
     const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
     if (value !== "opencode" && !efforts.some((option) => option.value === settings.reasoning)) {
       settings.reasoning = efforts[0]?.value ?? "";
@@ -15096,6 +15110,10 @@ const AgentHub = {
   },
   setDefaultModelsByProvider(defaultModelsByProvider) {
     state.options.defaultModelsByProvider = defaultModelsByProvider;
+    if (streamCardDraft?.workspaceId && !streamCardDraft.modelChosen) {
+      const settings = streamCardDraft.values.settings;
+      if (settings.model !== newStreamModelForAgent(settings.provider)) renderDialogSettings();
+    }
     dialogSettings.querySelector('select[data-dialog-options="model"]')?.__themedSelect?.updateModelDefaults();
   },
   setModelCatalogRefreshing(refreshing) {

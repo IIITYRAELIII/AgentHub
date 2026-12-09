@@ -35,3 +35,7 @@ identity observes the committed row and cannot edit it or allocate a second Stre
 Existing clients can still create a Stream without an explicit UUID. The tab
 opens after the catalog acknowledges creation. The first send owns Thread
 creation, and the star action remains a separate provider preference.
+The draft follows the automatically selected model until an explicit model
+choice. Saving an automatic choice waits for any in-flight default write for
+that provider and resolves the effective model again. An explicit choice is
+submitted unchanged, including when a preference write fails.

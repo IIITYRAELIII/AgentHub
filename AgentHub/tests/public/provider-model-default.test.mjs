@@ -4,6 +4,94 @@ import { launchBrowser, openFixture, snapshot } from "./composer-production.fixt
 
 const modelOptions = (...values) => values.map(value => ({ value, label: value }));
 
+for (const [outcome, saveBeforeResult, expected] of [
+  ["confirmed", true, "Codex-B"],
+  ["refused", true, "Codex-A"],
+  ["refused", false, "Codex-A"],
+  ["manual", true, "Codex-C"],
+]) {
+  test(`new draft saves ${expected} when the default write is ${outcome} (early save: ${saveBeforeResult})`,
+    { timeout: 30_000 }, async () => {
+      const browser = await launchBrowser();
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const created = Promise.withResolvers();
+      try {
+        const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+        page.setDefaultTimeout(5_000);
+        const catalog = snapshot();
+        const workspace = catalog.workspaces[0];
+        const models = modelOptions("Codex-A", "Codex-B", "Codex-C");
+        catalog.tasks[0].streamSettings = workspace.streams[0].settings = { provider: "codex", model: "Codex-C" };
+        Object.assign(catalog.settings, { models, modelOptionsByProvider: { codex: models },
+          codexStreamModelFallback: "Codex-A", providerModelDefaults: { codex: { model: "Codex-A", revision: 1 } } });
+        await openFixture(page, { fixtureSnapshot: catalog, surface: "browser", localWeb: true });
+        const writes = [];
+        await page.route(url => url.pathname === "/api/control", async route => {
+          const { action, params } = route.request().postDataJSON();
+          if (action === "save-provider-model-default") {
+            started.resolve();
+            await release.promise;
+            if (outcome === "confirmed") {
+              return route.fulfill({ json: { ok: true, result: { provider: "codex", model: "Codex-B", revision: 2 } } });
+            }
+            return route.fulfill({ status: 409, json: { ok: false, error: "Synthetic default refusal" } });
+          }
+          if (action !== "create-stream") return route.fallback();
+          writes.push(params.settings.model);
+          const stream = { id: params.creationId, name: "New Codex", ordinal: 3, threads: [], settings: params.settings };
+          workspace.streams.push(stream);
+          catalog.version = "created-after-default-write";
+          await route.fulfill({ json: { ok: true, result: { ...catalog, createdStream: stream } } });
+          created.resolve();
+        });
+
+        await page.locator("[data-dialog-settings-toggle]").click();
+        const card = page.locator("[data-dialog-settings]");
+        const picker = card.getByRole("button", { name: "Модель", exact: true });
+        const menu = page.locator(".themed-select-menu:popover-open");
+        const model = card.locator('select[data-dialog-options="model"]');
+        const submit = card.locator("[data-stream-card-submit]");
+        await picker.click();
+        const star = menu.locator('[data-default-model="Codex-B"]');
+        await menu.getByRole("button", { name: "Codex-B", exact: true }).hover();
+        await star.click();
+        await started.promise;
+        assert.equal(await star.getAttribute("aria-pressed"), "true");
+        assert.equal(await model.inputValue(), "Codex-C");
+        await page.keyboard.press("Escape");
+        await card.getByRole("button", { name: "Отмена", exact: true }).click();
+        await page.locator('[data-action="stream-create"]:visible').first().click();
+        assert.equal(await model.inputValue(), "Codex-B");
+
+        if (outcome === "manual") {
+          await picker.click();
+          await menu.getByRole("button", { name: "Codex-C", exact: true }).click();
+          await submit.click();
+          await created.promise;
+          release.resolve();
+        } else if (saveBeforeResult) {
+          await submit.click();
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          assert.equal(await card.getAttribute("aria-busy"), "true");
+          assert.deepEqual(writes, []);
+          release.resolve();
+        } else {
+          release.resolve();
+          await page.getByText("Synthetic default refusal", { exact: true }).first().waitFor();
+          assert.equal(await model.inputValue(), expected);
+          await submit.click();
+        }
+
+        await card.waitFor({ state: "hidden" });
+        assert.deepEqual(writes, [expected]);
+      } finally {
+        release.resolve();
+        await browser.close();
+      }
+    });
+}
+
 test("the model star follows the latest intent and rolls back only to a confirmed default", { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const firstWrite = Promise.withResolvers();
@@ -46,6 +134,8 @@ test("the model star follows the latest intent and rolls back only to a confirme
     const star = name => menu.getByRole("button", { name: `По умолчанию: ${name}` });
     const pressed = name => star(name).getAttribute("aria-pressed");
     await settings.getByRole("button", { name: "Модель", exact: true }).click();
+    await menu.getByRole("button", { name: "Codex-A", exact: true }).click();
+    await settings.getByRole("button", { name: "Модель", exact: true }).click();
     assert.equal(await pressed("Codex-A"), "true");
     assert.equal(await star("Codex-C").evaluate(button => getComputedStyle(button).opacity), "0");
     await menu.getByRole("button", { name: "Codex-B", exact: true }).hover();
@@ -66,8 +156,9 @@ test("the model star follows the latest intent and rolls back only to a confirme
       document.querySelector("[data-provider-connection-retry]").click();
     }, stale);
     assert.equal(await pressed("Codex-C"), "true");
+    const secondRequest = page.waitForRequest(request => request.postDataJSON()?.params?.model === "Codex-C");
     firstWrite.resolve();
-    await page.waitForRequest(request => request.postDataJSON()?.params?.model === "Codex-C");
+    await secondRequest;
     assert.equal(await pressed("Codex-C"), "true");
     secondWrite.resolve();
     await page.getByText("Synthetic persistence refusal", { exact: true }).waitFor();

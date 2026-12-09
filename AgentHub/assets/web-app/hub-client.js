@@ -6458,11 +6458,16 @@ agentHub.on("stream:continue-provider", ({ streamId, provider }) => runAction(as
   if (created) replaceRoute(`#/chat/${encodeURIComponent(created.provider)}/${encodeURIComponent(created.threadId)}`);
   agentHub.showSelectedTask();
 }));
-agentHub.on("stream:create-card", ({ workspaceId, creationId, name, settings, rules, clientTraceId, resolve, reject }) => {
+agentHub.on("stream:create-card", ({
+  workspaceId, creationId, name, settings, automaticModel, rules, clientTraceId, resolve, reject,
+}) => {
   beginNavigation();
   return runAction(async () => {
+    const pendingDefault = automaticModel && pendingProviderModelDefaults.get(settings.provider);
+    if (pendingDefault) await pendingDefault.saved;
+    const streamSettings = automaticModel ? { ...settings, model: automaticModel() } : settings;
     const result = await control("create-stream", {
-      workspaceId, creationId, name, settings, rules, clientTraceId,
+      workspaceId, creationId, name, settings: streamSettings, rules, clientTraceId,
     });
     const streamId = String(result?.createdStream?.id ?? "");
     if (!streamId) throw new Error("Agent Hub не создал Stream");
