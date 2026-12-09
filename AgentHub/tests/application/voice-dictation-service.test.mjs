@@ -87,3 +87,30 @@ test("admission checks the latest setting and pins it for the original actor bef
   assert.deepEqual(await result, { text: "en-US" });
   assert.deepEqual(recognized, ["en-US"]);
 });
+
+test("failed recognition retains content-free timing under the original recording ID", async () => {
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const actor = { source: "trusted-device", transport: "worker", userId: "owner", deviceId: "device-a" };
+  const traces = [];
+  const audio = Buffer.from("private audio fixture");
+  const service = createVoiceDictationService({
+    commandTrace: { recordBestEffort: span => traces.push(span) },
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    recognize(_bytes, _signal, _language, trace) {
+      trace("voice-dictation-engine", 750, "failed", { result: "near-silence" });
+      throw new Error("В записи почти нет звука.");
+    },
+  });
+  const admission = await service.start({ id }, actor);
+  service.chunk({ id, index: 0, audio: audio.toString("base64"), language: "ru-RU", ticket: admission.ticket }, actor);
+  await assert.rejects(service.finish({ id, count: 1, language: "ru-RU" }, actor), /почти нет звука/u);
+  assert.deepEqual(traces.map(({ commandId, stage, outcome, transport, metadata }) =>
+    ({ commandId, stage, outcome, transport, metadata })), [
+    { commandId: id, transport: "worker", stage: "voice-dictation-audio-ready", outcome: "succeeded",
+      metadata: { encodedBytes: audio.length, chunks: 1 } },
+    { commandId: id, transport: "worker", stage: "voice-dictation-profile-wait", outcome: "succeeded", metadata: undefined },
+    { commandId: id, transport: "worker", stage: "voice-dictation-engine", outcome: "failed", metadata: { result: "near-silence" } },
+  ]);
+  assert.ok(traces.every(span => span.monotonicDurationMs >= 0));
+});

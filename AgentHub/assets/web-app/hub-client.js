@@ -2903,7 +2903,7 @@ async function controlTransport(action, params = {}, signal) {
 }
 
 window.AgentHubVoiceControl = Object.freeze({
-  request: (action, params, signal) => control(action, params, { signal }),
+  request: (action, params, signal) => control(action, { ...params, clientTraceId: params.id }, { signal }),
   openInBrowser: ({ id, language, ticket }) => bridgeCall("voice-dictation-window", { recordingId: id, language, ticket }),
   async saveLanguage(value, signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value }, { signal });

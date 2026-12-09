@@ -16,12 +16,12 @@ async function transcribe(bridge, audio, signal, { recordingId, language, ticket
     signal.throwIfAborted();
     const data = audio.subarray(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES);
     const receipt = await bridge.control("voice-dictation-chunk", {
-      id, index, audio: data.toString("base64"), language: ticket ? language : undefined, ticket,
+      id, index, audio: data.toString("base64"), language: ticket ? language : undefined, ticket, clientTraceId: id,
     });
     if (!receipt?.accepted) throw new Error("Hub не подтвердил получение записи.");
   }
   signal.throwIfAborted();
-  return bridge.control("voice-dictation-finish", { id, count, language });
+  return bridge.control("voice-dictation-finish", { id, count, language, clientTraceId: id });
 }
 
 async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, recordingId, language, ticket }) {

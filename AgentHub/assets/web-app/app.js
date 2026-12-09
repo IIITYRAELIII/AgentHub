@@ -10606,7 +10606,7 @@ async function prepareVoiceLanguage(id, signal) {
     const download = await askVoiceLanguage(admission.language, true);
     if (!download) return null;
     voiceRecordingLabel("Загружаю пакет диктовки…");
-    const packageStatus = await control.request("voice-dictation-package", { download }, signal);
+    const packageStatus = await control.request("voice-dictation-package", { download, id }, signal);
     if (packageStatus.language === download && !packageStatus.installed) {
       throw new Error("Пакет диктовки ещё не загружен.");
     }
@@ -10637,17 +10637,22 @@ composerVoice?.addEventListener("click", async () => {
   voiceRecording = target;
   const { signal } = target.controller;
   try {
-    const recording = await prepareVoiceLanguage(crypto.randomUUID(), signal);
+    const id = crypto.randomUUID();
+    const trace = window.AgentHubCommandTrace;
+    const measure = (step, operation) => trace
+      ? trace.measure("ui-control", "voice-dictation-" + step, operation, id)
+      : operation();
+    const recording = await prepareVoiceLanguage(id, signal);
     if (!recording) return;
     let result;
     if (window.__agentHubVscode) {
       voiceRecordingLabel("Диктовка в окне браузера");
-      result = await window.AgentHubVoiceControl.openInBrowser(recording);
+      result = await measure("capture-window", () => window.AgentHubVoiceControl.openInBrowser(recording));
     } else {
       voiceRecordingLabel("Подключаю микрофон…");
-      target.capture = await window.AgentHubVoiceCapture.open(signal);
+      target.capture = await measure("microphone", () => window.AgentHubVoiceCapture.open(signal));
       voiceRecordingLabel("Завершить запись", true);
-      const audio = await target.capture.recording;
+      const audio = await measure("recording", () => target.capture.recording);
       target.capture = null;
       voiceRecordingLabel("Распознаю…");
       result = await window.AgentHubVoiceCapture.upload(
@@ -10657,6 +10662,7 @@ composerVoice?.addEventListener("click", async () => {
     signal.throwIfAborted();
     const text = result?.text?.trim();
     if (!text) {
+      trace?.record("ui-control", "voice-dictation-empty-result", 0, id, {}, Date.now(), "failed");
       showToast("Речь не распознана. Попробуй ещё раз.");
       return;
     }
@@ -10665,12 +10671,19 @@ composerVoice?.addEventListener("click", async () => {
       return;
     }
     const draft = composerDraftSnapshot(task.taskId);
+    const renderStarted = performance.now();
     const separator = draft.text && !/\s$/u.test(draft.text) ? " " : "";
     composerDraftReconciliation.save(task.taskId, {
       ...draft, text: draft.text + separator + text,
     }, { userEdited: true });
-    if (state.selectedId === task.taskId) restoreDraft();
-    else showToast("Текст добавлен в исходный черновик.");
+    if (state.selectedId === task.taskId) {
+      restoreDraft();
+      trace?.afterPaint("ui-render", "voice-dictation-draft-paint", renderStarted, id, {},
+        null, () => state.selectedId === task.taskId);
+    } else {
+      trace?.record("ui-render", "voice-dictation-draft-saved", performance.now() - renderStarted, id);
+      showToast("Текст добавлен в исходный черновик.");
+    }
   } catch (error) {
     if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
   } finally {
