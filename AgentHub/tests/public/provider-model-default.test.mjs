@@ -9,6 +9,8 @@ for (const [outcome, saveBeforeResult, expected] of [
   ["refused", true, "Codex-A"],
   ["refused", false, "Codex-A"],
   ["manual", true, "Codex-C"],
+  ["lost reply", true, "Codex-B"],
+  ["lost reply and readback", true, "Codex-C"],
 ]) {
   test(`new draft saves ${expected} when the default write is ${outcome} (early save: ${saveBeforeResult})`,
     { timeout: 30_000 }, async () => {
@@ -16,6 +18,10 @@ for (const [outcome, saveBeforeResult, expected] of [
       const started = Promise.withResolvers();
       const release = Promise.withResolvers();
       const created = Promise.withResolvers();
+      const readbackStarted = Promise.withResolvers();
+      const releaseReadback = Promise.withResolvers();
+      const losesReply = outcome.startsWith("lost reply");
+      let defaultCommitted = false;
       try {
         const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
         page.setDefaultTimeout(5_000);
@@ -27,11 +33,24 @@ for (const [outcome, saveBeforeResult, expected] of [
           codexStreamModelFallback: "Codex-A", providerModelDefaults: { codex: { model: "Codex-A", revision: 1 } } });
         await openFixture(page, { fixtureSnapshot: catalog, surface: "browser", localWeb: true });
         const writes = [];
+        await page.route(url => url.pathname === "/api/snapshot", async route => {
+          if (!defaultCommitted) return route.fallback();
+          readbackStarted.resolve();
+          await releaseReadback.promise;
+          if (outcome === "lost reply and readback") return route.abort("connectionreset");
+          return route.fulfill({ json: catalog });
+        });
         await page.route(url => url.pathname === "/api/control", async route => {
           const { action, params } = route.request().postDataJSON();
           if (action === "save-provider-model-default") {
             started.resolve();
             await release.promise;
+            if (losesReply) {
+              catalog.settings.providerModelDefaults.codex = { model: "Codex-B", revision: 2 };
+              catalog.version = "default-committed-before-reply-loss";
+              defaultCommitted = true;
+              return route.abort("connectionreset");
+            }
             if (outcome === "confirmed") {
               return route.fulfill({ json: { ok: true, result: { provider: "codex", model: "Codex-B", revision: 2 } } });
             }
@@ -76,6 +95,19 @@ for (const [outcome, saveBeforeResult, expected] of [
           assert.equal(await card.getAttribute("aria-busy"), "true");
           assert.deepEqual(writes, []);
           release.resolve();
+          if (losesReply) {
+            await readbackStarted.promise;
+            assert.deepEqual(writes, []);
+            releaseReadback.resolve();
+            if (outcome === "lost reply and readback") {
+              await card.getByRole("alert").waitFor();
+              assert.equal(await card.getAttribute("aria-busy"), null);
+              assert.deepEqual(writes, []);
+              await picker.click();
+              await menu.getByRole("button", { name: "Codex-C", exact: true }).click();
+              await submit.click();
+            }
+          }
         } else {
           release.resolve();
           await page.getByText("Synthetic default refusal", { exact: true }).first().waitFor();
@@ -86,6 +118,7 @@ for (const [outcome, saveBeforeResult, expected] of [
         await card.waitFor({ state: "hidden" });
         assert.deepEqual(writes, [expected]);
       } finally {
+        releaseReadback.resolve();
         release.resolve();
         await browser.close();
       }

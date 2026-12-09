@@ -197,6 +197,7 @@ const HTTP_CONTROL_NO_GATEWAY_RETRY = new Set([
 ]);
 const confirmedProviderModelDefaults = new Map();
 const pendingProviderModelDefaults = new Map();
+const unresolvedProviderModelDefaults = new Map();
 let providerModelDefaultsSupported = false;
 const backgroundHttpScheduler = window.AgentHubBackgroundHttpScheduler.create({ maxConcurrent: 2 });
 const HISTORY_CATCH_UP_TIMEOUT_MS = 120_000;
@@ -6465,6 +6466,10 @@ agentHub.on("stream:create-card", ({
   return runAction(async () => {
     const pendingDefault = automaticModel && pendingProviderModelDefaults.get(settings.provider);
     if (pendingDefault) await pendingDefault.saved;
+    if (automaticModel) {
+      const readback = reconcileProviderModelDefault(settings.provider);
+      if (readback) await readback;
+    }
     const streamSettings = automaticModel ? { ...settings, model: automaticModel() } : settings;
     const result = await control("create-stream", {
       workspaceId, creationId, name, settings: streamSettings, rules, clientTraceId,
@@ -6513,6 +6518,24 @@ function projectedProviderModelDefaults() {
   ]);
 }
 
+function reconcileProviderModelDefault(provider) {
+  const unresolved = unresolvedProviderModelDefaults.get(provider);
+  if (!unresolved) return null;
+  unresolved.readback ??= control("snapshot", { clientTraceId: unresolved.clientTraceId }, {
+    signal: AbortSignal.timeout(DEFAULT_CONTROL_TIMEOUT_MS),
+  }).then(snapshot => {
+    const defaults = snapshot?.settings?.providerModelDefaults;
+    if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) {
+      throw new Error("Сервер не подтвердил текущую модель агента");
+    }
+    if (unresolvedProviderModelDefaults.get(provider) !== unresolved) return;
+    confirmProviderModelDefault(provider, defaults[provider]);
+    unresolvedProviderModelDefaults.delete(provider);
+    agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+  }).finally(() => { unresolved.readback = null; });
+  return unresolved.readback;
+}
+
 agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => {
   const clientTraceId = commandTrace.currentId() || commandTrace.newId();
   const started = commandTrace.now();
@@ -6531,12 +6554,20 @@ agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => 
       throw new Error("Сервер не подтвердил модель по умолчанию");
     }
     confirmProviderModelDefault(provider, saved);
-  }, () => {
-    if (pendingProviderModelDefaults.get(provider) === pending) void refresh();
+    unresolvedProviderModelDefaults.delete(provider);
+  }, (error) => {
+    if (!error?.agentHubCommandRejected || error.statusCode >= 500) {
+      unresolvedProviderModelDefaults.set(provider, { clientTraceId, readback: null });
+    } else if (pendingProviderModelDefaults.get(provider) === pending) {
+      void refresh();
+    }
   }, clientTraceId).finally(() => {
     if (pendingProviderModelDefaults.get(provider) === pending) {
       pendingProviderModelDefaults.delete(provider);
       agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+      // Reconcile from a read started after the ambiguous response. Automatic
+      // creation joins it, and can retry the read if the connection is still down.
+      void reconcileProviderModelDefault(provider)?.catch(() => {});
     }
   });
 });
