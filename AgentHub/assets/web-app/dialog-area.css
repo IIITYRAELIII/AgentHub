@@ -290,14 +290,41 @@ html[data-view="chat"][data-surface][data-theme] {
   right: 0;
 }
 
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  &:has(+ .stream-tab-group:not([hidden]))::after {
-    content: none;
-  }
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
+  border-right-color: transparent;
+  position: relative;
+}
 
-  &:not(:has(+ .stream-tab-group:not([hidden]))) {
-    padding-inline-end: 4px;
+.stream-tabs[data-stream-card-gap-mode="on"]
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child:not([data-current], [hidden])),
+      .stream-tabs-track:has(> .stream-tab-group:not([hidden])))::after {
+  background: var(--dialog-hairline);
+  content: "";
+  pointer-events: none;
+  width: 1px;
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls::after {
+  inset-block: 6px;
+  inset-inline-end: -1px;
+  position: absolute;
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track::after {
+  flex: 0 0 1px;
+  margin-block: var(--stream-tab-divider-inset, 6px);
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group[data-current] {
+  > .stream-tab-divider,
+  &::after {
+    visibility: hidden;
   }
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"]
+  .stream-tab-group:has(+ .stream-tab-group[data-current]:not([hidden]))::after {
+  right: -1px;
 }
 
 .stream-tabs-track .stream-tab-card {
