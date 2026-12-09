@@ -1747,13 +1747,6 @@ html[data-theme="gothic"][data-surface="mobile"] .stream-tab[aria-pressed="true"
     display: none !important;
   }
 
-  html[data-theme="gothic"][data-stream-card-settings="true"]:not([data-surface="mobile"])
-    .stream-tabs-overflow {
-    padding-inline: 0 !important;
-    transform: translateX(calc(-1 * var(--stream-overflow-shift, 0px)));
-    z-index: 43;
-  }
-
   html[data-theme="gothic"]:not([data-surface="mobile"]) .stream-card-settings {
     align-items: center;
     display: inline-flex;

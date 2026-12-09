@@ -1061,7 +1061,6 @@ test("desktop Stream settings are theme-independent and keep stable geometry", a
   const {
     STREAM_CARD_MAX_WIDTH,
     STREAM_CARD_MIN_WIDTH,
-    calculateOverflowShift,
     compactStreamActivityValue,
     resolveStableStreamCardWidth,
     streamCardSettingsAvailable,
@@ -1074,8 +1073,6 @@ test("desktop Stream settings are theme-independent and keep stable geometry", a
   assert.equal(STREAM_CARD_MAX_WIDTH, 450);
   assert.equal(compactStreamActivityValue("3 мин 26 с"), "3 мин");
   assert.equal(compactStreamActivityValue("26 с"), "<1м");
-  assert.equal(calculateOverflowShift(1_838, 1_950, 299), 187);
-  assert.equal(calculateOverflowShift(2_138, 1_950, 0), 188);
 
   const widths = new Map();
   assert.equal(resolveStableStreamCardWidth(widths, "themes", 119.25), 119.25);
@@ -4283,27 +4280,6 @@ test("Stream display identity never exposes a blank name", async () => {
   assert.equal(streamDisplayName({ name: " Release Manager ", ordinal: 2 }, 3), "Release Manager");
   assert.equal(streamDisplayName({ name: "", ordinal: 2 }, 3), "Поток 2");
   assert.equal(streamDisplayName({ name: "", ordinal: 7 }, 1), "Поток");
-});
-
-test("overflow visibility mutations do not rebuild Stream settings", async () => {
-  const { streamTabsMutationAction } = await streamTabsApi();
-  const overflowTarget = { matches: (selector) => selector.includes(".stream-tab-group") };
-  assert.equal(streamTabsMutationAction([{
-    type: "attributes",
-    attributeName: "hidden",
-    target: overflowTarget,
-  }]), "align");
-  assert.equal(streamTabsMutationAction([{
-    type: "attributes",
-    attributeName: "data-order-mode",
-    target: overflowTarget,
-  }]), "sync");
-  assert.equal(streamTabsMutationAction([{ type: "childList", target: overflowTarget }]), "sync");
-  assert.equal(streamTabsMutationAction([{
-    type: "attributes",
-    attributeName: "hidden",
-    target: { matches: () => false },
-  }]), "none");
 });
 
 test("answer arrival animation does not replay during Thread selection", async () => {

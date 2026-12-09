@@ -4704,18 +4704,24 @@ function syncStreamTabsOverflow() {
     return;
   }
   overflow.hidden = false;
-  const availableWidth = track.clientWidth;
-  const widths = groups.map(group => group.getBoundingClientRect().width);
-  let used = 0;
-  let visible = 0;
-  for (const width of widths) {
-    if (visible && used + width > availableWidth) break;
-    used += width;
-    visible += 1;
-  }
+  const { left } = track.getBoundingClientRect();
+  const groupEnds = groups.map(group => group.getBoundingClientRect().right - left);
+  let visible = 1;
+  let hidden = groups.length - visible;
+  // Start with the widest count. Remeasure only when the count loses a digit
+  // and the narrower button can make room for more tabs.
+  let measuredDigits;
+  do {
+    const label = String(hidden);
+    measuredDigits = label.length;
+    if (count.textContent.length !== measuredDigits) count.textContent = label;
+    const availableWidth = track.getBoundingClientRect().width;
+    while (visible < groups.length && groupEnds[visible] <= availableWidth) visible += 1;
+    hidden = groups.length - visible;
+  } while (String(hidden).length < measuredDigits);
+  const label = String(hidden);
+  if (count.textContent !== label) count.textContent = label;
   groups.forEach((group, index) => { group.hidden = index >= visible; });
-  const hidden = Math.max(0, groups.length - visible);
-  count.textContent = String(hidden);
   overflow.hidden = hidden === 0;
   menuItems.forEach((item, index) => { item.hidden = index < visible; });
 }
