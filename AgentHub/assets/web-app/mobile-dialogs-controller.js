@@ -96,7 +96,7 @@
     // Restore their original parents when leaving the compact surface.
     const composerMain = doc.querySelector(".composer-main");
     const composerActions = node("div", { class: "composer-primary-actions" });
-    const composerButtons = [...composerMain.querySelectorAll(".context-usage, .chat-stop-bottom, .composer-send")];
+    const composerButtons = [...composerMain.querySelectorAll(".context-usage, .chat-stop-bottom, .composer-send-actions")];
     const emptyText = node("h2", { tabindex: "-1" });
     const emptyHelper = node("p", { text: "Создайте поток, чтобы начать работу." });
     const emptyCreate = textButton("Новый поток", "plus", () => createStream(workspaceId),

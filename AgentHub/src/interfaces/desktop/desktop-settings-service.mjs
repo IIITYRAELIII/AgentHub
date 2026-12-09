@@ -146,6 +146,9 @@ export class DesktopSettingsService {
       changed = d.getQuickMessageActionMode() !== value;
       d.setQuickMessageActionMode(value);
       await d.saveState();
+    } else if (name === "voiceInputLanguage") {
+      ({ changed } = d.preferences.setVoiceInputLanguage(value));
+      await d.saveState();
     } else if (name === "project") {
       const index = d.findProjectIndex(value);
       if (index < 0) throw new Error("Проект не найден");

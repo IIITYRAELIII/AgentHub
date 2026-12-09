@@ -52,7 +52,9 @@ const JOURNAL_RETRY_ARCHIVE_TTL_MS = 5 * 60_000;
 const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const VOICE_RECORDING_ACTIONS = new Set(["voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish"]);
 const CONTROL_ACTIONS = new Set([
+  ...VOICE_RECORDING_ACTIONS, "voice-dictation-package",
   "connect-github-account",
   "poll-github-account-login",
   "cancel-github-account-login",
@@ -160,6 +162,11 @@ function journalRetryArchiveKey(payload) {
   return JSON.stringify([payload.version, payload.updatedAt, payload.revision]);
 }
 
+function usesDictationProfile(command) {
+  return command?.action === "voice-dictation-finish"
+    || (command?.action === "voice-dictation-package" && command.params?.download != null);
+}
+
 export class MiniAppPublisher {
   #journalDatabase;
   #ownsJournalDatabase;
@@ -197,6 +204,7 @@ export class MiniAppPublisher {
   #snapshotSyncing = null;
   #controlPolling = null;
   #liveSnapshotCommands = new Map();
+  #voiceDictationCommands = new Map();
   #liveSnapshotAbortController = new AbortController();
   #controlReceipts;
   #controlResultOutbox;
@@ -599,6 +607,15 @@ export class MiniAppPublisher {
     if (!id || !userId || !CONTROL_ACTIONS.has(action) || !CONTROL_SOURCES.has(source) || params === null || typeof params !== "object" || Array.isArray(params)) {
       throw new Error("Mini App Worker returned an invalid control command");
     }
+    let deviceId;
+    if (VOICE_RECORDING_ACTIONS.has(action)) {
+      // Older pull responses omitted the source even for trusted device commands.
+      if (source === "trusted-device" && CONTROL_ID_PATTERN.test(String(command.deviceId ?? ""))) {
+        deviceId = String(command.deviceId);
+      } else if (command.source !== "telegram-mini-app" || command.deviceId != null) {
+        throw new Error("Worker не передал подтверждённый источник диктовки.");
+      }
+    }
     const attachments = params.attachments ?? [];
     if (
       (Object.hasOwn(params, "attachments") && !Array.isArray(attachments))
@@ -612,7 +629,7 @@ export class MiniAppPublisher {
     ) {
       throw new Error("Mini App Worker returned invalid remote attachments");
     }
-    return { id, userId, action, source, params };
+    return { id, userId, action, source, params, deviceId };
   }
 
   async #downloadRemoteAttachment(reference, command, secret) {
@@ -726,6 +743,7 @@ export class MiniAppPublisher {
         source: command.source,
         transport: "worker",
         userId: command.userId,
+        ...(command.deviceId ? { deviceId: command.deviceId } : {}),
         commandId: command.id,
       };
       let result = await this.#controlReceipts.execute({
@@ -734,6 +752,7 @@ export class MiniAppPublisher {
           action: command.action,
           params: command.params,
           userId: command.userId,
+          ...(command.deviceId ? { deviceId: command.deviceId } : {}),
         }),
         action: command.action,
         effect: async () => {
@@ -743,11 +762,14 @@ export class MiniAppPublisher {
           if (liveSnapshotSignal) {
             return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
           }
-          await this.#afterControlEffect?.(value, command);
-          this.#scheduleSnapshotChange();
+          if (!VOICE_RECORDING_ACTIONS.has(command.action) && command.action !== "voice-dictation-package") {
+            await this.#afterControlEffect?.(value, command);
+            this.#scheduleSnapshotChange();
+          }
           return value;
         },
-        reconcile: this.#controlReconciler
+        // An interrupted Chromium effect retains its original receipt outcome.
+        reconcile: this.#controlReconciler && !usesDictationProfile(command)
           ? (receipt) => this.#controlReconciler({ action: command.action, params: command.params, context, receipt })
           : null,
       });
@@ -785,25 +807,34 @@ export class MiniAppPublisher {
   }
 
   #dispatchControlCommand(command, secret) {
-    if (command?.action !== "snapshot" || command.params?.workerSnapshotTransfer !== true) {
+    const dictation = usesDictationProfile(command);
+    const liveSnapshot = command?.action === "snapshot" && command.params?.workerSnapshotTransfer === true;
+    if (!dictation && !liveSnapshot) {
       return this.#handleControlCommand(command, secret);
     }
     const id = String(command.id ?? "").trim();
     if (!id) return this.#handleControlCommand(command, secret);
-    if (this.#liveSnapshotCommands.has(id)) return { handled: true };
-    if (this.#liveSnapshotCommands.size >= this.#controlBatchSize) {
+    const operations = dictation ? this.#voiceDictationCommands : this.#liveSnapshotCommands;
+    if (operations.has(id)) return { handled: true };
+    if (operations.size >= this.#controlBatchSize) {
+      // Above the local dictation budget the Worker retains the original
+      // command and can redeliver it when the lease expires. Keep draining.
+      if (dictation) return { handled: true };
       return this.#handleControlCommand(command, secret, { liveSnapshotBusy: true });
     }
-    // The existing receipt and outbox still own the result. A foreground read
-    // waiting for bandwidth must release the pull lane for the next command.
-    const operation = this.#handleControlCommand(command, secret, {
+    // Both handlers retain the original receipt and outbox while allowing
+    // the next pull to take work that can finish independently.
+    const options = dictation ? undefined : {
       liveSnapshotSignal: this.#liveSnapshotAbortController.signal,
-    }).then(({ deliveryError }) => {
+    };
+    const operation = this.#handleControlCommand(command, secret, options).then(({ deliveryError }) => {
       if (deliveryError) throw deliveryError;
     }).catch((error) => {
-      if (!this.#closed) this.#logger.warn?.("Mini App live snapshot delivery failed", error);
-    }).finally(() => this.#liveSnapshotCommands.delete(id));
-    this.#liveSnapshotCommands.set(id, operation);
+      if (!this.#closed) {
+        this.#logger.warn?.(dictation ? "Mini App voice dictation delivery failed" : "Mini App live snapshot delivery failed", error);
+      }
+    }).finally(() => operations.delete(id));
+    operations.set(id, operation);
     return { handled: true };
   }
 
@@ -1458,7 +1489,7 @@ export class MiniAppPublisher {
     await this.#snapshotSyncing?.catch(() => {});
     await this.#controlLoop?.catch(() => {});
     await this.#controlPolling?.catch(() => {});
-    await Promise.allSettled(this.#liveSnapshotCommands.values());
+    await Promise.allSettled([...this.#liveSnapshotCommands.values(), ...this.#voiceDictationCommands.values()]);
     await this.#journalPublication?.close();
     this.#pendingJournalUpload = null;
     await this.#backgroundStateWrites.catch(() => {});

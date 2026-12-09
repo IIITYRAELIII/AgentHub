@@ -47,7 +47,7 @@ export async function waitForEmbeddedChromiumExit(context) {
 }
 
 export async function launchEmbeddedChromium(directory, signal, browserDirectory = path.join(directory, "browsers"),
-  { mode = "headless" } = {}) {
+  { mode = "headless", args = [], componentConfig } = {}) {
   if (mode === "headed" && process.platform === "win32") await checkBrowserDesktop(signal);
   const { chromium } = requirePlaywright("playwright");
   const playwright = requirePlaywright.resolve("playwright");
@@ -81,7 +81,11 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
   const context = await chromium.launchPersistentContext(profileDirectory, {
     headless: mode === "headless", executablePath: installed, chromiumSandbox: true, env,
     viewport: mode === "headless" ? { width: 1280, height: 800 } : null,
-    timeout: 20_000,
+    args: componentConfig ? [...args, `--chrome-for-testing-config=${componentConfig}`] : args,
+    ...(componentConfig ? { ignoreDefaultArgs: [
+      "--disable-component-update", "--disable-background-networking", "--disable-updater-scheduler",
+    ] } : {}),
+    timeout: componentConfig ? 110_000 : 20_000,
   });
   try {
     const session = await context.browser().newBrowserCDPSession();

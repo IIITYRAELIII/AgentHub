@@ -1,5 +1,6 @@
 package app.agenthub.mobile;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -10,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Rect;
@@ -28,6 +30,7 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -80,6 +83,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_UNKNOWN_SOURCES = 1201;
     private static final int REQUEST_IMAGE_CHOOSER = 1202;
     private static final int REQUEST_SAVE_RESOURCE = 1203;
+    private static final int REQUEST_MICROPHONE = 1204;
     private static final int MAX_RESOURCE_BYTES = 20 * 1024 * 1024;
     private static final int MENU_ANNOTATE_SELECTION = 0x41485542;
     private static final String APK_TYPE = "application/vnd.android.package-archive";
@@ -91,6 +95,7 @@ public final class MainActivity extends Activity {
     private volatile String activeServerUrl = "";
     private File pendingUpdateFile;
     private WebView webView;
+    private PermissionRequest pendingMicrophone;
     private ValueCallback<Uri[]> pendingFileChooser;
     private byte[] pendingResourceBytes;
     private String pendingResourceName = "attachment";
@@ -121,6 +126,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
+        denyPendingMicrophone();
         if (webView != null) {
             webView.removeJavascriptInterface("AgentHubAndroid");
             webView.destroy();
@@ -132,6 +138,27 @@ public final class MainActivity extends Activity {
         pendingResourceBytes = null;
         worker.shutdownNow();
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_MICROPHONE || pendingMicrophone == null) return;
+        PermissionRequest request = pendingMicrophone;
+        pendingMicrophone = null;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                && sameOrigin(Uri.parse(activeServerUrl), request.getOrigin())) {
+            request.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+        } else {
+            request.deny();
+        }
+    }
+
+    private void denyPendingMicrophone() {
+        if (pendingMicrophone != null) {
+            pendingMicrophone.deny();
+            pendingMicrophone = null;
+        }
     }
 
     @Override
@@ -214,6 +241,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showPairing(String currentUrl, String error) {
+        denyPendingMicrophone();
         LinearLayout root = screen();
         root.setPadding(dp(28), dp(40), dp(28), dp(28));
         TextView title = label("Agent Hub", 28);
@@ -309,6 +337,7 @@ public final class MainActivity extends Activity {
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     private void showHub(String serverUrl) {
+        denyPendingMicrophone();
         activeServerUrl = serverUrl;
         webView = new AgentHubWebView(this);
         webView.setBackgroundColor(Color.rgb(7, 17, 22));
@@ -321,7 +350,32 @@ public final class MainActivity extends Activity {
         webView.getSettings().setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         if (android.os.Build.VERSION.SDK_INT >= 26) webView.getSettings().setSafeBrowsingEnabled(true);
         webView.addJavascriptInterface(new DeviceAuthBridge(), "AgentHubAndroid");
+        Uri trustedOrigin = Uri.parse(serverUrl);
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                if (!sameOrigin(trustedOrigin, request.getOrigin())
+                        || !sameOrigin(Uri.parse(activeServerUrl), request.getOrigin())
+                        || request.getResources().length != 1
+                        || !PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(request.getResources()[0])) {
+                    request.deny();
+                    return;
+                }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    request.grant(new String[] { PermissionRequest.RESOURCE_AUDIO_CAPTURE });
+                } else if (pendingMicrophone != null) {
+                    request.deny();
+                } else {
+                    pendingMicrophone = request;
+                    requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, REQUEST_MICROPHONE);
+                }
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingMicrophone == request) pendingMicrophone = null;
+            }
+
             @Override
             public boolean onShowFileChooser(
                 WebView view,
@@ -345,7 +399,6 @@ public final class MainActivity extends Activity {
                 }
             }
         });
-        Uri trustedOrigin = Uri.parse(serverUrl);
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {

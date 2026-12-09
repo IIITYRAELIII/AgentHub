@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { launchBrowser, openFixture, snapshot, setSelectedTask, bridgeCalls } from "./composer-production.fixture.mjs";
+import { AgentPreferencesStore } from "../../src/application/agent-preferences-store.mjs";
+import { createVoiceDictationService } from "../../src/application/voice-dictation-service.mjs";
+
+test("the microphone sits beside Send and updates the composing Stream after navigation", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const page = await browser.newPage();
+  let release;
+  const finish = new Promise(resolve => { release = resolve; });
+  const submissions = [];
+  let recordingId;
+  try {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "mediaDevices", {
+        value: { getUserMedia: async () => ({
+          getTracks: () => [{ stop: () => { window.audioReleased = true; } }],
+        }) },
+      });
+      window.MediaRecorder = class extends EventTarget {
+        static isTypeSupported() { return true; }
+        mimeType = "audio/webm";
+        start() { this.state = "recording"; }
+        stop() {
+          this.state = "inactive";
+          this.dispatchEvent(new BlobEvent("dataavailable", { data: new Blob([new Uint8Array(30_000)]) }));
+          this.dispatchEvent(new Event("stop"));
+        }
+      };
+    });
+    await openFixture(page, {
+      surface: "web",
+      fixtureOrigin: "https://agent-hub.test",
+      beforeNavigation: () => page.route("**/api/control", async route => {
+        const { action, params } = route.request().postDataJSON();
+        if (!action.startsWith("voice-dictation-")) return route.fallback();
+        if (action === "voice-dictation-start") {
+          recordingId = params.id;
+          return route.fulfill({ json: { ok: true, result: { admitted: true, language: "ru-RU", ticket: "test-ticket" } } });
+        }
+        submissions.push({ action, params });
+        const result = action === "voice-dictation-finish" ? await finish : { accepted: true };
+        await route.fulfill({ json: { ok: true, result } });
+      }),
+    });
+    const composer = page.locator("[data-composer-input]");
+    const mic = page.locator("[data-composer-voice]");
+    const send = page.locator("[data-composer-send]");
+    const [micBox, sendBox] = await Promise.all([mic.boundingBox(), send.boundingBox()]);
+    assert(micBox && sendBox && micBox.x + micBox.width <= sendBox.x + 1);
+    await composer.fill("Мой черновик");
+    await mic.click();
+    await page.waitForFunction(() => document.querySelector("[data-composer-voice]").getAttribute("aria-pressed") === "true");
+    await mic.click();
+    await page.waitForFunction(() => window.audioReleased === true);
+    await setSelectedTask(page, "stream-b");
+    await composer.fill("Другой поток");
+    release({ text: "русская диктовка" });
+    await page.waitForFunction(() => document.querySelector("[data-composer-voice]").title === "Голосовой ввод");
+    assert.equal(await composer.inputValue(), "Другой поток");
+    await setSelectedTask(page, "stream-a");
+    assert.equal(await composer.inputValue(), "Мой черновик русская диктовка");
+    assert.equal((await bridgeCalls(page, "send-message")).length, 0);
+    assert.deepEqual(submissions.map(item => item.action), [
+      "voice-dictation-chunk", "voice-dictation-chunk", "voice-dictation-finish",
+    ]);
+    assert.deepEqual(new Set(submissions.map(item => item.params.id)), new Set([recordingId]));
+    assert.equal(submissions[0].params.ticket, "test-ticket");
+    assert.equal(submissions.at(-1).params.language, "ru-RU");
+  } finally {
+    release({ text: "" });
+    await browser.close();
+  }
+});
+
+test("first microphone use saves a shared language before offering the package download", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const server = snapshot();
+  server.settings.voiceInputLanguages = ["en-US", "ru-RU"];
+  server.settings.voiceInputLanguage = null;
+  const requests = [];
+  let installed = false;
+  let completeDownload;
+  const download = new Promise(resolve => { completeDownload = resolve; });
+  try {
+    const newClient = async () => {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        window.micRequests = 0;
+        Object.defineProperty(navigator, "mediaDevices", {
+          value: { getUserMedia: async () => {
+            window.micRequests += 1;
+            throw new DOMException("Test permission denied", "NotAllowedError");
+          } },
+        });
+      });
+      await openFixture(page, {
+        surface: "web",
+        fixtureOrigin: "https://agent-hub.test",
+        fixtureSnapshot: server,
+        beforeNavigation: () => page.route("**/api/control", async route => {
+          const { action, params } = route.request().postDataJSON();
+          let result;
+          if (action === "update-setting" && params.name === "voiceInputLanguage") {
+            requests.push(["save", params.value]);
+            server.settings.voiceInputLanguage = params.value;
+            result = server;
+          } else if (action === "voice-dictation-start") {
+            requests.push(["start"]);
+            const language = server.settings.voiceInputLanguage ?? "en-US";
+            const configured = server.settings.voiceInputLanguage !== null;
+            result = { language, configured, installed, admitted: configured && installed, ticket: "test-ticket" };
+          } else if (action === "voice-dictation-package") {
+            requests.push(["download", params.download]);
+            await download;
+            installed = true;
+            result = { language: params.download, configured: true, installed };
+          } else {
+            return route.fallback();
+          }
+          await route.fulfill({ json: { ok: true, result } });
+        }),
+      });
+      return page;
+    };
+    const first = await newClient();
+    const setting = first.locator("[data-voice-input-language]");
+    assert.equal(await setting.inputValue(), "en-US");
+    assert.match(await setting.evaluate(select => select.closest(".setting-row").previousElementSibling.textContent), /Эффект/u);
+    await first.locator("[data-composer-voice]").click();
+    const dialog = first.getByRole("dialog", { name: "Язык голосового ввода" });
+    await dialog.waitFor();
+    assert.equal(await dialog.locator("[data-voice-language-choice]").inputValue(), "en-US");
+    await dialog.getByRole("button", { name: "Язык голосового ввода" }).click();
+    await dialog.getByRole("option", { name: "Русский" }).click();
+    await dialog.getByRole("button", { name: "Сохранить" }).click();
+    const offer = first.getByRole("dialog", { name: "Загрузить пакет диктовки?" });
+    await offer.waitFor();
+    assert.equal(server.settings.voiceInputLanguage, "ru-RU");
+    assert.equal(await first.evaluate(() => window.micRequests), 0);
+    await offer.getByRole("button", { name: "Загрузить" }).click();
+    await first.waitForFunction(() => document.querySelector("[data-composer-voice]").title === "Загружаю пакет диктовки…");
+    assert.equal(await first.evaluate(() => window.micRequests), 0);
+    completeDownload();
+    await first.waitForFunction(() => window.micRequests === 1);
+    assert.deepEqual(requests, [["start"], ["save", "ru-RU"], ["start"], ["download", "ru-RU"], ["start"]]);
+
+    const second = await newClient();
+    assert.equal(await second.locator("[data-voice-input-language]").inputValue(), "ru-RU");
+    await second.locator("[data-composer-voice]").click();
+    await second.waitForFunction(() => window.micRequests === 1);
+    assert.equal(await second.locator("[data-voice-language-dialog]").isVisible(), false);
+    assert.deepEqual(requests.at(-1), ["start"]);
+
+    await second.locator('[data-panel-open="settings"]:visible').first().click();
+    const languageButton = second.locator("[data-settings-panel]").getByRole("button", { name: "Язык голосового ввода" });
+    await languageButton.click();
+    const menuId = await languageButton.getAttribute("aria-controls");
+    await second.locator(`#${menuId}`).getByRole("option", { name: "Английский" }).click();
+    await second.waitForFunction(() => !document.querySelector("[data-voice-input-language]").disabled);
+    assert.deepEqual(requests.at(-1), ["save", "en-US"]);
+    assert.equal(server.settings.voiceInputLanguage, "en-US");
+  } finally {
+    completeDownload();
+    await browser.close();
+  }
+});
+
+test("the mobile composer keeps the microphone in its right-hand actions", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await openFixture(page, { surface: "web", fixtureOrigin: "https://agent-hub.test" });
+    await page.locator("[data-mobile-dialogs-enabled] .composer-primary-actions [data-composer-voice]").waitFor();
+    const [mic, send] = await Promise.all([
+      page.locator("[data-composer-voice]").boundingBox(),
+      page.locator("[data-composer-send]").boundingBox(),
+    ]);
+    assert(mic && send && mic.width >= 44 && mic.x + mic.width <= send.x + 1);
+    assert(send.x + send.width <= 391);
+  } finally { await browser.close(); }
+});
+
+test("two clients switch the language before admission and during an admitted recording", { timeout: 30_000 }, async () => {
+  const browser = await launchBrowser();
+  const prefs = new AgentPreferencesStore({ normalizeCodexModel: value => value });
+  prefs.setVoiceInputLanguage("ru-RU");
+  const server = snapshot();
+  server.settings.voiceInputLanguages = ["en-US", "ru-RU"];
+  server.settings.voiceInputLanguage = prefs.voiceInputLanguage;
+  const installed = new Set();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const recognized = [];
+  const dictation = createVoiceDictationService({
+    getLanguage: () => prefs.voiceInputLanguage,
+    packageAvailable: locale => installed.has(locale),
+    async preparePackage(locale) {
+      if (locale === "ru-RU") {
+        started.resolve();
+        await release.promise;
+      }
+      installed.add(locale);
+    },
+    recognize(_bytes, _signal, locale) {
+      recognized.push(locale);
+      return "synthetic transcript";
+    },
+  });
+  try {
+    const openClient = async (deviceId, recording = false) => {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(7500);
+      if (recording) await page.addInitScript(() => {
+        window.micRequests = 0;
+        Object.defineProperty(navigator, "mediaDevices", {
+          value: { getUserMedia: async () => {
+            window.micRequests += 1;
+            return { getTracks: () => [{ stop() {} }] };
+          } },
+        });
+        window.MediaRecorder = class extends EventTarget {
+          static isTypeSupported() { return true; }
+          mimeType = "audio/webm";
+          start() { this.state = "recording"; }
+          stop() {
+            this.state = "inactive";
+            this.dispatchEvent(new BlobEvent("dataavailable", { data: new Blob([new Uint8Array(64)]) }));
+            this.dispatchEvent(new Event("stop"));
+          }
+        };
+      });
+      await openFixture(page, {
+        surface: "web",
+        fixtureOrigin: "https://agent-hub.test",
+        fixtureSnapshot: server,
+        beforeNavigation: () => page.route("**/api/control", async route => {
+          const { action, params } = route.request().postDataJSON();
+          const actor = { source: "trusted-device", userId: "owner", deviceId };
+          let result;
+          try {
+            if (action === "voice-dictation-package") result = await dictation.languagePackage(params);
+            else if (action === "voice-dictation-start") result = await dictation.start(params, actor);
+            else if (action === "voice-dictation-chunk") result = dictation.chunk(params, actor);
+            else if (action === "voice-dictation-finish") result = await dictation.finish(params, actor);
+            else if (action === "update-setting" && params.name === "voiceInputLanguage") {
+              prefs.setVoiceInputLanguage(params.value);
+              server.settings.voiceInputLanguage = prefs.voiceInputLanguage;
+              result = server;
+            } else return route.fallback();
+            await route.fulfill({ json: { ok: true, result } });
+          } catch (error) {
+            await route.fulfill({ status: 400, json: { ok: false, error: error.message } });
+          }
+        }),
+      });
+      return page;
+    };
+    const first = await openClient("a", true);
+    const second = await openClient("b");
+    await second.locator('[data-panel-open="settings"]:visible').first().click();
+    const languageButton = second.locator("[data-settings-panel]").getByRole("button", { name: "Язык голосового ввода" });
+    const setLanguage = async (label, locale) => {
+      await languageButton.click();
+      const menuId = await languageButton.getAttribute("aria-controls");
+      await second.locator(`#${menuId}`).getByRole("option", { name: label }).click();
+      await second.waitForFunction(value => {
+        const select = document.querySelector("[data-voice-input-language]");
+        return !select.disabled && select.value === value;
+      }, locale);
+      assert.equal(prefs.voiceInputLanguage, locale);
+    };
+    const mic = first.locator("[data-composer-voice]");
+    const composer = first.locator("[data-composer-input]");
+    await composer.fill("draft before");
+    await mic.click();
+    const offer = first.getByRole("dialog", { name: "Загрузить пакет диктовки?" });
+    assert.match(await offer.innerText(), /Русский/u);
+    await offer.getByRole("button", { name: "Загрузить" }).click();
+    await started.promise;
+    await setLanguage("Английский", "en-US");
+    release.resolve();
+
+    await offer.waitFor();
+    assert.match(await offer.innerText(), /Английский/u);
+    assert.equal(await first.evaluate(() => window.micRequests), 0);
+    assert.deepEqual([...installed], ["ru-RU"]);
+    assert.deepEqual(recognized, []);
+
+    await offer.getByRole("button", { name: "Загрузить" }).click();
+    await first.waitForFunction(() => document.querySelector("[data-composer-voice]").getAttribute("aria-pressed") === "true");
+    assert.equal(await first.evaluate(() => window.micRequests), 1);
+    await setLanguage("Русский", "ru-RU");
+    await mic.click();
+    await first.waitForFunction(() => document.querySelector("[data-composer-input]").value === "draft before synthetic transcript");
+    assert.deepEqual(recognized, ["en-US"]);
+    assert.equal(prefs.voiceInputLanguage, "ru-RU");
+  } finally {
+    release.resolve();
+    await browser.close();
+  }
+});

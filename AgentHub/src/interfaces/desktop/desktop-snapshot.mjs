@@ -1,4 +1,5 @@
 import { codexAssistantResponseProjection } from "../../domain/codex-response-annotation.mjs";
+import { VOICE_INPUT_LANGUAGES } from "../../domain/voice-input-language.mjs";
 import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
 import { turnActivityPreview } from "../../domain/run-activity.mjs";
 import { OPEN_CODE_MODEL, OPEN_CODE_MODEL_LABEL } from "../../providers/opencode/opencode-server.mjs";
@@ -1022,6 +1023,8 @@ export function createDesktopSnapshotFactory({
         pinnedWorkspaceStreams: current.pinnedWorkspaceStreams ?? {},
         quickMessages: current.quickMessages ?? { global: [], streams: {}, workspaces: {} },
         quickMessageActionMode: current.quickMessageActionMode === "send" ? "send" : "insert",
+        voiceInputLanguage: current.voiceInputLanguage ?? null,
+        voiceInputLanguages: VOICE_INPUT_LANGUAGES,
         models: activeProvider === "opencode" ? []
           : activeProvider === "codex" ? codexModelOptions : claudeOptions,
         modelOptionsByProvider: {

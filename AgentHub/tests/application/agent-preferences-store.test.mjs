@@ -71,6 +71,7 @@ test("agent preferences restore and validate both providers in one state owner",
     },
   });
   assert.deepEqual(store.snapshot(), {
+    voiceInputLanguage: null,
     codexModel: "terra",
     codexCatalogInitialized: false,
     codexCatalogSeen: [],
@@ -131,6 +132,19 @@ test("agent preferences restore and validate both providers in one state owner",
   assert.equal(store.quickMessageActionMode, "insert");
   assert.deepEqual(store.setQuickMessageActionMode("send"), { changed: true });
   assert.equal(store.quickMessageActionMode, "send");
+});
+
+test("the server keeps an explicitly selected dictation language across restores", () => {
+  const { store } = fixture();
+  store.restore({});
+  assert.equal(store.voiceInputLanguage, null);
+  assert.equal(store.setVoiceInputLanguage("en-US").changed, true);
+  assert.equal(store.setVoiceInputLanguage("en-US").changed, false);
+  const restored = fixture().store;
+  restored.restore(store.snapshot());
+  assert.equal(restored.voiceInputLanguage, "en-US");
+  assert.throws(() => restored.setVoiceInputLanguage("en"), /Неизвестный язык/u);
+  assert.equal(restored.voiceInputLanguage, "en-US");
 });
 
 test("Codex catalog history survives state restore without marking initial models new", () => {

@@ -315,6 +315,11 @@ const composer = document.querySelector("[data-composer]");
 const composerGrow = document.querySelector("[data-composer-grow]");
 const composerInput = document.querySelector("[data-composer-input]");
 const composerSend = document.querySelector("[data-composer-send]");
+const composerVoice = document.querySelector("[data-composer-voice]");
+const voiceLanguageSetting = document.querySelector("[data-voice-input-language]");
+const voiceLanguageDialog = document.querySelector("[data-voice-language-dialog]");
+let voiceRecording = null;
+let savingVoiceLanguage = false;
 const composerEmojiPicker = window.AgentHubComposerEmojiPicker?.create(composer, {
   onOpen: closeSlashMenu,
   onSelect: (emoji) => insertTextAtCaret(composerInput, emoji),
@@ -10801,10 +10806,143 @@ function updateSendState() {
   const preparing = currentAttachmentPreviews().length > 0;
   composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
     || preparing || Boolean(currentAnnotationPreview());
+  if (composerVoice) {
+    composerVoice.disabled = voiceRecording ? !voiceRecording.capture : !state.selectedId;
+  }
   composerQuickMessages?.querySelectorAll("button").forEach((button) => {
     button.disabled = !state.selectedId || Boolean(currentPendingComposerRequest()) || preparing;
   });
 }
+
+function voiceRecordingLabel(label, recording = false) {
+  composerVoice.title = label;
+  composerVoice.setAttribute("aria-label", label);
+  composerVoice.setAttribute("aria-pressed", String(recording));
+  updateSendState();
+}
+
+function voiceLanguageLabel(language) {
+  const locale = language === "cmn-Hans-CN" ? "zh-Hans" : language === "cmn-Hant-TW" ? "zh-Hant" : language.split("-")[0];
+  const name = new Intl.DisplayNames(["ru"], { type: "language" }).of(locale);
+  return name[0].toLocaleUpperCase("ru") + name.slice(1);
+}
+
+function renderVoiceLanguage(select, selected) {
+  if (!select) return;
+  const languages = state.selection.voiceInputLanguages?.length ? state.selection.voiceInputLanguages : ["en-US"];
+  if (!sameData(Array.from(select.options, option => option.value), languages)) {
+    select.replaceChildren(...languages.map(language => new Option(voiceLanguageLabel(language), language)));
+  }
+  select.value = selected;
+  select.__themedSelect?.render();
+}
+
+function askVoiceLanguage(language, download = false) {
+  const select = voiceLanguageDialog.querySelector("[data-voice-language-choice]");
+  const copy = voiceLanguageDialog.querySelector("[data-voice-language-copy]");
+  const accept = voiceLanguageDialog.querySelector("[data-voice-language-accept]");
+  voiceLanguageDialog.querySelector("[data-voice-language-title]").textContent =
+    download ? "Загрузить пакет диктовки?" : "Язык голосового ввода";
+  select.form.hidden = download;
+  copy.hidden = !download;
+  copy.textContent = download ? voiceLanguageLabel(language) + ". Пакет загрузится на сервер Hub." : "";
+  accept.textContent = download ? "Загрузить" : "Сохранить";
+  if (!download) renderVoiceLanguage(select, language);
+  voiceLanguageDialog.returnValue = "";
+  voiceLanguageDialog.showModal();
+  return new Promise(resolve => voiceLanguageDialog.addEventListener("close", () => {
+    resolve(voiceLanguageDialog.returnValue === "accept" ? (download ? language : select.value) : null);
+  }, { once: true }));
+}
+
+async function prepareVoiceLanguage(id, signal) {
+  const control = window.AgentHubVoiceControl;
+  for (;;) {
+    voiceRecordingLabel("Проверяю язык диктовки…");
+    const admission = await control.request("voice-dictation-start", { id }, signal);
+    if (admission.admitted) return { id, language: admission.language, ticket: admission.ticket };
+    if (!admission.configured) {
+      const language = await askVoiceLanguage(admission.language);
+      if (!language) return null;
+      await control.saveLanguage(language, signal);
+      continue;
+    }
+    const download = await askVoiceLanguage(admission.language, true);
+    if (!download) return null;
+    voiceRecordingLabel("Загружаю пакет диктовки…");
+    const packageStatus = await control.request("voice-dictation-package", { download }, signal);
+    if (packageStatus.language === download && !packageStatus.installed) {
+      throw new Error("Пакет диктовки ещё не загружен.");
+    }
+  }
+}
+
+voiceLanguageSetting?.addEventListener("change", async () => {
+  const value = voiceLanguageSetting.value;
+  savingVoiceLanguage = true;
+  voiceLanguageSetting.disabled = true;
+  voiceLanguageSetting.__themedSelect?.render();
+  try { await window.AgentHubVoiceControl.saveLanguage(value); }
+  catch (error) { showToast(error.message); }
+  finally {
+    savingVoiceLanguage = false;
+    renderOptions();
+  }
+});
+
+composerVoice?.addEventListener("click", async () => {
+  if (voiceRecording) {
+    voiceRecording.capture?.stop();
+    return;
+  }
+  const task = captureComposerTaskOperation();
+  if (!task) return;
+  const target = { controller: new AbortController(), capture: null };
+  voiceRecording = target;
+  const { signal } = target.controller;
+  try {
+    const recording = await prepareVoiceLanguage(crypto.randomUUID(), signal);
+    if (!recording) return;
+    let result;
+    if (window.__agentHubVscode) {
+      voiceRecordingLabel("Диктовка в окне браузера");
+      result = await window.AgentHubVoiceControl.openInBrowser(recording);
+    } else {
+      voiceRecordingLabel("Подключаю микрофон…");
+      target.capture = await window.AgentHubVoiceCapture.open(signal);
+      voiceRecordingLabel("Завершить запись", true);
+      const audio = await target.capture.recording;
+      target.capture = null;
+      voiceRecordingLabel("Распознаю…");
+      result = await window.AgentHubVoiceCapture.upload(
+        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal, recording,
+      );
+    }
+    signal.throwIfAborted();
+    const text = result?.text?.trim();
+    if (!text) {
+      showToast("Речь не распознана. Попробуй ещё раз.");
+      return;
+    }
+    if (!composerTaskOperationCurrent(task, { allowDraftEdits: true })) {
+      showToast(`Поток изменился. Распознано "${text}".`);
+      return;
+    }
+    const draft = composerDraftSnapshot(task.taskId);
+    const separator = draft.text && !/\s$/u.test(draft.text) ? " " : "";
+    composerDraftReconciliation.save(task.taskId, {
+      ...draft, text: draft.text + separator + text,
+    }, { userEdited: true });
+    if (state.selectedId === task.taskId) restoreDraft();
+    else showToast("Текст добавлен в исходный черновик.");
+  } catch (error) {
+    if (!signal.aborted) showToast(error.message || "Не удалось выполнить диктовку.");
+  } finally {
+    voiceRecording = null;
+    voiceRecordingLabel("Голосовой ввод");
+  }
+});
+window.addEventListener("pagehide", () => voiceRecording?.controller.abort());
 
 composerInput.addEventListener("input", () => {
   autosizeComposer();
@@ -12432,7 +12570,7 @@ function prepareForRuntimeReload() {
     draftsPersisted,
     drafts: drafts.values(),
     modalOpen,
-    requestPending: pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
+    requestPending: Boolean(voiceRecording) || pendingComposerRequests.size > 0 || pendingAttachmentPreparations > 0 || attachmentPreparationPreviews.size > 0,
     bugReportDraft: Boolean(bugReportTitle?.value.trim() || bugReportText?.value.trim() || bugReportAttachments.length),
     bugReportSending,
   })) return false;
@@ -13081,6 +13219,10 @@ modalOverlays?.installScrimDismiss({ scrim: panelScrim, close: closePanel });
 
 function renderOptions() {
   renderDialogSettings();
+  if (voiceLanguageSetting) {
+    voiceLanguageSetting.disabled = savingVoiceLanguage;
+    renderVoiceLanguage(voiceLanguageSetting, state.selection.voiceInputLanguage ?? "en-US");
+  }
   renderQuickMessageActionModeSetting();
   renderGlobalQuickMessagesSettings();
   renderTurnTimeModeOptions();
