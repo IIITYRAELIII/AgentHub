@@ -4705,7 +4705,13 @@ function syncStreamTabsOverflow() {
   if (!track || !overflow || !count) return;
   groups.forEach((group) => { group.hidden = false; });
   overflow.hidden = true;
-  if (track.scrollWidth <= track.clientWidth + 1) {
+  const trailingDividerSpace = groups.length && streamTabs.dataset.streamCardGapMode === "on"
+    ? (parseFloat(getComputedStyle(track).columnGap) || 0) + 1
+    : 0;
+  const fits = trailingDividerSpace
+    ? groups.at(-1).getBoundingClientRect().right + trailingDividerSpace <= track.getBoundingClientRect().right
+    : track.scrollWidth <= track.clientWidth + 1;
+  if (fits) {
     menuItems.forEach((item) => { item.hidden = true; });
     return;
   }
@@ -4721,7 +4727,7 @@ function syncStreamTabsOverflow() {
     const label = String(hidden);
     measuredDigits = label.length;
     if (count.textContent.length !== measuredDigits) count.textContent = label;
-    const availableWidth = track.getBoundingClientRect().width;
+    const availableWidth = track.getBoundingClientRect().width - trailingDividerSpace;
     while (visible < groups.length && groupEnds[visible] <= availableWidth) visible += 1;
     hidden = groups.length - visible;
   } while (String(hidden).length < measuredDigits);
