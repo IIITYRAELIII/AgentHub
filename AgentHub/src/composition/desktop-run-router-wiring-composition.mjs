@@ -12,6 +12,10 @@ import { publicUsageSyncStatus } from "../interfaces/web/mini-app-journal-data.m
 import { TaskBoardLaunchService } from "../application/task-board-launch-service.mjs";
 import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
+import { createVoiceDictationService } from "../application/voice-dictation-service.mjs";
+import {
+  chromiumDictationPackageAvailable, createChromiumDictationEngine,
+} from "../infrastructure/process/chromium-dictation.mjs";
 
 export function createDesktopRunRouterWiring({
   config,
@@ -21,6 +25,16 @@ export function createDesktopRunRouterWiring({
   desktop,
 }) {
   const removeRuntimeFile = (file) => unlink(file).catch(() => {});
+  const dictationEngine = createChromiumDictationEngine(config.dataDir);
+  const voiceDictation = createVoiceDictationService({
+    getLanguage: services.getVoiceInputLanguage,
+    commandTrace: services.commandTrace,
+    packageAvailable: language => chromiumDictationPackageAvailable({ dataDir: config.dataDir, language }),
+    warmRecognizer: dictationEngine.warm,
+    preparePackage: dictationEngine.preparePackage,
+    recognize: dictationEngine.recognize,
+    recognizeLive: dictationEngine.recognizeLive,
+  });
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))
   );
@@ -295,6 +309,10 @@ export function createDesktopRunRouterWiring({
       compactContext,
       openAttachment: desktop.openAttachment,
       uploadAttachment: desktop.uploadAttachment,
+      voiceDictationStart: voiceDictation.start,
+      voiceDictationChunk: voiceDictation.chunk,
+      voiceDictationFinish: voiceDictation.finish,
+      voiceDictationPackage: voiceDictation.languagePackage,
       browseDirectory: desktop.browseDirectory,
       submitBugReport: desktop.submitBugReport,
       reportDiagnostic: desktop.reportDiagnostic,

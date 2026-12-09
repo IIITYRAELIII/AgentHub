@@ -302,6 +302,7 @@ export function createDesktopCommandWiring({
       setQuickMessages: services.setQuickMessages,
       getQuickMessageActionMode: services.getQuickMessageActionMode,
       setQuickMessageActionMode: services.setQuickMessageActionMode,
+      preferences: services.agentPreferences,
       projectUsage: services.projectUsage,
       findProjectIndex: (value) => projects.findIndex((project) => (
         services.samePath(project.path, value)

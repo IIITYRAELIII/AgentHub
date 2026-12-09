@@ -1210,6 +1210,11 @@ html[data-view="chat"][data-surface][data-theme] {
   margin: auto;
 }
 
+.voice-language-dialog > section {
+  display: grid;
+  gap: 12px;
+}
+
 .message-pins-modal::backdrop,
 .message-pins-clear-modal::backdrop {
   background: color-mix(in srgb, black 36%, transparent);
@@ -2239,6 +2244,60 @@ html[data-view="chat"][data-surface][data-theme] {
   height: 30px;
   justify-content: center;
   width: 30px;
+}
+
+.composer-send-actions {
+  align-items: center;
+  display: flex;
+  gap: 4px;
+  grid-column: -2 / -1;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.composer-voice-preview {
+  color: var(--dialog-text-2);
+  font-size: 13px;
+  line-height: 1.4;
+  max-height: 4.2em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin-bottom: 6px;
+}
+
+.composer-voice {
+  color: var(--dialog-text-2);
+  flex: none;
+  height: 30px;
+  position: relative;
+  width: 30px;
+}
+
+.composer-voice svg {
+  width: 19px;
+  height: 19px;
+}
+
+.composer-voice[aria-pressed="true"] {
+  color: var(--dialog-danger);
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (mask-composite: exclude) {
+    .composer-voice[aria-pressed="true"]::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 2px;
+      pointer-events: none;
+      background: conic-gradient(from calc(var(--stream-travel) * 3.6deg), transparent 235deg, currentColor);
+      mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+      mask-composite: exclude;
+      animation: stream-track-clockwise .8s linear infinite;
+    }
+  }
 }
 
 .composer-send:hover:not(:disabled),

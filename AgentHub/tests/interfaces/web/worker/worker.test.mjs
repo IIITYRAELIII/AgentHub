@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac, generateKeyPairSync, sign } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHash, createHmac, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,8 @@ import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 
 import { measureImmediateControlDrain } from "../../../../cloudflare-worker/verify-deployment.mjs";
+import { createVoiceDictationService } from "../../../../src/application/voice-dictation-service.mjs";
+import { MiniAppPublisher } from "../../../../src/interfaces/web/mini-app-publisher.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 
@@ -740,6 +743,39 @@ function syncChunkRequest({
     body,
   });
 }
+
+test("Worker delivers dictation admission and keeps chunk receipts without the audio", async () => {
+  const { JournalStore } = await loadWorker();
+  const storage = new MemoryStorage();
+  const store = new JournalStore({ storage }, {});
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const command = {
+    id, action: "voice-dictation-chunk", userId: "42",
+    params: { id: "287a2612-3913-40e8-9d28-7ac0b2f3fdeb", index: 0, audio: "YXVkaW8=", language: "en-US", ticket: "ticket" },
+  };
+  const post = (route, value) => store.fetch(new Request("https://journal.internal/control/" + route, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
+  }));
+  const start = {
+    id: "287a2612-3913-40e8-9d28-7ac0b2f3fdec", action: "voice-dictation-start", userId: "42",
+    params: { id: command.params.id },
+  };
+  const admission = { admitted: true, language: command.params.language, ticket: command.params.ticket };
+  assert.equal((await post("enqueue", start)).status, 202);
+  const startPull = await (await post("pull", { limit: 1 })).json();
+  assert.deepEqual(startPull.commands[0].params, start.params);
+  assert.equal((await post("result", { id: start.id, userId: "42", ok: true, result: admission })).status, 200);
+  assert.deepEqual((await (await post("enqueue", start)).json()).result, admission);
+  assert.equal((await post("enqueue", command)).status, 202);
+  const pulled = await (await post("pull", { limit: 1 })).json();
+  assert.deepEqual(pulled.commands[0].params, command.params);
+  assert.equal((await post("result", { id, userId: "42", ok: true, result: { accepted: true } })).status, 200);
+  assert.equal((await storage.get(`control:command:${id}`)).params, undefined);
+  const repeated = await post("enqueue", command);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual((await repeated.json()).result, { accepted: true });
+  assert.deepEqual((await (await post("pull", { limit: 1 })).json()).commands, []);
+});
 
 test("Worker relay authenticates, isolates, executes once, and returns results", async () => {
   const workerModule = await loadWorker();
@@ -3876,6 +3912,167 @@ function workerEnvironment(store, syncSecret) {
     ASSETS: { fetch: async () => new Response("asset") },
   };
 }
+
+test("Worker and Hub bind dictation and its receipt to the authenticated device", { timeout: 15_000 }, async (t) => {
+  const worker = await loadWorker();
+  const storage = new MemoryStorage();
+  const secret = "v".repeat(64);
+  const env = workerEnvironment(new worker.JournalStore({ storage }, {}), secret);
+  const url = "https://hub.test";
+  const fetchWorker = (route, options) => worker.default.fetch(new Request(url + route, options), env);
+  const post = (route, body, session) => fetchWorker(route, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(session ? { Authorization: `device ${session}` } : {}) },
+    body: JSON.stringify(body),
+  });
+  const authenticate = async ({ device, privateKey }) => {
+    const challenge = await post("/api/device/challenge", { deviceId: device.id });
+    assert.equal(challenge.status, 200);
+    const { challengeId, challenge: nonce } = await challenge.json();
+    const message = ["agent-hub-device-session-v2", url, device.id, challengeId, nonce].join("\n");
+    const signature = base64Url(sign("sha256", Buffer.from(message), { key: privateKey, dsaEncoding: "ieee-p1363" }));
+    const session = await post("/api/device/session", { deviceId: device.id, challengeId, signature });
+    assert.equal(session.status, 200);
+    return (await session.json()).token;
+  };
+  const firstDevice = await pairedWorkerDevice(worker, env, secret);
+  const secondDevice = await pairedWorkerDevice(worker, env, secret);
+  assert.notEqual(firstDevice.device.id, secondDevice.device.id);
+  const [first, second] = await Promise.all([authenticate(firstDevice), authenticate(secondDevice)]);
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-worker-dictation-"));
+  const secretFile = path.join(root, "sync.secret");
+  await writeFile(secretFile, secret);
+  const attempts = [];
+  const contexts = [];
+  const delivered = new Map();
+  const previewReady = Promise.withResolvers();
+  const service = createVoiceDictationService({
+    getLanguage: () => "en-US",
+    packageAvailable: () => true,
+    recognize(bytes) {
+      attempts.push(bytes.toString());
+      return "synthetic transcript";
+    },
+    async recognizeLive({ frames, signal, onPreview }) {
+      for await (const frame of frames(signal)) {
+        attempts.push(frame.readInt16LE());
+        onPreview("partial");
+        previewReady.resolve();
+      }
+      return "complete";
+    },
+  });
+  const publisher = new MiniAppPublisher({
+    dataDirectory: root,
+    publicUrl: url,
+    syncSecretFile: secretFile,
+    fetchImpl: async (target, options) => {
+      const response = await worker.default.fetch(new Request(target, options), env);
+      if (target.endsWith("/api/control/result") && response.ok) {
+        delivered.get(JSON.parse(options.body).id)?.resolve();
+      }
+      return response;
+    },
+    controlHandler({ action, params, context }) {
+      contexts.push({ action, source: context.source, userId: context.userId, deviceId: context.deviceId });
+      if (action === "voice-dictation-start") return service.start(params, context);
+      if (action === "voice-dictation-chunk") return service.chunk(params, context);
+      return service.finish(params, context);
+    },
+  });
+  const enqueue = (command, session) => post("/api/control/enqueue", command, session);
+  const receipt = (id, session) => fetchWorker(`/api/control/result?id=${id}`, {
+    headers: { Authorization: `device ${session}` },
+  });
+  const run = async (command, session, abandonFirstClaim = false) => {
+    const done = Promise.withResolvers();
+    delivered.set(command.id, done);
+    assert.equal((await enqueue(command, session)).status, 202);
+    let clock;
+    if (abandonFirstClaim) {
+      const pull = await worker.default.fetch(signedServiceRequest(`${url}/api/control/pull`, { limit: 1 }, secret), env);
+      assert.equal(pull.status, 200);
+      const { commands } = await pull.json();
+      assert.equal(commands[0].id, command.id);
+      const claim = await storage.get(`control:command:${command.id}`);
+      const afterLease = claim.leaseExpiresAt + 1;
+      clock = t.mock.method(Date, "now", () => afterLease);
+    }
+    try {
+      assert.equal(await publisher.pollControl(), 1);
+      await done.promise;
+    } finally {
+      clock?.mock.restore();
+      delivered.delete(command.id);
+    }
+    const result = await receipt(command.id, session);
+    assert.equal(result.status, 200);
+    return result.json();
+  };
+  try {
+    const recordingId = randomUUID();
+    const start = { id: randomUUID(), action: "voice-dictation-start", params: { id: recordingId } };
+    const admission = await run(start, first, true);
+    assert.equal(admission.result?.admitted, true);
+    assert.equal((await storage.get(`control:command:${start.id}`)).deliveryAttempt, 2);
+    const part = {
+      id: randomUUID(),
+      action: "voice-dictation-chunk",
+      params: { id: recordingId, index: 0, audio: "YXVkaW8=", language: "en-US", ticket: admission.result.ticket },
+    };
+    const rejectedPart = await run({
+      ...part, id: randomUUID(), source: "telegram-mini-app", deviceId: firstDevice.device.id,
+    }, second);
+    assert.equal(rejectedPart.ok, false);
+    assert.equal((await receipt(start.id, second)).status, 404);
+    assert.equal((await enqueue(start, second)).status, 409);
+
+    const acceptedPart = await run(part, first);
+    assert.deepEqual(acceptedPart.result, { accepted: true });
+    assert.equal((await storage.get(`control:command:${part.id}`)).params, undefined);
+    const finish = { id: randomUUID(), action: "voice-dictation-finish", params: { id: recordingId, count: 1, language: "en-US" } };
+    assert.equal((await run({ ...finish, id: randomUUID() }, second)).ok, false);
+    const completed = await run(finish, first);
+    assert.deepEqual(completed.result, { text: "synthetic transcript" });
+    assert.equal((await receipt(finish.id, second)).status, 404);
+
+    const renewed = await authenticate(firstDevice);
+    for (const [command, result] of [[start, admission], [part, acceptedPart], [finish, completed]]) {
+      assert.equal((await enqueue(command, renewed)).status, 200);
+      assert.deepEqual(await (await receipt(command.id, renewed)).json(), result);
+    }
+    assert.equal(await publisher.pollControl(), 0);
+    assert.deepEqual(attempts, ["audio"]);
+    assert.deepEqual(contexts, [
+      ["voice-dictation-start", firstDevice],
+      ["voice-dictation-chunk", secondDevice],
+      ["voice-dictation-chunk", firstDevice],
+      ["voice-dictation-finish", secondDevice],
+      ["voice-dictation-finish", firstDevice],
+    ].map(([action, { device }]) => ({ action, source: "trusted-device", userId: "42", deviceId: device.id })));
+
+    const liveId = randomUUID();
+    const live = await run({ id: randomUUID(), action: "voice-dictation-start", params: { id: liveId, streaming: true } }, first);
+    assert.equal(live.result.streaming, true);
+    const livePart = (index, audio) => ({
+      id: randomUUID(), action: "voice-dictation-chunk",
+      params: { id: liveId, index, audio, streaming: true, language: "en-US", ticket: live.result.ticket },
+    });
+    const initial = livePart(0, "AQA=");
+    assert.deepEqual((await run(initial, first)).result, { accepted: true });
+    await previewReady.promise;
+    const next = livePart(1, "AgA=");
+    assert.deepEqual((await run(next, first)).result, { accepted: true, preview: "partial", revision: 1 });
+    assert.equal((await storage.get(`control:command:${next.id}`)).params, undefined);
+    assert.equal((await receipt(next.id, second)).status, 404);
+    const liveFinish = { id: randomUUID(), action: "voice-dictation-finish", params: { id: liveId, count: 2, language: "en-US" } };
+    assert.deepEqual((await run(liveFinish, first)).result, { text: "complete" });
+    assert.deepEqual(attempts, ["audio", 1, 2]);
+  } finally {
+    await publisher.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("Worker refuses a device signature made for another endpoint", async () => {
   const workerModule = await loadWorker();

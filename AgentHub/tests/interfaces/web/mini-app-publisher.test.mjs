@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -13,6 +14,7 @@ import {
   signMiniAppSyncChunk,
 } from "../../../src/interfaces/web/mini-app-publisher.mjs";
 import { JournalDatabase } from "../../../src/infrastructure/persistence/journal-database.mjs";
+import { createVoiceDictationService } from "../../../src/application/voice-dictation-service.mjs";
 import { createDesktopControlRouter } from "../../../src/interfaces/desktop/desktop-control-router.mjs";
 import { REMOTE_CONTROL_WAKE_PROTOCOL } from "../../../src/interfaces/web/remote-control-wake-channel.mjs";
 
@@ -729,6 +731,70 @@ test("Mini App publisher relays context compaction and GitHub sign-in allowed by
     assert.deepEqual(github.params, {});
     assert.equal(github.context.source, "trusted-device");
   } finally {
+    await publisher.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Mini App publisher drains the next Worker pull while dictation is held", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-voice-pull-"));
+  const secretFile = path.join(root, "sync.secret");
+  await writeFile(secretFile, "a".repeat(64));
+  const context = { source: "telegram-mini-app", userId: "42" };
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const recordingId = randomUUID();
+  let recognitions = 0;
+  const dictation = createVoiceDictationService({
+    recognize: async bytes => {
+      assert.equal(bytes.toString(), "synthetic recording");
+      recognitions += 1;
+      started.resolve();
+      return release.promise;
+    },
+  });
+  const audio = Buffer.from("synthetic recording").toString("base64");
+  dictation.chunk({ id: recordingId, index: 0, audio }, context);
+  const finish = { ...context, id: randomUUID(), action: "voice-dictation-finish", params: { id: recordingId, count: 1 } };
+  const send = { ...context, id: randomUUID(), action: "send-message", params: { text: "next pull" } };
+  const pending = [finish];
+  const results = [];
+  let pulls = 0;
+  const publisher = new MiniAppPublisher({
+    dataDirectory: root,
+    publicUrl: "https://hub.example.test",
+    syncSecretFile: secretFile,
+    controlHandler: ({ action, params, context }) => (
+      action === "voice-dictation-finish" ? dictation.finish(params, context) : { accepted: true }
+    ),
+    fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/control/pull")) {
+        pulls += 1;
+        return Response.json({ commands: pending.splice(0) });
+      }
+      assert(url.endsWith("/api/control/result"));
+      results.push(JSON.parse(options.body));
+      return Response.json({ ok: true });
+    },
+  });
+  const nextPollDeadline = delay(4000, "pull still blocked", { ref: false });
+  try {
+    const firstPoll = publisher.pollControl();
+    assert.equal(await Promise.race([started.promise, nextPollDeadline]), undefined);
+    pending.push(finish, send); // The Worker can redeliver the running command after its lease.
+    assert.equal(await Promise.race([publisher.pollControl(), nextPollDeadline]), 2);
+    assert.equal(await firstPoll, 1);
+    assert.equal(pulls, 2);
+    assert.equal(recognitions, 1);
+    assert.deepEqual(results, [{ id: send.id, userId: "42", ok: true, result: { accepted: true } }]);
+
+    release.resolve("Готовый текст");
+    await publisher.close();
+    assert.deepEqual(results[1], { id: finish.id, userId: "42", ok: true, result: { text: "Готовый текст" } });
+    assert.equal(results.length, 2);
+    assert.equal(recognitions, 1);
+  } finally {
+    release.resolve("");
     await publisher.close();
     await rm(root, { recursive: true, force: true });
   }

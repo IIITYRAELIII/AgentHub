@@ -610,6 +610,7 @@ export function createDesktopShellComposition({
       activeTaskTitle: selectedTaskTitle,
     },
     services: {
+      getVoiceInputLanguage: () => agentPreferences.voiceInputLanguage,
       startManualCompaction: (target) => streamContextMaintenance.compact(target),
       reconcileTerminalCommands: () => turnEndDelivery.reconcileConflictedCommands(
         () => agentHubRuntimeHealth.snapshot().ready && !hostState.stopping,

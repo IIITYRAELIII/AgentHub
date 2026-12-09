@@ -312,6 +312,28 @@ test("failed upload telemetry survives reporter outage and reload without retain
   assert.equal(clientPerformanceTraceSpans({ events: batches })[1].metadata.uploadId, uploadId);
 });
 
+test("failed dictation traces survive an outage and reload under one recording ID", async () => {
+  const first = fixture();
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  first.trace.bindReporter(async () => { throw new Error("trace endpoint unavailable"); });
+  await assert.rejects(first.trace.measure("ui-control", "voice-dictation-microphone", async () => {
+    throw new Error("private diagnostic detail");
+  }, id), /private diagnostic detail/u);
+  first.trace.record("ui-control", "voice-dictation-empty-result", 0, id, {}, Date.now(), "failed");
+  await first.trace.flush();
+  assert.doesNotMatch([...first.storage.values()].join(""), /private diagnostic detail/u);
+
+  const restored = fixture(first.storage);
+  const spans = [];
+  restored.trace.bindReporter(async batch => spans.push(...clientPerformanceTraceSpans(batch)));
+  await restored.trace.flush();
+  assert.deepEqual(spans.map(({ commandId, outcome, metadata }) => [commandId, metadata.action, outcome]), [
+    [id, "voice-dictation-microphone", "started"],
+    [id, "voice-dictation-microphone", "failed"],
+    [id, "voice-dictation-empty-result", "failed"],
+  ]);
+});
+
 test("upload receipt traces retain logical and transport identities and only explicit expiry state", async () => {
   const { trace } = fixture(); const events = [];
   trace.bindReporter(async batch => events.push(...batch.events));
