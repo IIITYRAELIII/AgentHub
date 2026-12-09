@@ -30,7 +30,7 @@ import java.util.Arrays;
 /** Android adapter for the single durable receipt. All mutations share this monitor. */
 final class UpdateInstaller {
     static final int SOURCE_PERMISSION = 1201;
-    static final int NOTIFICATION_PERMISSION = 1204;
+    private static final int NOTIFICATION_PERMISSION = 1205;
     private static final String PREFS = "agent-hub-update";
     private static final String KEY = "current";
     private static final String CHANNEL = "agent-hub-update";
@@ -72,18 +72,28 @@ final class UpdateInstaller {
         save(context, state);
     }
 
-    static synchronized void attach(MainActivity activity) {
+    static synchronized void onActivityResume(MainActivity activity) {
         foreground = new WeakReference<>(activity);
+        resume(activity, true);
     }
 
     static synchronized void resume(MainActivity activity) {
+        resume(activity, false);
+    }
+
+    private static void resume(MainActivity activity, boolean continuePermission) {
         if (foreground.get() != activity || activity.isFinishing() || activity.isDestroyed()) return;
         try {
             UpdateInstallState state = read(activity);
             if (state == null) return;
             UpdateInstallState installed = state.installed(BuildConfig.VERSION_CODE);
             if (installed != state) { save(activity, installed); clearConfirmation(activity); return; }
-            activity.showUpdateState(state);
+            if (continuePermission && state.stage == UpdateInstallState.Stage.PERMISSION
+                && activity.getPackageManager().canRequestPackageInstalls()) {
+                enqueue(activity, state.begin(state.id, state.external));
+            } else {
+                activity.showUpdateState(state);
+            }
         } catch (Exception error) {
             diagnostic("RECEIPT_UNREADABLE");
             Toast.makeText(activity, "Состояние обновления недоступно. Новая установка не запущена.", Toast.LENGTH_LONG).show();
@@ -104,35 +114,36 @@ final class UpdateInstaller {
                     Uri.parse("package:" + BuildConfig.APPLICATION_ID)), SOURCE_PERMISSION);
                 return;
             }
-            // Persist admission before asynchronous verification, session creation or external dispatch.
-            state = state.begin(expectedId, external);
-            save(activity, state);
-            UpdateInstallState admitted = state;
-            Context context = activity.getApplicationContext();
-            UpdateInstallWork work = new UpdateInstallWork(() -> dispatch(activity, admitted),
-                () -> neverStarted(context, admitted));
-            try {
-                if (Build.VERSION.SDK_INT >= 33
-                    && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    // Optional presentation cannot strand admitted work or authorize installation.
-                    activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
-                }
-            } catch (Exception error) { diagnostic("NOTIFICATION_PERMISSION_UNAVAILABLE"); }
-            try { activity.runUpdateWorker(work); }
-            catch (java.util.concurrent.RejectedExecutionException error) {
-                work.cancelBeforeStart();
-            }
+            enqueue(activity, state.begin(expectedId, external));
         } catch (Exception error) {
             diagnostic("INSTALL_NOT_STARTED");
             Toast.makeText(activity, "Не удалось начать обновление. Повторная установка не запущена.", Toast.LENGTH_LONG).show();
         }
     }
 
+    private static void enqueue(MainActivity activity, UpdateInstallState admitted) {
+        // Persist admission before asynchronous verification, session creation or external dispatch.
+        save(activity, admitted);
+        Context context = activity.getApplicationContext();
+        UpdateInstallWork work = new UpdateInstallWork(() -> dispatch(activity, admitted),
+            () -> neverStarted(context, admitted));
+        try {
+            if (!admitted.external && Build.VERSION.SDK_INT >= 33
+                && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                // Optional presentation cannot strand admitted work or authorize installation.
+                activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+            }
+        } catch (Exception error) { diagnostic("NOTIFICATION_PERMISSION_UNAVAILABLE"); }
+        try { activity.runUpdateWorker(work); }
+        catch (java.util.concurrent.RejectedExecutionException error) {
+            work.cancelBeforeStart();
+        }
+    }
+
     static synchronized void sourcePermissionResult(MainActivity activity) {
-        UpdateInstallState state = read(activity);
-        if (state == null || state.stage != UpdateInstallState.Stage.PERMISSION) return;
-        if (activity.getPackageManager().canRequestPackageInstalls()) request(activity, state.id, state.external);
-        else Toast.makeText(activity, "Разреши установку из Agent Hub в системных настройках, затем нажми «Продолжить».", Toast.LENGTH_LONG).show();
+        // Android can deliver the result before onResume. The durable PERMISSION
+        // receipt then remains the continuation, even across Activity recreation.
+        resume(activity, true);
     }
 
     private static synchronized void neverStarted(Context context, UpdateInstallState admitted) {
@@ -212,6 +223,7 @@ final class UpdateInstaller {
     }
 
     private static synchronized void openExternal(MainActivity activity, UpdateInstallState admitted, File apk) {
+        boolean launchMayHaveRun = false;
         try {
             UpdateInstallState current = require(activity, admitted.id);
             if (current.stage != UpdateInstallState.Stage.EXTERNAL) return;
@@ -228,11 +240,16 @@ final class UpdateInstaller {
             if (!prefs.edit().putInt("external-sequence", request).putInt("external-request", request)
                 .putString("external-operation", current.id).commit()) throw new IllegalStateException("INSTALL_RECEIPT_WRITE");
             Log.i("AgentHubUpdate", "update=" + current.id + " externalRequest=" + request + " stage=EXTERNAL_DISPATCH");
+            launchMayHaveRun = true;
             activity.startActivityForResult(install, request);
         } catch (Exception error) {
-            // An Activity launch can be ambiguous too. Only actual installed-version evidence clears EXTERNAL.
-            save(activity, require(activity, admitted.id).localFailure(reason(error), true));
-            changed(activity);
+            try {
+                UpdateInstallState current = require(activity, admitted.id);
+                if (current.stage != UpdateInstallState.Stage.EXTERNAL) return;
+                // Until the platform call, we can prove no install was handed off.
+                save(activity, current.localFailure(reason(error), launchMayHaveRun));
+                changed(activity);
+            } catch (Exception persistenceError) { diagnostic("EXTERNAL_RECEIPT_UNAVAILABLE"); }
         }
     }
 
@@ -394,6 +411,7 @@ final class UpdateInstaller {
         String message = error.getMessage();
         if (message != null && message.matches("APK_(SIZE|HASH|PACKAGE|VERSION|SIGNER|PARSE|PATH)")) return message;
         if ("SOURCE_PERMISSION".equals(message)) return message;
+        if ("ACTIVITY_NOT_VISIBLE".equals(message)) return message;
         if (message != null && message.matches("HTTP_[1-5][0-9]{2}")) return message;
         if (error instanceof java.io.FileNotFoundException) return "APK_PATH";
         if (error instanceof SecurityException) return "SECURITY_EXCEPTION";

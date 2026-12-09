@@ -36,7 +36,9 @@ It does not independently launch an Activity or infer an outcome from a toast.
   request permission for a newer operation that has replaced its receipt.
   Repeated explicit permission continuation preserves that ID and normal/external
   mode, can reopen settings after denial/recreation, and dispatches only after
-  the source permission is actually granted.
+  the source permission is actually granted. Foreground resume rechecks the
+  durable PERMISSION receipt if Android returned the settings result while
+  the Activity was paused. Denial still permits reopening settings.
 - A commit exception, missing session, Activity closure or timeout cannot prove
   failure. UNKNOWN blocks a second installer; no automatic session re-commit,
   automatic external fallback or retry loop exists. After process replacement,
@@ -54,7 +56,9 @@ It does not independently launch an Activity or infer an outcome from a toast.
 - Only after a known terminal failure may an explicit user choice open the same
   reverified APK using the system file installer and temporary content-URI read
   grant/ClipData. That compatibility route is not a silent catch fallback.
-  Its missing or ambiguous result remains UNKNOWN. The route can be removed
+  An observed failure before calling the system installer permits another
+  explicit attempt for the same APK. A possibly launched installer with a
+  missing or ambiguous result remains UNKNOWN. The route can be removed
   after affected OEM session flow and old-client migration are verified.
 - App data, server/device preferences, Keystore and enrollment are untouched.
   Safe old-client bootstrap is an in-place same-package/same-signer/newer APK

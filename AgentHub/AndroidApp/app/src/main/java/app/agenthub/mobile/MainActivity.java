@@ -506,8 +506,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        UpdateInstaller.attach(this);
-        UpdateInstaller.resume(this);
+        UpdateInstaller.onActivityResume(this);
         if (!activeServerUrl.isBlank() && !accessToken.isBlank()) checkForUpdate(activeServerUrl, false);
     }
 
@@ -675,20 +674,24 @@ public final class MainActivity extends Activity {
         switch (state.stage) {
             case READY:
                 dialog.setMessage("Новая версия загружена. Размер, SHA-256, пакет и подпись проверены. Android может запросить подтверждение.")
-                    .setPositiveButton("Установить", (item, which) -> UpdateInstaller.request(this, state.id, false));
+                    .setPositiveButton("Установить", (item, which) -> requestUpdateFromDialog(key, state.id, false));
                 break;
             case PERMISSION:
                 dialog.setMessage("Разреши установку из Agent Hub в системных настройках. Данные приложения сохраняются.")
-                    .setPositiveButton("Продолжить", (item, which) -> UpdateInstaller.request(this, state.id, state.external));
+                    .setPositiveButton("Продолжить", (item, which) -> requestUpdateFromDialog(key, state.id, state.external));
                 break;
             case USER_ACTION:
                 dialog.setMessage("Android ожидает подтверждение в системном установщике. Если приложение было закрыто, открой уведомление обновления.")
                     .setPositiveButton("Подтвердить", (item, which) -> UpdateInstaller.openConfirmation(this, state.id));
                 break;
             case FAILED:
-                dialog.setMessage((state.status > 0 ? "Android отказал в обновлении. " : "Не удалось подготовить обновление. ")
+                String failure = state.status > 0 ? "Android отказал в обновлении. " : "Не удалось подготовить обновление. ";
+                if ("ACTIVITY_NOT_VISIBLE".equals(state.code)) {
+                    failure = "Agent Hub был свёрнут до открытия системного установщика. ";
+                }
+                dialog.setMessage(failure
                     + "Можно открыть проверенный APK в системном установщике. Если отказ повторится, скопируй диагностику. Удалять Agent Hub не нужно.")
-                    .setPositiveButton("Открыть APK", (item, which) -> UpdateInstaller.request(this, state.id, true));
+                    .setPositiveButton("Открыть APK", (item, which) -> requestUpdateFromDialog(key, state.id, true));
                 if (state.code.matches("APK_(PATH|SIZE|HASH|PARSE)")) {
                     dialog.setPositiveButton("Загрузить APK", (item, which) -> restoreUpdateArtifact(state));
                 }
@@ -704,6 +707,12 @@ public final class MainActivity extends Activity {
                 }
         }
         dialog.show();
+    }
+
+    private void requestUpdateFromDialog(String displayedKey, String operationId, boolean external) {
+        // The button dismisses this dialog; the original receipt may need to be shown again unchanged.
+        if (shownUpdateState.equals(displayedKey)) shownUpdateState = "";
+        UpdateInstaller.request(this, operationId, external);
     }
 
     private JSONObject getJson(String endpoint) throws Exception {
