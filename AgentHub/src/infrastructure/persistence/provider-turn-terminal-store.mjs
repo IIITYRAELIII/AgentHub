@@ -447,7 +447,10 @@ export class ProviderTurnTerminalStore {
     if (pending) return pending;
     const operation = this.#readCitationPage({ key }).then(async ({ records }) => {
       const [record] = records;
-      if (!record || !await this.#saveCitationPresence(records)) return undefined;
+      if (!record) return undefined;
+      // Another reader can have indexed this revision in the meantime. The
+      // caller still validates the current revision and bit before reusing it.
+      await this.#saveCitationPresence(records);
       return record.projection ?? null;
     }).finally(() => this.#legacyCitationReads.delete(id));
     this.#legacyCitationReads.set(id, operation);
@@ -499,12 +502,10 @@ export class ProviderTurnTerminalStore {
           ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited
           WHERE ready_answer_citation.revision<excluded.revision
         `);
-        let changed = 0;
         for (const { cited, provider, threadId, turnId, revision } of records) {
-          changed += Number(insert.run(cited, provider, threadId, turnId, revision).changes);
+          insert.run(cited, provider, threadId, turnId, revision);
         }
         db.exec("COMMIT");
-        return changed;
       } finally { db.close(); }
     });
   }

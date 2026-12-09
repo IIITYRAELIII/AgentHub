@@ -225,6 +225,10 @@ final and a browser frame with working cards are separate observations.
   installations can contain terminals written without the index. Hold the
   background scan and exact lookup, then check Ready, an independent final,
   the first old cited frame and reopening without a repeated payload read.
+  If backfill indexes the exact revision during that lookup, keep the worker
+  projection off the main thread. If the revision changes, check fresh history
+  before returning a body from the old read; a missing revision is not a
+  confirmed uncited revision.
   Test with the complete history still held, a second same-index batch,
   an ordinary label and thin rereads after explicit source and reference clears.
 - **Terminal history and retained source rows.** The first ordinary history

@@ -431,15 +431,17 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
   return {
     async readCommittedCitation(identity) {
       const presence = readStateStore.citationPresence(identity);
+      if (presence === undefined) return undefined;
       if (presence === false) return null;
       if (presence === null) {
         const recovered = await turnEndDelivery.recoverLegacyCitation(identity);
         const current = readStateStore.citationPresence(identity);
-        if (current === null) throw new Error("Exact terminal citation projection is still unresolved");
-        if (!current) return null;
-        if (recovered) return recovered;
+        if (current === undefined) return undefined;
+        if (current === false && recovered === null) return null;
+        if (current === true && recovered) return recovered;
+        throw new Error("Exact terminal citation projection is still unresolved");
       }
-      return readStateStore.committedAnswer({ ...identity, citedOnly: true });
+      return readStateStore.committedAnswer({ ...identity, citedOnly: true }) ?? undefined;
     },
     async readExactHistoryTurn(identity) {
       const retained = taskSyncStore.historyTurn(identity);
@@ -501,6 +503,12 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
 
 function completedHistoryTurn(turn) {
   return turn?.completed === true && turn.active !== true;
+}
+
+function changedCitationRevision() {
+  return Object.assign(new Error("Terminal citation revision changed; repeat the history read"), {
+    code: "ERR_HISTORY_TERMINAL_REVISION_CHANGED",
+  });
 }
 
 export function createDesktopTaskHistoryFactory({
@@ -709,7 +717,7 @@ export function createDesktopTaskHistoryFactory({
       .finally(() => { catalogRefresh = null; });
   }
 
-  return async function desktopTaskHistory(params, context) {
+  return async function desktopTaskHistory(params, context, staleCitation = null) {
     const traceStarted = params.tracePage || params.visualization ? performance.now() : null;
     const visualizationTraceId = params.visualization && (/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(params.clientTraceId ?? "")
       ? params.clientTraceId : context?.commandId);
@@ -1158,6 +1166,22 @@ export function createDesktopTaskHistoryFactory({
       ? null
       : savedCompletion;
     const completedTurnId = String(completed?.turnId ?? "").trim();
+    if (staleCitation) {
+      // Retry through the same history owner once. An outbox can still be
+      // publishing the replacement; never return its superseded body-only row.
+      for (const item of history) {
+        const source = historySources.get(item) ?? binding;
+        if (item.id !== staleCitation.turnId || source.provider !== staleCitation.provider
+          || source.threadId !== staleCitation.threadId) continue;
+        const revision = Number(item.terminalRevision ?? item.completedAtRevision);
+        const newer = revision > staleCitation.revision;
+        const synthetic = item.messages?.find(message => message.role === "agent" && message.itemId === `${item.id}:agent:final`);
+        const currentSummary = completedTurnId === item.id && completed.terminalRevision === revision;
+        if (!newer || (synthetic && !Array.isArray(synthetic.responseAnnotationReferences) && !currentSummary)) {
+          throw changedCitationRevision();
+        }
+      }
+    }
     if (binding.provider === "codex" && completedTurnId
       && !verifiedLegacyProbeTurns.has(`${binding.provider}:${binding.threadId}:${completedTurnId}`)
       && !history.some((item) => String(item?.id ?? "").trim() === completedTurnId)
@@ -1240,9 +1264,13 @@ export function createDesktopTaskHistoryFactory({
         const identity = { provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId };
         if (committedOpening) terminal = completed;
         else if (citedOnly && historyReader.readCommittedCitation) {
-          terminal = await measure("history-committed-answer", () => historyReader.readCommittedCitation({
-            ...identity, revision: completed.terminalRevision,
-          }));
+          const exact = { ...identity, revision: completed.terminalRevision };
+          terminal = await measure("history-committed-answer", () => historyReader.readCommittedCitation(exact));
+          const superseded = historyReader.supersededAnswer?.(exact);
+          if (terminal === undefined || superseded) {
+            if (staleCitation || !superseded) throw changedCitationRevision();
+            return desktopTaskHistory(params, context, exact);
+          }
         } else {
           terminal = readCommitted({ ...identity, ...(citedOnly ? { citedOnly: true, revision: completed.terminalRevision } : {}) });
         }

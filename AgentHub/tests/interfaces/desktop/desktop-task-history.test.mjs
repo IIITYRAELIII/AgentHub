@@ -156,6 +156,35 @@ test("first history accepts citation packets only from the exact committed final
   assert.deepEqual((await desktopTaskHistory({})).items[0].messages[0].responseAnnotationReferences, []);
 });
 
+test("a citation reread refuses a superseded body until history publishes the replacement", async () => {
+  const identity = { provider: "codex", threadId: "thread-1", turnId: "revised-final" };
+  const text = "Answer Цитата 1";
+  const summary = { ...identity, text, terminalRevision: 1, updatedAt: "2026-07-30T11:00:00Z" };
+  let revision = 1;
+  let reads = 0;
+  const retained = { id: identity.turnId, completed: true, terminalRevision: 1, answer: text,
+    messages: [{ role: "agent", itemId: `${identity.turnId}:agent:final`, phase: "final", text }] };
+  const { desktopTaskHistory, state } = fixture({
+    run: null, history: [retained], latestMessage: () => summary,
+    supersededAnswer: key => revision > key.revision,
+    readCommittedCitation: async key => {
+      assert.deepEqual(key, { ...identity, revision: 1 });
+      reads++;
+      revision = 2;
+      return undefined;
+    },
+  });
+  await assert.rejects(desktopTaskHistory({}), { code: "ERR_HISTORY_TERMINAL_REVISION_CHANGED" });
+  assert.equal(reads, 1);
+  const replacement = "Replacement answer";
+  state.history = [{ ...retained, terminalRevision: 2, answer: replacement,
+    messages: [{ ...retained.messages[0], text: replacement, responseAnnotationReferences: [] }] }];
+  const { items } = await desktopTaskHistory({});
+  assert.equal(items[0].terminalRevision, 2);
+  assert.equal(items[0].messages[0].text, replacement);
+  assert.equal(reads, 1);
+});
+
 function fixture(overrides = {}) {
   const calls = {
     binding: null,
@@ -243,6 +272,8 @@ function fixture(overrides = {}) {
       ...(overrides.readPage ? { readPage: overrides.readPage } : {}),
       ...(overrides.readTurn ? { readTurn: overrides.readTurn } : {}),
       committedAnswer: overrides.committedAnswer,
+      readCommittedCitation: overrides.readCommittedCitation,
+      supersededAnswer: overrides.supersededAnswer,
       read: async (binding, options = {}) => {
         calls.binding = binding;
         const history = structuredClone(state.history);

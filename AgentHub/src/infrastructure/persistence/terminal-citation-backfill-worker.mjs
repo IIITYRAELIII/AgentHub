@@ -11,9 +11,9 @@ try {
     FROM provider_turn_terminals t INDEXED BY terminal_current_revision
     WHERE t.provider='codex' AND ${key
       ? "t.thread_id=? AND t.turn_id=? AND t.terminal_revision=?"
-      : "(t.thread_id,t.turn_id) > (?,?)"}
-      AND NOT EXISTS (SELECT 1 FROM ready_answer_citation c
-        WHERE c.provider=t.provider AND c.thread_id=t.thread_id AND c.turn_id=t.turn_id AND c.revision=t.terminal_revision)
+      : `(t.thread_id,t.turn_id) > (?,?)
+        AND NOT EXISTS (SELECT 1 FROM ready_answer_citation c
+          WHERE c.provider=t.provider AND c.thread_id=t.thread_id AND c.turn_id=t.turn_id AND c.revision=t.terminal_revision)`}
     ORDER BY t.thread_id,t.turn_id LIMIT 32
   `).all(...(key ? [key.threadId, key.turnId, key.revision] : after));
   const read = database.prepare(`

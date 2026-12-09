@@ -89,7 +89,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
   const backgroundStarted = Promise.withResolvers();
   const exact = Promise.withResolvers();
   const exactStarted = Promise.withResolvers();
-  const health = bodyOnly === "legacy" ? createRuntimeHealth() : null;
+  const health = bodyOnly?.startsWith("legacy") ? createRuntimeHealth() : null;
   const ordinary = { provider: "codex", threadId: state.tasks[0].threadId, turnId: "ordinary-indexed",
     terminalRevision: 1, text: "Ordinary answer while legacy citation is held", updatedAt: completedAt };
   const ordinaryHistory = [{ id: ordinary.turnId, status: "completed", completed: true, terminalRevision: 1,
@@ -97,6 +97,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
       { role: "agent", itemId: `${ordinary.turnId}:agent:final`, phase: "final", text: ordinary.text }] }];
   let exactReads = 0;
   let readCommittedCitation;
+  const syncCitationReads = [];
   let startup;
   let reads = 0;
   const committedReads = [];
@@ -129,7 +130,14 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
       ]);
       const delivery = new TurnEndDeliveryService({ notifications: new TurnEndNotificationRegistry(),
         terminalCommits: new TerminalTurnCommitService({ store: terminalStore }) });
-      ({ readCommittedCitation } = createDesktopHistoryProjection({ readStateStore: reader, turnEndDelivery: {
+      const readStateStore = {
+        citationPresence: key => reader.citationPresence(key),
+        committedAnswer(key) {
+          syncCitationReads.push(key);
+          return reader.committedAnswer(key);
+        },
+      };
+      ({ readCommittedCitation } = createDesktopHistoryProjection({ readStateStore, turnEndDelivery: {
         async recoverLegacyCitation(key) {
           exactReads += 1;
           assert.deepEqual(key, { ...identity, revision: 1 });
@@ -139,7 +147,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
         },
       } }));
     }
-    const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
+    let row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
       selection: { activeProvider: () => "codex", threadId: () => state.tasks[0].threadId, chatId: () => 1 },
       catalog: { entries: () => state.tasks },
@@ -148,6 +156,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
         read: async binding => ({ history: binding.threadId === identity.threadId
           ? structuredClone(previousHistory) : health ? structuredClone(ordinaryHistory) : [turn("startup")] }),
         readCommittedCitation,
+        supersededAnswer: key => reader.supersedes(key),
         committedAnswer: (key) => {
           const record = reader.committedAnswer(key);
           committedReads.push({ key, matched: Boolean(record) });
@@ -241,6 +250,26 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
       assert.equal(await ordinaryFinal.locator("button[data-response-citation-target]").count(), 0);
       await another.close();
       assert.equal(exactReads, 1);
+      if (bodyOnly === "legacy-index-race") {
+        // Let the real background indexer win after the request observed
+        // unknown, but before the exact worker finally reads the terminal.
+        await terminalStore.backfillReadyAnswerTitles();
+        assert.equal(reader.citationPresence({ ...identity, revision: 1 }), true);
+      }
+      if (bodyOnly === "legacy-revision-race") {
+        const revisedText = `${text}\n\nReplacement revision`;
+        const replacement = await terminalStore.commit({
+          ...identity, status: "completed", finalAnswer: revisedText,
+          lastMessage: { text: revisedText, updatedAt: completedAt },
+          payload: { completion: { finalAnswer: revisedText, completedAt, responseAnnotationReferences: [reference] },
+            history: { responseText: revisedText, responseItemId: itemId, clientUserMessageId, userMessages: [user] } },
+        });
+        assert.equal(replacement.terminal.terminalRevision, 2);
+        assert.equal(reader.citationPresence({ ...identity, revision: 1 }), undefined);
+        row = { ...row, text: revisedText, terminalRevision: 2 };
+        previousHistory[0].terminalRevision = 2;
+        previousHistory[0].messages.at(-1).text = revisedText;
+      }
       exact.resolve();
     }
     await final.waitFor();
@@ -248,6 +277,8 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
     const [item] = firstHistory.items;
     const displayed = item.messages.find(message => message.role === "agent");
     assert.equal(displayed.itemId, itemId);
+    assert.equal(item.terminalRevision, row.terminalRevision);
+    assert.equal(displayed.text, row.text);
     assert.deepEqual(displayed.responseAnnotationReferences, cited ? [reference] : undefined);
     const users = item.messages.filter(message => message.role === "user");
     assert.equal(users.length, 1);
@@ -261,6 +292,10 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
     }
     if (health) {
       assert.deepEqual(committedReads, []);
+      if (bodyOnly === "legacy-revision-race") {
+        assert.deepEqual(syncCitationReads.map(({ revision }) => revision), [2]);
+        assert.match(await final.textContent(), /Replacement revision/u);
+      } else assert.deepEqual(syncCitationReads, []);
       releaseFollowup();
       await page.reload();
       await button.click();
@@ -286,6 +321,10 @@ test("a completed body-only history projection shows its committed citation in t
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "cited" }));
 test("a retained body-only projection shows citations right after Ready while background recovery is held",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy" }));
+test("a legacy body-only citation keeps its worker result when backfill indexes it first",
+  { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy-index-race" }));
+test("a legacy body-only citation retries history when its terminal revision changes during the read",
+  { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy-revision-race" }));
 test("an ordinary body-only projection skips the full committed answer payload",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "uncited" }));
 

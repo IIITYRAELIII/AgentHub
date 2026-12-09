@@ -185,15 +185,15 @@ export class TaskReadStateStore {
   }
 
   citationPresence({ provider, threadId, turnId, revision }) {
-    if (!this.#citationPresence && !this.#hasTerminalStore()) return false;
+    if (!this.#citationPresence && !this.#hasTerminalStore()) return undefined;
     this.#citationPresence ??= this.#database.prepare(`SELECT c.cited
       FROM provider_turn_terminals t INDEXED BY terminal_current_revision
       LEFT JOIN ready_answer_citation c ON c.provider=t.provider AND c.thread_id=t.thread_id
         AND c.turn_id=t.turn_id AND c.revision=t.terminal_revision
       WHERE t.provider=? AND t.thread_id=? AND t.turn_id=? AND t.terminal_revision=?`);
     const row = this.#citationPresence.get(provider, threadId, turnId, revision);
-    if (row?.cited === null) return null;
-    return Boolean(row?.cited);
+    if (!row) return undefined;
+    return row.cited === null ? null : Boolean(row.cited);
   }
 
   committedAnswer({ provider, threadId, turnId, revision, citedOnly = false }) {
