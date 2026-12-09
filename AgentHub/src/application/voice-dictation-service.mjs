@@ -16,11 +16,12 @@ function keyFor(id, context) {
 }
 
 export function createVoiceDictationService({
-  recognize, getLanguage = () => null, packageAvailable, preparePackage, commandTrace,
+  recognize, getLanguage = () => null, packageAvailable, preparePackage, warmRecognizer, commandTrace,
 }) {
   const recordings = new Map();
   const admissionSecret = randomBytes(32);
   let profile = Promise.resolve();
+  let profilePending = 0;
 
   function admissionTicket(key, language) {
     return createHmac("sha256", admissionSecret).update(JSON.stringify([key, language])).digest("base64url");
@@ -36,6 +37,7 @@ export function createVoiceDictationService({
   }
 
   function runOnProfile(effect, trace) {
+    profilePending += 1;
     const queued = performance.now();
     const signal = AbortSignal.timeout(retentionMs);
     const result = profile.then(() => {
@@ -44,7 +46,8 @@ export function createVoiceDictationService({
       signal.throwIfAborted();
       return effect(signal);
     });
-    profile = result.then(() => {}, () => {});
+    const settled = () => { profilePending -= 1; };
+    profile = result.then(settled, settled);
     return result;
   }
 
@@ -84,6 +87,10 @@ export function createVoiceDictationService({
       if (!status.configured || !status.installed) return { admitted: false, ...status };
       // The ticket pins the locale without taking up an audio slot while the microphone is open.
       const { language } = status;
+      if (warmRecognizer && profilePending === 0) {
+        const trace = traceFor(id, context);
+        void runOnProfile(signal => warmRecognizer(language, signal, trace), trace).catch(() => {});
+      }
       return { admitted: true, language, ticket: admissionTicket(key, language) };
     }
   }

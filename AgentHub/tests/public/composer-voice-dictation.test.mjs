@@ -52,11 +52,25 @@ test("the microphone sits beside Send and updates the composing Stream after nav
     const send = page.locator("[data-composer-send]");
     const [micBox, sendBox] = await Promise.all([mic.boundingBox(), send.boundingBox()]);
     assert(micBox && sendBox && micBox.x + micBox.width <= sendBox.x + 1);
+    const ring = () => mic.evaluate(button => {
+      const style = getComputedStyle(button, "::before");
+      return { animation: style.animationName, duration: style.animationDuration, fill: style.backgroundImage };
+    });
+    assert.equal((await ring()).animation, "none");
     await composer.fill("Мой черновик");
     await mic.click();
     await page.waitForFunction(() => document.querySelector("[data-composer-voice]").getAttribute("aria-pressed") === "true");
+    const activeRing = await ring();
+    assert.equal(activeRing.duration, "0.8s");
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector("[data-composer-voice]"), "::before").backgroundImage !== fill, activeRing.fill);
+    assert.deepEqual(await mic.boundingBox(), micBox);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal((await ring()).animation, "none");
+    assert.equal(await mic.getAttribute("aria-pressed"), "true");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await mic.click();
     await page.waitForFunction(() => window.audioReleased === true);
+    assert.equal((await ring()).animation, "none");
     await setSelectedTask(page, "stream-b");
     await composer.fill("Другой поток");
     release({ text: "русская диктовка" });
@@ -83,7 +97,7 @@ test("first microphone use saves a shared language before offering the package d
   server.settings.voiceInputLanguages = ["en-US", "ru-RU"];
   server.settings.voiceInputLanguage = null;
   const requests = [];
-  let installed = false;
+  const installed = new Set(["en-US"]);
   let completeDownload;
   const download = new Promise(resolve => { completeDownload = resolve; });
   try {
@@ -107,19 +121,23 @@ test("first microphone use saves a shared language before offering the package d
           const { action, params } = route.request().postDataJSON();
           let result;
           if (action === "update-setting" && params.name === "voiceInputLanguage") {
-            requests.push(["save", params.value]);
-            server.settings.voiceInputLanguage = params.value;
-            result = server;
+            const changed = !params.initialize || server.settings.voiceInputLanguage == null;
+            requests.push([params.initialize ? "initialize" : "save", params.value]);
+            if (changed) server.settings.voiceInputLanguage = params.value;
+            result = { ...server, setting: { name: params.name, value: params.value, changed } };
           } else if (action === "voice-dictation-start") {
             requests.push(["start"]);
             const language = server.settings.voiceInputLanguage ?? "en-US";
             const configured = server.settings.voiceInputLanguage !== null;
-            result = { language, configured, installed, admitted: configured && installed, ticket: "test-ticket" };
+            result = { language, configured, installed: installed.has(language), admitted: configured && installed.has(language), ticket: "test-ticket" };
           } else if (action === "voice-dictation-package") {
-            requests.push(["download", params.download]);
-            await download;
-            installed = true;
-            result = { language: params.download, configured: true, installed };
+            if (params.download) {
+              requests.push(["download", params.download]);
+              await download;
+              installed.add(params.download);
+            } else requests.push(["package-status"]);
+            const language = server.settings.voiceInputLanguage;
+            result = { language, configured: true, installed: installed.has(language) };
           } else {
             return route.fallback();
           }
@@ -135,6 +153,8 @@ test("first microphone use saves a shared language before offering the package d
     await first.locator("[data-composer-voice]").click();
     const dialog = first.getByRole("dialog", { name: "Язык голосового ввода" });
     await dialog.waitFor();
+    assert.equal(server.settings.voiceInputLanguage, "en-US");
+    await dialog.getByText("Вы можете изменить язык в настройках", { exact: true }).waitFor();
     assert.equal(await dialog.locator("[data-voice-language-choice]").inputValue(), "en-US");
     await dialog.getByRole("button", { name: "Язык голосового ввода" }).click();
     await dialog.getByRole("option", { name: "Русский" }).click();
@@ -148,7 +168,7 @@ test("first microphone use saves a shared language before offering the package d
     assert.equal(await first.evaluate(() => window.micRequests), 0);
     completeDownload();
     await first.waitForFunction(() => window.micRequests === 1);
-    assert.deepEqual(requests, [["start"], ["save", "ru-RU"], ["start"], ["download", "ru-RU"], ["start"]]);
+    assert.deepEqual(requests, [["start"], ["initialize", "en-US"], ["save", "ru-RU"], ["start"], ["download", "ru-RU"], ["start"]]);
 
     const second = await newClient();
     assert.equal(await second.locator("[data-voice-input-language]").inputValue(), "ru-RU");
@@ -163,8 +183,35 @@ test("first microphone use saves a shared language before offering the package d
     const menuId = await languageButton.getAttribute("aria-controls");
     await second.locator(`#${menuId}`).getByRole("option", { name: "Английский" }).click();
     await second.waitForFunction(() => !document.querySelector("[data-voice-input-language]").disabled);
-    assert.deepEqual(requests.at(-1), ["save", "en-US"]);
+    assert.deepEqual(requests.slice(-2), [["save", "en-US"], ["package-status"]]);
     assert.equal(server.settings.voiceInputLanguage, "en-US");
+
+    installed.delete("ru-RU");
+    await languageButton.click();
+    await second.locator(`#${menuId}`).getByRole("option", { name: "Русский" }).click();
+    const settingsOffer = second.getByRole("dialog", { name: "Загрузить пакет диктовки?" });
+    await settingsOffer.waitFor();
+    assert.equal(server.settings.voiceInputLanguage, "ru-RU");
+    await settingsOffer.getByRole("button", { name: "Загрузить" }).click();
+    await second.waitForFunction(() => !document.querySelector("[data-voice-input-language]").disabled);
+    assert.deepEqual(requests.slice(-3), [["save", "ru-RU"], ["package-status"], ["download", "ru-RU"]]);
+    assert.equal(await second.evaluate(() => window.micRequests), 1);
+
+    server.settings.voiceInputLanguage = null;
+    const fresh = await newClient();
+    const mic = fresh.locator("[data-composer-voice]");
+    await mic.click();
+    await fresh.getByRole("dialog", { name: "Язык голосового ввода" }).getByRole("button", { name: "Отмена" }).click();
+    assert.equal(server.settings.voiceInputLanguage, "en-US");
+    assert.equal(await fresh.evaluate(() => window.micRequests), 0);
+    await fresh.reload();
+    await mic.click();
+    await fresh.waitForFunction(() => window.micRequests === 1);
+    assert.equal(await fresh.locator("[data-voice-language-dialog]").isVisible(), false);
+    const otherDevice = await newClient();
+    await otherDevice.locator("[data-composer-voice]").click();
+    await otherDevice.waitForFunction(() => window.micRequests === 1);
+    assert.equal(await otherDevice.locator("[data-voice-language-dialog]").isVisible(), false);
   } finally {
     completeDownload();
     await browser.close();
@@ -265,10 +312,16 @@ test("two clients switch the language before admission and during an admitted re
     const second = await openClient("b");
     await second.locator('[data-panel-open="settings"]:visible').first().click();
     const languageButton = second.locator("[data-settings-panel]").getByRole("button", { name: "Язык голосового ввода" });
-    const setLanguage = async (label, locale) => {
+    const setLanguage = async (label, locale, missing = false) => {
       await languageButton.click();
       const menuId = await languageButton.getAttribute("aria-controls");
       await second.locator(`#${menuId}`).getByRole("option", { name: label }).click();
+      if (missing) {
+        const downloadOffer = second.getByRole("dialog", { name: "Загрузить пакет диктовки?" });
+        assert.match(await downloadOffer.innerText(), new RegExp(label, "u"));
+        assert.equal(prefs.voiceInputLanguage, locale);
+        await downloadOffer.getByRole("button", { name: "Отмена" }).click();
+      }
       await second.waitForFunction(value => {
         const select = document.querySelector("[data-voice-input-language]");
         return !select.disabled && select.value === value;
@@ -283,7 +336,7 @@ test("two clients switch the language before admission and during an admitted re
     assert.match(await offer.innerText(), /Русский/u);
     await offer.getByRole("button", { name: "Загрузить" }).click();
     await started.promise;
-    await setLanguage("Английский", "en-US");
+    await setLanguage("Английский", "en-US", true);
     release.resolve();
 
     await offer.waitFor();

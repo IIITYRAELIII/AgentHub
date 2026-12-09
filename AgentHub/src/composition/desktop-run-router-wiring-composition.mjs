@@ -14,7 +14,7 @@ import { taskReferenceDescriptor } from "../domain/task-board-task.mjs";
 import { manualLockInventory } from "../application/manual-lock-inventory.mjs";
 import { createVoiceDictationService } from "../application/voice-dictation-service.mjs";
 import {
-  chromiumDictationPackageAvailable, prepareChromiumDictation, recognizeChromiumDictation,
+  chromiumDictationPackageAvailable, createChromiumDictationEngine,
 } from "../infrastructure/process/chromium-dictation.mjs";
 
 export function createDesktopRunRouterWiring({
@@ -25,12 +25,14 @@ export function createDesktopRunRouterWiring({
   desktop,
 }) {
   const removeRuntimeFile = (file) => unlink(file).catch(() => {});
+  const dictationEngine = createChromiumDictationEngine(config.dataDir);
   const voiceDictation = createVoiceDictationService({
     getLanguage: services.getVoiceInputLanguage,
     commandTrace: services.commandTrace,
     packageAvailable: language => chromiumDictationPackageAvailable({ dataDir: config.dataDir, language }),
-    preparePackage: (language, signal, trace) => prepareChromiumDictation({ dataDir: config.dataDir, language, signal, trace }),
-    recognize: (bytes, signal, language, trace) => recognizeChromiumDictation({ dataDir: config.dataDir, bytes, signal, language, trace }),
+    warmRecognizer: dictationEngine.warm,
+    preparePackage: dictationEngine.preparePackage,
+    recognize: dictationEngine.recognize,
   });
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))

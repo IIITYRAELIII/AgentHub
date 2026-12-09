@@ -294,8 +294,15 @@ export class AgentPreferencesStore {
   }
 
   setVoiceInputLanguage(value) {
+    return this.stageVoiceInputLanguage(value).publish();
+  }
+
+  stageVoiceInputLanguage(value) {
     if (!VOICE_INPUT_LANGUAGES.includes(value)) throw new Error("Неизвестный язык голосового ввода");
-    return this.#set("voiceInputLanguage", value);
+    return {
+      write: snapshot => { snapshot.voiceInputLanguage = value; },
+      publish: () => this.#set("voiceInputLanguage", value),
+    };
   }
 
   #set(name, value) {
