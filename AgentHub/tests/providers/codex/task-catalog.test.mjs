@@ -53,6 +53,7 @@ import {
   statusTaskEntries,
   taskCatalogCallback,
 } from "../../../src/interfaces/telegram/task-catalog-presentation.mjs";
+import { codexRolloutHistory } from "../../../src/interfaces/telegram/task-view-controller.mjs";
 
 const project = { name: "Основной", path: "C:\\Projects\\Main" };
 
@@ -2216,24 +2217,37 @@ test("exact rollout completion binds adjacent and interleaved user projections o
     const beforeCompletion = await readCodexRolloutActivity(rollout, {
       freshnessMs: Number.POSITIVE_INFINITY,
     });
-    const provisional = beforeCompletion.userMessages[turns[0].turnId][0];
-    assert.equal(provisional.clientUserMessageId, undefined);
-    assert.ok(provisional.sourceOccurrenceId);
+    assert.deepEqual(beforeCompletion.userMessages[turns[0].turnId], []);
+    assert.equal(beforeCompletion.userMessageSnapshotAuthorityByTurnId[turns[0].turnId], "incremental");
 
     await appendFile(rollout, `${firstUser[2]}\n`, "utf8");
     const toolCompleted = await readCodexRolloutActivity(rollout, {
       freshnessMs: Number.POSITIVE_INFINITY,
     });
-    assert.deepEqual(toolCompleted.userMessages[turns[0].turnId], [provisional]);
+    assert.deepEqual(toolCompleted.userMessages[turns[0].turnId], []);
+    for (const options of [{}, { reparseTail: true }]) {
+      const reread = await readCodexRolloutActivity(rollout, {
+        ...options, freshnessMs: Number.POSITIVE_INFINITY,
+      });
+      assert.deepEqual(reread.userMessages[turns[0].turnId], []);
+      assert.equal(reread.userMessageSnapshotAuthorityByTurnId[turns[0].turnId], "incremental");
+    }
+    const historical = await readCodexRolloutActivity(rollout, { fullHistory: true });
+    const unpaired = historical.userMessages[turns[0].turnId][0];
+    assert.equal(unpaired.itemId, turns[0].responseItemId);
+    assert.equal(unpaired.clientUserMessageId, undefined);
     await appendFile(rollout, `${firstUser[3]}\n`, "utf8");
     const firstBound = await readCodexRolloutActivity(rollout, {
       freshnessMs: Number.POSITIVE_INFINITY,
     });
     assert.ok(firstBound.activeTurnIds.includes(turns[0].turnId));
+    const occurrence = firstBound.userMessages[turns[0].turnId][0].sourceOccurrenceId;
+    assert.ok(occurrence);
+    assert.equal(occurrence, unpaired.sourceOccurrenceId);
     assert.deepEqual(firstBound.userMessages[turns[0].turnId], [{
       itemId: turns[0].clientUserMessageId,
       clientUserMessageId: turns[0].clientUserMessageId,
-      sourceOccurrenceId: provisional.sourceOccurrenceId,
+      sourceOccurrenceId: occurrence,
       role: "user",
       text: "Одинаковый ввод",
     }]);
@@ -2258,6 +2272,88 @@ test("exact rollout completion binds adjacent and interleaved user projections o
       assert.equal(completed.finalMessages[turn.turnId], turn.answer);
       assert.deepEqual(replay.userMessages[turn.turnId], completed.userMessages[turn.turnId]);
     }
+    assert.equal(completed.userMessages[turns[0].turnId][0].sourceOccurrenceId, occurrence);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a sequence boundary publishes an independent equal-text rollout user", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-unpaired-rollout-user-"));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const turn = "mixed-active-turn";
+  const text = "Equal independent input";
+  let ordinal = 0;
+  const record = (type, payload) => `${JSON.stringify({ ordinal: ordinal++, type, payload })}\n`;
+  const rawUser = (id) => record("response_item", {
+    id, type: "message", role: "user", content: [{ type: "input_text", text }],
+    internal_chat_message_metadata_passthrough: { turn_id: turn },
+  });
+  const read = (options = {}) => readCodexRolloutActivity(rollout, { ...options, freshnessMs: Infinity });
+  try {
+    await writeFile(rollout, record("session_meta", { id: "mixed-thread" })
+      + record("event_msg", { type: "task_started", turn_id: turn })
+      + rawUser("hub-echo")
+      + record("event_msg", { type: "item_completed", turn_id: turn,
+        item: { type: "UserMessage", client_id: "hub-command", content: [{ type: "text", text }] } })
+      + rawUser("native-user"));
+    const partial = await read();
+    assert.deepEqual(partial.userMessages[turn].map(message => message.itemId), ["hub-command"]);
+    await appendFile(rollout, record("response_item", { id: "reasoning", type: "reasoning",
+      internal_chat_message_metadata_passthrough: { turn_id: turn } }));
+    const advanced = await read();
+    const users = advanced.userMessages[turn];
+    assert.deepEqual(users.map(message => message.itemId), ["hub-command", "native-user"]);
+    assert.ok(users.every(message => message.text === text && message.sourceOccurrenceId));
+    assert.equal(users[1].clientUserMessageId, undefined);
+    assert.notEqual(users[0].sourceOccurrenceId, users[1].sourceOccurrenceId);
+    await appendFile(rollout, record("event_msg", { type: "task_complete", turn_id: turn }));
+    assert.deepEqual((await read({ fullHistory: true })).userMessages[turn], users);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an unfinished rollout retains its last native user in history", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-stopped-rollout-user-"));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const turn = "unfinished-turn";
+  const records = [
+    ["session_meta", { id: "unfinished-thread" }],
+    ["event_msg", { type: "task_started", turn_id: turn }],
+    ["response_item", { id: "native-independent", type: "message", role: "user",
+      content: [{ type: "input_text", text: "A standalone native input" }],
+      internal_chat_message_metadata_passthrough: { turn_id: turn } }],
+  ];
+  try {
+    const timestamp = new Date().toISOString();
+    await writeFile(rollout, records.map(([type, payload], ordinal) => (
+      JSON.stringify({ ordinal, timestamp, type, payload })
+    )).join("\n") + "\n");
+    const live = await readCodexRolloutActivity(rollout);
+    assert.equal(live.running, true);
+    assert.deepEqual(live.userMessages[turn], []);
+
+    const assertRetained = (activity) => {
+      const [historyTurn] = codexRolloutHistory(activity);
+      assert.equal(historyTurn?.id, turn);
+      assert.equal(historyTurn.completed, false);
+      assert.equal(activity.terminalStatusesByTurnId[turn], undefined);
+      const [user] = historyTurn.messages;
+      assert.equal(user.itemId, "native-independent");
+      assert.equal(user.clientUserMessageId, undefined);
+      assert.ok(user.sourceOccurrenceId);
+      return user.sourceOccurrenceId;
+    };
+    const nowMs = live.lastActivityAtMs + 11 * 60_000;
+    const expired = await readCodexRolloutActivity(rollout, { nowMs });
+    assert.equal(expired.running, false);
+    const occurrence = assertRetained(expired);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, { nowMs, fullHistory: true })), occurrence);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, {
+      nowMs, freshnessMs: Infinity, reparseTail: true,
+    })), occurrence);
+    assert.equal(assertRetained(await readCodexRolloutActivity(rollout, { nowMs, freshnessMs: Infinity })), occurrence);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
