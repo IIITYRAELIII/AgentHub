@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -1195,6 +1195,46 @@ test("rollout discovery indexes long-lived threads outside the turn date", async
     result,
     path.join("C:\\Codex", "sessions", "2026", "07", "02", fileName),
   );
+});
+
+test("unique rollout discovery distinguishes an absent archive from an unreadable one", async () => {
+  const codexHome = path.join(os.tmpdir(), "codex-rollout-test");
+  const threadId = "019f2373-d20b-7880-b672-aad3040ccc52";
+  const sessionDir = path.join(codexHome, "sessions");
+  const rolloutName = `rollout-2026-07-02T20-30-20-${threadId}.jsonl`;
+  for (const [code, expected] of [["ENOENT", path.join(sessionDir, rolloutName)], ["EACCES", ""]]) {
+    const readdirImpl = async directory => {
+      if (directory === sessionDir) return [{ name: rolloutName, isDirectory: () => false, isFile: () => true }];
+      throw Object.assign(new Error("Archive listing failed"), { code });
+    };
+    assert.equal(await findCodexRolloutPath(threadId, "", { codexHome, readdirImpl, requireUnique: true }), expected);
+  }
+});
+
+test("unique rollout discovery leaves the ordinary index intact", async (t) => {
+  const codexHome = await mkdtemp(path.join(os.tmpdir(), "codex-rollout-index-"));
+  t.after(() => rm(codexHome, { recursive: true, force: true }));
+  const sessionDir = path.join(codexHome, "sessions");
+  const archiveDir = path.join(codexHome, "archived_sessions");
+  const firstId = "019f2373-d20b-7880-b672-aad3040ccc52";
+  const secondId = "019f2373-d20b-7880-b672-aad3040ccc53";
+  const rolloutName = id => `rollout-2026-07-02T20-30-20-${id}.jsonl`;
+  const first = path.join(sessionDir, rolloutName(firstId));
+  const second = path.join(sessionDir, rolloutName(secondId));
+  await Promise.all([mkdir(sessionDir), mkdir(archiveDir)]);
+  await Promise.all([writeFile(first, ""), writeFile(second, "")]);
+  assert.equal(await findCodexRolloutPath(firstId, "", { codexHome }), first);
+
+  await writeFile(path.join(archiveDir, rolloutName(firstId)), "");
+  const strict = { codexHome, requireUnique: true };
+  assert.deepEqual(await Promise.all([
+    findCodexRolloutPath(firstId, "", strict),
+    findCodexRolloutPath(secondId, "", strict),
+  ]), ["", second]);
+  assert.equal(await findCodexRolloutPath(firstId, "", { codexHome }), first);
+
+  await rename(path.join(archiveDir, rolloutName(firstId)), path.join(archiveDir, "retired.jsonl"));
+  assert.equal(await findCodexRolloutPath(firstId, "", strict), first, "a later explicit read sees a resolved ambiguity");
 });
 
 test("recent terminal scan distinguishes completed and aborted turns", () => {

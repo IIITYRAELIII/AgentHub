@@ -1,22 +1,184 @@
 import assert from "node:assert/strict";
 import { randomBytes, pbkdf2 } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
+import { createCodexObservabilityComposition } from "../../src/composition/codex-observability-composition.mjs";
+import { createTaskViewComposition } from "../../src/composition/task-view-composition.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
+import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
+import { parseCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 
 const exercisePool = promisify(pbkdf2);
 const completedAt = "2026-11-22T10:00:00.000Z";
+
+test("cold Hub quotes live commentary from its retained Codex rollout and reopens it after reload", { timeout: 30_000 }, async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-cold-quote-"));
+  const codexHome = path.join(dataDir, "codex");
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codexHome;
+  const threadId = "019f2373-d20b-7880-b672-aad3040ccc52";
+  const foreignThreadId = "019f2373-d20b-7880-b672-aad3040ccc53";
+  const ambiguousThreadId = "019f2373-d20b-7880-b672-aad3040ccc54";
+  const binding = { provider: "codex", threadId, turnId, streamId: "stream-a", projectRoot: dataDir,
+    observer: true, exactTurnObserver: true, status: "running", operationKind: "user-turn" };
+  const quote = "Check the switch.";
+  const commentary = `${quote}\n\nThen check the light.`;
+  const groupId = "commentary:switch-check";
+  const live = start() + message("switch-check", "commentary", commentary);
+  const sources = path.join(codexHome, "sessions", "2026", "07", "02");
+  const archived = path.join(codexHome, "archived_sessions");
+  const rolloutName = id => `rollout-2026-07-02T20-30-20-${id}.jsonl`;
+  const retained = (id, body) => row("session_meta", { id, timestamp: "2026-07-02T20:30:20.000Z" }) + body;
+  const rollout = path.join(sources, rolloutName(threadId));
+  const storePath = path.join(dataDir, "tasks.json");
+  let store = new LocalTaskSyncStore({ filePath: storePath });
+  let browser;
+  let server;
+  try {
+    await mkdir(sources, { recursive: true });
+    await mkdir(archived);
+    await Promise.all([
+      writeFile(rollout, retained(threadId, live)),
+      writeFile(path.join(sources, rolloutName(foreignThreadId)), retained(threadId, live)),
+      writeFile(path.join(sources, rolloutName(ambiguousThreadId)), retained(ambiguousThreadId, live)),
+      writeFile(path.join(archived, rolloutName(ambiguousThreadId)), retained(ambiguousThreadId, live)),
+    ]);
+    await store.load();
+    const state = snapshot();
+    state.tasks[0].threadId = state.selected.threadId = state.workspaces[0].streams[0].threads[0].id = threadId;
+    const activity = parseCodexRolloutActivity(live);
+    const service = observer(async () => activity);
+    const observed = await service.read(binding);
+    const run = createObservedTaskRun(binding, observed);
+    service.applyObserved(run, observed);
+    const { desktopRunSnapshot } = createDesktopSnapshotFactory({ runs: { titleFor: () => "Check" },
+      context: { latestUsage: () => null, compactionFor: () => null } });
+    state.tasks[0].running = true;
+    state.tasks[0].run = { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" };
+    const catalog = [...state.tasks, ...[foreignThreadId, ambiguousThreadId].map(id => ({
+      provider: "codex", threadId: id, projectRoot: dataDir,
+    }))];
+    const { knownRolloutPath } = createCodexObservabilityComposition({
+      config: { codexRolloutContext: { scanIntervalSeconds: 1 } },
+    });
+    assert.equal(await knownRolloutPath(threadId), "", "the fresh owner has no remembered path");
+    const taskView = createTaskViewComposition({ findCodexRolloutPath: knownRolloutPath,
+      ensureCodex: () => assert.fail("trace detail must not contact Codex") });
+    const traces = [];
+    const commandTrace = { recordBestEffort: event => traces.push(event) };
+    const readHistory = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => threadId, chatId: () => 1 },
+      catalog: { entries: () => catalog },
+      historyReader: { read: async source => ({ history: store.history(source) }),
+        refresh: (source, options) => taskView.readHistory(source, options) },
+      runs: { forTask: () => null }, receipts: { forMessage: () => null, forTurn: () => null },
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: fitTaskHistoryPayload }, commandTrace,
+    });
+    const router = createDesktopControlRouter({ mutationActions: [], commandTrace, handlers: {
+      snapshot: () => state,
+      "runtime-health": () => ({ ok: true, ready: true }),
+      "select-task": () => ({ selectionChanged: false }),
+      "open-task": async params => ({ history: await readHistory(params), snapshot: state }),
+      "task-history": readHistory,
+    } });
+    const secret = "r".repeat(43);
+    server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+      health: { snapshot: () => ({ live: true, ready: true, status: "ready", capabilities: [] }) },
+      journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl,
+      recordCommandTrace: commandTrace.recordBestEffort });
+    const { url } = await server.start();
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
+    const session = await context.request.post(url + "api/local-session", {
+      headers: { Authorization: "local " + secret }, data: {},
+    });
+    assert.equal(session.status(), 200);
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+    await page.goto(url, { waitUntil: "load" });
+    await page.locator('[data-stream-task-id="stream-a"]:visible').first().click();
+    const group = page.locator(`[data-chat-live] [data-trace-group-id="${groupId}"]`);
+    await group.waitFor();
+    const responsePending = page.waitForResponse(response => {
+      if (new URL(response.url()).pathname !== "/api/control") return false;
+      const request = response.request().postDataJSON();
+      return request?.action === "task-history" && request.params.tracePage?.groupId === groupId;
+    });
+    const accepted = await group.evaluate(async (node, text) => {
+      const range = window.AgentHubMessageDisclosure.domRangeFromOffsets(node, 0, text.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      return addAnnotation(selectedQuotableSelection());
+    }, quote);
+    const response = await responsePending;
+    const traceId = response.request().postDataJSON().params.clientTraceId;
+    const stages = traces.filter(event => event.commandId === traceId && event.stage.startsWith("trace-"));
+    t.diagnostic(JSON.stringify(stages.map(({ stage, outcome, metadata, monotonicDurationMs }) => ({
+      stage, outcome, decision: metadata.decision, monotonicDurationMs,
+    }))));
+    const annotations = await page.evaluate(() => composerDraftState("stream-a").annotations);
+    assert.equal(annotations.length, accepted ? 1 : 0, "an unconfirmed quote stays out of the draft");
+    assert.equal(response.status(), 200, await response.text());
+    assert.equal(accepted, true);
+    assert.ok(stages.some(event => event.stage === "trace-source-locate" && event.outcome === "succeeded"));
+    const [annotation] = annotations;
+    assert.equal(annotation.quote, quote);
+    assert.deepEqual([annotation.source.threadId, annotation.source.turnId, annotation.source.itemId, annotation.source.traceGroupId],
+      [threadId, turnId, "switch-check", groupId]);
+
+    for (const [id, refusal] of [[foreignThreadId, /identity unavailable/u], [ambiguousThreadId, /source unavailable/u],
+      [threadId, /missing or ambiguous/u]]) {
+      const tracePage = { turnId, groupId: id === threadId ? "commentary:missing" : groupId, sourceProof: "turn-range-v1" };
+      await assert.rejects(readHistory({ provider: "codex", threadId: id, tracePage }), refusal);
+    }
+
+    const done = live + message("final", "final_answer", "Done.")
+      + row("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Done." });
+    await writeFile(rollout, retained(threadId, done));
+    const history = codexRolloutHistory(parseCodexRolloutActivity(done));
+    history[0].activityGroups = history[0].activityGroups.map(value => value.id === groupId
+      ? { ...value, reasoning: quote } : value);
+    await store.recordHistory(binding, [...history, { id: "followup-turn", completed: true, status: "completed",
+      prompt: "Check again", messages: [{ role: "user", itemId: "followup-user", text: "Check again",
+        responseAnnotations: [{ text: quote, annotation: "Recheck the source", source: annotation.source }] }] }]);
+    store.close();
+    store = new LocalTaskSyncStore({ filePath: storePath });
+    await store.load();
+    state.version = "terminal";
+    state.tasks[0].running = false;
+    delete state.tasks[0].run;
+    for (const reload of [false, true]) {
+      if (reload) await page.reload({ waitUntil: "load" });
+      await page.locator(".msg-annotation-content[data-response-annotation-source]").click();
+      const highlighted = page.locator("[data-citation-trace] .msg-source-citation-highlight");
+      await highlighted.waitFor();
+      assert.equal((await highlighted.allTextContents()).join(""), quote);
+    }
+  } finally {
+    await browser?.close();
+    await server?.close();
+    store.close();
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
 
 function turn(id, historyBody = "", position = 0) {
   const prompt = "Request " + id;
