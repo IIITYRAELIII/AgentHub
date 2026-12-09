@@ -205,6 +205,14 @@ final and a browser frame with working cards are separate observations.
   identified packet. Keep projected references and explicit annotation
   arrays, including empty arrays. Skip the terminal read when the projected
   references are empty or their source annotations are already available.
+  A completed synthetic row can still be body-only even when the saved
+  last-answer summary already names its committed revision. Read that exact
+  revision for missing citation metadata. When thin history replaces a
+  promoted client final, keep both its omitted references and its uniquely
+  addressed source annotations together. The snapshot paint probe must follow
+  the same final to its canonical article when the temporary article is gone.
+  Test with the complete history still held, a second same-index batch,
+  an ordinary label and a thin reread after an explicit annotation clear.
 - **Terminal history and retained source rows.** The first ordinary history
   read can arrive after the terminal snapshot and before that revision is
   projected into SQLite. Carry the exact revision in that same request and
@@ -249,6 +257,9 @@ final and a browser frame with working cards are separate observations.
   matching catalog paint and compute the window from the reconciled messages.
   Hold the catalog in a clean browser, then check the first focus, one-click
   source reveal, reload and pagination without another addressed read.
+  A subsequent paginated row can omit the source annotations as well as the
+  final references. Both fields can be retained from the exact addressed page,
+  with explicit incoming arrays still authoritative.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish

@@ -47,20 +47,27 @@ test("the first history response restores the missing packet for a projected cit
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true));
 test("the first history response completes an existing thin citation source",
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true, true));
+test("a completed body-only history projection shows its committed citation in the first chat frame",
+  { timeout: 30_000 }, () => verifyFirstCommittedCitation(false, false, true));
 
-async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) {
+async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, bodyOnly = false) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
   const state = snapshot();
   const task = state.tasks[1];
   const identity = { provider: task.provider, threadId: task.threadId, turnId: "committed-citation" };
   const clientUserMessageId = "committed-source";
-  const text = "Result Цитата 1";
-  const reference = { index: 1, position: { start: 7, end: text.length },
+  const label = "Цитата 1";
+  const text = `Result ${label}${bodyOnly ? `\n\nPlain label: ${label}` : ""}`;
+  const reference = { index: 1, position: { start: 7, end: 7 + label.length },
     target: { explicitBatch: true, batchScoped: true, clientUserMessageId } };
   const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
   const annotations = [{ text: "Exact source", annotation: "Comment" }];
   const itemId = projectedFinal ? "native-final" : "committed-citation:agent:final";
-  const previousHistory = projectedFinal ? [{
+  const previousHistory = bodyOnly ? [{
+    id: identity.turnId, status: "completed", completed: true, terminalRevision: 1,
+    messages: [{ ...user, responseAnnotations: annotations },
+      { role: "agent", itemId, phase: "final", text }],
+  }] : projectedFinal ? [{
     id: identity.turnId, active: true, terminalRevision: 1,
     messages: [...(thinSource ? [user] : []),
       { role: "agent", itemId, phase: "final", text, responseAnnotationReferences: [reference] }],
@@ -133,9 +140,21 @@ async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) 
     page.setDefaultTimeout(5_000);
     await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
     await page.goto(url, { waitUntil: "load" });
+    await page.evaluate(() => {
+      window.firstCitedFrame = new Promise(resolve => {
+        const read = () => {
+          const body = document.querySelector('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"] > .msg-body');
+          if (!body?.getClientRects().length || !body.textContent.includes("Result")) return requestAnimationFrame(read);
+          resolve({ cards: body.querySelectorAll("button[data-response-citation-target]").length,
+            plain: body.textContent.includes("Plain label: Цитата 1") });
+        };
+        requestAnimationFrame(read);
+      });
+    });
     await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
     const final = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"]').first();
     await final.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.firstCitedFrame), { cards: 1, plain: bodyOnly });
     const [item] = firstHistory.items;
     const displayed = item.messages.find(message => message.role === "agent");
     assert.equal(displayed.itemId, itemId);

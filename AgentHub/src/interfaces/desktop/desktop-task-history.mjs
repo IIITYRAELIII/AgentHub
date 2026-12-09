@@ -1185,15 +1185,16 @@ export function createDesktopTaskHistoryFactory({
       const priorTurn = matchingTurns[0];
       const priorRevision = Number(priorTurn?.terminalRevision ?? priorTurn?.completedAtRevision);
       const syntheticItemId = `${completedTurnId}:agent:final`;
-      const committedCitationHint = committedOpening || completed.responseAnnotationReferences?.length > 0;
       const mayNeedTerminalProjection = binding.provider === "codex" && params.before == null
         && Number.isSafeInteger(completed.terminalRevision) && completed.terminalRevision > 0
         && (!priorRevision || priorRevision === completed.terminalRevision)
         && matchingTurns.length <= 1 && matchingTurns.every(item => {
           const source = historySources.get(item);
+          // A completed turn can still contain the provisional last-answer row.
+          // Its exact committed revision owns omitted citation fields.
           return (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
-            && (!completedHistoryTurn(item) || committedCitationHint && item.messages?.some(message => message.role === "agent"
-              && message.itemId === syntheticItemId && !Array.isArray(message.responseAnnotationReferences)));
+            && (!completedHistoryTurn(item) || item.messages?.some(message => message.role === "agent"
+              && message.itemId === syntheticItemId));
         });
       const priorAgents = mayNeedTerminalProjection && Array.isArray(priorTurn?.messages)
         ? priorTurn.messages.filter(message => message?.role === "agent"
