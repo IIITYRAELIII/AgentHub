@@ -289,6 +289,12 @@ path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
+Fast terminal projection wakes can repeatedly reclaim old completions whose
+journal project is unavailable. Apply the longer project lookup interval to
+that durable error before the batch limit. Check those rows on startup against
+the current configuration. Prove a fresh completion passes, the skipped
+terminal is still readable after reopen, and restoring project ownership lets
+its original revision settle.
 For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until

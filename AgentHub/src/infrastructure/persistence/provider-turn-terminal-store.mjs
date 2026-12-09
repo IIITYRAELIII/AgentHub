@@ -1054,16 +1054,19 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  pendingProjections({ limit = 100 } = {}) {
+  pendingProjections({ limit = 100, missingProjectRetryBefore = null } = {}) {
     return this.#read(database => {
       return database.prepare(`
         SELECT ${OUTBOX_COLUMNS}
         FROM provider_turn_terminal_outbox AS outbox INDEXED BY provider_turn_terminal_outbox_projection_retry_idx
         ${CURRENT_TERMINAL_PAYLOAD}
         WHERE state = 'pending'
+          AND (? IS NULL OR last_error IS NULL OR last_error NOT GLOB 'Cannot find journal project for *'
+            OR updated_at <= ?)
         ORDER BY updated_at, created_at, provider, thread_id, turn_id, terminal_revision
         LIMIT ?
-      `).all(Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
+      `).all(missingProjectRetryBefore, missingProjectRetryBefore,
+        Math.max(1, Math.min(1_000, Number(limit) || 100))).map(outboxRow);
     });
   }
 

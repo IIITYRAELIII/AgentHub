@@ -87,6 +87,73 @@ function seedMissingLegacyCompletion(dataDir, { provider, threadId, turnId, term
   } finally { database.close(); }
 }
 
+test("fast terminal projection wakes do not reclaim a missing journal project", async t => {
+  const state = await fixture(t, 2);
+  state.completions.length = 0;
+  const projectRetryMs = 5 * 60_000;
+  const unavailable = path.join(state.root, "unmapped-project");
+  let newProjectAvailable = false;
+  const runJournal = new RunJournalService({
+    findProject: root => root === unavailable && !newProjectAvailable ? null : { path: root },
+    usageStore: { recordAutomaticAndProject: async fields => {
+      state.events.push(["record", fields.turnId]);
+      return { projectionDeferred: true };
+    } },
+  });
+  state.service.projectTurn = (...args) => runJournal.projectTurn(...args);
+  const previous = await state.terminal.commit({
+    provider: "opencode", threadId: "local-thread", turnId: "unmapped-turn",
+    projectRoot: unavailable, finalAnswer: "Retained even when the journal cannot index it",
+    status: "completed", completedAt: "2026-09-09T10:00:30.000Z",
+  });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  const [pending] = await state.terminal.pendingProjections();
+  assert.match(pending.lastError, /^Cannot find journal project for /u);
+  assert.equal(pending.attempts, 1);
+  assert.equal(pending.state, "pending");
+
+  const terminal = new TerminalTurnCommitService({ store: new ProviderTurnTerminalStore({ dataDir: state.root }) });
+  state.service.terminalCommits = terminal;
+  state.service.now = () => Date.parse(pending.updatedAt) + projectRetryMs - 1;
+  assert.deepEqual(await terminal.pendingProjections({ limit: 1,
+    missingProjectRetryBefore: new Date(state.service.now() - projectRetryMs).toISOString(),
+  }), []);
+  const fresh = await terminal.commit({
+    provider: "opencode", threadId: "next-thread", turnId: "new-turn", projectRoot: state.root,
+    finalAnswer: "Finishes before the old project is available",
+    status: "completed", completedAt: "2026-09-09T10:01:30.000Z",
+  });
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  assert.equal(state.rows().find(row => row.turn_id === fresh.outbox.turnId).state, "delivered");
+  const [stillPending] = await terminal.pendingProjections();
+  assert.equal(stillPending.attempts, 1);
+  assert.equal(stillPending.updatedAt, pending.updatedAt);
+  assert.equal(stillPending.payload.completion.finalAnswer, previous.terminal.finalAnswer);
+
+  newProjectAvailable = true;
+  state.service.now = () => Date.parse(pending.updatedAt) + projectRetryMs;
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 1 });
+  const settled = await terminal.get(previous.outbox);
+  assert.equal(state.rows().find(row => row.turn_id === previous.outbox.turnId).state, "delivered");
+  assert.deepEqual(await terminal.pendingProjections(), []);
+  assert.equal(settled.terminalRevision, pending.terminalRevision);
+  assert.deepEqual(state.events.filter(([kind]) => kind === "record"), [
+    ["record", "new-turn"], ["record", "unmapped-turn"],
+  ]);
+
+  newProjectAvailable = false;
+  const afterRestart = await terminal.commit({
+    ...previous.outbox.payload.completion, turnId: "startup-turn", finalAnswer: "Project returns at startup",
+  });
+  const claimed = await terminal.claim(afterRestart.outbox);
+  const deferred = await terminal.retry(claimed, new Error(`Cannot find journal project for ${unavailable}`));
+  state.service.now = () => Date.parse(deferred.updatedAt) + 1;
+  newProjectAvailable = true;
+  assert.deepEqual(await state.service.retryPendingProjections(), { processed: 0 });
+  assert.deepEqual(await state.service.retryPendingProjections({ recoverProjecting: true }), { processed: 1 });
+  assert.equal(state.rows().find(row => row.turn_id === afterRestart.outbox.turnId).state, "delivered");
+});
+
 async function completionRecoveryFixture(t) {
   let usage, worker, journal, telemetry;
   const state = await fixture(t, 0, async () => {

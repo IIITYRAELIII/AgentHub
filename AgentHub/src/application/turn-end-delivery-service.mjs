@@ -9,6 +9,7 @@ import { normalizedCodexResponseAnnotationReferences } from "../domain/codex-res
 const DEFAULT_PROJECTION_RETRY_BASE_MS = 250;
 const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
+const MISSING_JOURNAL_PROJECT_RETRY_MS = 5 * 60_000;
 const ATTACHMENT_RECOVERY_RETRY_MS = 30_000;
 
 function terminalTraceCommandId(item) {
@@ -852,7 +853,8 @@ export class TurnEndDeliveryService {
 
   async #retryPendingProjections({ recoverProjecting, startupTraceId, signal }) {
     const trace = startupTraceId ? { startupTraceId } : {};
-    if (this.terminalCommits && recoverProjecting && !this.recoveredOutbox) {
+    const recoveringAfterStartup = this.terminalCommits && recoverProjecting && !this.recoveredOutbox;
+    if (recoveringAfterStartup) {
       await this.#measure("terminal-outbox-recover", null, () => this.terminalCommits.recoverProjecting(), trace);
       this.recoveredOutbox = true;
     }
@@ -866,10 +868,15 @@ export class TurnEndDeliveryService {
       }, migrate)
       : await migrate();
     if (!this.terminalCommits) return { processed: 0 };
+    // A project lookup failure is durable, including rows written by older
+    // versions. Fast wakes for unrelated turns must not reclaim those rows.
+    // Startup can resolve the project with a new configuration or checkout.
+    const missingProjectRetryBefore = recoveringAfterStartup ? null
+      : new Date(this.now() - MISSING_JOURNAL_PROJECT_RETRY_MS).toISOString();
     const pending = [...new Map([
       ...migratedOutbox,
       ...await this.#measure("terminal-outbox-list", null,
-        () => this.terminalCommits.pendingProjections({ limit: 100 }), trace),
+        () => this.terminalCommits.pendingProjections({ limit: 100, missingProjectRetryBefore }), trace),
     ].map((item) => [`${turnEndKey(item)}\0${item.terminalRevision}`, item])).values()];
     if (this.flushTurnProjections) {
       for (let offset = 0; offset < pending.length; offset += 16) {
