@@ -56,6 +56,8 @@ test("two managed Streams operate on the same user-opened app page without ownin
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   const { port } = server.address();
+  const external = createServer((_request, response) => response.end("External page")).listen(0, "127.0.0.1");
+  await once(external, "listening");
   let page;
   const app = new CodexEmbeddedBrowser({
     dataDir, idleGraceMs: 20,
@@ -67,6 +69,7 @@ test("two managed Streams operate on the same user-opened app page without ownin
   t.after(async () => {
     await app.stop();
     await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => external.close(resolve));
     await rm(dataDir, { recursive: true, force: true });
   });
   const openCode = { ...beta, provider: "opencode" };
@@ -94,6 +97,13 @@ test("two managed Streams operate on the same user-opened app page without ownin
   assert.equal(sessions, 2, "concurrent shortcut launches restore one invalid session");
   assert.equal(new URL(page.url()).pathname, "/dashboard");
   assert.equal(await page.getByRole("button").textContent(), "Change");
+  const foreign = `http://127.0.0.1:${external.address().port}/outside`;
+  const navigated = await call(app, openCode, "browser_navigate", { url: foreign });
+  assert.ok(!navigated.isError, resultText(navigated));
+  assert.equal(page.url(), foreign);
+  assert.equal((await app.openApp()).state, "ready");
+  assert.equal(page.url(), `http://127.0.0.1:${port}/`);
+  assert.equal(sessions, 2, "returning to the local Hub does not replace the still-valid session");
   await page.close();
   assert.equal((await app.manage(openCode, { action: "status" })).state, "idle");
 });

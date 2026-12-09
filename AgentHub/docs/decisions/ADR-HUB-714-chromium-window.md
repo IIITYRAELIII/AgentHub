@@ -16,7 +16,9 @@ existing readiness proof before establishing the existing local Web session
 directly in Chromium's cookie jar. No bootstrap secret goes into the launch
 arguments, page URL or browser MCP results. Local and domain Web entry points
 keep their existing authentication.
-Reopening a valid session focuses the current page without reloading it.
+Reopening a valid session focuses its local Hub page without reloading it.
+If the window has navigated to another origin, the shortcut returns it to the
+fixed local Hub entry.
 Reopening a rejected session repeats the authenticated local bootstrap before
 reloading the existing Hub page, preserving its route.
 
@@ -29,14 +31,18 @@ open or close the app window using tab or disconnect tools. Omitting the
 surface still uses the ordinary browser.
 
 Setup adds the shortcuts on installation or on startup of a supporting
-release. It records their hashes before publishing them. Creating the Desktop
-shortcut records a one-time automatic open in that same proof. On Ready, the
+release. The Desktop proof names the exact staged shortcut while publication
+is in progress. RuntimeHost resumes that move after an interruption or seals
+its already published result. A missing staged file is never regenerated from
+the proof. Creating the Desktop shortcut records a one-time automatic open in
+that same proof. On Ready, the
 Hub claims the unchanged Desktop shortcut via RuntimeHost and opens the window.
 An installation in an already Ready instance can signal the same claim over
 Desktop IPC. Startup and installation do not wait for Chromium to start, and
 the persisted claim prevents reopening on restart. The stable-file
 transaction uses that ownership proof to remove only unchanged app shortcuts
-when restoring a pre-app Host. Failed restore rolls those removals back with
-the stable files; a user-modified shortcut is preserved. A historical
+when restoring a pre-app Host. Failed restore returns the displaced shortcut
+only to a free slot and otherwise keeps it alongside the user's replacement.
+An unavailable Windows Desktop does not block the old Host restoration. A historical
 release selected while a supporting Host is still installed uses the existing
 local browser entry. No profile or persisted schema migrates.

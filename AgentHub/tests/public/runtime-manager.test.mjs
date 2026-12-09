@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, cp, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -87,6 +87,19 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.deepEqual(await readFile(appLink), initialApp);
   assert.match(await readFile(desktopProof, "ascii"), /\nopen-on-ready\n$/u);
 
+  // Recover the filesystem state left by a stop after publishing proof but
+  // before the native move into the desktop shortcut's final name.
+  const desktop = path.dirname(desktopLink);
+  const attemptId = "b".repeat(32);
+  const staged = path.join(desktop, `.agent-hub-window-${attemptId}.lnk`);
+  const initialDigest = createHash("sha256").update(initialDesktop).digest("hex");
+  await rename(desktopLink, staged);
+  await writeFile(desktopProof, `${initialDigest}\npublishing:${attemptId}\n`);
+  await install("new");
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.equal(await readFile(desktopProof, "ascii"), `${initialDigest}\nopen-on-ready\n`);
+  await assert.rejects(stat(staged), { code: "ENOENT" });
+
   const current = path.join(runtimeRoot, "releases", "new");
   const redirected = path.join(runtimeRoot, "redirected-release");
   await rename(current, redirected);
@@ -105,6 +118,16 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.deepEqual(await readFile(desktopLink), initialDesktop);
   assert.deepEqual(await readFile(appLink), initialApp);
 
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "old", async beforePointerCommit() {
+    await writeFile(desktopLink, "user replacement during rollback", { flag: "wx" });
+    throw new Error("fixture pointer failure after replacement");
+  } }), /fixture pointer failure after replacement/u);
+  assert.equal(await readFile(desktopLink, "utf8"), "user replacement during rollback");
+  const displaced = (await readdir(desktop)).filter(name => /^\.agent-hub-recovery-.*\.lnk$/u.test(name));
+  assert.equal(displaced.length, 1);
+  assert.deepEqual(await readFile(path.join(desktop, displaced[0])), initialDesktop);
+  await writeFile(desktopLink, initialDesktop);
+
   await install("old");
   assert.deepEqual(await readFile(host), legacyHost);
   await assert.rejects(stat(appLink), { code: "ENOENT" });
@@ -114,11 +137,28 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
 
   await install("new");
   await readFile(desktopLink); // A recovered failed attempt does not consume the one-time creation.
+  const newDesktopDigest = (await readFile(desktopProof, "ascii")).slice(0, 64);
   await unlink(desktopLink);
   await install("new");
   await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  // The link may also have been removed between the native move and sealing
+  // the publication. No staged link remains, so the move must not be replayed.
+  await writeFile(desktopProof, `${newDesktopDigest}\npublishing:${attemptId}\n`);
+  await install("new");
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  assert.equal(await readFile(desktopProof, "ascii"), newDesktopDigest);
   await writeFile(desktopLink, "user-owned");
-  await install("old");
+  // A denied read on the redirected Desktop must not fence the old Host.
+  const acl = args => promisify(execFile)("icacls.exe", [desktopLink, ...args], { windowsHide: true });
+  const owner = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME;
+  await acl(["/deny", `${owner}:(R)`]);
+  try {
+    await assert.rejects(readFile(desktopLink), error => ["EACCES", "EPERM"].includes(error.code));
+    await install("old");
+  } finally {
+    await acl(["/remove:d", owner]);
+  }
+  assert.deepEqual(await readFile(host), legacyHost);
   assert.equal(await readFile(desktopLink, "utf8"), "user-owned");
 });
 

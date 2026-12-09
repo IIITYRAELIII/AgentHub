@@ -83,7 +83,10 @@ export function chromiumAppSession({ host, port, readSecret,
       const session = await context.request.head(sessionUrl, requestOptions);
       const status = session.status();
       await session.dispose();
-      if (status === 204) return;
+      if (status === 204) {
+        if (new URL(page.url()).origin !== hub.origin) await load(page);
+        return;
+      }
       if (status !== 401) throw new Error("Could not check the local Agent Hub session");
       await authenticate(context);
       await load(page, new URL(page.url()).origin === hub.origin);

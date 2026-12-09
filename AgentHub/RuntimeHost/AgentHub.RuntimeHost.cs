@@ -36,6 +36,8 @@ namespace AgentHub.RuntimeHost
         private const string ChromiumDesktopShortcutProof = ".agent-hub-desktop-window-shortcut.sha256";
         private const string ChromiumAppShortcutName = "Agent Hub Window.lnk";
         private const string ChromiumFirstOpenPending = "\nopen-on-ready\n";
+        private static readonly Regex ChromiumShortcutPublication = new Regex(
+            @"\A([a-f0-9]{64})\npublishing:([a-f0-9]{32})\n\z", RegexOptions.CultureInvariant);
         private static readonly Regex ReleaseIdPattern = new Regex(
             "^[A-Za-z0-9][A-Za-z0-9._-]*$",
             RegexOptions.CultureInvariant);
@@ -3100,32 +3102,79 @@ namespace AgentHub.RuntimeHost
                 string desktop = ChromiumAppDesktopDirectory(root);
                 if (String.IsNullOrEmpty(desktop)) return 2;
                 string shortcut = Path.Combine(desktop, ChromiumAppShortcutName);
-                if (!File.Exists(shortcut)) return 2;
-                EnsureRegularFile(shortcut, "Agent Hub Desktop shortcut is unsafe");
                 string digest = marker.Substring(0, 64);
-                if (new FileInfo(shortcut).Length > 64 * 1024 || ComputeSha256(shortcut) != digest) return 2;
+                if (!MatchesChromiumShortcut(shortcut, digest)) return 2;
 
-                string staged = proof + "-" + Guid.NewGuid().ToString("N");
-                try
-                {
-                    File.WriteAllText(staged, digest, Encoding.ASCII);
-                    // Claim before requesting the visible effect. An interrupted
-                    // first open cannot be replayed by the next Hub startup.
-                    if (!MoveFileExW(staged, proof, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    return 0;
-                }
-                finally { File.Delete(staged); }
+                // Claim before requesting the visible effect. An interrupted
+                // first open cannot be replayed by the next Hub startup.
+                WriteChromiumShortcutProof(proof, digest, true);
+                return 0;
             });
+        }
+
+        private static bool MatchesChromiumShortcut(string file, string digest)
+        {
+            if (!ChromiumShortcutExists(file)) return false;
+            EnsureRegularFile(file, "Agent Hub shortcut is unsafe");
+            return new FileInfo(file).Length <= 64 * 1024 && ComputeSha256(file) == digest;
+        }
+
+        private static bool ChromiumShortcutExists(string file)
+        {
+            try { File.GetAttributes(file); return true; }
+            catch (FileNotFoundException) { return false; }
+        }
+
+        private static string StagedChromiumShortcut(string directory, string id)
+        {
+            return Path.Combine(directory, ".agent-hub-window-" + id + ".lnk");
+        }
+
+        private static void WriteChromiumShortcutProof(string proof, string marker, bool replace)
+        {
+            string staged = proof + "-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(staged, marker, Encoding.ASCII);
+                if (!MoveFileExW(staged, proof, replace ? 1U : 0U)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally { File.Delete(staged); }
+        }
+
+        private static void FinishChromiumDesktopShortcut(string directory, string shortcut, string proof)
+        {
+            EnsureRegularFile(proof, "Agent Hub Desktop shortcut proof is unsafe");
+            if (new FileInfo(proof).Length > 128) return;
+            Match publication = ChromiumShortcutPublication.Match(File.ReadAllText(proof, Encoding.ASCII));
+            if (!publication.Success) return; // A published shortcut can be removed by the user.
+            string digest = publication.Groups[1].Value;
+            string staged = StagedChromiumShortcut(directory, publication.Groups[2].Value);
+            bool stagedMatches = MatchesChromiumShortcut(staged, digest);
+            if (!ChromiumShortcutExists(shortcut) && stagedMatches)
+            {
+                File.Move(staged, shortcut);
+                stagedMatches = false;
+            }
+
+            // If the staged file was already moved and the user removed the
+            // shortcut, there is nothing left to publish or open.
+            bool published = MatchesChromiumShortcut(shortcut, digest);
+            WriteChromiumShortcutProof(proof, digest + (published ? ChromiumFirstOpenPending : String.Empty), true);
+            if (stagedMatches && MatchesChromiumShortcut(staged, digest)) File.Delete(staged);
         }
 
         private static void InstallChromiumAppShortcut(string runtimeRoot, string directory, string proofName, bool once)
         {
             string shortcut = Path.Combine(directory, ChromiumAppShortcutName);
             string proof = Path.Combine(runtimeRoot, proofName);
-            if (File.Exists(shortcut) || (once && File.Exists(proof))) return;
+            if (once && File.Exists(proof))
+            {
+                FinishChromiumDesktopShortcut(directory, shortcut, proof);
+                return;
+            }
+            if (File.Exists(shortcut)) return;
             string id = Guid.NewGuid().ToString("N");
-            string stagedShortcut = Path.Combine(directory, ".agent-hub-window-" + id + ".lnk");
-            string stagedProof = proof + "-" + id;
+            string stagedShortcut = StagedChromiumShortcut(directory, id);
             string marker = null;
             bool proofPublished = false;
             bool linkPublished = false;
@@ -3133,22 +3182,25 @@ namespace AgentHub.RuntimeHost
             {
                 Directory.CreateDirectory(directory);
                 WriteShortcut(runtimeRoot, stagedShortcut, "--open-chromium-app");
-                marker = ComputeSha256(stagedShortcut) + (once ? ChromiumFirstOpenPending : String.Empty);
-                File.WriteAllText(stagedProof, marker, Encoding.ASCII);
-                // Make the exact cleanup proof available before publishing the shortcut.
-                if (!MoveFileExW(stagedProof, proof, once ? 0U : 1U)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                string digest = ComputeSha256(stagedShortcut);
+                marker = once ? digest + "\npublishing:" + id + "\n" : digest;
+                WriteChromiumShortcutProof(proof, marker, !once);
                 proofPublished = true;
-                File.Move(stagedShortcut, shortcut);
-                linkPublished = true;
+                if (once) FinishChromiumDesktopShortcut(directory, shortcut, proof);
+                else
+                {
+                    File.Move(stagedShortcut, shortcut);
+                    linkPublished = true;
+                }
             }
             catch (Exception error) { WriteFailure(runtimeRoot, error); }
             finally
             {
                 try
                 {
-                    if (proofPublished && !linkPublished && File.ReadAllText(proof) == marker) File.Delete(proof);
-                    File.Delete(stagedProof);
-                    File.Delete(stagedShortcut);
+                    // The Desktop path is recoverable once the proof names its staged file.
+                    if (!once || !proofPublished) File.Delete(stagedShortcut);
+                    if (!once && proofPublished && !linkPublished && File.ReadAllText(proof) == marker) File.Delete(proof);
                 }
                 catch (Exception error) { WriteFailure(runtimeRoot, error); }
             }

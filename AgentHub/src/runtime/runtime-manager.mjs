@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
   access,
   chmod,
+  copyFile,
   cp,
   lstat,
   mkdir,
@@ -26,7 +28,7 @@ import { readReleaseToolPackage } from "../infrastructure/process/release-tool-p
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
-import { CHROMIUM_DESKTOP_SHORTCUT_PROOF, CHROMIUM_FIRST_OPEN_PENDING, notifyChromiumAppFirstOpen } from "../infrastructure/process/open-chromium-app.mjs";
+import { CHROMIUM_DESKTOP_SHORTCUT_PROOF, notifyChromiumAppFirstOpen } from "../infrastructure/process/open-chromium-app.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
@@ -63,18 +65,17 @@ async function hashFile(target) {
   return createHash("sha256").update(await readFile(target)).digest("hex");
 }
 
-async function recordedObsoleteShortcut(target, proof) {
+async function recordedObsoleteShortcut(target, proof, { optional = false } = {}) {
   try {
     const [link, marker] = await Promise.all([lstat(target), lstat(proof)]);
-    if (!link.isFile() || link.size > 64 * 1024 || !marker.isFile()
-        || ![64, 64 + CHROMIUM_FIRST_OPEN_PENDING.length].includes(marker.size)) return [];
+    if (!link.isFile() || link.size > 64 * 1024 || !marker.isFile() || marker.size > 128) return [];
     const proofBytes = await readFile(proof);
     const recorded = proofBytes.toString("utf8");
-    const obsoleteHash = recorded.endsWith(CHROMIUM_FIRST_OPEN_PENDING)
-      ? recorded.slice(0, -CHROMIUM_FIRST_OPEN_PENDING.length) : recorded;
-    if (!/^[a-f0-9]{64}$/u.test(obsoleteHash) || await hashFile(target) !== obsoleteHash) return [];
-    const shortcut = { target, obsoleteHash };
-    return [shortcut, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"), after: shortcut }];
+    const obsoleteHash = /^([a-f0-9]{64})(?:\n(?:publishing:[a-f0-9]{32}|open-on-ready)\n)?$/u.exec(recorded)?.[1];
+    if (!obsoleteHash || await hashFile(target) !== obsoleteHash) return [];
+    const shortcut = { target, obsoleteHash, optional };
+    return [shortcut, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"),
+      optional, after: shortcut }];
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -99,9 +100,15 @@ async function obsoleteChromiumAppShortcuts(layout, targetManifest) {
   const files = await recordedObsoleteShortcut(path.join(layout.root, chromiumAppShortcutName),
     path.join(layout.root, ".agent-hub-window-shortcut.sha256"));
   const desktopProof = path.join(layout.root, CHROMIUM_DESKTOP_SHORTCUT_PROOF);
-  if (await exists(desktopProof)) {
-    const desktop = await windowsDesktopDirectory(layout);
-    if (path.isAbsolute(desktop)) files.push(...await recordedObsoleteShortcut(path.join(desktop, chromiumAppShortcutName), desktopProof));
+  try {
+    if (await exists(desktopProof)) {
+      const desktop = await windowsDesktopDirectory(layout);
+      if (path.isAbsolute(desktop)) {
+        files.push(...await recordedObsoleteShortcut(path.join(desktop, chromiumAppShortcutName), desktopProof, { optional: true }));
+      }
+    }
+  } catch (error) {
+    console.warn(`Cannot inspect the Agent Hub Desktop shortcut during recovery: ${error.code ?? error.message}`);
   }
   return files;
 }
@@ -176,6 +183,16 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     await Promise.all(files.map(async (file) => {
       if (!file.changed) return;
       if (file.displaced) {
+        if (file.obsoleteHash) {
+          try {
+            await copyFile(file.displaced, file.target, constants.COPYFILE_EXCL);
+            await rm(file.displaced, { force: true });
+            file.displaced = null;
+          } catch (error) {
+            console.warn(`Retained previous ${path.basename(file.target)} at ${file.displaced}: ${error.code ?? error.message}`);
+          }
+          return;
+        }
         await rm(file.target, { force: true }).catch(() => {});
         const restored = await rename(file.displaced, file.target).then(() => true, () => false);
         if (restored) file.displaced = null;
@@ -212,16 +229,20 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
       for (const file of files) {
         if (file.obsoleteHash) {
           if (file.after && !file.after.changed) continue;
-          const current = await lstat(file.target).catch(error => {
-            if (error.code === "ENOENT") return null;
-            throw error;
-          });
-          if (current?.isFile() && await hashFile(file.target) === file.obsoleteHash) {
-            const displaced = path.join(path.dirname(file.target),
-              `.stable-runtime-replaced-${randomUUID()}${path.extname(file.target)}`);
-            await rename(file.target, displaced);
-            file.displaced = displaced;
-            file.changed = true;
+          try {
+            const current = await lstat(file.target);
+            if (current.isFile() && await hashFile(file.target) === file.obsoleteHash) {
+              const displaced = path.join(path.dirname(file.target),
+                `.agent-hub-recovery-${randomUUID()}${path.extname(file.target)}`);
+              await rename(file.target, displaced);
+              file.displaced = displaced;
+              file.changed = true;
+            }
+          } catch (error) {
+            if (error.code !== "ENOENT") {
+              if (!file.optional) throw error;
+              console.warn(`Cannot retire the Agent Hub Desktop shortcut during recovery: ${error.code ?? error.message}`);
+            }
           }
           continue;
         }

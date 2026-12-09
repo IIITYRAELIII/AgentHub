@@ -24,11 +24,16 @@ and unavailable app sessions use the existing local browser entry, including
 its independent panel fallback. Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.
+An interrupted shortcut publication resumes from its exact staged shortcut;
+absence of both the staged and published shortcut is not a reason to recreate.
 Creating it offers one automatic open when the Hub and interactive desktop are
 ready. The Hub consumes the exact shortcut's first-open proof before opening
 the window; later startups and updates do not reopen it.
 When recovery restores a Host that lacks the app command, the existing stable
 file transaction removes only shortcut bytes whose creation proof still matches.
+If a user takes the old shortcut's name during recovery, rollback preserves the
+user file and retains the displaced shortcut. Unavailable Desktop cleanup does
+not block restoration of the older Host.
 See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
