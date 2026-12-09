@@ -94,13 +94,17 @@ export function chromiumAppSession({ host, port, readSecret,
   };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+export async function tryOpenReadyChromiumApp(runtimeRoot) {
   try {
-    const result = await callDesktopControl("open-chromium-app", {}, {
-      runtimeRoot: process.argv[2], timeoutMs: 11 * 60_000,
-    });
-    if (result?.state !== "ready") process.exitCode = 2;
+    const health = await callDesktopControl("runtime-health", {}, { runtimeRoot, timeoutMs: 1000 });
+    if (!health?.ready) return false;
+    const result = await callDesktopControl("open-chromium-app", {}, { runtimeRoot, timeoutMs: 11 * 60_000 });
+    return result?.state === "ready";
   } catch {
-    process.exitCode = 2;
+    return false;
   }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  if (!await tryOpenReadyChromiumApp(process.argv[2])) process.exitCode = 2;
 }

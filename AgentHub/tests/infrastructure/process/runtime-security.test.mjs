@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import test from "node:test";
 import {
   buildWindowsIcon,
   buildWindowsRuntimeHost,
+  runtimeHostCompilerCandidates,
   windowsIconEntries,
 } from "../../helpers/external-runtime-builder.fixture.mjs";
 import { verifyRuntimeManifest } from "../../../runtime-manifest-verifier.mjs";
@@ -123,22 +124,39 @@ test("RuntimeHost icon provides native layers for Windows task sizes", async (t)
     assert.equal(png.readUInt32BE(16), entry.width);
     assert.equal(png.readUInt32BE(20), entry.height);
   }
-  const builder = await readFile(path.join(ROOT, "RuntimeHost", "AgentHub.IconBuilder.cs"), "utf8");
-  assert.match(builder, /CreateCompactBlade/u);
-  assert.match(builder, /RotateAt\(angle, center\)/u);
-  assert.doesNotMatch(builder, /FillCircle|DrawEllipse|DrawLine\(spoke/u);
 });
 
-test("runtime launchers reject dot releases and resolve the release only inside releases", async () => {
-  const launcher = await readFile(
-    path.join(ROOT, "RuntimeHost", "AgentHub.RuntimeHost.cs"),
-    "utf8",
-  );
+test("small Windows icon layers keep the source artwork and fill the available space", async (t) => {
+  if (process.platform !== "win32") return t.skip("RuntimeHost icon builder runs on Windows only");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-icon-art-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const host = path.join(directory, "RuntimeHost");
+  const media = path.join(directory, "VSCodeExtension", "media");
+  await mkdir(host);
+  await mkdir(media, { recursive: true });
+  await copyFile(path.join(ROOT, "RuntimeHost", "AgentHub.IconBuilder.cs"), path.join(host, "AgentHub.IconBuilder.cs"));
+  const source = path.join(media, "agent-hub-mark.png");
+  const smallLayer = path.join(directory, "layer.png");
+  const drawing = script => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; " + script], {
+    windowsHide: true, env: { ...process.env, QA_ICON: source, QA_ICON_LAYER: smallLayer },
+  });
+  await drawing("$b=[Drawing.Bitmap]::new(256,256); $g=[Drawing.Graphics]::FromImage($b); "
+    + "$g.FillRectangle([Drawing.Brushes]::Red,64,64,128,128); "
+    + "$b.Save($env:QA_ICON,[Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $b.Dispose()");
+  const output = path.join(directory, "fixture.ico");
+  await buildWindowsIcon({ sourceRoot: directory, outputFile: output });
+  const bytes = await readFile(output);
+  const layer = windowsIconEntries(bytes).find(entry => entry.width === 24);
+  await writeFile(smallLayer, bytes.subarray(layer.offset, layer.offset + layer.bytes));
+  const { stdout } = await drawing("$b=[Drawing.Bitmap]::new($env:QA_ICON_LAYER); "
+    + "$b.GetPixel(4,4).ToArgb(); $b.GetPixel(0,0).A; $b.Dispose()");
+  assert.deepEqual(stdout.trim().split(/\r?\n/u), ["-65536", "0"]);
+});
+
+test("Unix runtime launcher rejects dot releases and resolves only inside releases", async () => {
   const unixLauncher = await readFile(path.join(ROOT, "runtime-launch.sh"), "utf8");
 
-  assert.match(launcher, /current == "\." \|\| current == "\.\."/);
-  assert.match(launcher, /releaseRoot\.StartsWith\(releasePrefix, StringComparison\.OrdinalIgnoreCase\)/);
-  assert.match(launcher, /ReparsePoint/);
   assert.match(unixLauncher, /current==='\.'\|\|current==='\.\.'/);
   assert.match(unixLauncher, /fs\.realpathSync\(path\.resolve\(releases,process\.argv\[2\]\)\)/);
   assert.match(unixLauncher, /release\.startsWith\(prefix\)/);
@@ -147,6 +165,7 @@ test("runtime launchers reject dot releases and resolve the release only inside 
 test("Windows RuntimeHost fails closed for current '..' and path escapes", async (t) => {
   if (process.platform !== "win32") return t.skip("RuntimeHost test runs on Windows only");
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "agent-hub-launcher-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
   const launcherPath = path.join(runtimeRoot, "AgentHub.RuntimeHost.exe");
   await buildWindowsRuntimeHost({ sourceRoot: ROOT, outputFile: launcherPath });
 
@@ -158,6 +177,73 @@ test("Windows RuntimeHost fails closed for current '..' and path escapes", async
     await readFile(path.join(runtimeRoot, "launcher-error.log"), "utf8"),
     /Agent Hub has no valid current runtime release/,
   );
+});
+
+test("Chromium panel fallback requires a compatible release and window confirmation", async t => {
+  if (process.platform !== "win32") return t.skip("RuntimeHost test runs on Windows only");
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-panel-worker-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const probe = path.join(root, "probe.cs");
+  const stub = path.join(root, "worker.cs");
+  const launcher = path.join(root, "AgentHub.RuntimeHost.exe");
+  const compiler = runtimeHostCompilerCandidates()[0];
+  const run = (file, args) => execFile(file, args, { windowsHide: true });
+  await writeFile(probe, `class PanelProbe {
+    static int Main(string[] args) {
+      System.Console.WriteLine(AgentHub.RuntimeHost.Program.TryOpenChromiumApp(args[0]) ? "app" : "legacy");
+      return 0;
+    }
+  }`);
+  await writeFile(stub, `class RefusingPanelWorker {
+    static int Main(string[] args) {
+      System.IO.File.WriteAllText(System.IO.Path.Combine(args[1], "worker-called"), args[0]);
+      return 2;
+    }
+  }`);
+  await run(compiler, ["/nologo", "/target:exe", "/main:PanelProbe", `/out:${launcher}`,
+    "/reference:System.Management.dll", "/reference:System.Web.Extensions.dll",
+    path.join(ROOT, "RuntimeHost", "AgentHub.RuntimeHost.cs"), probe]);
+  const workerCalled = path.join(root, "worker-called");
+  for (const releaseId of ["legacy", "refuses"]) {
+    const release = path.join(root, "releases", releaseId);
+    await mkdir(release, { recursive: true });
+    const worker = path.join(release, "AgentHub.RuntimeHost.exe");
+    await run(compiler, ["/nologo", "/target:exe", `/out:${worker}`, stub]);
+    const sources = {
+      "package.json": '{"name":"agent-hub","version":"2.5.1"}',
+      "src/infrastructure/process/open-chromium-app.mjs": "process.exitCode = 2;",
+      ...(releaseId === "refuses" && { "src/infrastructure/process/open-chromium-panel.mjs": "process.exitCode = 2;" }),
+    };
+    for (const [relative, content] of Object.entries(sources)) {
+      const target = path.join(release, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+    }
+    const files = await Promise.all([...Object.keys(sources), "AgentHub.RuntimeHost.exe"].map(async relative => {
+      const bytes = await readFile(path.join(release, relative));
+      return { path: relative, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    await writeFile(path.join(release, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.5.1", files }));
+    await writeFile(path.join(root, "current.json"), JSON.stringify({ current: releaseId }));
+    assert.equal((await run(launcher, [root])).stdout.trim(), "legacy");
+    if (releaseId === "legacy") await assert.rejects(stat(workerCalled), { code: "ENOENT" });
+    else {
+      assert.equal(await readFile(workerCalled, "utf8"), "--chromium-panel-worker");
+      await rm(workerCalled);
+      const owner = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME;
+      const bytes = await readFile(worker);
+      await run("icacls.exe", [worker, "/deny", `${owner}:(X)`]);
+      try {
+        assert.deepEqual(await readFile(worker), bytes, "the worker still passes manifest verification");
+        assert.equal((await run(launcher, [root])).stdout.trim(), "legacy");
+        await assert.rejects(stat(workerCalled), { code: "ENOENT" });
+        assert.match(await readFile(path.join(root, "launcher-error.log"), "utf8"),
+          /(?:Independent RuntimeHost|Chromium panel worker) creation failed/u);
+      } finally {
+        await run("icacls.exe", [worker, "/remove:d", owner]);
+      }
+    }
+  }
 });
 
 test("Windows production launch path contains no script-host or policy bypass", async () => {
