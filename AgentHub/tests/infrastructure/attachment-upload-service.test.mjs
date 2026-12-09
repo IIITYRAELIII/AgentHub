@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile, readdir } from "node:fs/promises";
+import fsPromises, { mkdtemp, readFile, rm, stat, writeFile, readdir } from "node:fs/promises";
 import { createReadStream } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,6 +11,70 @@ import { attachmentUploadLimits } from "../../src/domain/attachment-upload-polic
 import { DesktopAttachmentService } from "../../src/interfaces/desktop/desktop-attachment-service.mjs";
 
 const sha = (body) => createHash("sha256").update(body).digest("hex");
+
+test("single upload prepares its private index under held byte sync and reopens after failure", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-"));
+  const bytes = Buffer.from("original"), different = Buffer.from("changed!");
+  const metadata = { uploadId: randomUUID(), name: "test.txt", attemptedAtMs: Date.now() };
+  const indexPrepared = Promise.withResolvers(), bytesSyncStarted = Promise.withResolvers();
+  const releaseBytes = Promise.withResolvers();
+  const ownerDirectory = path.join(root, ".uploads", sha("alice"));
+  const realOpen = fsPromises.open;
+  let indexWrites = 0;
+  const mock = t.mock.method(fsPromises, "open", async (file, ...args) => {
+    const handle = await realOpen(file, ...args);
+    const sync = handle.sync.bind(handle);
+    if (typeof file === "string" && path.dirname(file) === path.join(ownerDirectory, metadata.uploadId)
+      && path.basename(file).startsWith("single-")) {
+      handle.sync = async () => {
+        bytesSyncStarted.resolve();
+        await releaseBytes.promise;
+        throw Object.assign(new Error("Staging sync failed"), { code: "EIO" });
+      };
+    } else if (file === path.join(ownerDirectory, "index.tmp") && ++indexWrites === 2) {
+      handle.sync = async () => { await sync(); indexPrepared.resolve(); };
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  let service = new AttachmentUploadService({ attachmentDirectory: root });
+  const initial = service.uploadSingle("alice", metadata, bytes, sha(bytes));
+  const failure = assert.rejects(initial, { code: "EIO" });
+  let timeout;
+  try {
+    await Promise.race([
+      Promise.all([bytesSyncStarted.promise, indexPrepared.promise]),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Ready index did not sync while byte sync was held")), 2500);
+      }),
+    ]);
+    const [persisted] = JSON.parse(await readFile(path.join(ownerDirectory, "index.json"), "utf8"));
+    assert.equal(persisted.status, "uploading");
+    assert.equal(persisted.singleSha256, sha(bytes));
+    assert.deepEqual(await readdir(root), [".uploads"]);
+    releaseBytes.resolve();
+    await failure;
+    await service.close();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+
+    service = new AttachmentUploadService({ attachmentDirectory: root });
+    assert.equal((await service.status("alice", metadata.uploadId)).status, "uploading");
+    await assert.rejects(service.uploadSingle("alice", metadata, different, sha(different)), { statusCode: 409 });
+    const ready = await service.uploadSingle("alice", metadata, bytes, sha(bytes));
+    assert.equal(ready.status, "ready");
+    assert.deepEqual(await readFile(ready.path), bytes);
+    assert.deepEqual(await service.status("alice", metadata.uploadId), ready);
+  } finally {
+    clearTimeout(timeout);
+    releaseBytes.resolve();
+    await Promise.allSettled([failure]);
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("a blocked finalization does not block another authenticated owner's upload", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-upload-"));

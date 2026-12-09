@@ -305,10 +305,28 @@ path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
+Fast terminal projection wakes can repeatedly reclaim old completions whose
+journal project is unavailable. Apply the longer project lookup interval to
+that durable error before the batch limit. Across startup pages, recheck
+failures predating startup against the current configuration. A fresh failure
+returns to the longer retry interval immediately. Prove a fresh completion
+passes, a skipped terminal is still readable after reopen, and a restored
+project lets the original revision settle.
+Apply the same eligibility check when claiming the exact projection revision.
+A legacy notification can retain the same outbox entry after projection
+fails. Exercise its next wake and confirm Telegram can settle independently
+without changing the original retry time.
+Carry history-only writes through the worker's input projection. Replay an
+older terminal with a newer turn active, check the exact active owner and
+metadata, then repeat the same repair without duplicating that terminal.
 For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
 deletion succeeds. Test a retry and restart with the deletion refused.
+A single-request upload can prepare its private ready index alongside the
+staging bytes after durable reservation. Publish neither until both writes
+finish, and drain both on failure. Hold byte sync, verify the committed index
+still says uploading, then fail, reopen and retry the original digest.
 A requested Mini App snapshot can wait for upload bandwidth while the Worker
 has already accepted a later interactive action. Keep the read's result
 under its original receipt and let another control pull claim the action.

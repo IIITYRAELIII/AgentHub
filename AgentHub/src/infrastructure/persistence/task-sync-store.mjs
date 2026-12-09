@@ -2906,7 +2906,7 @@ export class LocalTaskSyncStore {
     const previousRoot = Object.hasOwn(task, "projectRoot") ? task.projectRoot : this.#taskRow(task)?.project_root;
     entry.projectRoot = this.#canonicalizeProjectRoot(cleanText(previousRoot, 2_000));
     const projection = snapshot && Object.fromEntries([
-      "model", "active", "executionOwner", "turnId", "activityAtMs", "stage", "answer",
+      "model", "active", "executionOwner", "turnId", "activityAtMs", "stage", "answer", "historyOnly",
     ].map(key => [key, snapshot[key]]));
     const sentAt = timing ? performance.now() : 0;
     const record = (attempt) => {

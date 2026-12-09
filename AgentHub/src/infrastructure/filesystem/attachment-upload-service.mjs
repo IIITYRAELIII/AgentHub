@@ -142,12 +142,18 @@ export class AttachmentUploadService {
     try { return JSON.parse(await measured("storageRead", () => readFile(path.join(this.#directory(user), "index.json"), "utf8"))); }
     catch (error) { if (error.code === "ENOENT") return []; throw error; }
   }
-  async #save(user, records) {
+  async #prepareIndex(user, records) {
     const directory = this.#directory(user);
     await mkdir(directory, { recursive: true });
-    const temporary = path.join(directory, "index.tmp");
-    await durableWrite(temporary, JSON.stringify(records));
-    await measured("storageRename", () => rename(temporary, path.join(directory, "index.json")));
+    await durableWrite(path.join(directory, "index.tmp"), JSON.stringify(records));
+  }
+  #commitIndex(user) {
+    const directory = this.#directory(user);
+    return measured("storageRename", () => rename(path.join(directory, "index.tmp"), path.join(directory, "index.json")));
+  }
+  async #save(user, records) {
+    await this.#prepareIndex(user, records);
+    await this.#commitIndex(user);
   }
   #queueStagingReclaim(directory) {
     this.#retiredStaging.add(directory);
@@ -361,11 +367,12 @@ export class AttachmentUploadService {
       if (record.status === "ready") return this.#verifiedView(user, record);
       this.#assertImage(record, body.subarray(0, 12));
       const directory = path.join(this.#directory(user), record.uploadId);
-      await mkdir(directory, { recursive: true });
       const temporary = path.join(directory, `single-${randomUUID()}.tmp`);
-      await durableWrite(temporary, body);
       record.received = parts;
-      return this.#publishReady(user, records, record, temporary, sha256);
+      return this.#publishReady(user, records, record, temporary, sha256, async () => {
+        await mkdir(directory, { recursive: true });
+        await durableWrite(temporary, body);
+      });
     }, timings);
   }
   async status(userId, uploadId, timings = null) {
@@ -468,16 +475,28 @@ export class AttachmentUploadService {
     }
   }
 
-  async #publishReady(user, records, record, temporary, sha256) {
+  async #publishReady(user, records, record, temporary, sha256, writeBytes = null) {
     const target = this.#target(user, record);
+    record.status = "ready"; record.path = target; record.sha256 = sha256;
+    delete record.wholeUpload;
+    if (writeBytes) {
+      // The digest and quota reservation are already durable. Prepare both
+      // private files together, and drain both before releasing this owner.
+      await measured("storageReadyPrepare", async () => {
+        const writes = await Promise.allSettled([
+          measured("storageReadyBytesPrepare", writeBytes),
+          measured("storageReadyIndexPrepare", () => this.#prepareIndex(user, records)),
+        ]);
+        for (const write of writes) if (write.status === "rejected") throw write.reason;
+      });
+    }
     try { await measured("storagePublish", () => link(temporary, target)); }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
       await this.#verifiedView(user, { ...record, status: "ready", path: target, sha256 });
     }
-    record.status = "ready"; record.path = target; record.sha256 = sha256;
-    delete record.wholeUpload;
-    await this.#save(user, records);
+    if (writeBytes) await this.#commitIndex(user);
+    else await this.#save(user, records);
     // The durable receipt already names the verified hard link. A staging
     // rename failure must not invalidate it; the sweep still owns cleanup.
     await this.#detachStaging(user, record.uploadId, "storageReadyDetach").catch(() => {});
