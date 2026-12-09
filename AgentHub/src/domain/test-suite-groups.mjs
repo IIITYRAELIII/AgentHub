@@ -17,6 +17,7 @@ export const E2E_FILES = [
 // Дорогие сценарии надёжности на настоящих процессах. Не входят в `all`.
 // Запускаются профилем `reliability` при правках соответствующих подсистем.
 export const RELIABILITY_E2E_FILES = [
+  "tests/e2e/managed-worktree-selection.e2e.test.mjs",
   "tests/e2e/desktop-restart-wait.e2e.test.mjs",
   "tests/e2e/terminal-queue-contention.local-control.e2e.test.mjs",
   "tests/e2e/external-release-continuation.e2e.test.mjs",

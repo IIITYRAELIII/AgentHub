@@ -175,6 +175,7 @@ export function createInteractionShellPhase({
       invalidateTaskCatalog: api.invalidateTaskCatalog,
       mergeTaskCatalog,
       findProject: api.findProject,
+      resolveSelectionProjectRoot: infrastructure.resolveSelectionProjectRoot,
       pinTaskTitle: api.pinTaskTitle,
       storedCodexThreadTitle: api.storedCodexThreadTitle,
       dismissedExternalTasks: provider.dismissedExternalTasks,

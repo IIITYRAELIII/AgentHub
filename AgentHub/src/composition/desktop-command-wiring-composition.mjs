@@ -225,6 +225,7 @@ export function createDesktopCommandWiring({
       projects,
       samePath: services.samePath,
       findProject: services.findProject,
+      resolveProjectRoot: services.resolveSelectionProjectRoot,
       selectionStore: services.selectionStore,
       activeProjectRoot: state.activeProjectRoot,
       activeProvider: state.activeProvider,

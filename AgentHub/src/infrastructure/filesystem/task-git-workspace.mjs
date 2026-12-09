@@ -4265,6 +4265,15 @@ export class TaskGitWorkspaceService {
     return { ...workspace, headCommit };
   }
 
+  worktreeTaskScope(projectRoot) {
+    if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot)) return null;
+    const candidate = canonicalPath(projectRoot);
+    if (!pathInside(this.taskWorktreesRoot, candidate)) return null;
+    const [taskId, repositoryKey] = path.relative(this.taskWorktreesRoot, candidate).split(path.sep);
+    return { taskId: /^[a-z0-9][a-z0-9._-]{2,79}$/u.test(taskId) && /^[a-f0-9]{12}$/u.test(repositoryKey)
+      ? taskId : null };
+  }
+
   async managedRepositoryRoot(projectRoot, { taskId, taskNumber = null } = {}) {
     const expectedTaskId = String(taskId ?? "").trim();
     if (!expectedTaskId) return null;
