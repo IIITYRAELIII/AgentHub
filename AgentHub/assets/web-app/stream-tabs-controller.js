@@ -332,17 +332,6 @@
     return { preview: "", status: "" };
   }
 
-  function streamTabsMutationAction(mutations) {
-    const values = Array.isArray(mutations) ? mutations : [...(mutations ?? [])];
-    const contentChanged = values.some((mutation) => mutation.type !== "attributes"
-      || mutation.attributeName === "data-order-mode");
-    if (contentChanged) return "sync";
-    const overflowChanged = values.some((mutation) => mutation.type === "attributes"
-      && mutation.attributeName === "hidden"
-      && mutation.target?.matches?.(".stream-tab-group, .stream-tabs-overflow"));
-    return overflowChanged ? "align" : "none";
-  }
-
   function streamsAreDraggable(mode, surface) {
     return normalizeStreamOrderMode(mode) === STREAM_ORDER_MODES.MANUAL
       && surface !== "mobile";
@@ -684,10 +673,6 @@
     const width = Number(measuredWidth) || 0;
     if (width > 0) widths.set(key, width);
     return width;
-  }
-
-  function calculateOverflowShift(overflowLeft, lastVisibleRight, currentShift = 0) {
-    return Math.max(0, Number(overflowLeft) + Number(currentShift) - Number(lastVisibleRight));
   }
 
   function includeTaskInActivityRail(task, kind) {
@@ -1165,14 +1150,10 @@
         this.schedule();
       });
       if (typeof this.window.MutationObserver === "function") {
-        this.tabsObserver = new this.window.MutationObserver((mutations) => {
-          const action = streamTabsMutationAction(mutations);
-          if (action === "sync") this.sync();
-          else if (action === "align") this.alignOverflow();
-        });
+        this.tabsObserver = new this.window.MutationObserver(() => this.sync());
         this.tabsObserver.observe(this.tabs, {
           attributes: true,
-          attributeFilter: ["data-order-mode", "hidden"],
+          attributeFilter: ["data-order-mode"],
           characterData: true,
           childList: true,
           subtree: true,
@@ -1262,13 +1243,11 @@
           this.tabs.style.removeProperty("--stream-card-width");
         }
         this.updateCardPresentation(desktopCards);
-        this.alignOverflow();
       } else if (this.root.hasAttribute("data-stream-card-settings")) {
         this.root.removeAttribute("data-stream-card-settings");
         this.tabs.removeAttribute("data-stream-card-width-mode");
         this.tabs.removeAttribute("data-stream-card-gap-mode");
         this.tabs.style.removeProperty("--stream-card-width");
-        this.tabs.style.removeProperty("--stream-overflow-shift");
         this.updateCardPresentation(desktopCards);
       }
     }
@@ -1531,30 +1510,6 @@
         this.window.dispatchEvent(new this.window.Event("resize"));
       });
     }
-
-    alignOverflow() {
-      const visibleTabs = [...this.tabs.querySelectorAll(".stream-tabs-track .stream-tab")]
-        .filter((tab) => tab.getBoundingClientRect().width > 0);
-      const lastVisible = visibleTabs.at(-1);
-      const moreButton = this.tabs.querySelector(".stream-tabs-more");
-      if (!lastVisible || !moreButton || moreButton.getBoundingClientRect().width === 0) {
-        this.tabs.style.removeProperty("--stream-overflow-shift");
-        return;
-      }
-      const currentShift = Number.parseFloat(
-        this.tabs.style.getPropertyValue("--stream-overflow-shift") || "0",
-      ) || 0;
-      const shift = calculateOverflowShift(
-        moreButton.getBoundingClientRect().left,
-        lastVisible.getBoundingClientRect().right,
-        currentShift,
-      );
-      const value = `${shift}px`;
-      if (this.tabs.style.getPropertyValue("--stream-overflow-shift") !== value) {
-        this.tabs.style.setProperty("--stream-overflow-shift", value);
-      }
-    }
-
   }
 
   let installedStreamCardSettings = null;
@@ -1603,7 +1558,6 @@
     streamCardSettingsAvailable,
     setTextContentIfChanged,
     STREAM_ORDER_MODES,
-    calculateOverflowShift,
     compactStreamActivityValue,
     applyStreamCardSettings,
     installStreamCardSettings,
@@ -1629,7 +1583,6 @@
     persistedStreamRotationMessages,
     streamDeckRenderKey,
     streamDisplayName,
-    streamTabsMutationAction,
     streamHeadTasks,
     streamLastActivity,
     streamRotationTransitions,

@@ -7241,7 +7241,6 @@ html[data-surface="mobile"]
 
   html[data-stream-card-settings="true"]:not([data-surface="mobile"]) .stream-tabs-overflow {
     padding-inline: 0 !important;
-    transform: translateX(calc(-1 * var(--stream-overflow-shift, 0px)));
     z-index: 43;
   }
 
@@ -8056,6 +8055,11 @@ html[data-surface="mobile"]
 
 [data-stream-drop-marker="above"] > .stream-drop-indicator { top: 0; transform: translateY(-50%); }
 [data-stream-drop-marker="below"] > .stream-drop-indicator { bottom: 0; transform: translateY(50%); }
+
+.stream-overflow-item:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator {
+  inset-inline: calc(-1 * var(--stream-overflow-menu-padding));
+  width: auto;
+}
 
 :is(:is([data-stream-drop-marker="above"], [data-stream-drop-marker="below"]) > .stream-drop-indicator, .task-drop-indicator)::before {
   border-top: 0;
@@ -10379,7 +10383,7 @@ button.attachment-preparing-label {
 
 .composer-emoji {
   flex: none;
-  grid-column: 4;
+  grid-column: 3;
   grid-row: 2;
   justify-self: start;
 }
@@ -15203,6 +15207,7 @@ html[data-view="server"] .server-view {
   overflow-wrap: anywhere;
 }
 
+.server-accounts-grid,
 [data-server-accounts] {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -15620,10 +15625,6 @@ html[data-surface="mobile"] .server-card {
 
 html[data-surface="mobile"] .server-facts {
   gap: 0.55rem;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-html[data-surface="mobile"] .server-component-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
@@ -17331,7 +17332,6 @@ html:not([data-surface="mobile"]) .statistics-account-panel
 .statistics-aside .statistics-preferences-grid {
   grid-template-columns: minmax(0, 1fr);
 }
-.github-account { margin-top: 12px; min-width: 0; }
 .github-account small { overflow-wrap: anywhere; }
 .github-account label { display: grid; gap: 6px; min-width: 0; }
 .github-account input { width: 100%; min-width: 0; box-sizing: border-box; }
