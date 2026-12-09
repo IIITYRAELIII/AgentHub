@@ -61,6 +61,10 @@ The shared settings panel holds the Stream appearance preferences, top tabs
 and right panel controls. Stream prompt templates and composer shortcuts share
 the same section. Moving the controls preserves their existing local and
 selection-state owners and the conditions for the width and right panel options.
+The Streams section precedes Notifications. Its ready-answer acknowledgement
+mode sits immediately below Effect and uses the same width and segmented control
+style. The shared voice input language follows the acknowledgement mode in the
+same section. See [ADR-HUB-711](../decisions/ADR-HUB-711-settings-layout.md).
 
 Stream and Workspace cards keep field edits in a local draft. Their bottom
 Cancel discards the draft immediately. The close button and Escape compare
@@ -1234,9 +1238,14 @@ Interstream-only finals are opt-in. Pending question identities and exact finals
 are observed even while disabled, so changing preferences does not replay them.
 Ocean supplies a distinct sound for each event, including for profiles with a
 previously saved sound set. Volume controls sound independently of the system notification switch.
-While notifications are disabled, the settings card shows only its master
-switch. Re-enabling restores the controls with their saved values.
-See [ADR-HUB-634](../decisions/ADR-HUB-634-notification-settings.md). Volume zero mutes the browser
+The notification card keeps its master switch outside the initially collapsed
+"Подробно" disclosure. The user may open or close it independently of that
+switch. While notifications are disabled, the disclosed settings show their
+saved values with editing and the browser permission action disabled.
+Re-enabling restores editing with the same values. Browser permission status
+still follows the browser's capability and current permission.
+See [ADR-HUB-711](../decisions/ADR-HUB-711-settings-layout.md) and
+[ADR-HUB-634](../decisions/ADR-HUB-634-notification-settings.md). Volume zero mutes the browser
 notice and WAV while retaining visual delivery. The browser may use the system
 sound when positive-volume WAV playback is unavailable.
 For legacy snapshots without the ready-answer collection, acknowledgement is emitted only

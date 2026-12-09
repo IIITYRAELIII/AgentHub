@@ -147,9 +147,24 @@ test("first microphone use saves a shared language before offering the package d
       return page;
     };
     const first = await newClient();
-    const setting = first.locator("[data-voice-input-language]");
+    await first.locator('[data-panel-open="settings"]:visible').first().click();
+    const settings = first.getByRole("dialog", { name: "Настройки", exact: true });
+    const streams = settings.locator("section").filter({
+      has: first.getByRole("heading", { name: "Потоки", exact: true }),
+    });
+    const effect = streams.getByRole("group", { name: "Эффект активности и готового ответа потока" });
+    const readyRead = streams.getByRole("group", { name: "Снятие отметок готовых ответов" });
+    const setting = streams.locator("[data-voice-input-language]");
+    const languageLabel = streams.getByText("Язык голосового ввода", { exact: true });
     assert.equal(await setting.inputValue(), "en-US");
-    assert.match(await setting.evaluate(select => select.closest(".setting-row").previousElementSibling.textContent), /Эффект/u);
+    const [effectBox, readyReadBox, languageBox] = await Promise.all([
+      effect.boundingBox(), readyRead.boundingBox(), languageLabel.boundingBox(),
+    ]);
+    assert.ok(effectBox && readyReadBox && languageBox);
+    assert.ok(effectBox.y + effectBox.height <= readyReadBox.y);
+    assert.ok(readyReadBox.y + readyReadBox.height <= languageBox.y);
+    await settings.locator("[data-panel-close]").click();
+    await settings.waitFor({ state: "hidden" });
     await first.locator("[data-composer-voice]").click();
     const dialog = first.getByRole("dialog", { name: "Язык голосового ввода" });
     await dialog.waitFor();
