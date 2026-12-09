@@ -97,6 +97,8 @@ export function createDesktopReadSystemWiring({
       },
       catalog: {
         entries: services.catalogEntries,
+        currentThread: services.currentThread,
+        streamDetails: services.streamDetails,
         hierarchy: services.workspaceHierarchy,
         stale: services.catalogStale,
         refresh: services.refreshCatalog,

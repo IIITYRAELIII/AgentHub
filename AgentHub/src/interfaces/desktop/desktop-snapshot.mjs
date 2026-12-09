@@ -98,6 +98,10 @@ function workspaceThreadBinding(workspace, stream, thread) {
   };
 }
 
+function isBoundOpenCodeHead(thread) {
+  return thread?.provider === "opencode" && Boolean(thread.threadId && thread.projectRoot);
+}
+
 function deferredMessageProjection(item, deferred, receipts) {
   const receipt = receipts.forMessage?.(item);
   const display = receiptUserDisplay(receipt, item);
@@ -777,15 +781,22 @@ export function createDesktopSnapshotFactory({
     const exactStream = String(streamId ?? "").trim();
     if (!exactProvider || !exactThread) return null;
     if (backgroundVisibility()?.thread({ provider: exactProvider, threadId: exactThread, streamId: exactStream })) return null;
-    const matches = (entry) => String(entry?.provider ?? "").trim().toLowerCase() === exactProvider
-      && String(entry?.threadId ?? "").trim() === exactThread
+    const matchesThread = (entry) => String(entry?.provider ?? "").trim().toLowerCase() === exactProvider
+      && String(entry?.threadId ?? "").trim() === exactThread;
+    const matches = (entry) => matchesThread(entry)
       && (!exactStream || String(entry?.streamId ?? "").trim() === exactStream);
     const entry = catalog.entries().find(matches);
     if (entry) return entry;
+    // A final from the locally projected OpenCode head is readable even if
+    // selection still points at the previous Thread and discovery is pending.
+    if (exactStream && exactProvider === "opencode") {
+      const head = catalog.currentThread?.(exactStream);
+      if (isBoundOpenCodeHead(head) && matches(head) && catalog.streamDetails?.(exactStream)) return head;
+    }
     // Full snapshots retain the current selected Thread before catalog discovery
     // catches up. Preserve that same exact identity without building its UI.
     const selected = selection.hasThread() ? selection.selectedTurnTarget() : null;
-    if (!selected) return null;
+    if (!matchesThread(selected)) return null;
     const transient = {
       ...selected,
       ...workspaceBindingForTask(selected, board.workspaces?.() ?? catalog.hierarchy?.() ?? []),
@@ -884,8 +895,7 @@ export function createDesktopSnapshotFactory({
     for (const workspace of workspaces) {
       for (const stream of workspace.streams ?? []) {
         const head = stream.threads?.findLast(thread => thread.detachedAtMs == null);
-        if (head?.provider !== "opencode" || !head.threadId || !head.projectRoot
-          || openCodeEntries.has(`${stream.id}\0${head.threadId}`)) continue;
+        if (!isBoundOpenCodeHead(head) || openCodeEntries.has(`${stream.id}\0${head.threadId}`)) continue;
         entries.push({
           ...workspaceThreadBinding(workspace, stream, head),
           provider: head.provider,

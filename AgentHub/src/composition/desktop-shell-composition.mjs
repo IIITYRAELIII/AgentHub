@@ -169,6 +169,7 @@ export function createDesktopShellComposition({
     return { workspaceName: workspace.name, streamName: stream.displayName || stream.name,
       streamOrdinal: stream.ordinal };
   };
+  const currentThread = (streamId) => workspaceCatalogStore.activeThread(streamId);
 
   const recentRestartFailure = createRecentRestartFailure({ operations: maintenanceOperations });
 
@@ -211,6 +212,7 @@ export function createDesktopShellComposition({
       readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
       refreshCatalog: refreshTaskCatalog,
       threadsForStream: visibleThreadsForStream,
+      currentThread,
       streamDetails,
       searchTurns: (...args) => workLogUsageStore.searchTurns(...args),
       searchMessages: (...args) => taskSyncStore.searchMessages(...args),
@@ -457,7 +459,7 @@ export function createDesktopShellComposition({
       supersededAnswer: (identity) => taskReadStateStore.supersedes(identity),
       searchMessage: (identity) => taskSyncStore.searchMessage(identity),
       threadsForStream: visibleThreadsForStream,
-      currentThread: (streamId) => workspaceCatalogStore.activeThread(streamId),
+      currentThread,
       streamDetails,
       samePath,
       warn: (...args) => console.warn(...args),
