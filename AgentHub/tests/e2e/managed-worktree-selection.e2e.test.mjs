@@ -21,7 +21,7 @@ import { launchBrowser } from "../public/composer-production.fixture.mjs";
 
 const app = path.resolve(import.meta.dirname, "../..");
 
-async function seedCatalog(dataDir, projectRoot, externalRoot) {
+async function seedCatalog(dataDir, { repositoryRoot, projectRoot, externalRoot }) {
   const databaseFile = path.join(dataDir, "journal.sqlite");
   const catalog = new WorkspaceCatalogStore({ databaseFile });
   const board = new TaskBoardStore({ databaseFile });
@@ -34,18 +34,22 @@ async function seedCatalog(dataDir, projectRoot, externalRoot) {
     await runtime.load();
     const workspace = catalog.createWorkspace({ name: "Managed selection fixture" });
     const targets = {};
-    for (const [index, name] of ["Regular", "Managed", "Other owner", "Foreign", "Unknown", "OpenCode"].entries()) {
+    const names = ["Regular", "Managed", "Other owner", "Foreign", "Unknown", "OpenCode"];
+    if (repositoryRoot !== projectRoot) names.push("Outside project");
+    for (const [index, name] of names.entries()) {
       const stream = catalog.createStream({
         workspaceId: workspace.id, name, settings: { workingDirectory: projectRoot },
       });
       const threadId = name === "OpenCode" ? "ses_fixture" : `10000000-0000-4000-8000-00000000000${index + 1}`;
       let directory = projectRoot;
-      if (["Managed", "Other owner"].includes(name)) {
+      if (["Managed", "Other owner", "Outside project"].includes(name)) {
         const task = board.create({ text: name, bucket: "workspace", workspaceId: workspace.id, taskPrefix: "Fixture" });
+        const outsideProject = name === "Outside project";
         const managed = await gitWorkspaces.prepare({
-          taskId: task.id, taskNumber: task.taskNumber, projectRoot, dependencyMode: "skip",
+          taskId: task.id, taskNumber: task.taskNumber,
+          projectRoot: outsideProject ? repositoryRoot : projectRoot, dependencyMode: "skip",
         });
-        directory = path.join(managed.projectRoot, "nested");
+        directory = path.join(managed.projectRoot, outsideProject ? "sibling" : "nested");
         board.claim(task.id, { workspaceId: workspace.id, streamId: stream.id,
           provider: "codex", threadId, turnId: "fixture-turn", operationId: `claim-${index}` });
       }
@@ -71,10 +75,16 @@ async function seedCatalog(dataDir, projectRoot, externalRoot) {
   }
 }
 
-test("the Web client selects the exact Codex Thread in its owned worktree", { timeout: 60_000 }, async (t) => {
+for (const project of ["repository root", "nested-only project"]) {
+  test(`the Web client selects the exact managed Codex Thread for a ${project}`,
+    { timeout: 60_000 }, (t) => verifyManagedSelection(t, project === "nested-only project"));
+}
+
+async function verifyManagedSelection(t, nested) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-managed-selection-"));
   const dataDir = path.join(root, "data");
-  const projectRoot = path.join(root, "project");
+  const repositoryRoot = path.join(root, "project");
+  const projectRoot = nested ? path.join(repositoryRoot, "project-scope") : repositoryRoot;
   const externalRoot = path.join(root, "external");
   const profile = path.join(root, "profile");
   const configFile = path.join(root, "config.json");
@@ -83,15 +93,19 @@ test("the Web client selects the exact Codex Thread in its owned worktree", { ti
   const telegram = new FakeTelegramApi();
   let browser;
   try {
-    await Promise.all([dataDir, projectRoot, externalRoot, profile].map((dir) => mkdir(dir)));
-    const git = (...args) => execFileSync("git", args, { cwd: projectRoot, windowsHide: true });
+    await Promise.all([dataDir, projectRoot, externalRoot, profile].map((dir) => mkdir(dir, { recursive: true })));
+    const git = (...args) => execFileSync("git", args, { cwd: repositoryRoot, windowsHide: true });
     git("init", "-q", "--initial-branch=main");
     await mkdir(path.join(projectRoot, "nested"));
     await writeFile(path.join(projectRoot, "nested", "fixture.txt"), "fixture");
-    git("add", "nested/fixture.txt");
+    if (nested) {
+      await mkdir(path.join(repositoryRoot, "sibling"));
+      await writeFile(path.join(repositoryRoot, "sibling", "fixture.txt"), "outside the configured project");
+    }
+    git("add", ".");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
       "commit", "-qm", "Fixture");
-    const targets = await seedCatalog(dataDir, projectRoot, externalRoot);
+    const targets = await seedCatalog(dataDir, { repositoryRoot, projectRoot, externalRoot });
     await writeFile(providerState, JSON.stringify({
       nextThread: 10, nextTurn: 10, nextMessage: 10, requestCounts: {},
       threads: Object.entries(targets).filter(([, target]) => target.provider === "codex").map(([name, target]) => ({
@@ -194,6 +208,7 @@ test("the Web client selects the exact Codex Thread in its owned worktree", { ti
 
     await select("Foreign", 400);
     await select("Unknown", 400);
+    if (nested) await select("Outside project", 400);
     assert.equal((await control("snapshot")).selected.threadId, targets.Managed.threadId);
     await select("OpenCode");
   } catch (error) {
@@ -205,4 +220,4 @@ test("the Web client selects the exact Codex Thread in its owned worktree", { ti
     await telegram.stop();
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-});
+}

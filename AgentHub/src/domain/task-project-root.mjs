@@ -34,12 +34,12 @@ export function createTaskSelectionProjectResolver({ findProject, findThread, fi
     };
     const task = ownedTask();
     if (!task) return null;
-    const repositoryRoot = await taskGitWorkspaces.managedRepositoryRoot(thread.projectRoot, {
+    const sourceDirectory = await taskGitWorkspaces.managedSourceWorkingDirectory(thread.projectRoot, {
       taskId,
       taskNumber: task.taskNumber,
     });
     const currentTask = ownedTask();
-    if (!repositoryRoot || !findProject(repositoryRoot) || !currentTask || currentTask.taskNumber !== task.taskNumber) return null;
+    if (!sourceDirectory || !findProject(sourceDirectory) || !currentTask || currentTask.taskNumber !== task.taskNumber) return null;
     const current = findThread(identity);
     if (current?.streamId !== thread.streamId || current.detachedAtMs !== thread.detachedAtMs
       || !current.projectRoot || !samePath(current.projectRoot, thread.projectRoot)) return null;

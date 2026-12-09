@@ -4274,13 +4274,33 @@ export class TaskGitWorkspaceService {
       ? taskId : null };
   }
 
-  async managedRepositoryRoot(projectRoot, { taskId, taskNumber = null } = {}) {
+  async managedRepositoryRoot(projectRoot, identity) {
+    const workspace = await this.#managedWorktreeForDirectory(projectRoot, identity);
+    return workspace?.repositoryRoot ?? null;
+  }
+
+  async managedSourceWorkingDirectory(projectRoot, identity) {
+    const workspace = await this.#managedWorktreeForDirectory(projectRoot, identity);
+    if (!workspace) return null;
+    if (workspace.sourceWorkingDirectory) return workspace.sourceWorkingDirectory;
+    const { repositoryRoot, taskRoot, candidate } = workspace;
+    // Prepare applies the source path relative to the checkout to the Task worktree.
+    // Use the inverse mapping for authorization and keep the Thread's cwd for selection.
+    const source = canonicalPath(path.resolve(repositoryRoot, path.relative(taskRoot, candidate)));
+    return pathInside(repositoryRoot, source) ? source : null;
+  }
+
+  async #managedWorktreeForDirectory(projectRoot, { taskId, taskNumber = null } = {}) {
     const expectedTaskId = String(taskId ?? "").trim();
     if (!expectedTaskId) return null;
     const id = normalizedTaskId(expectedTaskId);
     const candidate = canonicalPath(projectRoot);
     const custody = this.#claimNamespace(id);
-    if (custody) return samePath(candidate, custody.namespace.workspace.projectRoot) ? custody.source.repositoryRoot : null;
+    if (custody) {
+      return samePath(candidate, custody.namespace.workspace.projectRoot)
+        ? { repositoryRoot: custody.source.repositoryRoot, sourceWorkingDirectory: custody.source.projectRoot }
+        : null;
+    }
     if (!pathInside(this.taskWorktreesRoot, candidate)) return null;
     try {
       const taskRoot = await worktreeRoot(candidate);
@@ -4289,9 +4309,10 @@ export class TaskGitWorkspaceService {
       if (normalizedTaskId(ownerTaskId) !== id) return null;
       const repoRoot = await repositoryRoot(taskRoot);
       const branch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: taskRoot });
-      if (branch === taskBranchName(id, repoRoot)) return repoRoot;
       const numberedBranch = String(taskNumber ?? "").trim();
-      return isTaskNumberBranch(numberedBranch) && branch === numberedBranch ? repoRoot : null;
+      if (branch !== taskBranchName(id, repoRoot)
+        && !(isTaskNumberBranch(numberedBranch) && branch === numberedBranch)) return null;
+      return { repositoryRoot: repoRoot, taskRoot, candidate };
     } catch {
       return null;
     }

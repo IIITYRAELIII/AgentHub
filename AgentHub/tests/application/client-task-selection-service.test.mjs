@@ -50,13 +50,13 @@ test("Telegram selects the owned Codex Thread and keeps its working directory", 
     sessionCwd: "D:/hub/data/task-worktrees/task-a/777777777777/nested",
   };
   const resolveProjectRoot = createTaskSelectionProjectResolver({
-    findProject: directory => directory === "D:/Work" ? { path: directory } : null,
+    findProject: directory => directory === "D:/Repo/Work" ? { path: directory } : null,
     findThread: () => binding,
     findTask: () => ({ streamId: binding.streamId, taskNumber: "HUB-42" }),
     samePath: (left, right) => left === right,
     taskGitWorkspaces: {
       worktreeTaskScope: () => ({ taskId: "task-a" }),
-      managedRepositoryRoot: async () => "D:/Work",
+      managedSourceWorkingDirectory: async () => "D:/Repo/Work",
     },
   });
   const { service, catalog, saves } = fixture({ resolveProjectRoot });

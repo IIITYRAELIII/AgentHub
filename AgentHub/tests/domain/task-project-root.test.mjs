@@ -26,15 +26,16 @@ test("managed Codex selection checks the exact Thread and Task ownership across 
   let task = { streamId: binding.streamId, taskNumber: "AH-42" };
   let releaseGit;
   const gitResult = new Promise((resolve) => { releaseGit = resolve; });
-  let verify = async () => "D:/registered";
+  const sourceDirectory = "D:/checkout/project/nested";
+  let verify = async () => sourceDirectory;
   const resolve = createTaskSelectionProjectResolver({
-    findProject: (directory) => directory === "D:/registered" ? { path: directory } : null,
+    findProject: (directory) => directory === sourceDirectory ? { path: "D:/checkout/project" } : null,
     findThread: (identity) => identity.threadId === binding.threadId ? thread : null,
     findTask: (id) => id === "task-a" ? task : null,
     samePath: (left, right) => left === right,
     taskGitWorkspaces: {
       worktreeTaskScope: () => ({ taskId: "task-a" }),
-      managedRepositoryRoot: async (directory, owner) => {
+      managedSourceWorkingDirectory: async (directory, owner) => {
         assert.equal(directory, projectRoot);
         assert.deepEqual(owner, { taskId: "task-a", taskNumber: "AH-42" });
         return verify();
@@ -53,7 +54,7 @@ test("managed Codex selection checks the exact Thread and Task ownership across 
   verify = () => gitResult;
   const selecting = resolve(binding);
   thread = { ...thread, projectRoot: "D:/hub/data/replaced" };
-  releaseGit("D:/registered");
+  releaseGit(sourceDirectory);
   assert.equal(await selecting, null);
 });
 
