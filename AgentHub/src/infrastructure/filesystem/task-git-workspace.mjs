@@ -35,6 +35,7 @@ import { nativeCaptureRetirementEvidence } from "../persistence/native-capture-r
 import { TaskGitArtifactRetention } from "./task-git-artifact-retention.mjs";
 import { TechnicalArtifactDisposal } from "./technical-artifact-disposal.mjs";
 import { readAutomaticNativeCapture } from "./native-automatic-disposal.mjs";
+import { nativePhysicalIdentity } from "./native-capture-inventory.mjs";
 import { assertDisposalUnreachable } from "./technical-disposal-live-set.mjs";
 import { assertTechnicalGroupProcessQuiescent } from "../process/technical-disposal-processes.mjs";
 import { assertNativeCaptureNotSourcePinned } from "./native-capture-source-pins.mjs";
@@ -639,6 +640,21 @@ async function worktreeRoot(projectRoot) {
   return canonicalPath(await runGit([
     "rev-parse", "--path-format=absolute", "--show-toplevel",
   ], { cwd: path.resolve(projectRoot) }));
+}
+
+async function plainGitRepositoryIdentity(repository) {
+  const gitDir = path.join(repository, ".git");
+  try {
+    const [root, admin, physicalRoot, physicalAdmin] = await Promise.all([
+      lstat(repository, { bigint: true }), lstat(gitDir, { bigint: true }), realpath(repository), realpath(gitDir),
+    ]);
+    if (!root.isDirectory() || !admin.isDirectory() || root.ino === 0n || admin.ino === 0n
+        || path.relative(repository, physicalRoot) !== "" || path.relative(gitDir, physicalAdmin) !== "") return null;
+    return { root: nativePhysicalIdentity(root), admin: nativePhysicalIdentity(admin) };
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return null;
+    throw error;
+  }
 }
 
 async function trackedNpmLockfiles(repositoryWorktreeRoot, projectRoot) {
@@ -8765,6 +8781,26 @@ export class TaskGitWorkspaceService {
     return true;
   }
 
+  async closedWorktreeDestination(repository, { identity = null, legacyCommit = null, closedAtMs = null } = {}) {
+    const physical = await plainGitRepositoryIdentity(repository);
+    if (!physical || (identity && JSON.stringify(physical) !== JSON.stringify(identity))) return null;
+    if (!identity && (!/^[a-f0-9]{40}$/u.test(legacyCommit ?? "") || !Number.isSafeInteger(closedAtMs)
+        || [physical.root, physical.admin].some(entry => {
+          const birth = BigInt(entry.birthtimeNs);
+          return birth <= 0n || birth / 1_000_000n > BigInt(closedAtMs);
+        }))) return null;
+    const git = args => gitMaybe(args, { cwd: repository, timeoutMs: 3_000 });
+    const roots = await git(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
+    const [checkout, admin] = roots?.split(/\r?\n/u) ?? [];
+    if (!checkout || !admin || path.relative(repository, checkout) !== ""
+        || path.relative(path.join(repository, ".git"), admin) !== "") return null;
+    // Historical Close receipts lack file IDs. Only the registered primary checkout's
+    // published lineage can establish continuity for an already closed legacy worktree.
+    if (!identity && await git(["merge-base", "--is-ancestor", legacyCommit, "refs/heads/main"]) === null) return null;
+    const current = await plainGitRepositoryIdentity(repository);
+    return JSON.stringify(current) === JSON.stringify(physical) ? physical : null;
+  }
+
   async removeClosedTaskArtifactsOwned(task, { targets, lease } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const id = normalizedTaskId(task.id);
@@ -8782,7 +8818,7 @@ export class TaskGitWorkspaceService {
       }
       return true;
     };
-    const removed = { worktrees: [], branches: [] };
+    const removed = { worktrees: [], branches: [], repositoryIdentities: [] };
     await plainDirectory(root);
     for (const repository of targets.repositories) {
       if (!await lstat(repository).catch(missing)) continue;
@@ -8808,10 +8844,12 @@ export class TaskGitWorkspaceService {
             continue;
           }
           // Use the verified registration path. Git's repair command also visits unrelated worktrees.
+          const repositoryIdentity = samePath(checkout, directory) ? await plainGitRepositoryIdentity(repository) : null;
           await this.#runOwned(["worktree", "remove", "--force", "--force", "--", linked], {
             cwd: repository, lease: owner, timeoutMs: 120_000,
           });
           removed.worktrees.push(checkout);
+          if (repositoryIdentity) removed.repositoryIdentities.push({ repository, identity: repositoryIdentity });
         }
         for (const branch of branches) {
           if (!await branchExists(repository, branch)) continue;

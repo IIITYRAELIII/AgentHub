@@ -126,6 +126,26 @@ test("ordinary Close removes dirty unpublished artifacts with no publication or 
   assert.deepEqual(await f.call("hub_task_complete", args), JSON.parse(JSON.stringify(result)));
 });
 
+test("ordinary Close pins the registered Git directory, including against replacement by a clone", async t => {
+  const f = await publicFixture(t);
+  const requestId = "close-pin-repository";
+  await f.call("hub_task_complete", { task_id: f.task.id, request_id: requestId });
+  const outcome = f.raw.lifecycleOutcome(requestId);
+  const [pin] = outcome.result.evidence.removed.repositoryIdentities;
+  assert.equal(path.relative(pin.repository, f.repo), "");
+  const legacy = { legacyCommit: f.base, closedAtMs: outcome.completedAtMs };
+  assert.deepEqual(await f.taskGit.closedWorktreeDestination(f.repo, { identity: pin.identity }), pin.identity);
+  assert.deepEqual(await f.taskGit.closedWorktreeDestination(f.repo, legacy), pin.identity);
+  assert.equal(await f.taskGit.closedWorktreeDestination(f.repo, { ...legacy, closedAtMs: 1 }), null);
+  assert.equal(await f.taskGit.closedWorktreeDestination(f.repo, { ...legacy, legacyCommit: "2".repeat(40) }), null);
+
+  const old = path.join(f.root, "original-repository");
+  await rename(f.repo, old);
+  await runTaskGitCommand(["clone", "--no-local", "--", old, f.repo], { cwd: f.root });
+  assert.equal(await f.git(["rev-parse", "refs/heads/main"]), f.base);
+  assert.equal(await f.taskGit.closedWorktreeDestination(f.repo, { identity: pin.identity }), null);
+});
+
 test("manual Complete removes the verified clean branch and worktree before closing; original readback preserves history", async t => {
   const f = await publicFixture(t);
   f.raw.beginLifecycleTransition(f.task.id, { operationId: "delivered", targetWorkflowStatus: "done", expectedRevision: f.task.revision });

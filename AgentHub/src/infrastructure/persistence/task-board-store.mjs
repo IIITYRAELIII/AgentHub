@@ -332,6 +332,9 @@ function configure(database) {
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_workflow_task_idx
       ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id DESC)
       WHERE kind = 'workflow';
+    CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_close_task_idx
+      ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id DESC)
+      WHERE kind = 'complete';
     CREATE INDEX IF NOT EXISTS hub_task_lifecycle_outcome_selected_test_idx
       ON hub_task_lifecycle_outcomes(task_id, completed_at_ms DESC, operation_id)
       WHERE ${SELECTED_TEST_OUTCOME_PREDICATE};
@@ -3608,6 +3611,36 @@ export class TaskBoardStore {
       } catch {
         throw new Error("Task lifecycle outcome is corrupt");
       }
+    });
+  }
+
+  closedWorktreeEvidence({ taskId, streamId, workspaceId }) {
+    return this.#withDatabase(database => {
+      const pending = database.prepare(`
+        SELECT 1 FROM hub_task_lifecycle_transitions AS t JOIN hub_board_tasks AS b ON b.id = t.task_id
+        WHERE t.task_id = ? AND b.stream_id = ? AND b.workspace_id = ?
+          AND t.kind = 'complete' AND t.phase = 'cleanup' AND json_extract(t.evidence_json, '$.directClose') = 1
+      `).get(taskId, streamId, workspaceId);
+      const row = database.prepare(`
+        SELECT o.operation_id, o.completed_at_ms,
+          json_extract(o.result_json, '$.evidence.removed.worktrees') AS worktrees,
+          json_extract(o.result_json, '$.evidence.removed.repositoryIdentities') AS repositoryIdentities,
+          json_extract(o.result_json, '$.evidence.targets.repositories') AS repositories,
+          json_extract(o.result_json, '$.result.gitReferences') AS gitReferences
+        FROM hub_task_lifecycle_outcomes AS o JOIN hub_board_tasks AS b ON b.id = o.task_id
+        WHERE o.task_id = ? AND o.kind = 'complete' AND b.status = 'done'
+          AND b.stream_id = ? AND b.workspace_id = ?
+          AND json_extract(o.result_json, '$.result.streamId') = b.stream_id
+          AND json_extract(o.result_json, '$.result.workspaceId') = b.workspace_id
+          AND json_extract(o.result_json, '$.evidence.directClose') = 1
+          AND json_array_length(o.result_json, '$.evidence.removed.worktrees') > 0
+        ORDER BY o.completed_at_ms DESC, o.operation_id DESC LIMIT 1
+      `).get(taskId, streamId, workspaceId);
+      if (row) return { operationId: row.operation_id, completedAtMs: row.completed_at_ms,
+        removedWorktrees: JSON.parse(row.worktrees), repositories: JSON.parse(row.repositories ?? "[]"),
+        repositoryIdentities: JSON.parse(row.repositoryIdentities ?? "null"),
+        gitReferences: JSON.parse(row.gitReferences ?? "[]") };
+      return pending ? { pending: true } : null;
     });
   }
 

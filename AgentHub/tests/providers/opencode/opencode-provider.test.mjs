@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pdfFixture } from "../../fixtures/document-fixtures.mjs";
 import { createOpenCodeProvider } from "../../../src/providers/opencode/opencode-provider.mjs";
+import { createOpenCodeWorktreeRecovery } from "../../../src/application/opencode-worktree-recovery.mjs";
+import { createWorkspaceCatalogMutationOwner } from "../../../src/application/sqlite-mutation-owner.mjs";
+import { taskRepositoryKey } from "../../../src/domain/task-git-reference.mjs";
+import { WorkspaceCatalogStore } from "../../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 
 const run = (id, threadId) => ({
   id, threadId, clientUserMessageId: id, projectRoot: "fixture", provider: "opencode", status: "running",
@@ -34,6 +38,75 @@ function providerFor(server, overrides = {}) {
     ...overrides,
   });
 }
+
+test("a closed OpenCode worktree cannot move after its authorized binding changes during the final Git read", async t => {
+  for (const change of ["Thread owner", "Workspace destination"]) await t.test(change, async t => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "hub-opencode-move-owner-"));
+    const databaseFile = path.join(dataDir, "journal.sqlite");
+    const catalog = new WorkspaceCatalogStore({ databaseFile });
+    const peer = new WorkspaceCatalogStore({ databaseFile });
+    t.after(async () => { peer.close(); catalog.close(); await rm(dataDir, { recursive: true, force: true }); });
+    await catalog.load();
+    await peer.load();
+    const to = path.join(dataDir, "registered");
+    await mkdir(to);
+    const from = path.join(dataDir, "task-worktrees", "original-task", taskRepositoryKey(to));
+    const { workspace, stream } = catalog.createWorkspaceWithStream({ name: "Original", settings: { workingDirectory: to } });
+    const foreign = catalog.createWorkspaceWithStream({ name: "Foreign" });
+    const target = { provider: "opencode", threadId: "ses_original", streamId: stream.id, projectRoot: from };
+    catalog.bindThread({ ...target, source: "created" });
+    const route = `/api/session/${target.threadId}`;
+    const repositoryIdentity = { root: { ino: "101" }, admin: { ino: "102" } };
+    let changed = false;
+    const recovery = createOpenCodeWorktreeRecovery({
+      dataDir, workspaceCatalog: createWorkspaceCatalogMutationOwner(catalog),
+      taskBoard: { closedWorktreeEvidence: () => ({
+        operationId: "close-original", completedAtMs: Date.now(), repositories: [to], removedWorktrees: [from],
+        repositoryIdentities: [{ repository: to, identity: repositoryIdentity }],
+      }) },
+      taskGitWorkspaces: {
+        async closedWorktreeDestination() {
+          if (!changed && peer.openCodeWorktreeMove(target.threadId)?.state === "reserved") {
+            changed = true;
+            if (change === "Thread owner") peer.rebindThread(target, { streamId: foreign.stream.id, projectRoot: from });
+            else peer.updateWorkspaceSettings(workspace.id, { workingDirectory: path.join(dataDir, "other") });
+          }
+          return repositoryIdentity;
+        },
+      },
+    });
+    let location = from;
+    let posts = 0;
+    const connection = {
+      v2: true,
+      async request(endpoint, options) {
+        if (endpoint === route) return { data: { id: target.threadId, location: { directory: location } } };
+        if (endpoint === "/api/session/active") return { data: {} };
+        if (endpoint === `${route}/inbox`) return { data: [] };
+        if (endpoint === `${route}/move` && options.method === "POST") {
+          posts += 1;
+          location = options.body.directory;
+          return;
+        }
+        assert.fail(`Unexpected native request: ${endpoint}`);
+      },
+    };
+    const provider = providerFor({
+      assertDirectory: async directory => {
+        if (directory === from) throw Object.assign(new Error("Worktree removed"), { code: "ENOENT" });
+        return directory;
+      },
+      connect: async () => connection, ownsConnection: value => value === connection,
+    }, { worktreeRecovery: recovery });
+    const activity = await provider.readTaskActivity(target, { mayRecoverWorktree: () => true });
+    assert.equal(changed, true, "authority changed after the durable reservation");
+    assert.deepEqual(activity, { state: "unknown", waitReason: "opencode-worktree-closed" });
+    assert.equal(posts, 0);
+    assert.equal(location, from);
+    assert.equal(catalog.thread(target).projectRoot, from);
+    assert.equal(catalog.openCodeWorktreeMove(target.threadId).state, "reserved");
+  });
+});
 
 test("saved accounts and budget mutations finish before a held native catalog", async () => {
   const held = Promise.withResolvers();
