@@ -24,6 +24,7 @@ import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
 import { HubMcpServer } from "../../src/interfaces/mcp/hub-mcp-server.mjs";
 import { createOpenCodeProvider } from "../../src/providers/opencode/opencode-provider.mjs";
 import { localWebAccessUrl } from "../../src/infrastructure/network/loopback-web-access.mjs";
+import { writeTextAtomic } from "../../src/infrastructure/persistence/state-store.mjs";
 import { launchBrowser } from "../public/composer-production.fixture.mjs";
 import { docxFixture, pdfFixture, zipFixture } from "../fixtures/document-fixtures.mjs";
 
@@ -1512,7 +1513,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false }
         await page.goto("about:blank");
         await stopHub();
         await writeFile(catalogAttempts, "");
-        await writeFile(catalogGate, gate);
+        await writeTextAtomic(catalogGate, gate);
         env.AGENT_HUB_STARTUP_PRESENTATION_ID = name;
         if (lazy) env.OPENCODE_FIXTURE_LAZY_CATALOG = "1";
         else delete env.OPENCODE_FIXTURE_LAZY_CATALOG;
@@ -1561,12 +1562,12 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false }
         const connect = startup.filter(span => span.stage === "opencode-account-connect" && span.outcome === "started");
         assert.equal(connect.length, 1);
         assert.ok(ready.at <= connect[0].at);
-        await writeFile(catalogGate, "");
+        await writeTextAtomic(catalogGate, "");
         await concurrent;
         await checkSelection();
         const joinedPaint = await measurePaint(blockedId);
 
-        await writeFile(catalogGate, "hold");
+        await writeTextAtomic(catalogGate, "hold");
         await openStreamPage();
         const cachedRequest = catalogRequest(true);
         const refreshRequest = catalogRequest(false);
@@ -1575,7 +1576,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false }
         assert.equal((await refreshRequest).postDataJSON().params.clientTraceId, cachedId);
         await checkSelection();
         const cachedPaint = await measurePaint(cachedId);
-        await writeFile(catalogGate, "fail");
+        await writeTextAtomic(catalogGate, "fail");
         await waitFor(() => spans.all(cachedId).some(span => span.stage === "opencode-catalog-attempt" && span.outcome === "failed"),
           "the failed refresh stays visible in the original trace");
         await checkSelection();
@@ -1593,7 +1594,7 @@ async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false }
           .includes("Каталог недоступен"));
         assert.equal(await model.isDisabled(), true);
         await closeSettings();
-        await writeFile(catalogGate, "");
+        await writeTextAtomic(catalogGate, "");
         await openSettings();
         await checkSelection();
         assert.ok((await readAttempts()).every(id => id === "1"), "retry reuses the same private OpenCode process");
