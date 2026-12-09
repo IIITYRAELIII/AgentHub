@@ -10591,24 +10591,26 @@ function askVoiceLanguage(language, download = false) {
   }, { once: true }));
 }
 
-async function prepareVoiceLanguage(signal) {
+async function prepareVoiceLanguage(id, signal) {
   const control = window.AgentHubVoiceControl;
-  voiceRecordingLabel("Проверяю язык диктовки…");
-  let packageStatus = await control.request("voice-dictation-package", {}, signal);
-  if (!packageStatus.configured) {
-    const language = await askVoiceLanguage(packageStatus.language);
-    if (!language) return null;
-    await control.saveLanguage(language, signal);
-    packageStatus = await control.request("voice-dictation-package", {}, signal);
-  }
-  if (!packageStatus.installed) {
-    const download = await askVoiceLanguage(packageStatus.language, true);
+  for (;;) {
+    voiceRecordingLabel("Проверяю язык диктовки…");
+    const admission = await control.request("voice-dictation-start", { id }, signal);
+    if (admission.admitted) return { id, language: admission.language, ticket: admission.ticket };
+    if (!admission.configured) {
+      const language = await askVoiceLanguage(admission.language);
+      if (!language) return null;
+      await control.saveLanguage(language, signal);
+      continue;
+    }
+    const download = await askVoiceLanguage(admission.language, true);
     if (!download) return null;
     voiceRecordingLabel("Загружаю пакет диктовки…");
-    packageStatus = await control.request("voice-dictation-package", { download }, signal);
-    if (!packageStatus.installed) throw new Error("Пакет диктовки ещё не загружен.");
+    const packageStatus = await control.request("voice-dictation-package", { download }, signal);
+    if (packageStatus.language === download && !packageStatus.installed) {
+      throw new Error("Пакет диктовки ещё не загружен.");
+    }
   }
-  return packageStatus.language;
 }
 
 voiceLanguageSetting?.addEventListener("change", async () => {
@@ -10635,12 +10637,12 @@ composerVoice?.addEventListener("click", async () => {
   voiceRecording = target;
   const { signal } = target.controller;
   try {
-    const language = await prepareVoiceLanguage(signal);
-    if (!language) return;
+    const recording = await prepareVoiceLanguage(crypto.randomUUID(), signal);
+    if (!recording) return;
     let result;
     if (window.__agentHubVscode) {
       voiceRecordingLabel("Диктовка в окне браузера");
-      result = await window.AgentHubVoiceControl.openInBrowser(language);
+      result = await window.AgentHubVoiceControl.openInBrowser(recording);
     } else {
       voiceRecordingLabel("Подключаю микрофон…");
       target.capture = await window.AgentHubVoiceCapture.open(signal);
@@ -10649,7 +10651,7 @@ composerVoice?.addEventListener("click", async () => {
       target.capture = null;
       voiceRecordingLabel("Распознаю…");
       result = await window.AgentHubVoiceCapture.upload(
-        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal, language,
+        audio, (action, params) => window.AgentHubVoiceControl.request(action, params, signal), signal, recording,
       );
     }
     signal.throwIfAborted();

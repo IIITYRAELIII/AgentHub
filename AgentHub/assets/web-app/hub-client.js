@@ -2878,7 +2878,8 @@ async function control(action, params = {}, { signal } = {}) {
 }
 
 async function controlTransport(action, params = {}, signal) {
-  const directTransport = window.__agentHubDirectTransport;
+  // VS Code uploads audio over Desktop IPC. Admission shares that authenticated origin.
+  const directTransport = action === "voice-dictation-start" ? null : window.__agentHubDirectTransport;
   let directAvailable = false;
   if (vscode && directTransport) {
     if (typeof directTransport.ready === "function") {
@@ -2903,7 +2904,7 @@ async function controlTransport(action, params = {}, signal) {
 
 window.AgentHubVoiceControl = Object.freeze({
   request: (action, params, signal) => control(action, params, { signal }),
-  openInBrowser: (language) => bridgeCall("voice-dictation-window", { language }),
+  openInBrowser: ({ id, language, ticket }) => bridgeCall("voice-dictation-window", { recordingId: id, language, ticket }),
   async saveLanguage(value, signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value }, { signal });
     applySnapshot(snapshot);

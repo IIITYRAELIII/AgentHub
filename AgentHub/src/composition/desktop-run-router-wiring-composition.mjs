@@ -305,6 +305,7 @@ export function createDesktopRunRouterWiring({
       compactContext,
       openAttachment: desktop.openAttachment,
       uploadAttachment: desktop.uploadAttachment,
+      voiceDictationStart: voiceDictation.start,
       voiceDictationChunk: voiceDictation.chunk,
       voiceDictationFinish: voiceDictation.finish,
       voiceDictationPackage: voiceDictation.languagePackage,

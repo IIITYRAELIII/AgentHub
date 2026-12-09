@@ -53,7 +53,7 @@ const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const CONTROL_ACTIONS = new Set([
-  "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package",
+  "voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package",
   "connect-github-account",
   "poll-github-account-login",
   "cancel-github-account-login",
@@ -750,7 +750,7 @@ export class MiniAppPublisher {
           if (liveSnapshotSignal) {
             return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
           }
-          if (!["voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package"].includes(command.action)) {
+          if (!["voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package"].includes(command.action)) {
             await this.#afterControlEffect?.(value, command);
             this.#scheduleSnapshotChange();
           }

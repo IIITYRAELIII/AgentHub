@@ -349,7 +349,9 @@ class WorkLogViewProvider {
         const signal = AbortSignal.any([this.panelRender.signal, AbortSignal.timeout(175_000)]);
         const result = await openVoiceCapture({
           bridge, runtimeRoot: await bridge.runtimeReleaseRoot(),
+          recordingId: message.params?.recordingId,
           language: message.params?.language,
+          ticket: message.params?.ticket,
           openExternal: href => vscode.env.openExternal(vscode.Uri.parse(href)),
           signal,
         });

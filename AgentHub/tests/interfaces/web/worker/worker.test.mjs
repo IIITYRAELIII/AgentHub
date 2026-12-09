@@ -741,18 +741,28 @@ function syncChunkRequest({
   });
 }
 
-test("Worker delivers a dictation chunk and keeps its receipt without the audio", async () => {
+test("Worker delivers dictation admission and keeps chunk receipts without the audio", async () => {
   const { JournalStore } = await loadWorker();
   const storage = new MemoryStorage();
   const store = new JournalStore({ storage }, {});
   const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
   const command = {
     id, action: "voice-dictation-chunk", userId: "42",
-    params: { id: "287a2612-3913-40e8-9d28-7ac0b2f3fdeb", index: 0, audio: "YXVkaW8=" },
+    params: { id: "287a2612-3913-40e8-9d28-7ac0b2f3fdeb", index: 0, audio: "YXVkaW8=", language: "en-US", ticket: "ticket" },
   };
   const post = (route, value) => store.fetch(new Request("https://journal.internal/control/" + route, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
   }));
+  const start = {
+    id: "287a2612-3913-40e8-9d28-7ac0b2f3fdec", action: "voice-dictation-start", userId: "42",
+    params: { id: command.params.id },
+  };
+  const admission = { admitted: true, language: command.params.language, ticket: command.params.ticket };
+  assert.equal((await post("enqueue", start)).status, 202);
+  const startPull = await (await post("pull", { limit: 1 })).json();
+  assert.deepEqual(startPull.commands[0].params, start.params);
+  assert.equal((await post("result", { id: start.id, userId: "42", ok: true, result: admission })).status, 200);
+  assert.deepEqual((await (await post("enqueue", start)).json()).result, admission);
   assert.equal((await post("enqueue", command)).status, 202);
   const pulled = await (await post("pull", { limit: 1 })).json();
   assert.deepEqual(pulled.commands[0].params, command.params);

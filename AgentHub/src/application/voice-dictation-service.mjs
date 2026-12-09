@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { DEFAULT_VOICE_INPUT_LANGUAGE } from "../domain/voice-input-language.mjs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { DEFAULT_VOICE_INPUT_LANGUAGE, VOICE_INPUT_LANGUAGES } from "../domain/voice-input-language.mjs";
 
 const chunkLimit = 24 * 1024;
 const recordingLimit = 512 * 1024;
@@ -19,7 +19,12 @@ export function createVoiceDictationService({
   recognize, getLanguage = () => null, packageAvailable, preparePackage,
 }) {
   const recordings = new Map();
+  const admissionSecret = randomBytes(32);
   let profile = Promise.resolve();
+
+  function admissionTicket(key, language) {
+    return createHmac("sha256", admissionSecret).update(JSON.stringify([key, language])).digest("base64url");
+  }
 
   function runOnProfile(effect) {
     const signal = AbortSignal.timeout(retentionMs);
@@ -31,14 +36,17 @@ export function createVoiceDictationService({
     return result;
   }
 
-  async function languagePackage({ download } = {}) {
-    const configuredLanguage = getLanguage();
+  async function packageStatus(configuredLanguage) {
     const language = configuredLanguage ?? DEFAULT_VOICE_INPUT_LANGUAGE;
-    if (download != null) {
-      if (download !== configuredLanguage) throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
-      await runOnProfile(signal => preparePackage(language, signal));
-    }
     return { language, configured: configuredLanguage != null, installed: await packageAvailable(language) };
+  }
+
+  async function languagePackage({ download } = {}) {
+    if (download != null) {
+      if (download !== getLanguage()) throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
+      await runOnProfile(signal => preparePackage(download, signal));
+    }
+    return packageStatus(getLanguage());
   }
 
   function retain(key, record) {
@@ -46,22 +54,45 @@ export function createVoiceDictationService({
     record.expiry = setTimeout(() => recordings.delete(key), retentionMs).unref();
   }
 
-  function chunk({ id, index, audio }, context) {
+  function registerRecording(key, language) {
+    if (recordings.size >= maxRecordings) throw new Error("Распознавание занято. Повтори попытку позже.");
+    const record = { language, chunks: new Map(), hashes: new Map(), size: 0 };
+    recordings.set(key, record);
+    retain(key, record);
+    return record;
+  }
+
+  async function start({ id }, context) {
+    const key = keyFor(id, context);
+    for (;;) {
+      const configured = getLanguage();
+      const status = await packageStatus(configured);
+      if (getLanguage() !== configured) continue;
+      if (!status.configured || !status.installed) return { admitted: false, ...status };
+      // The ticket pins the locale without taking up an audio slot while the microphone is open.
+      const { language } = status;
+      return { admitted: true, language, ticket: admissionTicket(key, language) };
+    }
+  }
+
+  function chunk({ id, index, audio, language, ticket }, context) {
     const key = keyFor(id, context);
     if (!Number.isInteger(index) || index < 0 || index >= maxChunks || typeof audio !== "string"
       || !audio.length || audio.length > chunkLimit * 4 / 3 || audio.length % 4
       || !/^[a-z0-9+/]+={0,2}$/iu.test(audio)) {
       throw new Error("Повреждён фрагмент записи диктовки.");
     }
+    if (ticket != null || language != null) {
+      if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(ticket) || !VOICE_INPUT_LANGUAGES.includes(language)
+        || !timingSafeEqual(Buffer.from(ticket), Buffer.from(admissionTicket(key, language)))) {
+        throw new Error("Сеанс диктовки недоступен. Нажми микрофон ещё раз.");
+      }
+    }
+    // Chunks from earlier clients omit the admission ticket and language.
+    const record = recordings.get(key) ?? registerRecording(key, language);
+    if (ticket != null && record.language !== language) throw new Error("Язык этой диктовки уже выбран.");
     const bytes = Buffer.from(audio, "base64");
     const hash = createHash("sha256").update(bytes).digest("hex");
-    let record = recordings.get(key);
-    if (!record) {
-      if (recordings.size >= maxRecordings) throw new Error("Распознавание занято. Повтори попытку позже.");
-      record = { chunks: new Map(), hashes: new Map(), size: 0 };
-      recordings.set(key, record);
-      retain(key, record);
-    }
     if (record.hashes.has(index)) {
       if (record.hashes.get(index) !== hash) throw new Error("Фрагмент диктовки был заменён.");
       return { accepted: true };
@@ -80,19 +111,18 @@ export function createVoiceDictationService({
     const key = keyFor(id, context);
     const record = recordings.get(key);
     if (!record) throw new Error("Запись диктовки не получена.");
-    if (!Number.isInteger(count) || count !== record.hashes.size
+    if (!Number.isInteger(count) || count < 1 || count !== record.hashes.size
       || Array.from({ length: count }, (_value, index) => index).some(index => !record.hashes.has(index))) {
       throw new Error("Получена неполная запись диктовки.");
     }
-    if (record.result) {
-      if (language && language !== record.language) throw new Error("Язык этой диктовки уже выбран.");
-      return record.result;
+    const recordingLanguage = record.language ?? getLanguage() ?? DEFAULT_VOICE_INPUT_LANGUAGE;
+    if (language && language !== recordingLanguage) {
+      throw new Error(record.language
+        ? "Язык этой диктовки уже выбран."
+        : "Язык диктовки изменился. Нажми микрофон ещё раз.");
     }
-    const configuredLanguage = getLanguage() ?? DEFAULT_VOICE_INPUT_LANGUAGE;
-    if (language && language !== configuredLanguage) {
-      throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
-    }
-    record.language = configuredLanguage;
+    if (record.result) return record.result;
+    record.language = recordingLanguage;
     const bytes = Buffer.concat(Array.from({ length: count }, (_value, index) => record.chunks.get(index)));
     record.chunks.clear();
     clearTimeout(record.expiry);
@@ -105,5 +135,5 @@ export function createVoiceDictationService({
     return record.result;
   }
 
-  return { chunk, finish, languagePackage };
+  return { start, chunk, finish, languagePackage };
 }

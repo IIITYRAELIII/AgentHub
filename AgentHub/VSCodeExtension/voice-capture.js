@@ -9,20 +9,22 @@ const path = require("node:path");
 const CHUNK_BYTES = 24 * 1024;
 const MAX_BYTES = 512 * 1024;
 
-async function transcribe(bridge, audio, signal, language) {
-  const id = randomUUID();
+async function transcribe(bridge, audio, signal, { recordingId, language, ticket }) {
+  const id = recordingId ?? randomUUID();
   const count = Math.ceil(audio.length / CHUNK_BYTES);
   for (let index = 0; index < count; index += 1) {
     signal.throwIfAborted();
     const data = audio.subarray(index * CHUNK_BYTES, (index + 1) * CHUNK_BYTES);
-    const receipt = await bridge.control("voice-dictation-chunk", { id, index, audio: data.toString("base64") });
+    const receipt = await bridge.control("voice-dictation-chunk", {
+      id, index, audio: data.toString("base64"), language: ticket ? language : undefined, ticket,
+    });
     if (!receipt?.accepted) throw new Error("Hub не подтвердил получение записи.");
   }
   signal.throwIfAborted();
   return bridge.control("voice-dictation-finish", { id, count, language });
 }
 
-async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, language }) {
+async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, recordingId, language, ticket }) {
   const assets = path.join(runtimeRoot, "assets", "web-app");
   const [html, script] = await Promise.all([
     readFile(path.join(assets, "voice-capture.html")),
@@ -66,7 +68,7 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, lan
         fragments.push(chunk);
       }
       if (!size) throw new Error("Микрофон не записал звук.");
-      const result = await transcribe(bridge, Buffer.concat(fragments), captureSignal, language);
+      const result = await transcribe(bridge, Buffer.concat(fragments), captureSignal, { recordingId, language, ticket });
       response.writeHead(200, { "Content-Type": "application/json" }).end("{}", () => resolve(result));
     } catch (error) {
       inFlight = false;

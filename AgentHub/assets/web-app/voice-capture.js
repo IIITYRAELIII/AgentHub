@@ -47,14 +47,13 @@
     }
   }
 
-  async function upload(blob, control, signal, language) {
-    const id = crypto.randomUUID();
+  async function upload(blob, control, signal, { id, language, ticket }) {
     const audio = new Uint8Array(await blob.arrayBuffer());
     const count = Math.ceil(audio.length / chunkBytes);
     for (let index = 0; index < count; index += 1) {
       signal?.throwIfAborted();
       const base64 = btoa(String.fromCharCode(...audio.subarray(index * chunkBytes, (index + 1) * chunkBytes)));
-      const result = await control("voice-dictation-chunk", { id, index, audio: base64 });
+      const result = await control("voice-dictation-chunk", { id, index, audio: base64, language, ticket });
       if (result?.accepted !== true) throw new Error("Hub не подтвердил получение записи.");
     }
     signal?.throwIfAborted();

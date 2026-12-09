@@ -53,3 +53,37 @@ test("a missing language package is installed explicitly and finish keeps its ad
   assert.equal(service.finish(finish, actor), result);
   assert.deepEqual(await result, { text: "ru-RU" });
 });
+
+test("admission checks the latest setting and pins it for the original actor before audio arrives", async () => {
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const actor = { source: "trusted-device", userId: "owner", deviceId: "device-a" };
+  const other = { ...actor, deviceId: "device-b" };
+  const availability = Promise.withResolvers();
+  const recognized = [];
+  let language = "ru-RU";
+  let englishInstalled = false;
+  const service = createVoiceDictationService({
+    getLanguage: () => language,
+    packageAvailable: locale => locale === "ru-RU" ? availability.promise : englishInstalled,
+    recognize(_bytes, _signal, locale) { recognized.push(locale); return locale; },
+  });
+  const first = service.start({ id }, actor);
+  language = "en-US";
+  availability.resolve(true);
+  assert.deepEqual(await first, { admitted: false, language: "en-US", configured: true, installed: false });
+
+  englishInstalled = true;
+  const admission = await service.start({ id }, actor);
+  assert.equal(admission.admitted, true);
+  language = "ru-RU";
+  const part = { id, index: 0, audio: Buffer.from("audio").toString("base64"), language: "en-US", ticket: admission.ticket };
+  assert.throws(() => service.chunk(part, other), /недоступен/u);
+  assert.throws(() => service.chunk({ ...part, language: "ru-RU" }, actor), /недоступен/u);
+  assert.throws(() => service.chunk({ ...part, ticket: null }, actor), /недоступен/u);
+  assert.deepEqual(service.chunk(part, actor), { accepted: true });
+  const finish = { id, count: 1, language: "en-US" };
+  const result = service.finish(finish, actor);
+  assert.equal(service.finish(finish, actor), result);
+  assert.deepEqual(await result, { text: "en-US" });
+  assert.deepEqual(recognized, ["en-US"]);
+});
