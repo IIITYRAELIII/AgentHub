@@ -24,8 +24,10 @@ async function openRecognition({ language }) {
   let wake;
   let ending = false;
   let ended = false;
+  let audioReady = false;
   let finalText = "";
   let lastPreview = "";
+  let startDeadline;
   let stopDeadline;
   let offset = 0;
   let buffered = 0;
@@ -34,6 +36,7 @@ async function openRecognition({ language }) {
   function settle(outcome, result) {
     if (ended) return;
     ended = true;
+    clearTimeout(startDeadline);
     clearTimeout(stopDeadline);
     track.stop();
     diagnostics.result = result;
@@ -42,7 +45,12 @@ async function openRecognition({ language }) {
     wake?.();
   }
 
-  rec.onaudiostart = () => { diagnostics.audioStartedMs = performance.now() - started; };
+  rec.onaudiostart = () => {
+    audioReady = true;
+    clearTimeout(startDeadline);
+    diagnostics.audioStartedMs = performance.now() - started;
+    void window.reportDictationAudioStart(diagnostics.audioStartedMs).catch(() => {});
+  };
   rec.onspeechstart = () => { diagnostics.firstSpeechMs ??= performance.now() - started; };
   rec.onresult = event => {
     const parts = Array.from(event.results, result => ({ text: result[0].transcript.trim(), final: result.isFinal }));
@@ -64,6 +72,10 @@ async function openRecognition({ language }) {
     }
     settle({ text: finalText }, finalText ? "recognized" : "no-final");
   };
+  startDeadline = setTimeout(() => {
+    settle({ error: "Chromium не открыл аудиодорожку диктовки вовремя." }, "audio-start-timeout");
+    rec.abort();
+  }, 8_000);
   rec.start(track);
 
   window.liveDictation = {
@@ -86,10 +98,10 @@ async function openRecognition({ language }) {
   };
   void (async () => {
     let index = 0;
-    // Let SODA open the track before feeding speech and flush the last word at Stop.
+    // Keep the track clock alive until SODA has actually started receiving audio.
     let tailFrames = 35;
     while (!ended) {
-      const opening = index < 35;
+      const opening = !audioReady;
       if (!opening && buffered < frame.length && !ending) {
         await new Promise(resolve => { wake = resolve; });
         wake = null;
@@ -141,6 +153,8 @@ export async function recognizeLiveOnPage(page, { language, signal, frames, onPr
   try {
     signal.throwIfAborted();
     await page.exposeFunction("reportDictationPreview", onPreview);
+    await page.exposeFunction("reportDictationAudioStart", duration =>
+      trace?.("voice-dictation-live-audio-started", duration, "succeeded"));
     await page.evaluate(openRecognition, { language });
     signal.throwIfAborted();
     trace?.("voice-dictation-live-engine-ready", performance.now() - started, "succeeded");
