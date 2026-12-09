@@ -84,7 +84,8 @@
     let stopRequested = false;
     let revision = 0;
     let count = 0;
-    let pending = Promise.resolve();
+    const uploads = [Promise.resolve(), Promise.resolve()];
+    let uploadError;
     const stop = () => {
       if (stopRequested) return;
       stopRequested = true;
@@ -101,7 +102,9 @@
       if (count === maxLiveChunks) return;
       const index = count++;
       if (count === maxLiveChunks) stop();
-      pending = pending.then(async () => {
+      const lane = index % uploads.length;
+      uploads[lane] = uploads[lane].then(async () => {
+        if (uploadError) throw uploadError;
         signal?.throwIfAborted();
         const audio = btoa(String.fromCharCode(...new Uint8Array(data)));
         const receipt = await send("voice-dictation-chunk", { index, audio, streaming: true, after: revision });
@@ -111,7 +114,10 @@
           onPreview(receipt.preview);
         }
       });
-      void pending.catch(captured.reject);
+      void uploads[lane].catch(error => {
+        uploadError ??= error;
+        captured.reject(error);
+      });
     };
     node.onprocessorerror = () => captured.reject(new Error("Прервалась запись микрофона."));
     const recording = captured.promise.finally(() => {
@@ -121,8 +127,8 @@
       stream.getTracks().forEach(track => track.stop());
       void context.close().catch(() => {});
     });
-    const finish = async () => {
-      await pending;
+    const finish = async (measure = operation => operation()) => {
+      await measure(() => Promise.all(uploads));
       signal?.throwIfAborted();
       if (!count) throw new Error("Микрофон не записал звук.");
       return send("voice-dictation-finish", { count });
@@ -159,13 +165,22 @@
   }, { once: true });
   let capture;
   let submittedAudio;
+  let finishLive;
   async function sendLive(action, params) {
-    const response = await fetch(action === "voice-dictation-chunk" ? "./live-chunk" : "./live-finish", {
-      method: "POST", body: JSON.stringify(params), headers: { "Content-Type": "application/json" },
-      signal: lifetime.signal,
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
+    const finish = action === "voice-dictation-finish";
+    let response;
+    let result;
+    try {
+      response = await fetch(finish ? "./live-finish" : "./live-chunk", {
+        method: "POST", body: JSON.stringify(params), headers: { "Content-Type": "application/json" },
+        signal: lifetime.signal,
+      });
+      result = await response.json();
+    } catch (error) {
+      const uncertain = !response || response.ok || response.status >= 500;
+      throw Object.assign(new Error(error.message), { retryLiveFinish: finish && uncertain && !lifetime.signal.aborted });
+    }
+    if (!response.ok) throw Object.assign(new Error(result.error), { retryLiveFinish: finish && result.retry === "finish" });
     return result;
   }
 
@@ -176,7 +191,7 @@
     }
     button.disabled = true;
     try {
-      if (!submittedAudio) {
+      if (!submittedAudio && !finishLive) {
         capture = streaming ? await openLive(lifetime.signal, sendLive, text => {
           preview.hidden = false;
           preview.textContent = text;
@@ -185,19 +200,18 @@
         button.disabled = false;
         status.textContent = "Идёт запись";
         submittedAudio = await capture.recording;
-        const stopped = capture;
+        finishLive = capture.finish;
         capture = null;
         button.disabled = true;
-        if (stopped.finish) {
-          status.textContent = "Распознаю…";
-          await stopped.finish();
-          settled = true;
-          preview.hidden = true;
-          status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
-          return;
-        }
       }
       status.textContent = "Распознаю…";
+      if (finishLive) {
+        await finishLive();
+        settled = true;
+        preview.hidden = true;
+        status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
+        return;
+      }
       const response = await fetch("./audio", {
         method: "POST", body: submittedAudio, headers: { "Content-Type": submittedAudio.type || "application/octet-stream" },
         signal: lifetime.signal,
@@ -219,6 +233,12 @@
       status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
     } catch (error) {
       if (streaming) {
+        if (finishLive && error.retryLiveFinish) {
+          status.textContent = error.message;
+          button.textContent = "Повторить отправку";
+          button.disabled = false;
+          return;
+        }
         if (!settled) navigator.sendBeacon("./cancel");
         settled = true;
         button.hidden = true;

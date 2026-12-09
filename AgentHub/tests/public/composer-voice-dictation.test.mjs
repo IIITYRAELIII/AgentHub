@@ -359,20 +359,32 @@ test("two clients switch the language before admission and during an admitted re
   }
 });
 
-test("VS Code releases a rejected dictation and retries only the original bytes after a lost reply", { timeout: 30_000 }, async () => {
+for (const streaming of [false, true]) test(
+  `VS Code releases a rejected ${streaming ? "live" : "legacy"} dictation and retries the original after a lost reply`,
+  { timeout: 30_000 }, async () => {
   const browser = await launchBrowser();
   const abort = new AbortController();
   const actor = { source: "desktop-control" };
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const recognised = [];
   const uploaded = [];
+  const finishes = [];
+  const recognize = value => {
+    recognised.push(value);
+    if (!value) throw new Error("В записи почти нет звука.");
+    return "Текст второй записи";
+  };
   const service = createVoiceDictationService({
     getLanguage: () => "ru-RU",
     packageAvailable: () => true,
-    recognize(bytes) {
-      recognised.push(bytes[0]);
-      if (!bytes[0]) throw new Error("В записи почти нет звука.");
-      return "Текст второй записи";
+    recognize: bytes => recognize(bytes[0]),
+    async recognizeLive({ frames, signal, onPreview }) {
+      let heard = false;
+      for await (const frame of frames(signal)) {
+        heard ||= frame.some(byte => byte !== 0);
+        onPreview("Промежуточный текст");
+      }
+      return recognize(heard ? 8 : 0);
     },
   });
   let loseResult = true;
@@ -385,11 +397,12 @@ test("VS Code releases a rejected dictation and retries only the original bytes 
           return service.chunk(params, actor);
         }
         assert.equal(action, "voice-dictation-finish");
+        if (!params.cancel) finishes.push([params.id, params.count]);
         result = await service.finish(params, actor);
       } catch (error) {
         throw Object.assign(new Error(error.message), { desktopControlRejected: true });
       }
-      if (loseResult) {
+      if (!params.cancel && loseResult) {
         loseResult = false;
         throw new Error("Тестовая потеря ответа Hub");
       }
@@ -398,19 +411,30 @@ test("VS Code releases a rejected dictation and retries only the original bytes 
   };
   const openWindow = async (value) => {
     const id = randomUUID();
-    const admission = await service.start({ id }, actor);
+    const admission = await service.start({ id, streaming }, actor);
     const opened = Promise.withResolvers();
     const capture = openVoiceCapture({
       bridge, runtimeRoot: root, signal: abort.signal,
-      recordingId: id, language: admission.language, ticket: admission.ticket,
+      recordingId: id, language: admission.language, ticket: admission.ticket, streaming,
       openExternal(url) { opened.resolve(url); return true; },
     });
     void capture.catch(() => {});
     const page = await browser.newPage();
-    await page.addInitScript(sample => {
+    await page.addInitScript(({ sample, streaming }) => {
       Object.defineProperty(navigator, "mediaDevices", {
         value: { getUserMedia: async () => {
           window.microphoneOpenCount = (window.microphoneOpenCount ?? 0) + 1;
+          if (streaming) {
+            const audio = new AudioContext({ sampleRate: 16_000 });
+            const destination = audio.createMediaStreamDestination();
+            const source = audio.createConstantSource();
+            source.offset.value = sample / 32;
+            source.connect(destination);
+            source.start();
+            await audio.resume();
+            window.testVoiceAudio = audio;
+            return destination.stream;
+          }
           return { getTracks: () => [{ stop() {} }] };
         } },
       });
@@ -424,9 +448,10 @@ test("VS Code releases a rejected dictation and retries only the original bytes 
           this.dispatchEvent(new Event("stop"));
         }
       };
-    }, value);
+    }, { sample: value, streaming });
     await page.goto(await opened.promise);
     await page.getByRole("button", { name: "Записать" }).click();
+    if (streaming) await page.locator("[data-voice-preview]").waitFor();
     await page.getByRole("button", { name: "Распознать" }).click();
     return { id, page, capture };
   };
@@ -436,11 +461,19 @@ test("VS Code releases a rejected dictation and retries only the original bytes 
     await first.page.getByRole("status").filter({ hasText: "Новую запись можно начать в VS Code" }).waitFor();
     assert.equal(await first.page.locator("button").isVisible(), false);
     const second = await openWindow(8);
-    await second.page.getByRole("button", { name: "Повторить отправку" }).click();
+    const retry = second.page.getByRole("button", { name: "Повторить отправку" });
+    await retry.waitFor();
+    const firstUploadCount = uploaded.length;
+    await retry.click();
     assert.deepEqual(await second.capture, { text: "Текст второй записи" });
     assert.equal(await second.page.evaluate(() => window.microphoneOpenCount), 1);
     assert.notEqual(first.id, second.id);
-    assert.deepEqual(uploaded, [[first.id, "AA=="], [second.id, "CA=="], [second.id, "CA=="]]);
+    if (streaming) {
+      assert.equal(uploaded.length, firstUploadCount);
+      assert.deepEqual(finishes.at(-1), finishes.at(-2));
+    } else {
+      assert.deepEqual(uploaded, [[first.id, "AA=="], [second.id, "CA=="], [second.id, "CA=="]]);
+    }
     assert.deepEqual(recognised, [0, 8]);
   } finally {
     abort.abort();

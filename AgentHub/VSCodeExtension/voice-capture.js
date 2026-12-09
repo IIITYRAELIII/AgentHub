@@ -54,6 +54,7 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
   let inFlight = false;
   let submittedAudio;
   let liveStarted = false;
+  let liveFinishCount;
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Referrer-Policy", "no-referrer");
@@ -81,12 +82,24 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
     const liveChunk = streaming && request.url === base + "live-chunk";
     const liveFinish = streaming && request.url === base + "live-finish";
     if (liveChunk || liveFinish) {
+      if (liveFinish && inFlight) return reply(409, { error: "Hub ещё обрабатывает запись.", retry: "finish" });
+      if (liveFinish) inFlight = true;
+      let finishDispatched = false;
       try {
         captureSignal.throwIfAborted();
         const { index, audio, after, count } = JSON.parse(await readCaptureBody(request, MAX_LIVE_JSON_BYTES));
+        captureSignal.throwIfAborted();
+        if (liveFinish) {
+          if (!Number.isSafeInteger(count) || count < 1) throw new Error("Получена неполная запись диктовки.");
+          if (liveFinishCount !== undefined && liveFinishCount !== count) {
+            return reply(409, { error: "Можно повторить отправку только исходной записи.", retry: "finish" });
+          }
+          liveFinishCount = count;
+        }
         const id = recording.recordingId;
         liveStarted = true;
         const params = liveChunk ? { index, audio, after, ticket, streaming: true } : { count };
+        finishDispatched = liveFinish;
         const result = await bridge.control(liveChunk ? "voice-dictation-chunk" : "voice-dictation-finish", {
           ...params, id, language, clientTraceId: id,
         });
@@ -98,8 +111,14 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
           reply(200, result);
         }
       } catch (error) {
+        if (finishDispatched && !error?.desktopControlRejected && !captureSignal.aborted) {
+          if (!response.destroyed) reply(503, { error: error.message, retry: "finish" });
+          return;
+        }
         if (!response.destroyed) reply(400, { error: error.message, terminal: true });
         reject(error);
+      } finally {
+        if (liveFinish) inFlight = false;
       }
       return;
     }
@@ -145,7 +164,7 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
     server.close();
     if (liveStarted) {
       const id = recording.recordingId;
-      void bridge.control("voice-dictation-finish", { id, cancel: true, clientTraceId: id }).catch(() => {});
+      void bridge.control("voice-dictation-finish", { id, language, ticket, cancel: true, clientTraceId: id }).catch(() => {});
     }
   }
 }

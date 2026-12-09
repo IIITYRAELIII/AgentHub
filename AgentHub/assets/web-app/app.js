@@ -10692,7 +10692,9 @@ composerVoice?.addEventListener("click", async () => {
           ...(action === "voice-dictation-chunk" ? { ticket: recording.ticket } : {}),
           ...params,
         });
-        target.cancel = () => window.AgentHubVoiceControl.request("voice-dictation-finish", { id, cancel: true });
+        target.cancel = () => window.AgentHubVoiceControl.request("voice-dictation-finish", {
+          id, language: recording.language, ticket: recording.ticket, cancel: true,
+        });
         target.capture = await measure("microphone", () => capture.openLive(signal, send, preview => {
           target.preview = preview;
           renderVoicePreview();
@@ -10706,7 +10708,7 @@ composerVoice?.addEventListener("click", async () => {
       target.capture = null;
       voiceRecordingLabel("Распознаю…");
       result = currentCapture.finish
-        ? await currentCapture.finish()
+        ? await currentCapture.finish(operation => measure("frame-drain", operation))
         : await capture.upload(audio, request, signal, recording);
       target.cancel = null;
     }

@@ -205,3 +205,21 @@ test("cancelling live capture releases the profile and never feeds a replayed fr
   assert.deepEqual(await service.finish({ id: other, count: 1 }, actor), { text: "другая запись" });
   assert.ok(traceSpans.some(span => span.commandId === id && span.stage === "voice-dictation-live-settle" && span.outcome === "failed"));
 });
+
+test("an authenticated cancellation fences the first frame and a stale admission", async () => {
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const actor = { source: "trusted-device", deviceId: "a" };
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    recognizeLive: () => assert.fail("Cancelled audio reached the recognizer"),
+  });
+  const { language, ticket } = await service.start({ id, streaming: true }, actor);
+  const cancel = { id, language, ticket, cancel: true };
+  assert.throws(() => service.finish(cancel, { ...actor, deviceId: "b" }), /недоступен/u);
+  assert.deepEqual(service.finish(cancel, actor), { cancelled: true });
+  assert.deepEqual(service.finish(cancel, actor), { cancelled: true });
+  assert.throws(() => service.chunk({ id, language, ticket, streaming: true, index: 0, audio: "AQA=" }, actor), /отменена/u);
+  assert.throws(() => service.finish({ id, count: 1, language }, actor), /отменена/u);
+  await assert.rejects(service.start({ id, streaming: true }, actor), /отменена/u);
+});
