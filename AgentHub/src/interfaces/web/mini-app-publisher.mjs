@@ -52,8 +52,9 @@ const JOURNAL_RETRY_ARCHIVE_TTL_MS = 5 * 60_000;
 const MAX_ATTACHMENTS_PER_COMMAND = MAX_MESSAGE_ATTACHMENTS;
 const REMOTE_ATTACHMENT_PREFIX = "remote-attachment:";
 const CONTROL_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const VOICE_RECORDING_ACTIONS = new Set(["voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish"]);
 const CONTROL_ACTIONS = new Set([
-  "voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package",
+  ...VOICE_RECORDING_ACTIONS, "voice-dictation-package",
   "connect-github-account",
   "poll-github-account-login",
   "cancel-github-account-login",
@@ -606,6 +607,15 @@ export class MiniAppPublisher {
     if (!id || !userId || !CONTROL_ACTIONS.has(action) || !CONTROL_SOURCES.has(source) || params === null || typeof params !== "object" || Array.isArray(params)) {
       throw new Error("Mini App Worker returned an invalid control command");
     }
+    let deviceId;
+    if (VOICE_RECORDING_ACTIONS.has(action)) {
+      // Older pull responses omitted the source even for trusted device commands.
+      if (source === "trusted-device" && CONTROL_ID_PATTERN.test(String(command.deviceId ?? ""))) {
+        deviceId = String(command.deviceId);
+      } else if (command.source !== "telegram-mini-app" || command.deviceId != null) {
+        throw new Error("Worker не передал подтверждённый источник диктовки.");
+      }
+    }
     const attachments = params.attachments ?? [];
     if (
       (Object.hasOwn(params, "attachments") && !Array.isArray(attachments))
@@ -619,7 +629,7 @@ export class MiniAppPublisher {
     ) {
       throw new Error("Mini App Worker returned invalid remote attachments");
     }
-    return { id, userId, action, source, params };
+    return { id, userId, action, source, params, deviceId };
   }
 
   async #downloadRemoteAttachment(reference, command, secret) {
@@ -733,6 +743,7 @@ export class MiniAppPublisher {
         source: command.source,
         transport: "worker",
         userId: command.userId,
+        ...(command.deviceId ? { deviceId: command.deviceId } : {}),
         commandId: command.id,
       };
       let result = await this.#controlReceipts.execute({
@@ -741,6 +752,7 @@ export class MiniAppPublisher {
           action: command.action,
           params: command.params,
           userId: command.userId,
+          ...(command.deviceId ? { deviceId: command.deviceId } : {}),
         }),
         action: command.action,
         effect: async () => {
@@ -750,7 +762,7 @@ export class MiniAppPublisher {
           if (liveSnapshotSignal) {
             return this.#deliverLiveSnapshot(value, command, secret, liveSnapshotSignal);
           }
-          if (!["voice-dictation-start", "voice-dictation-chunk", "voice-dictation-finish", "voice-dictation-package"].includes(command.action)) {
+          if (!VOICE_RECORDING_ACTIONS.has(command.action) && command.action !== "voice-dictation-package") {
             await this.#afterControlEffect?.(value, command);
             this.#scheduleSnapshotChange();
           }
