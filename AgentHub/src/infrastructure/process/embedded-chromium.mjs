@@ -46,8 +46,10 @@ export async function waitForEmbeddedChromiumExit(context) {
   throw new Error("Chromium is still releasing its profile");
 }
 
-export async function brandChromiumApp(context) {
-  await execute(process.env.AGENT_HUB_LAUNCHER, ["--brand-chromium-app", String(browserProcesses.get(context))],
+export async function brandChromiumApp(context, { panel = false } = {}) {
+  await execute(process.env.AGENT_HUB_LAUNCHER, [
+    panel ? "--brand-chromium-panel" : "--brand-chromium-app", String(browserProcesses.get(context)),
+  ],
     { windowsHide: true, timeout: 5000 });
 }
 

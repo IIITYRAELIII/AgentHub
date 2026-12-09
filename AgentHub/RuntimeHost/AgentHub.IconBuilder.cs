@@ -8,80 +8,25 @@ internal static class AgentHubIconBuilder
 {
     private static readonly int[] IconSizes = { 16, 20, 24, 32, 48, 64, 128, 256 };
 
-    private static GraphicsPath CreateCompactBlade(float scale)
+    private static Rectangle VisibleBounds(Bitmap source)
     {
-        GraphicsPath path = new GraphicsPath();
-        path.StartFigure();
-        path.AddBezier(
-            new PointF(7.7f * scale, 8.0f * scale),
-            new PointF(6.2f * scale, 6.2f * scale),
-            new PointF(6.8f * scale, 3.4f * scale),
-            new PointF(10.8f * scale, 1.1f * scale)
-        );
-        path.AddBezier(
-            new PointF(10.8f * scale, 1.1f * scale),
-            new PointF(8.4f * scale, 4.8f * scale),
-            new PointF(10.0f * scale, 6.4f * scale),
-            new PointF(8.6f * scale, 8.2f * scale)
-        );
-        path.AddBezier(
-            new PointF(8.6f * scale, 8.2f * scale),
-            new PointF(8.3f * scale, 8.4f * scale),
-            new PointF(8.0f * scale, 8.3f * scale),
-            new PointF(7.7f * scale, 8.0f * scale)
-        );
-        path.CloseFigure();
-        return path;
-    }
-
-    private static void DrawCompactBlade(
-        Graphics graphics,
-        GraphicsPath template,
-        PointF center,
-        float angle,
-        Brush fill,
-        Pen outline
-    )
-    {
-        using (GraphicsPath blade = (GraphicsPath)template.Clone())
-        using (Matrix rotation = new Matrix())
+        int left = source.Width, top = source.Height, right = 0, bottom = 0;
+        for (int y = 0; y < source.Height; y++)
         {
-            rotation.RotateAt(angle, center);
-            blade.Transform(rotation);
-            graphics.FillPath(fill, blade);
-            graphics.DrawPath(outline, blade);
+            for (int x = 0; x < source.Width; x++)
+            {
+                if (source.GetPixel(x, y).A == 0) continue;
+                left = Math.Min(left, x);
+                top = Math.Min(top, y);
+                right = Math.Max(right, x + 1);
+                bottom = Math.Max(bottom, y + 1);
+            }
         }
+        if (right <= left || bottom <= top) throw new InvalidDataException("Agent Hub icon is transparent");
+        return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
-    private static byte[] RenderCompactPng(int size)
-    {
-        using (Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb))
-        using (Graphics graphics = Graphics.FromImage(bitmap))
-        using (MemoryStream stream = new MemoryStream())
-        using (GraphicsPath blade = CreateCompactBlade(size / 16.0f))
-        using (Pen outline = new Pen(Color.FromArgb(210, 225, 247, 255), Math.Max(0.55f, size / 32.0f)))
-        using (Brush violet = new SolidBrush(Color.FromArgb(255, 204, 104, 255)))
-        using (Brush cyan = new SolidBrush(Color.FromArgb(255, 30, 224, 235)))
-        using (Brush blue = new SolidBrush(Color.FromArgb(255, 54, 123, 255)))
-        {
-            graphics.CompositingMode = CompositingMode.SourceCopy;
-            graphics.CompositingQuality = CompositingQuality.HighQuality;
-            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.Clear(Color.Transparent);
-            float scale = size / 16.0f;
-            PointF center = new PointF(8.0f * scale, 8.0f * scale);
-            DrawCompactBlade(graphics, blade, center, 0.0f, violet, outline);
-            DrawCompactBlade(graphics, blade, center, 120.0f, blue, outline);
-            DrawCompactBlade(graphics, blade, center, 240.0f, cyan, outline);
-
-            bitmap.Save(stream, ImageFormat.Png);
-            return stream.ToArray();
-        }
-    }
-
-    private static byte[] RenderPng(Image source, int size)
+    private static byte[] RenderPng(Image source, int size, Rectangle sourceBounds, int padding)
     {
         using (Bitmap bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb))
         using (Graphics graphics = Graphics.FromImage(bitmap))
@@ -95,13 +40,16 @@ internal static class AgentHubIconBuilder
             graphics.SmoothingMode = SmoothingMode.HighQuality;
             graphics.Clear(Color.Transparent);
             attributes.SetWrapMode(WrapMode.TileFlipXY);
+            double scale = (size - 2.0 * padding) / Math.Max(sourceBounds.Width, sourceBounds.Height);
+            int width = (int)Math.Round(sourceBounds.Width * scale);
+            int height = (int)Math.Round(sourceBounds.Height * scale);
             graphics.DrawImage(
                 source,
-                new Rectangle(0, 0, size, size),
-                0,
-                0,
-                source.Width,
-                source.Height,
+                new Rectangle((size - width) / 2, (size - height) / 2, width, height),
+                sourceBounds.X,
+                sourceBounds.Y,
+                sourceBounds.Width,
+                sourceBounds.Height,
                 GraphicsUnit.Pixel,
                 attributes
             );
@@ -112,7 +60,7 @@ internal static class AgentHubIconBuilder
 
     private static void WriteIcon(string sourceFile, string outputFile)
     {
-        using (Image source = Image.FromFile(sourceFile))
+        using (Bitmap source = new Bitmap(sourceFile))
         {
             if (source.Width != 256 || source.Height != 256)
             {
@@ -121,11 +69,13 @@ internal static class AgentHubIconBuilder
                 );
             }
 
+            Rectangle visible = VisibleBounds(source);
+            Rectangle canvas = new Rectangle(0, 0, source.Width, source.Height);
             byte[][] layers = new byte[IconSizes.Length][];
             for (int index = 0; index < IconSizes.Length; index++)
             {
                 int size = IconSizes[index];
-                layers[index] = size <= 32 ? RenderCompactPng(size) : RenderPng(source, size);
+                layers[index] = size <= 32 ? RenderPng(source, size, visible, 1) : RenderPng(source, size, canvas, 0);
             }
 
             using (FileStream stream = new FileStream(outputFile, FileMode.Create, FileAccess.Write, FileShare.None))

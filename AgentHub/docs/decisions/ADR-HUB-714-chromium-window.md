@@ -5,9 +5,13 @@ existing browser shortcut and once on the current Windows Desktop. The entry
 targets the installed local Hub; there is no URL setting or trusted-device
 pairing. The shortcut asks the running Hub over the existing
 authenticated Desktop IPC. The running Hub owns the Chromium context and its
-process stays in the RuntimeHost Job. An unavailable or older running release
-uses the original browser entry and its independent emergency panel fallback.
-The existing shortcut and the panel's separately pinned runtime are unchanged.
+process stays in the RuntimeHost Job. If the local Hub is unavailable, the same
+shortcut opens the independent emergency panel in a branded Chromium app
+window. The launcher owns that window separately, reuses the installed
+Chromium without publishing a debug endpoint, and does not stop the panel
+server when the window closes. On a later explicit shortcut click after Hub
+becomes Ready, it opens the managed window and retires the fallback window.
+The ordinary browser shortcut and independent panel process are unchanged.
 
 Playwright starts the app without browser chrome over its private pipe. The
 ordinary browser and the app share the pinned browser binary, with independent
@@ -24,7 +28,9 @@ reloading the existing Hub page, preserving its route.
 
 RuntimeHost brands the app's native window in its owned Chromium process
 with the installed Hub icon, display name and taskbar identity. The window
-either stays with the user's current page or is released on native close or
+icon uses the existing Hub artwork at all Windows sizes; small layers trim
+transparent space around the mark.
+The window either stays with the user's current page or is released on native close or
 runtime shutdown. Each authenticated managed Stream can select `surface: hub`
 on the existing browser tools to operate on that exact page. The Stream cannot
 open or close the app window using tab or disconnect tools. Omitting the

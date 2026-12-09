@@ -19,9 +19,13 @@ parent origin. The local browser entry opens Hub only when the running local
 instance proves readiness, and otherwise opens the full independent panel
 without changing the Hub runtime. See ADR-HUB-643.
 The separate Agent Hub Window shortcut requests the branded Chromium app from
-the Ready local Hub over authenticated Desktop IPC. Older selected releases
-and unavailable app sessions use the existing local browser entry, including
-its independent panel fallback. Neither shortcut submits a runtime action.
+the Ready local Hub over authenticated Desktop IPC. If that Hub is unavailable,
+the same shortcut opens the independent local panel in branded Chromium app
+mode, using the installed browser binary. That window has separate lifetime
+ownership; closing it does not stop the panel. Reopening the shortcut when Hub
+is Ready switches to its managed window. Historical installations with no
+compatible app entry and the ordinary browser shortcut retain the old browser
+entry. Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.
 An interrupted shortcut publication resumes from its exact staged shortcut;

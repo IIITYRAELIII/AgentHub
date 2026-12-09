@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedded-browser.mjs";
 import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
-import { chromiumAppSession } from "../../../src/infrastructure/process/open-chromium-app.mjs";
+import { chromiumAppSession, openChromiumPanel } from "../../../src/infrastructure/process/open-chromium-app.mjs";
 import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 
 const alpha = { provider: "codex", workspaceId: "workspace", streamId: "alpha" };
@@ -106,6 +106,43 @@ test("two managed Streams operate on the same user-opened app page without ownin
   assert.equal(sessions, 2, "returning to the local Hub does not replace the still-valid session");
   await page.close();
   assert.equal((await app.manage(openCode, { action: "status" })).state, "idle");
+});
+
+test("the independent management panel opens in Chromium app mode without a Ready Hub", {
+  skip: !useBrowser || (process.platform === "win32" && !process.env.AGENT_HUB_LAUNCHER),
+}, async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-panel-"));
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    response.setHeader("Content-Type", "text/html");
+    response.end("<title>Agent Hub Panel</title><h1>Local management panel</h1>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(runtimeRoot, { recursive: true, force: true });
+  });
+  let branded = false;
+  await openChromiumPanel(runtimeRoot, {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    launch: (directory, signal, _browserDirectory, options) => {
+      assert.equal(options.app, true);
+      assert.equal(options.mode, "headed");
+      return launchEmbeddedChromium(directory, signal, useBrowser, options);
+    },
+    async brand(context, { panel }) {
+      assert.equal(panel, true);
+      const [page] = context.pages();
+      assert.equal(await page.title(), "Agent Hub Panel");
+      assert.equal(await page.getByRole("heading").textContent(), "Local management panel");
+      branded = true;
+      await page.close();
+    },
+  });
+  assert.ok(branded);
+  assert.ok(requests.includes("/"));
+  assert.ok(!requests.includes("/api/local-session"));
 });
 
 async function browserFixture(t) {

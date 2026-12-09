@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { localBrowserEntryProof } from "../network/loopback-web-access.mjs";
+import { configuredRuntimeDataDir, runtimeLayout } from "../filesystem/runtime-layout.mjs";
+import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof } from "../network/loopback-web-access.mjs";
 import { callDesktopControl } from "./desktop-control.mjs";
 
 export const CHROMIUM_DESKTOP_SHORTCUT_PROOF = ".agent-hub-desktop-window-shortcut.sha256";
@@ -94,12 +96,46 @@ export function chromiumAppSession({ host, port, readSecret,
   };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+export async function openChromiumPanel(runtimeRoot, { origin = LOCAL_WINDOW_ORIGIN, brand, launch } = {}) {
+  const { brandChromiumApp, launchEmbeddedChromium, waitForEmbeddedChromiumExit } = await import("./embedded-chromium.mjs");
+  const layout = runtimeLayout(runtimeRoot);
+  const dataDir = await configuredRuntimeDataDir(layout).catch(() => layout.dataDir);
+  const context = await (launch ?? launchEmbeddedChromium)(path.join(layout.dataDir, "chromium-panel"),
+    new AbortController().signal, path.join(dataDir, "embedded-browser", "browsers"),
+    { mode: "headed", app: true });
   try {
-    const result = await callDesktopControl("open-chromium-app", {}, {
-      runtimeRoot: process.argv[2], timeoutMs: 11 * 60_000,
-    });
-    if (result?.state !== "ready") process.exitCode = 2;
+    const [page] = context.pages();
+    if (!page || context.pages().length !== 1) throw new Error("Chromium did not start one panel window");
+    const closed = Promise.race([once(context, "close"), once(page, "close")]);
+    const response = await page.goto(new URL("/", origin).href, { waitUntil: "domcontentloaded", timeout: 10_000 });
+    if (!response?.ok() || new URL(page.url()).origin !== origin) throw new Error("The local Agent Hub panel did not load");
+    await (brand ?? brandChromiumApp)(context, { panel: true });
+    await closed;
+  } finally {
+    await context.close();
+    await waitForEmbeddedChromiumExit(context);
+  }
+}
+
+async function tryOpenReadyChromiumApp(runtimeRoot) {
+  try {
+    const health = await callDesktopControl("runtime-health", {}, { runtimeRoot, timeoutMs: 1000 });
+    if (!health?.ready) return false;
+    const result = await callDesktopControl("open-chromium-app", {}, { runtimeRoot, timeoutMs: 11 * 60_000 });
+    return result?.state === "ready";
+  } catch {
+    return false;
+  }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const [runtimeRoot, mode] = process.argv.slice(2);
+  try {
+    // Recovery may finish while the independent panel worker is starting.
+    if (!await tryOpenReadyChromiumApp(runtimeRoot)) {
+      if (mode === "--panel") await openChromiumPanel(runtimeRoot);
+      else process.exitCode = 2;
+    }
   } catch {
     process.exitCode = 2;
   }
