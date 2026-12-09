@@ -88,17 +88,24 @@ function hydrationMessageKey(message, itemIdOverride) {
   return turnId && itemId ? JSON.stringify([threadId, turnId, itemId]) : "";
 }
 
+function isHydrationReplay(message, liveDrain) {
+  return !liveDrain || message.agentHubHydratedNotification === true
+    || message.params?.agentHubHydrationReplay === true;
+}
+
 function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
   const completed = new Set();
+  const replayCompleted = new Set();
   for (const message of messages) {
+    const completions = isHydrationReplay(message, liveDrain) ? replayCompleted : completed;
     if (message?.method === "item/completed") {
       const key = hydrationMessageKey(message);
-      if (key) completed.add(key);
+      if (key) completions.add(key);
     }
     if (message?.method === "turn/completed") {
       for (const item of Array.isArray(message.params?.turn?.items) ? message.params.turn.items : []) {
         const key = hydrationMessageKey(message, item?.id);
-        if (key) completed.add(key);
+        if (key) completions.add(key);
       }
     }
   }
@@ -106,28 +113,29 @@ function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
   const liveOccurrences = new Set();
   const replay = [];
   for (const message of messages) {
+    const hydrationReplay = isHydrationReplay(message, liveDrain);
     if (message?.method !== "item/agentMessage/delta") {
-      replay.push(message);
+      replay.push(hydrationReplay ? {
+        ...message, params: { ...message.params, agentHubHydrationReplay: true },
+      } : message);
       continue;
     }
     const key = hydrationMessageKey(message);
     const existing = key ? deltas.get(key) : null;
-    const superseded = key && completed.has(key);
-    const firstLiveDelta = liveDrain && key && message.params?.threadId
-      && !message.agentHubHydratedNotification && !message.params?.agentHubHydrationReplay
-      && !liveOccurrences.has(key);
+    const superseded = key && (completed.has(key) || (hydrationReplay && replayCompleted.has(key)));
+    const sameOrigin = existing && existing.params.agentHubHydrationReplay === hydrationReplay;
+    const firstLiveDelta = !hydrationReplay && key && message.params?.threadId && !liveOccurrences.has(key);
     if (firstLiveDelta) {
       liveOccurrences.add(key);
-      // Keep the first wire position even when the text is covered by a
-      // completion or is folded into an earlier hydration notification.
-      if (superseded || existing) {
+      // Keep the first wire position even when a completion covers the text.
+      if (superseded || sameOrigin) {
         const { threadId, turnId, itemId } = message.params;
         replay.push({ method: message.method, agentHubLiveDelta: true, agentHubOccurrenceOnly: true,
           params: { threadId, turnId, itemId } });
       }
     }
     if (superseded) continue;
-    if (existing) {
+    if (sameOrigin) {
       existing.params.delta += String(message.params?.delta ?? "");
       continue;
     }
@@ -137,7 +145,7 @@ function coalesceHydrationMessages(messages, { liveDrain = false } = {}) {
       params: {
         ...message.params,
         delta: String(message.params?.delta ?? ""),
-        agentHubHydrationReplay: true,
+        agentHubHydrationReplay: hydrationReplay,
       },
     };
     replay.push(buffered);

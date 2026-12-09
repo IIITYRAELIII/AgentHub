@@ -319,11 +319,15 @@
       preview: answer, status: streamStatusPresentation(task).statusLabel,
     };
     if (task?.status === "unknown") return { preview: answer, status: "Статус неизвестен" };
-    if (task?.running) return {
-      preview: text(user) ? `Вы: ${text(user)}` : answer,
-      status: currentLive && (text(live.text) || text(live.reasoning)
-        || live.activityCount || live.activities?.length || live.activityGroups?.length) ? "Отвечает" : "Готовит ответ",
-    };
+    if (task?.running) {
+      const responding = currentLive && (text(live.text) || text(live.reasoning)
+        || live.activityCount || live.activities?.length || live.activityGroups?.length);
+      return {
+        preview: text(user) ? `Вы: ${text(user)}` : answer,
+        status: responding ? "Отвечает"
+          : task.provider === "codex" && task.providerAccepted === true ? "Ожидает Codex" : "Готовит ответ",
+      };
+    }
     const failed = task?.failed || task?.error || ["failed", "cancelled"].includes(task?.status);
     if (failed) return { preview: answer || "Ответ не получен",
       status: task?.status === "cancelled" ? "Отменено" : "Ошибка" };

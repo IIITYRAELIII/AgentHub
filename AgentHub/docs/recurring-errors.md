@@ -40,6 +40,11 @@ Do not mark the turn running from intake. Test an early idle snapshot followed b
 a gateway failure and real acceptance, and an intentionally waiting command that
 keeps ordinary polling. Link the follow-up read and visible outcome to the original ID.
 
+An applied live response can remain outside the visible chat, even when the
+turn is active. Check both returning from Dashboard and scrolling to the live
+text with the snapshot held. Expect no successful paint before actual
+visibility and one success for the exact command and run afterwards.
+
 ### R04. Context maintenance overtakes user input
 Coordinate maintenance and admission using the same Thread and exact user turn.
 Exercise completion, compaction or rotation, then dispatch, with a lost response

@@ -7,6 +7,21 @@ import { DatabaseSync } from "node:sqlite";
 
 import { ProviderTurnTelemetryStore } from "../../../src/infrastructure/persistence/provider-turn-telemetry-store.mjs";
 
+test("unobserved provider content stays SQL NULL instead of an invented epoch-zero receipt", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-telemetry-null-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  const store = new ProviderTurnTelemetryStore({ databaseFile });
+  t.after(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  await store.upsert({ provider: "codex", threadId: "thread-null", turnId: "turn-null",
+    firstContentAtMs: null, firstVisibleAtMs: null, completedAtMs: 1_000 });
+  const db = new DatabaseSync(databaseFile, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT first_content_at_ms, first_visible_at_ms FROM provider_turn_telemetry").get();
+    assert.equal(row.first_content_at_ms, null);
+    assert.equal(row.first_visible_at_ms, null);
+  } finally { db.close(); }
+});
+
 test("provider turn telemetry is upserted once and remains queryable", async (context) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-turn-telemetry-"));
   const store = new ProviderTurnTelemetryStore({ databaseFile: path.join(directory, "journal.sqlite") });

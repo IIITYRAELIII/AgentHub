@@ -24,6 +24,21 @@ import {
   updateTaskRunTitle,
 } from "../../src/domain/task-runs.mjs";
 
+test("restored null provider milestones keep the real baseline and accept the first receipt once", () => {
+  const run = { provider: "codex", turnId: "restored-turn" };
+  const acceptedAt = Date.parse("2026-10-26T09:50:00.000Z");
+  markProviderTurnAccepted(run, { turnId: run.turnId, acceptedAt });
+  Object.assign(run.providerStart, { turnStartedAtMs: null, firstContentAtMs: null,
+    firstVisibleAtMs: null, lastContentAtMs: null, lastVisibleAtMs: null });
+  markProviderTurnContent(run, { turnId: run.turnId, occurredAt: acceptedAt + 255_000, visible: true, kind: "answer" });
+  assert.equal(run.providerStart.firstContentAtMs, acceptedAt + 255_000);
+  assert.equal(run.providerStart.firstVisibleAtMs, acceptedAt + 255_000);
+  assert.equal(run.providerStart.maxContentGapMs, 255_000);
+  markProviderTurnContent(run, { turnId: run.turnId, occurredAt: acceptedAt + 256_000, visible: true, kind: "answer" });
+  assert.equal(run.providerStart.firstContentAtMs, acceptedAt + 255_000);
+  assert.equal(run.providerStart.firstVisibleAtMs, acceptedAt + 255_000);
+});
+
 test("provider start request is durable before the external side effect", () => {
   const run = { provider: "codex", clientUserMessageId: "message-1" };
   markProviderTurnRequested(run, { requestedAt: Date.parse("2026-08-15T00:00:00.000Z") });
@@ -54,7 +69,7 @@ test("provider receipt stays explicit until the first exact provider event", () 
     firstEventAt: null,
     firstEventMethod: null,
   });
-  assert.equal(run.progressStage, "Codex принял ход. Ожидается первый ответ…");
+  assert.equal(run.progressStage, "Codex принял ход. Ожидаем обновления…");
   assert.equal(markProviderFirstEvent(run, { turnId: "other", method: "item/started" }), false);
   assert.equal(markProviderFirstEvent(run, {
     turnId: "turn-1",
@@ -63,7 +78,7 @@ test("provider receipt stays explicit until the first exact provider event", () 
   }), true);
   assert.equal(run.providerStart.state, "observed");
   assert.equal(run.providerStart.firstEventAt, "2026-08-15T00:03:12.000Z");
-  assert.equal(run.progressStage, "Codex начал отвечать…");
+  assert.equal(run.progressStage, "Codex принял ход. Ожидаем обновления…");
   assert.equal(markProviderTurnAccepted(run, { turnId: "turn-1" }).state, "observed");
 });
 

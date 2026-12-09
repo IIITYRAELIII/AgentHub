@@ -211,19 +211,20 @@ export class ManagedRunHistoryService {
         });
       }
       if (!active && run.clientUserMessageId) {
-        for (const [stage, observedAtMs] of [
-          ["first-event", telemetry?.firstEventAtMs],
-          ["first-content", telemetry?.firstContentAtMs],
-          ["first-visible", telemetry?.firstVisibleAtMs],
+        for (const [stage, observedAtMs, boundary] of [
+          ["first-event", telemetry?.firstEventAtMs, telemetry?.firstEventBoundary],
+          ["first-content", telemetry?.firstContentAtMs, telemetry?.firstContentBoundary],
+          ["first-visible", telemetry?.firstVisibleAtMs, telemetry?.firstVisibleBoundary],
         ]) {
-          if (!Number.isSafeInteger(observedAtMs) || observedAtMs < 0) continue;
+          if (!Number.isSafeInteger(observedAtMs) || observedAtMs <= 0) continue;
           this.commandTrace?.recordBestEffort?.({
             commandId: run.clientUserMessageId,
             stage,
             outcome: "succeeded",
             transport,
             observedAtMs,
-            metadata: { provider: run.provider, threadId: run.threadId, turnId },
+            metadata: { provider: run.provider, threadId: run.threadId, turnId,
+              runId: run.id, streamId: run.streamId, ...(boundary === "hub-received" ? { boundary } : {}) },
           });
         }
         this.commandTrace?.recordBestEffort?.({

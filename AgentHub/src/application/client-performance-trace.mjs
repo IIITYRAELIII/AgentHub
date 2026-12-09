@@ -9,7 +9,7 @@ const LABELS = new Set(["action", "surface", "view", "trigger", "render", "decis
   "clientAssetRevision"]);
 const IDENTIFIERS = new Set(["documentInstanceId", "previousDocumentInstanceId", "serverReleaseId", "snapshotVersion",
   "requestTraceId", "turnId", "beforeTurnId", "afterTurnId", "threadId", "streamId",
-  "finalTurnId", "finalRevision"]);
+  "finalTurnId", "finalRevision", "runId"]);
 const NUMBERS = new Set(["count", "longTaskCount", "maxLongTaskMs", "totalLongTaskMs", "droppedEvents", "droppedCount", "queueDepth",
   "chunkIndex", "attachmentIndex", "queueAgeMs", "serverAuthMs", "serverBodyMs", "serverStorageMs", "serverOwnerMs",
   "browserBeforeRequestMs", "browserRequestToHeadersMs", "browserBodyTransferMs",
@@ -59,6 +59,8 @@ export function clientPerformanceTraceSpans(body, { now = Date.now() } = {}) {
       if (LABELS.has(key) && typeof value === "string" && TOKEN.test(value)) metadata[key] = value;
       if (IDENTIFIERS.has(key) && typeof value === "string" && ID.test(value)) metadata[key] = value;
       if (key === "provider" && ["codex", "claude"].includes(value)) metadata[key] = value;
+      if (["selected-gate", "snapshot-live-dom"].includes(action) && key === "receivedText"
+        && ["present", "absent", "unknown"].includes(value)) metadata[key] = value;
       if (NUMBERS.has(key) && Number.isFinite(value) && value >= 0 && value <= 1_000_000_000) metadata[key] = value;
       if (event.stage === "ui-render-sample" && action === "renderer-sample") {
         if (RENDER_SAMPLE_COUNTS.has(key) && Number.isSafeInteger(value)

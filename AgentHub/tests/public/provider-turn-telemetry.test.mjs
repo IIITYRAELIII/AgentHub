@@ -10,6 +10,38 @@ async function telemetryApi(runtime = {}) {
   return window.AgentHubProviderTurnTelemetry;
 }
 
+test("legacy zero content timestamps remain unknown instead of a claimed browser-visible answer", async () => {
+  const { providerStartFromTelemetry } = await telemetryApi();
+  const restored = providerStartFromTelemetry({ provider: "codex", threadId: "thread-1", turnId: "turn-1",
+    status: "completed", firstContentAtMs: 0, firstVisibleAtMs: 0, lastContentAtMs: 0, lastVisibleAtMs: 0 });
+  assert.equal(restored.firstContentAtMs, null);
+  assert.equal(restored.firstVisibleAtMs, null);
+  assert.equal(restored.lastContentAtMs, null);
+  assert.equal(restored.lastVisibleAtMs, null);
+});
+
+test("legacy zero clocks cannot shift the receipt baseline or supply a first event", async () => {
+  const window = {};
+  const { providerStartFromTelemetry, derivedTimeline } = await telemetryApi({ window });
+  vm.runInNewContext(await readFile(new URL("../../assets/web-app/connection-quality.js", import.meta.url), "utf8"), { window });
+  const acceptedAt = 1_796_849_000_000;
+  const restored = providerStartFromTelemetry({ turnId: "turn-legacy", status: "completed",
+    requestedAtMs: 0, acceptedAtMs: acceptedAt, turnStartedAtMs: 0, firstEventAtMs: 0, lastEventAtMs: 0,
+    firstContentAtMs: acceptedAt + 300, firstVisibleAtMs: 0, lastContentAtMs: 0, lastVisibleAtMs: 0,
+    completedAtMs: acceptedAt + 900, timeline: [{ atMs: 0, type: "phase", phase: "starting" }],
+  });
+  const measure = window.AgentHubConnectionQuality.modelResponseMeasurement;
+  for (const data of [restored, { ...restored, requestedAt: 0, turnStartedAtMs: 0, firstEventAt: 0 }]) {
+    const result = measure(data, acceptedAt + 900);
+    assert.equal(result.firstContentMs, 300);
+    assert.equal(result.firstEventMs, null);
+    assert.equal(result.firstVisibleMs, null);
+  }
+  assert.deepEqual(Array.from(derivedTimeline(restored, measure(restored)), (row) => row.elapsed), [0, 300]);
+  const requestOnly = providerStartFromTelemetry({ requestedAtMs: acceptedAt, acceptedAtMs: 0, turnStartedAtMs: 0 });
+  assert.deepEqual(Array.from(derivedTimeline(requestOnly, measure(requestOnly)), (row) => row.label), ["Запрос отправлен"]);
+});
+
 function fakeElement({ open = false, hidden = false } = {}) {
   const listeners = new Map();
   return {
@@ -65,7 +97,7 @@ test("turn timeline stays ordered and uses the provider baseline", async () => {
     ],
   }, {});
   assert.deepEqual(rows.map((row) => row.elapsed), [1_000, 3_000]);
-  assert.deepEqual(rows.map((row) => row.label), ["Первый текст от модели", "Первый видимый ответ"]);
+  assert.deepEqual(rows.map((row) => row.label), ["Первый текст получен Hub", "Первый текст ответа получен Hub"]);
 });
 
 test("persisted telemetry restores the provider-start timeline after reload", async () => {

@@ -13,6 +13,16 @@ import {
   readCodexRolloutActivityOnCurrentThread,
 } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 
+test("active user echo and unknown work do not project a Codex work stage", () => {
+  for (const items of [[], [{ id: "user", type: "userMessage", content: [{ type: "text", text: "Question" }] }]]) {
+    const snapshot = codexTurnSnapshot({ id: "turn-silent", status: "inProgress", items });
+    assert.equal(snapshot.stage, "Ожидаем обновления от Codex…");
+    assert.equal(snapshot.active, true);
+    assert.equal(snapshot.completed, false);
+  }
+  assert.equal(describeCodexItem({ type: "commandExecution", command: "test" }, false), "⚙ Выполняется команда: test");
+});
+
 test("active commentary stays in its trace and never becomes an answer or final", () => {
   const snapshot = codexTurnSnapshot({
     id: "active-turn", status: "inProgress",

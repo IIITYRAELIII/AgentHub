@@ -4,9 +4,10 @@
   function timestampMs(value) {
     if (value == null || value === "") return null;
     const numeric = Number(value);
-    if (Number.isFinite(numeric)) return numeric;
+    // Epoch zero in older Hub records encoded a missing observation.
+    if (Number.isFinite(numeric)) return numeric > 0 ? numeric : null;
     const parsed = Date.parse(String(value));
-    return Number.isFinite(parsed) ? parsed : null;
+    return parsed > 0 ? parsed : null;
   }
 
   function duration(value) {
@@ -21,8 +22,8 @@
   function milestoneLabel(item) {
     const type = String(item?.type ?? "");
     const phase = String(item?.phase ?? "");
-    if (type === "first-content") return "Первый текст от модели";
-    if (type === "first-visible") return "Первый видимый ответ";
+    if (type === "first-content") return "Первый текст получен Hub";
+    if (type === "first-visible") return "Первый текст ответа получен Hub";
     if (type === "compaction-started") return "Началась свёртка контекста";
     if (type === "compaction-completed") return "Свёртка контекста завершена";
     if (type === "completed") return "Ход завершён";
@@ -38,30 +39,30 @@
   }
 
   function derivedTimeline(providerStart, measurement) {
-    const baseline = timestampMs(providerStart?.turnStartedAtMs)
-      ?? timestampMs(providerStart?.acceptedAt)
-      ?? timestampMs(providerStart?.requestedAt);
+    const turnStartedAt = timestampMs(providerStart?.turnStartedAtMs);
+    const acceptedAt = timestampMs(providerStart?.acceptedAt);
+    const baseline = turnStartedAt ?? acceptedAt ?? timestampMs(providerStart?.requestedAt);
     const source = Array.isArray(providerStart?.timeline) ? providerStart.timeline : [];
     const rows = source.map((item) => ({
       atMs: timestampMs(item.atMs),
       label: milestoneLabel(item),
       detail: String(item.method ?? "").trim(),
-    }));
+    })).filter((row) => row.atMs != null);
     if (!rows.length && baseline != null) {
-      rows.push({ atMs: baseline, label: "Ход принят", detail: "" });
+      rows.push({ atMs: acceptedAt ?? baseline,
+        label: acceptedAt != null ? "Ход принят" : turnStartedAt != null ? "Ход начался" : "Запрос отправлен",
+        detail: "" });
       if (measurement?.firstEventMs != null) {
-        rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие модели", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие провайдера", detail: "" });
       }
       if (measurement?.firstContentMs != null) {
-        rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст от модели", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст получен Hub", detail: "" });
       }
       if (measurement?.firstVisibleMs != null) {
-        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый видимый ответ", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый текст ответа получен Hub", detail: "" });
       }
     }
-    return rows
-      .filter((row) => row.atMs != null)
-      .sort((left, right) => left.atMs - right.atMs)
+    return rows.sort((left, right) => left.atMs - right.atMs)
       .map((row) => ({ ...row, elapsed: baseline == null ? null : Math.max(0, row.atMs - baseline) }));
   }
 

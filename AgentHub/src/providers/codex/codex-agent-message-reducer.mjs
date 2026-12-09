@@ -75,6 +75,22 @@ function agentMessagePhase(item) {
   return String(item?.phase ?? "").trim() || null;
 }
 
+export function retainCodexTerminalItemPhases(run, turn) {
+  if (!turn?.id || turn.id !== run?.turnId || !Array.isArray(turn.items) || !run.responseItems?.length) return turn;
+  const phases = new Map(run.responseItems.filter((item) => item.turnId === turn.id && item.phase)
+    .map((item) => [item.id, item.phase]));
+  if (!phases.size) return turn;
+  let items;
+  for (const [index, item] of turn.items.entries()) {
+    if (item?.type !== "agentMessage" || agentMessagePhase(item)) continue;
+    const phase = phases.get(normalizedId(item.id));
+    if (!phase) continue;
+    items ??= turn.items.slice();
+    items[index] = { ...item, phase };
+  }
+  return items ? { ...turn, items } : turn;
+}
+
 function agentMessages(run) {
   if (!Array.isArray(run.responseItems)) run.responseItems = [];
   run.responseItems = run.responseItems
