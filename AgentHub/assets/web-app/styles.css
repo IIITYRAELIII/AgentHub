@@ -5847,7 +5847,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   display: none;
 }
 
-.workspace-task-workflow-tooltip {
+.workspace-task-workflow-tooltip,
+.setting-hint {
   background: rgb(5 11 13);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
@@ -10630,6 +10631,25 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
 }
 
+.setting-with-hint {
+  position: relative;
+}
+
+.setting-hint {
+  top: 100%;
+  bottom: auto;
+  pointer-events: none;
+}
+
+@media (hover: hover) {
+  .setting-with-hint:hover > .setting-hint {
+    display: block;
+  }
+}
+
+.setting-with-hint:has(input:focus-visible) > .setting-hint {
+  display: block;
+}
 
 .settings-disclosure > summary {
   color: var(--text);

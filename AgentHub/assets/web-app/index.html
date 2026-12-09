@@ -2189,19 +2189,19 @@
             <span class="setting-name">Фон</span>
             <select data-background-select aria-label="Фон интерфейса"></select>
           </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-background-motion-toggle>
-            <span class="switch-text">Анимация фона
-              <span class="switch-note">Дождь, молнии, туман и другие движущиеся фоновые эффекты.</span>
-            </span>
+          <label class="setting-switch setting-with-hint">
+            <input type="checkbox" data-background-motion-toggle
+              aria-labelledby="background-motion-label" aria-describedby="background-motion-hint">
+            <span class="switch-text" id="background-motion-label">Анимация фона</span>
             <span class="switch-track" aria-hidden="true"></span>
+            <span class="setting-hint" id="background-motion-hint" role="tooltip">Дождь, молнии, туман и другие движущиеся фоновые эффекты.</span>
           </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-chat-background-toggle>
-            <span class="switch-text">Прозрачный фон переписки
-              <span class="switch-note">Убирает только заливку области сообщений; панели, карточки и рамки остаются.</span>
-            </span>
+          <label class="setting-switch setting-with-hint">
+            <input type="checkbox" data-chat-background-toggle
+              aria-labelledby="chat-background-label" aria-describedby="chat-background-hint">
+            <span class="switch-text" id="chat-background-label">Прозрачный фон переписки</span>
             <span class="switch-track" aria-hidden="true"></span>
+            <span class="setting-hint" id="chat-background-hint" role="tooltip">Убирает только заливку области сообщений; панели, карточки и рамки остаются.</span>
           </label>
         </div>
       </section>
