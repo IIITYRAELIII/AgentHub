@@ -5,6 +5,7 @@ export class TaskNavigationService {
     projects,
     samePath,
     findProject,
+    resolveProjectRoot = (binding) => projectRootForTaskSelection(binding, findProject),
     selectionStore,
     activeProjectRoot,
     activeProvider,
@@ -33,7 +34,7 @@ export class TaskNavigationService {
     Object.assign(this, {
       projects,
       samePath,
-      findProject,
+      resolveProjectRoot,
       selectionStore,
       activeProjectRoot,
       activeProvider,
@@ -118,7 +119,7 @@ export class TaskNavigationService {
 
   async activate(binding, timing) {
     const measure = (stage, operation) => timing ? timing.measure(stage, operation) : operation();
-    const projectRoot = projectRootForTaskSelection(binding, this.findProject);
+    const projectRoot = await this.resolveProjectRoot(binding);
     if (!projectRoot) throw new Error("проект привязанного сообщения больше не разрешён");
     if (!["codex", "claude", "opencode"].includes(binding.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");

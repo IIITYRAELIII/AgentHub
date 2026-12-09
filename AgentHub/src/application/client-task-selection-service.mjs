@@ -40,6 +40,7 @@ export class ClientTaskSelectionService {
     fallbackSelection,
     fallbackTitle,
     findProject,
+    resolveProjectRoot = (binding) => projectRootForTaskSelection(binding, findProject),
     catalogEntries,
     catalogEntryIsSelected,
     preferences,
@@ -51,7 +52,7 @@ export class ClientTaskSelectionService {
       sessionState,
       fallbackSelection,
       fallbackTitle,
-      findProject,
+      resolveProjectRoot,
       catalogEntries,
       catalogEntryIsSelected,
       preferences,
@@ -133,7 +134,7 @@ export class ClientTaskSelectionService {
   }
 
   async select(binding, context = {}) {
-    const projectRoot = projectRootForTaskSelection(binding, this.findProject);
+    const projectRoot = await this.resolveProjectRoot(binding);
     if (!projectRoot) throw new Error("проект привязанного сообщения больше не разрешён");
     if (!["codex", "claude", "opencode"].includes(binding?.provider)) {
       throw new Error("неизвестный агент привязанного сообщения");
