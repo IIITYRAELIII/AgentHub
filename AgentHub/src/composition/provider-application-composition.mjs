@@ -627,9 +627,9 @@ export async function createProviderApplicationComposition({
       commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
       metadata: { provider: "opencode", threadId: run.threadId },
     }, operation) ?? operation(),
-    measureAccount: ({ commandId, section }, stage, operation) => commandTraceService?.measureBestEffort({
+    measureAccount: ({ commandId, section, requestTraceId }, stage, operation) => commandTraceService?.measureBestEffort({
       commandId, stage, transport: "opencode-server",
-      metadata: { provider: "opencode", section },
+      metadata: { provider: "opencode", section, ...(requestTraceId ? { requestTraceId } : {}) },
     }, operation) ?? operation(),
     warn: message => console.warn(message),
     complete: async (run, { status, answer, responseItemId }) => {
@@ -738,6 +738,7 @@ export async function createProviderApplicationComposition({
 
   return {
     openCodeServer,
+    warmOpenCodeCatalog: openCodeProvider?.warmCatalog,
     openCodeCredentials: openCodeProvider?.credentials,
     currentOpenCodeLimit: openCodeProvider?.currentOpenCodeLimit,
     runtimeTimers,

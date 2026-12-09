@@ -12475,7 +12475,11 @@ function setDialogSettingsOpen(open) {
       dialogSettings.querySelector("[data-settings-save-error]").hidden = true;
     }
     renderDialogSettings();
-    if (task?.provider === "opencode") emit("opencode:models");
+    if (task?.provider === "opencode") {
+      const trace = window.AgentHubCommandTrace;
+      const clientTraceId = trace.newId();
+      emit("opencode:models", { settingsStreamId: task.streamId, clientTraceId, started: trace.now() }, clientTraceId);
+    }
     dialogSettings.hidden = false;
     if (!dialogSettings.open) dialogSettings.showModal();
     dialogStreamName?.focus();
@@ -13144,6 +13148,9 @@ function renderDialogSettings() {
       : state.options.reasoningOptionsByProvider?.[effectiveProvider] ?? state.options.reasoning,
     mode: state.options.mode,
   };
+  const catalogLoading = openCodeCatalogStatus === "loading" || openCodeCatalogStatus === "idle";
+  const catalogMessage = catalogLoading ? "Загрузка каталога…"
+    : openCodeCatalogStatus === "error" ? "Каталог недоступен" : "Нет доступных моделей OpenCode";
   for (const [group, values] of Object.entries(optionGroups)) {
     const container = dialogSettings.querySelector(`[data-dialog-options='${group}']`);
     if (!container) continue;
@@ -13156,16 +13163,18 @@ function renderDialogSettings() {
     const saved = group === "model" && effectiveProvider === "opencode" && configured && !configured.includes("/")
       ? `openai/${configured}` : configured;
     const unsupportedReasoning = openCode && group === "reasoning"
-      ? openCodeVariantOptions ? "У этой модели OpenCode нет вариантов Reasoning" : "Каталог модели OpenCode недоступен"
+      ? openCodeVariantOptions ? "У этой модели OpenCode нет вариантов Reasoning"
+        : optionGroups.model?.length ? "Модель OpenCode недоступна" : catalogMessage
       : "";
     if (openCode && group === "reasoning") container.title = values.length ? "" : unsupportedReasoning;
     else if (group === "reasoning") container.removeAttribute("title");
     if (!Array.isArray(values) || values.length === 0) {
       if (container instanceof HTMLSelectElement) {
+        const explanation = unsupportedReasoning || (openCode && group === "model" ? catalogMessage : "");
+        const text = explanation ? saved ? `Сохранено: ${saved}. ${explanation}` : explanation
+          : saved ? `Сохранено: ${saved} (каталог недоступен)` : "Наследуется";
         container.append(el("option", { value: "", selected: true,
-          text: unsupportedReasoning
-            ? saved ? `Сохранено: ${saved}. ${unsupportedReasoning}` : unsupportedReasoning
-            : saved ? `Сохранено: ${saved} (каталог недоступен)` : "Наследуется" }));
+          text }));
         container.disabled = true;
       } else {
         container.append(el("span", { class: "setting-empty", text: "—" }));
@@ -13650,7 +13659,7 @@ openCodeDialog?.addEventListener("click", event => {
   if (event.target.closest("[data-opencode-catalog-retry]")) {
     const trace = window.AgentHubCommandTrace;
     const { commandId = trace.newId(), started = trace.now() } = trace.interactionFor(event) ?? {};
-    emit("opencode:models", { dialog: true, clientTraceId: commandId, started }, commandId);
+    emit("opencode:models", { dialog: true, manual: true, clientTraceId: commandId, started }, commandId);
     return;
   }
   const choice = event.target.closest("[data-opencode-provider-choice]");
@@ -15073,8 +15082,11 @@ const AgentHub = {
     streamWorkingDirectoryField?.setBrowseAvailable(canBrowse);
   },
   setOpenCodeCatalogStatus(status) {
+    if (openCodeCatalogStatus === status) return;
     openCodeCatalogStatus = status;
     if (openCodeDialog?.open) renderOpenCodeProviderSearch();
+    if (dialogSettings.open && !state.options.modelOptionsByProvider?.opencode?.length
+      && dialogSettings.querySelector('select[data-open-code-model-catalog="true"]')) renderDialogSettings();
   },
   setOpenCodeInstallResult(state) {
     pendingOpenCodeInstall = false;
