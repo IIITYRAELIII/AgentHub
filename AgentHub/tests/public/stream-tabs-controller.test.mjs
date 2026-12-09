@@ -1758,7 +1758,15 @@ test("right panel visibility defaults on and its header switch preserves hidden 
       assert.equal(await panel.locator("[data-activity-rail-visibility-toggle]").count(), 1);
       assert.equal(await page.locator("[data-stream-tabs] [data-stream-card-settings-toggle]").count(), 0);
       assert.deepEqual(await panel.locator(".settings-section-title").allTextContents(),
-        ["Лимиты", "Интерфейс", "Потоки", "Обратная связь"]);
+        ["Лимиты", "Интерфейс", "Потоки", "Уведомления", "Обратная связь"]);
+      const streams = panel.locator("section").filter({ has: page.getByRole("heading", { name: "Потоки", exact: true }) });
+      const effect = streams.getByRole("group", { name: "Эффект активности и готового ответа потока" });
+      const readMode = streams.getByRole("group", { name: "Снятие отметок готовых ответов" });
+      const effectBox = await effect.boundingBox();
+      const readModeBox = await readMode.boundingBox();
+      assert.ok(readModeBox.y >= effectBox.y + effectBox.height);
+      assert.ok(Math.abs(effectBox.x - readModeBox.x) <= 1);
+      assert.ok(Math.abs(effectBox.width - readModeBox.width) <= 1);
       assert.equal(await group.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
       const top = panel.getByText("Верхняя панель", { exact: true });
       await top.click();

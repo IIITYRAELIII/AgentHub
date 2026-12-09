@@ -10631,14 +10631,14 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 }
 
 
-.stream-preference-group > summary {
+.settings-disclosure > summary {
   color: var(--text);
   cursor: pointer;
   font-size: 0.83rem;
   font-weight: 600;
 }
 
-.stream-preference-group[open] > summary {
+.settings-disclosure[open] > summary {
   margin-bottom: 0.35rem;
 }
 
@@ -10654,7 +10654,8 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 }
 
 .stream-preference-options > :is(.setting-row, .setting-switch),
-.stream-preference-range {
+.stream-preference-range,
+.notice-preferences > * {
   border-top: 1px solid var(--line);
   padding-block: 0.5rem;
 }
@@ -10823,27 +10824,24 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   grid-template-columns: minmax(0, auto) minmax(0, 1fr);
 }
 
-.settings-segmented {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.setting-row.stream-preference-row:has(> .stream-preference-segment) {
+  grid-template-columns: minmax(0, 1fr) auto;
 }
 
-.settings-segmented button {
-  background: var(--surface-1);
-  border: 1px solid var(--line);
-  color: var(--text-muted);
-  min-height: 1.8rem;
-  white-space: nowrap;
+.setting-row.stream-preference-row:has(> .stream-preference-segment) > .setting-name {
+  overflow-wrap: anywhere;
 }
 
-.settings-segmented button[aria-pressed="true"] {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--text);
+.notice-preferences {
+  border: 0;
+  margin: 0;
+  min-inline-size: 0;
+  padding: 0;
 }
 
-[data-notice-section] .setting-switch:has([data-notice-switch="enabled"]:not(:checked)) ~ * {
-  display: none;
+.notice-preferences:disabled :is(.setting-switch, .notice-volume, [data-answer-notification-permission]) {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .notice-system-setting {
@@ -10885,10 +10883,6 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 .notice-volume output {
   text-align: end;
   font-variant-numeric: tabular-nums;
-}
-
-.ready-read-setting {
-  grid-template-columns: minmax(0, 1fr) auto;
 }
 
 .setting-stack {

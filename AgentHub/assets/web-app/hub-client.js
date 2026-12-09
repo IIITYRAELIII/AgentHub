@@ -285,6 +285,7 @@ if (permissionButton && permissionBlocked && answerNoticesEnabled && !vscode
 }
 const noticePreferences = window.AgentHubAnswerNotifications.preferences();
 const noticeSection = document.querySelector("[data-notice-section]");
+const noticeFields = noticeSection.querySelector("[data-notice-preferences]");
 const volumeInput = noticeSection.querySelector("[data-notice-volume]");
 const volumeLevel = noticeSection.querySelector("[data-notice-level]");
 function renderNoticeVolume(volume) {
@@ -298,6 +299,7 @@ function renderNoticeVolume(volume) {
 function renderNoticeSettings() {
   const settings = noticePreferences.get();
   noticeSection.hidden = !answerNoticesEnabled;
+  noticeFields.disabled = !settings.enabled;
   for (const toggle of noticeSection.querySelectorAll("[data-notice-switch]")) {
     toggle.checked = settings[toggle.dataset.noticeSwitch];
   }
