@@ -160,8 +160,6 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tab-utility:hover,
 .stream-tab-utility:focus-visible,
-.stream-tabs-more:hover,
-.stream-tabs-more:focus-visible,
 .stream-overflow-item:hover,
 .stream-overflow-item:focus-visible {
   background: var(--dialog-control-hover);
@@ -181,7 +179,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs-track {
-  --stream-tab-divider-inset: 4px;
+  --stream-tab-divider-inset: 6px;
   align-self: center;
   align-items: stretch;
   display: flex;
@@ -278,6 +276,10 @@ html[data-view="chat"][data-surface][data-theme] {
   pointer-events: none;
   position: absolute;
   width: 1px;
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
+  padding-inline-start: 2px;
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
@@ -447,11 +449,6 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs-overflow {
   align-items: center;
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--dialog-chrome) 0%, transparent),
-    var(--dialog-chrome) 22%
-  );
   border-left: 1px solid var(--dialog-hairline);
   display: flex;
   flex: 0 0 auto;
@@ -466,7 +463,7 @@ html[data-view="chat"][data-surface][data-theme] {
 .stream-tabs-more {
   align-items: center;
   appearance: none;
-  background: var(--dialog-sunken);
+  background: transparent;
   border: 0;
   border-radius: 7px;
   color: var(--dialog-text-2);
@@ -479,6 +476,15 @@ html[data-view="chat"][data-surface][data-theme] {
   height: 26px;
   padding: 0 9px;
   white-space: nowrap;
+}
+
+.stream-tabs-more:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  background: var(--dialog-control-hover);
+}
+
+.stream-tabs-more:focus-visible {
+  outline: 2px solid var(--dialog-accent);
+  outline-offset: -2px;
 }
 
 .stream-tabs-more-icon {
