@@ -1,15 +1,14 @@
-# ADR-0130 — Bind Android installation and preserve an old-client bootstrap
+# ADR-HUB-236 — Bind Android installation and preserve an old-client bootstrap
 
 Date: 2026-10-22
 
 ## Context
 
 HUB-236 reports repeated `INSTALL_FAILED_ABORTED: Permission denied` after a
-user-labelled «Установить без проверки» dialog. Confirmed device: POCO X6 5G,
-Android 16. That string is passed from PackageInstaller to the old receiver;
-the preceding OEM dialog, installed app version/signer and exact rejection
-reason remain unavailable. Model, VPN indicator or storage capacity cannot
-establish causality.
+system confirmation with an "Установить без проверки" action on POCO X6 5G
+(Android 16). The rejection text is passed from PackageInstaller to the old
+receiver. The installed app version/signer and exact rejection reason remain
+unknown. The system prompt and error alone do not identify the cause.
 
 Independent source defects make the current flow unsafe to retry or diagnose:
 no durable session/result binding, Activity-local source-permission continuation,

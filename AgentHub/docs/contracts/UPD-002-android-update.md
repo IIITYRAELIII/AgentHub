@@ -12,9 +12,12 @@ It does not independently launch an Activity or infer an outcome from a toast.
 ## Invariants
 
 - Download remains authenticated, HTTPS/same-origin, without redirects, bounded
-  to 100 MiB, declared size and SHA-256. Before each installer dispatch, the
-  private canonical file, digest, package, strictly newer version and exact
-  current signer set are checked. Signing rotation is not implicitly accepted.
+  to 100 MiB, declared size and SHA-256. The manifest must pass the existing
+  `MobileVersion` policy (strictly increasing versionCode and no semantic
+  downgrade, with the legacy calendar-to-SemVer transition). Before each
+  installer dispatch, the private canonical file, digest, package, strictly
+  newer version and exact current signer set are checked. Signing rotation is
+  not implicitly accepted.
   Android still performs its own signature, source-permission and security checks.
 - The receipt is synchronously persisted before session creation/commit or
   external dispatch. Failure to persist refuses further effects. No raw OEM
@@ -60,11 +63,13 @@ It does not independently launch an Activity or infer an outcome from a toast.
 
 ## Evidence and limits
 
-`tests/public/android-install-behavior.test.mjs` executes production Java receipt
-and artifact gates on JDK 17. Android API 36 compilation and APK signature checks
-are separate evidence. They do not simulate the affected POCO/Android 16 phone.
+The Android install behavior and recovery tests execute production Java receipt,
+artifact and dispatch gates on JDK 17. The Android version policy test checks
+calendar-to-SemVer and downgrade cases. Android API 36 compilation and APK
+signature checks are separate evidence. They do not simulate the affected
+POCO/Android 16 phone.
 Actual install, source permission, OEM confirmation, background/process death,
 external installer and preserved enrollment require device evidence. A raw
 `INSTALL_FAILED_ABORTED: Permission denied` message alone proves none of those
 specific causes. Legacy callbacks without the new binding are not guessed into
-a new operation. See ADR-0130.
+a new operation. See [ADR-HUB-236](../decisions/ADR-HUB-236-android-install-operation-and-bootstrap.md).

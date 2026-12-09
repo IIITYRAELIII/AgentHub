@@ -132,9 +132,9 @@ URL, токены, enrollment и содержимое чата не копиру
 
 ### Если старое приложение уже не может обновить себя
 
-1. Получи именно согласованный APK Agent Hub через владельца Hub/S2. Владелец
-   проверяет package `app.agenthub.mobile`, SHA-256, versionCode выше установленного
-   и сертификат подписи. Не используй APK случайного зеркала.
+1. Получи согласованный APK у владельца Agent Hub. Владелец проверяет
+   package `app.agenthub.mobile`, SHA-256, versionCode выше установленного
+   и сертификат подписи.
 2. Открой скачанный APK обычным системным установщиком из «Загрузки»/файлового
    менеджера. Это обновление поверх установленного приложения. Android сам
    проверит подпись и совместимость. Если попросит, разреши установку только
@@ -159,7 +159,7 @@ URL, токены, enrollment и содержимое чата не копиру
 не отменяется и не повторяется; отсутствие session само по себе ничего не решает.
 
 ```powershell
-node --test tests/public/android-install-behavior.test.mjs tests/public/android-install-recovery.test.mjs tests/public/android-update.test.mjs
+node --test tests/public/android-install-behavior.test.mjs tests/public/android-install-recovery.test.mjs tests/public/android-update.test.mjs tests/public/android-version-policy.test.mjs
 # Из AndroidApp (JDK 17, SDK 36, Gradle 8.13):
 gradle :app:assembleDebug --offline -PagentHubVersionCode=<newer-code>
 ```
