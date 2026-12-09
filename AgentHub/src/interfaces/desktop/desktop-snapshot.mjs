@@ -82,6 +82,10 @@ export function workspaceBindingForTask(task, workspaces) {
     String(candidate?.provider ?? "") === provider
     && String(candidate?.threadId ?? candidate?.id ?? "") === threadId
   ));
+  return workspaceThreadBinding(workspace, stream, thread);
+}
+
+function workspaceThreadBinding(workspace, stream, thread) {
   return {
     workspaceId: workspace.id,
     workspaceName: workspace.name,
@@ -873,6 +877,23 @@ export function createDesktopSnapshotFactory({
     const background = visibility?.thread;
     const selected = selection.selectedTask();
     let entries = catalog.entries().filter(entry => !background?.(entry) || visibility?.stream(entry.streamId));
+    const openCodeEntries = new Set(entries.filter(entry => entry.provider === "opencode")
+      .map(entry => `${entry.streamId}\0${entry.threadId}`));
+    // A locally bound OpenCode head is navigable before provider discovery
+    // publishes it. Live activity still comes from the exact registered run.
+    for (const workspace of workspaces) {
+      for (const stream of workspace.streams ?? []) {
+        const head = stream.threads?.findLast(thread => thread.detachedAtMs == null);
+        if (head?.provider !== "opencode" || !head.threadId || !head.projectRoot
+          || openCodeEntries.has(`${stream.id}\0${head.threadId}`)) continue;
+        entries.push({
+          ...workspaceThreadBinding(workspace, stream, head),
+          provider: head.provider,
+          threadId: head.threadId,
+          projectRoot: head.projectRoot ?? "",
+        });
+      }
+    }
     if (
       !entries.some((entry) => tasks.entryIsSelected(entry, selected))
       && selection.hasThread() && !background?.(selected)

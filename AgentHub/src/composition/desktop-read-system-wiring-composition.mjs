@@ -185,6 +185,7 @@ export function createDesktopReadSystemWiring({
         entries: services.catalogEntries,
         refresh: services.refreshCatalog,
         threadsForStream: services.threadsForStream,
+        streamDetails: services.streamDetails,
       },
       historyReader: {
         read: services.readCachedHistory,
