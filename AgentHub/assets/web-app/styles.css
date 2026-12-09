@@ -5848,7 +5848,7 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
 }
 
 .workspace-task-workflow-tooltip,
-.setting-hint {
+.setting-hover-tooltip {
   background: rgb(5 11 13);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
@@ -10623,7 +10623,8 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   padding: 0 0.8rem;
 }
 
-.settings-card > * {
+.settings-card > :where(:not(.setting-with-hint)),
+.setting-with-hint > .setting-switch {
   padding: 0.6rem 0;
 }
 
@@ -10635,19 +10636,8 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   position: relative;
 }
 
-.setting-hint {
-  top: 100%;
+.setting-hover-tooltip {
   bottom: auto;
-  pointer-events: none;
-}
-
-@media (hover: hover) {
-  .setting-with-hint:hover > .setting-hint {
-    display: block;
-  }
-}
-
-.setting-with-hint:has(input:focus-visible) > .setting-hint {
   display: block;
 }
 

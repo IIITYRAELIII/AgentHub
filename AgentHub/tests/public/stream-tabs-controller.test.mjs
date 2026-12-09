@@ -1683,6 +1683,64 @@ async function openPopulatedStreamSettings(page) {
   } else await page.locator('[data-panel-open="settings"]').click();
 }
 
+test("appearance hints stay visible at both edges of the settings scroll area", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 337 }, reducedMotion: "reduce" });
+    await openStreamTabsDomFixture(page);
+    await openPopulatedStreamSettings(page);
+    const panel = page.getByRole("dialog", { name: "Настройки", exact: true });
+    const setting = panel.getByRole("checkbox", { name: "Анимация фона", exact: true });
+    const row = setting.locator("..");
+    const tooltip = panel.getByText("Дождь, молнии, туман и другие движущиеся фоновые эффекты.", { exact: true });
+    const initialRow = await row.boundingBox();
+    await page.setViewportSize({ width: 1440, height: Math.ceil(initialRow.y + initialRow.height) + 2 });
+    for (const edge of ["bottom", "top"]) {
+      await row.evaluate((label, edge) => {
+        const body = label.closest(".settings-body");
+        const bounds = body.getBoundingClientRect();
+        const inset = edge === "bottom" ? -2 : 2;
+        body.scrollTop += label.getBoundingClientRect()[edge] - bounds[edge] - inset;
+      }, edge);
+      await tooltip.waitFor({ state: "hidden" });
+      await row.hover();
+      await tooltip.waitFor({ state: "visible" });
+      const [anchor, hint, body] = await Promise.all([
+        row.boundingBox(), tooltip.boundingBox(), panel.locator(".settings-body").boundingBox(),
+      ]);
+      assert.ok(anchor && hint && body);
+      const space = edge === "bottom" ? body.y + body.height - anchor.y - anchor.height : anchor.y - body.y;
+      assert.ok(Math.abs(space) <= 4, `${edge}: setting is ${space}px from the scroll edge`);
+      assert.ok(hint.y >= body.y && hint.y + hint.height <= body.y + body.height);
+      assert.ok(edge === "bottom" ? hint.y < anchor.y : hint.y + hint.height > anchor.y + anchor.height,
+        `${edge}: row ${anchor.y}–${anchor.y + anchor.height}, hint ${hint.y}–${hint.y + hint.height}`);
+      const center = { x: hint.x + hint.width / 2, y: hint.y + hint.height / 2 };
+      assert.equal(await tooltip.evaluate((node, point) => node.contains(document.elementFromPoint(point.x, point.y)), center), true,
+        `${edge}: tooltip takes the pointer over its text`);
+      await page.mouse.move(center.x, center.y, { steps: 8 });
+      assert.equal(await tooltip.isVisible(), true,
+        `${edge}: tooltip remains visible when hovered (row ${anchor.y}–${anchor.y + anchor.height}, hint ${hint.y}–${hint.y + hint.height})`);
+      const checked = await setting.isChecked();
+      await tooltip.click();
+      assert.equal(await setting.isChecked(), checked);
+      await page.keyboard.press("Escape");
+      await tooltip.waitFor({ state: "hidden" });
+      assert.equal(await panel.isVisible(), true);
+      await page.mouse.move(0, 0);
+    }
+    await setting.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await tooltip.waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+    await tooltip.waitFor({ state: "hidden" });
+    assert.equal(await setting.evaluate(input => input === document.activeElement), true);
+    assert.equal(await panel.isVisible(), true);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("stream effect buttons apply one mode and restore it after reload", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);
