@@ -289,6 +289,12 @@ namespace AgentHub.RuntimeHost
             public SuspendedChildCleanupUnknownException() : base("Suspended child cleanup remains unknown") { }
         }
 
+        private sealed class IndependentProcessCreationRefusedException : Win32Exception
+        {
+            public IndependentProcessCreationRefusedException(int error)
+                : base(error, "Independent RuntimeHost creation failed") { }
+        }
+
         private static ProcessInformation CreateIndependentProcessCore(string executable, string arguments,
             string directory, out uint parentPid, Action<ProcessInformation> beforeResume)
         {
@@ -325,7 +331,7 @@ namespace AgentHub.RuntimeHost
                 if (!CreateProcessWithOwner(ownerToken, executable, new StringBuilder(QuoteArgument(executable) + arguments),
                     IntPtr.Zero, IntPtr.Zero, false, 0x00080000 | 0x08000000 | 0x00000200 | 4,
                     IntPtr.Zero, directory, ref startup, out child))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Independent RuntimeHost creation failed");
+                    throw new IndependentProcessCreationRefusedException(Marshal.GetLastWin32Error());
                 bool childInJob;
                 if (!IsProcessInJob(child.Process, IntPtr.Zero, out childInJob) || childInJob)
                     throw new InvalidOperationException("New RuntimeHost inherited a process job before execution");
@@ -1544,16 +1550,32 @@ namespace AgentHub.RuntimeHost
                 bool inherited;
                 if (!IsProcessInJob(GetCurrentProcess(), IntPtr.Zero, out inherited))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
+                ProcessInformation worker;
                 if (inherited)
                 {
                     uint parent;
-                    ProcessInformation worker = CreateIndependentProcess(executable, arguments, directory, out parent);
-                    try { return WaitForChromiumPanelOpen(opened, worker.Process); }
-                    finally { CloseHandle(worker.Thread); CloseHandle(worker.Process); }
+                    try { worker = CreateIndependentProcess(executable, arguments, directory, out parent); }
+                    catch (IndependentProcessCreationRefusedException error)
+                    {
+                        WriteFailure(root, error);
+                        return false;
+                    }
                 }
-                using (Process worker = Process.Start(new ProcessStartInfo(executable, arguments) {
-                    WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true }))
-                    return WaitForChromiumPanelOpen(opened, worker.Handle);
+                else
+                {
+                    StartupInfo startup = new StartupInfo();
+                    startup.Size = (uint)Marshal.SizeOf(typeof(StartupInfo));
+                    if (!CreateProcess(executable, new StringBuilder(QuoteArgument(executable) + arguments),
+                        IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, directory, ref startup, out worker))
+                    {
+                        WriteFailure(root, new Win32Exception(Marshal.GetLastWin32Error(), "Chromium panel worker creation failed"));
+                        return false;
+                    }
+                }
+                // Wait failures and timeouts are separate from creation refusal:
+                // the exact child can still open a window.
+                try { return WaitForChromiumPanelOpen(opened, worker.Process); }
+                finally { CloseHandle(worker.Thread); CloseHandle(worker.Process); }
             }
         }
 

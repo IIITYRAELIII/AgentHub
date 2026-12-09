@@ -227,7 +227,22 @@ test("Chromium panel fallback requires a compatible release and window confirmat
     await writeFile(path.join(root, "current.json"), JSON.stringify({ current: releaseId }));
     assert.equal((await run(launcher, [root])).stdout.trim(), "legacy");
     if (releaseId === "legacy") await assert.rejects(stat(workerCalled), { code: "ENOENT" });
-    else assert.equal(await readFile(workerCalled, "utf8"), "--chromium-panel-worker");
+    else {
+      assert.equal(await readFile(workerCalled, "utf8"), "--chromium-panel-worker");
+      await rm(workerCalled);
+      const owner = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME;
+      const bytes = await readFile(worker);
+      await run("icacls.exe", [worker, "/deny", `${owner}:(X)`]);
+      try {
+        assert.deepEqual(await readFile(worker), bytes, "the worker still passes manifest verification");
+        assert.equal((await run(launcher, [root])).stdout.trim(), "legacy");
+        await assert.rejects(stat(workerCalled), { code: "ENOENT" });
+        assert.match(await readFile(path.join(root, "launcher-error.log"), "utf8"),
+          /(?:Independent RuntimeHost|Chromium panel worker) creation failed/u);
+      } finally {
+        await run("icacls.exe", [worker, "/remove:d", owner]);
+      }
+    }
   }
 });
 
