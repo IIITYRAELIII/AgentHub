@@ -752,7 +752,9 @@ follow-ups, visible reasoning and commentary, and intermediate answers appear
 once in the card's visible timeline. A known current action appears as one
 line at the bottom of the card. At terminal delivery the full timeline,
 including tool steps, is collapsed under "Выполненные действия" and can be reopened
-in retained history. The final body stays below the timeline and remains
+in retained history. If the reader has an active selection in an exact stage
+that survives in the retained turn, its disclosure stays open for that handoff.
+The final body stays below the timeline and remains
 visible when it is closed. Exact provider item identities and observed
 preceding user items establish interleaving. Retained entries without that
 evidence keep their existing trace order and tool group.
@@ -764,6 +766,15 @@ read state, and the ready marker. The existing item reducer preserves a later
 streamed item during an older rollout observation. Unphased legacy recovery
 and exact terminal status/content retain their existing owners. See
 [ADR-HUB-535](../decisions/ADR-HUB-535-phased-codex-output.md).
+
+Live and retained chat updates keep the browser's current native text selection
+in the same source and at the same UTF-16 offsets, including reverse selections.
+An intact range remains native. If a DOM mutation displaces it, only the same
+unique canonical source with matching content and range can recover it. An empty
+native edge in the next row must not pick up newly inserted content. A missing
+or changed source does not move selection to another item. Copy and citation
+continue to use the current browser range. See
+[ADR-HUB-719](../decisions/ADR-HUB-719-native-chat-selection.md).
 
 That read captures the reducer's process-local mutation revision before yielding.
 Native start, delta, completion, hydration and accepted observation advance it.
