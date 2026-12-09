@@ -383,6 +383,26 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     await assertSessionDirectory(session, directory);
   }
 
+  function claimWorktree(run) {
+    const state = active.get(run.threadId);
+    if (state?.run !== run || !state.connection.v2) return null;
+    const { connection, directory } = state;
+    const route = openCodeV2Route(run.threadId);
+    return async projectRoot => {
+      const { data } = await connection.request(route, { directory });
+      if (active.get(run.threadId) !== state || state.settling) {
+        throw new Error("OpenCode turn ended before the claimed worktree could be enabled");
+      }
+      // Keep the native session Location for history and turn routing. Native
+      // file tools and shell accept the claimed path explicitly.
+      const resource = `${projectRoot.replaceAll("\\", "/")}/*`;
+      const rule = { action: "external_directory", resource, effect: "allow" };
+      const permissions = data.permissions ?? [];
+      if (isDeepStrictEqual(permissions.at(-1), rule)) return;
+      await connection.request(route, { directory, method: "PATCH", body: { permissions: [...permissions, rule] } });
+    };
+  }
+
   async function createTask(target = creationTarget()) {
     const directory = await server.assertDirectory(target.projectRoot);
     creating += 1;
@@ -1022,7 +1042,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
-    createTask, launchTurn, cancelRun, currentOpenCodeLimit,
+    createTask, launchTurn, cancelRun, currentOpenCodeLimit, claimWorktree,
     async credentials({ operation = "list", view, provider, key, amount, resetDay, range, fromDay, throughDay,
       workspaceId, streamId, clientTraceId } = {}, context = {}) {
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(clientTraceId ?? "") ? clientTraceId : context?.commandId;

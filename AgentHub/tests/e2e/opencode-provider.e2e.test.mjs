@@ -1898,6 +1898,138 @@ for (const [generation, toolExecutable] of [["V1", executable], ["V2", v2Executa
   }, nativeHubToolFixture.bind(null, toolExecutable));
 }
 
+test("OpenCode 2.4.5 continues an active Hub Claim in the issued worktree", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 60_000,
+}, async t => {
+  const { TaskBoardService } = await import("../../src/application/task-board-service.mjs");
+  const { TaskBoardStore } = await import("../../src/infrastructure/persistence/task-board-store.mjs");
+  const { WorkspaceCatalogStore } = await import("../../src/infrastructure/persistence/workspace-catalog-store.mjs");
+  const { TaskGitWorkspaceService } = await import("../../src/infrastructure/filesystem/task-git-workspace.mjs");
+  const { initializeTaskGitRepository } = await import("../helpers/task-git-unproven-process.mjs");
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-claim-"));
+  const projectRoot = path.join(root, "repo");
+  const databaseFile = path.join(root, "runtime.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  const taskStore = new TaskBoardStore({ databaseFile });
+  const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
+  let currentRun, task, worktree, server, terminal, sawOutsideDenial;
+  const requestId = "native-active-claim";
+  const outsideFile = path.join(root, "outside.txt");
+  const upstream = createServer((req, res) => void (async () => {
+    const baseURL = `http://127.0.0.1:${upstream.address().port}/v1`;
+    if (req.method === "GET" && (req.url === "/api.json" || req.url.startsWith("/experimental/v2.0/api.json"))) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        openai: {
+          id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], npm: "@ai-sdk/openai", api: baseURL,
+          models: { [OPEN_CODE_MODEL]: { id: OPEN_CODE_MODEL, name: "Fixture model", tool_call: true,
+            limit: { context: 128_000, output: 8_192 }, provider: { npm: "@ai-sdk/openai", api: baseURL } } },
+        },
+      }));
+      return;
+    }
+    if (req.method !== "POST") { res.writeHead(404).end(); return; }
+    assert.equal(req.url, "/v1/responses");
+    const { input } = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString("utf8"));
+    if (input.some(item => item.role === "developer" && item.content?.startsWith?.("You name conversations"))) {
+      return textResponse(res, "title", "Synthetic title");
+    }
+    const outputs = input.filter(item => item.type === "function_call_output");
+    const last = outputs.at(-1)?.output;
+    const tool = (name, args) => toolResponse(res, outputs.length + 1, name, args);
+    if (!outputs.length) return tool("read", { path: outsideFile });
+    if (outputs.length === 1) {
+      assert.match(JSON.stringify(last), /external_directory/u);
+      sawOutsideDenial = true;
+      return tool("hub_task_claim", { task_id: task.id, request_id: requestId });
+    }
+    if (!worktree) {
+      const result = JSON.parse(last);
+      assert.equal(result.taskOperation.requestId, requestId);
+      if (!result.taskOperation.terminal) return tool("hub_task_operation_get", { operation_request_id: requestId });
+      assert.equal(result.taskOperation.status, "succeeded", JSON.stringify(result));
+      assert.equal(result.result.claimedTurnId, currentRun.turnId);
+      assert.equal(result.result.requiresWorktreeStart, undefined);
+      worktree = result.result.gitWorkspace;
+      return tool("read", { path: path.join(worktree.projectRoot, "app.txt") });
+    }
+    const recentTool = input.filter(item => item.type === "function_call").at(-1)?.name;
+    if (recentTool === "read") {
+      assert.match(JSON.stringify(last), /\bmain\b/u);
+      const file = path.join(worktree.projectRoot, "app.txt");
+      return tool("patch", {
+        patchText: `*** Begin Patch\n*** Update File: ${file}\n@@\n-main\n+changed after Claim\n*** End Patch`,
+      });
+    }
+    if (recentTool === "patch") {
+      assert.equal(await readFile(path.join(worktree.projectRoot, "app.txt"), "utf8"), "changed after Claim\n", JSON.stringify(last));
+      return tool("shell", { command: "git branch --show-current", workdir: worktree.projectRoot });
+    }
+    assert.equal(recentTool, "shell");
+    assert.equal(JSON.stringify(last).includes(worktree.branch), true, JSON.stringify(last));
+    return textResponse(res, outputs.length + 1, "Continued the original turn");
+  })().catch(error => {
+    t.diagnostic(error.stack);
+    if (!res.headersSent) res.writeHead(400);
+    res.end();
+  }));
+  try {
+    await initializeTaskGitRepository(projectRoot);
+    await writeFile(outsideFile, "outside fixture");
+    await catalog.load();
+    const workspace = await catalog.createWorkspace({ name: "Claim fixture", settings: { workingDirectory: projectRoot } });
+    const stream = await catalog.createStream({ workspaceId: workspace.id, name: "OpenCode", settings: { provider: "opencode" } });
+    task = await tasks.create({ text: "Fixture task", bucket: "workspace", workspaceId: workspace.id });
+    const taskGitWorkspaces = new TaskGitWorkspaceService({
+      dataDir: path.join(root, "data"), readPublication: async () => null, recordTiming() {},
+    });
+    const hub = new HubMcpService({
+      workspaceCatalog: catalog, taskBoard: tasks, taskGitWorkspaces, workLog: { threadTurns: () => [] },
+      attachmentDirectory: root, secret: "synthetic-claim-secret", reconcilePendingOnStartup: false,
+    });
+    hub.setActiveRuns(() => currentRun ? [currentRun] : []);
+    const mcp = new HubMcpServer({ service: hub, secret: "synthetic-claim-endpoint" });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const origin = `http://127.0.0.1:${upstream.address().port}`;
+    server = new OpenCodeServer({
+      config: { executable: v2Executable, allowTools: false }, profileDirectory: path.join(root, "opencode"),
+      credential: () => "synthetic-only", baseURL: origin + "/v1", modelsURL: origin,
+    });
+    const adapter = createOpenCodeProvider({
+      server, saveState: async () => {}, reindexRun() {}, complete: async (run, result) => { terminal = { run, result }; },
+      resolveModel: connection => server.modelFor(connection, `openai/${OPEN_CODE_MODEL}`, { mode: "default", autoApprove: true }),
+      listHubTools: () => hub.tools(),
+      callHubTool: (run, tool, args, callID) => mcp.callBoundTool(tool, { ...args, context_token: hub.contextToken(run) }, callID),
+    });
+    hub.setOpenCodeClaimWorktree(adapter.claimWorktree);
+    const connection = await server.connect();
+    await waitFor(async () => (await server.providers(connection, { refresh: true }))
+      .find(row => row.id === "openai")?.models.length, "Claim fixture model");
+    const original = await adapter.createTask({ projectRoot });
+    await catalog.bindThread({ streamId: stream.id, provider: original.provider, threadId: original.threadId, projectRoot });
+    currentRun = createManagedTaskRun({ ...original, streamId: stream.id, workspaceId: workspace.id, clientUserMessageId: requestId });
+    await adapter.launchTurn(currentRun, "Claim the fixture and edit its copy");
+    const turnId = currentRun.turnId;
+    await waitFor(() => terminal, "Claim turn terminal", 25_000);
+    assert.equal(sawOutsideDenial, true);
+    assert.equal(terminal.run.threadId, original.threadId);
+    assert.equal(terminal.run.turnId, turnId);
+    assert.equal(terminal.result.answer, "Continued the original turn");
+    const session = await connection.request(`/api/session/${original.threadId}`, { directory: original.projectRoot });
+    assert.equal(session.data.id, original.threadId);
+    assert.equal(path.relative(original.projectRoot, session.data.location.directory), "");
+    assert.equal(tasks.task(task.id).assignedStartPending, undefined);
+    assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
+  } finally {
+    await server?.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    catalog.close();
+    taskStore.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
+
 async function nativeHubToolFixture(toolExecutable, t) {
   const { randomBytes } = await import("node:crypto");
   const { openCodeV2Route, readOpenCodeV2Turn } = await import("../../src/providers/opencode/opencode-v2-session.mjs");

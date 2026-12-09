@@ -736,6 +736,8 @@ export async function createProviderApplicationComposition({
     saveState: api.saveState,
   }));
 
+  if (openCodeProvider) hubMcpService.setOpenCodeClaimWorktree(openCodeProvider.claimWorktree);
+
   return {
     openCodeServer,
     openCodeCredentials: openCodeProvider?.credentials,
