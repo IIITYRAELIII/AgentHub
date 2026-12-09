@@ -501,14 +501,14 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
   };
 }
 
-function completedHistoryTurn(turn) {
-  return turn?.completed === true && turn.active !== true;
-}
-
 function changedCitationRevision() {
   return Object.assign(new Error("Terminal citation revision changed; repeat the history read"), {
     code: "ERR_HISTORY_TERMINAL_REVISION_CHANGED",
   });
+}
+
+function completedHistoryTurn(turn) {
+  return turn?.completed === true && turn.active !== true;
 }
 
 export function createDesktopTaskHistoryFactory({
@@ -1166,22 +1166,6 @@ export function createDesktopTaskHistoryFactory({
       ? null
       : savedCompletion;
     const completedTurnId = String(completed?.turnId ?? "").trim();
-    if (staleCitation) {
-      // Retry through the same history owner once. An outbox can still be
-      // publishing the replacement; never return its superseded body-only row.
-      for (const item of history) {
-        const source = historySources.get(item) ?? binding;
-        if (item.id !== staleCitation.turnId || source.provider !== staleCitation.provider
-          || source.threadId !== staleCitation.threadId) continue;
-        const revision = Number(item.terminalRevision ?? item.completedAtRevision);
-        const newer = revision > staleCitation.revision;
-        const synthetic = item.messages?.find(message => message.role === "agent" && message.itemId === `${item.id}:agent:final`);
-        const currentSummary = completedTurnId === item.id && completed.terminalRevision === revision;
-        if (!newer || (synthetic && !Array.isArray(synthetic.responseAnnotationReferences) && !currentSummary)) {
-          throw changedCitationRevision();
-        }
-      }
-    }
     if (binding.provider === "codex" && completedTurnId
       && !verifiedLegacyProbeTurns.has(`${binding.provider}:${binding.threadId}:${completedTurnId}`)
       && !history.some((item) => String(item?.id ?? "").trim() === completedTurnId)
@@ -1198,6 +1182,22 @@ export function createDesktopTaskHistoryFactory({
     const matchingTurnVisible = completedTurnId && history.some((item) => (
       String(item?.id ?? "").trim() === completedTurnId
     ));
+    if (staleCitation) {
+      // An outbox can still be publishing the replacement; never return
+      // its superseded body-only row from the one fresh history read.
+      for (const item of history) {
+        const source = historySources.get(item) ?? binding;
+        if (item.id !== staleCitation.turnId || source.provider !== staleCitation.provider
+          || source.threadId !== staleCitation.threadId) continue;
+        const revision = Number(item.terminalRevision ?? item.completedAtRevision);
+        const newer = revision > staleCitation.revision;
+        const synthetic = item.messages?.find(message => message.role === "agent" && message.itemId === `${item.id}:agent:final`);
+        const currentSummary = completedTurnId === item.id && completed.terminalRevision === revision;
+        if (!newer || (synthetic && !Array.isArray(synthetic.responseAnnotationReferences) && !currentSummary)) {
+          throw changedCitationRevision();
+        }
+      }
+    }
     const unrelatedActiveTurnVisible = history.some((item) => (
       item?.active === true && String(item?.id ?? "").trim() !== completedTurnId
     ));
