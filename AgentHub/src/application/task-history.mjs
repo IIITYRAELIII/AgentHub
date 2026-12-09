@@ -821,13 +821,20 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
   const completedAt = normalizedTimestamp(completedTurn.completedAt ?? completedTurn.updatedAt);
   const responseAnnotationReferences = projection.responseAnnotationReferences;
   if (completedAt && !normalizedTimestamp(current.completedAt)) current.completedAt = completedAt;
-  const messages = Array.isArray(current.messages) ? current.messages : [];
+  const responseItemId = String(completedTurn.responseItemId ?? "").trim();
+  let messages = Array.isArray(current.messages) ? current.messages : [];
+  if (responseItemId) {
+    const provisionalItems = [`${turnId}:agent:live`, `${turnId}:agent:final`];
+    messages = messages.filter(message => message.role !== "agent"
+      || message.itemId === responseItemId || !provisionalItems.includes(message.itemId));
+  }
   const parentAgents = messages.filter((message) => (
     message.role === "agent"
     && message.kind !== "subagent"
     && !String(message.itemId ?? "").includes(":subagent:")
   ));
-  const agent = parentAgents.find((message) => String(message.itemId ?? "") === `${turnId}:agent:final`)
+  const agent = responseItemId ? parentAgents.find(message => message.itemId === responseItemId)
+    : parentAgents.find((message) => String(message.itemId ?? "") === `${turnId}:agent:final`)
     ?? parentAgents.findLast((message) => ["final", "final_answer", "finalAnswer"].includes(String(message.phase ?? "")))
     ?? (preserveCommentary ? undefined : parentAgents.at(-1));
   // A committed answer can precede the history projection. Carry its root and
@@ -888,7 +895,7 @@ export function mergeCompletedTaskHistory(history, completedTurn = {}, {
     if (completedAt && !normalizedTimestamp(agent.time)) agent.time = completedAt;
   } else {
     messages.push({
-      itemId: `${turnId}:agent:final`,
+      itemId: responseItemId || `${turnId}:agent:final`,
       role: "agent",
       phase: "final",
       text: answer,

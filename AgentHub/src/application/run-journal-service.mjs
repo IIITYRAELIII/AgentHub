@@ -45,6 +45,7 @@ export class RunJournalService {
     usageStore,
     workspaceCatalogStore = null,
     findProject,
+    findManagedProject = null,
     defaultProjectRoot,
     projectionProjectRoots,
     legacyLedgerFile,
@@ -57,6 +58,7 @@ export class RunJournalService {
     this.usageStore = usageStore;
     this.workspaceCatalogStore = workspaceCatalogStore;
     this.findProject = findProject;
+    this.findManagedProject = findManagedProject;
     this.defaultProjectRoot = defaultProjectRoot;
     this.projectionProjectRoots = projectionProjectRoots;
     this.legacyLedgerFile = legacyLedgerFile;
@@ -204,10 +206,15 @@ export class RunJournalService {
     return [...this.lastTaskMessages.entries()].slice(-this.messageLimit);
   }
 
+  async #journalProject(projectRoot) {
+    const project = this.findProject(projectRoot) ?? await this.findManagedProject?.(projectRoot);
+    if (!project) throw new Error(`Cannot find journal project for ${projectRoot}`);
+    return project;
+  }
+
   async projectTurn(completion, { title = "", body = "", deferProjection = false } = {}) {
     const workLogId = completion?.message?.workLogId;
-    const project = this.findProject(completion.projectRoot);
-    if (!project) throw new Error(`Cannot find journal project for ${completion.projectRoot}`);
+    const project = await this.#journalProject(completion.projectRoot);
     const fields = {
       provider: completion.provider,
       threadId: completion.threadId,
@@ -283,11 +290,8 @@ export class RunJournalService {
   async flushTurnProjections(completions) {
     const projectRoots = this.projectionProjectRoots?.length
       ? this.projectionProjectRoots
-      : [...new Set(completions.map((completion) => {
-        const project = this.findProject(completion.projectRoot);
-        if (!project) throw new Error(`Cannot find journal project for ${completion.projectRoot}`);
-        return project.path;
-      }))];
+      : [...new Set(await Promise.all(completions.map(async ({ projectRoot }) =>
+        (await this.#journalProject(projectRoot)).path)))];
     return this.usageStore.project(null, {
       projectRoot: this.defaultProjectRoot,
       projectionProjectRoots: projectRoots,

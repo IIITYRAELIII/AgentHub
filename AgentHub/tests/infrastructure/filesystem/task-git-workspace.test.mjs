@@ -1019,6 +1019,11 @@ test("Task Git workspace commits one Task branch and merges it into dev", async 
   assert.equal(await service.managedRepositoryRoot(workspace.projectRoot, { taskId }), canonicalPath(root));
   assert.equal(await service.managedRepositoryRoot(workspace.projectRoot), null);
   assert.equal(await service.managedRepositoryRoot(root), null);
+  const findTask = id => id === taskId ? { id } : null;
+  assert.equal(await service.sourceDirectoryForManagedWorktree(path.join(workspace.projectRoot, "AgentHub"), findTask),
+    canonicalPath(agentHubRoot));
+  assert.equal(await service.sourceDirectoryForManagedWorktree(workspace.projectRoot, () => null), null);
+  assert.equal(await service.sourceDirectoryForManagedWorktree(root, findTask), null);
   await writeFile(path.join(workspace.projectRoot, "app.txt"), "task\n", "utf8");
 
   const result = await service.snapshotAndMerge({ taskId, projectRoot: workspace.projectRoot });

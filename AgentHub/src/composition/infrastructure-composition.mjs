@@ -621,6 +621,11 @@ export async function createHubInfrastructure({
     usageStore: workLogUsageStore,
     workspaceCatalogStore,
     findProject,
+    findManagedProject: async (directory) => {
+      const source = await taskGitWorkspaces.sourceDirectoryForManagedWorktree(directory,
+        taskId => taskBoard.task(taskId, { required: false }));
+      return source ? findProject(source) : null;
+    },
     defaultProjectRoot: config.projectRoot,
     projectionProjectRoots: globalWorkLogProjectRoots,
     legacyLedgerFile: legacyWorkLogLedgerFile,

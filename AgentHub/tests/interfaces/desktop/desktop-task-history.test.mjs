@@ -156,6 +156,49 @@ test("first history accepts citation packets only from the exact committed final
   assert.deepEqual((await desktopTaskHistory({})).items[0].messages[0].responseAnnotationReferences, []);
 });
 
+test("the first OpenCode history read includes the exact committed final before the indexed write", async () => {
+  const identity = { provider: "opencode", threadId: "native-thread", turnId: "native-turn" };
+  const user = { role: "user", itemId: identity.turnId, clientUserMessageId: "original-command", text: "Question" };
+  const group = { id: "before-final", phase: "commentary", sourceItemId: "commentary", reasoning: "Progress" };
+  const body = "The whole answer.\nSecond paragraph.";
+  const terminal = { ...identity, terminalRevision: 1, status: "completed", text: body,
+    responseItemId: "exact-final-item", clientUserMessageId: user.clientUserMessageId, userMessages: [user],
+    updatedAt: "2026-07-30T11:00:02Z", startedAt: "2026-07-30T11:00:00Z",
+    openCodeHistory: { activityGroups: [group] } };
+  const active = { id: identity.turnId, active: true, messages: [
+    user, { role: "agent", itemId: "commentary", phase: "commentary", text: "Progress" },
+  ] };
+  const create = (committedAnswer, history = [active]) => fixture({
+    activeProvider: identity.provider, threadId: identity.threadId, entries: [identity],
+    run: null, history, committedAnswer, mergeActive: mergeActiveTaskHistory,
+  }).desktopTaskHistory;
+  const read = create(() => terminal);
+  const knownFinal = { ...identity, revision: 1 };
+  const { items: [item] } = await read({ knownFinal });
+  assert.equal(item.completed, true);
+  assert.equal(item.terminalRevision, 1);
+  assert.equal(item.answer, body);
+  assert.deepEqual(item.messages.map(({ role, itemId, phase, clientUserMessageId }) =>
+    [role, itemId, phase, clientUserMessageId]), [
+    ["user", user.itemId, undefined, user.clientUserMessageId],
+    ["agent", terminal.responseItemId, "final", undefined],
+  ]);
+  assert.equal(item.activityGroups[0].reasoning, group.reasoning);
+  const wrong = await create(() => ({ ...terminal, threadId: "other-thread" }))({ knownFinal });
+  const newer = await read({ knownFinal: { ...knownFinal, revision: 2 } });
+  assert.equal(wrong.items[0].completed, false);
+  assert.equal(newer.items[0].completed, false);
+  for (const completedAtRevision of [1, 2]) {
+    const indexedGroup = { ...group, id: "indexed-proof", reasoning: "Indexed evidence" };
+    const indexed = create(() => assert.fail("indexed final should skip the ledger"),
+      [{ ...active, active: false, completed: true, status: "completed", completedAtRevision, answer: body,
+        activityGroups: [indexedGroup] }]);
+    const indexedPage = await indexed({ knownFinal });
+    assert.equal(indexedPage.items[0].terminalRevision, completedAtRevision);
+    assert.equal(indexedPage.items[0].activityGroups[0].reasoning, indexedGroup.reasoning);
+  }
+});
+
 function fixture(overrides = {}) {
   const calls = {
     binding: null,
@@ -263,10 +306,10 @@ function fixture(overrides = {}) {
     latestMessage: overrides.latestMessage ?? (() => null),
     forgetLastMessage: overrides.forgetLastMessage ?? (async () => false),
     historyMerger: {
-      mergeActive: (history, active) => {
+      mergeActive: overrides.mergeActive ?? ((history, active) => {
         calls.merged = active;
         history.push({ id: active.turnId, ...active });
-      },
+      }),
       mergeCompleted: mergeCompletedTaskHistory,
     },
     receipts: overrides.receipts ?? {

@@ -204,6 +204,9 @@ export class TaskReadStateStore {
       taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
       prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
       messageOrigin: history.messageOrigin, userMessages: history.userMessages, startedAt: completion.startedAt,
+      ...(provider === "opencode" ? { openCodeHistory: {
+        activities: history.activities, activityGroups: history.activityGroups, attachments: history.messageAttachments,
+      } } : {}),
       ...(references ? { responseAnnotationReferences: references } : {}),
       ...(history.responseItemId && sameBody(history.responseText) ? { responseItemId: history.responseItemId } : {}) };
   }

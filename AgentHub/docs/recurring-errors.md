@@ -103,6 +103,15 @@ images are added once after restart and that a pending repair cannot delay the
 next dispatch. Measure visibility of the completed body and citations in the
 first eligible frame for that exact turn, including returning to a hidden chat.
 
+A compact snapshot can mark an OpenCode answer ready before the history writer
+has indexed it. The existing latest-page read carries that same final identity
+and recovers the exact text, native item and original user command from the
+committed revision. Hold the history writer and verify the visible final and
+its paint trace before the write; verify the same item after history catches up.
+The journal retry resolves a managed checkout through its Task Git owner to
+the registered project. Check an ordinary managed turn and a pending journal
+retry on restart while the original command stays acknowledged.
+
 ### R31. A partial durable transition is treated as complete
 Track reservation, effect and remaining persistence or cleanup separately.
 Recover at the saved phase under the original ID. Interrupt each phase and

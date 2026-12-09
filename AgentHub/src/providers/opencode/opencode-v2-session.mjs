@@ -151,6 +151,8 @@ export function openCodeV2Final(result, exchange) {
   if (!status) return null;
   return {
     status,
+    ...(Number.isSafeInteger(result.terminal.time?.created) && result.terminal.time.created > 0
+      ? { nativeCompletedAtMs: result.terminal.time.created } : {}),
     ...openCodeV2Response(result, { status, exchange }),
   };
 }
