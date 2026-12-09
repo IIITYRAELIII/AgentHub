@@ -150,10 +150,12 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
         const end = before ?? turns.length;
         const start = Math.max(0, end - limit);
         const items = turns.slice(start, end).map(turn => ({ provider, threadId, turn: structuredClone(turn) }));
-        const pagedFinal = before && items.find(item => item.turn.id === turnId)?.turn.messages[1];
-        if (pagedFinal) {
+        const pagedTurn = before && items.find(item => item.turn.id === turnId)?.turn;
+        if (pagedTurn) {
+          const [pagedUser, pagedFinal] = pagedTurn.messages;
           pagedFinal.phase = pagedPhase;
           delete pagedFinal.responseAnnotationReferences;
+          if (pagedPhase === "final") delete pagedUser.responseAnnotations;
         }
         return { total: turns.length, messageTotal: turns.length + 1, start, end, items };
       },

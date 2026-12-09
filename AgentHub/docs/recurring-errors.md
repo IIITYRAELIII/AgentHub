@@ -227,6 +227,32 @@ final and a browser frame with working cards are separate observations.
   identified packet. Keep projected references and explicit annotation
   arrays, including empty arrays. Skip the terminal read when the projected
   references are empty or their source annotations are already available.
+  A completed synthetic row can still be body-only even when the saved
+  last-answer summary already names its committed revision. Read that exact
+  revision for missing citation metadata. When thin history replaces a
+  promoted client final, keep both its omitted references and its uniquely
+  addressed source annotations together. The snapshot paint probe must follow
+  the same final to its canonical article when the temporary article is gone.
+  A root row can arrive before the addressed steer; it does not replace that
+  exact packet. An explicit empty reference list remains authoritative on
+  the next omitted read even when no user rows arrived. A body-only synthetic
+  final without citation evidence checks a compact index by exact terminal
+  revision. Its negative path never opens the terminal payload row. New
+  rows publish the index in the same commit; retained rows are indexed by
+  the existing post-Ready recovery, with the payload read off the main
+  thread. If an opened exact revision still has no index entry, its bounded
+  history read joins one worker lookup for that revision before showing it.
+  It does not wait for the background scan or block another indexed final.
+  Persist the exact result and retain the fallback while supported
+  installations can contain terminals written without the index. Hold the
+  background scan and exact lookup, then check Ready, an independent final,
+  the first old cited frame and reopening without a repeated payload read.
+  If backfill indexes the exact revision during that lookup, keep the worker
+  projection off the main thread. If the revision changes, check fresh history
+  before returning a body from the old read; a missing revision is not a
+  confirmed uncited revision.
+  Test with the complete history still held, a second same-index batch,
+  an ordinary label and thin rereads after explicit source and reference clears.
 - **Terminal history and retained source rows.** The first ordinary history
   read can arrive after the terminal snapshot and before that revision is
   projected into SQLite. Carry the exact revision in that same request and
@@ -271,6 +297,9 @@ final and a browser frame with working cards are separate observations.
   matching catalog paint and compute the window from the reconciled messages.
   Hold the catalog in a clean browser, then check the first focus, one-click
   source reveal, reload and pagination without another addressed read.
+  A subsequent paginated row can omit the source annotations as well as the
+  final references. Both fields can be retained from the exact addressed page,
+  with explicit incoming arrays still authoritative.
 - **Evidence.** Record the original command and turn identity, provider
   completion, durable projection, browser receipt and first paint with counts
   of references and rendered cards. A saved final alone does not establish

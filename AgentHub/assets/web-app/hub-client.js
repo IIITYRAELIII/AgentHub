@@ -1067,20 +1067,20 @@ function citationInputCounts(references, messages, final) {
   return { ...counts, citationSameTurnSourceCount };
 }
 
-function observeTerminalCitationPaint(id, identity, commandId, started, source, selector, inputCounts, isCurrent, onSettled) {
+function observeTerminalCitationPaint(id, identity, commandId, started, source, body, inputCounts, isCurrent, onSettled) {
   if (!commandId || !identity.turnId || document.documentElement.dataset.view !== "chat") return;
   const showing = () => selectedTaskId === id && document.documentElement.dataset.view === "chat"
     && snapshotTask(lastSnapshot, id)?.threadId === identity.threadId;
   if (!showing()) return;
   const metadata = { provider: identity.provider, threadId: identity.threadId, turnId: identity.turnId,
     streamId: id, terminalRevision: identity.revision, citationItemId: identity.itemId, source,
-    clientAssetRevision, documentInstanceId,
+    clientAssetRevision: "hub721.citation.2", documentInstanceId,
     serverReleaseId: boundedTraceIdentifier(serverIdentity(lastSnapshot)?.releaseId),
     requestTraceId: commandTrace.objectId(lastSnapshot) };
   commandTrace.record("ui-control", "terminal-citation-received", 0, commandId,
     { ...metadata, ...inputCounts });
   return commandTrace.afterPaint("ui-render", "terminal-citation-paint", started, commandId,
-    metadata, () => citationPaintResult(document.querySelector(selector)), () => showing() && isCurrent(), onSettled);
+    metadata, () => citationPaintResult(body()), () => showing() && isCurrent(), onSettled);
 }
 
 function matchesLiveCitation(receipt, live, commandId) {
@@ -1106,7 +1106,7 @@ function observeLiveCitationPaint(id, live, run, started) {
   liveCitationReceipts.set(id, receipt);
   if (liveCitationReceipts.size > 128) liveCitationReceipts.delete(liveCitationReceipts.keys().next().value);
   const scheduled = observeTerminalCitationPaint(id, live, commandId, started, "live-final",
-    "[data-chat-pane] [data-chat-live] > [data-live-body]", counts, () => {
+    () => document.querySelector("[data-chat-pane] [data-chat-live] > [data-live-body]"), counts, () => {
       const current = liveCardsByTask.get(id);
       const currentCommandId = liveUserMessagesByTask.get(id)?.clientUserMessageId;
       return matchesLiveCitation(receipt, current, currentCommandId) && liveCitationReceipts.get(id) === receipt;
@@ -1255,29 +1255,77 @@ function canonicalTerminalCitationSlot(messages, terminal, answer, revision) {
   return matches.length === 1 ? matches[0] : -1;
 }
 
+function overlayCitationItemMatches(final, terminal) {
+  return final.itemId === terminal.itemId
+    || terminal.itemId === `${terminal.turnId}:agent:final`
+    || (terminal.provider === "codex" && /^msg_[a-z0-9_-]+$/iu.test(terminal.itemId)
+      && [`${terminal.turnId}:rollout-agent:final`, `${terminal.turnId}:agent:final`].includes(final.itemId));
+}
+
+function applyOverlayCitationHandoff(messages, slot, overlay, final) {
+  const canonical = messages[slot];
+  if (!canonical || !overlayCitationItemMatches(canonical, final)) return false;
+  const references = canonical.responseAnnotationReferences ?? final.responseAnnotationReferences;
+  if (!references?.length) return false;
+  let retained = !Array.isArray(canonical.responseAnnotationReferences);
+  if (retained) messages[slot] = { ...canonical, responseAnnotationReferences: references };
+
+  const targets = new Set(references.filter(({ target }) => target?.explicitBatch && !target.unresolved)
+    .map(({ target }) => target.clientUserMessageId).filter(Boolean));
+  for (const id of targets) {
+    const exactUser = message => message.role === "user" && message.clientUserMessageId === id
+      && message.provider === final.provider && message.threadId === final.threadId && message.turnId === final.turnId;
+    const sourceIndex = overlay.messages.findIndex(exactUser);
+    if (sourceIndex < 0 || overlay.messages.findLastIndex(exactUser) !== sourceIndex) continue;
+    const source = overlay.messages[sourceIndex];
+    const rows = messages.filter(exactUser);
+    if (rows.length > 1) continue;
+    const [row] = rows;
+    if (Array.isArray(row?.responseAnnotations)) {
+      // If another field still needs the overlay, a later missing row must
+      // use this confirmed annotation array (including an explicit clear).
+      overlay.messages[sourceIndex] = { ...source, responseAnnotations: row.responseAnnotations,
+        responseAnnotationRequest: row.responseAnnotationRequest ?? source.responseAnnotationRequest };
+      continue;
+    }
+    if (!source.responseAnnotations?.length) continue;
+    if (!row) {
+      if (source.itemId && messages.some(message => message.role === "user" && message.itemId === source.itemId
+        && message.provider === final.provider && message.threadId === final.threadId && message.turnId === final.turnId)) continue;
+      messages.push(source);
+      retained = true;
+      continue;
+    }
+    messages[messages.indexOf(row)] = { ...row, responseAnnotations: source.responseAnnotations,
+      responseAnnotationRequest: row.responseAnnotationRequest ?? source.responseAnnotationRequest };
+    retained = true;
+  }
+  return retained;
+}
+
 function reconciledMessages(taskIdValue) {
   const durableMessages = projectCanonicalMessages(historyByTask.get(taskIdValue) ?? []);
   const overlays = completionOverlaysByTask.get(taskIdValue);
   const overlayMessages = [];
   for (const [turnId, overlay] of overlays ?? []) {
     const final = overlay.messages.findLast(message => message.role === "agent" && message.kind !== "subagent");
-    if (!completedConversationTurnVisible(durableMessages, {
+    const completed = completedConversationTurnVisible(durableMessages, {
       provider: final?.provider,
       threadId: final?.threadId,
       turnId,
       answer: overlay.answer,
       requireAgent: Boolean(overlay.answer),
-    })) {
+    });
+    const slot = final?.responseAnnotationReferences?.length
+      ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
+    // The canonical row can own the rendered final before its user rows
+    // arrive. Carry metadata before the message reducer retires the overlay.
+    const retainedCitation = applyOverlayCitationHandoff(durableMessages, slot, overlay, final);
+    if (!completed) {
       overlayMessages.push(...overlay.messages);
       continue;
     }
-    const references = final?.responseAnnotationReferences;
-    const slot = references?.length
-      ? canonicalTerminalCitationSlot(durableMessages, final, overlay.answer, Number(final.terminalRevision)) : -1;
-    if (slot >= 0 && !Array.isArray(durableMessages[slot].responseAnnotationReferences)) {
-      // Keep the canonical DOM identity during a same-revision body-only read.
-      durableMessages[slot] = { ...durableMessages[slot], responseAnnotationReferences: references };
-    } else overlays.delete(turnId);
+    if (!retainedCitation) overlays.delete(turnId);
   }
   if (overlays && !overlays.size) completionOverlaysByTask.delete(taskIdValue);
   const maintenanceMessages = maintenanceEventsByTask.get(taskIdValue) ?? [];
@@ -1793,9 +1841,18 @@ function observeSnapshotCitationPaint(taskIdValue, selected, started, promotedCi
   const receipt = { commandId, referenceCount };
   snapshotCitationReceipts.set(key, receipt);
   if (snapshotCitationReceipts.size > 128) snapshotCitationReceipts.delete(snapshotCitationReceipts.keys().next().value);
+  const findBody = id => document.querySelector(`[data-chat-pane] [data-message-id="${CSS.escape(id)}"] > .msg-body`);
   observeTerminalCitationPaint(taskIdValue, { ...message, revision: message.terminalRevision },
-    commandId, started, "snapshot-final",
-    `[data-chat-pane] [data-message-id="${CSS.escape(message.id)}"] > .msg-body`,
+    commandId, started, "snapshot-final", () => {
+      const overlayBody = findBody(message.id);
+      if (overlayBody) return overlayBody;
+      // A same-revision history row may render this final under its canonical
+      // DOM identity while the overlay still supplies omitted citation fields.
+      const history = historyByTask.get(taskIdValue) ?? [];
+      const slot = canonicalTerminalCitationSlot(history, message, overlay.answer, Number(message.terminalRevision));
+      const final = history[slot];
+      return final && overlayCitationItemMatches(final, message) ? findBody(final.id) : null;
+    },
     citationInputCounts(references), () => snapshotCitationReceipts.get(key) === receipt
       && completionOverlaysByTask.get(taskIdValue)?.get(turnId)?.messages.includes(message));
 }
@@ -4039,17 +4096,18 @@ function applyLiveCitationHandoff(messages, live) {
 }
 
 function refreshHistoryRanges(previous, history, messages, { replace = false, addressedMessages = [], liveUsers = null } = {}) {
+  const canRetainCitationFields = message => (message.role === "agent" && message.kind !== "subagent")
+    || (message.role === "user" && message.clientUserMessageId && Array.isArray(message.responseAnnotations));
   const retained = new Map();
   for (const range of previous) {
     for (const message of range.messages) {
-      if ((message.role === "agent" && message.kind !== "subagent")
-        || (message.role === "user" && message.clientUserMessageId && Array.isArray(message.responseAnnotations))) {
+      if (canRetainCitationFields(message)) {
         retained.set(message.id, retained.has(message.id) ? null : message);
       }
     }
   }
   for (const message of addressedMessages) {
-    if (message.role === "agent" && message.kind !== "subagent" && !retained.has(message.id)) {
+    if (canRetainCitationFields(message) && !retained.has(message.id)) {
       retained.set(message.id, message);
     }
   }
@@ -4084,7 +4142,7 @@ function refreshHistoryRanges(previous, history, messages, { replace = false, ad
       || (isFinalResponsePhase(prior?.phase) && (!message.phase || isFinalResponsePhase(message.phase)));
     // A compact reread can omit citation metadata. The same canonical final
     // may keep it, while a changed revision, item, answer or binding cannot.
-    return prior?.role === "agent" && prior.responseAnnotationReferences?.length
+    return prior?.role === "agent" && Array.isArray(prior.responseAnnotationReferences)
       && message.projectionState === "completed" && prior.projectionState === "completed"
       && message.terminalRevision > 0 && message.terminalRevision === prior.terminalRevision
       && message.provider === prior.provider && message.threadId === prior.threadId
