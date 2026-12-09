@@ -3,6 +3,16 @@ import assert from "node:assert/strict";
 import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
 import { createRuntimePerformanceSampler } from "../../src/application/runtime-performance-sampler.mjs";
 
+test("receipt diagnostics retain exact run identity without text or provider-cause guesses", () => {
+  const [span] = clientPerformanceTraceSpans({ events: [{ commandId: "original-client", stage: "ui-render",
+    outcome: "succeeded", observedAtMs: 1_000, monotonicDurationMs: 0,
+    metadata: { action: "snapshot-live-dom", runId: "run-1", turnId: "turn-1",
+       receivedText: "present", text: "private", queueReason: "provider overloaded" },
+  }] }, { now: 1_000 });
+  assert.deepEqual(span.metadata, { action: "snapshot-live-dom", runId: "run-1", turnId: "turn-1",
+     receivedText: "present" });
+});
+
 test("client trace keeps bounded timings and discards content and arbitrary metadata", () => {
   const event = { commandId: "ui-1", stage: "ui-render", outcome: "succeeded", observedAtMs: 1000,
     monotonicDurationMs: 72, metadata: { action: "messages", surface: "web", count: 10,

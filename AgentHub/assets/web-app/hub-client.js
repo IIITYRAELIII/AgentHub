@@ -9,7 +9,7 @@ const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub654.citation.3";
+const clientAssetRevision = "hub353.codex-wait.1";
 const documentInstanceId = commandTrace.newId();
 commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
@@ -1107,23 +1107,42 @@ function observeLiveCitationPaint(id, live, run, started) {
   if (!scheduled) receipt.retry = true;
 }
 
-function observeFirstResponsePaint(taskIdValue, live, started) {
-  const commandId = liveUserMessagesByTask.get(taskIdValue)?.clientUserMessageId;
-  const turnId = live?.turnId;
-  if (!commandId || !turnId || !live?.text?.trim() || firstResponsePaints.get(taskIdValue) === turnId) return;
+function observeFirstResponsePaint(taskIdValue, live, run, started) {
+  const commandId = run?.clientUserMessageId;
+  const { provider, threadId, turnId } = live ?? {};
+  const codex = provider === "codex";
+  if (!commandId || !turnId || run.turnId !== turnId || live.operationKind !== "user-turn") return;
+  if (!live.text?.trim() && !(codex && (live.reasoning?.trim()
+    || live.activityGroups.some((group) => group?.reasoning?.trim())))) return;
+  const runId = boundedTraceIdentifier(run.id);
+  const key = JSON.stringify([provider, threadId, turnId, runId, commandId]);
+  if (firstResponsePaints.get(taskIdValue) === key) return;
   const showing = () => selectedTaskId === taskIdValue && document.documentElement.dataset.view === "chat";
   if (!showing()) return;
   firstResponsePaints.delete(taskIdValue);
-  firstResponsePaints.set(taskIdValue, turnId);
+  firstResponsePaints.set(taskIdValue, key);
   if (firstResponsePaints.size > 128) firstResponsePaints.delete(firstResponsePaints.keys().next().value);
   const clear = () => {
-    if (firstResponsePaints.get(taskIdValue) === turnId) firstResponsePaints.delete(taskIdValue);
+    if (firstResponsePaints.get(taskIdValue) === key) firstResponsePaints.delete(taskIdValue);
+  };
+  const current = () => {
+    const active = liveCardsByTask.get(taskIdValue);
+    return showing() && document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === taskIdValue
+      && active?.provider === provider && active.threadId === threadId && active.turnId === turnId
+      && active.runId === runId
+      && liveUserMessagesByTask.get(taskIdValue)?.clientUserMessageId === commandId;
   };
   const scheduled = commandTrace.afterPaint("ui-render", "message-first-content-paint", started, commandId,
-    { turnId, clientAssetRevision, documentInstanceId }, () => {
-      const body = document.querySelector(".msg-live:not(.stream-chat-preview-live-card) [data-live-body]");
-      return { outcome: body?.textContent?.trim() && body.getClientRects().length ? "succeeded" : "failed" };
-    }, () => showing() && liveCardsByTask.get(taskIdValue)?.turnId === turnId,
+    { runId, provider, threadId, turnId, streamId: taskIdValue, clientAssetRevision, documentInstanceId }, () => {
+      const scroll = document.querySelector("[data-chat-pane] [data-chat-scroll]");
+      const card = scroll?.querySelector("[data-chat-live]");
+      const textNodes = card?.querySelectorAll(codex
+        ? "[data-live-body], [data-live-reasoning], [data-live-trace] .turn-trace-reasoning"
+        : "[data-live-body]");
+      const visible = !card?.hidden && [...(textNodes ?? [])].some((node) =>
+        node.textContent?.trim() && node.getClientRects().length && liveFinalIntersectsViewport(node, scroll));
+      return { outcome: visible ? "succeeded" : "failed" };
+    }, current,
     outcome => { if (outcome !== "succeeded") clear(); });
   if (!scheduled) clear();
 }
@@ -2088,6 +2107,7 @@ function updateLiveMessage(taskIdValue, selected) {
     responseAnnotationReferences: references ?? (sameLiveFinal ? previousLive.responseAnnotationReferences : []),
     threadId: selected.threadId,
     turnId: run.turnId,
+    runId: boundedTraceIdentifier(run.id),
     itemId: run.responseItemId ?? null,
     provider: selected.provider,
     operationKind: String(run.operationKind ?? "unknown"),
@@ -2956,7 +2976,8 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
   const streamId = String(task.streamId ?? "").trim()
     || `legacy:${String(task.provider ?? "").trim()}:${String(task.threadId ?? "").trim()}`;
   const answerAt = Date.parse(task.lastAnswerAt ?? "") || 0;
-  const activity = window.AgentHubMessageProjection.userRunActivity(projectedActiveUserRun(id, task));
+  const activeRun = projectedActiveUserRun(id, task);
+  const activity = window.AgentHubMessageProjection.userRunActivity(activeRun);
   const running = activity.running;
   const unknown = activity.unknown || task.activityUnknown === true;
   const queue = unreadAnswerQueue(task);
@@ -3015,6 +3036,9 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     openQuestion: projectedTaskApprovals(snapshot, task, serverSelected)
       .some(approval => approval.questions?.length && approval.state !== "dispatching"),
     running,
+    providerAccepted: running && Boolean(activeRun?.turnId)
+      && activeRun.providerStart?.turnId === activeRun.turnId
+      && ["accepted-awaiting-first-event", "observed"].includes(activeRun.providerStart.state),
     selected: id === effectiveSelectedId,
     maintenance: task.maintenance ?? null,
     context: task.run?.context ?? task.context ?? null,
@@ -3501,7 +3525,7 @@ function selectedRunFacts(snapshot, id) {
     task.provider, task.threadId, task.streamId,
   ) === id) ?? (!id ? tasks.find((task) => task.selected === true) : null);
   if (!selected) return { run: "unknown", providerStart: "missing", unread: null, clientId: "", turnId: "",
-    provider: "", threadId: "", streamId: "", finalTurnId: "", finalRevision: "" };
+    provider: "", threadId: "", streamId: "", runId: "", receivedText: "unknown", finalTurnId: "", finalRevision: "" };
   const run = selected.run;
   const active = selected.running === true && run?.operationKind === "user-turn"
     && run?.projectionState === "active" && Boolean(String(run?.turnId ?? "").trim());
@@ -3512,7 +3536,11 @@ function selectedRunFacts(snapshot, id) {
     providerStart: run?.providerStart || selected.providerStart ? "present" : "missing",
     unread: selected.unread === true,
     clientId: boundedTraceIdentifier(run?.clientUserMessageId),
+    runId: boundedTraceIdentifier(run?.id),
     turnId: boundedTraceIdentifier(run?.turnId),
+    receivedText: run?.turnId && run.providerStart?.turnId === run.turnId
+      ? Number(run.providerStart.firstContentAtMs) > 0 ? "present" : "absent"
+      : "unknown",
     provider: boundedTraceIdentifier(selected.provider),
     threadId: boundedTraceIdentifier(selected.threadId),
     streamId: boundedTraceIdentifier(selected.streamId),
@@ -3529,7 +3557,7 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
   const key = [decision, id, previous.run, next.run, previous.providerStart,
     next.providerStart, previous.turnId, next.turnId, previous.clientId, next.clientId,
     previous.finalTurnId, next.finalTurnId, previous.finalRevision, next.finalRevision,
-    previous.unread, next.unread,
+    previous.unread, next.unread, next.runId, next.receivedText,
     releaseId].join("\0");
   const at = Date.now();
   if (lastSnapshotGateTrace.key === key && at - lastSnapshotGateTrace.at < 30_000) return;
@@ -3540,6 +3568,7 @@ function traceSnapshotGate(snapshot, { decision, id = selectedTaskId, before = l
     decision, documentInstanceId, clientAssetRevision, serverReleaseId: releaseId,
     snapshotVersion: boundedTraceIdentifier(snapshot?.version),
     requestTraceId, turnId: next.turnId || previous.turnId,
+    runId: next.runId || previous.runId, receivedText: next.receivedText,
     beforeTurnId: previous.turnId, afterTurnId: next.turnId,
     finalTurnId: next.finalTurnId, finalRevision: next.finalRevision,
     provider: next.provider || previous.provider,
@@ -3832,7 +3861,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       if (stableTaskId === effectiveSelectedId) {
         observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot),
           task.run?.responseAnnotationReferences);
-        observeFirstResponsePaint(stableTaskId, live, liveStarted);
+        observeFirstResponsePaint(stableTaskId, live, task.run, liveStarted);
         observeLiveCitationPaint(stableTaskId, live, task.run, liveStarted);
       }
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(

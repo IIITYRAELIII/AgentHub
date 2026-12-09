@@ -744,6 +744,10 @@ in retained history. The final body stays below the timeline and remains
 visible when it is closed. Exact provider item identities and observed
 preceding user items establish interleaving. Retained entries without that
 evidence keep their existing trace order and tool group.
+An exact active Codex turn with no known work reports that it is awaiting an
+update. Confirmed acceptance stays distinguishable from a user-item echo and
+from the first substantive output. Known current activity and approval keep
+their own presentation, and Hub receipt of text is distinct from browser paint.
 The explicit streaming final keeps
 its own answer body and citations even when text repeats across distinct native
 items. Partial answers survive interrupted history and remain addressable by

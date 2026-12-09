@@ -104,6 +104,8 @@ export function taskOccupancyIdentity(value) {
 
 const PROVIDER_TELEMETRY_SAMPLE_INTERVAL_MS = 250;
 const PROVIDER_TELEMETRY_TIMELINE_LIMIT = 32;
+export const CODEX_WAITING_FOR_UPDATE = "Ожидаем обновления от Codex…";
+export const CODEX_ACCEPTED_WAITING = "Codex принял ход. Ожидаем обновления…";
 
 function eventTimeMs(value = Date.now()) {
   const timestamp = value instanceof Date
@@ -122,10 +124,10 @@ function providerStartForTurn(run, turnId) {
 }
 
 function baselineTimeMs(providerStart) {
-  const numeric = Number(providerStart?.turnStartedAtMs);
+  const numeric = optionalTimeMs(providerStart?.turnStartedAtMs);
   if (Number.isFinite(numeric)) return numeric;
   const timestamp = Date.parse(String(providerStart?.acceptedAt ?? providerStart?.requestedAt ?? ""));
-  return Number.isFinite(timestamp) ? timestamp : null;
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
 }
 
 function recordMaximumGap(providerStart, key, previousAtMs, occurredAtMs) {
@@ -163,7 +165,7 @@ function optionalTimeMs(value) {
     : typeof value === "string"
       ? Date.parse(value)
       : Number(value);
-  return Number.isFinite(timestamp) ? timestamp : null;
+  return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
 }
 
 export function markProviderTurnEvent(run, {
@@ -175,10 +177,10 @@ export function markProviderTurnEvent(run, {
   const providerStart = providerStartForTurn(run, turnId);
   if (!providerStart) return false;
   const occurredAtMs = eventTimeMs(occurredAt);
-  if (method === "turn/started" && !Number.isFinite(Number(providerStart.turnStartedAtMs))) {
+  if (method === "turn/started" && optionalTimeMs(providerStart.turnStartedAtMs) == null) {
     providerStart.turnStartedAtMs = occurredAtMs;
   }
-  const previousAtMs = Number(providerStart.lastEventAtMs);
+  const previousAtMs = optionalTimeMs(providerStart.lastEventAtMs);
   const baselineAtMs = Number.isFinite(previousAtMs) ? previousAtMs : baselineTimeMs(providerStart);
   recordMaximumGap(providerStart, "maxEventGapMs", baselineAtMs, occurredAtMs);
   const exactPhase = String(phase ?? "").trim();
@@ -214,12 +216,12 @@ export function markProviderTurnContent(run, {
   const providerStart = providerStartForTurn(run, turnId);
   if (!providerStart) return false;
   const occurredAtMs = eventTimeMs(occurredAt);
-  const previousContentAtMs = Number(providerStart.lastContentAtMs);
+  const previousContentAtMs = optionalTimeMs(providerStart.lastContentAtMs);
   const contentBaselineAtMs = Number.isFinite(previousContentAtMs)
     ? previousContentAtMs
     : baselineTimeMs(providerStart);
   recordMaximumGap(providerStart, "maxContentGapMs", contentBaselineAtMs, occurredAtMs);
-  const firstContent = !Number.isFinite(Number(providerStart.firstContentAtMs));
+  const firstContent = optionalTimeMs(providerStart.firstContentAtMs) == null;
   if (firstContent) {
     providerStart.firstContentAtMs = occurredAtMs;
     appendProviderTelemetryMilestone(providerStart, {
@@ -235,12 +237,12 @@ export function markProviderTurnContent(run, {
   const exactKind = String(kind ?? "").trim() || "reasoning";
   providerStart.phase = exactKind === "answer" ? "answering" : exactKind;
   if (visible) {
-    const previousVisibleAtMs = Number(providerStart.lastVisibleAtMs);
+    const previousVisibleAtMs = optionalTimeMs(providerStart.lastVisibleAtMs);
     const visibleBaselineAtMs = Number.isFinite(previousVisibleAtMs)
       ? previousVisibleAtMs
       : baselineTimeMs(providerStart);
     recordMaximumGap(providerStart, "maxVisibleGapMs", visibleBaselineAtMs, occurredAtMs);
-    const firstVisible = !Number.isFinite(Number(providerStart.firstVisibleAtMs));
+    const firstVisible = optionalTimeMs(providerStart.firstVisibleAtMs) == null;
     if (firstVisible) {
       providerStart.firstVisibleAtMs = occurredAtMs;
       appendProviderTelemetryMilestone(providerStart, {
@@ -420,7 +422,8 @@ export function markProviderTurnAccepted(run, {
     firstEventAt: null,
     firstEventMethod: null,
   };
-  run.progressStage = `${providerLabel(provider)} принял ход. Ожидается первый ответ…`;
+  run.progressStage = provider === "codex"
+    ? CODEX_ACCEPTED_WAITING : `${providerLabel(provider)} принял ход. Ожидается первый ответ…`;
   run.lastMeaningfulProgressAt = acceptedAtIso;
   return run.providerStart;
 }
@@ -446,7 +449,7 @@ export function markProviderFirstEvent(run, {
     firstEventAt,
     firstEventMethod: String(method ?? "").trim() || null,
   };
-  run.progressStage = `${providerLabel(provider)} начал отвечать…`;
+  if (provider !== "codex") run.progressStage = `${providerLabel(provider)} начал отвечать…`;
   run.lastMeaningfulProgressAt = firstEventAt;
   return true;
 }

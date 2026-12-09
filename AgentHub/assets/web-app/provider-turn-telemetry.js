@@ -21,8 +21,8 @@
   function milestoneLabel(item) {
     const type = String(item?.type ?? "");
     const phase = String(item?.phase ?? "");
-    if (type === "first-content") return "Первый текст от модели";
-    if (type === "first-visible") return "Первый видимый ответ";
+    if (type === "first-content") return "Первый текст получен Hub";
+    if (type === "first-visible") return "Первый текст ответа получен Hub";
     if (type === "compaction-started") return "Началась свёртка контекста";
     if (type === "compaction-completed") return "Свёртка контекста завершена";
     if (type === "completed") return "Ход завершён";
@@ -53,10 +53,10 @@
         rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие модели", detail: "" });
       }
       if (measurement?.firstContentMs != null) {
-        rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст от модели", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст получен Hub", detail: "" });
       }
       if (measurement?.firstVisibleMs != null) {
-        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый видимый ответ", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый текст ответа получен Hub", detail: "" });
       }
     }
     return rows
@@ -76,11 +76,12 @@
       acceptedAt: timestampMs(record.acceptedAtMs),
       turnStartedAtMs: timestampMs(record.turnStartedAtMs),
       firstEventAt: timestampMs(record.firstEventAtMs),
-      firstContentAtMs: timestampMs(record.firstContentAtMs),
-      firstVisibleAtMs: timestampMs(record.firstVisibleAtMs),
+      // Zero is the legacy missing-value serialization, not a 1970 receipt.
+      firstContentAtMs: timestampMs(record.firstContentAtMs) || null,
+      firstVisibleAtMs: timestampMs(record.firstVisibleAtMs) || null,
       lastEventAtMs: timestampMs(record.lastEventAtMs),
-      lastContentAtMs: timestampMs(record.lastContentAtMs),
-      lastVisibleAtMs: timestampMs(record.lastVisibleAtMs),
+      lastContentAtMs: timestampMs(record.lastContentAtMs) || null,
+      lastVisibleAtMs: timestampMs(record.lastVisibleAtMs) || null,
       completedAtMs: timestampMs(record.completedAtMs),
       ...(failed ? { failedAt: timestampMs(record.completedAtMs) } : {}),
       phase: String(record.finalPhase ?? "completed") || "completed",

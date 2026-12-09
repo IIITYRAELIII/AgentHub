@@ -19,3 +19,10 @@ test("another turn's live text cannot label the selected turn as answering", () 
   assert.equal(api.dialogListPresentation(task, { live }).status, "Готовит ответ");
   assert.equal(api.dialogListPresentation(task, { live: { ...live, turnId: "current" } }).status, "Отвечает");
 });
+
+test("an accepted quiet Codex turn waits for Codex even with a stale live card", () => {
+  const task = { provider: "codex", threadId: "thread", running: true, providerAccepted: true, run: { turnId: "current" } };
+  const live = { provider: "codex", threadId: "thread", turnId: "previous", operationKind: "user-turn", projectionState: "active", text: "old answer" };
+  assert.equal(api.dialogListPresentation(task, { live }).status, "Ожидает Codex");
+  assert.equal(api.dialogListPresentation(task, { live: { ...live, turnId: "current" } }).status, "Отвечает");
+});

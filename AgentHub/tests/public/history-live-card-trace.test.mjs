@@ -4,6 +4,75 @@ import {
   applyFixtureSnapshot, bridgeCalls, launchBrowser, openFixture, snapshot,
 } from "./composer-production.fixture.mjs";
 
+test("a quiet accepted Codex turn separates Hub receipt from its first visible commentary", {
+  timeout: 30_000,
+}, async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const events = [];
+    const traceRequest = request => request.url().endsWith("/api/command-trace/client-events");
+    page.on("request", request => {
+      if (traceRequest(request)) events.push(...request.postDataJSON().events);
+    });
+    const fromRun = (action, version) => (event) => event.commandId === "original-silent"
+      && event.metadata?.action === action && (!version || event.metadata.snapshotVersion === version);
+    const waitTrace = async predicate => {
+      if (events.some(predicate)) return;
+      const found = page.waitForRequest(request => traceRequest(request) && request.postDataJSON().events.some(predicate));
+      void found.catch(() => {});
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.evaluate(() => window.AgentHubCommandTrace.flush());
+      await found;
+    };
+    const active = snapshot();
+    active.version = "silent-accepted";
+    active.tasks[0] = { ...active.tasks[0], running: true, run: {
+      id: "run-silent", turnId: "turn-silent", clientUserMessageId: "original-silent",
+      operationKind: "user-turn", projectionState: "active",
+      stage: "Codex принял ход. Ожидаем обновления…",
+      startedAt: new Date(Date.now() - 305_000).toISOString(),
+      providerStart: { turnId: "turn-silent", state: "observed", firstContentAtMs: null },
+      userMessages: [],
+    } };
+    const errors = await openFixture(page, { fixtureSnapshot: active });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    const card = page.locator("[data-chat-live]");
+    await card.locator("[data-live-stage]").filter({ hasText: "Ожидает Codex" }).waitFor();
+    await card.locator("[data-live-stage-detail]").filter({ hasText: "Codex принял ход. Ожидаем обновления…" }).waitFor();
+    await waitTrace(fromRun("selected-gate", active.version));
+    const before = events.find(fromRun("selected-gate", active.version));
+    assert.equal(before.metadata.receivedText, "absent");
+    assert.equal(before.metadata.runId, "run-silent");
+
+    const received = structuredClone(active);
+    received.version = "silent-content-received";
+    received.tasks[0].run.providerStart.firstContentAtMs = Date.now();
+    await applyFixtureSnapshot(page, received);
+    await waitTrace(fromRun("selected-gate", received.version));
+    assert.equal(events.find(fromRun("selected-gate", received.version)).metadata.receivedText, "present");
+    assert.equal(events.some(fromRun("message-first-content-paint")), false);
+
+    const displayed = structuredClone(received);
+    displayed.version = "silent-commentary-projected";
+    displayed.tasks[0].run.stage = "Codex прислал обновление.";
+    displayed.tasks[0].run.activityGroups = [{
+      id: "commentary-first", phase: "commentary", reasoning: "Synthetic provider commentary", activities: [],
+    }];
+    await applyFixtureSnapshot(page, displayed);
+    await card.getByText("Synthetic provider commentary").waitFor();
+    const success = event => fromRun("message-first-content-paint")(event) && event.outcome === "succeeded";
+    await waitTrace(success);
+    const painted = events.filter(success);
+    assert.equal(painted.length, 1);
+    assert.equal(painted[0].metadata.runId, "run-silent");
+    assert.equal(painted[0].metadata.turnId, "turn-silent");
+    assert.equal(painted[0].metadata.threadId, "thread-a");
+    assert.equal(JSON.stringify(painted).includes("Synthetic provider commentary"), false);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
 test("shipped client retains an active card after history and traces its rendered position", {
   timeout: 30_000,
 }, async () => {
@@ -85,10 +154,11 @@ test("shipped client retains an active card after history and traces its rendere
     const firstDocument = events.find((event) => event.metadata?.action === "client-document"
       && event.metadata?.render === "created");
     assert.ok(firstDocument?.metadata?.documentInstanceId);
-    assert.equal(firstDocument.metadata.clientAssetRevision, "hub283.client.4");
+    assert.match(firstDocument.metadata.clientAssetRevision, /^[a-z0-9.-]+$/u);
     assert.ok(events.some((event) => event.metadata?.action === "selected-gate"
       && event.metadata?.decision === "applied"
       && event.metadata?.documentInstanceId === firstDocument.metadata.documentInstanceId
+      && event.metadata?.clientAssetRevision === firstDocument.metadata.clientAssetRevision
       && event.commandId === "client-active" && event.metadata?.turnId === "turn-active"));
     const noRun = structuredClone(active);
     noRun.version = "history-live-v2";

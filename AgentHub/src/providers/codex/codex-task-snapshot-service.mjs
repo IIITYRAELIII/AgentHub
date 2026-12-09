@@ -1,4 +1,5 @@
 import { normalizeProviderRunTerminalStatus } from "../../domain/provider-run-terminal.mjs";
+import { CODEX_ACCEPTED_WAITING, CODEX_WAITING_FOR_UPDATE, providerTurnAcceptance } from "../../domain/task-runs.mjs";
 import { preserveRunActivityAnnotationTargets, retainPartialAnswerGroups } from "../../domain/run-activity.mjs";
 import { codexAssistantResponseProjection, preferredResponseAnnotationTarget, responseAnnotationTargetAtIndex } from "../../domain/codex-response-annotation.mjs";
 import {
@@ -22,7 +23,11 @@ function requiredFunction(value, name) {
 }
 
 export function describeCodexItem(item, completed) {
-  if (!item || typeof item !== "object") return completed ? "Этап завершён." : "Выполняется следующий этап…";
+  if (!item || typeof item !== "object") return completed ? "Этап завершён." : CODEX_WAITING_FOR_UPDATE;
+  if (item.type === "userMessage") return CODEX_WAITING_FOR_UPDATE;
+  if (item.type === "agentMessage") {
+    return String(item.text ?? "").trim() ? "Codex прислал обновление." : CODEX_WAITING_FOR_UPDATE;
+  }
   const mark = completed ? "✓" : "⚙";
   if (item.type === "commandExecution") {
     const command = String(item.command ?? "команда").replace(/\s+/g, " ").slice(0, 180);
@@ -35,7 +40,13 @@ export function describeCodexItem(item, completed) {
   if (item.type === "imageView") return `${mark} ${completed ? "Изображение изучено" : "Изучается изображение…"}`;
   if (item.type === "reasoning") return completed ? "Этап анализа завершён; ход продолжается." : "Анализирую поток…";
   if (item.type === "plan") return completed ? "✓ План подготовлен." : "Составляю план…";
-  return completed ? "Этап завершён." : "Выполняется следующий этап…";
+  return completed ? "Этап завершён." : CODEX_WAITING_FOR_UPDATE;
+}
+
+function activeStage(run, stage = CODEX_WAITING_FOR_UPDATE) {
+  return stage === CODEX_WAITING_FOR_UPDATE && providerTurnAcceptance(run).accepted
+    && !(Number(run.providerStart.firstContentAtMs) > 0)
+    ? CODEX_ACCEPTED_WAITING : stage;
 }
 
 function codexTurnTimestamp(value) {
@@ -195,7 +206,7 @@ export class CodexTaskSnapshotService {
           activityUnknown: interrupted || (!active && !state.completed),
           status: state.completed ? state.terminalStatus : active ? "inProgress" : "unknown",
           stage: active
-            ? "Выполняется следующий этап…"
+             ? activeStage(run)
             : interrupted
               ? "Поток прерван вместе с клиентом Codex."
               : state.finalAnswer ? "Поток завершён." : "Поток остановлен или неактивен.",
@@ -249,7 +260,7 @@ export class CodexTaskSnapshotService {
         activityUnknown: (!state.active || confirmCurrentActivity) && !state.completed,
         status: state.completed ? state.terminalStatus : state.active ? "inProgress" : "unknown",
         stage: state.active
-          ? "Выполняется следующий этап…"
+           ? activeStage(run)
           : state.finalAnswer ? "Поток завершён." : "Поток остановлен или неактивен.",
         executionOwner,
       });
@@ -266,6 +277,7 @@ export class CodexTaskSnapshotService {
     const completedAtMs = Number(activity.completedAtMsByTurnId?.[turn.id]);
     const snapshot = {
       ...turnSnapshot,
+      stage: turnSnapshot.active ? activeStage(run, turnSnapshot.stage) : turnSnapshot.stage,
       turnId: turn.id,
       activeTurnCount: activity.activeTurnIds.length || (turn?.status === "inProgress" ? 1 : 0),
       activityAtMs: Number(activity.activityAtMsByTurnId?.[turn.id]) || activity.lastActivityAtMs,
@@ -302,7 +314,8 @@ export class CodexTaskSnapshotService {
         ...(responseItem?.id ? { responseItem: structuredClone(responseItem), responseObservationRevision } : {}),
         ...(responseItems.length ? { responseItems } : {}),
         ...(confirmCurrentActivity && !nativeCurrentActive ? { activityUnknown: true } : {}),
-        stage: d.describeItem(turn.items?.at(-1), false) };
+         stage: snapshot.waitingOnApproval
+           ? snapshot.stage : activeStage(run, d.describeItem(turn.items?.at(-1), false)) };
     }
     if (!rolloutState.completed) {
       return {

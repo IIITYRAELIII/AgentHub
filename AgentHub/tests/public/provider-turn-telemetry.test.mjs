@@ -10,6 +10,16 @@ async function telemetryApi(runtime = {}) {
   return window.AgentHubProviderTurnTelemetry;
 }
 
+test("legacy zero content timestamps remain unknown instead of a claimed browser-visible answer", async () => {
+  const { providerStartFromTelemetry } = await telemetryApi();
+  const restored = providerStartFromTelemetry({ provider: "codex", threadId: "thread-1", turnId: "turn-1",
+    status: "completed", firstContentAtMs: 0, firstVisibleAtMs: 0, lastContentAtMs: 0, lastVisibleAtMs: 0 });
+  assert.equal(restored.firstContentAtMs, null);
+  assert.equal(restored.firstVisibleAtMs, null);
+  assert.equal(restored.lastContentAtMs, null);
+  assert.equal(restored.lastVisibleAtMs, null);
+});
+
 function fakeElement({ open = false, hidden = false } = {}) {
   const listeners = new Map();
   return {
@@ -65,7 +75,7 @@ test("turn timeline stays ordered and uses the provider baseline", async () => {
     ],
   }, {});
   assert.deepEqual(rows.map((row) => row.elapsed), [1_000, 3_000]);
-  assert.deepEqual(rows.map((row) => row.label), ["Первый текст от модели", "Первый видимый ответ"]);
+  assert.deepEqual(rows.map((row) => row.label), ["Первый текст получен Hub", "Первый текст ответа получен Hub"]);
 });
 
 test("persisted telemetry restores the provider-start timeline after reload", async () => {

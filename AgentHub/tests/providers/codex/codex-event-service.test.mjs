@@ -14,8 +14,11 @@ import { LocalTaskSyncStore } from "../../../src/infrastructure/persistence/task
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { TaskRunRegistry, markProviderTurnRequested } from "../../../src/domain/task-runs.mjs";
+import {
+  TaskRunRegistry, markProviderTurnAccepted, markProviderTurnRequested, providerTurnTelemetrySnapshot,
+} from "../../../src/domain/task-runs.mjs";
 import { EventEmitter, once } from "node:events";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { CodexAppServerTransport } from "../../../src/providers/codex/codex-app-server-transport.mjs";
 import { observer, row } from "./codex-rollout-answer.fixture.mjs";
@@ -27,6 +30,7 @@ import { CodexRunFinalizer } from "../../../src/providers/codex/codex-run-finali
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { CommandTraceWorkerStore } from "../../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { ManagedRunHistoryService } from "../../../src/application/managed-run-history-service.mjs";
 
 test("native ImageGen output reaches the exact durable final without holding text on pending I/O", { timeout: 15_000 }, async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-native-image-"));
@@ -302,6 +306,231 @@ test("active quote native item provenance agrees across event rollout history an
     assert.equal(unbound.activityGroups[0].sourceItemId,undefined);
     assert.equal(codexTraceEntry({type:'response_item',payload:{type:'reasoning',summary:[{type:'summary_text',text:'Unbound'}]}}).sourceItemId,undefined);
   } finally {store?.close();await rm(temp,{recursive:true,force:true});}
+});
+
+for (const classes of [[false, false], [true, true], [true, false, false, true, true],
+  [false, true, true, false, false], [true, false, true, false, true, false]]) {
+  test(`one drain preserves same-item replay/live segments ${classes.map((value) => value ? "replay" : "live").join("->")}`, { timeout: 5_000 }, async () => {
+    const run = { id: "mixed-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };
+    markProviderTurnAccepted(run, { turnId: run.turnId });
+    const service = createService(run);
+    const seen = [];
+    const errors = [];
+    const child = Object.assign(new EventEmitter(), { pid: 123,
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    const transport = new CodexAppServerTransport({ spawnProcess: async () => child,
+      createInterfaceImpl: createInterface,
+      stopProcessTree: async () => true, onStderr: () => {}, onMessageError: (error) => errors.push(error),
+      onMessage: async (message) => {
+        const handling = service.handle(message);
+        seen.push({ replay: message.params.agentHubHydrationReplay === true, delta: message.params.delta,
+          firstContent: run.providerStart.firstContentAtMs ?? null });
+        await handling;
+      },
+    });
+    const expected = [];
+    let firstLiveAt;
+    try {
+      await transport.start();
+      for (const [index, replay] of classes.entries()) {
+        const delta = `part-${index};`;
+        const previous = expected.at(-1);
+        if (previous?.replay === replay) previous.delta += delta;
+        else expected.push({ replay, delta });
+        const message = { method: "item/agentMessage/delta", params: {
+          threadId: run.threadId, turnId: run.turnId, itemId: "same-answer", delta,
+        } };
+        if (replay) {
+          const written = new Promise((resolve) => child.stdin.once("data", (chunk) => resolve(JSON.parse(String(chunk).trim()))));
+          const reading = transport.readThread(run.threadId, { fresh: true, includeTurns: false, applySnapshot: async () => {} });
+          const rpc = await written;
+          child.stdout.write(`${JSON.stringify(message)}\n${JSON.stringify({ id: rpc.id, result: { thread: { id: run.threadId } } })}\n`);
+          await reading;
+        } else {
+          firstLiveAt ??= Date.now();
+          child.stdout.write(`${JSON.stringify(message)}\n`);
+        }
+      }
+      assert.equal(seen.length, 0, "actual hydration flushes and fresh deltas are queued before the same scheduled drain");
+      await new Promise(setImmediate);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(seen.map(({ replay, delta }) => ({ replay, delta })), expected,
+        "coalescing preserves every provenance transition and its order instead of relabelling mixed text");
+      assert.equal(run.responseText, classes.map((_value, index) => `part-${index};`).join(""));
+      if (firstLiveAt === undefined) assert.equal(run.providerStart.firstContentAtMs ?? null, null);
+      else assert.ok(run.providerStart.firstContentAtMs >= firstLiveAt);
+      if (classes[0]) assert.equal(seen[0].firstContent, null, "the initial replay segment cannot invent a fresh receipt");
+    } finally { child.emit("exit", 0, null); }
+  });
+}
+
+for (const method of ["item/completed", "turn/completed"]) {
+  for (const hydration of [false, true]) {
+    test(`${hydration ? "hydrated" : "ordinary"} ${method} preserves completion without fabricating replay receipt`, { timeout: 5_000 }, async () => {
+      const run = { id: "completion-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };
+      markProviderTurnAccepted(run, { turnId: run.turnId });
+      let completed = 0;
+      const service = createService(run, {
+        forEvent: ({ threadId, turnId }) => threadId === run.threadId && turnId === run.turnId ? run : null,
+        completeManaged: async () => { completed += 1; },
+      });
+      const child = Object.assign(new EventEmitter(), { pid: 123,
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      let delivered;
+      let deliveryError;
+      const delivery = new Promise((resolve, reject) => { delivered = resolve; deliveryError = reject; });
+      let replay;
+      const transport = new CodexAppServerTransport({ spawnProcess: async () => child,
+        stopProcessTree: async () => true, onStderr: () => {}, onMessageError: deliveryError,
+        onMessage: async (message) => {
+          try { replay = message.params.agentHubHydrationReplay; await service.handle(message); delivered(); }
+          catch (error) { deliveryError(error); }
+        },
+      });
+      const item = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Synthetic completed answer" };
+      const message = { method, params: { threadId: run.threadId,
+        ...(method === "turn/completed" ? { turn: { id: run.turnId, status: "completed", items: [item] } }
+          : { turnId: run.turnId, item }),
+      } };
+      let reading;
+      try {
+        await transport.start();
+        const before = Date.now();
+        if (hydration) {
+          const request = new Promise((resolve) => child.stdin.once("data", (chunk) => resolve(JSON.parse(String(chunk).trim()))));
+          reading = transport.readThread(run.threadId, { fresh: true, includeTurns: false, applySnapshot: async () => {} });
+          const rpc = await request;
+          child.stdout.write(`${JSON.stringify(message)}\n${JSON.stringify({ id: rpc.id, result: { thread: { id: run.threadId, turns: [] } } })}\n`);
+          await reading;
+        } else child.stdout.write(`${JSON.stringify(message)}\n`);
+        await delivery;
+        assert.equal(replay === true, hydration, "actual hydration provenance survives the ordinary notification drain");
+        if (hydration) {
+          assert.equal(run.providerStart.firstContentAtMs ?? null, null);
+          assert.equal(run.providerStart.firstVisibleAtMs ?? null, null);
+          assert.equal(run.providerStart.firstEventAt ?? null, null);
+        } else {
+          assert.ok(run.providerStart.firstContentAtMs >= before);
+          assert.ok(run.providerStart.firstVisibleAtMs >= before);
+          assert.ok(Date.parse(run.providerStart.firstEventAt) >= before);
+        }
+        assert.equal(run.responseText, item.text, "replay classification does not discard completed content");
+        assert.equal(completed, method === "turn/completed" ? 1 : 0, "terminal lifecycle still reaches its existing owner");
+      } finally {
+        child.emit("exit", 0, null);
+        await Promise.allSettled([reading]);
+      }
+    });
+  }
+}
+
+for (const method of ["item/started", "item/completed", "turn/completed"]) {
+  test(`delayed provider timestamp on ${method} cannot backdate the Hub first-event trace`, async () => {
+    const run = { id: "receive-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running",
+      clientUserMessageId: "original-command", streamId: "stream-1" };
+    markProviderTurnAccepted(run, { turnId: run.turnId });
+    const service = createService(run);
+    const before = Date.now();
+    const providerTime = before - 60_000;
+    const item = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Synthetic answer" };
+    await service.handle({ method, params: { threadId: run.threadId,
+      ...(method === "turn/completed" ? { turn: { id: run.turnId, status: "completed", items: [item] } }
+        : { turnId: run.turnId, item }),
+      ...(method === "item/started" ? { startedAtMs: providerTime } : { completedAtMs: providerTime }),
+    } });
+    const receivedBy = Date.now();
+    const spans = [];
+    const history = [];
+    const owner = new ManagedRunHistoryService({
+      taskSyncStore: { history: () => history, recordHistory: async () => {}, save: async () => {} },
+      mergeActiveHistory: (target, input) => target.push({ id: input.turnId, messages: [] }),
+      hubExecutionOwner: "hub", nowIso: () => new Date().toISOString(), nowMs: Date.now,
+      commandTrace: { recordBestEffort: (span) => spans.push(span) },
+    });
+    const result = await owner.persist(run, { active: false, status: "completed", terminalRevision: 1 });
+    assert.equal(result.failed, undefined);
+    const first = spans.find((span) => span.stage === "first-event");
+    assert.equal(first.commandId, run.clientUserMessageId);
+    assert.deepEqual(first.metadata, { provider: "codex", threadId: run.threadId, turnId: run.turnId,
+      runId: run.id, streamId: run.streamId, boundary: "hub-received" });
+    assert.ok(first.observedAtMs >= before && first.observedAtMs <= receivedBy,
+      "Hub receipt is measured at handler entry, not supplied provider time or later history persistence");
+    if (method === "turn/completed") assert.equal(run.providerStart.completedAtMs, providerTime,
+      "the existing provider lifecycle clock is not replaced by the receipt clock");
+  });
+}
+
+test("ordinary coalesced transport deltas reach real content telemetry instead of being classified as hydration replay", { timeout: 5_000 }, async () => {
+  const run = { id: "coalesced-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };
+  markProviderTurnAccepted(run, { turnId: run.turnId });
+  const service = createService(run);
+  const child = Object.assign(new EventEmitter(), { pid: 123,
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  let delivered;
+  let deliveryError;
+  const delivery = new Promise((resolve, reject) => { delivered = resolve; deliveryError = reject; });
+  const transport = new CodexAppServerTransport({ spawnProcess: async () => child,
+    stopProcessTree: async () => true, onStderr: () => {},
+    onMessage: async (message) => { try { await service.handle(message); delivered(); } catch (error) { deliveryError(error); } },
+  });
+  try {
+    await transport.start();
+    const before = Date.now();
+    child.stdout.write(["First", " second"].map((delta) => JSON.stringify({ method: "item/agentMessage/delta",
+      params: { threadId: run.threadId, turnId: run.turnId, itemId: "answer-1", delta },
+    })).join("\n") + "\n");
+    await delivery;
+    assert.equal(run.responseText, "First second");
+    assert.ok(run.providerStart.firstContentAtMs >= before);
+    assert.ok(run.providerStart.firstVisibleAtMs >= before);
+  } finally { child.emit("exit", 0, null); }
+});
+
+test("completed-only provider text records Hub receipt without inventing client paint", async () => {
+  const run = { id: "run-1", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };
+  markProviderTurnAccepted(run, { turnId: run.turnId, acceptedAt: Date.now() - 255_000 });
+  let saved = 0;
+  const service = createService(run, { saveState: async () => { saved += 1; } });
+  const before = Date.now();
+  await service.handle({ method: "item/completed", params: { threadId: run.threadId, turnId: run.turnId,
+    completedAtMs: before - 60_000,
+    item: { id: "commentary", type: "agentMessage", phase: "commentary", text: "Synthetic commentary" } } });
+  const first = run.providerStart.firstContentAtMs;
+  assert.ok(first >= before && first <= Date.now(), "record local receipt, not provider-supplied completion time");
+  assert.equal(run.providerStart.firstVisibleAtMs, undefined, "commentary receipt is not answer receipt or browser paint");
+  await service.handle({ method: "item/completed", params: { threadId: run.threadId, turnId: run.turnId,
+    item: { id: "answer", type: "agentMessage", phase: "final_answer", text: "Synthetic final" } } });
+  assert.equal(run.providerStart.firstContentAtMs, first);
+  assert.ok(run.providerStart.firstVisibleAtMs >= first);
+  assert.ok(saved > 0, "first-content evidence survives normal runtime state persistence");
+  const telemetry = providerTurnTelemetrySnapshot(run);
+  assert.equal(telemetry.runId, run.id);
+  assert.equal(telemetry.turnId, run.turnId);
+  assert.equal(Object.hasOwn(telemetry, "clientPaintAtMs"), false);
+  const preserved = structuredClone(run.providerStart);
+  for (const params of [
+    { turnId: "foreign", item: { id: "foreign", type: "agentMessage", text: "Foreign text" } },
+    { turnId: run.turnId, agentHubHydrationReplay: true, item: { id: "replay", type: "agentMessage", text: "Replay text" } },
+  ]) {
+    await service.handle({ method: "item/completed", params });
+  }
+  assert.equal(run.providerStart.firstContentAtMs, preserved.firstContentAtMs);
+  assert.equal(run.providerStart.firstVisibleAtMs, preserved.firstVisibleAtMs);
+});
+
+test("terminal-only text fills missing receive milestones before terminal telemetry is committed", async () => {
+  const run = { id: "run-terminal", provider: "codex", threadId: "thread-1", turnId: "terminal-only", status: "running" };
+  markProviderTurnAccepted(run, { turnId: run.turnId });
+  let committed;
+  const service = createService(run, { completeManaged: async () => { committed = providerTurnTelemetrySnapshot(run); } });
+  const before = Date.now();
+  await service.handle({ method: "turn/completed", params: { threadId: run.threadId,
+    turn: { id: run.turnId, status: "completed", items: [
+      { id: "answer", type: "agentMessage", phase: "final_answer", text: "Terminal only" },
+    ] } } });
+  assert.ok(committed.firstContentAtMs >= before);
+  assert.ok(committed.firstVisibleAtMs >= before);
+  assert.equal(committed.finalPhase, "completed");
 });
 
 function createService(run, overrides = {}) {

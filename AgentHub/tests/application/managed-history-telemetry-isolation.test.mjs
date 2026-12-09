@@ -10,6 +10,24 @@ const run = {
   providerStart: { turnId: "turn-1", phase: "completed", completedAtMs: 123 },
 };
 
+test("receive spans keep the original command and run identity and never fabricate missing epoch-zero content", async () => {
+  const setup = fixture(async () => {});
+  const spans = [];
+  setup.service.commandTrace = { recordBestEffort: (span) => spans.push(span) };
+  await setup.service.persist({ ...run, streamId: "stream-1", providerStart: {
+    ...run.providerStart, firstEventAt: 0, firstContentAtMs: 1_000, firstVisibleAtMs: 1_300,
+  } }, { active: false, status: "completed", terminalRevision: 1 });
+  const content = spans.filter((span) => ["first-content", "first-visible"].includes(span.stage));
+  assert.equal(content.length, 2);
+  assert.equal(spans.some((span) => span.stage === "first-event"), false);
+  assert.deepEqual(content.map((span) => span.observedAtMs), [1_000, 1_300]);
+  for (const span of content) {
+    assert.equal(span.commandId, "original-command");
+    assert.deepEqual(span.metadata, { provider: "codex", threadId: "thread-1", turnId: "turn-1",
+      runId: "run-1", streamId: "stream-1", boundary: "hub-received" });
+  }
+});
+
 function fixture(upsert) {
   const saved = [];
   const errors = [];
