@@ -307,6 +307,10 @@ For off-thread saves, retain ordered revisions, observe accepted commits and
 exercise rollback or reopen with a later write pending. For uploads, publish
 ready bytes before recursive cleanup and keep staging quota reserved until
 deletion succeeds. Test a retry and restart with the deletion refused.
+A single-request upload can prepare its private ready index alongside the
+staging bytes after durable reservation. Publish neither until both writes
+finish, and drain both on failure. Hold byte sync, verify the committed index
+still says uploading, then fail, reopen and retry the original digest.
 A requested Mini App snapshot can wait for upload bandwidth while the Worker
 has already accepted a later interactive action. Keep the read's result
 under its original receipt and let another control pull claim the action.
