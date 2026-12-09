@@ -4000,14 +4000,17 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
     const saved = savedChatPosition(currentTask());
     if (saved && !saved.pinned) restoreRetainedChatScroll(saved);
     else pinChatToBottom();
+    emitIntent("chat:shown", { id: activeChatId });
   }
   if (next === "chat") scheduleUnderfilledHistoryLoad();
 }
 
 function setPane(pane, { persist = true } = {}) {
+  const showingChat = pane === "chat" && root.dataset.pane !== "chat" && root.dataset.view === "chat";
   root.dataset.pane = pane === "chat" ? "chat" : "tasks";
   syncMobileNav();
   if (persist) persistNavigationTab();
+  if (showingChat && activeChatId) emitIntent("chat:shown", { id: activeChatId });
   if (root.dataset.pane === "chat") scheduleUnderfilledHistoryLoad();
 }
 

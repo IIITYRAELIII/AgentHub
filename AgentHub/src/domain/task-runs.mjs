@@ -212,6 +212,7 @@ export function markProviderTurnContent(run, {
   occurredAt = Date.now(),
   kind = "reasoning",
   visible = false,
+  observedAtHub = false,
 } = {}) {
   const providerStart = providerStartForTurn(run, turnId);
   if (!providerStart) return false;
@@ -224,6 +225,7 @@ export function markProviderTurnContent(run, {
   const firstContent = optionalTimeMs(providerStart.firstContentAtMs) == null;
   if (firstContent) {
     providerStart.firstContentAtMs = occurredAtMs;
+    if (observedAtHub) providerStart.firstContentBoundary = "hub-received";
     appendProviderTelemetryMilestone(providerStart, {
       atMs: occurredAtMs,
       type: "first-content",
@@ -245,6 +247,7 @@ export function markProviderTurnContent(run, {
     const firstVisible = optionalTimeMs(providerStart.firstVisibleAtMs) == null;
     if (firstVisible) {
       providerStart.firstVisibleAtMs = occurredAtMs;
+      if (observedAtHub) providerStart.firstVisibleBoundary = "hub-received";
       appendProviderTelemetryMilestone(providerStart, {
         atMs: occurredAtMs,
         type: "first-visible",
@@ -328,6 +331,9 @@ export function providerTurnTelemetrySnapshot(run, {
     firstEventAtMs: optionalTimeMs(providerStart.firstEventAt),
     firstContentAtMs: optionalTimeMs(providerStart.firstContentAtMs),
     firstVisibleAtMs: optionalTimeMs(providerStart.firstVisibleAtMs),
+    ...(providerStart.firstEventBoundary ? { firstEventBoundary: providerStart.firstEventBoundary } : {}),
+    ...(providerStart.firstContentBoundary ? { firstContentBoundary: providerStart.firstContentBoundary } : {}),
+    ...(providerStart.firstVisibleBoundary ? { firstVisibleBoundary: providerStart.firstVisibleBoundary } : {}),
     lastEventAtMs: optionalTimeMs(providerStart.lastEventAtMs),
     lastContentAtMs: optionalTimeMs(providerStart.lastContentAtMs),
     lastVisibleAtMs: optionalTimeMs(providerStart.lastVisibleAtMs),
@@ -433,6 +439,7 @@ export function markProviderFirstEvent(run, {
   method,
   occurredAt = Date.now(),
   provider = run?.provider,
+  observedAtHub = false,
 } = {}) {
   const providerStart = run?.providerStart;
   const exactTurnId = String(turnId ?? "").trim();
@@ -448,6 +455,7 @@ export function markProviderFirstEvent(run, {
     state: "observed",
     firstEventAt,
     firstEventMethod: String(method ?? "").trim() || null,
+    ...(observedAtHub ? { firstEventBoundary: "hub-received" } : {}),
   };
   if (provider !== "codex") run.progressStage = `${providerLabel(provider)} начал отвечать…`;
   run.lastMeaningfulProgressAt = firstEventAt;

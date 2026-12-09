@@ -9,7 +9,7 @@ const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub353.codex-wait.1";
+const clientAssetRevision = "hub353.codex-wait.2";
 const documentInstanceId = commandTrace.newId();
 commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
@@ -1151,6 +1151,17 @@ function clearSelectedFinalPaint() {
   selectedFinalPaint?.pause();
   selectedFinalPaint = null;
 }
+
+function resumeFirstResponsePaint(id) {
+  if (id !== selectedTaskId) return;
+  const task = snapshotTask(lastSnapshot, id);
+  const live = liveCardsByTask.get(id);
+  if (task?.provider === "codex") {
+    observeFirstResponsePaint(id, live, projectedActiveUserRun(id, task), commandTrace.now());
+  }
+}
+
+agentHub.on("chat:shown", ({ id }) => resumeFirstResponsePaint(id));
 
 function liveFinalIntersectsViewport(body, scroll) {
   const outer = scroll.getBoundingClientRect();
@@ -4598,6 +4609,7 @@ document.addEventListener("visibilitychange", () => {
   }
   considerDisplayedFinal(selectedTaskId);
   selectedFinalPaint?.resume();
+  resumeFirstResponsePaint(selectedTaskId);
   const task = snapshotTask(lastSnapshot, selectedTaskId);
   if (document.documentElement.dataset.view === "chat" && task
     && projectedActiveUserRun(selectedTaskId, task) && !liveCardsByTask.get(selectedTaskId)?.finalItemCompleted) {

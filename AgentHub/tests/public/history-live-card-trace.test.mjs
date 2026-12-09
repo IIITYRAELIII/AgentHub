@@ -4,9 +4,7 @@ import {
   applyFixtureSnapshot, bridgeCalls, launchBrowser, openFixture, snapshot,
 } from "./composer-production.fixture.mjs";
 
-test("a quiet accepted Codex turn separates Hub receipt from its first visible commentary", {
-  timeout: 30_000,
-}, async () => {
+async function checkFirstVisibleCommentary({ dashboard }) {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -19,7 +17,8 @@ test("a quiet accepted Codex turn separates Hub receipt from its first visible c
       && event.metadata?.action === action && (!version || event.metadata.snapshotVersion === version);
     const waitTrace = async predicate => {
       if (events.some(predicate)) return;
-      const found = page.waitForRequest(request => traceRequest(request) && request.postDataJSON().events.some(predicate));
+      const found = page.waitForRequest(request => traceRequest(request) && request.postDataJSON().events.some(predicate),
+        { timeout: 7_000 });
       void found.catch(() => {});
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await page.evaluate(() => window.AgentHubCommandTrace.flush());
@@ -59,7 +58,21 @@ test("a quiet accepted Codex turn separates Hub receipt from its first visible c
     displayed.tasks[0].run.activityGroups = [{
       id: "commentary-first", phase: "commentary", reasoning: "Synthetic provider commentary", activities: [],
     }];
+    if (dashboard) {
+      await page.locator('[data-view-button="dashboard"]').click();
+      await page.waitForFunction(() => document.documentElement.dataset.view === "dashboard");
+    }
     await applyFixtureSnapshot(page, displayed);
+    if (dashboard) {
+      await page.waitForFunction(() => document.querySelector("[data-chat-live] [data-live-trace]")
+        ?.textContent.includes("Synthetic provider commentary"));
+      await page.evaluate(({ version }) => {
+        window.__agentHubFixture.snapshot = { notModified: true, version };
+      }, displayed);
+      await page.evaluate(() => window.AgentHubCommandTrace.flush());
+      assert.equal(events.some(fromRun("message-first-content-paint")), false);
+      await page.locator('[data-view-button="chat"]').click();
+    }
     await card.getByText("Synthetic provider commentary").waitFor();
     const success = event => fromRun("message-first-content-paint")(event) && event.outcome === "succeeded";
     await waitTrace(success);
@@ -71,7 +84,13 @@ test("a quiet accepted Codex turn separates Hub receipt from its first visible c
     assert.equal(JSON.stringify(painted).includes("Synthetic provider commentary"), false);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
-});
+}
+
+test("a quiet accepted Codex turn separates Hub receipt from its first visible commentary", { timeout: 30_000 },
+  () => checkFirstVisibleCommentary({ dashboard: false }));
+
+test("first visible Codex commentary is traced on return from Dashboard without a fresh snapshot", { timeout: 30_000 },
+  () => checkFirstVisibleCommentary({ dashboard: true }));
 
 test("shipped client retains an active card after history and traces its rendered position", {
   timeout: 30_000,

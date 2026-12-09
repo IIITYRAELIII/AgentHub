@@ -16,6 +16,7 @@ test("receive spans keep the original command and run identity and never fabrica
   setup.service.commandTrace = { recordBestEffort: (span) => spans.push(span) };
   await setup.service.persist({ ...run, streamId: "stream-1", providerStart: {
     ...run.providerStart, firstEventAt: 0, firstContentAtMs: 1_000, firstVisibleAtMs: 1_300,
+    firstContentBoundary: "hub-received", firstVisibleBoundary: "hub-received",
   } }, { active: false, status: "completed", terminalRevision: 1 });
   const content = spans.filter((span) => ["first-content", "first-visible"].includes(span.stage));
   assert.equal(content.length, 2);
@@ -26,6 +27,22 @@ test("receive spans keep the original command and run identity and never fabrica
     assert.deepEqual(span.metadata, { provider: "codex", threadId: "thread-1", turnId: "turn-1",
       runId: "run-1", streamId: "stream-1", boundary: "hub-received" });
   }
+});
+
+test("a restored Codex first event keeps its old clock without Hub receipt attribution", async () => {
+  const setup = fixture(async () => {});
+  const spans = [];
+  setup.service.commandTrace = { recordBestEffort: (span) => spans.push(span) };
+  const firstEventAt = "2026-09-10T00:00:01.000Z";
+  await setup.service.persist({ ...run, providerStart: {
+    ...run.providerStart, state: "observed", firstEventAt,
+    firstContentAtMs: Date.parse(firstEventAt) + 200, firstContentBoundary: "hub-received",
+  } }, { active: false, status: "completed", terminalRevision: 1 });
+  const firstEvent = spans.find((span) => span.stage === "first-event");
+  assert.equal(firstEvent.observedAtMs, Date.parse(firstEventAt));
+  assert.equal(firstEvent.commandId, run.clientUserMessageId);
+  assert.equal(firstEvent.metadata.boundary, undefined);
+  assert.equal(spans.find((span) => span.stage === "first-content").metadata.boundary, "hub-received");
 });
 
 function fixture(upsert) {

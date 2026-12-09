@@ -518,6 +518,35 @@ test("completed-only provider text records Hub receipt without inventing client 
   assert.equal(run.providerStart.firstVisibleAtMs, preserved.firstVisibleAtMs);
 });
 
+for (const method of ["item/completed", "turn/completed"]) {
+  test(`${method} retains an exact partial answer phase when the completion leaves it out`, async () => {
+    const run = { id: "partial-run", provider: "codex", threadId: "thread-1", turnId: "turn-1", status: "running" };
+    markProviderTurnAccepted(run, { turnId: run.turnId });
+    let terminalItem;
+    const service = createService(run, { completeManaged: async (_run, { eventTurn }) => {
+      terminalItem = eventTurn.items[0];
+    } });
+    const identity = { threadId: run.threadId, turnId: run.turnId };
+    const item = { id: "partial", type: "agentMessage" };
+    await service.handle({ method: "item/started", params: {
+      ...identity, item: { ...item, text: "", phase: "partial_answer" },
+    } });
+    const completed = { ...item, text: "Intermediate provider text" };
+    await service.handle({ method, params: {
+      ...identity,
+      ...(method === "item/completed" ? { item: completed } : {
+        turn: { id: run.turnId, status: "completed", items: [completed] },
+      }),
+    } });
+    assert.ok(run.providerStart.firstContentAtMs > 0);
+    assert.equal(run.providerStart.firstVisibleAtMs, undefined);
+    assert.equal(run.responseItems.find((message) => message.id === item.id)?.phase, "partial_answer");
+    assert.equal(run.responseText, "");
+    assert.equal(completed.phase, undefined, "do not rewrite the provider event");
+    if (method === "turn/completed") assert.equal(terminalItem?.phase, "partial_answer");
+  });
+}
+
 test("terminal-only text fills missing receive milestones before terminal telemetry is committed", async () => {
   const run = { id: "run-terminal", provider: "codex", threadId: "thread-1", turnId: "terminal-only", status: "running" };
   markProviderTurnAccepted(run, { turnId: run.turnId });

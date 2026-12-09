@@ -4,9 +4,10 @@
   function timestampMs(value) {
     if (value == null || value === "") return null;
     const numeric = Number(value);
-    if (Number.isFinite(numeric)) return numeric;
+    // Epoch zero in older Hub records encoded a missing observation.
+    if (Number.isFinite(numeric)) return numeric > 0 ? numeric : null;
     const parsed = Date.parse(String(value));
-    return Number.isFinite(parsed) ? parsed : null;
+    return parsed > 0 ? parsed : null;
   }
 
   function duration(value) {
@@ -38,19 +39,21 @@
   }
 
   function derivedTimeline(providerStart, measurement) {
-    const baseline = timestampMs(providerStart?.turnStartedAtMs)
-      ?? timestampMs(providerStart?.acceptedAt)
-      ?? timestampMs(providerStart?.requestedAt);
+    const turnStartedAt = timestampMs(providerStart?.turnStartedAtMs);
+    const acceptedAt = timestampMs(providerStart?.acceptedAt);
+    const baseline = turnStartedAt ?? acceptedAt ?? timestampMs(providerStart?.requestedAt);
     const source = Array.isArray(providerStart?.timeline) ? providerStart.timeline : [];
     const rows = source.map((item) => ({
       atMs: timestampMs(item.atMs),
       label: milestoneLabel(item),
       detail: String(item.method ?? "").trim(),
-    }));
+    })).filter((row) => row.atMs != null);
     if (!rows.length && baseline != null) {
-      rows.push({ atMs: baseline, label: "Ход принят", detail: "" });
+      rows.push({ atMs: acceptedAt ?? baseline,
+        label: acceptedAt != null ? "Ход принят" : turnStartedAt != null ? "Ход начался" : "Запрос отправлен",
+        detail: "" });
       if (measurement?.firstEventMs != null) {
-        rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие модели", detail: "" });
+        rows.push({ atMs: baseline + measurement.firstEventMs, label: "Первое событие провайдера", detail: "" });
       }
       if (measurement?.firstContentMs != null) {
         rows.push({ atMs: baseline + measurement.firstContentMs, label: "Первый текст получен Hub", detail: "" });
@@ -59,9 +62,7 @@
         rows.push({ atMs: baseline + measurement.firstVisibleMs, label: "Первый текст ответа получен Hub", detail: "" });
       }
     }
-    return rows
-      .filter((row) => row.atMs != null)
-      .sort((left, right) => left.atMs - right.atMs)
+    return rows.sort((left, right) => left.atMs - right.atMs)
       .map((row) => ({ ...row, elapsed: baseline == null ? null : Math.max(0, row.atMs - baseline) }));
   }
 
@@ -76,12 +77,11 @@
       acceptedAt: timestampMs(record.acceptedAtMs),
       turnStartedAtMs: timestampMs(record.turnStartedAtMs),
       firstEventAt: timestampMs(record.firstEventAtMs),
-      // Zero is the legacy missing-value serialization, not a 1970 receipt.
-      firstContentAtMs: timestampMs(record.firstContentAtMs) || null,
-      firstVisibleAtMs: timestampMs(record.firstVisibleAtMs) || null,
+      firstContentAtMs: timestampMs(record.firstContentAtMs),
+      firstVisibleAtMs: timestampMs(record.firstVisibleAtMs),
       lastEventAtMs: timestampMs(record.lastEventAtMs),
-      lastContentAtMs: timestampMs(record.lastContentAtMs) || null,
-      lastVisibleAtMs: timestampMs(record.lastVisibleAtMs) || null,
+      lastContentAtMs: timestampMs(record.lastContentAtMs),
+      lastVisibleAtMs: timestampMs(record.lastVisibleAtMs),
       completedAtMs: timestampMs(record.completedAtMs),
       ...(failed ? { failedAt: timestampMs(record.completedAtMs) } : {}),
       phase: String(record.finalPhase ?? "completed") || "completed",

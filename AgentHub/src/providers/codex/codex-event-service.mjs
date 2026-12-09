@@ -12,6 +12,7 @@ import {
   completeCodexAgentMessage,
   hydrateCodexAgentMessages,
   codexAgentMessageSourceText,
+  retainCodexTerminalItemPhases,
   startCodexAgentMessage,
 } from "./codex-agent-message-reducer.mjs";
 import {
@@ -26,10 +27,11 @@ import {
 } from "../../domain/task-runs.mjs";
 
 const MAX_EXCHANGE_OCCURRENCES = 5000;
+const TRACE_TEXT_PHASES = new Set(["analysis", "commentary", "reasoning", "partial_answer"]);
 
 function projectAgentTraceItem(dependencies, run, item, sourceItemId, exchangePosition) {
   const phase = String(item?.phase ?? "");
-  if (!["analysis", "commentary", "reasoning", "partial_answer"].includes(phase)) return;
+  if (!TRACE_TEXT_PHASES.has(phase)) return;
   const block = {
     id: item.id,
     sourceItemId,
@@ -84,11 +86,11 @@ function saveStateBestEffort(dependencies) {
 
 function observeProviderText(dependencies, run, turnId, receivedAt, text, phase, replay) {
   if (replay || run.status !== "running" || !String(text ?? "").trim()) return;
-  const reasoning = ["analysis", "commentary", "reasoning"].includes(String(phase ?? ""));
+  const traceText = TRACE_TEXT_PHASES.has(phase);
   const beforeContent = run.providerStart?.firstContentAtMs;
   const beforeAnswer = run.providerStart?.firstVisibleAtMs;
   markProviderTurnContent(run, { turnId, occurredAt: receivedAt,
-    kind: reasoning ? "reasoning" : "answer", visible: !reasoning });
+    kind: traceText ? "reasoning" : "answer", visible: !traceText, observedAtHub: true });
   const firstContent = beforeContent !== run.providerStart?.firstContentAtMs;
   if (firstContent && [CODEX_ACCEPTED_WAITING, CODEX_WAITING_FOR_UPDATE].includes(run.progressStage)) {
     dependencies.setStage(run, "Codex прислал обновление.");
@@ -243,6 +245,8 @@ export class CodexEventService {
     }
     const exchangePosition = run ? this.#observeExchangeOrder(run, message, eventTurnId) : undefined;
     if (message.agentHubOccurrenceOnly) return;
+    const eventTurn = method === "turn/completed"
+      ? retainCodexTerminalItemPhases(run, params.turn) : params.turn;
     const terminalTrace = method === "turn/completed" && d.commandTrace && run?.status === "running"
       ? codexTerminalTraceInput(run, eventTurnId, "codex-terminal-event-received")
       : null;
@@ -273,10 +277,10 @@ export class CodexEventService {
     if (run) {
       // The terminal snapshot can recover an item whose individual notification was lost.
       const completedItems = method === "item/completed" ? [params.item]
-        : method === "turn/completed" ? params.turn?.items ?? [] : [];
+        : method === "turn/completed" ? eventTurn?.items ?? [] : [];
       let generatedImages = false;
       for (const item of completedItems) {
-        if (item?.type === "agentMessage") {
+        if (method === "turn/completed" && item?.type === "agentMessage") {
           observeProviderText(d, run, eventTurnId, receivedAt, item.text, item.phase, replay);
         }
         if (item?.type === "imageGeneration" && run.status === "running") {
@@ -292,7 +296,7 @@ export class CodexEventService {
         );
       }
       if (generatedImages && method === "turn/completed" && params.turn?.itemsView === "full") {
-        d.confirmGeneratedImages?.(run, params.threadId, params.turn);
+        d.confirmGeneratedImages?.(run, params.threadId, eventTurn);
       }
     }
     if (method !== "mcpServer/elicitation/request" && [
@@ -313,6 +317,7 @@ export class CodexEventService {
         method,
         occurredAt: receivedAt,
         provider: "codex",
+        observedAtHub: true,
       });
       if (firstEvent) saveStateBestEffort(d);
     }
@@ -474,6 +479,9 @@ export class CodexEventService {
       }
       if (run) {
         const item = completeCodexAgentMessage(run, { turnId: eventTurnId, item: params.item });
+        if (params.item?.type === "agentMessage") {
+          observeProviderText(d, run, eventTurnId, receivedAt, params.item.text, item?.phase, replay);
+        }
         projectAgentTraceItem(d, run, item, params.item?.id ?? "", exchangePosition);
         d.completeLiveItem(run, params.item);
         if (params.item?.type !== "userMessage") d.setStage(run, d.describeItem(params.item, true));
@@ -538,7 +546,7 @@ export class CodexEventService {
           completedAt: params.completedAtMs ?? Date.now(),
         });
       }
-      const completedCompaction = params.turn?.items?.findLast?.((item) => d.isCompactionItem(item));
+      const completedCompaction = eventTurn?.items?.findLast?.((item) => d.isCompactionItem(item));
       if (completedCompaction) {
         await measureCodexTerminalQueue(
           d.commandTrace, terminalTrace, "codex-terminal-compaction-cleanup",
@@ -550,7 +558,7 @@ export class CodexEventService {
       await measureCodexTerminalQueue(
         d.commandTrace, terminalTrace, "codex-terminal-compaction-settle",
         (...timing) => d.settleCompactionTurn(params.threadId, {
-          turnId: eventTurnId, status: params.turn?.status,
+          turnId: eventTurnId, status: eventTurn?.status,
         }, ...timing),
       );
       if (run) {
@@ -559,8 +567,8 @@ export class CodexEventService {
         });
         let hydrated = false;
         try {
-          hydrateCodexAgentMessages(run, params.turn?.items, { turnId: eventTurnId });
-          d.replaceActivityGroups(run, d.turnActivityGroups(params.turn));
+          hydrateCodexAgentMessages(run, eventTurn?.items, { turnId: eventTurnId });
+          d.replaceActivityGroups(run, d.turnActivityGroups(eventTurn));
           hydrated = true;
         } finally {
           hydrateTrace?.finish({ outcome: hydrated ? "succeeded" : "failed" });
@@ -573,7 +581,7 @@ export class CodexEventService {
         d.temporaryFiles.delete(eventTurnId);
         await Promise.all(temporaryFiles.map((file) => (d.removeFile ?? ((value) => unlink(value).catch(() => {})))(file)));
         d.logWarn?.(`Completed Codex turn ${eventTurnId ?? "unknown"} has no registered task run`);
-        if (!replay && params.turn?.status === "completed") {
+        if (!replay && eventTurn?.status === "completed") {
           void Promise.resolve(d.completeUnregisteredTurn?.({
             threadId: params.threadId, turnId: eventTurnId,
           })).catch((error) => d.logWarn?.(`Post-turn context maintenance failed: ${error.message}`));
@@ -593,12 +601,12 @@ export class CodexEventService {
         d.temporaryFiles.delete(completedTurnId);
         await Promise.all(temporaryFiles.map((file) => (d.removeFile ?? ((value) => unlink(value).catch(() => {})))(file)));
         await d.finishObserved(run, {
-          ...d.turnSnapshot(params.turn), turnId: completedTurnId,
+          ...d.turnSnapshot(eventTurn), turnId: completedTurnId,
           executionOwner: run.executionOwner, tokenTracker: tracker,
         });
         return;
       }
-      await d.completeManaged(run, { eventTurn: params.turn, completedTurnId });
+      await d.completeManaged(run, { eventTurn, completedTurnId });
     }
   }
 }

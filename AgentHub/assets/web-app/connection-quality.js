@@ -45,9 +45,9 @@
   function timestampMs(value) {
     if (value == null || value === "") return null;
     const numeric = Number(value);
-    if (Number.isFinite(numeric) && numeric >= 0) return numeric;
+    if (Number.isFinite(numeric)) return numeric > 0 ? numeric : null;
     const parsed = Date.parse(String(value));
-    return Number.isFinite(parsed) ? parsed : null;
+    return parsed > 0 ? parsed : null;
   }
 
   function elapsedMs(start, end) {

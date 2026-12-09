@@ -386,6 +386,11 @@ receipt of nonempty provider text and answer text respectively. A text-bearing
 item or terminal notification can supply the first receipt when no deltas
 arrived. Provider lifecycle clocks keep their own meaning. Unknown timestamps
 stay null; historical zero timestamps denote missing observations.
+The receipt boundary is recorded when that specific milestone is measured and
+stays with the original timestamp. An older timestamp without that provenance
+is retained but does not acquire a Hub-receipt label. A known partial answer
+with an omitted phase on completion remains trace text, including in a
+terminal snapshot; it does not supply the first answer-text receipt.
 Only notifications buffered by actual Thread hydration are replay. Their
 provenance survives the ordinary drain, including on completion; it excludes
 fresh receipt metrics without preventing content or lifecycle reconciliation.
@@ -534,7 +539,9 @@ the live card is in view, offscreen or absent. The existing first-response paint
 trace separately checks rendered Codex commentary, reasoning or answer in the
 selected chat viewport after the frame boundary, with the same original command
 and run identity. It does not infer visibility from an active card or a server
-timestamp. No new polling or timer is needed. Missing events cannot identify
+timestamp. Returning to a shown chat can supply this observation from its
+already applied live projection without another snapshot. No new polling or
+timer is needed. Missing events cannot identify
 provider queueing, retries, context processing, network time or generation as
 the cause of the interval. A code marker identifies a loaded client path only when release evidence
 maps it to one reviewed immutable asset digest; a server release ID alone is
