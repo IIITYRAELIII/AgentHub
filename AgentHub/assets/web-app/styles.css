@@ -43,6 +43,7 @@
   --radius-sm: 8px;
   --radius-chip: 999px;
   --rail-width: 2px;
+  --switch-track-width: 2.35rem;
 
   /* ---- поверхности ---- */
   --bg: #080b11;
@@ -10639,6 +10640,7 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
 .setting-hover-tooltip {
   bottom: auto;
   display: block;
+  inset-inline: 0 calc(var(--switch-track-width) + 0.5rem);
 }
 
 .settings-disclosure > summary {
@@ -11569,7 +11571,7 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   height: 1.3rem;
   position: relative;
   transition: background 0.16s ease, border-color 0.16s ease;
-  width: 2.35rem;
+  width: var(--switch-track-width);
 }
 
 .switch-track::after {

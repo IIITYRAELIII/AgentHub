@@ -1741,6 +1741,38 @@ test("appearance hints stay visible at both edges of the settings scroll area", 
   }
 });
 
+test("an appearance hint leaves the next switch clickable at 320px", async () => {
+  const { chromium } = await import("playwright");
+  const browser = await launchDomBrowser(chromium);
+  try {
+    const page = await browser.newPage({ viewport: { width: 320, height: 720 }, reducedMotion: "reduce" });
+    await openStreamTabsDomFixture(page);
+    await openPopulatedStreamSettings(page);
+    const panel = page.getByRole("dialog", { name: "Настройки", exact: true });
+    const motion = panel.getByRole("checkbox", { name: "Анимация фона", exact: true });
+    const background = panel.getByRole("checkbox", { name: "Прозрачный фон переписки", exact: true });
+    const hint = panel.getByRole("tooltip", { name: "Дождь, молнии, туман и другие движущиеся фоновые эффекты." });
+    const track = background.locator("..").locator(".switch-track");
+    const before = [await motion.isChecked(), await background.isChecked()];
+
+    await motion.locator("..").hover();
+    await hint.waitFor({ state: "visible" });
+    await hint.click();
+    assert.deepEqual([await motion.isChecked(), await background.isChecked()], before);
+    assert.equal(await hint.isVisible(), true);
+
+    await motion.locator("..").hover();
+    const trackBox = await track.boundingBox();
+    assert.ok(trackBox);
+    const center = { x: trackBox.x + trackBox.width / 2, y: trackBox.y + trackBox.height / 2 };
+    await page.mouse.move(center.x, center.y, { steps: 8 });
+    await page.mouse.click(center.x, center.y);
+    assert.deepEqual([await motion.isChecked(), await background.isChecked()], [before[0], !before[1]]);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("stream effect buttons apply one mode and restore it after reload", async () => {
   const { chromium } = await import("playwright");
   const browser = await launchDomBrowser(chromium);
