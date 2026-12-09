@@ -87,17 +87,16 @@ async function recognize({ audio, language }) {
     const decoded = await ctx.decodeAudioData(input.buffer);
     diagnostics.decodeMs = performance.now() - decodeStarted;
     diagnostics.audioMs = Math.round(decoded.duration * 1000);
-    let samples;
-    let peak = 0;
-    for (let channel = 0; channel < decoded.numberOfChannels; channel += 1) {
-      const data = decoded.getChannelData(channel);
-      let level = 0;
-      for (const sample of data) level = Math.max(level, Math.abs(sample));
-      if (level > peak) {
-        peak = level;
-        samples = data;
+    let samples = decoded.getChannelData(0);
+    if (decoded.numberOfChannels > 1) {
+      samples = new Float32Array(decoded.length);
+      for (let channel = 0; channel < decoded.numberOfChannels; channel += 1) {
+        const data = decoded.getChannelData(channel);
+        for (let i = 0; i < samples.length; i += 1) samples[i] += data[i] / decoded.numberOfChannels;
       }
     }
+    let peak = 0;
+    for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
     diagnostics.peakPermyriad = Math.round(peak * 10_000);
     if (peak < 0.0003) {
       diagnostics.result = "near-silence";

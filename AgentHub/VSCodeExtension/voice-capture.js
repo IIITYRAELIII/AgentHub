@@ -10,7 +10,7 @@ const CHUNK_BYTES = 24 * 1024;
 const MAX_BYTES = 512 * 1024;
 
 async function transcribe(bridge, audio, signal, { recordingId, language, ticket }) {
-  const id = recordingId ?? randomUUID();
+  const id = recordingId;
   const count = Math.ceil(audio.length / CHUNK_BYTES);
   for (let index = 0; index < count; index += 1) {
     signal.throwIfAborted();
@@ -35,8 +35,10 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
   const { promise, resolve, reject } = Promise.withResolvers();
   const cancelled = new AbortController();
   const captureSignal = AbortSignal.any([signal, cancelled.signal]);
+  const recording = { recordingId: recordingId ?? randomUUID(), language, ticket };
   let origin;
   let inFlight = false;
+  let submittedAudio;
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("Referrer-Policy", "no-referrer");
@@ -57,7 +59,8 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
       return;
     }
     if (request.url !== base + "audio") return response.writeHead(404).end();
-    if (inFlight) return response.writeHead(409).end();
+    const reply = (code, body) => response.writeHead(code, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+    if (inFlight) return reply(409, { error: "Hub ещё обрабатывает запись.", retry: "upload" });
     inFlight = true;
     try {
       const fragments = [];
@@ -68,11 +71,23 @@ async function openVoiceCapture({ bridge, runtimeRoot, openExternal, signal, rec
         fragments.push(chunk);
       }
       if (!size) throw new Error("Микрофон не записал звук.");
-      const result = await transcribe(bridge, Buffer.concat(fragments), captureSignal, { recordingId, language, ticket });
-      response.writeHead(200, { "Content-Type": "application/json" }).end("{}", () => resolve(result));
+      const audio = Buffer.concat(fragments);
+      if (submittedAudio && !submittedAudio.equals(audio)) {
+        return reply(409, { error: "Можно повторить отправку только исходной записи.", retry: "upload" });
+      }
+      submittedAudio = audio;
+      const result = await transcribe(bridge, submittedAudio, captureSignal, recording);
+      reply(200, {});
+      resolve(result);
     } catch (error) {
+      if (error?.desktopControlRejected) {
+        if (!response.destroyed) reply(400, { error: error.message, terminal: true });
+        reject(error);
+      } else if (!response.destroyed) {
+        reply(submittedAudio ? 503 : 400, { error: error.message, retry: submittedAudio ? "upload" : "record" });
+      }
+    } finally {
       inFlight = false;
-      response.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: error.message }));
     }
   });
   const abort = () => {
