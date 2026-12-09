@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import test from "node:test";
 import {
   buildWindowsIcon,
   buildWindowsRuntimeHost,
+  runtimeHostCompilerCandidates,
   windowsIconEntries,
 } from "../../helpers/external-runtime-builder.fixture.mjs";
 import { verifyRuntimeManifest } from "../../../runtime-manifest-verifier.mjs";
@@ -176,6 +177,58 @@ test("Windows RuntimeHost fails closed for current '..' and path escapes", async
     await readFile(path.join(runtimeRoot, "launcher-error.log"), "utf8"),
     /Agent Hub has no valid current runtime release/,
   );
+});
+
+test("Chromium panel fallback requires a compatible release and window confirmation", async t => {
+  if (process.platform !== "win32") return t.skip("RuntimeHost test runs on Windows only");
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-panel-worker-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const probe = path.join(root, "probe.cs");
+  const stub = path.join(root, "worker.cs");
+  const launcher = path.join(root, "AgentHub.RuntimeHost.exe");
+  const compiler = runtimeHostCompilerCandidates()[0];
+  const run = (file, args) => execFile(file, args, { windowsHide: true });
+  await writeFile(probe, `class PanelProbe {
+    static int Main(string[] args) {
+      System.Console.WriteLine(AgentHub.RuntimeHost.Program.TryOpenChromiumApp(args[0]) ? "app" : "legacy");
+      return 0;
+    }
+  }`);
+  await writeFile(stub, `class RefusingPanelWorker {
+    static int Main(string[] args) {
+      System.IO.File.WriteAllText(System.IO.Path.Combine(args[1], "worker-called"), args[0]);
+      return 2;
+    }
+  }`);
+  await run(compiler, ["/nologo", "/target:exe", "/main:PanelProbe", `/out:${launcher}`,
+    "/reference:System.Management.dll", "/reference:System.Web.Extensions.dll",
+    path.join(ROOT, "RuntimeHost", "AgentHub.RuntimeHost.cs"), probe]);
+  const workerCalled = path.join(root, "worker-called");
+  for (const releaseId of ["legacy", "refuses"]) {
+    const release = path.join(root, "releases", releaseId);
+    await mkdir(release, { recursive: true });
+    const worker = path.join(release, "AgentHub.RuntimeHost.exe");
+    await run(compiler, ["/nologo", "/target:exe", `/out:${worker}`, stub]);
+    const sources = {
+      "package.json": '{"name":"agent-hub","version":"2.5.1"}',
+      "src/infrastructure/process/open-chromium-app.mjs": "process.exitCode = 2;",
+      ...(releaseId === "refuses" && { "src/infrastructure/process/open-chromium-panel.mjs": "process.exitCode = 2;" }),
+    };
+    for (const [relative, content] of Object.entries(sources)) {
+      const target = path.join(release, relative);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content);
+    }
+    const files = await Promise.all([...Object.keys(sources), "AgentHub.RuntimeHost.exe"].map(async relative => {
+      const bytes = await readFile(path.join(release, relative));
+      return { path: relative, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    await writeFile(path.join(release, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.5.1", files }));
+    await writeFile(path.join(root, "current.json"), JSON.stringify({ current: releaseId }));
+    assert.equal((await run(launcher, [root])).stdout.trim(), "legacy");
+    if (releaseId === "legacy") await assert.rejects(stat(workerCalled), { code: "ENOENT" });
+    else assert.equal(await readFile(workerCalled, "utf8"), "--chromium-panel-worker");
+  }
 });
 
 test("Windows production launch path contains no script-host or policy bypass", async () => {

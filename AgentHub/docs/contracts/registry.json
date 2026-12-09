@@ -900,6 +900,7 @@
         "src/providers/codex/codex-embedded-browser.mjs",
         "src/infrastructure/process/embedded-chromium.mjs",
         "src/infrastructure/process/open-chromium-app.mjs",
+        "src/infrastructure/process/open-chromium-panel.mjs",
         "src/composition/infrastructure-composition.mjs",
         "src/composition/execution-bootstrap-phase-composition.mjs",
         "docs/decisions/ADR-HUB-714-chromium-window.md",

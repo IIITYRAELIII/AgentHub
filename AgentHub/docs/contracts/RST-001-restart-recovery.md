@@ -24,7 +24,9 @@ the same shortcut opens the independent local panel in branded Chromium app
 mode, using the installed browser binary. That window has separate lifetime
 ownership; closing it does not stop the panel. Reopening the shortcut when Hub
 is Ready switches to its managed window. Historical installations with no
-compatible app entry and the ordinary browser shortcut retain the old browser
+compatible Chromium panel entry and the ordinary browser shortcut retain the
+old browser entry. The independent worker confirms the window after loading
+and branding it; an exited worker without confirmation uses the old browser
 entry. Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.

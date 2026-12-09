@@ -9,7 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedded-browser.mjs";
 import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
-import { chromiumAppSession, openChromiumPanel } from "../../../src/infrastructure/process/open-chromium-app.mjs";
+import { chromiumAppSession } from "../../../src/infrastructure/process/open-chromium-app.mjs";
+import { openChromiumPanel } from "../../../src/infrastructure/process/open-chromium-panel.mjs";
 import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 
 const alpha = { provider: "codex", workspaceId: "workspace", streamId: "alpha" };
@@ -124,6 +125,8 @@ test("the independent management panel opens in Chromium app mode without a Read
     await rm(runtimeRoot, { recursive: true, force: true });
   });
   let branded = false;
+  let page;
+  let opened = false;
   await openChromiumPanel(runtimeRoot, {
     origin: `http://127.0.0.1:${server.address().port}`,
     launch: (directory, signal, _browserDirectory, options) => {
@@ -133,14 +136,18 @@ test("the independent management panel opens in Chromium app mode without a Read
     },
     async brand(context, { panel }) {
       assert.equal(panel, true);
-      const [page] = context.pages();
+      [page] = context.pages();
       assert.equal(await page.title(), "Agent Hub Panel");
       assert.equal(await page.getByRole("heading").textContent(), "Local management panel");
       branded = true;
-      await page.close();
+    },
+    onReady() {
+      assert.ok(branded, "window readiness follows the loaded and branded panel");
+      opened = true;
+      void page.close();
     },
   });
-  assert.ok(branded);
+  assert.ok(opened);
   assert.ok(requests.includes("/"));
   assert.ok(!requests.includes("/api/local-session"));
 });

@@ -11,6 +11,10 @@ window. The launcher owns that window separately, reuses the installed
 Chromium without publishing a debug endpoint, and does not stop the panel
 server when the window closes. On a later explicit shortcut click after Hub
 becomes Ready, it opens the managed window and retires the fallback window.
+The panel worker has a separate manifest entry from the original app client.
+A compatible worker confirms the loaded and branded window to the exact
+shortcut invocation. If the entry is absent or the worker exits before
+confirmation, the launcher can still use the original browser entry.
 The ordinary browser shortcut and independent panel process are unchanged.
 
 Playwright starts the app without browser chrome over its private pipe. The
