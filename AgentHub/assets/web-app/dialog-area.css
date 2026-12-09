@@ -290,6 +290,10 @@ html[data-view="chat"][data-surface][data-theme] {
   right: 0;
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
+  padding-inline: 4px;
+}
+
 .stream-tabs[data-stream-card-gap-mode="on"]:has(.stream-tab-group:not([hidden])) .stream-tabs-controls {
   border-right-color: transparent;
   position: relative;
