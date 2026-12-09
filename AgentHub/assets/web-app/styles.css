@@ -43,6 +43,7 @@
   --radius-sm: 8px;
   --radius-chip: 999px;
   --rail-width: 2px;
+  --switch-track-width: 2.35rem;
 
   /* ---- поверхности ---- */
   --bg: #080b11;
@@ -5847,7 +5848,8 @@ html[data-view="dashboard"] .task-board-view.is-list-view .task-board-columns {
   display: none;
 }
 
-.workspace-task-workflow-tooltip {
+.workspace-task-workflow-tooltip,
+.setting-hover-tooltip {
   background: rgb(5 11 13);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
@@ -10626,7 +10628,8 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   padding: 0 0.8rem;
 }
 
-.settings-card > * {
+.settings-card > :where(:not(.setting-with-hint)),
+.setting-with-hint > .setting-switch {
   padding: 0.6rem 0;
 }
 
@@ -10634,6 +10637,15 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
 }
 
+.setting-with-hint {
+  position: relative;
+}
+
+.setting-hover-tooltip {
+  bottom: auto;
+  display: block;
+  inset-inline: 0 calc(var(--switch-track-width) + 0.5rem);
+}
 
 .settings-disclosure > summary {
   color: var(--text);
@@ -11641,7 +11653,7 @@ html[data-surface="mobile"] .chat-stop-bottom > span {
   height: 1.3rem;
   position: relative;
   transition: background 0.16s ease, border-color 0.16s ease;
-  width: 2.35rem;
+  width: var(--switch-track-width);
 }
 
 .switch-track::after {
