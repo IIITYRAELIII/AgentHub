@@ -13,6 +13,13 @@ const tabTool = {
     index: { type: "integer", minimum: 0 }, url: { type: "string" },
   }, required: ["action"], additionalProperties: false },
 };
+const appTabTool = {
+  ...tabTool,
+  description: "List or select the Agent Hub window. The window is closed from Windows.",
+  inputSchema: { ...tabTool.inputSchema, properties: {
+    action: { enum: ["list", "select"] }, index: tabTool.inputSchema.properties.index,
+  } },
+};
 const pageTools = new Set([
   "browser_navigate", "browser_navigate_back", "browser_navigate_forward",
   "browser_snapshot", "browser_click", "browser_drag", "browser_hover", "browser_fill_form",
@@ -115,15 +122,28 @@ export class CodexEmbeddedBrowser {
   #abort;
   #error;
   #accepting = true;
+  #appPage;
 
   constructor({ dataDir, launch = (directory, signal, options) => launchEmbeddedChromium(directory, signal, undefined, options),
-    idleGraceMs = 15_000 }) {
-    this.directory = path.resolve(dataDir, "embedded-browser");
+    idleGraceMs = 15_000, app = null }) {
+    this.directory = path.resolve(dataDir, app ? "chromium-app" : "embedded-browser");
+    this.app = app;
     this.launch = launch;
     this.#idleGraceMs = idleGraceMs;
   }
 
   resume() { this.#accepting = true; }
+
+  async openApp() {
+    if (!this.app) throw new Error("The Agent Hub window is unavailable");
+    if (this.#appPage && !this.#appPage.isClosed() && !this.#closing) {
+      await this.#appPage.bringToFront();
+    } else {
+      this.#start(null, "headed");
+      await this.#starting;
+    }
+    return this.#status();
+  }
 
   async stop() {
     this.#accepting = false;
@@ -150,7 +170,7 @@ export class CodexEmbeddedBrowser {
   }
 
   #scheduleIdle() {
-    if (!this.#accepting || !this.#context || this.#starting || this.#closing
+    if (this.app || !this.#accepting || !this.#context || this.#starting || this.#closing
         || this.#work.size || this.#tabs.size || this.#idleTimer) return;
     const context = this.#context;
     // A caller can discover readiness and open its first tab after connect.
@@ -207,18 +227,22 @@ export class CodexEmbeddedBrowser {
       await Promise.allSettled(previousWork);
       if (retirement) await this.#closeClients();
       controller.signal.throwIfAborted();
-      const stream = requested === "headed" ? await this.#stream(id) : null;
+      const stream = requested === "headed" && !this.app ? await this.#stream(id) : null;
       controller.signal.throwIfAborted();
-      const context = await this.launch(this.directory, controller.signal, { mode: requested });
+      const context = await this.launch(this.directory, controller.signal, { mode: requested, ...(this.app && { app: true }) });
       this.#profileOwner = context;
       try {
         controller.signal.throwIfAborted();
         context.setDefaultTimeout(10_000);
         // Keep a blank tab in the visible window. Closing its last startup tab
         // would close the window before the agent can use it.
-        const firstPage = stream
+        const firstPage = this.app ? context.pages()[0] : stream
           ? context.pages().find(page => page.url() === "about:blank" && !page.isClosed()) ?? await context.newPage()
           : null;
+        if (this.app) {
+          if (!firstPage || context.pages().length !== 1) throw new Error("Chromium did not create one app window");
+          await this.app.prepare(context, firstPage, controller.signal);
+        }
         await Promise.all(context.pages().filter(page => page !== firstPage).map(page => page.close()));
         controller.signal.throwIfAborted();
         if (firstPage?.isClosed()) {
@@ -228,11 +252,12 @@ export class CodexEmbeddedBrowser {
 
         this.#context = context;
         this.#mode = requested;
-        context.on("page", page => this.#register(context, page));
+        if (!this.app) context.on("page", page => this.#register(context, page));
         context.once("close", () => {
           if (this.#context !== context) return;
           this.#context = null;
           this.#mode = null;
+          this.#appPage = null;
           this.#cancelIdle();
           this.#tabs.clear();
           if (!this.#closing) {
@@ -242,7 +267,12 @@ export class CodexEmbeddedBrowser {
             void this.#retire(context, true);
           }
         });
-        if (firstPage) {
+        if (this.app) {
+          this.#appPage = firstPage;
+          firstPage.once("close", () => {
+            if (this.#context === context && !this.#closing) void this.#retire(context);
+          });
+        } else if (firstPage) {
           this.#register(context, firstPage);
           const tab = this.#pageTabs.get(firstPage);
           this.#assignTab(tab, stream);
@@ -255,7 +285,8 @@ export class CodexEmbeddedBrowser {
     })().catch(error => {
       if (!controller.signal.aborted && !this.#error) {
         this.#error = error.code === "BROWSER_DESKTOP_UNAVAILABLE" ? error.message
-          : "Could not start Chromium. Check the browser download and retry.";
+          : this.app ? "Could not open the Agent Hub window."
+            : "Could not start Chromium. Check the browser download and retry.";
       }
     }).finally(() => {
       this.#abort = null;
@@ -269,7 +300,7 @@ export class CodexEmbeddedBrowser {
   #status() {
     const state = this.#starting ? "starting" : this.#closing ? "idle"
       : this.#context ? "ready" : this.#error ? "failed" : "idle";
-    return { route: "embedded", state, mode: this.#startingMode ?? this.#mode ?? null,
+    return { route: this.app ? "hub" : "embedded", state, mode: this.#startingMode ?? this.#mode ?? null,
       ...(this.#error && { error: this.#error }) };
   }
 
@@ -357,6 +388,10 @@ export class CodexEmbeddedBrowser {
     const id = context.streamId;
     if (action === "status") return this.#status();
     if (action === "connect") {
+      if (this.app) {
+        if (mode !== undefined) throw new Error("The Agent Hub window has a fixed visible mode");
+        return this.#status();
+      }
       if (mode !== undefined && mode !== "headless" && mode !== "headed") throw new Error("Unknown Chromium mode");
       return this.#start(id, mode);
     }
@@ -380,9 +415,9 @@ export class CodexEmbeddedBrowser {
     if (action === "tools") return this.#inStream(id, async () => {
       if (!this.#context || this.#closing) return this.#status();
       const stream = await this.#stream(id);
-      const selected = this.#tabs.get(stream.selected)?.page ?? null;
+      const selected = this.#appPage ?? this.#tabs.get(stream.selected)?.page ?? null;
       const { tools } = await (await this.#client(stream, selected)).listTools();
-      return { ...this.#status(), tools: [tabTool, ...tools.filter(tool => pageTools.has(tool.name))] };
+      return { ...this.#status(), tools: [this.app ? appTabTool : tabTool, ...tools.filter(tool => pageTools.has(tool.name))] };
     });
     throw new Error("Unknown Hub browser session action");
   }
@@ -440,12 +475,24 @@ export class CodexEmbeddedBrowser {
       try {
         if (!this.#context || this.#closing) throw unavailable();
         const stream = await this.#stream(context.streamId);
-        if (name === "browser_tabs") return await this.#manageTabs(stream, args);
+        const appPage = this.#appPage;
+        if (this.app && (!appPage || appPage.isClosed())) throw noPage();
+        if (name === "browser_tabs") {
+          if (!appPage) return await this.#manageTabs(stream, args);
+          if (args.action === "list") stream.listed = [appPage];
+          else if (args.action !== "select") throw new Error("The Agent Hub window is opened and closed from Windows");
+          else if (stream.listed[args.index] !== appPage) throw noPage();
+          return { content: [{ type: "text", text: `### Open tabs\n- 0: (current) ${appPage.url()}` }] };
+        }
         if (!pageTools.has(name)) throw new Error("Unknown Hub browser tool");
         if (name === "browser_navigate") navigationUrl(args.url);
-        const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream);
-        stream.selected = tab.id;
-        const client = await this.#client(stream, tab.page);
+        let page = appPage;
+        if (!page) {
+          const tab = stream.selected ? this.#tab(stream.selected) : await this.#open(stream);
+          stream.selected = tab.id;
+          page = tab.page;
+        }
+        const client = await this.#client(stream, page);
         const toolArgs = await outputArguments(stream.output, name, args);
         // SDK metadata is private to the adapter (in particular its cwd).
         const { _meta, ...input } = toolArgs;

@@ -46,8 +46,13 @@ export async function waitForEmbeddedChromiumExit(context) {
   throw new Error("Chromium is still releasing its profile");
 }
 
+export async function brandChromiumApp(context) {
+  await execute(process.env.AGENT_HUB_LAUNCHER, ["--brand-chromium-app", String(browserProcesses.get(context))],
+    { windowsHide: true, timeout: 5000 });
+}
+
 export async function launchEmbeddedChromium(directory, signal, browserDirectory = path.join(directory, "browsers"),
-  { mode = "headless" } = {}) {
+  { mode = "headless", app = false } = {}) {
   if (mode === "headed" && process.platform === "win32") await checkBrowserDesktop(signal);
   const { chromium } = requirePlaywright("playwright");
   const playwright = requirePlaywright.resolve("playwright");
@@ -82,6 +87,7 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
     headless: mode === "headless", executablePath: installed, chromiumSandbox: true, env,
     viewport: mode === "headless" ? { width: 1280, height: 800 } : null,
     timeout: 20_000,
+    ...(app && { args: ["--app=data:text/html,"], ignoreDefaultArgs: ["about:blank"] }),
   });
   try {
     const session = await context.browser().newBrowserCDPSession();

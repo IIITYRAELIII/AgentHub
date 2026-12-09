@@ -33,16 +33,16 @@ No `hub_release_*` request is admitted. Historical receipts are preserved; no
 release worker resumes them. The Task and generic original-receipt invariants
 below remain applicable. See REL-001 for the retained Task-only integration.
 
-## Codex Stream browser sessions
+## Managed Stream browser sessions
 
 An authenticated managed agent Stream starts the Hub-owned Chromium through
-`hub_browser_session connect`. An omitted mode starts headless or joins the
+`hub_browser_session connect`. With the default `browser` surface, an omitted mode starts headless or joins the
 current browser. An explicit headed request shows a window on the Hub machine's
 active Windows desktop. Both modes use the same persistent profile, with one
 Chromium owner at a time. A mode change requires no working tabs or admitted
 commands. The old process exits before the profile can be reopened. Status
 and schema discovery cannot start the browser.
-The user shells carry no Browser view, frame polling or browser-control command.
+The Hub web interface carries no Browser view or frame polling.
 An idle grace permits the first tab to open after startup. With no working
 tabs or admitted browser commands the context closes after that grace, once.
 Unverified popups cannot hold a Stream's close or delay idle retirement. A later
@@ -58,6 +58,17 @@ stay in the Stream's output directory. Callers cannot choose a debugger
 endpoint, executable, profile path, or arbitrary host-side Playwright code.
 First use lazily installs the Chromium version pinned by the official MCP.
 See [ADR-HUB-670-agent-browser](../decisions/ADR-HUB-670-agent-browser.md).
+
+On Windows, the `hub` surface exposes the exact user-opened Chromium app
+window to every authenticated managed Stream. It uses the same Chromium
+installation, a separate persistent profile and the same private Playwright MCP
+adapter. Only the installed local shortcut opens the window and establishes its
+local Web session. Discovering tools, connecting or disconnecting through MCP
+does not open or close that window. The single app page has no Stream owner;
+Stream tab creation and close remain available on the ordinary browser surface.
+The user's app window closing retires its context, including any popups. An
+ordinary browser mode change, tab close or idle retirement does not affect it.
+See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 
 OpenCode obtains the shared MCP tool catalog through its private native bridge.
 Hub supplies caller credentials after verifying the exact live native call.

@@ -31,6 +31,7 @@ namespace AgentHub.RuntimeHost
     {
         private const string AutostartShortcutName = "Agent Hub.lnk";
         private const string AppUserModelId = "IIITYRAELIII.AgentHub";
+        private const string ChromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
         private static readonly Regex ReleaseIdPattern = new Regex(
             "^[A-Za-z0-9][A-Za-z0-9._-]*$",
             RegexOptions.CultureInvariant);
@@ -398,6 +399,37 @@ namespace AgentHub.RuntimeHost
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
+        [DllImport("shell32.dll", PreserveSig = false)]
+        private static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid iid,
+            [MarshalAs(UnmanagedType.Interface)] out WindowPropertyStore store);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowPropertyKey
+        {
+            public Guid Format;
+            public uint Id;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowPropertyValue
+        {
+            public ushort Type, Reserved1, Reserved2, Reserved3;
+            public IntPtr Text, Padding;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface WindowPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out WindowPropertyKey key);
+            void GetValue(ref WindowPropertyKey key, out WindowPropertyValue value);
+            void SetValue(ref WindowPropertyKey key, ref WindowPropertyValue value);
+            void Commit();
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool MoveFileExW(string source, string destination, uint flags);
@@ -580,6 +612,10 @@ namespace AgentHub.RuntimeHost
                     return OpenLocalWindowWeb(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-local")
                     return OpenLocalBrowser(runtimeRoot);
+                if (args.Length == 1 && args[0] == "--open-chromium-app")
+                    return OpenChromiumApp(runtimeRoot);
+                if (args.Length == 2 && args[0] == "--brand-chromium-app")
+                    return BrandChromiumApp(runtimeRoot, args[1]);
                 if (args.Length >= 4 && args[0] == "--local-window-worker")
                 {
                     runtimeRoot = Path.GetFullPath(args[1]);
@@ -729,6 +765,8 @@ namespace AgentHub.RuntimeHost
             MeasureStartup(runtimeRoot, "manifest-verify", "io", delegate { VerifyManifest(releaseRoot, current, runtimeRoot); });
             if (!checkOnly && ManifestDeclares(releaseRoot, "src/composition/local-window-web/panel-server.mjs"))
                 InstallLocalBrowserShortcut(runtimeRoot);
+            if (!checkOnly && ManifestDeclares(releaseRoot, ChromiumAppEntry))
+                InstallChromiumAppShortcut(runtimeRoot);
 
             string packageEntry = Path.Combine(releaseRoot, "src", "runtime", "runtime-package-handoff.mjs");
             bool packageHandoffAvailable = MeasureStartup(runtimeRoot, "package-manifest", "io", delegate {
@@ -1368,6 +1406,83 @@ namespace AgentHub.RuntimeHost
                 Thread.Sleep(150);
             }
             throw new InvalidOperationException("The local Agent Hub management panel did not respond");
+        }
+
+        private static int OpenChromiumApp(string root)
+        {
+            try
+            {
+                var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+                string release = RequiredString(pointer, "current");
+                CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
+                string directory = Path.Combine(root, "releases", release);
+                if (ManifestDeclares(directory, ChromiumAppEntry))
+                {
+                    VerifyManifest(directory, release);
+                    var start = new ProcessStartInfo(FindNodeExecutable(),
+                        QuoteArgument(Path.Combine(directory, ChromiumAppEntry)) + " " + QuoteArgument(root));
+                    start.WorkingDirectory = directory;
+                    start.UseShellExecute = false;
+                    start.CreateNoWindow = true;
+                    using (Process command = Process.Start(start))
+                    {
+                        command.WaitForExit();
+                        if (command.ExitCode == 0) return 0;
+                    }
+                }
+            }
+            catch (Exception error) { WriteFailure(root, error); }
+            return OpenLocalBrowser(root);
+        }
+
+        private static int BrandChromiumApp(string root, string target)
+        {
+            int pid, hostPid;
+            if (!Int32.TryParse(target, out pid) || pid <= 0 ||
+                !Int32.TryParse(Environment.GetEnvironmentVariable("AGENT_HUB_HOST_PID"), out hostPid) || hostPid <= 0)
+                return 2;
+            IntPtr job = OpenJobObject(4, false, PackageCohortJobName(root, hostPid));
+            if (job == IntPtr.Zero) return 2;
+            try
+            {
+                using (Process browser = Process.GetProcessById(pid))
+                {
+                    bool callerInJob, browserInJob;
+                    if (!IsProcessInJob(GetCurrentProcess(), job, out callerInJob) || !callerInJob ||
+                        !IsProcessInJob(browser.Handle, job, out browserInJob) || !browserInJob ||
+                        !String.Equals(browser.ProcessName, "chrome", StringComparison.OrdinalIgnoreCase)) return 2;
+                    IntPtr window = browser.MainWindowHandle;
+                    uint owner;
+                    var name = new StringBuilder(64);
+                    if (GetWindowThreadProcessId(window, out owner) == 0 || owner != (uint)pid ||
+                        GetClassName(window, name, name.Capacity) == 0 || name.ToString() != "Chrome_WidgetWin_1")
+                        return 2;
+
+                    var iid = typeof(WindowPropertyStore).GUID;
+                    WindowPropertyStore store;
+                    SHGetPropertyStoreForWindow(window, ref iid, out store);
+                    string host = Assembly.GetExecutingAssembly().Location;
+                    try
+                    {
+                        SetWindowAppProperty(store, 2, QuoteArgument(host) + " --open-chromium-app");
+                        SetWindowAppProperty(store, 3, host + ",0");
+                        SetWindowAppProperty(store, 4, "Agent Hub");
+                        SetWindowAppProperty(store, 5, AppUserModelId + ".Chromium");
+                        store.Commit();
+                    }
+                    finally { Marshal.FinalReleaseComObject(store); }
+                    return 0;
+                }
+            }
+            finally { CloseHandle(job); }
+        }
+
+        private static void SetWindowAppProperty(WindowPropertyStore store, uint id, string text)
+        {
+            var key = new WindowPropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = id };
+            var value = new WindowPropertyValue { Type = 31, Text = Marshal.StringToCoTaskMemUni(text) };
+            try { store.SetValue(ref key, ref value); }
+            finally { Marshal.FreeCoTaskMem(value.Text); }
         }
 
         private static bool ProbeLocalBrowserEntry(string url, string method, HttpStatusCode status, string header, string value)
@@ -2918,6 +3033,14 @@ namespace AgentHub.RuntimeHost
             string shortcut = Path.Combine(runtimeRoot, "Agent Hub.lnk");
             if (File.Exists(shortcut)) return;
             try { WriteShortcut(runtimeRoot, shortcut, "--open-local"); }
+            catch (Exception error) { WriteFailure(runtimeRoot, error); }
+        }
+
+        private static void InstallChromiumAppShortcut(string runtimeRoot)
+        {
+            string shortcut = Path.Combine(runtimeRoot, "Agent Hub Window.lnk");
+            if (File.Exists(shortcut)) return;
+            try { WriteShortcut(runtimeRoot, shortcut, "--open-chromium-app"); }
             catch (Exception error) { WriteFailure(runtimeRoot, error); }
         }
 

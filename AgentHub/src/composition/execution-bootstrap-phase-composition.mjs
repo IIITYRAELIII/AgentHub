@@ -359,6 +359,10 @@ export function createExecutionBootstrapPhase({
     handleDesktopControl: async (request) => {
       // This handler is installed only on the authenticated Desktop socket.
       // The browser, Telegram and ordinary user send do not reach this port.
+      if (request.action === "open-chromium-app") {
+        if (selection.hostState.stopping || !agentHubRuntimeHealth.snapshot().ready) return { state: "idle" };
+        return (await infrastructure.hubMcpService.openChromiumApp()) ?? { state: "unavailable" };
+      }
       if (request.action !== "release-continuation") return api.handleDesktopControl(request);
       const health = await api.handleDesktopControl({
         action: "runtime-health", params: {}, context: request.context,

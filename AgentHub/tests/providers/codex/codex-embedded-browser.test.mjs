@@ -30,6 +30,41 @@ function call(owner, caller, name, args) {
 
 function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
 
+test("two managed Streams operate on the same user-opened app page without owning its lifetime", {
+  skip: !useBrowser || (process.platform === "win32" && !process.env.AGENT_HUB_LAUNCHER),
+}, async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-app-"));
+  let page;
+  const app = new CodexEmbeddedBrowser({
+    dataDir, idleGraceMs: 20,
+    launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal, useBrowser, options),
+    app: { prepare: async (_context, firstPage) => {
+      page = firstPage;
+      await page.setContent('<button onclick="this.textContent=\'Changed by the first Stream\'">Change</button>');
+    } },
+  });
+  t.after(async () => {
+    await app.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const openCode = { ...beta, provider: "opencode" };
+  assert.equal((await app.manage(openCode, { action: "connect" })).state, "idle");
+  assert.equal((await app.openApp()).state, "ready");
+  const snapshot = resultText(await call(app, alpha, "browser_snapshot"));
+  const ref = /button "Change" \[ref=([^\]]+)\]/u.exec(snapshot)?.[1];
+  assert.ok(ref, snapshot);
+  const clicked = await call(app, alpha, "browser_click", { target: ref, element: "Change" });
+  assert.ok(!clicked.isError, resultText(clicked));
+  assert.match(resultText(await call(app, openCode, "browser_snapshot")), /Changed by the first Stream/u);
+  assert.equal((await app.manage(alpha, { action: "disconnect" })).state, "ready");
+  assert.equal((await call(app, openCode, "browser_tabs", { action: "close", index: 0 })).isError, true);
+  await delay(80);
+  assert.equal((await app.manage(openCode, { action: "status" })).state, "ready");
+  assert.equal(await page.getByRole("button").textContent(), "Changed by the first Stream");
+  await page.close();
+  assert.equal((await app.manage(openCode, { action: "status" })).state, "idle");
+});
+
 async function browserFixture(t) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-ownership-"));
   const context = new EventEmitter();

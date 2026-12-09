@@ -18,6 +18,11 @@ An authenticated local session grants an expiring embed URL scoped to its exact
 parent origin. The local browser entry opens Hub only when the running local
 instance proves readiness, and otherwise opens the full independent panel
 without changing the Hub runtime. See ADR-HUB-643.
+The separate Agent Hub Window shortcut requests the branded Chromium app from
+the Ready local Hub over authenticated Desktop IPC. Older selected releases
+and unavailable app sessions use the existing local browser entry, including
+its independent panel fallback. Neither shortcut submits a runtime action.
+See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.
