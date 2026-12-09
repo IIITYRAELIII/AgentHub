@@ -22,6 +22,7 @@ export function createVoiceDictationService({
   recognize, recognizeLive, getLanguage = () => null, packageAvailable, preparePackage, warmRecognizer, commandTrace,
 }) {
   const recordings = new Map();
+  const liveAdmissions = new Map();
   const admissionSecret = randomBytes(32);
   let profile = Promise.resolve();
   let profilePending = 0;
@@ -30,9 +31,10 @@ export function createVoiceDictationService({
     return createHmac("sha256", admissionSecret).update(JSON.stringify([key, language])).digest("base64url");
   }
 
-  function requireAdmission(key, language, ticket) {
+  function requireAdmission(key, language, ticket, owner) {
     if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(ticket) || !VOICE_INPUT_LANGUAGES.includes(language)
-      || !timingSafeEqual(Buffer.from(ticket), Buffer.from(admissionTicket(key, language)))) {
+      || (owner?.ticket && owner.language !== language)
+      || !timingSafeEqual(Buffer.from(ticket), Buffer.from(owner?.ticket ?? admissionTicket(key, language)))) {
       throw new Error("Сеанс диктовки недоступен. Нажми микрофон ещё раз.");
     }
   }
@@ -99,6 +101,15 @@ export function createVoiceDictationService({
     return record;
   }
 
+  function reserveLiveAdmission(key, language) {
+    // Reserve cancellation state before issuing a ticket, independently of audio and final receipts.
+    if (liveAdmissions.size >= maxRecordings) throw new Error("Распознавание занято. Повтори попытку позже.");
+    const admission = { language, ticket: randomBytes(32).toString("base64url") };
+    admission.expiry = setTimeout(() => liveAdmissions.delete(key), retentionMs).unref();
+    liveAdmissions.set(key, admission);
+    return admission;
+  }
+
   async function start({ id, streaming }, context) {
     const key = keyFor(id, context);
     for (;;) {
@@ -107,17 +118,19 @@ export function createVoiceDictationService({
       if (getLanguage() !== configured) continue;
       if (!status.configured || !status.installed) return { admitted: false, ...status };
       const previous = recordings.get(key);
-      if (previous?.cancelled) throw previous.cancelled;
+      let admission = liveAdmissions.get(key);
+      if (admission?.cancelled) throw admission.cancelled;
       if (previous?.live?.controller.signal.aborted) throw previous.live.error;
-      // The ticket pins the locale without taking up an audio slot while the microphone is open.
-      const { language } = status;
+      const live = streaming === true && Boolean(recognizeLive) && (!previous || Boolean(previous.live));
+      const language = previous?.language ?? admission?.language ?? status.language;
+      if (live && !previous && !admission) admission = reserveLiveAdmission(key, language);
       if (warmRecognizer && profilePending === 0) {
         const trace = traceFor(id, context);
         void runOnProfile(signal => warmRecognizer(language, signal, trace), trace).catch(() => {});
       }
       return {
-        admitted: true, language, ticket: admissionTicket(key, language),
-        ...(streaming === true && recognizeLive ? { streaming: true } : {}),
+        admitted: true, language, ticket: previous?.ticket ?? admission?.ticket ?? admissionTicket(key, language),
+        ...(live ? { streaming: true } : {}),
       };
     }
   }
@@ -182,23 +195,32 @@ export function createVoiceDictationService({
       || !/^[a-z0-9+/]+={0,2}$/iu.test(audio)) {
       throw new Error("Повреждён фрагмент записи диктовки.");
     }
-    if (live && (!recognizeLive || !ticket)) throw new Error("Потоковая диктовка недоступна.");
-    if (ticket != null || language != null) requireAdmission(key, language, ticket);
+    const admission = liveAdmissions.get(key);
+    let record = recordings.get(key);
+    if (live && !recognizeLive) throw new Error("Потоковая диктовка недоступна.");
+    if (live && !admission && !record?.live) throw new Error("Сеанс диктовки недоступен. Нажми микрофон ещё раз.");
+    if (live || admission || record?.ticket || ticket != null || language != null) {
+      requireAdmission(key, language, ticket, record ?? admission);
+    }
+    if (admission?.cancelled) throw admission.cancelled;
     // Chunks from earlier clients omit the admission ticket and language.
     const bytes = Buffer.from(audio, "base64");
     if (live && (bytes.length > liveChunkLimit || bytes.length % 2 !== 0)) {
       throw new Error("Повреждён фрагмент записи диктовки.");
     }
-    let record = recordings.get(key);
     if (!record) {
       record = registerRecording(key, language);
+      if (admission) {
+        record.ticket = admission.ticket;
+        clearTimeout(admission.expiry);
+        liveAdmissions.delete(key);
+      }
       if (live) {
         const trace = traceFor(id, context);
         trace?.("voice-dictation-live-first-frame", 0, "succeeded", { encodedBytes: bytes.length });
         startLive(record, trace);
       }
     }
-    if (record.cancelled) throw record.cancelled;
     if (record.live?.controller.signal.aborted) throw record.live.error;
     if (ticket != null && record.language !== language) throw new Error("Язык этой диктовки уже выбран.");
     if (Boolean(record.live) !== live) throw new Error("Формат этой диктовки уже выбран.");
@@ -231,11 +253,13 @@ export function createVoiceDictationService({
   function finish({ id, count, language, ticket, cancel }, context) {
     const key = keyFor(id, context);
     const record = recordings.get(key);
+    const admission = liveAdmissions.get(key);
     if (cancel === true) {
       if (!record) {
-        requireAdmission(key, language, ticket);
-        const cancelled = registerRecording(key, language);
-        cancelled.cancelled = new Error("Диктовка отменена.");
+        if (!admission) throw new Error("Сеанс диктовки недоступен. Нажми микрофон ещё раз.");
+        if (admission.cancelled) return { cancelled: true };
+        requireAdmission(key, language, ticket, admission);
+        admission.cancelled = new Error("Диктовка отменена.");
         traceFor(id, context)?.("voice-dictation-cancel-before-audio", 0, "succeeded");
         return { cancelled: true };
       }
@@ -244,8 +268,7 @@ export function createVoiceDictationService({
       }
       return { cancelled: true };
     }
-    if (!record) throw new Error("Запись диктовки не получена.");
-    if (record.cancelled) throw record.cancelled;
+    if (!record) throw admission?.cancelled ?? new Error("Запись диктовки не получена.");
     if (!Number.isInteger(count) || count < 1 || count !== record.hashes.size
       || Array.from({ length: count }, (_value, index) => index).some(index => !record.hashes.has(index))) {
       throw new Error("Получена неполная запись диктовки.");

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { createVoiceDictationService } from "../../src/application/voice-dictation-service.mjs";
 
@@ -218,8 +219,80 @@ test("an authenticated cancellation fences the first frame and a stale admission
   const cancel = { id, language, ticket, cancel: true };
   assert.throws(() => service.finish(cancel, { ...actor, deviceId: "b" }), /недоступен/u);
   assert.deepEqual(service.finish(cancel, actor), { cancelled: true });
-  assert.deepEqual(service.finish(cancel, actor), { cancelled: true });
+  assert.deepEqual(service.finish({ id, cancel: true }, actor), { cancelled: true });
   assert.throws(() => service.chunk({ id, language, ticket, streaming: true, index: 0, audio: "AQA=" }, actor), /отменена/u);
   assert.throws(() => service.finish({ id, count: 1, language }, actor), /отменена/u);
   await assert.rejects(service.start({ id, streaming: true }, actor), /отменена/u);
+});
+
+test("live cancellation retains its admission while all final receipt slots are occupied", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const actor = { source: "desktop-control" };
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    recognize: () => "Готовый итог",
+    recognizeLive: () => assert.fail("Cancelled audio reached the recognizer"),
+  });
+  const completed = async () => {
+    const id = randomUUID();
+    service.chunk({ id, index: 0, audio: "AA==" }, actor);
+    const finish = { id, count: 1 };
+    const result = service.finish(finish, actor);
+    await result;
+    return { finish, result };
+  };
+  await completed();
+  t.mock.timers.tick(1000);
+  const retained = [];
+  for (let index = 0; index < 23; index += 1) retained.push(await completed());
+  t.mock.timers.tick(178_999);
+
+  const id = randomUUID();
+  const { admitted, language, ticket } = await service.start({ id, streaming: true }, actor);
+  assert.equal(admitted, true);
+  const firstFrame = { id, language, ticket, streaming: true, index: 0, audio: "AQA=" };
+  assert.throws(() => service.chunk(firstFrame, actor), /занято/u);
+  assert.deepEqual(service.finish({ id, language, ticket, cancel: true }, actor), { cancelled: true });
+
+  t.mock.timers.tick(1);
+  assert.throws(() => service.chunk(firstFrame, actor), /отменена/u);
+  for (const { finish, result } of retained) assert.equal(service.finish(finish, actor), result);
+  await completed();
+});
+
+test("an expired live ticket cannot activate another admission with the same id", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const actor = { source: "desktop-control" };
+  const id = randomUUID();
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    recognizeLive: () => assert.fail("Expired audio reached the recognizer"),
+  });
+  const original = await service.start({ id, streaming: true }, actor);
+  assert.equal((await service.start({ id, streaming: true }, actor)).ticket, original.ticket);
+  service.finish({ id, language: original.language, ticket: original.ticket, cancel: true }, actor);
+  t.mock.timers.tick(180_000);
+  const frame = { id, language: original.language, ticket: original.ticket, streaming: true, index: 0, audio: "AQA=" };
+  assert.throws(() => service.chunk(frame, actor), /недоступен/u);
+  const next = await service.start({ id, streaming: true }, actor);
+  assert.notEqual(next.ticket, original.ticket);
+  assert.throws(() => service.chunk(frame, actor), /недоступен/u);
+});
+
+test("a client can still send batch audio after requesting live capability", async () => {
+  const actor = { source: "desktop-control" };
+  const id = randomUUID();
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    recognize: bytes => bytes.toString(),
+    recognizeLive: () => assert.fail("Batch audio reached the streaming recognizer"),
+  });
+  const { language, ticket } = await service.start({ id, streaming: true }, actor);
+  const part = { id, language, ticket, index: 0, audio: "YXVkaW8=" };
+  assert.deepEqual(service.chunk(part, actor), { accepted: true });
+  assert.deepEqual(await service.finish({ id, count: 1, language }, actor), { text: "audio" });
+  assert.deepEqual(service.chunk(part, actor), { accepted: true });
 });
