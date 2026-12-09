@@ -291,21 +291,12 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  padding-inline: 4px;
-}
+  &:has(+ .stream-tab-group:not([hidden]))::after {
+    content: none;
+  }
 
-.stream-tabs[data-stream-card-gap-mode="on"]:has(.stream-tab-group:not([hidden])) .stream-tabs-controls {
-  border-right-color: transparent;
-  position: relative;
-
-  &::after {
-    background: var(--dialog-hairline);
-    content: "";
-    inset-block: 6px;
-    inset-inline-end: -1px;
-    pointer-events: none;
-    position: absolute;
-    width: 1px;
+  &:not(:has(+ .stream-tab-group:not([hidden]))) {
+    padding-inline-end: 4px;
   }
 }
 
