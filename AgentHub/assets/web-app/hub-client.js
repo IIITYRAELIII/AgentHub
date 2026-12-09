@@ -4975,7 +4975,7 @@ function mergeHistoryLoadRequest(previous, next) {
   };
 }
 
-function watchHistoryRecovery(id, { identity, traceId }) {
+function watchHistoryRecovery(id, { identity, traceId, knownFinal }) {
   const existing = historyRecoveryWaits.get(id);
   if (existing && !existing.controller.signal.aborted && sameIdentity(existing.identity, identity)) {
     return existing.operation;
@@ -4999,7 +4999,7 @@ function watchHistoryRecovery(id, { identity, traceId }) {
         if (settled.value.recoveryPending !== false) return;
         if (historyRecoveryWaits.get(id) === wait) historyRecoveryWaits.delete(id);
         return await enqueueTaskHistoryLoad(id, identity, {
-          traceId, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
+          traceId, knownFinal, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
         });
       }
     } finally {
@@ -5108,16 +5108,23 @@ function enqueueTaskHistoryLoad(id, identity, {
               pending.traceId, { ...pending.identity,
                 requestTraceId: pending.terminalSnapshotTraceId || pending.snapshotTraceId,
                 clientAssetRevision: "hub333.history.1" });
-            const page = historyPageByTask.get(id);
-            const sourceRefreshId = sameIdentity(page?.identity, pending.identity) ? page.sourceRefreshId : undefined;
-            const refreshSource = pending.refreshSource || Boolean(sourceRefreshId);
-            return control("task-history", {
+             const page = historyPageByTask.get(id);
+             const sourceRefreshId = sameIdentity(page?.identity, pending.identity) ? page.sourceRefreshId : undefined;
+             const refreshSource = pending.refreshSource || Boolean(sourceRefreshId);
+             // A follow-up page can still precede indexing even after the
+             // complete final has painted and ended browser catch-up.
+             const latest = pending.identity.provider === "opencode" ? snapshotTask(lastSnapshot, id)?.latestFinal : null;
+             const knownFinal = latest?.provider === pending.identity.provider
+               && latest.threadId === pending.identity.threadId && readMarker.finalIdentity(latest)
+               ? { provider: latest.provider, threadId: latest.threadId, turnId: latest.turnId, revision: latest.revision }
+               : pending.knownFinal;
+             return control("task-history", {
               ...pending.identity,
               clientTraceId: pending.traceId,
               limit: 30,
               includeActive: true,
               refreshSource,
-              ...(pending.knownFinal ? { knownFinal: pending.knownFinal } : {}),
+               ...(knownFinal ? { knownFinal } : {}),
               ...(pending.recoveryReadback ? { recoveryReadback: true } : {}),
               ...(refreshSource ? { preferLocalHistory: true, sourceRefreshId } : {}),
               knownVersion: page?.version ?? "",
