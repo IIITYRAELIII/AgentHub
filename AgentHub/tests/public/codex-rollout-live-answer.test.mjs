@@ -7,13 +7,14 @@ import { createRequire } from "node:module";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
-import { createObservedTaskRun } from "../../src/domain/task-runs.mjs";
+import { createManagedTaskRun, createObservedTaskRun } from "../../src/domain/task-runs.mjs";
 import { mergeCanonicalUserMessages } from "../../src/domain/canonical-user-messages.mjs";
 import { createDesktopSnapshotFactory } from "../../src/interfaces/desktop/desktop-snapshot.mjs";
 import { codexRolloutHistory } from "../../src/interfaces/telegram/task-view-controller.mjs";
 import { parseCodexRolloutActivity, readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
 import { message, observer, row, start, turnId } from "../providers/codex/codex-rollout-answer.fixture.mjs";
 import { applyFixtureSnapshot, launchBrowser, openFixture, snapshot } from "./composer-production.fixture.mjs";
+import { openClientEventFixture } from "./client-event.fixture.mjs";
 
 const { loadThemeRegistry } = createRequire(import.meta.url)("../../theme-registry.cjs");
 
@@ -113,6 +114,142 @@ async function followCollapsedInterStreamCitation({ page, control, itemId }) {
   assert.equal(await report.getByRole("button", { name: "Свернуть", exact: true }).getAttribute("aria-expanded"), "true");
 }
 
+test("adjacent Codex steer records keep one bubble at the partial rollout snapshot", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-adjacent-steer-"));
+  const rollout = path.join(directory, "rollout.jsonl");
+  const binding = { provider: "codex", threadId: "thread-a", streamId: "stream-a", turnId,
+    status: "running", operationKind: "user-turn" };
+  const { threadId, streamId } = binding;
+  const text = "Keep the current setting.";
+  let ordinal = 121820;
+  const record = (type, payload) => JSON.stringify({ ordinal: ordinal++, type, payload }) + "\n";
+  const rawUser = (id, value) => record("response_item", { type: "message", role: "user", id,
+    internal_chat_message_metadata_passthrough: { turn_id: turnId, content_item_kinds: ["user.text"],
+      content_item_metadata: [{ provenance: { type: "user" } }] },
+    content: [{ type: "input_text", text: value }] });
+  const completeUser = (id, clientId, value) => record("event_msg", {
+    type: "item_completed", thread_id: threadId, turn_id: turnId,
+    item: { id, type: "UserMessage", client_id: clientId, content: [{ type: "text", text: value }] },
+  });
+  const read = () => readCodexRolloutActivity(rollout, { freshnessMs: Number.POSITIVE_INFINITY });
+  const service = observer(read);
+  const { desktopRunSnapshot } = createDesktopSnapshotFactory({
+    runs: { titleFor: () => "Adjacent clarification" },
+    context: { latestUsage: () => null, compactionFor: () => null },
+  });
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(5_000);
+    await writeFile(rollout, record("session_meta", { id: threadId })
+      + record("event_msg", { type: "task_started", turn_id: turnId })
+      + rawUser("msg-root", "Review the setting.") + completeUser("native-root", "root-command", "Review the setting."));
+    const startedAt = new Date().toISOString();
+    const run = createManagedTaskRun({ ...binding, startedAt, clientUserMessageId: "root-command",
+      providerStart: { state: "observed", turnId, acceptedAt: startedAt } });
+    const threadResult = { thread: { id: threadId, path: rollout, status: { type: "active" } } };
+    const project = async (version) => {
+      const activity = await read();
+      const observation = await service.read(run, { threadResult });
+      service.applyObserved(run, observation);
+      run.userMessages = mergeCanonicalUserMessages(run.userMessages, observation.userMessages, {
+        currentSnapshotAuthority: run.userMessageSnapshotAuthority,
+        snapshotAuthority: observation.userMessageSnapshotAuthority,
+      });
+      run.userMessageSnapshotAuthority = observation.userMessageSnapshotAuthority;
+      const state = snapshot();
+      state.version = version;
+      if (observation.active) Object.assign(state.tasks[0], { running: true,
+        run: { ...desktopRunSnapshot(run, { operationKind: "user-turn" }), projectionState: "active" } });
+      return { state, history: { ...binding, items: codexRolloutHistory(activity),
+        start: 0, end: 1, total: 1, version } };
+    };
+    const initial = await project("initial");
+    const errors = await openClientEventFixture(page, { surface: "web", localWeb: true,
+      fixtureSnapshot: initial.state, fixtureHistory: initial.history });
+    await page.locator("[data-stream-task-id='stream-a']").first().click();
+    const composer = page.locator("[data-composer-input]");
+    const bubbles = page.locator(".msg-user-bubble:visible").filter({ hasText: text });
+    const bubbleIds = () => bubbles.evaluateAll(nodes => nodes.map(node => node.closest("[data-item-id]")?.dataset.itemId));
+    let pending;
+    await page.route(/\/api\/control(?:\?.*)?$/u, async route => {
+      const request = route.request().postDataJSON();
+      if (request.action !== "send-message") return route.fallback();
+      pending.resolve({ route, id: request.params.clientUserMessageId, mode: request.params.followUpMode });
+    });
+    const sendSteer = async (expectedBubbles) => {
+      pending = Promise.withResolvers();
+      await composer.fill(text);
+      await composer.press("Meta+Enter");
+      const { route, id, mode } = await pending.promise;
+      assert.equal(mode, "steer");
+      const pendingCard = page.locator(".queue-item").filter({ hasText: text });
+      assert.equal(await bubbles.or(pendingCard).count(), expectedBubbles,
+        "the busy Stream projects one pending input before ACK");
+      await route.fulfill({ json: { ok: true, result: { accepted: true, steered: true,
+        provider: "codex", streamId, threadId, turnId, runId: run.id, clientUserMessageId: id } } });
+      // The accepted steer is added to the active run as soon as the RPC
+      // returns, independently of the rollout UserMessage completion.
+      run.userMessages.push({ role: "user", clientUserMessageId: id, text, time: new Date().toISOString() });
+      return id;
+    };
+    const show = async (version) => {
+      const { state, history } = await project(version);
+      await page.evaluate(({ state, history }) => {
+        Object.assign(window.__agentHubFixture, { snapshot: state, history });
+        document.querySelector("[data-provider-connection-retry]").click();
+      }, { state, history });
+      await page.waitForFunction(value => window.__clientAppliedVersion === value, version);
+      return history;
+    };
+
+    const firstId = await sendSteer(1);
+    await show("accepted-steer");
+    const counts = [await bubbles.count()];
+    await appendFile(rollout, rawUser("msg-steer-a", text));
+    await show("partial-rollout");
+    counts.push(await bubbles.count());
+    const partialIds = await bubbleIds();
+    if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) await page.screenshot({
+      path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "adjacent-steer-partial.png"),
+    });
+    await appendFile(rollout, completeUser("native-steer-a", firstId, text));
+    await show("provider-confirmed");
+    counts.push(await bubbles.count());
+    const secondId = await sendSteer(2);
+    assert.notEqual(firstId, secondId);
+    await show("second-accepted");
+    counts.push(await bubbles.count());
+    await appendFile(rollout, rawUser("msg-steer-b", text));
+    await show("second-partial");
+    counts.push(await bubbles.count());
+    await appendFile(rollout, completeUser("native-steer-b", secondId, text));
+    await show("second-confirmed");
+    counts.push(await bubbles.count());
+
+    await appendFile(rollout, record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Reviewed." }));
+    const saved = await show("terminal");
+    const users = saved.items[0].messages.filter(item => item.role === "user");
+    assert.deepEqual(users.map(item => item.clientUserMessageId), ["root-command", firstId, secondId]);
+    assert.notEqual(users[1].sourceOccurrenceId, users[2].sourceOccurrenceId);
+    const timeline = page.locator("[data-chat-log] details[data-turn-history]");
+    await timeline.locator("summary").click();
+    counts.push(await bubbles.count());
+    assert.deepEqual(counts, [1, 1, 1, 2, 2, 2, 2], `partial rollout DOM item IDs: ${partialIds.join(", ")}`);
+    assert.deepEqual(await bubbleIds(), [firstId, secondId]);
+    const reloaded = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const reloadErrors = await openFixture(reloaded, { surface: "web", localWeb: true, fixtureHistory: saved });
+    await reloaded.locator("[data-stream-task-id='stream-a']").first().click();
+    await reloaded.locator("[data-chat-log] details[data-turn-history] summary").click();
+    assert.equal(await reloaded.locator(".msg-user-bubble:visible").filter({ hasText: text }).count(), 2);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reloadErrors, []);
+  } finally {
+    await browser.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("one Codex steer survives an interleaved command in live history and reload", { timeout: 30_000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-interleaved-steer-"));
   const rollout = path.join(directory, "rollout.jsonl");
@@ -173,14 +310,14 @@ test("one Codex steer survives an interleaved command in live history and reload
     await store.load();
     await store.recordHistory(binding, codexRolloutHistory(await read()));
     const activeHistory = historyDTO(store.history(binding), "active-before-user-completed");
-    const provisionalSource = first.userMessages[1].sourceOccurrenceId;
-    assert.ok(provisionalSource);
+    assert.deepEqual(first.userMessages.map(user => user.clientUserMessageId), [rootId]);
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(4_000);
     const errors = await openFixture(page, { fixtureSnapshot: liveBefore, fixtureHistory: activeHistory });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
-    await htmlUser(page, nativeSteerId).waitFor();
+    await htmlUser(page, rootId).waitFor();
+    assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
 
     await appendFile(rollout, userCompleted(steerId, steer));
     const bound = await service.read(run);
@@ -195,14 +332,15 @@ test("one Codex steer survives an interleaved command in live history and reload
     assert.equal(await htmlUser(page, steerId).count(), 1);
     assert.equal(await htmlUser(page, nativeSteerId).count(), 0);
     assert.deepEqual(run.userMessages.map((user) => user.clientUserMessageId), [rootId, steerId]);
-    assert.equal(run.userMessages[1].sourceOccurrenceId, provisionalSource);
+    const sourceOccurrenceId = run.userMessages[1].sourceOccurrenceId;
+    assert.ok(sourceOccurrenceId);
     assert.deepEqual(liveAfter.tasks[0].run.userMessages[1].attachments, [png]);
 
     const final = `Result.\n\n:agent-annotation{index="1" batch="${steerId}"}`;
     await appendFile(rollout, record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: final }));
     const cold = await readCodexRolloutActivity(rollout, { reparseTail: true });
     const turns = codexRolloutHistory(cold);
-    assert.equal(turns[0].messages[1].sourceOccurrenceId, provisionalSource);
+    assert.equal(turns[0].messages[1].sourceOccurrenceId, sourceOccurrenceId);
     await store.recordHistory(binding, turns);
     store.close();
     store = new LocalTaskSyncStore({ filePath });
@@ -218,7 +356,7 @@ test("one Codex steer survives an interleaved command in live history and reload
     const saved = await historyApi({ ...binding, includeActive: false });
     const savedUsers = saved.items[0].messages.filter(message => message.role === "user");
     assert.deepEqual(savedUsers.map(message => message.clientUserMessageId), [rootId, steerId]);
-    assert.equal(savedUsers[1].sourceOccurrenceId, provisionalSource);
+    assert.equal(savedUsers[1].sourceOccurrenceId, sourceOccurrenceId);
     assert.deepEqual(savedUsers[1].attachments, [png]);
 
     const assertSaved = async (view) => {

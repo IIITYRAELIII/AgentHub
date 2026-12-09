@@ -70,6 +70,12 @@ and two separate equal inputs. Keep the same occurrence when the client ID
 arrives so an active history page can retire its earlier unkeyed row at the
 same time as the live view. A stale echo can retire only its own occurrence in
 that turn, including when a separate input reuses the provider item ID.
+An active read can also end before a directly adjacent UserMessage completion.
+Keep the still-pairable unkeyed response in the rollout cache until the native
+sequence resolves, and report that turn's user projection as incremental.
+Check the rendered frame between the two records with the Hub command already
+visible. A broken sequence releases the independent occurrence without adopting
+it by text or position.
 Repair already persisted terminal projections through the history owner.
 The exact terminal ledger command and the rollout's matching source occurrence
 must agree in both the retained page and the original terminal. Keep the
