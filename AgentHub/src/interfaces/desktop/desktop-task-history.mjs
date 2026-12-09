@@ -1131,10 +1131,21 @@ export function createDesktopTaskHistoryFactory({
     const readCommitted = (identity) => sync("history-committed-answer", () => historyReader.committedAnswer?.(identity));
     if (!completedOnly && params.before == null && expected?.provider === binding.provider
       && expected.threadId === binding.threadId && expected.turnId
-      && Number.isSafeInteger(expected.revision) && expected.revision > 0
-      && (savedCompletion?.turnId !== expected.turnId || savedCompletion?.terminalRevision !== expected.revision)) {
-      const terminal = readCommitted(expected);
-      if (terminal && terminal.terminalRevision >= expected.revision
+      && Number.isSafeInteger(expected.revision) && expected.revision > 0) {
+      let needsCommitted = savedCompletion?.turnId !== expected.turnId
+        || savedCompletion?.terminalRevision !== expected.revision;
+      if (binding.provider === "opencode") {
+        const matches = history.filter(item => item.id === expected.turnId);
+        const [indexed] = matches;
+        const source = historySources.get(indexed);
+        needsCommitted = matches.length <= 1
+          && (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
+          && !(completedHistoryTurn(indexed) && indexed.terminalRevision >= expected.revision
+            && String(indexed.answer ?? "").trim());
+      }
+      const terminal = needsCommitted ? readCommitted(expected) : null;
+      if (terminal?.provider === binding.provider && terminal.threadId === binding.threadId
+        && terminal.turnId === expected.turnId && terminal.terminalRevision >= expected.revision
         && (!savedCompletion || terminal.turnId === savedCompletion.turnId
           || Date.parse(terminal.updatedAt) >= Date.parse(savedCompletion.updatedAt))) {
         savedCompletion = terminal;
@@ -1146,6 +1157,7 @@ export function createDesktopTaskHistoryFactory({
       ? null
       : savedCompletion;
     const completedTurnId = String(completed?.turnId ?? "").trim();
+    const committedOpenCodeTurn = committedOpening && binding.provider === "opencode";
     if (binding.provider === "codex" && completedTurnId
       && !verifiedLegacyProbeTurns.has(`${binding.provider}:${binding.threadId}:${completedTurnId}`)
       && !history.some((item) => String(item?.id ?? "").trim() === completedTurnId)
@@ -1229,12 +1241,32 @@ export function createDesktopTaskHistoryFactory({
       const hasCitationProjection = exactTerminal && Array.isArray(citationReferences)
         && (!priorFinal || priorFinal.itemId === syntheticItemId
           || (terminal.responseItemId && priorFinal.itemId === terminal.responseItemId));
+      if (committedOpenCodeTurn) {
+        // Use the same user and activity projection as the history writer.
+        // The indexed row can still be absent or contain only live progress.
+        historyMerger.mergeActive(history, {
+          ...completed.openCodeHistory,
+          active: true,
+          provider: binding.provider,
+          turnId: completed.turnId,
+          prompt: completed.prompt,
+          answer: completed.text,
+          clientUserMessageId: completed.clientUserMessageId,
+          userMessages: completed.userMessages,
+          messageOrigin: completed.messageOrigin,
+          responseItemId: completed.responseItemId || syntheticItemId,
+          responseAnnotationReferences: completed.responseAnnotationReferences,
+          startedAt: completed.startedAt,
+        });
+      }
       historyMerger.mergeCompleted(history, {
         turnId: completed.turnId,
         answer: completed.text,
         completedAt: completed.updatedAt,
         status: completed.status,
         terminalRevision: completed.terminalRevision,
+        ...(committedOpenCodeTurn ? { responseItemId: completed.responseItemId || syntheticItemId,
+          responseAnnotationReferences: completed.responseAnnotationReferences } : {}),
         ...(hasCitationProjection ? {
           responseAnnotationReferences: citationReferences,
           clientUserMessageId: terminal.clientUserMessageId,
@@ -1242,7 +1274,7 @@ export function createDesktopTaskHistoryFactory({
         } : {}),
       }, {
         matchSingleActive: !committedOpening && !hasCitationProjection && !unrelatedActiveTurnVisible,
-        ...(hasCitationProjection ? { preserveCommentary: true } : {}),
+        ...(hasCitationProjection || committedOpenCodeTurn ? { preserveCommentary: true } : {}),
       });
     }
 
@@ -1314,6 +1346,10 @@ export function createDesktopTaskHistoryFactory({
     const page = await measure("history-attachment-hydration", () => hydrateHistory(rawPage, cachedAttachments));
     for (let index = 0; index < page.length; index += 1) {
       const source = pageSources[index];
+      // Keep the committed overlay tied to its revision on a later read;
+      // attachment hydration is not a new owner of the terminal.
+      if (committedOpenCodeTurn && page[index].id === completedTurnId
+        && source?.provider === binding.provider && source.threadId === binding.threadId) continue;
       if (source?.key) cacheHistory(hydratedHistories, source.key, [page[index]]);
     }
     if (replyFromLocalPage) {
@@ -1638,7 +1674,7 @@ export function createDesktopTaskHistoryFactory({
         ownedProjection: true,
         includeTruncationProof: true,
         reservedBytes: HISTORY_VERSION_BYTES,
-        ...(deferProviderRefresh ? {
+        ...(deferProviderRefresh || committedOpenCodeTurn ? {
           preferCompleteTail: true,
           knownFinal: params.knownFinal ?? entry.latestFinal,
         } : {}),

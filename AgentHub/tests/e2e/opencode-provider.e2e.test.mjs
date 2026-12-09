@@ -982,6 +982,9 @@ async function openCodeBrowserFixture(executable, v2, t) {
   const queueCommand = "opencode-v2-queue-successor";
   const releaseModel = Promise.withResolvers();
   const releaseNextModel = Promise.withResolvers();
+  const releaseTerminalModel = Promise.withResolvers();
+  const terminalPrompt = "OpenCode isolated terminal delivery check";
+  const terminalAnswer = "Canonical final from OpenCode.\nSecond complete paragraph.";
   const modelRequestedAt = new Map();
   const managedToolOutputs = new Map();
   const upstream = createServer((req, res) => {
@@ -1057,6 +1060,11 @@ async function openCodeBrowserFixture(executable, v2, t) {
       }
       const id = ++requests;
       if (v2) modelRequestedAt.set(id, Date.now());
+      if (v2 && JSON.stringify(input.input.findLast(item => item.role === "user")).includes(terminalPrompt)) {
+        await releaseTerminalModel.promise;
+        return multipartTextResponse(res, id, ["Commentary before canonical final", terminalAnswer],
+          { phases: ["commentary", "final_answer"] });
+      }
       openAIWire.set(id, observeWire(input, [input.instructions,
         ...input.input.filter(message => message.role === "system" || message.role === "developer")], input.input));
       const managedProbe = v2 && /native-managed-(existing|new|transfer)/u.exec(
@@ -1150,11 +1158,17 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const steerProof = path.join(root, "steer-inbox-proof");
     const idleProof = path.join(root, "queue-idle-proof.json");
     const releaseProjection = path.join(root, "release-queue-projection");
-    const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
+  const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
+    const historyHeld = path.join(root, "terminal-history-held");
+    const historyReleased = path.join(root, "terminal-history-released");
+    const journalRecovered = path.join(root, "terminal-journal-recovered");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
+    const historyStore = pathToFileURL(path.join(app, "src/infrastructure/persistence/task-sync-store.mjs")).href;
+    const mutationQueue = pathToFileURL(path.join(app, "src/infrastructure/persistence/async-sqlite-mutation-queue.mjs")).href;
+    const journalService = pathToFileURL(path.join(app, "src/application/run-journal-service.mjs")).href;
     const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
     const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
@@ -1163,6 +1177,41 @@ async function openCodeBrowserFixture(executable, v2, t) {
       import { setTimeout as delay } from "node:timers/promises";
       const module = await import(${JSON.stringify(vendor)});
       const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
+      const { LocalTaskSyncStore } = await import(${JSON.stringify(historyStore)});
+      const { AsyncSqliteMutationQueue } = await import(${JSON.stringify(mutationQueue)});
+      const { RunJournalService } = await import(${JSON.stringify(journalService)});
+      const terminalPrompt = ${JSON.stringify(terminalPrompt)};
+      const historyHeld = ${JSON.stringify(historyHeld)};
+      const historyReleased = ${JSON.stringify(historyReleased)};
+      const journalRecovered = ${JSON.stringify(journalRecovered)};
+      let enqueuingFixtureHistory = false;
+      let heldHistoryOnce = false;
+      const recordHistory = LocalTaskSyncStore.prototype.recordHistory;
+      mock.method(LocalTaskSyncStore.prototype, "recordHistory", function (run, history, snapshot, ...rest) {
+        enqueuingFixtureHistory = snapshot?.active === false && snapshot.terminalRevision > 0
+          && run.promptPreview === terminalPrompt && !heldHistoryOnce;
+        try { return recordHistory.call(this, run, history, snapshot, ...rest); }
+        finally { enqueuingFixtureHistory = false; }
+      });
+      const enqueue = AsyncSqliteMutationQueue.prototype.run;
+      mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
+        if (enqueuingFixtureHistory) {
+          heldHistoryOnce = true;
+          void enqueue.call(this, async () => {
+            await writeFile(historyHeld, "");
+            const deadline = Date.now() + 12_000;
+            while (Date.now() < deadline && !await stat(historyReleased).catch(() => null)) await delay(25);
+          }, { requestId: "fixture-preceding-history-write" });
+        }
+        return enqueue.call(this, operation, options);
+      });
+      const projectTurn = RunJournalService.prototype.projectTurn;
+      mock.method(RunJournalService.prototype, "projectTurn", async function (completion, options) {
+        if (completion.prompt === terminalPrompt && !await stat(journalRecovered).catch(() => null)) {
+          throw new Error("fixture journal unavailable until restart");
+        }
+        return projectTurn.call(this, completion, options);
+      });
       let nativeConnection;
       let directory;
       const deliverOutbox = TurnEndDeliveryService.prototype.deliverOutbox;
@@ -1260,6 +1309,11 @@ async function openCodeBrowserFixture(executable, v2, t) {
     browser = await launchBrowser();
     page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(12_000);
+    if (v2) await page.addInitScript((origin) => {
+      if (location.origin === origin && window === window.top) {
+        localStorage.setItem("agent-hub.ready-read-mode", "manual");
+      }
+    }, webOrigin);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const account = page.locator("[data-opencode-account]");
@@ -1580,10 +1634,112 @@ async function openCodeBrowserFixture(executable, v2, t) {
         managed.push({ read, turn, taskId, streamId: destinationId });
       }
       assert.equal(requests, 10);
+      const terminalTarget = managed.at(-1).streamId;
+      const terminalTab = page.locator(`[data-stream-tab-id="${terminalTarget}"]:visible`);
+      await terminalTab.click();
+      const sendRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/control"
+        && request.method() === "POST" && request.postDataJSON()?.action === "send-message"
+        && request.postDataJSON()?.params?.text === terminalPrompt);
+      const composer = page.locator("[data-composer-input]");
+      await composer.fill(terminalPrompt);
+      await composer.press("Enter");
+      const { clientUserMessageId: terminalCommand } = (await sendRequest).postDataJSON().params;
+      assert.ok(terminalCommand);
+      await waitFor(() => requests === 11, "isolated managed terminal request");
+      const activeTerminal = await waitFor(async () => {
+        const snapshot = await control("snapshot");
+        const task = snapshot.tasks.find(item => item.streamId === terminalTarget);
+        return task?.run?.clientUserMessageId === terminalCommand && task.run.turnId && task;
+      }, "exact live turn ID");
+      const { threadId: terminalThread, run: { turnId: terminalTurn } } = activeTerminal;
+      assert.equal(activeTerminal.provider, "opencode");
+      const terminalTrace = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      const runtime = new DatabaseSync(path.join(dataDir, "runtime.sqlite"), { readOnly: true });
+      const outbox = () => runtime.prepare(`SELECT state, command_state, attempt_count, last_error
+        FROM provider_turn_terminal_outbox WHERE provider = 'opencode' AND thread_id = ? AND turn_id = ?
+        AND terminal_revision = 1`).get(terminalThread, terminalTurn);
+      const spans = () => terminalTrace.prepare(`SELECT stage, outcome, observed_at_ms AS at, metadata_json AS metadata
+        FROM command_trace_spans WHERE command_id = ? ORDER BY sequence`).all(terminalCommand)
+        .map(row => ({ ...row, metadata: JSON.parse(row.metadata) }));
+      const paint = () => spans().find(row => row.stage === "ui-render" && row.outcome === "succeeded"
+        && row.metadata.action === "history-terminal-paint" && row.metadata.turnId === terminalTurn
+        && row.metadata.terminalRevision === 1 && row.metadata.textRendered === true);
+      const final = page.locator(`[data-chat-pane] [data-role="agent"][data-turn-id="${terminalTurn}"] > .msg-body`)
+        .filter({ hasText: "Second complete paragraph." });
+      let visibleBeforeRelease = false;
+      let releaseAt;
+      const toast = page.locator("[data-toast]:visible").filter({ hasText: "Ответ готов" });
+      try {
+        try {
+          await toast.waitFor({ state: "hidden" });
+          releaseTerminalModel.resolve();
+          await waitFor(() => readFile(historyHeld).then(() => true, () => false), "exact history writer queued");
+          await terminalTab.locator("xpath=self::*[@data-answer-ready]").waitFor({ state: "attached" });
+          await toast.waitFor();
+          visibleBeforeRelease = await final.waitFor({ state: "visible", timeout: 3500 })
+            .then(() => true, () => false);
+        } finally {
+          releaseAt = Date.now();
+          await writeFile(historyReleased, "");
+        }
+        await final.waitFor({ state: "visible" });
+        assert.equal((await final.innerText()).replaceAll(/\s+/gu, " "), terminalAnswer.replaceAll(/\s+/gu, " "));
+        assert.equal(await final.count(), 1);
+        const firstPaint = await waitFor(paint, "trace for exact painted terminal");
+        const failedJournal = await waitFor(() => {
+          const result = outbox();
+          return result?.state === "pending" && result.command_state === "acked" && result.last_error && result;
+        }, "exact acknowledged command with a pending journal");
+        const historyWrite = spans().find(row => row.stage === "terminal-history-phases" && row.outcome === "succeeded");
+        const historyRequestId = firstPaint.metadata.requestTraceId;
+        const historyQueue = terminalTrace.prepare(`SELECT observed_at_ms AS at, metadata_json AS metadata
+          FROM command_trace_spans WHERE command_id = ? AND stage = 'ui-control'
+          AND json_extract(metadata_json, '$.action') = 'history-queue'`).get(historyRequestId);
+        const snapshotTraceId = historyQueue && JSON.parse(historyQueue.metadata).requestTraceId;
+        t.diagnostic(JSON.stringify({ terminalCommand, terminalThread, terminalTurn, releaseAt, visibleBeforeRelease,
+          firstPaint, snapshotTraceId, historyRequestId, failedJournal, stages: spans().filter(row =>
+            (row.stage === "client-submit" ? row.outcome === "started" : row.outcome === "succeeded")
+            && ["client-submit", "durable-intake-commit", "opencode-accept", "terminal-commit",
+              "opencode-terminal-observed", "terminal-command-ledger", "terminal-history-phases"].includes(row.stage)) }));
+        assert.ok(visibleBeforeRelease && firstPaint.at < releaseAt && firstPaint.at < historyWrite.at,
+          "the open chat painted the exact final before history persistence");
+      } finally {
+        terminalTrace.close();
+        runtime.close();
+      }
       await page.goto("about:blank");
       await stopHub();
+      await writeFile(journalRecovered, "");
       startHub();
       await waitReady();
+      const reopenedRuntime = new DatabaseSync(path.join(dataDir, "runtime.sqlite"), { readOnly: true });
+      const reopenedJournal = new DatabaseSync(path.join(dataDir, "journal.sqlite"), { readOnly: true });
+      try {
+        await waitFor(() => {
+          const result = reopenedRuntime.prepare(`SELECT state, command_state FROM provider_turn_terminal_outbox
+            WHERE provider = 'opencode' AND thread_id = ? AND turn_id = ? AND terminal_revision = 1`)
+            .get(terminalThread, terminalTurn);
+          return result?.state === "delivered" && result.command_state === "acked";
+        }, "same terminal receipt projected after restart", 20_000);
+        const records = reopenedJournal.prepare(`SELECT record_json FROM journal_records
+          WHERE provider = 'opencode' AND thread_id = ? AND turn_id = ?`).all(terminalThread, terminalTurn);
+        assert.equal(records.length, 1);
+        const record = JSON.parse(records[0].record_json);
+        assert.equal(record.projectRoot, projectRoot);
+        assert.equal(record.clientUserMessageId, terminalCommand);
+        for (const { turn } of managed) {
+          const recorded = reopenedJournal.prepare(`SELECT COUNT(*) AS count FROM journal_records
+            WHERE provider = 'opencode' AND turn_id = ? AND project_root = ?`).get(turn.id, projectRoot);
+          assert.equal(recorded.count, 1, `ordinary managed turn ${turn.id} projected once`);
+        }
+      } finally {
+        reopenedRuntime.close();
+        reopenedJournal.close();
+      }
+      await openHubPage();
+      await terminalTab.click();
+      await final.waitFor({ state: "visible" });
+      assert.equal(await final.count(), 1);
       for (const { read, turn } of managed) {
         const persisted = (await read()).items.find(item => item.id === turn.id);
         assert.equal(persisted.answer, turn.answer);
@@ -1594,7 +1750,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
       }
       const oldHistory = await control("task-history", { provider, threadId, limit: 10 });
       assert.equal(oldHistory.items.find(item => item.id === firstTerminal.id)?.answer, firstTerminal.answer);
-      assert.equal(requests, 10, "reopen reads the saved results without re-sending");
+      assert.equal(requests, 11, "reopen reads the saved results without re-sending");
       assert.deepEqual(errors, []);
       return;
     }

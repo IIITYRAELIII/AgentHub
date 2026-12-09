@@ -4288,6 +4288,20 @@ export class TaskGitWorkspaceService {
     }
   }
 
+  async sourceDirectoryForManagedWorktree(directory, taskById) {
+    if (!directory || !path.isAbsolute(directory)) return null;
+    const candidate = canonicalPath(directory);
+    if (!pathInside(this.taskWorktreesRoot, candidate)) return null;
+    const [taskId, repositoryKey, ...subdirectory] = path.relative(this.taskWorktreesRoot, candidate).split(path.sep);
+    if (!/^[a-f0-9]{12}$/u.test(repositoryKey ?? "")) return null;
+    const task = taskById(taskId);
+    if (!task) return null;
+    const checkout = path.join(this.taskWorktreesRoot, taskId, repositoryKey);
+    const repository = await this.managedRepositoryRoot(checkout, { taskId: task.id, taskNumber: task.taskNumber });
+    if (!repository || taskRepositoryKey(repository) !== repositoryKey) return null;
+    return path.join(repository, ...subdirectory);
+  }
+
   async snapshot(params = {}) {
     return this.withTaskLock(params.taskId, (lease) => this.snapshotOwned({ ...params, lease }));
   }

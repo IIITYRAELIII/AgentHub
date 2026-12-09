@@ -168,6 +168,7 @@ function finishFromMessage(message, threadId, turnId) {
 
 export function createOpenCodeProvider({ server, creationTarget, saveState, reindexRun, complete, compactions,
   progress = () => {}, warn = () => {}, measure = async (_run, _stage, operation) => operation(),
+  observeTerminal = () => {},
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
@@ -700,6 +701,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     if (!state.confirmedTerminal) {
       state.confirmedTerminal = Object.freeze({ ...terminal });
       state.settling = true;
+      observeTerminal(run, state.confirmedTerminal);
       if (state.confirmedTerminal.status === "aborted") afterAbort = connection;
       else if (afterAbort === connection) afterAbort = null;
     }

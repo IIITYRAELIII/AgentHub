@@ -4928,7 +4928,7 @@ function mergeHistoryLoadRequest(previous, next) {
   };
 }
 
-function watchHistoryRecovery(id, { identity, traceId }) {
+function watchHistoryRecovery(id, { identity, traceId, knownFinal }) {
   const existing = historyRecoveryWaits.get(id);
   if (existing && !existing.controller.signal.aborted && sameIdentity(existing.identity, identity)) {
     return existing.operation;
@@ -4952,7 +4952,7 @@ function watchHistoryRecovery(id, { identity, traceId }) {
         if (settled.value.recoveryPending !== false) return;
         if (historyRecoveryWaits.get(id) === wait) historyRecoveryWaits.delete(id);
         return await enqueueTaskHistoryLoad(id, identity, {
-          traceId, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
+          traceId, knownFinal, recoveryReadback: true, preserveScroll: true, onlyWhenSelected: true,
         });
       }
     } finally {
@@ -8637,8 +8637,9 @@ async function refreshVisibleTaskHistories(previousSnapshot, snapshot, snapshotT
       threadId: currentTask.threadId,
     };
     const final = currentTask.latestFinal;
-    const knownFinal = answerTransition && final?.provider === "codex" && final.provider === identity.provider
-      && final.threadId === identity.threadId
+    const knownFinal = (answerTransition || (catchUpPending && final?.provider === "opencode"))
+      && ["codex", "opencode"].includes(final?.provider) && final.provider === identity.provider
+      && final.threadId === identity.threadId && readMarker.finalIdentity(final)
       ? { provider: final.provider, threadId: final.threadId, turnId: final.turnId, revision: final.revision }
       : null;
     await enqueueTaskHistoryLoad(id, identity, {

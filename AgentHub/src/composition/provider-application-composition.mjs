@@ -625,8 +625,15 @@ export async function createProviderApplicationComposition({
     progress: (run) => runtimeData.taskRuns.touch(run),
     measure: (run, stage, operation) => commandTraceService?.measureBestEffort({
       commandId: run.clientUserMessageId ?? run.id, stage, transport: "opencode-server",
-      metadata: { provider: "opencode", threadId: run.threadId },
+      metadata: { provider: "opencode", threadId: run.threadId,
+        ...(stage === "opencode-accept" ? { turnId: run.turnId, providerAcceptedAt: run.providerStart?.acceptedAt } : {}) },
     }, operation) ?? operation(),
+    observeTerminal: (run, { status, nativeCompletedAtMs }) => commandTraceService?.recordBestEffort({
+      commandId: run.clientUserMessageId ?? run.id, stage: "opencode-terminal-observed",
+      transport: "opencode-server", outcome: "succeeded",
+      metadata: { provider: "opencode", threadId: run.threadId, turnId: run.turnId, runId: run.id,
+        status, nativeCompletedAtMs },
+    }),
     measureAccount: ({ commandId, section }, stage, operation) => commandTraceService?.measureBestEffort({
       commandId, stage, transport: "opencode-server",
       metadata: { provider: "opencode", section },
