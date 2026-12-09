@@ -1,10 +1,45 @@
 import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { lstat } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { localBrowserEntryProof } from "../network/loopback-web-access.mjs";
 import { callDesktopControl } from "./desktop-control.mjs";
-import { brandChromiumApp } from "./embedded-chromium.mjs";
 
-export function chromiumAppSession({ host, port, readSecret, brand = brandChromiumApp }) {
+export const CHROMIUM_DESKTOP_SHORTCUT_PROOF = ".agent-hub-desktop-window-shortcut.sha256";
+export const CHROMIUM_FIRST_OPEN_PENDING = "\nopen-on-ready\n";
+const execute = promisify(execFile);
+
+async function mightHavePendingFirstOpen(runtimeRoot) {
+  const file = await lstat(path.join(runtimeRoot, CHROMIUM_DESKTOP_SHORTCUT_PROOF)).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  return file?.isFile() && file.size === 64 + CHROMIUM_FIRST_OPEN_PENDING.length;
+}
+
+export async function notifyChromiumAppFirstOpen(runtimeRoot, releaseId) {
+  if (!await mightHavePendingFirstOpen(runtimeRoot)) return;
+  await callDesktopControl("open-chromium-app", { firstOpen: true, expectedReleaseId: releaseId },
+    { runtimeRoot, timeoutMs: 1000 });
+}
+
+export async function claimChromiumAppFirstOpen(runtimeRoot) {
+  const launcher = process.env.AGENT_HUB_LAUNCHER;
+  if (!launcher || !await mightHavePendingFirstOpen(runtimeRoot)) return false;
+  try {
+    await execute(launcher, ["--claim-chromium-app-first-open"], { windowsHide: true, timeout: 5000 });
+    return true;
+  } catch (error) {
+    if (error.code !== 2) throw error;
+    return false;
+  }
+}
+
+export function chromiumAppSession({ host, port, readSecret,
+  brand = async context => (await import("./embedded-chromium.mjs")).brandChromiumApp(context),
+}) {
   const hub = new URL(`http://${host === "::1" ? "[::1]" : host}:${port}/`);
   const sessionUrl = new URL("/api/local-session", hub).href;
   const requestOptions = { maxRedirects: 0, timeout: 5000 };

@@ -696,8 +696,8 @@ export class HubMcpService {
     this.chromiumApp?.resume();
   }
 
-  openChromiumApp() {
-    return this.chromiumApp?.openApp();
+  openChromiumApp(options) {
+    return this.chromiumApp?.openApp(options);
   }
 
   tools() {

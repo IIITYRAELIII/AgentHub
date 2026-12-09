@@ -10,6 +10,7 @@ import { telegramPrompt } from "../interfaces/telegram/telegram-message.mjs";
 import { commandTaskTarget } from "../application/application-command-service.mjs";
 import { catalogEntryIsSelected } from "../domain/task-catalog-identity.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
+import { claimChromiumAppFirstOpen } from "../infrastructure/process/open-chromium-app.mjs";
 import { readCodexRolloutActivity } from "../providers/codex/codex-rollout-activity.mjs";
 import { markProgressHeartbeat, PROGRESS_STALLED_AFTER_MS } from "../runtime/progress-heartbeat.mjs";
 import { upgradePanelAfterLocalLaunch } from "../runtime/local-window-panel-upgrade.mjs";
@@ -353,6 +354,16 @@ export function createExecutionBootstrapPhase({
       run: () => provider.openCodeServer.resume(),
     });
   }
+  const openFirstChromiumApp = async () => {
+    try {
+      if (!infrastructure.hubMcpService.chromiumApp || selection.hostState.stopping) return;
+      if (!await claimChromiumAppFirstOpen(runtimeCommandRoot) || selection.hostState.stopping) return;
+      const opened = await infrastructure.hubMcpService.openChromiumApp({ firstOpen: true });
+      if (opened?.state !== "ready" && !selection.hostState.stopping) throw new Error(opened?.error ?? "App window closed");
+    } catch (error) {
+      console.warn("Cannot open the Agent Hub window for the first time:", error.message);
+    }
+  };
   const bootstrap = createAgentHubBootstrapComposition({
     config,
     runtimeCommandRoot,
@@ -361,6 +372,11 @@ export function createExecutionBootstrapPhase({
       // The browser, Telegram and ordinary user send do not reach this port.
       if (request.action === "open-chromium-app") {
         if (selection.hostState.stopping || !agentHubRuntimeHealth.snapshot().ready) return { state: "idle" };
+        if (request.params?.firstOpen === true) {
+          if (request.params.expectedReleaseId !== process.env.AGENT_HUB_RELEASE_ID) return { state: "idle" };
+          void openFirstChromiumApp();
+          return { state: "accepted" };
+        }
         return (await infrastructure.hubMcpService.openChromiumApp()) ?? { state: "unavailable" };
       }
       if (request.action !== "release-continuation") return api.handleDesktopControl(request);
@@ -404,6 +420,7 @@ export function createExecutionBootstrapPhase({
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
     startRuntimeTimers: async () => {
+      void openFirstChromiumApp();
       void upgradePanelAfterLocalLaunch({ runtimeRoot: runtimeCommandRoot }).catch(error => {
         console.error("Cannot upgrade the local management panel:", error.message);
       });

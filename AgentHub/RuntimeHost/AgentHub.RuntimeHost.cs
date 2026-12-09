@@ -35,6 +35,7 @@ namespace AgentHub.RuntimeHost
         private const string ChromiumAppShortcutProof = ".agent-hub-window-shortcut.sha256";
         private const string ChromiumDesktopShortcutProof = ".agent-hub-desktop-window-shortcut.sha256";
         private const string ChromiumAppShortcutName = "Agent Hub Window.lnk";
+        private const string ChromiumFirstOpenPending = "\nopen-on-ready\n";
         private static readonly Regex ReleaseIdPattern = new Regex(
             "^[A-Za-z0-9][A-Za-z0-9._-]*$",
             RegexOptions.CultureInvariant);
@@ -617,6 +618,8 @@ namespace AgentHub.RuntimeHost
                     return OpenLocalBrowser(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-chromium-app")
                     return OpenChromiumApp(runtimeRoot);
+                if (args.Length == 1 && args[0] == "--claim-chromium-app-first-open")
+                    return ClaimChromiumAppFirstOpen(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--install-chromium-app-shortcuts")
                 {
                     string release = ReadCurrentRelease(runtimeRoot);
@@ -3053,28 +3056,66 @@ namespace AgentHub.RuntimeHost
         {
             try
             {
-                string physicalRoot = Path.GetDirectoryName(StableHostImage(runtimeRoot));
-                using (var gate = new Mutex(false, AcceptanceObjectName(physicalRoot) + ".chromium-shortcuts"))
-                {
-                    bool held;
-                    try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
-                    if (!held) return;
-                    try
-                    {
-                        InstallChromiumAppShortcut(runtimeRoot, runtimeRoot, ChromiumAppShortcutProof, false);
-                        string proof = Path.Combine(runtimeRoot, ChromiumDesktopShortcutProof);
-                        if (File.Exists(proof)) return; // Respect a shortcut the user removed.
-                        bool isolated = Environment.GetEnvironmentVariable("AGENT_HUB_ISOLATED_ACCEPTANCE") == "1" ||
-                            ReadAcceptanceMarker(runtimeRoot) != null;
-                        string desktop = isolated ? Path.Combine(runtimeRoot, "data", "acceptance-desktop")
-                            : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                        if (!String.IsNullOrEmpty(desktop))
-                            InstallChromiumAppShortcut(runtimeRoot, desktop, ChromiumDesktopShortcutProof, true);
-                    }
-                    finally { gate.ReleaseMutex(); }
-                }
+                WithChromiumShortcutGate(runtimeRoot, delegate {
+                    InstallChromiumAppShortcut(runtimeRoot, runtimeRoot, ChromiumAppShortcutProof, false);
+                    string desktop = ChromiumAppDesktopDirectory(runtimeRoot);
+                    if (!String.IsNullOrEmpty(desktop))
+                        InstallChromiumAppShortcut(runtimeRoot, desktop, ChromiumDesktopShortcutProof, true);
+                    return 0;
+                });
             }
             catch (Exception error) { WriteFailure(runtimeRoot, error); }
+        }
+
+        private static string ChromiumAppDesktopDirectory(string root)
+        {
+            bool isolated = Environment.GetEnvironmentVariable("AGENT_HUB_ISOLATED_ACCEPTANCE") == "1" ||
+                ReadAcceptanceMarker(root) != null;
+            return isolated ? Path.Combine(root, "data", "acceptance-desktop")
+                : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        }
+
+        private static int WithChromiumShortcutGate(string root, Func<int> operation)
+        {
+            string physicalRoot = Path.GetDirectoryName(StableHostImage(root));
+            using (var gate = new Mutex(false, AcceptanceObjectName(physicalRoot) + ".chromium-shortcuts"))
+            {
+                bool held;
+                try { held = gate.WaitOne(0); } catch (AbandonedMutexException) { held = true; }
+                if (!held) return 2;
+                try { return operation(); }
+                finally { gate.ReleaseMutex(); }
+            }
+        }
+
+        private static int ClaimChromiumAppFirstOpen(string root)
+        {
+            string proof = Path.Combine(root, ChromiumDesktopShortcutProof);
+            if (!File.Exists(proof) || !HasBrowserDesktop()) return 2;
+            return WithChromiumShortcutGate(root, delegate {
+                EnsureRegularFile(proof, "Agent Hub Desktop shortcut proof is missing or unsafe");
+                if (new FileInfo(proof).Length != 64 + ChromiumFirstOpenPending.Length) return 2;
+                string marker = File.ReadAllText(proof, Encoding.ASCII);
+                if (!marker.EndsWith(ChromiumFirstOpenPending, StringComparison.Ordinal)) return 2;
+                string desktop = ChromiumAppDesktopDirectory(root);
+                if (String.IsNullOrEmpty(desktop)) return 2;
+                string shortcut = Path.Combine(desktop, ChromiumAppShortcutName);
+                if (!File.Exists(shortcut)) return 2;
+                EnsureRegularFile(shortcut, "Agent Hub Desktop shortcut is unsafe");
+                string digest = marker.Substring(0, 64);
+                if (new FileInfo(shortcut).Length > 64 * 1024 || ComputeSha256(shortcut) != digest) return 2;
+
+                string staged = proof + "-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.WriteAllText(staged, digest, Encoding.ASCII);
+                    // Claim before requesting the visible effect. An interrupted
+                    // first open cannot be replayed by the next Hub startup.
+                    if (!MoveFileExW(staged, proof, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return 0;
+                }
+                finally { File.Delete(staged); }
+            });
         }
 
         private static void InstallChromiumAppShortcut(string runtimeRoot, string directory, string proofName, bool once)
@@ -3085,15 +3126,15 @@ namespace AgentHub.RuntimeHost
             string id = Guid.NewGuid().ToString("N");
             string stagedShortcut = Path.Combine(directory, ".agent-hub-window-" + id + ".lnk");
             string stagedProof = proof + "-" + id;
-            string digest = null;
+            string marker = null;
             bool proofPublished = false;
             bool linkPublished = false;
             try
             {
                 Directory.CreateDirectory(directory);
                 WriteShortcut(runtimeRoot, stagedShortcut, "--open-chromium-app");
-                digest = ComputeSha256(stagedShortcut);
-                File.WriteAllText(stagedProof, digest, Encoding.ASCII);
+                marker = ComputeSha256(stagedShortcut) + (once ? ChromiumFirstOpenPending : String.Empty);
+                File.WriteAllText(stagedProof, marker, Encoding.ASCII);
                 // Make the exact cleanup proof available before publishing the shortcut.
                 if (!MoveFileExW(stagedProof, proof, once ? 0U : 1U)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 proofPublished = true;
@@ -3105,7 +3146,7 @@ namespace AgentHub.RuntimeHost
             {
                 try
                 {
-                    if (proofPublished && !linkPublished && File.ReadAllText(proof) == digest) File.Delete(proof);
+                    if (proofPublished && !linkPublished && File.ReadAllText(proof) == marker) File.Delete(proof);
                     File.Delete(stagedProof);
                     File.Delete(stagedShortcut);
                 }

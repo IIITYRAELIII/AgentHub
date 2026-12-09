@@ -24,6 +24,9 @@ and unavailable app sessions use the existing local browser entry, including
 its independent panel fallback. Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.
+Creating it offers one automatic open when the Hub and interactive desktop are
+ready. The Hub consumes the exact shortcut's first-open proof before opening
+the window; later startups and updates do not reopen it.
 When recovery restores a Host that lacks the app command, the existing stable
 file transaction removes only shortcut bytes whose creation proof still matches.
 See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).

@@ -135,11 +135,12 @@ export class CodexEmbeddedBrowser {
 
   resume() { this.#accepting = true; }
 
-  async openApp() {
+  async openApp({ firstOpen = false } = {}) {
     if (!this.app) throw new Error("The Agent Hub window is unavailable");
     if (!this.#accepting) throw new Error("The Hub browser is stopping");
     const page = this.#appPage;
     if (page && !page.isClosed() && !this.#closing) {
+      if (firstOpen) return this.#status();
       this.#reopening ??= (async () => {
         await this.app.restoreSession(this.#context, page);
         await page.bringToFront();

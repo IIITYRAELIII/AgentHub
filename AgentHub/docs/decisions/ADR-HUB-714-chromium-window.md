@@ -29,7 +29,12 @@ open or close the app window using tab or disconnect tools. Omitting the
 surface still uses the ordinary browser.
 
 Setup adds the shortcuts on installation or on startup of a supporting
-release. It records their hashes before publishing them. The stable-file
+release. It records their hashes before publishing them. Creating the Desktop
+shortcut records a one-time automatic open in that same proof. On Ready, the
+Hub claims the unchanged Desktop shortcut via RuntimeHost and opens the window.
+An installation in an already Ready instance can signal the same claim over
+Desktop IPC. Startup and installation do not wait for Chromium to start, and
+the persisted claim prevents reopening on restart. The stable-file
 transaction uses that ownership proof to remove only unchanged app shortcuts
 when restoring a pre-app Host. Failed restore rolls those removals back with
 the stable files; a user-modified shortcut is preserved. A historical

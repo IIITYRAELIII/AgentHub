@@ -75,6 +75,7 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   const host = path.join(runtimeRoot, "AgentHub.RuntimeHost.exe");
   const appLink = path.join(runtimeRoot, "Agent Hub Window.lnk");
   const desktopLink = path.join(runtimeRoot, "data", "acceptance-desktop", "Agent Hub Window.lnk");
+  const desktopProof = path.join(runtimeRoot, ".agent-hub-desktop-window-shortcut.sha256");
   const legacyLink = path.join(runtimeRoot, "Agent Hub.lnk");
   await writeFile(legacyLink, "untouched legacy shortcut");
   await install("old");
@@ -84,6 +85,7 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   await assert.rejects(promisify(execFile)(host, [], { windowsHide: true }), { code: 7 });
   assert.deepEqual(await readFile(desktopLink), initialDesktop);
   assert.deepEqual(await readFile(appLink), initialApp);
+  assert.match(await readFile(desktopProof, "ascii"), /\nopen-on-ready\n$/u);
 
   const current = path.join(runtimeRoot, "releases", "new");
   const redirected = path.join(runtimeRoot, "redirected-release");
@@ -107,6 +109,7 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.deepEqual(await readFile(host), legacyHost);
   await assert.rejects(stat(appLink), { code: "ENOENT" });
   await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopProof), { code: "ENOENT" });
   assert.equal(await readFile(legacyLink, "utf8"), "untouched legacy shortcut");
 
   await install("new");

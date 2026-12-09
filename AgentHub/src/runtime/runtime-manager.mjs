@@ -26,6 +26,7 @@ import { readReleaseToolPackage } from "../infrastructure/process/release-tool-p
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
+import { CHROMIUM_DESKTOP_SHORTCUT_PROOF, CHROMIUM_FIRST_OPEN_PENDING, notifyChromiumAppFirstOpen } from "../infrastructure/process/open-chromium-app.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
@@ -42,7 +43,6 @@ const declaresFile = (manifest, filename) => manifest?.files.some(file => file.p
 const openCodeReleaseModule = "src/providers/opencode/opencode-release.mjs";
 const chromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
 const chromiumAppShortcutName = "Agent Hub Window.lnk";
-const desktopShortcutProof = ".agent-hub-desktop-window-shortcut.sha256";
 const execute = promisify(execFile);
 
 async function exists(target) {
@@ -66,9 +66,12 @@ async function hashFile(target) {
 async function recordedObsoleteShortcut(target, proof) {
   try {
     const [link, marker] = await Promise.all([lstat(target), lstat(proof)]);
-    if (!link.isFile() || link.size > 64 * 1024 || !marker.isFile() || marker.size !== 64) return [];
+    if (!link.isFile() || link.size > 64 * 1024 || !marker.isFile()
+        || ![64, 64 + CHROMIUM_FIRST_OPEN_PENDING.length].includes(marker.size)) return [];
     const proofBytes = await readFile(proof);
-    const obsoleteHash = proofBytes.toString("utf8");
+    const recorded = proofBytes.toString("utf8");
+    const obsoleteHash = recorded.endsWith(CHROMIUM_FIRST_OPEN_PENDING)
+      ? recorded.slice(0, -CHROMIUM_FIRST_OPEN_PENDING.length) : recorded;
     if (!/^[a-f0-9]{64}$/u.test(obsoleteHash) || await hashFile(target) !== obsoleteHash) return [];
     const shortcut = { target, obsoleteHash };
     return [shortcut, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"), after: shortcut }];
@@ -95,7 +98,7 @@ async function obsoleteChromiumAppShortcuts(layout, targetManifest) {
   if (process.platform !== "win32" || declaresFile(targetManifest, chromiumAppEntry)) return [];
   const files = await recordedObsoleteShortcut(path.join(layout.root, chromiumAppShortcutName),
     path.join(layout.root, ".agent-hub-window-shortcut.sha256"));
-  const desktopProof = path.join(layout.root, desktopShortcutProof);
+  const desktopProof = path.join(layout.root, CHROMIUM_DESKTOP_SHORTCUT_PROOF);
   if (await exists(desktopProof)) {
     const desktop = await windowsDesktopDirectory(layout);
     if (path.isAbsolute(desktop)) files.push(...await recordedObsoleteShortcut(path.join(desktop, chromiumAppShortcutName), desktopProof));
@@ -110,7 +113,11 @@ async function installChromiumAppShortcuts(layout, manifest) {
   } catch (error) {
     // The next ordinary startup can retry if the shell was unavailable here.
     console.warn(`Agent Hub Window shortcut setup returned ${error.code ?? "an error"}`);
+    return;
   }
+  // A ready runtime can open it right away. If it has not started yet, it
+  // claims the same pending first open when it reaches Ready.
+  await notifyChromiumAppFirstOpen(layout.root, manifest.releaseId).catch(() => {});
 }
 
 async function sameFileContents(left, right) {
