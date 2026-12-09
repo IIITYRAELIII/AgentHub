@@ -6,6 +6,7 @@ const MUTATION_ACTIONS = Object.freeze([
   "select-task", "send-message", "new-task", "rotate-stream", "create-stream",
   "update-setting", "rename-task", "archive-task", "cancel-run",
   "refresh-model-catalog",
+  "save-provider-model-default",
   "resolve-approval", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "set-autostart",
   "update-server-configuration", "update-root-agents", "update-global-pre-turn-instructions", "compact-context", "create-device-pairing",
   "revoke-device", "submit-bug-report",
@@ -23,6 +24,7 @@ const MUTATION_ACTIONS = Object.freeze([
 const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog", "submit-bug-report",
+  "save-provider-model-default",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
 ]);
@@ -82,6 +84,8 @@ export function createDesktopApplicationRouter({
     handlers: {
       snapshot: handlers.snapshot,
       "refresh-model-catalog": handlers.refreshModelCatalog,
+      "save-provider-model-default": handlers.saveProviderModelDefault,
+      "provider-model-default-outcome": handlers.providerModelDefaultOutcome,
       "runtime-health": ({ includeInstallerWaitScope, ...params }, context) => handlers.runtimeHealth({
         ...params,
         ...(includeInstallerWaitScope === true && context?.source === "desktop-control" ? { includeInstallerWaitScope: true } : {}),

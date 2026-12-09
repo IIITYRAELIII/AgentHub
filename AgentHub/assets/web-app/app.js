@@ -1199,6 +1199,39 @@ let themedSelectSequence = 0;
 let openThemedSelect = null;
 let modelCatalogRefreshing = false;
 
+function defaultModelForAgent(provider, models) {
+  const saved = state.options.defaultModelsByProvider?.[provider];
+  const codexFallback = provider === "codex" ? state.options.codexStreamModelFallback : "";
+  const available = value => value && models.some(option => (option.value ?? option) === value);
+  if (available(saved)) return saved;
+  if (available(codexFallback)) return codexFallback;
+  return models[0]?.value ?? models[0] ?? "";
+}
+
+function newStreamModelForAgent(provider) {
+  const models = state.options.modelOptionsByProvider?.[provider]
+    ?? (provider === "codex" ? state.options.model : []);
+  return defaultModelForAgent(provider, models)
+    || (provider === "codex" ? state.options.codexStreamModelFallback || "gpt-5.6-terra" : "");
+}
+
+function modelDefaultButton(option) {
+  const button = el("button", {
+    class: "themed-select-model-default", type: "button", tabindex: "-1",
+    "aria-label": `По умолчанию: ${option.label}`,
+    "aria-pressed": "false",
+    "data-default-model": option.value,
+  });
+  const star = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  star.setAttribute("viewBox", "0 0 24 24");
+  star.setAttribute("aria-hidden", "true");
+  const outline = document.createElementNS(star.namespaceURI, "path");
+  outline.setAttribute("d", "m12 2.8 2.9 5.9 6.5.9-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5-4.7-4.6 6.5-.9z");
+  star.append(outline);
+  button.append(star, document.createTextNode("По умолчанию"));
+  return button;
+}
+
 function themedSelectOptions(select) {
   const items = [...select.options].map((option, index) => ({
     disabled: select.disabled || option.disabled,
@@ -1274,7 +1307,7 @@ function enhanceThemedSelect(select) {
     option?.focus({ preventScroll: true });
     if (!option) return;
     if (menu.getAttribute("role") === "listbox") menu.setAttribute("aria-activedescendant", option.id);
-    const optionTop = option.offsetTop;
+    const optionTop = option.getBoundingClientRect().top - menu.getBoundingClientRect().top + menu.scrollTop;
     const optionBottom = optionTop + option.offsetHeight;
     if (optionTop < menu.scrollTop) menu.scrollTop = optionTop;
     else if (optionBottom > menu.scrollTop + menu.clientHeight) {
@@ -1327,48 +1360,74 @@ function enhanceThemedSelect(select) {
     select.dispatchEvent(new Event("change", { bubbles: true }));
     close({ restoreFocus: true });
   };
+  const updateModelDefaults = () => {
+    const provider = select.dataset.modelDefaultProvider;
+    if (!provider) return;
+    const buttons = [...menu.querySelectorAll("[data-default-model]")];
+    const model = defaultModelForAgent(provider, buttons.map(button => button.dataset.defaultModel));
+    for (const button of buttons) {
+      button.setAttribute("aria-pressed", String(button.dataset.defaultModel === model));
+    }
+  };
   const render = () => {
     const focused = menu.contains(document.activeElement) ? document.activeElement : null;
     const focusedAction = focused?.dataset.selectAction;
     const focusedValue = focused?.dataset.value;
-    const fitLabels = select.dataset.openCodeModelCatalog === "true";
+    const focusedDefault = focused?.dataset.defaultModel;
+    const modelDefaults = Boolean(select.dataset.modelDefaultProvider);
+    const fitLabels = modelDefaults || select.dataset.openCodeModelCatalog === "true";
     shell.toggleAttribute("data-fit-labels", fitLabels);
     menu.toggleAttribute("data-fit-labels", fitLabels);
     fittedWidth = 0;
     const items = options();
     const hasActions = items.some((item) => item.action);
-    if (hasActions) menu.removeAttribute("aria-activedescendant");
-    menu.setAttribute("role", hasActions ? "dialog" : "listbox");
-    button.setAttribute("aria-haspopup", hasActions ? "dialog" : "listbox");
+    const popupRole = hasActions || modelDefaults ? "dialog" : "listbox";
+    if (popupRole === "dialog") menu.removeAttribute("aria-activedescendant");
+    menu.setAttribute("role", popupRole);
+    button.setAttribute("aria-haspopup", popupRole);
     const list = hasActions ? document.createElement("div") : menu;
     if (hasActions) {
-      list.setAttribute("role", "listbox");
-      list.setAttribute("aria-label", button.getAttribute("aria-label"));
+      if (!modelDefaults) {
+        list.setAttribute("role", "listbox");
+        list.setAttribute("aria-label", button.getAttribute("aria-label"));
+      }
     }
     menu.replaceChildren();
     if (hasActions) menu.append(list);
     for (const option of items) {
-      const item = document.createElement(option.action ? "button" : "div");
+      const item = document.createElement(option.action || modelDefaults ? "button" : "div");
       item.className = option.action ? "themed-select-option themed-select-action" : "themed-select-option";
       item.dataset.optionIndex = String(option.index);
       item.id = `${menu.id}-option-${option.index}`;
       item.tabIndex = -1;
       item.textContent = option.label;
       if (fitLabels) item.title = option.label;
-      if (option.action) {
+      if (item instanceof HTMLButtonElement) {
         item.type = "button";
-        item.dataset.selectAction = option.action;
         item.disabled = option.disabled;
+      }
+      if (option.action) {
+        item.dataset.selectAction = option.action;
         item.setAttribute("aria-busy", String(option.disabled));
       } else {
         item.dataset.value = option.value;
-        item.setAttribute("role", "option");
-        item.setAttribute("aria-selected", String(option.selected));
+        if (modelDefaults) item.setAttribute("aria-pressed", String(option.selected));
+        else {
+          item.setAttribute("role", "option");
+          item.setAttribute("aria-selected", String(option.selected));
+        }
       }
       item.setAttribute("aria-disabled", String(option.disabled));
       if (option.disabled) item.dataset.disabled = "true";
-      (option.action ? menu : list).append(item);
+      if (modelDefaults && !option.action) {
+        const row = el("div", { class: "themed-select-model-row", "data-selected": option.selected ? "" : null }, [item]);
+        if (option.value && !option.disabled) row.append(modelDefaultButton(option));
+        list.append(row);
+      } else {
+        (option.action ? menu : list).append(item);
+      }
     }
+    updateModelDefaults();
     const selected = items.find((option) => option.selected) ?? items.find((option) => !option.action);
     value.textContent = selected?.label ?? "";
     if (fitLabels) value.title = value.textContent;
@@ -1377,6 +1436,12 @@ function enhanceThemedSelect(select) {
     if (!menu.hidden) {
       positionMenu();
       if (focused) {
+        const defaultButton = [...menu.querySelectorAll("[data-default-model]")]
+          .find(item => item.dataset.defaultModel === focusedDefault);
+        if (defaultButton) {
+          defaultButton.focus({ preventScroll: true });
+          return;
+        }
         const retained = items.find((item) => !item.disabled && (focusedAction
           ? item.action === focusedAction : !item.action && item.value === focusedValue));
         focusOption(retained?.index ?? enabledFrom(items.length - 1, 1));
@@ -1424,11 +1489,26 @@ function enhanceThemedSelect(select) {
     requestAnimationFrame(() => focusOption(target));
   });
   menu.addEventListener("click", (event) => {
+    const defaultButton = event.target.closest("[data-default-model]");
+    if (defaultButton) {
+      if (defaultButton.getAttribute("aria-pressed") !== "true") {
+        const model = defaultButton.dataset.defaultModel;
+        const provider = select.dataset.modelDefaultProvider;
+        emit("provider-model-default:set", {
+          provider, model,
+          isDisplayed: () => !menu.hidden && select.dataset.modelDefaultProvider === provider
+            && menu.querySelector('[data-default-model][aria-pressed="true"]')?.dataset.defaultModel === model,
+        });
+      }
+      return;
+    }
     const option = event.target.closest("[data-option-index]");
     if (option) choose(Number(option.dataset.optionIndex));
   });
   menu.addEventListener("keydown", (event) => {
-    const current = Number(document.activeElement?.dataset?.optionIndex ?? select.selectedIndex);
+    const focused = document.activeElement;
+    const rowOption = focused.closest?.(".themed-select-model-row")?.querySelector("[data-option-index]");
+    const current = Number(focused.dataset?.optionIndex ?? rowOption?.dataset.optionIndex ?? select.selectedIndex);
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -1436,10 +1516,22 @@ function enhanceThemedSelect(select) {
       return;
     }
     if (event.key === "Tab") {
+      if (select.dataset.modelDefaultProvider) {
+        const controls = [...menu.querySelectorAll("button:not(:disabled)")];
+        const index = controls.indexOf(focused) + (event.shiftKey ? -1 : 1);
+        if (controls[index]) {
+          event.preventDefault();
+          controls[index].focus();
+          return;
+        }
+        close({ restoreFocus: true });
+        return;
+      }
       close();
       return;
     }
     if (event.key === "Enter" || event.key === " ") {
+      if (focused.dataset?.defaultModel) return;
       event.preventDefault();
       choose(current);
       return;
@@ -1464,6 +1556,7 @@ function enhanceThemedSelect(select) {
   };
   state.position = positionMenu;
   state.render = render;
+  state.updateModelDefaults = updateModelDefaults;
   render();
 }
 
@@ -5663,10 +5756,14 @@ const agentRulesEncoder = new TextEncoder();
 let streamCardDraft = null;
 let workspaceCardDraft = null;
 
-function requestSettingsClose(dirty, save, close) {
+function requestSettingsClose(dirty, save, close, { newStream = false } = {}) {
   if (!dirty) return close();
   if (settingsCloseConfirm.open) return;
   const returnFocus = document.activeElement;
+  settingsCloseConfirm.querySelector("h2").textContent = newStream ? "Сохранить новый поток?" : "Сохранить изменения?";
+  settingsCloseConfirm.querySelector('[value="save"]').textContent = newStream ? "Сохранить" : "Да";
+  settingsCloseConfirm.querySelector('[value="discard"]').textContent = newStream ? "Не сохранять" : "Нет";
+  settingsCloseConfirm.querySelector('[value="cancel"]').textContent = newStream ? "Продолжить редактирование" : "Отмена";
   settingsCloseConfirm.returnValue = "";
   settingsCloseConfirm.addEventListener("close", () => {
     if (settingsCloseConfirm.open) return;
@@ -5733,7 +5830,7 @@ function renderStreamRulesPreview() {
   const rules = draft?.values.rules ?? agentRulesText(task?.streamDeveloperRules ?? task?.streamRules);
   if (dialogStreamRules && document.activeElement !== dialogStreamRules) dialogStreamRules.value = rules;
   updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount);
-  if (dialogStreamRules) dialogStreamRules.disabled = !task?.streamId;
+  if (dialogStreamRules) dialogStreamRules.disabled = !draft?.workspaceId && !task?.streamId;
 }
 
 function closeStreamContextMenu() {
@@ -12677,13 +12774,14 @@ let settingsPanelReturnFocus = null;
 function setDialogSettingsOpen(open) {
   const task = currentTask();
   if (!open && streamCardDraft?.saving) return;
-  const visible = Boolean(open && task);
+  const visible = Boolean(open && (streamCardDraft?.workspaceId || task));
   if (!visible) streamCardDraft = null;
+  if (!visible && dialogSettings.contains(openThemedSelect?.select)) openThemedSelect.close();
   if (!visible && streamCardMoveMenu?.matches(":popover-open")) streamCardMoveMenu.hidePopover();
   chatPane.toggleAttribute("data-dialog-settings-open", visible);
   dialogSettingsToggle.setAttribute("aria-pressed", String(visible));
   if (visible) {
-    if (!dialogSettings.open) {
+    if (!dialogSettings.open && !streamCardDraft?.workspaceId) {
       streamCardReturnFocus = document.activeElement;
       const initial = {
         name: String(task.streamName ?? task.streamDisplayName ?? "").trim(),
@@ -12694,7 +12792,7 @@ function setDialogSettingsOpen(open) {
       dialogSettings.querySelector("[data-settings-save-error]").hidden = true;
     }
     renderDialogSettings();
-    if (task?.provider === "opencode") {
+    if (!streamCardDraft?.workspaceId && task?.provider === "opencode") {
       const trace = window.AgentHubCommandTrace;
       const clientTraceId = trace.newId();
       emit("opencode:models", { settingsStreamId: task.streamId, clientTraceId, started: trace.now() }, clientTraceId);
@@ -12713,6 +12811,28 @@ function openDialogSettings() {
   setDialogSettingsOpen(true);
 }
 
+function openNewStreamCard(workspaceId) {
+  if (dialogSettings.open || !workspaceCatalogItem(workspaceId)) return;
+  streamCardReturnFocus = document.activeElement;
+  streamCardDraft = {
+    workspaceId,
+    modelChosen: false,
+    values: {
+      name: "",
+      rules: "",
+      settings: {
+        provider: "codex",
+        reasoning: "high",
+        mode: state.options.newStreamMode ?? "",
+        workingDirectory: "",
+        autoApprove: state.options.newStreamAutoApprove === true,
+      },
+    },
+  };
+  dialogSettings.querySelector("[data-settings-save-error]").hidden = true;
+  setDialogSettingsOpen(true);
+}
+
 function toggleDialogSettings() {
   if (dialogSettings.open) requestStreamCardClose();
   else setDialogSettingsOpen(true);
@@ -12721,8 +12841,9 @@ function toggleDialogSettings() {
 function requestStreamCardClose() {
   const draft = streamCardDraft;
   if (!draft || draft.saving) return;
-  const changes = streamCardChanges(draft);
-  requestSettingsClose(Object.keys(changes).length > 0, saveStreamCard, () => setDialogSettingsOpen(false));
+  const newStream = Boolean(draft.workspaceId);
+  requestSettingsClose(newStream || Object.keys(streamCardChanges(draft)).length > 0,
+    saveStreamCard, () => setDialogSettingsOpen(false), { newStream });
 }
 
 function streamCardChanges(draft) {
@@ -12744,10 +12865,24 @@ function streamCardChanges(draft) {
 
 function saveStreamCard() {
   const draft = streamCardDraft;
-  if (!draft || draft.saving || draft.streamId !== currentTask()?.streamId) return;
+  if (!draft || draft.saving) return;
+  if (!updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) return dialogStreamRules.reportValidity();
+  if (draft.workspaceId) {
+    const { name, settings, rules } = draft.values;
+    draft.creationId ??= crypto.randomUUID();
+    saveSettingsCard(draft, dialogSettings, "stream:create-card", {
+      workspaceId: draft.workspaceId,
+      creationId: draft.creationId,
+      name: name.trim() || null,
+      rules,
+      settings: { ...settings, workingDirectory: dialogWorkingDirectory.value.trim() },
+      automaticModel: draft.modelChosen ? undefined : () => newStreamModelForAgent(settings.provider),
+    }, () => streamCardDraft === draft, () => setDialogSettingsOpen(false));
+    return;
+  }
+  if (draft.streamId !== currentTask()?.streamId) return;
   const changes = streamCardChanges(draft);
   if (changes.name === "") return dialogStreamName.focus();
-  if (!updateAgentRulesLimit(dialogStreamRules, dialogStreamRulesCount)) return dialogStreamRules.reportValidity();
   if (!Object.keys(changes).length) return setDialogSettingsOpen(false);
   saveSettingsCard(draft, dialogSettings, "stream:save-card", {
     streamId: draft.streamId, ...changes,
@@ -13337,33 +13472,48 @@ function selectTurnTimeMode(value) {
 }
 
 function renderDialogSettings() {
-  const task = currentTask();
-  if (streamCardDraft && streamCardDraft.streamId !== task?.streamId) {
+  const newStream = Boolean(streamCardDraft?.workspaceId);
+  const task = newStream ? null : currentTask();
+  if (!newStream && streamCardDraft && streamCardDraft.streamId !== task?.streamId) {
     setDialogSettingsOpen(false);
     return;
   }
   const draft = streamCardDraft?.values;
   const settings = draft?.settings ?? task?.streamSettings;
-  const selection = task?.draftStream
+  const editableProvider = newStream || task?.draftStream;
+  const selection = editableProvider
     ? { provider: task?.provider, ...settings }
     : { ...settings, provider: task?.provider };
-  const effectiveProvider = task?.draftStream ? selection.provider : task?.provider;
+  const effectiveProvider = editableProvider ? selection.provider : task?.provider;
   const streamId = String(task?.streamId ?? "").trim();
-  const workspaceId = workspaceKey(task);
+  const workspaceId = streamCardDraft?.workspaceId ?? workspaceKey(task);
   const running = task?.running === true;
   const provider = String(task?.provider ?? selection?.provider ?? "").trim();
   const oppositeProvider = provider === "codex" ? "claude" : provider === "claude" ? "codex" : "";
   const oppositeLabel = oppositeProvider === "claude" ? "Claude" : oppositeProvider === "codex" ? "Codex" : "";
+  dialogSettings.setAttribute("aria-label", newStream ? "Новый поток" : "Карточка потока");
+  dialogSettings.querySelector(".dialog-settings-head .eyebrow").textContent = newStream ? "Новый поток" : "Поток";
+  for (const section of dialogSettings.querySelectorAll("[data-existing-stream-only]")) section.hidden = newStream;
   if (dialogStreamName && document.activeElement !== dialogStreamName) {
     dialogStreamName.value = draft?.name ?? String(task?.streamName ?? task?.streamDisplayName ?? "").trim();
   }
-  if (dialogStreamName) dialogStreamName.disabled = !streamId;
+  if (dialogStreamName) {
+    dialogStreamName.disabled = !newStream && !streamId;
+    dialogStreamName.required = !newStream;
+  }
   const openCode = effectiveProvider === "opencode";
+  if (newStream && !streamCardDraft.modelChosen) {
+    selection.model = settings.model = newStreamModelForAgent(effectiveProvider);
+  } else if (!newStream && streamCardDraft?.waitingForModelCatalog
+    && state.options.modelOptionsByProvider?.[effectiveProvider]?.length) {
+    selection.model = settings.model = defaultModelForAgent(effectiveProvider, state.options.modelOptionsByProvider[effectiveProvider]);
+    streamCardDraft.waitingForModelCatalog = false;
+  }
   const openCodeModel = String(selection.model || state.options.openCodeDefaultModel || "");
   const openCodeVariantOptions = openCode && state.options.modelOptionsByProvider?.opencode?.find(option =>
     option.value === (openCodeModel.includes("/") ? openCodeModel : `openai/${openCodeModel}`))?.reasoning;
   const optionGroups = {
-    provider: task?.draftStream
+    provider: editableProvider
       ? state.options.provider
       : [{ value: task?.provider ?? "", label: task?.agentLabel || providerLabels[task?.provider] || "—" }],
     model: state.options.modelOptionsByProvider?.[effectiveProvider] ?? state.options.model,
@@ -13380,6 +13530,7 @@ function renderDialogSettings() {
     if (group === "model") {
       container.dataset.modelCatalogRefresh = String(effectiveProvider === "codex");
       container.dataset.openCodeModelCatalog = String(effectiveProvider === "opencode");
+      container.dataset.modelDefaultProvider = state.options.defaultModelsByProvider ? effectiveProvider ?? "" : "";
     }
     container.replaceChildren();
     const configured = String(selection?.[group] ?? "").trim();
@@ -13431,7 +13582,7 @@ function renderDialogSettings() {
           "data-select-value": value,
           "aria-pressed": String(active),
           "data-active": active ? "" : null,
-          disabled: group === "provider" && !task?.draftStream,
+          disabled: group === "provider" && !editableProvider,
           text: label,
         }));
     }
@@ -13441,28 +13592,29 @@ function renderDialogSettings() {
     toggle.checked = Boolean(selection?.[key]);
   }
   if (dialogWorkingDirectory) {
-    const workspaceDirectory = String(task?.workspaceSettings?.workingDirectory ?? "").trim();
+    const workspaceDirectory = String((newStream ? workspaceCatalogItem(workspaceId)?.settings
+      : task?.workspaceSettings)?.workingDirectory ?? "").trim();
     const currentDirectory = String(task?.sessionCwd ?? task?.projectRoot ?? "").trim();
     if (streamWorkingDirectoryField?.root.dataset.mode !== "editing") {
       streamWorkingDirectoryField?.setValue(String(settings?.workingDirectory ?? ""));
     }
-    dialogWorkingDirectory.disabled = !task?.streamId;
+    dialogWorkingDirectory.disabled = !newStream && !streamId;
     dialogWorkingDirectory.placeholder = workspaceDirectory
       ? `Workspace: ${workspaceDirectory}`
       : currentDirectory ? `Текущая: ${currentDirectory}` : "Наследуется от Workspace";
     if (dialogWorkingDirectoryNote) {
-      dialogWorkingDirectoryNote.textContent = task?.draftStream
+      dialogWorkingDirectoryNote.textContent = editableProvider
         ? "Будет использована после создания потока; пустое значение наследуется от Workspace."
         : "Новая директория начнёт использоваться после следующего запуска агента. Текущая работа продолжится в прежней директории.";
     }
   }
   if (dialogStreamTaskAcceptance) {
     dialogStreamTaskAcceptance.checked = streamRoleSettings.taskAcceptanceEnabled(settings);
-    dialogStreamTaskAcceptance.disabled = !task?.streamId;
+    dialogStreamTaskAcceptance.disabled = !newStream && !streamId;
   }
   if (dialogStreamTeamLead) {
     dialogStreamTeamLead.checked = streamRoleSettings.teamLeadEnabled(settings);
-    dialogStreamTeamLead.disabled = !task?.streamId;
+    dialogStreamTeamLead.disabled = !newStream && !streamId;
   }
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
   if (streamCardPin) {
@@ -13517,12 +13669,18 @@ function renderDialogSettings() {
 function selectDialogSetting(group, value) {
   const task = currentTask();
   const settings = streamCardDraft?.values.settings;
-  if (!settings || (group === "provider" && !task?.draftStream)) return;
+  if (!settings || (group === "provider" && !streamCardDraft.workspaceId && !task?.draftStream)) return;
   settings[group] = value;
+  if (group === "model" && streamCardDraft.workspaceId) streamCardDraft.modelChosen = true;
   if (group === "provider") {
     if (value === "opencode") emit("opencode:models");
-    const models = state.options.modelOptionsByProvider?.[value] ?? [];
-    if (!models.some((option) => option.value === settings.model)) settings.model = models[0]?.value ?? "";
+    if (streamCardDraft.workspaceId) {
+      streamCardDraft.modelChosen = false;
+    } else {
+      const models = state.options.modelOptionsByProvider?.[value] ?? [];
+      settings.model = defaultModelForAgent(value, models);
+      streamCardDraft.waitingForModelCatalog = !models.length;
+    }
     const efforts = state.options.reasoningOptionsByProvider?.[value] ?? [];
     if (value !== "opencode" && !efforts.some((option) => option.value === settings.reasoning)) {
       settings.reasoning = efforts[0]?.value ?? "";
@@ -14419,7 +14577,7 @@ async function handleAction(action, trigger, event) {
       break;
     }
     case "stream-create":
-      emit("stream:new", { workspaceId: trigger.dataset.workspaceId });
+      openNewStreamCard(trigger.dataset.workspaceId);
       break;
     case "stream-order-mode":
       if (trigger.dataset.streamOrderMode === streamOrderMode) break;
@@ -15181,6 +15339,14 @@ const AgentHub = {
     if (sameData(state.options, next)) return;
     state.options = next;
     renderOptions();
+  },
+  setDefaultModelsByProvider(defaultModelsByProvider) {
+    state.options.defaultModelsByProvider = defaultModelsByProvider;
+    if (streamCardDraft?.workspaceId && !streamCardDraft.modelChosen) {
+      const settings = streamCardDraft.values.settings;
+      if (settings.model !== newStreamModelForAgent(settings.provider)) renderDialogSettings();
+    }
+    dialogSettings.querySelector('select[data-dialog-options="model"]')?.__themedSelect?.updateModelDefaults();
   },
   setModelCatalogRefreshing(refreshing) {
     modelCatalogRefreshing = Boolean(refreshing);
@@ -21784,7 +21950,7 @@ mobileDialogs = window.AgentHubMobileDialogs.create({
   openWorkspaceCard, workspaceDialog: workspaceCardModal,
   openWorkspaceMenu: (event, id) => openWorkspaceContextMenu(event, id),
   openFolderMenu: (event, name) => openWorkspaceFolderContextMenu(event, name),
-  createStream: (workspaceId) => emit("stream:new", { workspaceId }),
+  createStream: openNewStreamCard,
   retryConnection: () => emit("connection:retry", { taskId: state.selectedId }),
   closeNative: (opened) => {
     if (opened === attachmentViewer || opened === attachmentViewerStage) { closeAttachmentViewer(); return true; }

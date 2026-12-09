@@ -287,9 +287,9 @@ test("user corrections keep themed drawers, direct Stream creation and five mobi
         return r.width >= 44 && r.height >= 44 && r.right <= innerWidth && switcher.right <= r.left && Math.abs(r.top - actions.top) <= 1 && r.right <= actions.left;
       }), true);
       await page.locator("[data-composer-input]").fill("Сохранённый черновик");
-      const before = await page.evaluate(() => window.testIntents.filter((i) => i.type === "stream:new").length);
       await create.click();
-      assert.deepEqual(await page.evaluate(() => window.testIntents.filter((i) => i.type === "stream:new").map((i) => i.workspaceId)), Array(before + 1).fill("a"));
+      await page.getByRole("dialog", { name: "Новый поток" }).getByRole("button", { name: "Отмена", exact: true }).click();
+      assert.equal(await page.evaluate(() => window.testIntents.some((i) => i.type === "stream:create-card")), false);
       assert.equal(await page.locator("[data-mobile-stream-switcher]").evaluate((d) => d.open), false);
       await page.locator("[data-mobile-stream-switch]").click();
       await page.evaluate(() => history.back());
@@ -803,6 +803,11 @@ test("real hub-client previews, creates in the chosen Workspace and restores an 
     assert.equal(await page.locator("[data-composer-input]").isVisible(), true);
     await page.locator("[data-mobile-chat-stream-create]").click();
     await page.waitForFunction(() => document.querySelector("[data-dialog-settings]").open);
+    assert.equal(commands.filter((request) => request.action === "create-stream").length, 0);
+    await page.evaluate(() => AgentHub.navigateBack());
+    await page.getByRole("dialog", { name: "Сохранить новый поток?" })
+      .getByRole("button", { name: "Сохранить", exact: true }).click();
+    await page.locator("[data-dialog-settings]").waitFor({ state: "hidden" });
     assert.equal(commands.filter((request) => request.action === "create-stream").length, 1);
     assert.equal(commands.find((request) => request.action === "create-stream").params.workspaceId, "a");
     assert.equal(await page.locator("html").getAttribute("data-mobile-conversation"), "");
@@ -947,7 +952,7 @@ test("direct conversation resolves current, saved, stale and empty scopes withou
         AgentHub.setTasks(tasks.filter((t) => t.workspaceId === "a" && t.id !== removed).map((t) => ({ ...t, selected: false })));
       }, { tasks, expected });
       assert.equal(await title.innerText(), expected === "Дизайн" ? "Диалоги" : "Дизайн");
-      assert.equal(await page.evaluate(() => window.testIntents.some((i) => i.type === "stream:new")), false);
+      assert.equal(await page.evaluate(() => window.testIntents.some((i) => i.type === "stream:create-card")), false);
       assert.equal(await page.locator('[data-mobile-dialogs], [data-mobile-conversation-back]').count(), 0);
       assert.deepEqual(errors, []);
       await context.close();

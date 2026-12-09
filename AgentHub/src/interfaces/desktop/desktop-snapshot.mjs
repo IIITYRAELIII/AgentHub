@@ -1005,6 +1005,8 @@ export function createDesktopSnapshotFactory({
       },
       settings: {
         provider: activeProvider,
+        providerModelDefaults: current.providerModelDefaults,
+        codexStreamModelFallback: current.codexStreamModelFallback,
         ...(current.openCodeEnabled ? { openCodeEnabled: true, openCodeDefaultModel: `openai/${OPEN_CODE_MODEL}` } : {}),
         model: activeProvider === "opencode" ? openCodeModel : activeProvider === "codex" ? current.codexModel : current.claudeModel,
         reasoning: activeProvider === "opencode" ? openCodeSelection?.reasoning || null : activeProvider === "codex"

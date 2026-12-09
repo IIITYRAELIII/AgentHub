@@ -177,7 +177,7 @@ for (const [intent, detail, action] of [
   ["task:new", { title: "Created", provider: "codex" }, "new-task"],
   ["stream:rebirth", { streamId: "stream-a", taskId: "stream-a", provider: "codex" }, "rotate-stream"],
   ["stream:continue-provider", { streamId: "stream-a", provider: "claude" }, "new-task"],
-  ["stream:new", { workspaceId: "workspace-1" }, "create-stream"],
+  ["stream:create-card", { workspaceId: "workspace-1", settings: { provider: "codex" } }, "create-stream"],
   ["message:send", { requestId: "navigation-draft-command", taskId: "stream-a", streamId: "stream-a",
     draftStream: true, text: "Create draft Thread", settings: { provider: "codex" } }, "new-task"],
 ]) {

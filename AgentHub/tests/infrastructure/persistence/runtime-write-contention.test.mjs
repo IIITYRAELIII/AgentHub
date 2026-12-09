@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import { TaskReadStateStore } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
-import { openRuntimeDatabase } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { openRuntimeDatabase, RuntimeStateStore } from "../../../src/infrastructure/persistence/runtime-state-store.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
 import { RestartRequestService } from "../../../src/application/restart-request-service.mjs";
 import { recoverRestartOperation } from "../../../src/application/restart-operation-mutations.mjs";
@@ -45,6 +45,92 @@ async function whileBusy(blocker, action, inspectPending = () => {}) {
   }
   return pending;
 }
+
+test("provider defaults are published after commit and coexist with legacy runtime state", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(store.providerModelDefaults(), {});
+    await store.save({ codexModel: "explicit-stream-model" });
+    const codex = await whileBusy(blocker,
+      () => store.saveProviderModelDefault("codex", "first"),
+      () => assert.deepEqual(store.providerModelDefaults(), {}));
+    assert.deepEqual(codex, { model: "first", revision: 1 });
+    const [claude, latestCodex, repeatedCodex] = await Promise.all([
+      store.saveProviderModelDefault("claude", "opus"),
+      store.saveProviderModelDefault("codex", "latest"),
+      store.saveProviderModelDefault("codex", "latest"),
+      store.save({ codexModel: "another-explicit-stream-model" }),
+    ]);
+    assert.deepEqual(claude, { model: "opus", revision: 1 });
+    assert.deepEqual(latestCodex, { model: "latest", revision: 2 });
+    assert.deepEqual(repeatedCodex, latestCodex);
+  } finally {
+    await store.close();
+  }
+  const reopened = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(reopened.providerModelDefaults(), {
+      claude: { model: "opus", revision: 1 },
+      codex: { model: "latest", revision: 2 },
+    });
+    assert.equal(reopened.read().codexModel, "another-explicit-stream-model");
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("the original provider default receipt waits for its write and survives later changes", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  const requestId = "pending-default-write";
+  const receipt = { provider: "codex", model: "B", revision: 2 };
+  try {
+    await store.saveProviderModelDefault("codex", "A");
+    const [saved, outcome] = await whileBusy(blocker, () => Promise.all([
+      store.saveProviderModelDefault("codex", "B", { requestId }),
+      store.providerModelDefaultOutcome(requestId, "codex"),
+    ]), () => assert.deepEqual(store.providerModelDefaults().codex, { model: "A", revision: 1 }));
+    assert.deepEqual(saved, { model: "B", revision: 2 });
+    assert.deepEqual(outcome, { receipt, current: saved });
+    assert.equal(await store.providerModelDefaultOutcome(requestId, "claude"), null);
+    assert.equal(await store.providerModelDefaultOutcome("missing-write", "codex"), null);
+    await store.saveProviderModelDefault("codex", "C");
+    assert.deepEqual(await store.saveProviderModelDefault("codex", "B", { requestId }), saved);
+    await assert.rejects(store.saveProviderModelDefault("codex", "D", { requestId }), /другого запроса/u);
+  } finally {
+    await store.close();
+  }
+  const reopened = new RuntimeStateStore({ dataDir });
+  try {
+    assert.deepEqual(await reopened.providerModelDefaultOutcome(requestId, "codex"), {
+      receipt, current: { model: "C", revision: 3 },
+    });
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("a rolled-back provider default write reports that it had no effect", async (t) => {
+  const { dataDir, blocker } = await fixture(t);
+  const store = new RuntimeStateStore({ dataDir });
+  const requestId = "refused-default-write";
+  try {
+    const previous = await store.saveProviderModelDefault("codex", "A");
+    blocker.exec(`
+      CREATE TRIGGER reject_provider_default_receipt BEFORE INSERT ON runtime_provider_model_default_receipts
+      BEGIN SELECT RAISE(FAIL, 'provider default receipt refused'); END
+    `);
+    await assert.rejects(store.saveProviderModelDefault("codex", "B", { requestId }), {
+      message: /provider default receipt refused/u,
+      providerModelDefaultNotApplied: true,
+    });
+    assert.deepEqual(store.providerModelDefaults().codex, previous);
+    assert.equal(await store.providerModelDefaultOutcome(requestId, "codex"), null);
+  } finally {
+    await store.close();
+  }
+});
 
 function restartService(operationStore) {
   let request = null;

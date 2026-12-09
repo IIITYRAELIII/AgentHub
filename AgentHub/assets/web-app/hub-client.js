@@ -194,7 +194,12 @@ const HTTP_CONTROL_RETRY_DELAYS_MS = Object.freeze([150, 600, 1_500]);
 // These commands have no durable result to reconcile if the gateway loses the reply.
 const HTTP_CONTROL_NO_GATEWAY_RETRY = new Set([
   "opencode-credentials", "start-provider-login", "cancel-provider-login", "submit-provider-login-code",
+  "save-provider-model-default",
 ]);
+const confirmedProviderModelDefaults = new Map();
+const pendingProviderModelDefaults = new Map();
+const unresolvedProviderModelDefaults = new Map();
+let providerModelDefaultsSupported = false;
 const backgroundHttpScheduler = window.AgentHubBackgroundHttpScheduler.create({ maxConcurrent: 2 });
 const HISTORY_CATCH_UP_TIMEOUT_MS = 120_000;
 const CONNECTION_OFFLINE_FAILURES = 3;
@@ -234,7 +239,6 @@ const answeringAsyncQuestions = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
-const streamCreatesInFlight = new Map();
 const observedContextCompactions = new Map();
 const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
@@ -2628,6 +2632,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : ["move-stream", "rename-stream", "rename-workspace"].includes(action) ? action
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
+    : ["save-provider-model-default", "provider-model-default-outcome"].includes(action) ? action
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
@@ -3891,13 +3896,23 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     decision: "applied", id: effectiveSelectedId, before: priorSnapshotForTrace,
   });
   const settings = snapshot.settings ?? {};
+  if (settings.providerModelDefaults) {
+    providerModelDefaultsSupported = true;
+    for (const [provider, saved] of Object.entries(settings.providerModelDefaults)) {
+      confirmProviderModelDefault(provider, saved);
+    }
+  }
   agentHub.setOptions({
     provider: [{ value: "codex", label: "Codex" }, { value: "claude", label: "Claude" },
       ...(settings.openCodeEnabled ? [{ value: "opencode", label: "OpenCode" }] : [])],
     model: settings.models ?? [],
     openCodeDefaultModel: settings.openCodeDefaultModel,
+    codexStreamModelFallback: settings.codexStreamModelFallback,
     modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
       : settings.modelOptionsByProvider ?? {},
+    ...(providerModelDefaultsSupported ? { defaultModelsByProvider: projectedProviderModelDefaults() } : {}),
+    newStreamMode: settings.mode ?? "",
+    newStreamAutoApprove: settings.approvalMode === "auto",
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
@@ -6474,27 +6489,24 @@ agentHub.on("stream:continue-provider", ({ streamId, provider }) => runAction(as
   if (created) replaceRoute(`#/chat/${encodeURIComponent(created.provider)}/${encodeURIComponent(created.threadId)}`);
   agentHub.showSelectedTask();
 }));
-agentHub.on("stream:new", ({ workspaceId, streamName }) => {
-  const key = String(workspaceId ?? "").trim() || "default";
-  const existing = streamCreatesInFlight.get(key);
-  if (existing) return existing;
+agentHub.on("stream:create-card", ({
+  workspaceId, creationId, name, settings, automaticModel, rules, clientTraceId, resolve, reject,
+}) => {
   beginNavigation();
-  const operation = runAction(async () => {
-    const settings = lastSnapshot?.settings ?? {};
+  return runAction(async () => {
+    const pendingDefault = automaticModel && pendingProviderModelDefaults.get(settings.provider);
+    if (pendingDefault) await pendingDefault.saved;
+    if (automaticModel) {
+      const readback = reconcileProviderModelDefault(settings.provider);
+      if (readback) await readback;
+    }
+    const streamSettings = automaticModel ? { ...settings, model: automaticModel() } : settings;
     const result = await control("create-stream", {
-      workspaceId,
-      name: streamName,
-      settings: {
-        provider: settings.provider ?? "codex",
-        model: (settings.provider ?? "codex") === "codex" ? "gpt-5.6-terra" : settings.model ?? "",
-        reasoning: (settings.provider ?? "codex") === "codex" ? "high" : settings.reasoning ?? "",
-        mode: settings.mode ?? "",
-        workingDirectory: "",
-        autoApprove: settings.approvalMode === "auto",
-      },
+      workspaceId, creationId, name, settings: streamSettings, rules, clientTraceId,
     });
     const streamId = String(result?.createdStream?.id ?? "");
     if (!streamId) throw new Error("Agent Hub не создал Stream");
+    resolve?.();
     pendingSelectionId = streamId;
     rememberSelectedTaskId(streamId);
     applySnapshot(result);
@@ -6502,13 +6514,7 @@ agentHub.on("stream:new", ({ workspaceId, streamName }) => {
     replaceRoute(`#/chat/stream/${encodeURIComponent(streamId)}`);
     agentHub.selectTask(streamId);
     agentHub.showSelectedTask();
-    agentHub.openDialogSettings();
-  });
-  streamCreatesInFlight.set(key, operation);
-  void Promise.resolve(operation).finally(() => {
-    if (streamCreatesInFlight.get(key) === operation) streamCreatesInFlight.delete(key);
-  });
-  return operation;
+  }, reject, clientTraceId);
 });
 agentHub.on("stream:save-card", ({
   streamId, name, settings, rules, committed, resolve, reject, clientTraceId,
@@ -6527,6 +6533,84 @@ agentHub.on("stream:save-card", ({
   }
   resolve?.();
 }, reject));
+
+function confirmProviderModelDefault(provider, saved) {
+  const confirmed = confirmedProviderModelDefaults.get(provider);
+  if ((confirmed?.revision ?? 0) < saved?.revision) {
+    confirmedProviderModelDefaults.set(provider, saved);
+  }
+}
+
+function projectedProviderModelDefaults() {
+  return Object.fromEntries([
+    ...[...confirmedProviderModelDefaults].map(([provider, saved]) => [provider, saved.model]),
+    ...[...pendingProviderModelDefaults].map(([provider, pending]) => [provider, pending.model]),
+  ]);
+}
+
+function reconcileProviderModelDefault(provider) {
+  const unresolved = unresolvedProviderModelDefaults.get(provider);
+  if (!unresolved) return null;
+  unresolved.readback ??= control("provider-model-default-outcome", {
+    provider, operationId: unresolved.clientTraceId, clientTraceId: unresolved.clientTraceId,
+  }, {
+    signal: AbortSignal.timeout(DEFAULT_CONTROL_TIMEOUT_MS),
+  }).then(outcome => {
+    const receipt = outcome?.receipt;
+    const current = outcome?.current;
+    if (receipt?.provider !== provider || receipt.model !== unresolved.model
+      || !Number.isSafeInteger(receipt.revision) || !Number.isSafeInteger(current?.revision)
+      || current.revision < receipt.revision || typeof current.model !== "string") {
+      throw new Error("Сервер ещё не подтвердил запись модели агента");
+    }
+    if (unresolvedProviderModelDefaults.get(provider) !== unresolved) return;
+    confirmProviderModelDefault(provider, current);
+    unresolvedProviderModelDefaults.delete(provider);
+    agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+  }).finally(() => { unresolved.readback = null; });
+  return unresolved.readback;
+}
+
+agentHub.on("provider-model-default:set", ({ provider, model, isDisplayed }) => {
+  const clientTraceId = commandTrace.currentId() || commandTrace.newId();
+  const started = commandTrace.now();
+  const previous = pendingProviderModelDefaults.get(provider);
+  const pending = { model, saved: null };
+  pendingProviderModelDefaults.set(provider, pending);
+  agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+  commandTrace.afterPaint("ui-render", "provider-model-default-paint", started, clientTraceId,
+    { serverReleaseId: lastSnapshot?.server?.process?.releaseId }, null, isDisplayed);
+  pending.saved = runAction(async () => {
+    if (previous) {
+      await commandTrace.measure("ui-control", "provider-model-default-queued", () => previous.saved, clientTraceId);
+    }
+    const saved = await control("save-provider-model-default", { provider, model, clientTraceId });
+    if (saved?.outcome === "not-applied" && saved.operationId === clientTraceId
+      && saved.provider === provider && saved.model === model) {
+      throw Object.assign(new Error(saved.message || "Сервер отклонил запись модели"), { providerModelDefaultNotApplied: true });
+    }
+    if (saved?.provider !== provider || saved.model !== model || !Number.isSafeInteger(saved.revision)) {
+      throw new Error("Сервер не подтвердил модель по умолчанию");
+    }
+    confirmProviderModelDefault(provider, saved);
+    unresolvedProviderModelDefaults.delete(provider);
+  }, (error) => {
+    if (!error?.providerModelDefaultNotApplied) {
+      unresolvedProviderModelDefaults.set(provider, { clientTraceId, model, readback: null });
+    } else if (pendingProviderModelDefaults.get(provider) === pending) {
+      void refresh();
+    }
+  }, clientTraceId).finally(() => {
+    if (pendingProviderModelDefaults.get(provider) === pending) {
+      pendingProviderModelDefaults.delete(provider);
+      agentHub.setDefaultModelsByProvider(projectedProviderModelDefaults());
+      // Automatic creation joins the original receipt read. A snapshot can
+      // pass a write waiting for SQLite and does not settle that command.
+      void reconcileProviderModelDefault(provider)?.catch(() => {});
+    }
+  });
+});
+
 let modelCatalogRefresh = null;
 agentHub.on("model-catalog:refresh", ({ manual = false } = {}) => {
   if (modelCatalogRefresh) return;

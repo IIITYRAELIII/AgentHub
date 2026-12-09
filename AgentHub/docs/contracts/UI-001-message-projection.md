@@ -369,13 +369,21 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   historical Stream model remains visible as a label, but cannot be re-added
   to the active picker after the provider removes it.
 
-- The existing Stream settings dialog reads and writes that Stream's canonical
-  settings, not the selected Thread or global preference. An unset value is
+- The Stream settings fields read and write that Stream's canonical
+  settings. An unset value is
   explicitly inherited; an unavailable saved model is displayed as a disabled
   historical label, not silently replaced or re-added to the selectable catalog.
   A settings update does not alter the model captured by an active turn.
   The dialog's manual catalog refresh uses the provider owner and updates the
   picker only after a complete response; failure leaves existing choices intact.
+- The model picker has a separate default action per selectable model. It
+  saves a Hub preference per execution provider, independently of the Stream
+  form. The chat action for a new Stream opens a client-local form with Codex
+  and its available default. Saving creates one catalog Stream with the form
+  values. Explicit cancel and discard leave the catalog, tabs and Threads intact.
+  Changing the agent in the draft uses that provider's available default.
+  An older snapshot cannot remove an intent in flight or reverse a confirmed
+  write. See [ADR-HUB-706](../decisions/ADR-HUB-706-provider-model-default.md).
 
 - DashBot text triage is background work. Its service Stream and Threads are
   identified by their catalog binding or the Codex source marker. The bound

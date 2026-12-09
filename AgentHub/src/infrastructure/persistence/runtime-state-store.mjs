@@ -15,6 +15,9 @@ import {
 } from "./message-command-ledger-store.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
+const PROVIDER_MODEL_DEFAULT_KEY_PREFIX = "provider-model-default:";
+const PROVIDER_MODEL_DEFAULT_RECEIPT_LIMIT = 256;
+const PROVIDER_MODEL_DEFAULT_COMMAND_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 
 function recoverableDatabaseError(error) {
   return /(?:file is not a database|database disk image is malformed|malformed database schema)/iu
@@ -65,6 +68,12 @@ export function configureRuntimeDatabase(database) {
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS runtime_provider_model_default_receipts (
+      command_id TEXT NOT NULL UNIQUE,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      revision INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS telegram_message_bindings (
       chat_id INTEGER NOT NULL,
       message_id INTEGER NOT NULL,
@@ -384,6 +393,92 @@ export class RuntimeStateStore {
 
   read() {
     return this.#messageCommands.overlayComposerGrants(this.#messageCommands.overlay(readMergedRuntimeState(this.#database)));
+  }
+
+  providerModelDefaults() {
+    const rows = this.#database.prepare(`
+      SELECT key, value_json FROM runtime_state
+      WHERE key BETWEEN 'provider-model-default:' AND 'provider-model-default;'
+      ORDER BY key
+    `).all();
+    return Object.fromEntries(rows.map(row => [
+      row.key.slice(PROVIDER_MODEL_DEFAULT_KEY_PREFIX.length), parseStateRow(row),
+    ]));
+  }
+
+  saveProviderModelDefault(provider, model, options) {
+    const write = () => {
+      const row = this.#database.prepare(`
+        INSERT INTO runtime_state (key, value_json, updated_at)
+        VALUES (?, json_object('model', ?, 'revision', 1), ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_json = json_object(
+            'model', json_extract(excluded.value_json, '$.model'),
+            'revision', json_extract(runtime_state.value_json, '$.revision')
+              + (json_extract(runtime_state.value_json, '$.model') <> json_extract(excluded.value_json, '$.model'))
+          ),
+          updated_at = excluded.updated_at
+        RETURNING value_json
+      `).get(PROVIDER_MODEL_DEFAULT_KEY_PREFIX + provider, model, new Date().toISOString());
+      return parseStateRow(row);
+    };
+    const requestId = options?.requestId;
+    if (!requestId) return this.#writerMutations.run(write, options);
+    if (typeof requestId !== "string" || !PROVIDER_MODEL_DEFAULT_COMMAND_ID.test(requestId)) {
+      throw Object.assign(new Error("Некорректный идентификатор записи модели"), { providerModelDefaultNotApplied: true });
+    }
+    return this.#writerMutations.run(() => {
+      let receiptAbsent = false;
+      let commitAttempted = false;
+      try {
+        this.#database.exec("BEGIN IMMEDIATE");
+        const existing = this.#database.prepare(`
+          SELECT provider, model, revision FROM runtime_provider_model_default_receipts WHERE command_id = ?
+        `).get(requestId);
+        receiptAbsent = !existing;
+        if (existing && (existing.provider !== provider || existing.model !== model)) {
+          throw new Error("Идентификатор записи модели уже использован для другого запроса");
+        }
+        const saved = existing ? { model: existing.model, revision: existing.revision } : write();
+        if (!existing) {
+          this.#database.prepare(`
+            INSERT INTO runtime_provider_model_default_receipts (command_id, provider, model, revision)
+            VALUES (?, ?, ?, ?)
+          `).run(requestId, provider, model, saved.revision);
+          this.#database.prepare(`
+            DELETE FROM runtime_provider_model_default_receipts WHERE rowid <= (
+              SELECT rowid FROM runtime_provider_model_default_receipts
+              ORDER BY rowid DESC LIMIT 1 OFFSET ?
+            )
+          `).run(PROVIDER_MODEL_DEFAULT_RECEIPT_LIMIT);
+        }
+        commitAttempted = true;
+        this.#database.exec("COMMIT");
+        return saved;
+      } catch (error) {
+        const canRollback = this.#database.isTransaction;
+        if (canRollback) this.#database.exec("ROLLBACK");
+        if (receiptAbsent && (canRollback || !commitAttempted)) error.providerModelDefaultNotApplied = true;
+        throw error;
+      }
+    }, options);
+  }
+
+  providerModelDefaultOutcome(requestId, provider) {
+    if (typeof requestId !== "string" || !PROVIDER_MODEL_DEFAULT_COMMAND_ID.test(requestId)
+      || !["codex", "claude", "opencode"].includes(provider)) return Promise.resolve(null);
+    return this.#writerMutations.run(() => {
+      const row = this.#database.prepare(`
+        SELECT receipt.model, receipt.revision, current.value_json
+        FROM runtime_provider_model_default_receipts AS receipt
+        JOIN runtime_state AS current ON current.key = ?
+        WHERE receipt.command_id = ? AND receipt.provider = ?
+      `).get(PROVIDER_MODEL_DEFAULT_KEY_PREFIX + provider, requestId, provider);
+      return row ? {
+        receipt: { provider, model: row.model, revision: row.revision },
+        current: parseStateRow(row),
+      } : null;
+    });
   }
 
   save(value, timing = null) {
