@@ -33,7 +33,7 @@ async function decode(request) {
   return JSON.parse(Buffer.concat(bytes).toString("utf8"));
 }
 
-export async function startOpenCodeHubToolBridge(definitions, invoke, catalogPath) {
+export async function startOpenCodeHubToolBridge(definitions, invoke, catalogPath, mayUseClaimedWorktree) {
   const catalog = definitions.map(nativeToolDefinition);
   await atomicAccountFile(catalogPath, JSON.stringify(catalog));
   const toolByName = new Map(catalog.map(tool => [tool.name, tool]));
@@ -45,7 +45,16 @@ export async function startOpenCodeHubToolBridge(definitions, invoke, catalogPat
       if (provided.length !== authorization.length || !timingSafeEqual(authorization, provided)) {
         return send(response, 403, {});
       }
-      if (request.method !== "POST" || request.url !== "/tools") return send(response, 404, {});
+      if (request.method !== "POST") return send(response, 404, {});
+      if (request.url === "/claim-worktree" && mayUseClaimedWorktree) {
+        const payload = await decode(request);
+        if (!/^ses_[\w-]{1,120}$/u.test(payload?.sessionID ?? "")
+          || !Array.isArray(payload?.resources) || !payload.resources.every(resource => typeof resource === "string")) {
+          return send(response, 400, {});
+        }
+        return send(response, 200, { allowed: mayUseClaimedWorktree(payload.sessionID, payload.resources) });
+      }
+      if (request.url !== "/tools") return send(response, 404, {});
       const payload = await decode(request);
       const definition = toolByName.get(payload?.tool);
       const args = payload?.arguments;
@@ -67,7 +76,8 @@ export async function startOpenCodeHubToolBridge(definitions, invoke, catalogPat
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {
-    options: { endpoint: `http://127.0.0.1:${server.address().port}/tools`, capability, catalogPath },
+    options: { endpoint: `http://127.0.0.1:${server.address().port}/tools`, capability, catalogPath,
+      ...(mayUseClaimedWorktree && { scopedWorktree: true }) },
     names: [...toolByName.keys()],
     close() {
       server.close();

@@ -47,6 +47,15 @@ The V2 plugin is release-owned and strips private server and provider
 environment values before ordinary shell execution. A fresh managed V2 turn
 requires the module to be active in that working directory.
 
+An active V2 Task Claim records the issued worktree in the existing turn
+binding. The private native plugin answers `external_directory` requests
+from that committed binding, limited to the eligible native turn and the
+issued worktree. The agent uses the worktree for absolute tool paths and shell
+`workdir`. The Claim has no separate provider write; native session ID,
+Location, run and message routing are unchanged. The V1 transport keeps the
+legacy handoff for a worktree outside the native project until V1 support is
+retired.
+
 The OpenCode selector measures the menu's natural width, caps it to the
 viewport, and wraps labels only when the available width runs out. The
 selected value also wraps in its fixed settings column. Catalog sorting and
@@ -82,4 +91,4 @@ the existing OpenCode config. The test binary can be selected independently
 with AGENT_HUB_TEST_OPENCODE_V2_EXECUTABLE. Run the normal OpenCode E2E file with
 the old binary also configured to exercise forward session migration.
 
-Applies to TURN-001, MSG-001, MSG-002, USG-001, UI-001 and SYS-001.
+Applies to TURN-001, MSG-001, MSG-002, USG-001, UI-001, SYS-001 and REL-001.

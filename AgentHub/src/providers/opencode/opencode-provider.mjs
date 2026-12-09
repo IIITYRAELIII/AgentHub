@@ -171,7 +171,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
-  listHubTools, callHubTool,
+  listHubTools, callHubTool, readClaimedProjectRoot,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   const transientCompactionBilling = new Map();
@@ -189,6 +189,19 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
     && !hasNativeCompaction();
+
+  if (readClaimedProjectRoot) server.mayUseClaimedWorktree = (sessionID, resources) => {
+    const state = active.get(sessionID);
+    if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return false;
+    const root = readClaimedProjectRoot(state.run);
+    return Boolean(root && resources.length && resources.every(resource => {
+      // OpenCode requests a directory as "absolute/path/*".
+      const directory = resource.endsWith("/*") ? resource.slice(0, -2) : resource;
+      if (!path.isAbsolute(directory)) return false;
+      const relative = path.relative(root, directory);
+      return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    }));
+  };
 
   if (listHubTools && callHubTool) {
     server.listHubTools = listHubTools;
@@ -406,6 +419,11 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     const session = v2 ? { ...result.data, directory: result.data?.location?.directory } : result;
     if (session?.id !== threadId) throw new Error("OpenCode session identity changed");
     await assertSessionDirectory(session, directory);
+  }
+
+  function supportsActiveClaim(run) {
+    const state = active.get(run.threadId);
+    return Boolean(readClaimedProjectRoot && state?.run === run && state.connection.v2);
   }
 
   async function createTask(target = creationTarget()) {
@@ -1102,7 +1120,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
-    createTask, launchTurn, cancelRun, currentOpenCodeLimit,
+    createTask, launchTurn, cancelRun, currentOpenCodeLimit, supportsActiveClaim,
     async warmCatalog(commandId) {
       if (!server.cachedProviders()) await readCatalog(commandId, "startup-catalog");
     },

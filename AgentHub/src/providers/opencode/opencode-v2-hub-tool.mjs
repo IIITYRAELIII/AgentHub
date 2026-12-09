@@ -2,7 +2,7 @@ import { invokeNativeHubTool, listNativeHubTools } from "./opencode-hub-tool-cli
 
 export default {
   id: "agent-hub-tools",
-  async setup({ options, tool, shell }) {
+  async setup({ options, tool, shell, permission }) {
     // Keep private server credentials out of ordinary tool subprocesses.
     await shell.hook("create.before", ({ env }) => {
       for (const name of Object.keys(env)) {
@@ -11,6 +11,26 @@ export default {
     });
     if (!options?.endpoint || !options?.capability) return;
     const catalog = await listNativeHubTools(options);
+    if (options.scopedWorktree) {
+      const endpoint = new URL("/claim-worktree", options.endpoint);
+      await permission.hook("evaluate", async request => {
+        if (request.action !== "external_directory") return;
+        request.effect = "deny";
+        try {
+          const reply = await fetch(endpoint, {
+            method: "POST",
+            headers: { authorization: `Bearer ${options.capability}`, "content-type": "application/json" },
+            body: JSON.stringify({ sessionID: request.sessionID, resources: request.resources }),
+            redirect: "error",
+            signal: AbortSignal.timeout(2000),
+          });
+          if (!reply.ok) await reply.body?.cancel();
+          else if ((await reply.json()).allowed === true) request.effect = "allow";
+        } catch {
+          // Keep the normal external-directory refusal if Hub is unavailable.
+        }
+      });
+    }
     await tool.transform(editor => {
       for (const definition of catalog) {
         editor.add({
