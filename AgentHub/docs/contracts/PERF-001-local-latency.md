@@ -539,9 +539,10 @@ the live card is in view, offscreen or absent. The existing first-response paint
 trace separately checks rendered Codex commentary, reasoning or answer in the
 selected chat viewport after the frame boundary, with the same original command
 and run identity. It does not infer visibility from an active card or a server
-timestamp. Returning to a shown chat can supply this observation from its
-already applied live projection without another snapshot. No new polling or
-timer is needed. Missing events cannot identify
+timestamp. Returning to a shown chat or scrolling its text into the viewport
+can supply this observation from the already applied live projection without
+another snapshot. Offscreen scrolling does not start repeated paint attempts.
+No new polling or timer is needed. Missing events cannot identify
 provider queueing, retries, context processing, network time or generation as
 the cause of the interval. A code marker identifies a loaded client path only when release evidence
 maps it to one reviewed immutable asset digest; a server release ID alone is

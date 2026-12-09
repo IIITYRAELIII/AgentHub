@@ -4,7 +4,7 @@ import {
   applyFixtureSnapshot, bridgeCalls, launchBrowser, openFixture, snapshot,
 } from "./composer-production.fixture.mjs";
 
-async function checkFirstVisibleCommentary({ dashboard }) {
+async function checkFirstVisibleCommentary({ dashboard = false, offscreen = false } = {}) {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -15,13 +15,16 @@ async function checkFirstVisibleCommentary({ dashboard }) {
     });
     const fromRun = (action, version) => (event) => event.commandId === "original-silent"
       && event.metadata?.action === action && (!version || event.metadata.snapshotVersion === version);
+    const reportAfterFrames = () => page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await window.AgentHubCommandTrace.flush();
+    });
     const waitTrace = async predicate => {
       if (events.some(predicate)) return;
       const found = page.waitForRequest(request => traceRequest(request) && request.postDataJSON().events.some(predicate),
         { timeout: 7_000 });
       void found.catch(() => {});
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      await page.evaluate(() => window.AgentHubCommandTrace.flush());
+      await reportAfterFrames();
       await found;
     };
     const active = snapshot();
@@ -34,7 +37,18 @@ async function checkFirstVisibleCommentary({ dashboard }) {
       providerStart: { turnId: "turn-silent", state: "observed", firstContentAtMs: null },
       userMessages: [],
     } };
-    const errors = await openFixture(page, { fixtureSnapshot: active });
+    const previousTurns = Array.from({ length: 18 }, (_, index) => ({
+      id: `old-turn-${index}`, completed: true,
+      messages: [
+        { role: "user", itemId: `question-${index}`, text: `Question ${index}` },
+        { role: "agent", itemId: `answer-${index}`, phase: "final", text: `Earlier reply ${index}` },
+      ],
+    }));
+    const errors = await openFixture(page, { fixtureSnapshot: active, ...(offscreen ? {
+      fixtureHistory: { provider: "codex", threadId: "thread-a", streamId: "stream-a",
+        start: 0, end: previousTurns.length, total: previousTurns.length, version: "long-history",
+        items: previousTurns },
+    } : {}) });
     await page.locator("[data-stream-task-id='stream-a']").first().click();
     const card = page.locator("[data-chat-live]");
     await card.locator("[data-live-stage]").filter({ hasText: "Ожидает Codex" }).waitFor();
@@ -52,6 +66,20 @@ async function checkFirstVisibleCommentary({ dashboard }) {
     assert.equal(events.find(fromRun("selected-gate", received.version)).metadata.receivedText, "present");
     assert.equal(events.some(fromRun("message-first-content-paint")), false);
 
+    const scrollSelector = "[data-chat-pane] [data-chat-scroll]";
+    const scroll = page.locator(scrollSelector);
+    if (offscreen) {
+      await page.waitForFunction((selector) => {
+        const pane = document.querySelector(selector);
+        return pane && pane.scrollHeight > 2 * pane.clientHeight;
+      }, scrollSelector);
+      await scroll.hover();
+      await page.mouse.wheel(0, -10_000);
+      await page.waitForFunction((selector) => {
+        const pane = document.querySelector(selector);
+        return pane.scrollHeight - pane.clientHeight - pane.scrollTop > pane.clientHeight;
+      }, scrollSelector);
+    }
     const displayed = structuredClone(received);
     displayed.version = "silent-commentary-projected";
     displayed.tasks[0].run.stage = "Codex прислал обновление.";
@@ -63,19 +91,44 @@ async function checkFirstVisibleCommentary({ dashboard }) {
       await page.waitForFunction(() => document.documentElement.dataset.view === "dashboard");
     }
     await applyFixtureSnapshot(page, displayed);
-    if (dashboard) {
+    if (dashboard || offscreen) {
       await page.waitForFunction(() => document.querySelector("[data-chat-live] [data-live-trace]")
         ?.textContent.includes("Synthetic provider commentary"));
       await page.evaluate(({ version }) => {
         window.__agentHubFixture.snapshot = { notModified: true, version };
       }, displayed);
+    }
+    if (dashboard) {
       await page.evaluate(() => window.AgentHubCommandTrace.flush());
       assert.equal(events.some(fromRun("message-first-content-paint")), false);
       await page.locator('[data-view-button="chat"]').click();
     }
-    await card.getByText("Synthetic provider commentary").waitFor();
+    const commentary = card.getByText("Synthetic provider commentary");
+    await commentary.waitFor();
     const success = event => fromRun("message-first-content-paint")(event) && event.outcome === "succeeded";
+    if (offscreen) {
+      const viewportPosition = node => {
+        const scrollRect = node.closest("[data-chat-scroll]").getBoundingClientRect();
+        const textRect = node.getBoundingClientRect();
+        return Math.min(textRect.bottom, scrollRect.bottom) > Math.max(textRect.top, scrollRect.top);
+      };
+      assert.equal(await commentary.evaluate(viewportPosition), false);
+      await reportAfterFrames();
+      assert.equal(events.some(success), false);
+      const started = event => fromRun("message-first-content-paint")(event) && event.outcome === "started";
+      const offscreenAttempts = events.filter(started).length;
+      await scroll.evaluate(pane => { pane.scrollTop += 40; });
+      await reportAfterFrames();
+      assert.equal(await commentary.evaluate(viewportPosition), false);
+      assert.equal(events.filter(started).length, offscreenAttempts);
+      await scroll.evaluate(pane => { pane.scrollTop = pane.scrollHeight; });
+      assert.equal(await commentary.evaluate(viewportPosition), true);
+    }
     await waitTrace(success);
+    if (offscreen) {
+      await scroll.evaluate(pane => { pane.scrollTop -= 40; });
+      await reportAfterFrames();
+    }
     const painted = events.filter(success);
     assert.equal(painted.length, 1);
     assert.equal(painted[0].metadata.runId, "run-silent");
@@ -87,10 +140,13 @@ async function checkFirstVisibleCommentary({ dashboard }) {
 }
 
 test("a quiet accepted Codex turn separates Hub receipt from its first visible commentary", { timeout: 30_000 },
-  () => checkFirstVisibleCommentary({ dashboard: false }));
+  () => checkFirstVisibleCommentary());
 
 test("first visible Codex commentary is traced on return from Dashboard without a fresh snapshot", { timeout: 30_000 },
   () => checkFirstVisibleCommentary({ dashboard: true }));
+
+test("scrolling Codex commentary into view records one first paint without a fresh snapshot", { timeout: 30_000 },
+  () => checkFirstVisibleCommentary({ offscreen: true }));
 
 test("shipped client retains an active card after history and traces its rendered position", {
   timeout: 30_000,

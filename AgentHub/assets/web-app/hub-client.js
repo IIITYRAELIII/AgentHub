@@ -9,7 +9,7 @@ const boardMoveTrace = { trigger: "board-task-move" };
 const traceIdentifierPattern = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
 // This marker identifies the executing client code path, not a file hash or
 // the release currently served by the Hub.
-const clientAssetRevision = "hub353.codex-wait.2";
+const clientAssetRevision = "hub353.codex-wait.3";
 const documentInstanceId = commandTrace.newId();
 commandTrace.bindDocument(documentInstanceId, clientAssetRevision);
 let previousDocumentInstanceId = "";
@@ -1107,24 +1107,28 @@ function observeLiveCitationPaint(id, live, run, started) {
   if (!scheduled) receipt.retry = true;
 }
 
-function observeFirstResponsePaint(taskIdValue, live, run, started) {
-  const commandId = run?.clientUserMessageId;
-  const { provider, threadId, turnId } = live ?? {};
+function firstResponseTextInViewport(scroll, codex) {
+  const card = scroll?.querySelector("[data-chat-live]");
+  if (!card || card.hidden || !liveContentIntersectsViewport(card, scroll)) return false;
+  const textNodes = card.querySelectorAll(codex
+    ? "[data-live-body], [data-live-reasoning], [data-live-trace] .turn-trace-reasoning"
+    : "[data-live-body]");
+  return Array.from(textNodes).some((node) => node.textContent?.trim() && liveContentIntersectsViewport(node, scroll));
+}
+
+function observeFirstResponsePaint(taskIdValue, live, started, scrollViewport = null) {
+  const owner = liveUserMessagesByTask.get(taskIdValue);
+  const commandId = owner?.clientUserMessageId;
+  const { provider, threadId, turnId, runId } = live ?? {};
   const codex = provider === "codex";
-  if (!commandId || !turnId || run.turnId !== turnId || live.operationKind !== "user-turn") return;
-  if (!live.text?.trim() && !(codex && (live.reasoning?.trim()
-    || live.activityGroups.some((group) => group?.reasoning?.trim())))) return;
-  const runId = boundedTraceIdentifier(run.id);
+  if (!commandId || !turnId || owner.turnId !== turnId || owner.threadId !== threadId
+    || owner.provider !== provider || live.operationKind !== "user-turn") return;
   const key = JSON.stringify([provider, threadId, turnId, runId, commandId]);
   if (firstResponsePaints.get(taskIdValue) === key) return;
+  if (!live.text?.trim() && !(codex && (live.reasoning?.trim()
+    || live.activityGroups.some((group) => group?.reasoning?.trim())))) return;
   const showing = () => selectedTaskId === taskIdValue && document.documentElement.dataset.view === "chat";
   if (!showing()) return;
-  firstResponsePaints.delete(taskIdValue);
-  firstResponsePaints.set(taskIdValue, key);
-  if (firstResponsePaints.size > 128) firstResponsePaints.delete(firstResponsePaints.keys().next().value);
-  const clear = () => {
-    if (firstResponsePaints.get(taskIdValue) === key) firstResponsePaints.delete(taskIdValue);
-  };
   const current = () => {
     const active = liveCardsByTask.get(taskIdValue);
     return showing() && document.querySelector("[data-chat-pane]")?.dataset.streamChatTaskId === taskIdValue
@@ -1132,16 +1136,18 @@ function observeFirstResponsePaint(taskIdValue, live, run, started) {
       && active.runId === runId
       && liveUserMessagesByTask.get(taskIdValue)?.clientUserMessageId === commandId;
   };
+  // Scroll can fire repeatedly while the card is still below the viewport.
+  if (scrollViewport && (document.hidden || !current() || !firstResponseTextInViewport(scrollViewport, codex))) return;
+  firstResponsePaints.delete(taskIdValue);
+  firstResponsePaints.set(taskIdValue, key);
+  if (firstResponsePaints.size > 128) firstResponsePaints.delete(firstResponsePaints.keys().next().value);
+  const clear = () => {
+    if (firstResponsePaints.get(taskIdValue) === key) firstResponsePaints.delete(taskIdValue);
+  };
   const scheduled = commandTrace.afterPaint("ui-render", "message-first-content-paint", started, commandId,
     { runId, provider, threadId, turnId, streamId: taskIdValue, clientAssetRevision, documentInstanceId }, () => {
       const scroll = document.querySelector("[data-chat-pane] [data-chat-scroll]");
-      const card = scroll?.querySelector("[data-chat-live]");
-      const textNodes = card?.querySelectorAll(codex
-        ? "[data-live-body], [data-live-reasoning], [data-live-trace] .turn-trace-reasoning"
-        : "[data-live-body]");
-      const visible = !card?.hidden && [...(textNodes ?? [])].some((node) =>
-        node.textContent?.trim() && node.getClientRects().length && liveFinalIntersectsViewport(node, scroll));
-      return { outcome: visible ? "succeeded" : "failed" };
+      return { outcome: firstResponseTextInViewport(scroll, codex) ? "succeeded" : "failed" };
     }, current,
     outcome => { if (outcome !== "succeeded") clear(); });
   if (!scheduled) clear();
@@ -1152,18 +1158,17 @@ function clearSelectedFinalPaint() {
   selectedFinalPaint = null;
 }
 
-function resumeFirstResponsePaint(id) {
+function resumeFirstResponsePaint(id, scrollViewport = null) {
   if (id !== selectedTaskId) return;
-  const task = snapshotTask(lastSnapshot, id);
   const live = liveCardsByTask.get(id);
-  if (task?.provider === "codex") {
-    observeFirstResponsePaint(id, live, projectedActiveUserRun(id, task), commandTrace.now());
+  if (live?.provider === "codex") {
+    observeFirstResponsePaint(id, live, commandTrace.now(), scrollViewport);
   }
 }
 
 agentHub.on("chat:shown", ({ id }) => resumeFirstResponsePaint(id));
 
-function liveFinalIntersectsViewport(body, scroll) {
+function liveContentIntersectsViewport(body, scroll) {
   const outer = scroll.getBoundingClientRect();
   const inner = body.getBoundingClientRect();
   return Math.min(inner.bottom, outer.bottom, window.innerHeight) > Math.max(inner.top, outer.top, 0)
@@ -1207,7 +1212,7 @@ function observeCompletedLiveFinal(id, live, started, requestTraceId, incomingRe
         if (!body.isConnected || pane.dataset.streamChatTaskId !== id) {
           return { outcome: "cancelled" };
         }
-        if (!liveFinalIntersectsViewport(body, scroll)) {
+        if (!liveContentIntersectsViewport(body, scroll)) {
           if (typeof IntersectionObserver === "function") {
             const watch = new IntersectionObserver((entries) => {
               if (observer !== watch
@@ -3872,7 +3877,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
       if (stableTaskId === effectiveSelectedId) {
         observeCompletedLiveFinal(stableTaskId, live, liveStarted, commandTrace.objectId(snapshot),
           task.run?.responseAnnotationReferences);
-        observeFirstResponsePaint(stableTaskId, live, task.run, liveStarted);
+        observeFirstResponsePaint(stableTaskId, live, liveStarted);
         observeLiveCitationPaint(stableTaskId, live, task.run, liveStarted);
       }
       agentHub.setRunning(stableTaskId, window.AgentHubMessageProjection.userRunActivity(
@@ -4583,8 +4588,9 @@ function considerDisplayedFinal(id) {
   });
 }
 
-document.querySelector("[data-chat-scroll]")?.addEventListener("scroll", () => {
+document.querySelector("[data-chat-scroll]")?.addEventListener("scroll", (event) => {
   selectedFinalPaint?.resume();
+  resumeFirstResponsePaint(selectedTaskId, event.currentTarget);
   if (focusedHistoryWindowByTask.get(selectedTaskId)?.priorityFinal) considerDisplayedFinal(selectedTaskId);
 }, { passive: true });
 
