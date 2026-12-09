@@ -237,7 +237,6 @@ const answeringAsyncQuestions = new Set();
 const optimisticQueueSteerIds = new Set();
 const optimisticDeferredClientUserMessageIds = new Set();
 const requestedContextCompactions = new Set();
-const streamCreatesInFlight = new Map();
 const observedContextCompactions = new Map();
 const pendingStreamRotations = new Map();
 const activeMaintenanceByTask = new Map();
@@ -3881,6 +3880,8 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
     modelOptionsByProvider: openCodeModels ? { ...settings.modelOptionsByProvider, opencode: openCodeModels }
       : settings.modelOptionsByProvider ?? {},
     ...(providerModelDefaultsSupported ? { defaultModelsByProvider: projectedProviderModelDefaults() } : {}),
+    newStreamMode: settings.mode ?? "",
+    newStreamAutoApprove: settings.approvalMode === "auto",
     reasoning: settings.reasoningOptions ?? [],
     reasoningOptionsByProvider: settings.reasoningOptionsByProvider ?? {},
     mode: settings.modeOptions ?? [],
@@ -6457,28 +6458,15 @@ agentHub.on("stream:continue-provider", ({ streamId, provider }) => runAction(as
   if (created) replaceRoute(`#/chat/${encodeURIComponent(created.provider)}/${encodeURIComponent(created.threadId)}`);
   agentHub.showSelectedTask();
 }));
-agentHub.on("stream:new", ({ workspaceId, streamName }) => {
-  const key = String(workspaceId ?? "").trim() || "default";
-  const existing = streamCreatesInFlight.get(key);
-  if (existing) return existing;
+agentHub.on("stream:create-card", ({ workspaceId, creationId, name, settings, rules, clientTraceId, resolve, reject }) => {
   beginNavigation();
-  const operation = runAction(async () => {
-    await pendingProviderModelDefaults.get("codex")?.saved;
-    const settings = lastSnapshot?.settings ?? {};
+  return runAction(async () => {
     const result = await control("create-stream", {
-      workspaceId,
-      name: streamName,
-      settings: {
-        provider: "codex",
-        ...(providerModelDefaultsSupported ? {} : { model: "gpt-5.6-terra" }),
-        reasoning: "high",
-        mode: settings.mode ?? "",
-        workingDirectory: "",
-        autoApprove: settings.approvalMode === "auto",
-      },
+      workspaceId, creationId, name, settings, rules, clientTraceId,
     });
     const streamId = String(result?.createdStream?.id ?? "");
     if (!streamId) throw new Error("Agent Hub не создал Stream");
+    resolve?.();
     pendingSelectionId = streamId;
     rememberSelectedTaskId(streamId);
     applySnapshot(result);
@@ -6486,13 +6474,7 @@ agentHub.on("stream:new", ({ workspaceId, streamName }) => {
     replaceRoute(`#/chat/stream/${encodeURIComponent(streamId)}`);
     agentHub.selectTask(streamId);
     agentHub.showSelectedTask();
-    agentHub.openDialogSettings();
-  });
-  streamCreatesInFlight.set(key, operation);
-  void Promise.resolve(operation).finally(() => {
-    if (streamCreatesInFlight.get(key) === operation) streamCreatesInFlight.delete(key);
-  });
-  return operation;
+  }, reject, clientTraceId);
 });
 agentHub.on("stream:save-card", ({
   streamId, name, settings, rules, committed, resolve, reject, clientTraceId,

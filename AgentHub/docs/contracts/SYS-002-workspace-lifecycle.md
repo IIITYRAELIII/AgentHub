@@ -165,6 +165,12 @@ See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
 
 ## Cards and menus
 
+- The new Stream form owns its draft until explicit save. The catalog commits
+  the Stream and its initial rules in one transaction using the creation identity.
+  A retry of that identity can recover its committed result without creating
+  another Stream. Thread creation remains on the existing first-send path.
+  See [ADR-HUB-706](../decisions/ADR-HUB-706-provider-model-default.md).
+
 - The Codex Stream model dropdown ends with the separate action
   **Обновить доступные модели** after all model values. It invokes the existing
   catalog refresh owner without changing or saving a model. Pending refresh

@@ -138,12 +138,17 @@ export class WorkspaceCatalogService {
     return this.#store.mergeWorkspaces(sourceWorkspaceId, targetWorkspaceId);
   }
 
-  createStream({ workspaceId, name = null, settings = {} } = {}) {
+  createStream({ workspaceId, name = null, settings = {}, creationId, rules = "" } = {}) {
     const next = settings?.provider === "codex"
       ? { ...settings, model: settings.model || this.defaultCodexStreamModel(),
         reasoning: settings.reasoning || "high" }
       : settings;
-    return this.#store.createStream({ workspaceId, name, settings: next });
+    if (creationId === undefined) return this.#store.createStream({ workspaceId, name, settings: next });
+    if (typeof creationId !== "string"
+      || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(creationId)) {
+      throw new Error("Некорректный идентификатор создания потока");
+    }
+    return this.#store.createStream({ creationId, workspaceId, name, settings: next, rules });
   }
 
   renameStream({ streamId, name = null } = {}) {

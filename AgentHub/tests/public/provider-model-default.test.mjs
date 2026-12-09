@@ -12,7 +12,6 @@ test("the model star follows the latest intent and rolls back only to a confirme
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5_000);
     const catalog = snapshot();
-    const workspace = catalog.workspaces[0];
     const models = modelOptions("Codex-A", "Codex-B", "Codex-C");
     const codex = { model: "Codex-A", revision: 1 };
     const claude = { model: "Claude-B", revision: 2 };
@@ -28,17 +27,7 @@ test("the model star follows the latest intent and rolls back only to a confirme
     let settingsWrites = 0;
     await page.route(url => url.pathname === "/api/control", async route => {
       const { action, params } = route.request().postDataJSON();
-      if (action === "create-stream") {
-        assert.equal(params.settings.provider, "codex");
-        assert.equal(params.settings.model, undefined);
-        const stream = { id: "new-codex", name: "New Codex", ordinal: 3, threads: [],
-          settings: { ...params.settings, model: codex.model } };
-        workspace.streams.push(stream);
-        catalog.version = "fixture-created-codex";
-        await page.evaluate(value => { window.__agentHubFixture.snapshot = value; }, catalog);
-        return route.fulfill({ json: { ok: true, result: { ...catalog, createdStream: stream } } });
-      }
-      if (action === "update-stream-settings") settingsWrites += 1;
+      if (["create-stream", "update-stream-settings"].includes(action)) settingsWrites += 1;
       if (action !== "save-provider-model-default") return route.fallback();
       writes.push(params.model);
       if (params.model === "Codex-B") {
@@ -95,6 +84,7 @@ test("the model star follows the latest intent and rolls back only to a confirme
     assert.equal(await model.inputValue(), "Claude-B");
     await settings.getByRole("button", { name: "Codex", exact: true }).click();
     assert.equal(await model.inputValue(), "Codex-B");
+    assert.equal(settingsWrites, 0);
     assert.deepEqual(errors, ["Failed to load resource: the server responded with a status of 409 (Conflict)"]);
   } finally {
     firstWrite.resolve();
@@ -121,8 +111,8 @@ test("a delayed model catalog supplies the confirmed default from the same snaps
     await page.route(url => url.pathname === "/api/control", async route => {
       const { action, params } = route.request().postDataJSON();
       if (action !== "create-stream") return route.fallback();
-      const stream = { id: "new-codex", name: "New Codex", ordinal: 3, threads: [],
-        settings: { ...params.settings, model: "Codex-A" } };
+      const stream = { id: params.creationId, name: "New Claude", ordinal: 3, threads: [],
+        settings: params.settings };
       workspace.streams.push(stream);
       catalog.version = "fixture-created-codex";
       await page.evaluate(value => { window.__agentHubFixture.snapshot = value; }, catalog);
@@ -149,9 +139,10 @@ test("a delayed model catalog supplies the confirmed default from the same snaps
     await page.keyboard.press("Escape");
 
     const saved = page.waitForRequest(request => request.url().endsWith("/api/control")
-      && request.postDataJSON()?.action === "update-stream-settings");
+      && request.postDataJSON()?.action === "create-stream");
     await settings.locator("[data-stream-card-submit]").click();
     assert.equal((await saved).postDataJSON().params.settings.model, "Claude-B");
+    await settings.waitFor({ state: "hidden" });
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
