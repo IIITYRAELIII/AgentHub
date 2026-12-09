@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { callDesktopControl } from "../../desktop-control.mjs";
@@ -922,6 +922,79 @@ for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
 test("configured OpenCode warms after Ready and shares the cold catalog with Stream settings", {
   skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
 }, t => openCodeBrowserFixture(v2Executable, true, t, { catalogOnly: true }));
+
+test("legacy OpenCode catalog stays readable during metadata reconnect and is fenced by key changes", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 40_000,
+}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-catalog-reconnect-"));
+  const upstream = createServer((_req, res) => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const origin = `http://127.0.0.1:${upstream.address().port}`;
+  const startReplacement = Promise.withResolvers();
+  const changingKey = Promise.withResolvers();
+  const finishKeyChange = Promise.withResolvers();
+  let starts = 0;
+  const server = new OpenCodeServer({
+    config: { executable: v2Executable }, profileDirectory: root, modelsURL: origin, baseURL: origin + "/v1",
+    hostIntegrations: async () => {
+      if (++starts === 2) await startReplacement.promise;
+      return {};
+    },
+  });
+  const provider = createOpenCodeProvider({ server });
+  const preferCached = { view: "catalog", preferCached: true };
+  let refresh, concurrent, removal;
+  try {
+    await server.vault.update("openai", "sk-catalog-reconnect-fixture");
+    const original = await server.connect();
+    // Keep actual process ownership and exercise the legacy adapter's metadata branch.
+    original.v2 = false;
+    original.catalogVersion = "preceding-cache-revision";
+    original.request = async endpoint => endpoint === "/provider"
+      ? { all: [{ id: "openai", name: "OpenAI", env: ["OPENAI_API_KEY"], models: { fixture: { name: "Fixture" } } }],
+        connected: ["openai"] }
+      : {};
+    await server.providers(original);
+    const cached = await provider.credentials(preferCached);
+    assert.equal(cached.cached, true);
+    assert.equal(cached.providers[0].models[0].id, "fixture");
+    await mkdir(path.dirname(server.catalogFile), { recursive: true });
+    await writeFile(server.catalogFile, "{}");
+    refresh = provider.credentials({ view: "catalog" });
+    void refresh.catch(() => {});
+    await waitFor(() => starts === 2, "replacement OpenCode startup is held");
+    concurrent = provider.credentials(preferCached);
+    assert.deepEqual(await Promise.race([concurrent, nextTurn()]), cached,
+      "a second caller receives the catalog with the replacement process still held");
+    startReplacement.resolve();
+    await refresh;
+    assert.equal(starts, 2);
+
+    const update = server.vault.update.bind(server.vault);
+    t.mock.method(server.vault, "update", async (...args) => {
+      changingKey.resolve();
+      await finishKeyChange.promise;
+      return update(...args);
+    });
+    removal = provider.credentials({ operation: "remove", provider: "openai", view: "saved" });
+    void removal.catch(() => {});
+    await Promise.race([changingKey.promise, removal]);
+    await assert.rejects(provider.credentials(preferCached), /Обновляется подключение/u);
+    finishKeyChange.resolve();
+    assert.deepEqual((await removal).providers, []);
+    await server.connect();
+    assert.equal(server.cachedProviders(), undefined);
+  } finally {
+    startReplacement.resolve();
+    finishKeyChange.resolve();
+    await Promise.allSettled([refresh, concurrent, removal]);
+    await server.close();
+    upstream.closeAllConnections();
+    upstream.close();
+    await cleanupE2eTemporaryRoot(root);
+  }
+});
 
 async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");

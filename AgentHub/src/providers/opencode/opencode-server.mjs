@@ -231,6 +231,7 @@ export class OpenCodeServer {
   #starting = null;
   #stopping = null;
   #reconnecting = null;
+  #reconnectingCatalog = null;
   #closing = false;
   #changingCredential = null;
 
@@ -273,6 +274,7 @@ export class OpenCodeServer {
   }
 
   cachedProviders() {
+    if (!this.#closing && !this.#changingCredential && this.#reconnectingCatalog) return this.#reconnectingCatalog;
     const connection = this.#connection;
     if (connection && this.ownsConnection(connection)) return connection.providerCatalog;
   }
@@ -303,13 +305,23 @@ export class OpenCodeServer {
     return this.#connection ?? (this.#starting ??= this.#start().finally(() => { this.#starting = null; }));
   }
 
-  reconnect(previous) {
+  reconnect(previous, { preserveCatalog = false } = {}) {
     if (this.#closing) throw new Error("OpenCode is shutting down");
     if (this.#changingCredential || this.#reconnecting || this.#connection !== previous) return this.connect();
+    // A vendor metadata reconnect keeps the current credentials. Expose its
+    // last catalog while replacing the process and attach it before releasing ownership.
+    const catalog = preserveCatalog ? previous.providerCatalog : null;
+    this.#reconnectingCatalog = catalog;
     this.#reconnecting = this.#stop().then(() => {
       if (this.#closing) throw new Error("OpenCode is shutting down");
       return this.#connect();
-    }).finally(() => { this.#reconnecting = null; });
+    }).then(connection => {
+      if (catalog) connection.providerCatalog ??= catalog;
+      return connection;
+    }).finally(() => {
+      this.#reconnectingCatalog = null;
+      this.#reconnecting = null;
+    });
     return this.#reconnecting;
   }
 
@@ -501,11 +513,8 @@ export class OpenCodeServer {
     const version = await measure("opencode-catalog-version", () => this.#catalogVersion())
       .catch(() => connection.catalogVersion);
     if (version !== connection.catalogVersion && this.ownsConnection(connection) && canReconnect()) {
-      const cached = connection.providerCatalog;
-      connection = await measure("opencode-catalog-reconnect", () => this.reconnect(connection));
-      // This reconnect only reloads vendor metadata. A key change uses its
-      // own replacement path and never inherits a catalog.
-      if (cached && this.ownsConnection(connection)) connection.providerCatalog ??= cached;
+      connection = await measure("opencode-catalog-reconnect",
+        () => this.reconnect(connection, { preserveCatalog: true }));
     }
     return this.providers(connection, { refresh: true, measure });
   }

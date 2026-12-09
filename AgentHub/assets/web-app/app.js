@@ -15085,8 +15085,8 @@ const AgentHub = {
     if (openCodeCatalogStatus === status) return;
     openCodeCatalogStatus = status;
     if (openCodeDialog?.open) renderOpenCodeProviderSearch();
-    if (dialogSettings.open && currentTask()?.provider === "opencode"
-      && !state.options.modelOptionsByProvider?.opencode?.length) renderDialogSettings();
+    if (dialogSettings.open && !state.options.modelOptionsByProvider?.opencode?.length
+      && dialogSettings.querySelector('select[data-open-code-model-catalog="true"]')) renderDialogSettings();
   },
   setOpenCodeInstallResult(state) {
     pendingOpenCodeInstall = false;
