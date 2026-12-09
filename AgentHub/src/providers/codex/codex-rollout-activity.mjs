@@ -289,6 +289,34 @@ function codexUserSnapshotAuthority(metadata, {
   };
 }
 
+function projectCodexRolloutUsers(cached, liveTurnIds = []) {
+  const userMessages = Object.fromEntries(cached?.userMessages ?? []);
+  const authority = {
+    userMessageSnapshotAuthority: cached?.userMessageSnapshotAuthority ?? "incremental",
+    userMessageSnapshotAuthorityByTurnId: cached?.userMessageSnapshotAuthorityByTurnId ?? {},
+  };
+  const pending = cached?.pendingUserResponseProjection;
+  if (!pending?.sourceOccurrenceId || pending.ambiguous
+    || !liveTurnIds.includes(pending.turnId)) return { userMessages, ...authority };
+
+  // An active rollout can end between the two native records of one input.
+  // Keep the candidate in the append cache, but don't publish an independent
+  // user until the existing binder resolves the sequence or its boundary.
+  const users = userMessages[pending.turnId] ?? [];
+  const index = users.findIndex((message) => message.role === "user" && !message.clientUserMessageId
+    && message.sourceOccurrenceId === pending.sourceOccurrenceId);
+  if (index === -1) return { userMessages, ...authority };
+  userMessages[pending.turnId] = users.toSpliced(index, 1);
+  return {
+    userMessages,
+    userMessageSnapshotAuthority: "incremental",
+    userMessageSnapshotAuthorityByTurnId: {
+      ...authority.userMessageSnapshotAuthorityByTurnId,
+      [pending.turnId]: "incremental",
+    },
+  };
+}
+
 function applyCodexLifecycleEntry(activeTurnIds, entry) {
   if (entry?.type !== "event_msg") return;
   const event = entry.payload?.type;
@@ -1751,18 +1779,19 @@ async function scanRolloutActivity(
       ...((cached?.responseAnnotationReferences ?? []).length
         ? { responseAnnotationReferences: Object.fromEntries(cached.responseAnnotationReferences) }
         : {}),
-      userMessages: Object.fromEntries(cached?.userMessages ?? []),
+       ...projectCodexRolloutUsers(cached),
       generatedImageSources: Object.fromEntries(cached?.generatedImageSources ?? []),
       ...pendingGeneratedImageOwners(cached?.pendingGeneratedImageCalls),
       ...(cached?.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
       unscopedLatestMessage: cached?.unscopedLatestMessage || null,
-      userMessageSnapshotAuthority: cached?.userMessageSnapshotAuthority ?? "incremental",
-      userMessageSnapshotAuthorityByTurnId:
-        cached?.userMessageSnapshotAuthorityByTurnId ?? {},
     });
   }
+  // Reading an old source with freshness disabled is useful for history, but
+  // does not make its unfinished user sequence live. Neither history nor the
+  // freshness cutoff settles the native turn or discards the cached candidate.
+  const deferPendingUser = !fullHistory && nowMs - info.mtimeMs <= CODEX_ACTIVE_FRESHNESS_MS;
   // A complete history read cannot use, overwrite or evict a live activity entry.
   const identityCached = fullHistory
     ? codexHistoryActivityCache.get(normalized) : prior;
@@ -1804,16 +1833,13 @@ async function scanRolloutActivity(
         cached.finalMessages,
         new Map(cached.lastSeenAtByTurnId ?? []),
       ),
-      userMessages: Object.fromEntries(cached.userMessages ?? []),
+       ...projectCodexRolloutUsers(cached, deferPendingUser ? activity.activeTurnIds : []),
       generatedImageSources: Object.fromEntries(cached.generatedImageSources ?? []),
       ...pendingGeneratedImageOwners(cached.pendingGeneratedImageCalls),
       ...(cached.activityGroups?.length
         ? { activityGroups: Object.fromEntries(cached.activityGroups) }
         : {}),
       unscopedLatestMessage: cached.unscopedLatestMessage || null,
-      userMessageSnapshotAuthority: cached.userMessageSnapshotAuthority ?? "incremental",
-      userMessageSnapshotAuthorityByTurnId:
-        cached.userMessageSnapshotAuthorityByTurnId ?? {},
     });
   }
 
@@ -2221,14 +2247,13 @@ async function scanRolloutActivity(
       ? { responseAnnotationReferences: Object.fromEntries(metadata.responseAnnotationReferences) }
       : {}),
     completedAtMsByTurnId: codexCompletedAtMsByTurnId(metadata.finalMessages, lastSeenAtByTurnId),
-    userMessages: Object.fromEntries(metadata.userMessages),
+    ...projectCodexRolloutUsers(cacheEntry, deferPendingUser ? activity.activeTurnIds : []),
     generatedImageSources: Object.fromEntries(metadata.generatedImageSources),
     ...pendingGeneratedImageOwners(metadata.pendingGeneratedImageCalls),
     ...(metadata.activityGroups.size
       ? { activityGroups: Object.fromEntries(metadata.activityGroups) }
       : {}),
     unscopedLatestMessage: metadata.unscopedLatestMessage || null,
-    ...snapshotAuthority,
   });
 }
 
