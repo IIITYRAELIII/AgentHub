@@ -168,11 +168,11 @@ test("the first OpenCode history read includes the exact committed final before 
   const active = { id: identity.turnId, active: true, messages: [
     user, { role: "agent", itemId: "commentary", phase: "commentary", text: "Progress" },
   ] };
-  const create = (candidate, history = [active]) => fixture({
+  const create = (committedAnswer, history = [active]) => fixture({
     activeProvider: identity.provider, threadId: identity.threadId, entries: [identity],
-    run: null, history, committedAnswer: () => candidate, mergeActive: mergeActiveTaskHistory,
+    run: null, history, committedAnswer, mergeActive: mergeActiveTaskHistory,
   }).desktopTaskHistory;
-  const read = create(terminal);
+  const read = create(() => terminal);
   const knownFinal = { ...identity, revision: 1 };
   const { items: [item] } = await read({ knownFinal });
   assert.equal(item.completed, true);
@@ -184,10 +184,19 @@ test("the first OpenCode history read includes the exact committed final before 
     ["agent", terminal.responseItemId, "final", undefined],
   ]);
   assert.equal(item.activityGroups[0].reasoning, group.reasoning);
-  const wrong = await create({ ...terminal, threadId: "other-thread" })({ knownFinal });
+  const wrong = await create(() => ({ ...terminal, threadId: "other-thread" }))({ knownFinal });
   const newer = await read({ knownFinal: { ...knownFinal, revision: 2 } });
   assert.equal(wrong.items[0].completed, false);
   assert.equal(newer.items[0].completed, false);
+  for (const completedAtRevision of [1, 2]) {
+    const indexedGroup = { ...group, id: "indexed-proof", reasoning: "Indexed evidence" };
+    const indexed = create(() => assert.fail("indexed final should skip the ledger"),
+      [{ ...active, active: false, completed: true, status: "completed", completedAtRevision, answer: body,
+        activityGroups: [indexedGroup] }]);
+    const indexedPage = await indexed({ knownFinal });
+    assert.equal(indexedPage.items[0].terminalRevision, completedAtRevision);
+    assert.equal(indexedPage.items[0].activityGroups[0].reasoning, indexedGroup.reasoning);
+  }
 });
 
 function fixture(overrides = {}) {

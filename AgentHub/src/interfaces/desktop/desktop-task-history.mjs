@@ -491,6 +491,11 @@ function completedHistoryTurn(turn) {
   return turn?.completed === true && turn.active !== true;
 }
 
+function historyTerminalRevision(turn) {
+  // SQLite exposes the revision on the same completed turn as completedAtRevision.
+  return Number(turn?.terminalRevision ?? (completedHistoryTurn(turn) ? turn.completedAtRevision : undefined));
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
@@ -1138,10 +1143,13 @@ export function createDesktopTaskHistoryFactory({
         const matches = history.filter(item => item.id === expected.turnId);
         const [indexed] = matches;
         const source = historySources.get(indexed);
-        needsCommitted = matches.length <= 1
-          && (!source || (source.provider === binding.provider && source.threadId === binding.threadId))
-          && !(completedHistoryTurn(indexed) && indexed.terminalRevision >= expected.revision
-            && String(indexed.answer ?? "").trim());
+        const indexedRevision = historyTerminalRevision(indexed);
+        const exactSource = !source || (source.provider === binding.provider && source.threadId === binding.threadId);
+        const indexedFinal = matches.length === 1 && exactSource && completedHistoryTurn(indexed)
+          && indexedRevision >= expected.revision && String(indexed.answer ?? "").trim();
+        needsCommitted = matches.length <= 1 && exactSource && !indexedFinal;
+        if (indexedFinal && savedCompletion?.turnId === expected.turnId
+          && indexedRevision >= (savedCompletion.terminalRevision || 1)) savedCompletion = null;
       }
       const terminal = needsCommitted ? readCommitted(expected) : null;
       if (terminal?.provider === binding.provider && terminal.threadId === binding.threadId
@@ -1447,9 +1455,7 @@ export function createDesktopTaskHistoryFactory({
         });
         const promptAuthor = interstreamOriginAuthor(promptOrigin)
           || String(item.promptAuthor ?? "").trim();
-        // SQLite exposes the revision on the same completed turn as completedAtRevision.
-        const terminalRevision = Number(item.terminalRevision
-          ?? (item.completed === true && item.active !== true ? item.completedAtRevision : undefined));
+        const terminalRevision = historyTerminalRevision(item);
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.

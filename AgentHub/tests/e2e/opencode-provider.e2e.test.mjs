@@ -1158,10 +1158,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const steerProof = path.join(root, "steer-inbox-proof");
     const idleProof = path.join(root, "queue-idle-proof.json");
     const releaseProjection = path.join(root, "release-queue-projection");
-  const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
-    const historyHeld = path.join(root, "terminal-history-held");
-    const historyReleased = path.join(root, "terminal-history-released");
-    const journalRecovered = path.join(root, "terminal-journal-recovered");
+    const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
     const preload = path.join(root, "endpoint-fixture.mjs");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
     const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
@@ -1171,47 +1168,15 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const journalService = pathToFileURL(path.join(app, "src/application/run-journal-service.mjs")).href;
     const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
     const baseURL = `${modelsURL}/v1`;
+    const historyHeld = path.join(root, "terminal-history-held");
+    const historyReleased = path.join(root, "terminal-history-released");
+    const journalRecovered = path.join(root, "terminal-journal-recovered");
     await writeFile(preload, `
       import { mock } from "node:test";
       import { appendFile, stat, writeFile } from "node:fs/promises";
       import { setTimeout as delay } from "node:timers/promises";
       const module = await import(${JSON.stringify(vendor)});
       const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
-      const { LocalTaskSyncStore } = await import(${JSON.stringify(historyStore)});
-      const { AsyncSqliteMutationQueue } = await import(${JSON.stringify(mutationQueue)});
-      const { RunJournalService } = await import(${JSON.stringify(journalService)});
-      const terminalPrompt = ${JSON.stringify(terminalPrompt)};
-      const historyHeld = ${JSON.stringify(historyHeld)};
-      const historyReleased = ${JSON.stringify(historyReleased)};
-      const journalRecovered = ${JSON.stringify(journalRecovered)};
-      let enqueuingFixtureHistory = false;
-      let heldHistoryOnce = false;
-      const recordHistory = LocalTaskSyncStore.prototype.recordHistory;
-      mock.method(LocalTaskSyncStore.prototype, "recordHistory", function (run, history, snapshot, ...rest) {
-        enqueuingFixtureHistory = snapshot?.active === false && snapshot.terminalRevision > 0
-          && run.promptPreview === terminalPrompt && !heldHistoryOnce;
-        try { return recordHistory.call(this, run, history, snapshot, ...rest); }
-        finally { enqueuingFixtureHistory = false; }
-      });
-      const enqueue = AsyncSqliteMutationQueue.prototype.run;
-      mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
-        if (enqueuingFixtureHistory) {
-          heldHistoryOnce = true;
-          void enqueue.call(this, async () => {
-            await writeFile(historyHeld, "");
-            const deadline = Date.now() + 12_000;
-            while (Date.now() < deadline && !await stat(historyReleased).catch(() => null)) await delay(25);
-          }, { requestId: "fixture-preceding-history-write" });
-        }
-        return enqueue.call(this, operation, options);
-      });
-      const projectTurn = RunJournalService.prototype.projectTurn;
-      mock.method(RunJournalService.prototype, "projectTurn", async function (completion, options) {
-        if (completion.prompt === terminalPrompt && !await stat(journalRecovered).catch(() => null)) {
-          throw new Error("fixture journal unavailable until restart");
-        }
-        return projectTurn.call(this, completion, options);
-      });
       let nativeConnection;
       let directory;
       const deliverOutbox = TurnEndDeliveryService.prototype.deliverOutbox;
@@ -1264,6 +1229,41 @@ async function openCodeBrowserFixture(executable, v2, t) {
         const { shutdownAgentHub } = await import(${JSON.stringify(entry)});
         await shutdownAgentHub("opencode-test");
         process.disconnect();
+      });
+      const { LocalTaskSyncStore } = await import(${JSON.stringify(historyStore)});
+      const { AsyncSqliteMutationQueue } = await import(${JSON.stringify(mutationQueue)});
+      const { RunJournalService } = await import(${JSON.stringify(journalService)});
+      const terminalPrompt = ${JSON.stringify(terminalPrompt)};
+      const historyHeld = ${JSON.stringify(historyHeld)};
+      const historyReleased = ${JSON.stringify(historyReleased)};
+      const journalRecovered = ${JSON.stringify(journalRecovered)};
+      let enqueuingFixtureHistory = false;
+      let heldHistoryOnce = false;
+      const recordHistory = LocalTaskSyncStore.prototype.recordHistory;
+      mock.method(LocalTaskSyncStore.prototype, "recordHistory", function (run, history, snapshot, ...rest) {
+        enqueuingFixtureHistory = snapshot?.active === false && snapshot.terminalRevision > 0
+          && run.promptPreview === terminalPrompt && !heldHistoryOnce;
+        try { return recordHistory.call(this, run, history, snapshot, ...rest); }
+        finally { enqueuingFixtureHistory = false; }
+      });
+      const enqueue = AsyncSqliteMutationQueue.prototype.run;
+      mock.method(AsyncSqliteMutationQueue.prototype, "run", function (operation, options) {
+        if (enqueuingFixtureHistory) {
+          heldHistoryOnce = true;
+          void enqueue.call(this, async () => {
+            await writeFile(historyHeld, "");
+            const deadline = Date.now() + 12_000;
+            while (Date.now() < deadline && !await stat(historyReleased).catch(() => null)) await delay(25);
+          }, { requestId: "fixture-preceding-history-write" });
+        }
+        return enqueue.call(this, operation, options);
+      });
+      const projectTurn = RunJournalService.prototype.projectTurn;
+      mock.method(RunJournalService.prototype, "projectTurn", async function (completion, options) {
+        if (completion.prompt === terminalPrompt && !await stat(journalRecovered).catch(() => null)) {
+          throw new Error("fixture journal unavailable until restart");
+        }
+        return projectTurn.call(this, completion, options);
       });
     `);
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>

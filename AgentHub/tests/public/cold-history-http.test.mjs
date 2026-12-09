@@ -48,6 +48,83 @@ test("the first history response restores the missing packet for a projected cit
 test("the first history response completes an existing thin citation source",
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true, true));
 
+test("a cold OpenCode final remains visible through the automatic history refresh before indexing",
+  { timeout: 30_000 }, async () => {
+    const state = snapshot();
+    const task = state.tasks[1];
+    const id = { provider: "opencode", threadId: task.threadId, turnId: "unindexed-final", revision: 1 };
+    const answer = "OpenCode final before indexing.";
+    const completed = { ...id, terminalRevision: 1, text: answer, updatedAt: completedAt,
+      responseItemId: "native-final", clientUserMessageId: "original-command",
+      userMessages: [{ role: "user", itemId: id.turnId, clientUserMessageId: "original-command", text: "Question" }] };
+    Object.assign(task, { provider: id.provider, lastAnswerTurnId: id.turnId, lastAnswerRevision: 1,
+      latestFinal: { ...id, completedAt } });
+    const indexed = [turn("older-open-code-turn", "Older answer", -1)];
+    const historyReader = {
+      read: async () => ({ history: structuredClone(indexed) }),
+      refresh: async () => ({ history: structuredClone(indexed) }),
+      committedAnswer: key => key.provider === id.provider && key.threadId === id.threadId && key.turnId === id.turnId
+        ? completed : null,
+    };
+    const readHistory = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => "codex", threadId: () => state.tasks[0].threadId, chatId: () => 1 },
+      catalog: { entries: () => state.tasks },
+      historyReader, runs: { forTask: () => null },
+      historyMerger: { mergeActive: mergeActiveTaskHistory, mergeCompleted: mergeCompletedTaskHistory },
+      responseBudget: { fit: fitTaskHistoryPayload },
+    });
+    const followup = Promise.withResolvers();
+    const router = createDesktopControlRouter({ mutationActions: [], handlers: {
+      snapshot: () => state,
+      "runtime-health": () => ({ ok: true, ready: true }),
+      "select-task": params => params.deferSnapshot ? { selectionChanged: true, snapshotDeferred: true } : state,
+      "open-task": async params => ({ history: await readHistory(params), snapshot: state }),
+      "task-history": async (params, context) => {
+        if (params.streamId === task.streamId && params.refreshSource) await followup.promise;
+        return readHistory(params, context);
+      },
+    } });
+    const secret = "o".repeat(43);
+    const server = new MiniAppServer({ host: "127.0.0.1", port: 0, localAccessSecret: secret,
+      health: { snapshot: () => ({ live: true, ready: true, status: "ready", capabilities: [] }) },
+      journalDatabase: { subscribe: () => () => {} }, controlHandler: router.handleDesktopControl });
+    let browser;
+    try {
+      const { url } = await server.start();
+      browser = await launchBrowser();
+      const context = await browser.newContext({ viewport: { width: 1320, height: 900 } });
+      const session = await context.request.post(url + "api/local-session", {
+        headers: { Authorization: "local " + secret }, data: {},
+      });
+      assert.equal(session.status(), 200);
+      const page = await context.newPage();
+      page.setDefaultTimeout(5_000);
+      await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
+      await page.goto(url, { waitUntil: "load" });
+      const automaticRead = page.waitForResponse(response => new URL(response.url()).pathname === "/api/control"
+        && response.request().postDataJSON()?.action === "task-history"
+        && response.request().postDataJSON().params?.streamId === task.streamId
+        && response.request().postDataJSON().params?.refreshSource === true);
+      void automaticRead.catch(() => {});
+      await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
+      const final = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="unindexed-final"] > .msg-body');
+      await final.waitFor({ state: "visible" });
+      assert.equal(await final.innerText(), answer);
+      indexed[0] = turn("older-open-code-turn", "New optional history details", -1);
+      followup.resolve();
+      const second = await automaticRead;
+      const { result } = await second.json();
+      assert.deepEqual(result.items.map(item => item.id), [indexed[0].id, id.turnId]);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await final.innerText(), answer);
+      assert.equal(await final.count(), 1);
+    } finally {
+      followup.resolve();
+      await browser?.close();
+      await server.close();
+    }
+  });
+
 async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
   const state = snapshot();
