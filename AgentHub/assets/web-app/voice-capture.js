@@ -67,12 +67,13 @@
   const status = standalone.querySelector("[role=status]");
   const button = standalone.querySelector("button");
   const lifetime = new AbortController();
-  let delivered = false;
+  let settled = false;
   window.addEventListener("pagehide", () => {
     lifetime.abort();
-    if (!delivered) navigator.sendBeacon("./cancel");
+    if (!settled) navigator.sendBeacon("./cancel");
   }, { once: true });
   let capture;
+  let submittedAudio;
   button.addEventListener("click", async () => {
     if (capture) {
       capture.stop();
@@ -80,24 +81,38 @@
     }
     button.disabled = true;
     try {
-      capture = await open(lifetime.signal);
-      button.textContent = "Распознать";
-      button.disabled = false;
-      status.textContent = "Идёт запись";
-      const audio = await capture.recording;
-      button.disabled = true;
+      if (!submittedAudio) {
+        capture = await open(lifetime.signal);
+        button.textContent = "Распознать";
+        button.disabled = false;
+        status.textContent = "Идёт запись";
+        submittedAudio = await capture.recording;
+        capture = null;
+        button.disabled = true;
+      }
       status.textContent = "Распознаю…";
       const response = await fetch("./audio", {
-        method: "POST", body: audio, headers: { "Content-Type": audio.type || "application/octet-stream" },
+        method: "POST", body: submittedAudio, headers: { "Content-Type": submittedAudio.type || "application/octet-stream" },
         signal: lifetime.signal,
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error);
-      delivered = true;
+      if (!response.ok) {
+        if (result.terminal === true) {
+          settled = true;
+          submittedAudio = null;
+          button.hidden = true;
+          status.textContent = result.error + " Новую запись можно начать в VS Code.";
+          return;
+        }
+        if (result.retry === "record") submittedAudio = null;
+        throw new Error(result.error);
+      }
+      settled = true;
+      submittedAudio = null;
       status.textContent = "Текст передан в VS Code. Можно закрыть окно.";
     } catch (error) {
       status.textContent = error.message;
-      button.textContent = "Записать";
+      button.textContent = submittedAudio ? "Повторить отправку" : "Записать";
       button.disabled = false;
     } finally {
       capture = null;

@@ -16,7 +16,7 @@ function keyFor(id, context) {
 }
 
 export function createVoiceDictationService({
-  recognize, getLanguage = () => null, packageAvailable, preparePackage,
+  recognize, getLanguage = () => null, packageAvailable, preparePackage, commandTrace,
 }) {
   const recordings = new Map();
   const admissionSecret = randomBytes(32);
@@ -26,9 +26,21 @@ export function createVoiceDictationService({
     return createHmac("sha256", admissionSecret).update(JSON.stringify([key, language])).digest("base64url");
   }
 
-  function runOnProfile(effect) {
+  function traceFor(id, context) {
+    if (typeof id !== "string" || !recordingId.test(id)) return undefined;
+    return (stage, monotonicDurationMs, outcome, metadata) => commandTrace?.recordBestEffort?.({
+      commandId: id, stage, monotonicDurationMs, outcome,
+      transport: context?.transport === "worker" ? "worker" : "dictation",
+      metadata,
+    });
+  }
+
+  function runOnProfile(effect, trace) {
+    const queued = performance.now();
     const signal = AbortSignal.timeout(retentionMs);
     const result = profile.then(() => {
+      trace?.("voice-dictation-profile-wait", performance.now() - queued, signal.aborted ? "failed" : "succeeded",
+        signal.aborted ? { reason: "timeout" } : undefined);
       signal.throwIfAborted();
       return effect(signal);
     });
@@ -41,10 +53,11 @@ export function createVoiceDictationService({
     return { language, configured: configuredLanguage != null, installed: await packageAvailable(language) };
   }
 
-  async function languagePackage({ download } = {}) {
+  async function languagePackage({ download, id } = {}, context) {
     if (download != null) {
       if (download !== getLanguage()) throw new Error("Язык диктовки изменился. Нажми микрофон ещё раз.");
-      await runOnProfile(signal => preparePackage(download, signal));
+      const trace = traceFor(id, context);
+      await runOnProfile(signal => preparePackage(download, signal, trace), trace);
     }
     return packageStatus(getLanguage());
   }
@@ -126,11 +139,13 @@ export function createVoiceDictationService({
     const bytes = Buffer.concat(Array.from({ length: count }, (_value, index) => record.chunks.get(index)));
     record.chunks.clear();
     clearTimeout(record.expiry);
+    const trace = traceFor(id, context);
+    trace?.("voice-dictation-audio-ready", 0, "succeeded", { encodedBytes: bytes.length, chunks: count });
     // The dedicated Chromium profile can be open in only one process.
     record.result = runOnProfile(async signal => {
-      const text = await recognize(bytes, signal, record.language);
+      const text = await recognize(bytes, signal, record.language, trace);
       return { text };
-    });
+    }, trace);
     void profile.then(() => retain(key, record));
     return record.result;
   }

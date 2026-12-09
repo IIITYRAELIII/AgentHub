@@ -72,6 +72,7 @@
       && (metadata.action.startsWith("board-move-") || metadata.action.startsWith("http-board-move-")));
   };
   const retainDiagnostic = (event) => event?.stage === "attachment-upload"
+    || (["ui-control", "ui-render"].includes(event?.stage) && event.metadata?.action?.startsWith?.("voice-dictation-"))
     || (event?.stage === "ui-interaction" && event.metadata?.action === "workspace-open")
     || (event?.stage === "ui-navigation" && event.metadata?.action === "workspace-route")
     || (event?.stage === "ui-control" && event.metadata?.action === "terminal-live-final-received")

@@ -27,9 +27,10 @@ export function createDesktopRunRouterWiring({
   const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   const voiceDictation = createVoiceDictationService({
     getLanguage: services.getVoiceInputLanguage,
+    commandTrace: services.commandTrace,
     packageAvailable: language => chromiumDictationPackageAvailable({ dataDir: config.dataDir, language }),
-    preparePackage: (language, signal) => prepareChromiumDictation({ dataDir: config.dataDir, language, signal }),
-    recognize: (bytes, signal, language) => recognizeChromiumDictation({ dataDir: config.dataDir, bytes, signal, language }),
+    preparePackage: (language, signal, trace) => prepareChromiumDictation({ dataDir: config.dataDir, language, signal, trace }),
+    recognize: (bytes, signal, language, trace) => recognizeChromiumDictation({ dataDir: config.dataDir, bytes, signal, language, trace }),
   });
   const compactContext = async (params) => (
     services.startManualCompaction(await desktop.messageTarget(params))
