@@ -2237,6 +2237,7 @@ html[data-view="chat"][data-surface][data-theme] {
   color: var(--dialog-text-2);
   flex: none;
   height: 30px;
+  position: relative;
   width: 30px;
 }
 
@@ -2248,6 +2249,23 @@ html[data-view="chat"][data-surface][data-theme] {
 .composer-voice[aria-pressed="true"] {
   color: var(--dialog-danger);
   background: color-mix(in srgb, currentColor 13%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (mask-composite: exclude) {
+    .composer-voice[aria-pressed="true"]::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 2px;
+      pointer-events: none;
+      background: conic-gradient(from calc(var(--stream-travel) * 3.6deg), transparent 235deg, currentColor);
+      mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+      mask-composite: exclude;
+      animation: stream-track-clockwise .8s linear infinite;
+    }
+  }
 }
 
 .composer-send:hover:not(:disabled),

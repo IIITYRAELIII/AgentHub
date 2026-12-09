@@ -346,7 +346,9 @@ export function createChromiumDictationEngine(dataDir) {
 
   return {
     async warm(language, signal, trace) {
-      if (prepared?.language === language && !prepared.expired) return;
+      // Another language can take the profile for a real operation after Stop.
+      // Speculative warming must leave the page reserved for an admitted recording.
+      if (prepared && !prepared.expired && !prepared.page?.isClosed()) return;
       await closePrepared();
       const started = performance.now();
       const ready = Promise.withResolvers();

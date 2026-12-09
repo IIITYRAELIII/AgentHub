@@ -105,10 +105,10 @@ export class HubRuntimeStateCoordinator {
     }
   }
 
-  save({ commandId = null } = {}) {
+  save({ commandId = null, snapshotMutation } = {}) {
     const saved = new Promise((resolve, reject) => {
       this.pendingSave = true;
-      this.pendingSaveWaiters.push({ resolve, reject, commandId, enqueuedAt: performance.now(),
+      this.pendingSaveWaiters.push({ resolve, reject, commandId, snapshotMutation, enqueuedAt: performance.now(),
         queueDepth: this.pendingSaveWaiters.length });
     });
     if (!this.draining) this.#startDrain();
@@ -144,7 +144,10 @@ export class HubRuntimeStateCoordinator {
       let outcome = "failed";
       try {
         const snapshot = timing ? timing.sync("snapshot", () => this.createSnapshot()) : this.createSnapshot();
+        for (const waiter of waiters) waiter.snapshotMutation?.write(snapshot);
         await this.store.save(snapshot, timing);
+        // Publish the committed values before a following batch captures its snapshot.
+        for (const waiter of waiters) waiter.snapshotMutation?.publish();
         outcome = "succeeded";
         for (const waiter of waiters) waiter.resolve();
       } catch (error) {

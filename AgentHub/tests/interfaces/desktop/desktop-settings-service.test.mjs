@@ -2,15 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DesktopSettingsService } from "../../../src/interfaces/desktop/desktop-settings-service.mjs";
 import { AgentPreferencesStore } from "../../../src/application/agent-preferences-store.mjs";
+import { HubRuntimeStateCoordinator } from "../../../src/application/hub-runtime-state-coordinator.mjs";
+import { createVoiceDictationService } from "../../../src/application/voice-dictation-service.mjs";
 
 test("Desktop settings service saves the dictation language independently of Stream selection", async () => {
   let preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
   const saved = [];
+  const firstWrite = Promise.withResolvers();
+  const firstWriteEntered = Promise.withResolvers();
+  let attempts = 0;
+  const coordinator = new HubRuntimeStateCoordinator({
+    createSnapshot: () => preferences.snapshot(),
+    store: { async save(snapshot) {
+      if (++attempts === 1) {
+        firstWriteEntered.resolve(snapshot);
+        await firstWrite.promise;
+      }
+      saved.push(snapshot);
+    } },
+  });
   const noop = () => {};
   const dependencies = {
     isSelected: () => false, selectedTask: () => ({}), switchProvider: noop, isCodex: noop,
     threadId: noop, isCompacting: noop, switchCodexModel: noop, switchClaudeModel: noop,
-    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: async () => { saved.push(preferences.snapshot()); },
+    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: options => coordinator.save(options),
     getCodexReasoning: noop, setCodexReasoning: noop, getClaudeReasoning: noop, setClaudeReasoning: noop,
     getCodexMode: noop, setCodexMode: noop, getClaudeMode: noop, setClaudeMode: noop,
     getAutoApprove: noop, setAutoApprove: noop, getIncludeClaudeUsage: noop, setIncludeClaudeUsage: noop,
@@ -25,19 +40,37 @@ test("Desktop settings service saves the dictation language independently of Str
   const service = new DesktopSettingsService({ ...dependencies, preferences });
   const setting = { name: "voiceInputLanguage" };
   const firstUse = { ...setting, value: "en-US", initialize: true };
+  const pending = service.update(firstUse);
+  assert.equal((await firstWriteEntered.promise).voiceInputLanguage, "en-US");
+  const dictation = createVoiceDictationService({
+    getLanguage: () => preferences.voiceInputLanguage,
+    packageAvailable: () => true,
+  });
+  const otherClient = { source: "trusted-device", userId: "user", deviceId: "client-b" };
+  const mic = { id: "1f72ce88-da21-4393-bc4b-a9d56cbc7f20" };
+  assert.equal((await dictation.start(mic, otherClient)).admitted, false);
+  assert.equal(preferences.voiceInputLanguage, null);
+  const unrelated = coordinator.save();
+  firstWrite.reject(new Error("SQLITE_BUSY"));
+  await assert.rejects(pending, /SQLITE_BUSY/u);
+  await unrelated;
+  assert.equal(saved[0].voiceInputLanguage, null);
+  assert.equal((await dictation.start(mic, otherClient)).admitted, false);
+
   const results = await Promise.all([service.update(firstUse), service.update(firstUse)]);
   assert.deepEqual(results.map(result => result.setting.changed), [true, false]);
-  assert.equal(saved[0].voiceInputLanguage, "en-US");
-  assert.equal(saved.length, 1);
+  assert.equal(saved[1].voiceInputLanguage, "en-US");
+  assert.equal(saved.length, 2);
+  assert.equal((await dictation.start(mic, otherClient)).admitted, true);
 
   preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
-  preferences.restore(saved[0]);
+  preferences.restore(saved[1]);
   const restored = new DesktopSettingsService({ ...dependencies, preferences });
   assert.equal((await restored.update(firstUse)).setting.changed, false);
   const result = await restored.update({ ...setting, value: "ru-RU", streamId: "old-stream" });
   assert.equal(result.settings.voiceInputLanguage, "ru-RU");
   assert.equal((await restored.update(firstUse)).settings.voiceInputLanguage, "ru-RU");
-  assert.deepEqual(saved.map(snapshot => snapshot.voiceInputLanguage), ["en-US", "ru-RU"]);
+  assert.deepEqual(saved.map(snapshot => snapshot.voiceInputLanguage), [null, "en-US", "ru-RU"]);
 });
 
 test("Desktop settings service rejects a stale task-scoped mutation", async () => {

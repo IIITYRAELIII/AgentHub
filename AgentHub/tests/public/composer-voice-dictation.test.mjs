@@ -52,11 +52,25 @@ test("the microphone sits beside Send and updates the composing Stream after nav
     const send = page.locator("[data-composer-send]");
     const [micBox, sendBox] = await Promise.all([mic.boundingBox(), send.boundingBox()]);
     assert(micBox && sendBox && micBox.x + micBox.width <= sendBox.x + 1);
+    const ring = () => mic.evaluate(button => {
+      const style = getComputedStyle(button, "::before");
+      return { animation: style.animationName, duration: style.animationDuration, fill: style.backgroundImage };
+    });
+    assert.equal((await ring()).animation, "none");
     await composer.fill("Мой черновик");
     await mic.click();
     await page.waitForFunction(() => document.querySelector("[data-composer-voice]").getAttribute("aria-pressed") === "true");
+    const activeRing = await ring();
+    assert.equal(activeRing.duration, "0.8s");
+    await page.waitForFunction(fill => getComputedStyle(document.querySelector("[data-composer-voice]"), "::before").backgroundImage !== fill, activeRing.fill);
+    assert.deepEqual(await mic.boundingBox(), micBox);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal((await ring()).animation, "none");
+    assert.equal(await mic.getAttribute("aria-pressed"), "true");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await mic.click();
     await page.waitForFunction(() => window.audioReleased === true);
+    assert.equal((await ring()).animation, "none");
     await setSelectedTask(page, "stream-b");
     await composer.fill("Другой поток");
     release({ text: "русская диктовка" });

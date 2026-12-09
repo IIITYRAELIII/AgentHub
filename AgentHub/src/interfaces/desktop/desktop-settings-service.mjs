@@ -8,6 +8,7 @@ function requiredFunction(value, name) {
 
 export class DesktopSettingsService {
   #d;
+  #voiceLanguageUpdates = Promise.resolve();
 
   constructor(dependencies = {}) {
     for (const name of [
@@ -149,16 +150,7 @@ export class DesktopSettingsService {
       d.setQuickMessageActionMode(value);
       await d.saveState();
     } else if (name === "voiceInputLanguage") {
-      if (params.initialize === true) {
-        // Store the default before offering the picker. Cancelling leaves this setting in place.
-        if (d.preferences.voiceInputLanguage == null) {
-          ({ changed } = d.preferences.setVoiceInputLanguage(DEFAULT_VOICE_INPUT_LANGUAGE));
-          await d.saveState();
-        }
-      } else {
-        ({ changed } = d.preferences.setVoiceInputLanguage(value));
-        await d.saveState();
-      }
+      changed = await this.#updateVoiceLanguage(value, params.initialize === true);
     } else if (name === "project") {
       const index = d.findProjectIndex(value);
       if (index < 0) throw new Error("Проект не найден");
@@ -170,6 +162,20 @@ export class DesktopSettingsService {
       await d.rememberStreamAgentSettings?.();
     }
     return { ...await d.snapshot({ refresh: true }), setting: { name, value, changed } };
+  }
+
+  #updateVoiceLanguage(value, initialize) {
+    const { preferences, saveState } = this.#d;
+    const update = this.#voiceLanguageUpdates.then(async () => {
+      const current = preferences.voiceInputLanguage;
+      if (initialize && current != null) return false;
+      const language = initialize ? DEFAULT_VOICE_INPUT_LANGUAGE : value;
+      if (language === current) return false;
+      await saveState({ snapshotMutation: preferences.stageVoiceInputLanguage(language) });
+      return true;
+    });
+    this.#voiceLanguageUpdates = update.catch(() => {});
+    return update;
   }
 
   #assertNotCompacting(label) {
