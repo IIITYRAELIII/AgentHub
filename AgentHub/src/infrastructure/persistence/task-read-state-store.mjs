@@ -1,6 +1,6 @@
 import { readyAnswerTitle } from "../../application/turn-title.mjs";
 import { providerRunTerminalStatusSupported } from "../../domain/provider-run-terminal.mjs";
-import { configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, readyAnswerFields } from "./ready-answer-index.mjs";
 import { openRuntimeDatabase } from "./runtime-state-store.mjs";
 import { sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
@@ -185,24 +185,18 @@ export class TaskReadStateStore {
 
   committedAnswer({ provider, threadId, turnId, revision, citedOnly = false }) {
     if (!(citedOnly ? this.#citedAnswerRecord : this.#answerRecord) && !this.#hasTerminalStore()) return null;
-    const exactAnswer = `SELECT terminal_revision AS revision,
-      payload_json, last_message_json FROM provider_turn_terminals
-      WHERE provider=? AND thread_id=? AND turn_id=?`;
     let row;
     if (citedOnly) {
-      // Ordinary finals do not read their full payload. Older commits have no
-      // summary flag: SQLite checks the original arrays for that exact revision
-      // and returns the payload to JavaScript only for a citation candidate.
-      this.#citedAnswerRecord ??= this.#database.prepare(`${exactAnswer} AND terminal_revision=?
-        AND CASE json_type(last_message_json,'$.hasCitationReferences')
-          WHEN 'true' THEN 1
-          WHEN 'false' THEN 0
-          ELSE COALESCE(json_array_length(payload_json,'$.completion.responseAnnotationReferences'),0)>0
-            OR COALESCE(json_array_length(payload_json,'$.history.responseAnnotationReferences'),0)>0
-        END`);
+      // Start from the compact projection so a negative or unmigrated revision
+      // never opens the terminal row. Retained records are indexed after Ready.
+      this.#citedAnswerRecord ??= this.#database.prepare(`SELECT c.revision, t.payload_json, t.last_message_json
+        FROM ready_answer_citation c CROSS JOIN provider_turn_terminals t INDEXED BY terminal_current_revision
+        WHERE c.provider=? AND c.thread_id=? AND c.turn_id=? AND c.revision=? AND c.cited=1
+          AND t.provider=c.provider AND t.thread_id=c.thread_id AND t.turn_id=c.turn_id AND t.terminal_revision=c.revision`);
       row = this.#citedAnswerRecord.get(provider, threadId, turnId, revision);
     } else {
-      this.#answerRecord ??= this.#database.prepare(exactAnswer);
+      this.#answerRecord ??= this.#database.prepare(`SELECT terminal_revision AS revision,
+        payload_json, last_message_json FROM provider_turn_terminals WHERE provider=? AND thread_id=? AND turn_id=?`);
       row = this.#answerRecord.get(provider, threadId, turnId);
     }
     if (!row) return null;
@@ -214,9 +208,7 @@ export class TaskReadStateStore {
     const history = payload.history ?? {};
     const text = String(message.text).trim();
     const sameBody = body => typeof body === "string" && body.trim() === text;
-    const sameBodyReferences = (candidate, body) => Array.isArray(candidate) && sameBody(body) ? candidate : undefined;
-    const references = sameBodyReferences(completion.responseAnnotationReferences, completion.finalAnswer)
-      ?? sameBodyReferences(history.responseAnnotationReferences, history.responseText);
+    const references = committedAnswerReferences(message, payload);
     return { ...message, ...(fields.interstream ? { interstreamOnly: true } : {}), provider, threadId, turnId, terminalRevision: row.revision, updatedAt: new Date(fields.completed_ms).toISOString(),
       taskThreadId: completion.taskThreadId || threadId, projectRoot: history.projectRoot || completion.projectRoot,
       prompt: history.promptPreview || completion.prompt, clientUserMessageId: history.clientUserMessageId,
@@ -416,6 +408,7 @@ export class TaskReadStateStore {
     this.#readyStatement = null;
     this.#readyWithPending = null;
     this.#answerRecord = null;
+    this.#citedAnswerRecord = null;
     this.#terminalRevision = null;
     this.#terminalStatus = null;
   }

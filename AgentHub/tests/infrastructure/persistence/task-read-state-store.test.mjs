@@ -2,9 +2,72 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
+import { ProviderTurnTerminalStore } from "../../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../../src/infrastructure/persistence/task-read-state-store.mjs";
+
+test("exact citation reads skip large uncited terminals and survive recovery and reopen", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-cited-answer-"));
+  const reader = new TaskReadStateStore({ dataDir: directory });
+  const writer = new ProviderTurnTerminalStore({ dataDir: directory });
+  const body = "Result Цитата 1";
+  const refs = [{ index: 1, position: { start: 7, end: body.length },
+    target: { clientUserMessageId: "citation-source", explicitBatch: true, batchScoped: true } }];
+  const identities = {};
+  try {
+    await reader.initialize();
+    for (const turnId of ["new-cited", "new-ordinary", "old-cited", "old-ordinary"]) {
+      const identity = { provider: "codex", threadId: "thread", turnId };
+      const cited = turnId.endsWith("-cited");
+      const text = cited ? body : "Ordinary result";
+      const completedAt = "2026-11-22T10:00:00.000Z";
+      await writer.commit({ ...identity, status: "completed", finalAnswer: text,
+        lastMessage: { text, updatedAt: completedAt },
+        payload: {
+          completion: { finalAnswer: text, completedAt, responseAnnotationReferences: cited ? refs : [] },
+          history: { responseText: text, activities: [{ detail: "x".repeat(16 * 1024 * 1024) }] },
+        },
+      });
+      identities[turnId] = { ...identity, revision: 1, citedOnly: true };
+    }
+    const db = new DatabaseSync(path.join(directory, "runtime.sqlite"));
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS count FROM provider_turn_terminals WHERE payload_bytes>=16777216")
+        .get().count, 4);
+      db.exec("DELETE FROM ready_answer_citation WHERE turn_id IN ('old-cited','old-ordinary')");
+    } finally { db.close(); }
+    const negative = (turnId, stage) => {
+      const timings = Array.from({ length: 17 }, () => {
+        const start = performance.now();
+        const record = reader.committedAnswer(identities[turnId]);
+        const elapsed = performance.now() - start;
+        assert.equal(record, null);
+        return elapsed;
+      }).sort((a, b) => a - b);
+      t.diagnostic(`${stage} ${turnId}: median exact negative ${timings[8].toFixed(3)} ms`);
+    };
+    negative("new-ordinary", "fresh");
+    negative("old-ordinary", "before backfill");
+    assert.deepEqual(reader.committedAnswer(identities["new-cited"]).responseAnnotationReferences, refs);
+    assert.equal(reader.committedAnswer(identities["old-cited"]), null);
+    await writer.backfillReadyAnswerTitles();
+    negative("old-ordinary", "after backfill");
+    const check = () => {
+      assert.deepEqual(reader.committedAnswer(identities["old-cited"]).responseAnnotationReferences, refs);
+      assert.equal(reader.committedAnswer({ ...identities["old-cited"], revision: 2 }), null);
+      assert.equal(reader.committedAnswer({ ...identities["old-ordinary"], citedOnly: false }).text, "Ordinary result");
+    };
+    check();
+    await reader.close();
+    await reader.initialize();
+    check();
+  } finally {
+    await reader.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("read cursor is shared by account, not trusted device", async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-read-state-"));

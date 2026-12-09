@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 import { selectPrecedingProjectionCompletedAt } from "./terminal-projection-time.mjs";
-import { configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
+import { committedAnswerReferences, configureReadyAnswers, configureTerminalReadIndexes, indexReadyAnswer, readyAnswerFields, readyAnswerIsInterstream } from "./ready-answer-index.mjs";
 import { terminalCompletionTime } from "../../domain/turn-completion-time.mjs";
 import { mergeTerminalResponseAttachments, terminalMessageCommandEvidence } from "../../domain/provider-run-terminal.mjs";
 import { consistentInterstreamRecordIdentity } from "../../domain/interstream-message.mjs";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
 import { runtimeDatabaseMutations } from "./runtime-database-mutations.mjs";
-import { openRuntimeDatabase } from "./runtime-state-store.mjs";
+import { openRuntimeDatabase, runtimeDatabasePath } from "./runtime-state-store.mjs";
 
 const OUTBOX_STATES = new Set(["pending", "projecting", "delivered", "superseded"]);
 const TELEGRAM_STATES = new Set(["not-requested", "intent", "uncertain", "acked", "failed", "superseded", "superseded-uncertain"]);
@@ -434,6 +435,50 @@ export class ProviderTurnTerminalStore {
       if (changed === 8) await new Promise(resolve => setImmediate(resolve));
     } while (changed === 8);
     await this.#backfillPendingAnswers(signal);
+    await this.#backfillCitationPresence(signal);
+  }
+
+  async #backfillCitationPresence(signal) {
+    let after = ["", ""];
+    while (after) {
+      signal?.throwIfAborted();
+      const page = await new Promise((resolve, reject) => {
+        const worker = new Worker(new URL("./terminal-citation-backfill-worker.mjs", import.meta.url), {
+          workerData: { file: runtimeDatabasePath(this.#dataDir), after, timeout: Math.ceil(this.#mutationTimeoutMs) },
+          execArgv: [],
+        });
+        let result, failure;
+        const abort = () => { void worker.terminate(); };
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+        worker.once("message", value => { result = value; });
+        worker.once("error", error => { failure = error; });
+        worker.once("exit", code => {
+          signal?.removeEventListener("abort", abort);
+          if (signal?.aborted) reject(signal.reason);
+          else if (failure || code !== 0 || !result) reject(failure ?? new Error(`Terminal citation reader exited (${code})`));
+          else resolve(result);
+        });
+      });
+      if (page.records.length) await this.#enqueue(() => {
+        signal?.throwIfAborted();
+        const db = this.#database();
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          const insert = db.prepare(`
+            INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited)
+            SELECT provider,thread_id,turn_id,terminal_revision,$cited
+            FROM provider_turn_terminals INDEXED BY terminal_current_revision
+            WHERE provider=$provider AND thread_id=$threadId AND turn_id=$turnId AND terminal_revision=$revision
+            ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited
+            WHERE ready_answer_citation.revision<excluded.revision
+          `);
+          for (const record of page.records) insert.run(record);
+          db.exec("COMMIT");
+        } finally { db.close(); }
+      });
+      after = page.next;
+    }
   }
 
   async #repairStaleReadyAnswers(signal) {
@@ -702,8 +747,6 @@ export class ProviderTurnTerminalStore {
           ...lastMessage,
           ...revisionIdentity,
           identity: `${key.provider}\0${key.threadId}\0${key.turnId}\0${terminalRevision}`,
-          hasCitationReferences: [basePayload?.completion, basePayload?.history].some(part =>
-            Array.isArray(part?.responseAnnotationReferences) && part.responseAnnotationReferences.length > 0),
         } : null;
         const incomingCommand = terminalMessageCommandEvidence(basePayload, key);
         const previousCommand = terminalMessageCommandEvidence(current?.payload, key);
@@ -772,6 +815,12 @@ export class ProviderTurnTerminalStore {
           usageIdentity, revisionLastMessage ? JSON.stringify(revisionLastMessage) : null,
           payloadJson, Buffer.byteLength(payloadJson, "utf8"), hash, committedAt,
         );
+        if (key.provider === "codex") {
+          const cited = Number(Boolean(committedAnswerReferences(revisionLastMessage, payload)?.length));
+          database.prepare(`INSERT INTO ready_answer_citation(provider,thread_id,turn_id,revision,cited) VALUES (?,?,?,?,?)
+            ON CONFLICT(provider,thread_id,turn_id) DO UPDATE SET revision=excluded.revision,cited=excluded.cited`)
+            .run(key.provider, key.threadId, key.turnId, terminalRevision, cited);
+        }
         indexReadyAnswer(database, revisionIdentity, revisionLastMessage, payload, { newRevision: true, lookupOrigin: this.lookupInterstreamOrigin });
         database.prepare(`
           UPDATE provider_turn_terminal_outbox

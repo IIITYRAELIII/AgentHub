@@ -98,9 +98,10 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
     if (bodyOnly === "legacy") {
       const legacy = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
       try {
-        legacy.prepare(`UPDATE provider_turn_terminals SET last_message_json=json_remove(last_message_json,'$.hasCitationReferences')
+        legacy.prepare(`DELETE FROM ready_answer_citation
           WHERE provider=? AND thread_id=? AND turn_id=?`).run(identity.provider, identity.threadId, identity.turnId);
       } finally { legacy.close(); }
+      await terminalStore.backfillReadyAnswerTitles();
     }
     const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
@@ -199,7 +200,7 @@ async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSourc
 
 test("a completed body-only history projection shows its committed citation in the first chat frame",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "cited" }));
-test("a retained body-only projection still finds citations from before the terminal summary flag",
+test("a retained body-only projection shows indexed citations in its first chat frame after recovery",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy" }));
 test("an ordinary body-only projection skips the full committed answer payload",
   { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "uncited" }));
