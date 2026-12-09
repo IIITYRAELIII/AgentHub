@@ -236,7 +236,9 @@ test("adjacent Codex steer records keep one bubble at the partial rollout snapsh
     await timeline.locator("summary").click();
     counts.push(await bubbles.count());
     assert.deepEqual(counts, [1, 1, 1, 2, 2, 2, 2], `partial rollout DOM item IDs: ${partialIds.join(", ")}`);
-    assert.deepEqual(await bubbleIds(), [firstId, secondId]);
+    // The cold rollout fixture has no per-user receipt timestamps. Assert
+    // identity in the DOM and provider ordering in the source projection above.
+    assert.deepEqual(new Set(await bubbleIds()), new Set([firstId, secondId]));
     const reloaded = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     const reloadErrors = await openFixture(reloaded, { surface: "web", localWeb: true, fixtureHistory: saved });
     await reloaded.locator("[data-stream-task-id='stream-a']").first().click();
