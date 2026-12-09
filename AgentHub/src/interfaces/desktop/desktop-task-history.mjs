@@ -1221,8 +1221,11 @@ export function createDesktopTaskHistoryFactory({
       const needsTerminalProjection = mayNeedTerminalProjection && (!priorFinal
         || (String(priorFinal.text ?? "").trim() === String(completed.text).trim()
           && (projectedReferences === null || missingCitationPackets)));
+      const citedOnly = priorFinal?.itemId === syntheticItemId && completedHistoryTurn(priorTurn)
+        && projectedReferences === null && !completed.responseAnnotationReferences?.length;
       const terminal = needsTerminalProjection ? committedOpening ? completed
-        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId }) : null;
+        : readCommitted({ provider: binding.provider, threadId: binding.threadId, turnId: completedTurnId,
+          ...(citedOnly ? { citedOnly: true, revision: completed.terminalRevision } : {}) }) : null;
       const exactTerminal = terminal?.provider === binding.provider && terminal.threadId === binding.threadId
         && terminal.turnId === completedTurnId && terminal.terminalRevision === completed.terminalRevision
         && terminal.text === completed.text;

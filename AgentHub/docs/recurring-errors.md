@@ -211,8 +211,13 @@ final and a browser frame with working cards are separate observations.
   promoted client final, keep both its omitted references and its uniquely
   addressed source annotations together. The snapshot paint probe must follow
   the same final to its canonical article when the temporary article is gone.
+  A root row can arrive before the addressed steer; it does not replace that
+  exact packet. An explicit empty reference list remains authoritative on
+  the next omitted read even when no user rows arrived. A body-only synthetic
+  final without citation evidence uses the exact terminal's lightweight
+  citation filter rather than decoding an ordinary terminal payload.
   Test with the complete history still held, a second same-index batch,
-  an ordinary label and a thin reread after an explicit annotation clear.
+  an ordinary label and thin rereads after explicit source and reference clears.
 - **Terminal history and retained source rows.** The first ordinary history
   read can arrive after the terminal snapshot and before that revision is
   projected into SQLite. Carry the exact revision in that same request and

@@ -237,7 +237,7 @@ test("the first body-only terminal revision keeps the displayed live citations",
   } finally { await browser.close(); }
 });
 
-test("a thin terminal page keeps the exact live citation beside the plain label", { timeout: 30_000 }, async t => {
+for (const targetSlot of ["root", "steer"]) test(`a thin terminal page keeps the exact ${targetSlot} citation beside the plain label`, { timeout: 30_000 }, async t => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -245,10 +245,13 @@ test("a thin terminal page keeps the exact live citation beside the plain label"
     const command = "10000000-0000-4000-8000-000000000001";
     const source = { ...users[0], clientUserMessageId: command };
     const other = users[1];
-    const text = `${headline}\n\nЦитата 1\nAnswer.\n\nPlain label: Цитата 1`;
+    const target = targetSlot === "root" ? source : other;
+    const neighbor = target === source ? other : source;
+    const [{ annotation: comment, text: selection }] = target.responseAnnotations;
+    const text = `${headline}\n\nЦитата 1\nAnswer.\n\nPlain label:\n\nЦитата 1`;
     const start = text.indexOf("Цитата 1");
     const references = [{ index: 1, position: { start, end: start + "Цитата 1".length },
-      target: { clientUserMessageId: command, explicitBatch: true, batchScoped: true } }];
+      target: { clientUserMessageId: target.clientUserMessageId, explicitBatch: true, batchScoped: true } }];
     const itemId = "msg_exact_final";
     const initial = snapshot();
     initial.version = "live-exact-citation";
@@ -266,7 +269,7 @@ test("a thin terminal page keeps the exact live citation beside the plain label"
     const live = page.locator("[data-chat-live] button[data-response-citation-target]");
     const bodies = '[data-chat-log] [data-role="agent"] > .msg-body';
     const quote = page.locator(`${bodies} button[data-response-citation-target]`);
-    await live.getByText("Comment A1").waitFor();
+    await live.getByText(comment).waitFor();
     await page.evaluate(() => {
       window.__citationHandoffSpans = [];
       window.AgentHubCommandTrace.bindReporter(async ({ events }) => window.__citationHandoffSpans.push(...events));
@@ -295,20 +298,22 @@ test("a thin terminal page keeps the exact live citation beside the plain label"
       outcome: paint.outcome, textRendered: paint.metadata.textRendered,
       cards: paint.metadata.citationCount, fallback: paint.metadata.citationFallbackCount,
     } }));
-    assert.deepEqual(firstFrame, { version: "provisional-terminal", citations: ["Comment A1"] });
+    assert.deepEqual(firstFrame, { version: "provisional-terminal", citations: [comment] });
     assert.equal(await page.locator(bodies).evaluate(body => body.parentElement.dataset.itemId), `${turnId}:agent:final`);
     assert.ok(paint, "the exact promoted final must report its first paint");
     const { outcome, metadata } = paint;
     assert.deepEqual([outcome, metadata.citationItemId, metadata.terminalRevision,
       metadata.textRendered, metadata.citationCount, metadata.citationFallbackCount], ["succeeded", itemId, 1, true, 1, 0]);
 
-    const readHistory = async (version, source, references) => {
+    const readHistory = async (version, sourceRows, references) => {
       const final = { role: "agent", itemId, phase: "final_answer", text,
         ...(references ? { responseAnnotationReferences: references } : {}) };
       const sentinel = { role: "user", itemId: "read-sentinel", clientUserMessageId: "read-sentinel",
-        turnUserSlot: "steer", text: version };
-      await page.evaluate(value => { window.__agentHubFixture.history = value; },
-        pageOf(version, [source, other, sentinel, final], true));
+        turnUserSlot: "root", text: version };
+      const history = pageOf(version, [...sourceRows, final], true);
+      history.items.unshift({ id: "read-marker-turn", completed: true, status: "completed", messages: [sentinel] });
+      Object.assign(history, { end: 2, total: 2, messageTotal: history.messageTotal + 1 });
+      await page.evaluate(value => { window.__agentHubFixture.history = value; }, history);
       await page.evaluate(({ selector, version }) => {
         window.__historyFrame = new Promise(resolve => {
           const read = () => {
@@ -319,7 +324,7 @@ test("a thin terminal page keeps the exact live citation beside the plain label"
               cards: [...body.querySelectorAll("button[data-response-citation-target] .msg-response-citation-quote")]
                 .map(node => node.textContent),
               fallback: body.querySelectorAll(".msg-response-citation.is-fallback").length,
-              marker: body.textContent.includes("Plain label: Цитата 1"),
+              marker: [...body.querySelectorAll("p")].some(node => node.textContent === "Цитата 1"),
             });
           };
           requestAnimationFrame(read);
@@ -330,21 +335,31 @@ test("a thin terminal page keeps the exact live citation beside the plain label"
       await page.locator("[data-chat-log]").getByText(version, { exact: true }).waitFor({ state: "attached" });
       return page.evaluate(() => window.__historyFrame);
     };
-    const { responseAnnotations, ...thinSource } = source;
+    const { responseAnnotations, ...thinTarget } = target;
     const assertCard = async (frame) => {
-      assert.deepEqual(frame, { cards: ["Comment A1"], fallback: 0, marker: true });
+      assert.deepEqual(frame, { cards: [comment], fallback: 0, marker: true });
       await quote.click();
-      await page.locator('[data-item-id="first-user"] .msg-annotation-content.is-citation-target')
-        .getByText("Selection A1", { exact: true }).waitFor();
-      assert.equal(await page.locator('[data-item-id="second-user"] .is-citation-target').count(), 0);
+      await page.locator(`[data-item-id="${target.itemId}"] .msg-annotation-content.is-citation-target`)
+        .getByText(selection, { exact: true }).waitFor();
+      assert.equal(await page.locator(`[data-item-id="${neighbor.itemId}"] .is-citation-target`).count(), 0);
     };
-    await assertCard(await readHistory("First thin terminal page", thinSource));
-    await assertCard(await readHistory("Second thin terminal page", thinSource));
-    const clear = { ...thinSource, responseAnnotations: [] };
+    if (targetSlot === "root") {
+      const clearedReferences = { cards: [], fallback: 0, marker: true };
+      assert.deepEqual(await readHistory("References cleared without users", [], []), clearedReferences);
+      assert.deepEqual(await readHistory("References omitted without users", []), clearedReferences);
+      await assertCard(await readHistory("References restored without users", [], references));
+    } else {
+      await assertCard(await readHistory("Root arrived without addressed steer", [source], references));
+      await assertCard(await readHistory("Root still without addressed steer", [source]));
+    }
+    const sourceRows = targetSlot === "root" ? [thinTarget, neighbor] : [neighbor, thinTarget];
+    await assertCard(await readHistory("First thin terminal page", sourceRows));
+    await assertCard(await readHistory("Second thin terminal page", sourceRows));
+    const clearedRows = sourceRows.map(row => row === thinTarget ? { ...row, responseAnnotations: [] } : row);
     const noCard = { cards: [], fallback: 1, marker: true };
-    assert.deepEqual(await readHistory("Source explicitly cleared", clear, references), noCard);
-    assert.deepEqual(await readHistory("Thin page after the clear", thinSource, references), noCard);
-    await assertCard(await readHistory("Complete terminal page", source, references));
+    assert.deepEqual(await readHistory("Source explicitly cleared", clearedRows, references), noCard);
+    assert.deepEqual(await readHistory("Thin page after the clear", sourceRows, references), noCard);
+    await assertCard(await readHistory("Complete terminal page", [source, other], references));
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });

@@ -702,6 +702,8 @@ export class ProviderTurnTerminalStore {
           ...lastMessage,
           ...revisionIdentity,
           identity: `${key.provider}\0${key.threadId}\0${key.turnId}\0${terminalRevision}`,
+          hasCitationReferences: [basePayload?.completion, basePayload?.history].some(part =>
+            Array.isArray(part?.responseAnnotationReferences) && part.responseAnnotationReferences.length > 0),
         } : null;
         const incomingCommand = terminalMessageCommandEvidence(basePayload, key);
         const previousCommand = terminalMessageCommandEvidence(current?.payload, key);

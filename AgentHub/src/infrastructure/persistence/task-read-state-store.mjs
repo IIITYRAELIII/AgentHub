@@ -95,6 +95,7 @@ export class TaskReadStateStore {
   #readyStatement;
   #readyWithPending;
   #answerRecord;
+  #citedAnswerRecord;
   #terminalRevision;
   #terminalStatus;
   #dataDir;
@@ -182,12 +183,28 @@ export class TaskReadStateStore {
     return providerRunTerminalStatusSupported(this.#terminalStatus.get(provider, threadId, turnId)?.status);
   }
 
-  committedAnswer({ provider, threadId, turnId }) {
-    if (!this.#answerRecord && !this.#hasTerminalStore()) return null;
-    this.#answerRecord ??= this.#database.prepare(`SELECT terminal_revision AS revision,
+  committedAnswer({ provider, threadId, turnId, revision, citedOnly = false }) {
+    if (!(citedOnly ? this.#citedAnswerRecord : this.#answerRecord) && !this.#hasTerminalStore()) return null;
+    const exactAnswer = `SELECT terminal_revision AS revision,
       payload_json, last_message_json FROM provider_turn_terminals
-      WHERE provider=? AND thread_id=? AND turn_id=?`);
-    const row = this.#answerRecord.get(provider, threadId, turnId);
+      WHERE provider=? AND thread_id=? AND turn_id=?`;
+    let row;
+    if (citedOnly) {
+      // Ordinary finals do not read their full payload. Older commits have no
+      // summary flag: SQLite checks the original arrays for that exact revision
+      // and returns the payload to JavaScript only for a citation candidate.
+      this.#citedAnswerRecord ??= this.#database.prepare(`${exactAnswer} AND terminal_revision=?
+        AND CASE json_type(last_message_json,'$.hasCitationReferences')
+          WHEN 'true' THEN 1
+          WHEN 'false' THEN 0
+          ELSE COALESCE(json_array_length(payload_json,'$.completion.responseAnnotationReferences'),0)>0
+            OR COALESCE(json_array_length(payload_json,'$.history.responseAnnotationReferences'),0)>0
+        END`);
+      row = this.#citedAnswerRecord.get(provider, threadId, turnId, revision);
+    } else {
+      this.#answerRecord ??= this.#database.prepare(exactAnswer);
+      row = this.#answerRecord.get(provider, threadId, turnId);
+    }
     if (!row) return null;
     const payload = JSON.parse(row.payload_json);
     const message = JSON.parse(row.last_message_json);

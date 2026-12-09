@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
@@ -47,17 +48,20 @@ test("the first history response restores the missing packet for a projected cit
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true));
 test("the first history response completes an existing thin citation source",
   { timeout: 30_000 }, () => verifyFirstCommittedCitation(true, true));
-test("a completed body-only history projection shows its committed citation in the first chat frame",
-  { timeout: 30_000 }, () => verifyFirstCommittedCitation(false, false, true));
 
-async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, bodyOnly = false) {
+async function verifyFirstCommittedCitation(projectedFinal, thinSource = false) {
+  return verifyCommittedCitationInHttp({ projectedFinal, thinSource });
+}
+
+async function verifyCommittedCitationInHttp({ projectedFinal = false, thinSource = false, bodyOnly = null }) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-committed-citations-"));
   const state = snapshot();
   const task = state.tasks[1];
   const identity = { provider: task.provider, threadId: task.threadId, turnId: "committed-citation" };
   const clientUserMessageId = "committed-source";
   const label = "Цитата 1";
-  const text = `Result ${label}${bodyOnly ? `\n\nPlain label: ${label}` : ""}`;
+  const cited = bodyOnly !== "uncited";
+  const text = cited ? `Result ${label}${bodyOnly ? `\n\nPlain label: ${label}` : ""}` : "Ordinary uncited result";
   const reference = { index: 1, position: { start: 7, end: 7 + label.length },
     target: { explicitBatch: true, batchScoped: true, clientUserMessageId } };
   const user = { role: "user", itemId: "source-item", clientUserMessageId, text: "Question" };
@@ -80,17 +84,24 @@ async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, 
   let releaseFollowup;
   const followup = new Promise(resolve => { releaseFollowup = resolve; });
   let reads = 0;
-  let committedReads = 0;
+  const committedReads = [];
   let firstHistory;
   try {
     await reader.initialize();
     await terminalStore.commit({ ...identity, status: "completed", finalAnswer: text,
       lastMessage: { text, updatedAt: completedAt },
       payload: {
-        completion: { finalAnswer: text, completedAt, responseAnnotationReferences: projectedFinal ? [] : [reference] },
+        completion: { finalAnswer: text, completedAt, responseAnnotationReferences: projectedFinal || !cited ? [] : [reference] },
         history: { responseText: text, responseItemId: itemId, clientUserMessageId,
           userMessages: [thinSource ? { ...user, responseAnnotations: annotations } : user] },
       } });
+    if (bodyOnly === "legacy") {
+      const legacy = new DatabaseSync(path.join(dataDir, "runtime.sqlite"));
+      try {
+        legacy.prepare(`UPDATE provider_turn_terminals SET last_message_json=json_remove(last_message_json,'$.hasCitationReferences')
+          WHERE provider=? AND thread_id=? AND turn_id=?`).run(identity.provider, identity.threadId, identity.turnId);
+      } finally { legacy.close(); }
+    }
     const row = { ...identity, text, updatedAt: completedAt, terminalRevision: 1 };
     const readHistory = createDesktopTaskHistoryFactory({
       selection: { activeProvider: () => "codex", threadId: () => state.tasks[0].threadId, chatId: () => 1 },
@@ -99,7 +110,11 @@ async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, 
       historyReader: {
         read: async binding => ({ history: binding.threadId === identity.threadId
           ? structuredClone(previousHistory) : [turn("startup")] }),
-        committedAnswer: (key) => { committedReads += 1; return reader.committedAnswer(key); },
+        committedAnswer: (key) => {
+          const record = reader.committedAnswer(key);
+          committedReads.push({ key, matched: Boolean(record) });
+          return record;
+        },
       },
       receipts: {
         forMessage: ({ provider, threadId, clientUserMessageId: id }) => (
@@ -140,34 +155,39 @@ async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, 
     page.setDefaultTimeout(5_000);
     await page.route("https://telegram.org/**", route => route.fulfill({ body: "" }));
     await page.goto(url, { waitUntil: "load" });
-    await page.evaluate(() => {
+    await page.evaluate(expectedText => {
       window.firstCitedFrame = new Promise(resolve => {
         const read = () => {
           const body = document.querySelector('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"] > .msg-body');
-          if (!body?.getClientRects().length || !body.textContent.includes("Result")) return requestAnimationFrame(read);
+          if (!body?.getClientRects().length || !body.textContent.includes(expectedText)) return requestAnimationFrame(read);
           resolve({ cards: body.querySelectorAll("button[data-response-citation-target]").length,
             plain: body.textContent.includes("Plain label: Цитата 1") });
         };
         requestAnimationFrame(read);
       });
-    });
+    }, cited ? "Result" : text);
     await page.locator('[data-stream-task-id="stream-b"]:visible').first().click();
     const final = page.locator('[data-chat-pane] [data-role="agent"][data-turn-id="committed-citation"]').first();
     await final.waitFor();
-    assert.deepEqual(await page.evaluate(() => window.firstCitedFrame), { cards: 1, plain: bodyOnly });
+    assert.deepEqual(await page.evaluate(() => window.firstCitedFrame), { cards: Number(cited), plain: cited && Boolean(bodyOnly) });
     const [item] = firstHistory.items;
     const displayed = item.messages.find(message => message.role === "agent");
     assert.equal(displayed.itemId, itemId);
-    assert.deepEqual(displayed.responseAnnotationReferences, [reference]);
+    assert.deepEqual(displayed.responseAnnotationReferences, cited ? [reference] : undefined);
     const users = item.messages.filter(message => message.role === "user");
     assert.equal(users.length, 1);
     assert.deepEqual(users[0].responseAnnotations, annotations);
     const button = final.locator("button[data-response-citation-target]");
-    assert.equal(await button.count(), 1);
-    assert.equal(await button.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
-    await button.click();
-    await page.locator(".msg-annotation-content.is-citation-target").waitFor({ timeout: 4000 });
-    assert.equal(committedReads, 1);
+    assert.equal(await button.count(), Number(cited));
+    if (cited) {
+      assert.equal(await button.getAttribute("data-response-citation-target"), "client\u001f" + clientUserMessageId);
+      await button.click();
+      await page.locator(".msg-annotation-content.is-citation-target").waitFor({ timeout: 4000 });
+    }
+    assert.deepEqual(committedReads, [{
+      key: { ...identity, ...(bodyOnly ? { revision: 1, citedOnly: true } : {}) },
+      matched: cited,
+    }]);
   } finally {
     releaseFollowup();
     await browser?.close();
@@ -176,6 +196,13 @@ async function verifyFirstCommittedCitation(projectedFinal, thinSource = false, 
     await rm(dataDir, { recursive: true, force: true });
   }
 }
+
+test("a completed body-only history projection shows its committed citation in the first chat frame",
+  { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "cited" }));
+test("a retained body-only projection still finds citations from before the terminal summary flag",
+  { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "legacy" }));
+test("an ordinary body-only projection skips the full committed answer payload",
+  { timeout: 30_000 }, () => verifyCommittedCitationInHttp({ bodyOnly: "uncited" }));
 
 test("exact quote HTTP timings survive a full browser resource buffer and join the Hub receipt", { timeout: 30_000 }, async () => {
   const state = snapshot();
