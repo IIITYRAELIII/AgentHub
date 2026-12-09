@@ -46,8 +46,15 @@ export async function waitForEmbeddedChromiumExit(context) {
   throw new Error("Chromium is still releasing its profile");
 }
 
+export async function brandChromiumApp(context, { panel = false } = {}) {
+  await execute(process.env.AGENT_HUB_LAUNCHER, [
+    panel ? "--brand-chromium-panel" : "--brand-chromium-app", String(browserProcesses.get(context)),
+  ],
+    { windowsHide: true, timeout: 5000 });
+}
+
 export async function launchEmbeddedChromium(directory, signal, browserDirectory = path.join(directory, "browsers"),
-  { mode = "headless", args = [], componentConfig } = {}) {
+  { mode = "headless", args = [], componentConfig, app = false } = {}) {
   if (mode === "headed" && process.platform === "win32") await checkBrowserDesktop(signal);
   const { chromium } = requirePlaywright("playwright");
   const playwright = requirePlaywright.resolve("playwright");
@@ -78,13 +85,21 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
     throw new Error("The Chromium executable is outside the Hub browser directory");
   }
   signal.throwIfAborted();
+  const launchArgs = [...args];
+  const ignoreDefaultArgs = [];
+  if (componentConfig) {
+    launchArgs.push(`--chrome-for-testing-config=${componentConfig}`);
+    ignoreDefaultArgs.push("--disable-component-update", "--disable-background-networking", "--disable-updater-scheduler");
+  }
+  if (app) {
+    launchArgs.push("--app=data:text/html,");
+    ignoreDefaultArgs.push("about:blank");
+  }
   const context = await chromium.launchPersistentContext(profileDirectory, {
     headless: mode === "headless", executablePath: installed, chromiumSandbox: true, env,
     viewport: mode === "headless" ? { width: 1280, height: 800 } : null,
-    args: componentConfig ? [...args, `--chrome-for-testing-config=${componentConfig}`] : args,
-    ...(componentConfig ? { ignoreDefaultArgs: [
-      "--disable-component-update", "--disable-background-networking", "--disable-updater-scheduler",
-    ] } : {}),
+    args: launchArgs,
+    ...(ignoreDefaultArgs.length && { ignoreDefaultArgs }),
     timeout: componentConfig ? 110_000 : 20_000,
   });
   try {

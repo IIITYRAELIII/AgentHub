@@ -510,7 +510,7 @@ export class HubMcpService {
     taskOperationReconciliation = null, claimCustodyRuntime = null, withLaunchMessageCommand = null,
     measureOperation = async (_stage, operation) => operation(),
     reconcilePendingOnStartup = true,
-    recordCommandTrace = () => {}, browserSessions = null,
+    recordCommandTrace = () => {}, browserSessions = null, chromiumApp = null,
   } = {}) {
     for (const name of [
       "resolveThread", "workspace", "hierarchy", "developerRulesForStream",
@@ -540,6 +540,7 @@ export class HubMcpService {
     this.recordCommandTrace = recordCommandTrace;
     this.taskGitWorkspaces = taskGitWorkspaces;
     this.browserSessions = browserSessions;
+    this.chromiumApp = chromiumApp;
     this.claimCustodyRuntime = claimCustodyRuntime;
     this.withLaunchMessageCommand = withLaunchMessageCommand;
     this.taskLifecycle = taskLifecycle ?? new TaskLifecycleService({
@@ -687,11 +688,16 @@ export class HubMcpService {
   }
 
   stopBrowserSessions() {
-    return this.browserSessions?.stop();
+    return Promise.all([this.browserSessions?.stop(), this.chromiumApp?.stop()]);
   }
 
   resumeBrowserSessions() {
-    return this.browserSessions?.resume();
+    this.browserSessions?.resume();
+    this.chromiumApp?.resume();
+  }
+
+  openChromiumApp(options) {
+    return this.chromiumApp?.openApp(options);
   }
 
   tools() {
@@ -702,10 +708,14 @@ export class HubMcpService {
           action: { type: "string", enum: ["connect", "status", "tools", "disconnect"] },
           mode: { type: "string", enum: ["headless", "headed"],
             description: "Optional for connect. A mode change requires no open working tabs or admitted commands." },
+          ...(this.chromiumApp && { surface: { type: "string", enum: ["browser", "hub"],
+            description: "Use hub to join the Agent Hub app window already opened on Windows, without a mode." } }),
         }, ["action"]),
         tool("hub_browser_call", "Call an official Playwright MCP browser tool on the shared Hub browser. Use hub_browser_session with action tools for schemas. List browser tabs before selecting or closing by index. A Stream can close only tabs it opened.", {
           name: { type: "string", description: "Official Playwright tool name, for example browser_tabs." },
           arguments: { type: "object", description: "Arguments accepted by that Playwright tool." },
+          ...(this.chromiumApp && { surface: { type: "string", enum: ["browser", "hub"],
+            description: "Use hub to control the user-opened Agent Hub app window. Omit for the ordinary browser." } }),
         }, ["name"]),
       ] : []),
       tool("hub_workspace_get", "Return any existing Workspace and all of its Streams and Threads.", {
@@ -1562,11 +1572,15 @@ export class HubMcpService {
       case "hub_context_get":
         return context;
       case "hub_browser_session":
-      case "hub_browser_call":
-        if (!this.browserSessions) throw new Error("Agent Hub browser is unavailable");
+      case "hub_browser_call": {
+        const { surface = "browser", ...parameters } = args;
+        if (surface !== "browser" && surface !== "hub") throw new Error("Unknown Agent Hub browser surface");
+        const browser = surface === "hub" ? this.chromiumApp : this.browserSessions;
+        if (!browser) throw new Error("Agent Hub browser surface is unavailable");
         return name === "hub_browser_session"
-          ? this.browserSessions.manage(context, args)
-          : this.browserSessions.call(context, args);
+          ? browser.manage(context, parameters)
+          : browser.call(context, parameters);
+      }
       case "hub_workspace_get":
         return this.#workspace(context, args.workspace_id);
       case "hub_parallel_streams_list":

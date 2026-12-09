@@ -9,6 +9,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { CodexEmbeddedBrowser } from "../../../src/providers/codex/codex-embedded-browser.mjs";
 import { launchEmbeddedChromium } from "../../../src/infrastructure/process/embedded-chromium.mjs";
+import { chromiumAppSession } from "../../../src/infrastructure/process/open-chromium-app.mjs";
+import { openChromiumPanel } from "../../../src/infrastructure/process/open-chromium-panel.mjs";
+import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 
 const alpha = { provider: "codex", workspaceId: "workspace", streamId: "alpha" };
 const beta = { ...alpha, streamId: "beta" };
@@ -29,6 +32,125 @@ function call(owner, caller, name, args) {
 }
 
 function resultText(result) { return result.content.map(part => part.text ?? "").join("\n"); }
+
+test("two managed Streams operate on the same user-opened app page without owning its lifetime", {
+  skip: !useBrowser || (process.platform === "win32" && !process.env.AGENT_HUB_LAUNCHER),
+}, async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-app-"));
+  let secret = "a".repeat(43);
+  let sessions = 0;
+  const server = createServer((request, response) => {
+    const authenticated = request.headers.cookie?.includes(`qaSession=${secret[0]}`);
+    if (request.url === "/health") {
+      return response.writeHead(200, {
+        "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]),
+      }).end();
+    }
+    if (request.url === "/api/local-session") {
+      if (request.method === "HEAD") return response.writeHead(authenticated ? 204 : 401).end();
+      if (request.headers.authorization !== `local ${secret}`) return response.writeHead(403).end();
+      sessions += 1;
+      return response.writeHead(200, { "Set-Cookie": `qaSession=${secret[0]}; HttpOnly; Path=/` }).end();
+    }
+    response.writeHead(200, { "Content-Type": "text/html" }).end(authenticated
+      ? '<button onclick="this.textContent=\'Changed by the first Stream\'">Change</button>' : "<p>Pairing required</p>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  const external = createServer((_request, response) => response.end("External page")).listen(0, "127.0.0.1");
+  await once(external, "listening");
+  let page;
+  const app = new CodexEmbeddedBrowser({
+    dataDir, idleGraceMs: 20,
+    launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal, useBrowser, options),
+    app: chromiumAppSession({ host: "127.0.0.1", port, readSecret: async () => secret, brand: async context => {
+      [page] = context.pages();
+    } }),
+  });
+  t.after(async () => {
+    await app.stop();
+    await new Promise(resolve => server.close(resolve));
+    await new Promise(resolve => external.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const openCode = { ...beta, provider: "opencode" };
+  assert.equal((await app.manage(openCode, { action: "connect" })).state, "idle");
+  assert.equal((await app.openApp()).state, "ready");
+  await page.goto(`http://127.0.0.1:${port}/dashboard`);
+  const snapshot = resultText(await call(app, alpha, "browser_snapshot"));
+  const ref = /button "Change" \[ref=([^\]]+)\]/u.exec(snapshot)?.[1];
+  assert.ok(ref, snapshot);
+  const clicked = await call(app, alpha, "browser_click", { target: ref, element: "Change" });
+  assert.ok(!clicked.isError, resultText(clicked));
+  assert.match(resultText(await call(app, openCode, "browser_snapshot")), /Changed by the first Stream/u);
+  assert.equal((await app.manage(alpha, { action: "disconnect" })).state, "ready");
+  assert.equal((await call(app, openCode, "browser_tabs", { action: "close", index: 0 })).isError, true);
+  await delay(80);
+  assert.equal((await app.manage(openCode, { action: "status" })).state, "ready");
+  assert.equal((await app.openApp()).state, "ready");
+  assert.equal(sessions, 1, "a valid session preserves the user's page without logging in again");
+  assert.equal(await page.getByRole("button").textContent(), "Changed by the first Stream");
+  secret = "b".repeat(43);
+  await page.reload();
+  assert.equal(await page.getByText("Pairing required").count(), 1);
+  const reopened = await Promise.all([app.openApp(), app.openApp()]);
+  assert.ok(reopened.every(result => result.state === "ready"));
+  assert.equal(sessions, 2, "concurrent shortcut launches restore one invalid session");
+  assert.equal(new URL(page.url()).pathname, "/dashboard");
+  assert.equal(await page.getByRole("button").textContent(), "Change");
+  const foreign = `http://127.0.0.1:${external.address().port}/outside`;
+  const navigated = await call(app, openCode, "browser_navigate", { url: foreign });
+  assert.ok(!navigated.isError, resultText(navigated));
+  assert.equal(page.url(), foreign);
+  assert.equal((await app.openApp()).state, "ready");
+  assert.equal(page.url(), `http://127.0.0.1:${port}/`);
+  assert.equal(sessions, 2, "returning to the local Hub does not replace the still-valid session");
+  await page.close();
+  assert.equal((await app.manage(openCode, { action: "status" })).state, "idle");
+});
+
+test("the independent management panel opens in Chromium app mode without a Ready Hub", {
+  skip: !useBrowser || (process.platform === "win32" && !process.env.AGENT_HUB_LAUNCHER),
+}, async t => {
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-chromium-panel-"));
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    response.setHeader("Content-Type", "text/html");
+    response.end("<title>Agent Hub Panel</title><h1>Local management panel</h1>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(runtimeRoot, { recursive: true, force: true });
+  });
+  let branded = false;
+  let page;
+  let opened = false;
+  await openChromiumPanel(runtimeRoot, {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    launch: (directory, signal, _browserDirectory, options) => {
+      assert.equal(options.app, true);
+      assert.equal(options.mode, "headed");
+      return launchEmbeddedChromium(directory, signal, useBrowser, options);
+    },
+    async brand(context, { panel }) {
+      assert.equal(panel, true);
+      [page] = context.pages();
+      assert.equal(await page.title(), "Agent Hub Panel");
+      assert.equal(await page.getByRole("heading").textContent(), "Local management panel");
+      branded = true;
+    },
+    onReady() {
+      assert.ok(branded, "window readiness follows the loaded and branded panel");
+      opened = true;
+      void page.close();
+    },
+  });
+  assert.ok(opened);
+  assert.ok(requests.includes("/"));
+  assert.ok(!requests.includes("/api/local-session"));
+});
 
 async function browserFixture(t) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-browser-ownership-"));

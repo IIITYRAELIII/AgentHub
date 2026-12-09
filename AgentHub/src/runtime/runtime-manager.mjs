@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
   access,
   chmod,
+  copyFile,
   cp,
   lstat,
   mkdir,
@@ -14,8 +16,9 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 import { artifactVersionIdentity } from "../domain/agent-hub-version.mjs";
 import { localWindowPanelLevel } from "../domain/local-window-panel-package.mjs";
@@ -25,6 +28,7 @@ import { readReleaseToolPackage } from "../infrastructure/process/release-tool-p
 import { protectRuntimeConfig, protectRuntimeDirectory } from "../infrastructure/filesystem/runtime-security.mjs";
 import { processIsAlive } from "../infrastructure/process/process-liveness.mjs";
 import { withInterprocessLocks } from "../infrastructure/process/interprocess-lock.mjs";
+import { CHROMIUM_DESKTOP_SHORTCUT_PROOF, notifyChromiumAppFirstOpen } from "../infrastructure/process/open-chromium-app.mjs";
 import { writeTextAtomic } from "../infrastructure/persistence/state-store.mjs";
 import { assertLegacyTerminalOutboxPayloads } from "../infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { migrateUsageSyncServerSetting } from "../infrastructure/filesystem/usage-sync-settings-migration.mjs";
@@ -39,6 +43,9 @@ export { prepareRequiredRuntimeDependencies };
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const declaresFile = (manifest, filename) => manifest?.files.some(file => file.path === filename) === true;
 const openCodeReleaseModule = "src/providers/opencode/opencode-release.mjs";
+const chromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
+const chromiumAppShortcutName = "Agent Hub Window.lnk";
+const execute = promisify(execFile);
 
 async function exists(target) {
   return access(target).then(() => true, () => false);
@@ -56,6 +63,88 @@ async function atomicJson(target, value) {
 
 async function hashFile(target) {
   return createHash("sha256").update(await readFile(target)).digest("hex");
+}
+
+async function matchesObsoleteFile(target, digest, maxBytes = Infinity) {
+  try {
+    const file = await lstat(target);
+    return file.isFile() && file.size <= maxBytes && await hashFile(target) === digest;
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function recordedObsoleteShortcut(target, proof, { optional = false } = {}) {
+  try {
+    const marker = await lstat(proof);
+    if (!marker.isFile() || marker.size > 128) return [];
+    const proofBytes = await readFile(proof);
+    const recorded = proofBytes.toString("utf8");
+    const match = /^([a-f0-9]{64})(?:\n(?:publishing:([a-f0-9]{32})|open-on-ready)\n)?$/u.exec(recorded);
+    if (!match) return [];
+    const [, obsoleteHash, publicationId] = match;
+    const shortcuts = [];
+    const targets = [target];
+    if (publicationId) targets.push(path.join(path.dirname(target), `.agent-hub-window-${publicationId}.lnk`));
+    for (const candidate of targets) {
+      const maxBytes = 64 * 1024;
+      if (await matchesObsoleteFile(candidate, obsoleteHash, maxBytes)) {
+        shortcuts.push({ target: candidate, obsoleteHash, maxBytes, optional });
+      }
+    }
+    if (!shortcuts.length) return [];
+    return [...shortcuts, { target: proof, obsoleteHash: createHash("sha256").update(proofBytes).digest("hex"),
+      maxBytes: 128, optional, after: shortcuts }];
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function windowsDesktopDirectory(layout) {
+  if (process.env.AGENT_HUB_ISOLATED_ACCEPTANCE === "1"
+      || await exists(path.join(layout.root, ".agent-hub-release-acceptance.json"))) {
+    return path.join(layout.dataDir, "acceptance-desktop");
+  }
+  const windows = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+  const powershell = path.join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const { stdout } = await execute(powershell, ["-NoProfile", "-NonInteractive", "-Command",
+    "[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([Environment]::GetFolderPath('DesktopDirectory')))"],
+  { windowsHide: true, timeout: 5000 });
+  return Buffer.from(stdout.trim(), "base64").toString("utf16le");
+}
+
+async function obsoleteChromiumAppShortcuts(layout, targetManifest) {
+  if (process.platform !== "win32" || declaresFile(targetManifest, chromiumAppEntry)) return [];
+  const files = await recordedObsoleteShortcut(path.join(layout.root, chromiumAppShortcutName),
+    path.join(layout.root, ".agent-hub-window-shortcut.sha256"));
+  const desktopProof = path.join(layout.root, CHROMIUM_DESKTOP_SHORTCUT_PROOF);
+  try {
+    if (await exists(desktopProof)) {
+      const desktop = await windowsDesktopDirectory(layout);
+      if (path.isAbsolute(desktop)) {
+        files.push(...await recordedObsoleteShortcut(path.join(desktop, chromiumAppShortcutName), desktopProof, { optional: true }));
+      }
+    }
+  } catch (error) {
+    console.warn(`Cannot inspect the Agent Hub Desktop shortcut during recovery: ${error.code ?? error.message}`);
+  }
+  return files;
+}
+
+async function installChromiumAppShortcuts(layout, manifest) {
+  if (process.platform !== "win32" || !declaresFile(manifest, chromiumAppEntry)) return;
+  try {
+    await execute(layout.launcherFile, ["--install-chromium-app-shortcuts"], { windowsHide: true, timeout: 15_000 });
+  } catch (error) {
+    // The next ordinary startup can retry if the shell was unavailable here.
+    console.warn(`Agent Hub Window shortcut setup returned ${error.code ?? "an error"}`);
+    return;
+  }
+  // A ready runtime can open it right away. If it has not started yet, it
+  // claims the same pending first open when it reaches Ready.
+  await notifyChromiumAppFirstOpen(layout.root, manifest.releaseId).catch(() => {});
 }
 
 async function sameFileContents(left, right) {
@@ -103,18 +192,32 @@ export function stableRuntimeFiles(layout, releaseRoot) {
 
 async function installStableRuntimeFiles(layout, releaseRoot, {
   beforeCommit,
-  obsoleteControl = null,
+  obsolete = [],
   commitFile = (source, target) => cp(source, target, { force: true }),
 } = {}) {
   const staging = path.join(layout.root, `.stable-runtime-${randomUUID()}`);
-  const files = stableRuntimeFiles(layout, releaseRoot);
-  if (obsoleteControl) files.push(obsoleteControl);
+  const files = [...obsolete, ...stableRuntimeFiles(layout, releaseRoot)];
   await mkdir(staging, { recursive: true });
   let settled = false;
+  const restoreObsolete = async (file, { retain = false } = {}) => {
+    try {
+      await copyFile(file.displaced, file.target, constants.COPYFILE_EXCL);
+      if (!retain && await matchesObsoleteFile(file.displaced, file.obsoleteHash, file.maxBytes)) {
+        await rm(file.displaced, { force: true });
+        file.displaced = null;
+      }
+    } catch (error) {
+      console.warn(`Retained previous ${path.basename(file.target)} at ${file.displaced}: ${error.code ?? error.message}`);
+    }
+  };
   const rollback = async () => {
     await Promise.all(files.map(async (file) => {
       if (!file.changed) return;
       if (file.displaced) {
+        if (file.obsoleteHash) {
+          await restoreObsolete(file);
+          return;
+        }
         await rm(file.target, { force: true }).catch(() => {});
         const restored = await rename(file.displaced, file.target).then(() => true, () => false);
         if (restored) file.displaced = null;
@@ -128,9 +231,17 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     if (settled) return;
     settled = true;
     if (removeDisplaced) {
-      await Promise.all(files.map((file) => (
-        file.displaced ? rm(file.displaced, { force: true }).catch(() => {}) : undefined
-      )));
+      for (const file of files) {
+        if (!file.displaced || file.replacementRetained) continue;
+        if (file.obsoleteHash) {
+          const exact = await matchesObsoleteFile(file.displaced, file.obsoleteHash, file.maxBytes).catch(() => false);
+          if (!exact || (file.after && !file.after.every(shortcut => shortcut.retired))) {
+            await restoreObsolete(file, { retain: !exact });
+            continue;
+          }
+        }
+        file.retired = await rm(file.displaced, { force: true }).then(() => true, () => false);
+      }
     }
     await rm(staging, { recursive: true, force: true });
   };
@@ -150,15 +261,25 @@ async function installStableRuntimeFiles(layout, releaseRoot, {
     try {
       for (const file of files) {
         if (file.obsoleteHash) {
-          const current = await lstat(file.target).catch(error => {
-            if (error.code === "ENOENT") return null;
-            throw error;
-          });
-          if (current?.isFile() && await hashFile(file.target) === file.obsoleteHash) {
-            const displaced = path.join(layout.root, ".stable-runtime-replaced-" + randomUUID() + ".exe");
-            await rename(file.target, displaced);
-            file.displaced = displaced;
-            file.changed = true;
+          if (file.after && !file.after.every(shortcut => shortcut.changed)) continue;
+          try {
+            if (await matchesObsoleteFile(file.target, file.obsoleteHash, file.maxBytes)) {
+              const displaced = path.join(path.dirname(file.target),
+                `.agent-hub-recovery-${randomUUID()}${path.extname(file.target)}`);
+              await rename(file.target, displaced);
+              file.displaced = displaced;
+              // The public name could have changed between the read and move.
+              file.changed = await matchesObsoleteFile(displaced, file.obsoleteHash, file.maxBytes).catch(() => false);
+              if (!file.changed) {
+                file.replacementRetained = true;
+                await restoreObsolete(file, { retain: true });
+              }
+            }
+          } catch (error) {
+            if (error.code !== "ENOENT") {
+              if (!file.optional) throw error;
+              console.warn(`Cannot retire the Agent Hub Desktop shortcut during recovery: ${error.code ?? error.message}`);
+            }
           }
           continue;
         }
@@ -290,6 +411,7 @@ async function commitPreparedRuntime({
     ? priorPanel.files.find(file => file.path === "AgentHub.RuntimeHost.exe")?.sha256
     : null;
   const obsoleteControl = oldControlHash ? { target: path.join(layout.root, "AgentHub.Control.exe"), obsoleteHash: oldControlHash } : null;
+  const obsoleteShortcuts = await obsoleteChromiumAppShortcuts(layout, targetManifest);
   const priorPointerText = await readFile(layout.currentFile, "utf8").catch((error) => {
     if (error?.code === "ENOENT") return null;
     throw error;
@@ -304,9 +426,10 @@ async function commitPreparedRuntime({
     }
   };
   if (configurationIncludesMigration) await protectConfigFiles();
-  if (!pinLocalWindow && !obsoleteControl && currentPointer.current === releaseId
+  if (!pinLocalWindow && !obsoleteControl && !obsoleteShortcuts.length && currentPointer.current === releaseId
       && await guardTerminalPayloadRollbackPair(runtimeRoot, currentPointer, supportsReferences) === currentPointer
       && await verifyInstalledRuntime({ runtimeRoot, releaseId, releaseRoot })) {
+    await installChromiumAppShortcuts(layout, targetManifest);
     return { layout, releaseId, releaseRoot, reused: true, stableUpdateDeferred: false, blockedStableTarget: null };
   }
   await pruneReplacedStableFiles(layout);
@@ -330,7 +453,7 @@ async function commitPreparedRuntime({
         if (watchPriorPanel) panelBinding = await panelHandoff.inspect(installedPanelRelease);
       },
       commitFile: commitStableFile,
-      obsoleteControl,
+      obsolete: [...(obsoleteControl ? [obsoleteControl] : []), ...obsoleteShortcuts],
     });
     if (pinLocalWindow) pointer.localWindowRelease = releaseId;
     else if (priorLevel && !pointer.localWindowRelease) pointer.localWindowRelease = installedPanelRelease;
@@ -373,6 +496,7 @@ async function commitPreparedRuntime({
     // exclusion from two pointer IDs. The after-ready owner retires only exact
     // known bindings through its original durable maintenance operation.
     if (!configurationIncludesMigration) await protectConfigFiles();
+    await installChromiumAppShortcuts(layout, targetManifest);
     return {
       layout,
       releaseId,

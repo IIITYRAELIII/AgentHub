@@ -18,6 +18,33 @@ An authenticated local session grants an expiring embed URL scoped to its exact
 parent origin. The local browser entry opens Hub only when the running local
 instance proves readiness, and otherwise opens the full independent panel
 without changing the Hub runtime. See ADR-HUB-643.
+The separate Agent Hub Window shortcut requests the branded Chromium app from
+the Ready local Hub over authenticated Desktop IPC. If that Hub is unavailable,
+the same shortcut opens the independent local panel in branded Chromium app
+mode, using the installed browser binary. That window has separate lifetime
+ownership; closing it does not stop the panel. Reopening the shortcut when Hub
+is Ready switches to its managed window. Historical installations with no
+compatible Chromium panel entry and the ordinary browser shortcut retain the
+old browser entry. The independent worker confirms the window after loading
+and branding it; a proven creation refusal or an exited worker without
+confirmation uses the old browser entry. An unresolved wait does not launch a
+second window. Neither shortcut submits a runtime action.
+The Windows installation also creates one Desktop shortcut for the fixed local
+entry. Repeated installs preserve an existing shortcut and respect user removal.
+An interrupted shortcut publication resumes from its exact staged shortcut;
+absence of both the staged and published shortcut is not a reason to recreate.
+Creating it offers one automatic open when the Hub and interactive desktop are
+ready. The Hub consumes the exact shortcut's first-open proof before opening
+the window; later startups and updates do not reopen it.
+When recovery restores a Host that lacks the app command, the existing stable
+file transaction removes only shortcut bytes whose creation proof still matches.
+If a user takes the old shortcut's name during recovery, rollback preserves the
+user file and retains the displaced shortcut. Unavailable Desktop cleanup does
+not block restoration of the older Host.
+The installer verifies displaced bytes before retiring them. Restoring an older
+Host can retire an exact staged shortcut from an interrupted publication even
+if the final shortcut was never moved into place.
+See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { copyFile, cp, mkdtemp, mkdir, readFile, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { copyFile, cp, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -31,6 +32,176 @@ import { managedOpenCodeExecutable, OPEN_CODE_MANAGED_RELEASE } from "../../src/
 import { zipFixture } from "../fixtures/document-fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
+
+test("Windows app shortcuts are added once and removed on recovery to a pre-app Host", {
+  skip: process.platform !== "win32",
+}, async t => {
+  const { buildWindowsRuntimeHost } = await import("../helpers/external-runtime-builder.fixture.mjs");
+  const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-app-rollback-"));
+  t.after(() => rm(runtimeRoot, { recursive: true, force: true }));
+  const priorIsolation = process.env.AGENT_HUB_ISOLATED_ACCEPTANCE;
+  process.env.AGENT_HUB_ISOLATED_ACCEPTANCE = "1";
+  t.after(() => {
+    if (priorIsolation === undefined) delete process.env.AGENT_HUB_ISOLATED_ACCEPTANCE;
+    else process.env.AGENT_HUB_ISOLATED_ACCEPTANCE = priorIsolation;
+  });
+  const chromiumEntry = "src/infrastructure/process/open-chromium-app.mjs";
+  const legacyHost = Buffer.from("historical Host without the app command");
+  for (const releaseId of ["old", "new"]) {
+    const directory = path.join(runtimeRoot, "releases", releaseId);
+    await mkdir(directory, { recursive: true });
+    const host = path.join(directory, "AgentHub.RuntimeHost.exe");
+    if (releaseId === "new") await buildWindowsRuntimeHost({ sourceRoot: ROOT, outputFile: host });
+    else await writeFile(host, legacyHost);
+    const fixture = {
+      "package.json": JSON.stringify({ name: "agent-hub", version: "2.5.1" }),
+      "agent-hub-main.mjs": "process.exitCode = 7;",
+      "codex-stop-hook-launcher.mjs": "export {};",
+      "AgentHub.RuntimeHost.source.sha256": `${"a".repeat(64)}\n`,
+      "AgentHub.RuntimeHost.exe.sha256": `${createHash("sha256").update(await readFile(host)).digest("hex")}\n`,
+      ...(releaseId === "new" && { [chromiumEntry]: "export {};" }),
+    };
+    for (const [relative, contents] of Object.entries(fixture)) {
+      const file = path.join(directory, relative);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, contents);
+    }
+    const files = await Promise.all([...Object.keys(fixture), "AgentHub.RuntimeHost.exe"].map(async relative => {
+      const bytes = await readFile(path.join(directory, relative));
+      return { path: relative, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    await writeFile(path.join(directory, "runtime-manifest.json"), JSON.stringify({ releaseId, version: "2.5.1", files }));
+  }
+  const install = releaseId => installPreparedRuntime({ runtimeRoot, releaseId });
+  const host = path.join(runtimeRoot, "AgentHub.RuntimeHost.exe");
+  const appLink = path.join(runtimeRoot, "Agent Hub Window.lnk");
+  const desktopLink = path.join(runtimeRoot, "data", "acceptance-desktop", "Agent Hub Window.lnk");
+  const desktopProof = path.join(runtimeRoot, ".agent-hub-desktop-window-shortcut.sha256");
+  const legacyLink = path.join(runtimeRoot, "Agent Hub.lnk");
+  await writeFile(legacyLink, "untouched legacy shortcut");
+  await install("old");
+  await install("new");
+  const initialDesktop = await readFile(desktopLink);
+  const initialApp = await readFile(appLink);
+  await assert.rejects(promisify(execFile)(host, [], { windowsHide: true }), { code: 7 });
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.deepEqual(await readFile(appLink), initialApp);
+  assert.match(await readFile(desktopProof, "ascii"), /\nopen-on-ready\n$/u);
+
+  // Recover the filesystem state left by a stop after publishing proof but
+  // before the native move into the desktop shortcut's final name.
+  const desktop = path.dirname(desktopLink);
+  const attemptId = "b".repeat(32);
+  const staged = path.join(desktop, `.agent-hub-window-${attemptId}.lnk`);
+  const initialDigest = createHash("sha256").update(initialDesktop).digest("hex");
+  await rename(desktopLink, staged);
+  await writeFile(desktopProof, `${initialDigest}\npublishing:${attemptId}\n`);
+  await install("new");
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.equal(await readFile(desktopProof, "ascii"), `${initialDigest}\nopen-on-ready\n`);
+  await assert.rejects(stat(staged), { code: "ENOENT" });
+
+  const current = path.join(runtimeRoot, "releases", "new");
+  const redirected = path.join(runtimeRoot, "redirected-release");
+  await rename(current, redirected);
+  await symlink(redirected, current, "junction");
+  try {
+    await assert.rejects(promisify(execFile)(host, ["--install-chromium-app-shortcuts"], { windowsHide: true }), { code: 1 });
+    assert.match(await readFile(path.join(runtimeRoot, "launcher-error.log"), "utf8"), /runtime release is missing or unsafe/u);
+  } finally {
+    await rm(current, { force: true });
+    await rename(redirected, current);
+  }
+
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "old",
+    beforePointerCommit() { throw new Error("fixture pointer failure"); },
+  }), /fixture pointer failure/u);
+  assert.deepEqual(await readFile(desktopLink), initialDesktop);
+  assert.deepEqual(await readFile(appLink), initialApp);
+
+  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "old", async beforePointerCommit() {
+    await writeFile(desktopLink, "user replacement during rollback", { flag: "wx" });
+    throw new Error("fixture pointer failure after replacement");
+  } }), /fixture pointer failure after replacement/u);
+  assert.equal(await readFile(desktopLink, "utf8"), "user replacement during rollback");
+  const displaced = (await readdir(desktop)).filter(name => /^\.agent-hub-recovery-.*\.lnk$/u.test(name));
+  assert.equal(displaced.length, 1);
+  assert.deepEqual(await readFile(path.join(desktop, displaced[0])), initialDesktop);
+  await writeFile(desktopLink, initialDesktop);
+
+  const originalRename = fsPromises.rename;
+  let replacedAtMove = false;
+  const moveHook = t.mock.method(fsPromises, "rename", async (source, target) => {
+    if (source === desktopLink && path.basename(target).startsWith(".agent-hub-recovery-")) {
+      await writeFile(desktopLink, "user replacement before move");
+      replacedAtMove = true;
+    }
+    return originalRename(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    await install("old");
+  } finally {
+    moveHook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(replacedAtMove);
+  assert.deepEqual(await readFile(host), legacyHost);
+  assert.equal(await readFile(desktopLink, "utf8"), "user replacement before move");
+  assert.ok((await readFile(desktopProof, "ascii")).startsWith(initialDigest));
+  const recoveryCopies = (await readdir(desktop)).filter(name => /^\.agent-hub-recovery-.*\.lnk$/u.test(name));
+  assert.ok((await Promise.all(recoveryCopies.map(name => readFile(path.join(desktop, name), "utf8"))))
+    .includes("user replacement before move"));
+  await writeFile(desktopLink, initialDesktop);
+
+  await install("old");
+  assert.deepEqual(await readFile(host), legacyHost);
+  await assert.rejects(stat(appLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopProof), { code: "ENOENT" });
+  assert.equal(await readFile(legacyLink, "utf8"), "untouched legacy shortcut");
+
+  await install("new");
+  const pendingDigest = (await readFile(desktopProof, "ascii")).slice(0, 64);
+  await rename(desktopLink, staged);
+  await writeFile(desktopProof, `${pendingDigest}\npublishing:${attemptId}\n`);
+  await install("old");
+  assert.deepEqual(await readFile(host), legacyHost);
+  await assert.rejects(stat(staged), { code: "ENOENT" });
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  await assert.rejects(stat(desktopProof), { code: "ENOENT" });
+
+  await install("new");
+  await readFile(desktopLink); // Rolling back a failed attempt does not consume the one-time creation.
+  const newDesktopDigest = (await readFile(desktopProof, "ascii")).slice(0, 64);
+  await unlink(desktopLink);
+  await install("new");
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  // The link may also have been removed between the native move and sealing
+  // the publication. No staged link remains, so the move must not be replayed.
+  await writeFile(desktopProof, `${newDesktopDigest}\npublishing:${attemptId}\n`);
+  await install("new");
+  await assert.rejects(stat(desktopLink), { code: "ENOENT" });
+  assert.equal(await readFile(desktopProof, "ascii"), newDesktopDigest);
+  await writeFile(desktopLink, "user-owned");
+  // A denied read on the redirected Desktop must not fence the old Host.
+  const acl = args => promisify(execFile)("icacls.exe", [desktopLink, ...args], { windowsHide: true });
+  const owner = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME;
+  await acl(["/deny", `${owner}:(R)`]);
+  try {
+    await assert.rejects(readFile(desktopLink), error => ["EACCES", "EPERM"].includes(error.code));
+    await install("old");
+  } finally {
+    await acl(["/remove:d", owner]);
+  }
+  assert.deepEqual(await readFile(host), legacyHost);
+  assert.equal(await readFile(desktopLink, "utf8"), "user-owned");
+  await writeFile(desktopProof, `${newDesktopDigest}\npublishing:${attemptId}\n`);
+  await writeFile(staged, "not the staged shortcut recorded in the proof");
+  await install("old");
+  assert.equal(await readFile(staged, "utf8"), "not the staged shortcut recorded in the proof");
+  assert.equal(await readFile(desktopProof, "ascii"), `${newDesktopDigest}\npublishing:${attemptId}\n`);
+});
 
 test("runtime updates prepare the incoming managed OpenCode pin before switching and preserve rollback", {
   skip: process.platform !== "win32" || process.arch !== "x64",
