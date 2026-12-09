@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import dns from "node:dns";
 import path from "node:path";
 import process from "node:process";
-import { canonicalizeProjectRoots, AGENT_HUB_ROOT, loadConfig } from "../infrastructure/filesystem/config.mjs";
+import { canonicalizeProjectRoots, AGENT_HUB_ROOT, loadConfig, samePath } from "../infrastructure/filesystem/config.mjs";
+import { createTaskSelectionProjectResolver } from "../domain/task-project-root.mjs";
 import { stopProcessTree } from "../providers/claude/claude-run-io.mjs";
 import {
   CODEX_COLLABORATION_MODE_LABELS, CODEX_COLLABORATION_MODES,
@@ -601,6 +602,13 @@ async function composeAfterInfrastructure() {
     },
     infrastructure: {
       trustedDeviceStore, workLogUsageStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, taskBoard, taskVoiceTranscriber,
+      resolveSelectionProjectRoot: createTaskSelectionProjectResolver({
+        findProject: agentHubDeferred.api.findProject,
+        findThread: (identity) => workspaceCatalogStore.thread(identity),
+        findTask: (taskId) => taskBoard.task(taskId, { required: false }),
+        taskGitWorkspaces,
+        samePath,
+      }),
       hubMcpService, instanceGuard,
       githubAccount,
       taskReleasePlanner,

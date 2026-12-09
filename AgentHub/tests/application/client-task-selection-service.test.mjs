@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ClientTaskSelectionService } from "../../src/application/client-task-selection-service.mjs";
+import { createTaskSelectionProjectResolver } from "../../src/domain/task-project-root.mjs";
 import { HubSessionState } from "../../src/runtime/hub-session-state.mjs";
 
-function fixture() {
+function fixture({ resolveProjectRoot } = {}) {
   const sessionState = new HubSessionState();
   sessionState.setChatId(42);
   let fallback = {
@@ -29,6 +30,7 @@ function fixture() {
     fallbackSelection: () => fallback,
     fallbackTitle: () => "Desktop task",
     findProject: (root) => root === "D:/Work" ? { path: root } : null,
+    resolveProjectRoot,
     catalogEntries: () => catalog,
     catalogEntryIsSelected: (entry, task) => (
       entry.provider === task.provider && entry.threadId === task.threadId
@@ -41,6 +43,32 @@ function fixture() {
   });
   return { service, catalog, sessionState, saves: () => saves, setFallback: (value) => { fallback = value; } };
 }
+
+test("Telegram selects the owned Codex Thread and keeps its working directory", async () => {
+  const binding = { streamId: "managed-stream", provider: "codex", threadId: "managed-thread",
+    projectRoot: "D:/hub/data/task-worktrees/task-a/777777777777",
+    sessionCwd: "D:/hub/data/task-worktrees/task-a/777777777777/nested",
+  };
+  const resolveProjectRoot = createTaskSelectionProjectResolver({
+    findProject: directory => directory === "D:/Repo/Work" ? { path: directory } : null,
+    findThread: () => binding,
+    findTask: () => ({ streamId: binding.streamId, taskNumber: "HUB-42" }),
+    samePath: (left, right) => left === right,
+    taskGitWorkspaces: {
+      worktreeTaskScope: () => ({ taskId: "task-a" }),
+      managedSourceWorkingDirectory: async () => "D:/Repo/Work",
+    },
+  });
+  const { service, catalog, saves } = fixture({ resolveProjectRoot });
+  catalog.push(binding);
+  assert.equal((await service.select(binding)).changed, true);
+  assert.equal(service.turnTarget().streamId, binding.streamId);
+  assert.equal(service.turnTarget().threadId, binding.threadId);
+  assert.equal(service.turnTarget().projectRoot, binding.projectRoot);
+  assert.equal(service.turnTarget().sessionCwd, binding.sessionCwd);
+  await assert.rejects(service.select({ ...binding, streamId: "foreign-stream" }), /больше не разрешён/u);
+  assert.equal(saves(), 1);
+});
 
 test("Telegram can reselect the bound OpenCode session outside registered projects", async () => {
   const { service, catalog } = fixture();
