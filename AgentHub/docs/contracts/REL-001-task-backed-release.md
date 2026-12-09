@@ -360,6 +360,9 @@ next Integrate requires ordinary ownership and admission. See ADR-HUB-524.
 ## Managed claim, Integrate and Accept
 
 Claim returns the canonical managed checkout with its claim/custody binding.
+For OpenCode 2.4.5 an active Claim also makes the returned worktree available
+to native tools in the exact claiming turn. The original native session and
+its Location remain the owners of history and message routing. See ADR-HUB-676.
 An ordinary Claim owns its Task worktree and refs. Its first base ref is created
 in a Git transaction that compares the accepted main commit. Ordinary Accept
 reads committed dev history and builds in the standalone release repository

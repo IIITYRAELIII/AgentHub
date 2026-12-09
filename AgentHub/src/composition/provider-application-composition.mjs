@@ -613,6 +613,7 @@ export async function createProviderApplicationComposition({
       return openCodeServer.modelFor(connection, settings?.model, settings);
     },
     listHubTools: () => hubMcpService.tools(),
+    readClaimedProjectRoot: run => hubMcpService.openCodeClaimedProjectRoot(run),
     callHubTool: (run, tool, args, callID) => {
       const owner = workspaceCatalogStore.resolveThread({ provider: "opencode", threadId: run.threadId });
       if (!run.streamId || owner?.streamId !== run.streamId) return null;
@@ -741,6 +742,8 @@ export async function createProviderApplicationComposition({
     applyCodexThreadSettings: api.applyCodexThreadSettings,
     saveState: api.saveState,
   }));
+
+  if (openCodeProvider) hubMcpService.setOpenCodeSupportsActiveClaim(openCodeProvider.supportsActiveClaim);
 
   return {
     openCodeServer,

@@ -2892,7 +2892,7 @@ export class TaskBoardStore {
   claim(id, {
     workspaceId, streamId, provider, threadId, turnId, operationId,
     operationKind = "claim", gitBaseline = null, forwardCustodyRequestId = null, validateClaimAdmission = null,
-    expectedRevision = null, openCodeWorktreeStart = false,
+    expectedRevision = null, openCodeWorktreeStart = false, openCodeProjectRoot = null,
   } = {}) {
     const taskId = String(id ?? "").trim();
     const identity = [provider, threadId, turnId, operationId].map((value) => String(value ?? "").trim());
@@ -2902,6 +2902,8 @@ export class TaskBoardStore {
     }
     if (kind !== "claim") throw new Error("invalid Task operation kind");
     const baselineJson = gitBaselineJson(gitBaseline);
+    const bindingBaselineJson = openCodeProjectRoot
+      ? gitBaselineJson({ ...gitBaseline, openCodeProjectRoot }) : baselineJson;
     const timestamp = this.now();
     return this.#withDatabase((database) => {
       database.exec("BEGIN IMMEDIATE");
@@ -2951,12 +2953,12 @@ export class TaskBoardStore {
       if (bound && bound.task_id !== taskId) throw new Error("provider operation is already claimed by another Task");
       if (bound && bound.operation_kind !== kind) throw new Error("provider operation kind conflicts with its Task binding");
       if (bound?.task_id === taskId) {
-        if (baselineJson !== "{}") {
+        if (bindingBaselineJson !== "{}") {
           database.prepare(`
             UPDATE hub_task_turn_bindings SET baseline_json = ?
             WHERE provider = ? AND provider_thread_id = ? AND turn_id = ?
               AND operation_id = ? AND baseline_json = '{}'
-          `).run(baselineJson, ...identity);
+          `).run(bindingBaselineJson, ...identity);
         }
         const result = this.#taskWithRelease(database, current);
         database.exec("COMMIT");
@@ -2987,7 +2989,7 @@ export class TaskBoardStore {
           task_id, provider, provider_thread_id, turn_id, operation_id, operation_kind,
           baseline_json, claimed_at_ms
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(taskId, ...identity, kind, baselineJson, timestamp);
+      `).run(taskId, ...identity, kind, bindingBaselineJson, timestamp);
       assertTaskChecklistWorkspaceTransitionAllowed(database, taskId, String(workspaceId));
       // An ordinary binding may take over before the declared successor. Advance
       // its existing CAS once so that the old successor cannot assign later,

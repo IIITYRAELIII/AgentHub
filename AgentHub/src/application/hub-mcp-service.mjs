@@ -500,6 +500,7 @@ export class HubMcpService {
   #deferredInputs = () => [];
   #taskLauncher = async () => { throw new Error("Agent Hub task launcher is not ready"); };
   #streamMessenger = async () => { throw new Error("Agent Hub Stream messenger is not ready"); };
+  #openCodeSupportsActiveClaim = () => false;
   #pendingMutations = new Map();
   #contextCapabilities = new Map();
   #startupReconciliation = Promise.resolve();
@@ -671,6 +672,19 @@ export class HubMcpService {
     this.#activeRuns = () => value().filter(taskRunIsActive);
   }
 
+  setOpenCodeSupportsActiveClaim(value) {
+    this.#openCodeSupportsActiveClaim = value;
+  }
+
+  openCodeClaimedProjectRoot(run) {
+    const claim = this.taskBoard.claimedTaskForTurn({
+      provider: run.provider, threadId: run.threadId, turnId: run.turnId,
+    });
+    return claim?.operationKind === "claim" && claim.streamId === run.streamId
+      && claim.status !== "done" && !claim.assignmentDisplaced
+      ? claim.gitBaseline?.openCodeProjectRoot ?? null : null;
+  }
+
   setDeferredInputs(value) {
     if (typeof value !== "function") throw new TypeError("deferred inputs provider is required");
     this.#deferredInputs = value;
@@ -837,7 +851,7 @@ export class HubMcpService {
         expected_task_revision: { type: "integer", minimum: 1 },
         confirm_cancel: { type: "boolean", description: "Legacy confirmation field." },
       }, ["task_id", "launch_request_id", "expected_task_revision"]),
-      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its Git worktree, and make the current Stream its executor. Work in gitWorkspace.projectRoot. If requiresWorktreeStart is true, the current OpenCode turn still runs in its original folder. Finish that turn and continue the Task in its assigned Stream through hub_task_start.", {
+      tool("hub_task_claim", "Bind a Dashboard Task to the exact current provider turn, assign its Git worktree, and make the current Stream its executor. Continue this turn in gitWorkspace.projectRoot: use it as the shell workdir and base for file paths. Legacy OpenCode can still return requiresWorktreeStart when it cannot use the worktree in place.", {
         task_id: { type: "string" },
         dependency_mode: { type: "string", enum: ["skip", "ensure", "verify"], description: "Default skip: prepare only Git. Before running dependency-dependent tests/builds use ensure; use verify for suspected dependency damage. Existing matching dependencies are reused." },
         forward_custody_request_id: { type: "string", description: "Exact durable forward fence; uses preserved workspace without prepare/dependency replay. Historical original stays UNKNOWN." },
@@ -2230,8 +2244,10 @@ export class HubMcpService {
     this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
     const turnId = active.turnId;
     const gitBaseline = (gitWorkspace ? gitWorkspace.gitBaseline : active.gitBaseline) ?? null;
-    const openCodeWorktreeStart = context.provider === "opencode" && Boolean(gitWorkspace?.projectRoot)
+    const differentOpenCodeWorktree = context.provider === "opencode" && Boolean(gitWorkspace?.projectRoot)
       && !samePath(gitWorkspace.projectRoot, active.projectRoot ?? "");
+    const openCodeWorktreeStart = differentOpenCodeWorktree && !this.#openCodeSupportsActiveClaim(active);
+    const openCodeProjectRoot = differentOpenCodeWorktree && !openCodeWorktreeStart ? gitWorkspace.projectRoot : null;
     const claimed = await this.measureOperation("task-binding", () => this.taskBoard.claim({
       id: task.id,
       workspaceId: context.workspaceId,
@@ -2242,7 +2258,7 @@ export class HubMcpService {
       operationId,
       operationKind: "claim",
       expectedRevision: task.revision,
-      gitBaseline, forwardCustodyRequestId, openCodeWorktreeStart,
+      gitBaseline, forwardCustodyRequestId, openCodeWorktreeStart, openCodeProjectRoot,
       validateClaimAdmission: validateClaimAdmission ? () => {
         validateClaimAdmission(true);
         this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
