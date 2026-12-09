@@ -919,7 +919,11 @@ for (const [generation, binary] of [["V1", executable], ["V2", v2Executable]]) {
   }, openCodeBrowserFixture.bind(null, binary, generation === "V2"));
 }
 
-async function openCodeBrowserFixture(executable, v2, t) {
+test("configured OpenCode warms after Ready and shares the cold catalog with Stream settings", {
+  skip: !v2Executable || process.platform !== "win32", timeout: 180_000,
+}, t => openCodeBrowserFixture(v2Executable, true, t, { catalogOnly: true }));
+
+async function openCodeBrowserFixture(executable, v2, t, { catalogOnly = false } = {}) {
   const app = path.resolve(import.meta.dirname, "../..");
   const root = await mkdtemp(path.join(tmpdir(), "hub-opencode-desktop-"));
   const projectRoot = path.join(root, "repo");
@@ -1006,6 +1010,7 @@ async function openCodeBrowserFixture(executable, v2, t) {
           return [id, model(id, name)];
         }));
         openAIModels[OPEN_CODE_MODEL] = { ...model(OPEN_CODE_MODEL, "GPT-6.2 Sol"),
+          ...(catalogOnly ? { reasoning: true, reasoning_options: [{ type: "effort", values: ["low", "high"] }] } : {}),
           attachment: true, modalities: { input: ["text", "image", "pdf"], output: ["text"] } };
         const catalog = {
           ...extraProviders,
@@ -1152,17 +1157,29 @@ async function openCodeBrowserFixture(executable, v2, t) {
     const releaseProjection = path.join(root, "release-queue-projection");
     const queueAdmissionProof = path.join(root, "queue-admission-proof.json");
     const preload = path.join(root, "endpoint-fixture.mjs");
+    const catalogGate = path.join(root, "catalog-gate");
+    const catalogAttempts = path.join(root, "catalog-attempts");
     const vendor = pathToFileURL(path.join(app, "src/providers/opencode/opencode-server.mjs")).href;
+    const bootstrap = pathToFileURL(path.join(app, "src/composition/agent-hub-bootstrap-composition.mjs")).href;
     const delivery = pathToFileURL(path.join(app, "src/application/turn-end-delivery-service.mjs")).href;
     const entry = pathToFileURL(path.join(app, "agent-hub-server.mjs")).href;
     const modelsURL = `http://127.0.0.1:${upstream.address().port}`;
     const baseURL = `${modelsURL}/v1`;
     await writeFile(preload, `
       import { mock } from "node:test";
-      import { appendFile, stat, writeFile } from "node:fs/promises";
+      import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
       import { setTimeout as delay } from "node:timers/promises";
       const module = await import(${JSON.stringify(vendor)});
       const { TurnEndDeliveryService } = await import(${JSON.stringify(delivery)});
+      if (process.env.OPENCODE_FIXTURE_LAZY_CATALOG) {
+        const bootstrap = await import(${JSON.stringify(bootstrap)});
+        mock.module(${JSON.stringify(bootstrap)}, { exports: {
+          ...bootstrap,
+          createAgentHubBootstrapComposition: options =>
+            bootstrap.createAgentHubBootstrapComposition({ ...options, warmOpenCodeCatalog: undefined }),
+        } });
+      }
+      let nativeConnections = 0;
       let nativeConnection;
       let directory;
       const deliverOutbox = TurnEndDeliveryService.prototype.deliverOutbox;
@@ -1191,8 +1208,18 @@ async function openCodeBrowserFixture(executable, v2, t) {
             if (!connection.v2 || connection.recordsFixtureSteer) return connection;
             nativeConnection = connection;
             connection.recordsFixtureSteer = true;
+            const connectionNumber = ++nativeConnections;
             const request = connection.request;
             connection.request = async (endpoint, options) => {
+              if (${catalogOnly} && endpoint === "/api/model") {
+                await appendFile(${JSON.stringify(catalogAttempts)}, connectionNumber + "\\n");
+                const readGate = () => readFile(${JSON.stringify(catalogGate)}, "utf8").catch(() => "");
+                let mode;
+                while ((mode = await readGate()) === "hold") {
+                  await delay(20, undefined, { signal: connection.lifetime });
+                }
+                if (mode === "fail") throw Object.assign(new Error("OpenCode HTTP 503"), { status: 503 });
+              }
               const ordinaryPrompt = endpoint.endsWith("/prompt") && options.body?.resume !== false;
               const queuePrompt = ordinaryPrompt && options.body?.text === ${JSON.stringify(queueCommand)};
               const recordQueuePrompt = (phase, id) => appendFile(${JSON.stringify(queueAdmissionProof)},
@@ -1326,12 +1353,16 @@ async function openCodeBrowserFixture(executable, v2, t) {
       const measured = await waitFor(() => {
         const saved = readSpans.all(savedTraceId).filter(span => span.outcome === "succeeded");
         const catalog = readSpans.all(catalogTraceId).filter(span => span.outcome === "succeeded");
+        const joined = catalog.find(span => span.stage === "opencode-account-catalog-join");
+        const native = joined
+          ? readSpans.all(JSON.parse(joined.metadata).requestTraceId).filter(span => span.outcome === "succeeded")
+          : catalog;
         const savedStages = new Set(saved.map(span => span.stage));
         const catalogStages = new Set(catalog.map(span => span.stage));
         return ["opencode-account-vault", "opencode-account-budget", "response-send"]
           .every(stage => savedStages.has(stage))
-          && ["opencode-account-connect", "opencode-catalog-attempt", "response-send"]
-            .every(stage => catalogStages.has(stage))
+          && ["opencode-account-connect", "opencode-catalog-attempt"].every(stage => native.some(span => span.stage === stage))
+          && catalogStages.has("response-send")
           && catalog.some(span => span.stage === "ui-render"
             && JSON.parse(span.metadata).action === "opencode-account-catalog-paint")
           && { saved, catalog };
@@ -1367,6 +1398,130 @@ async function openCodeBrowserFixture(executable, v2, t) {
     assert.ok(streamId && threadId);
     const ref = { provider, streamId, threadId };
     await control("update-stream-rules", { streamId, content: originalRule });
+    if (catalogOnly) {
+      const savedModel = `openai/${OPEN_CODE_MODEL}`;
+      await control("update-stream-settings", { streamId, mergeSettings: true, settings: { model: savedModel, reasoning: "high" } });
+      await control("select-task", { ...ref, deferSnapshot: true });
+      const model = page.locator('select[data-dialog-options="model"]');
+      const reasoning = page.locator('select[data-dialog-options="reasoning"]');
+      const openStreamPage = async () => {
+        await openHubPage();
+        await page.locator('[data-view-button="chat"]').click();
+        await page.locator(`[data-workspace-select="${workspaceId}"]:visible`).click();
+        await page.locator(`[data-stream-tab-id="${streamId}"]:visible`).click();
+        await page.locator(`[data-stream-tab-id="${streamId}"][data-current]:visible`).waitFor();
+      };
+      const openSettings = async () => {
+        await page.locator('[data-dialog-settings-toggle]').click();
+        await page.locator('[data-dialog-settings][open]').waitFor();
+      };
+      const closeSettings = () => page.locator('[data-dialog-settings-close]').click();
+      const checkSelection = () => page.waitForFunction(([expectedModel, expectedReasoning]) => {
+        const model = document.querySelector('select[data-dialog-options="model"]');
+        const reasoning = document.querySelector('select[data-dialog-options="reasoning"]');
+        return !model.disabled && !reasoning.disabled && model.value === expectedModel && reasoning.value === expectedReasoning;
+      }, [savedModel, "high"]);
+      const catalogRequest = (cached) => page.waitForRequest(request =>
+        request.method() === "POST" && new URL(request.url()).pathname === "/api/control"
+        && request.postDataJSON()?.action === "opencode-credentials"
+        && request.postDataJSON()?.params?.view === "catalog"
+        && Boolean(request.postDataJSON()?.params?.preferCached) === cached);
+      const boot = async ({ name, gate, lazy = false }) => {
+        await page.goto("about:blank");
+        await stopHub();
+        await writeFile(catalogAttempts, "");
+        await writeFile(catalogGate, gate);
+        env.AGENT_HUB_STARTUP_PRESENTATION_ID = name;
+        if (lazy) env.OPENCODE_FIXTURE_LAZY_CATALOG = "1";
+        else delete env.OPENCODE_FIXTURE_LAZY_CATALOG;
+        const start = performance.now();
+        startHub();
+        await waitReady();
+        const readyMs = Math.round(performance.now() - start);
+        assert.equal((await control("snapshot")).settings.openCodeEnabled, true);
+        return readyMs;
+      };
+      const readAttempts = async () => (await readFile(catalogAttempts, "utf8")).trim().split(/\s+/u).filter(Boolean);
+      const db = new DatabaseSync(path.join(dataDir, "command-traces.sqlite"), { readOnly: true });
+      const spans = db.prepare("SELECT stage, outcome, observed_at_ms AS at, monotonic_duration_ms AS ms, metadata_json AS metadata"
+        + " FROM command_trace_spans WHERE command_id = ? ORDER BY sequence");
+      const measurePaint = (id) => waitFor(() => spans.all(id).find(span => span.stage === "ui-render" && span.outcome === "succeeded"
+        && JSON.parse(span.metadata).action === "opencode-stream-catalog-paint"), "OpenCode model and Reasoning paint");
+      try {
+        const beforeReadyMs = await boot({ name: "fixture-opencode-lazy", gate: "", lazy: true });
+        await openStreamPage();
+        assert.deepEqual(await readAttempts(), [], "the request-driven baseline reads no catalog before settings");
+        const baselineRequest = catalogRequest(true);
+        await openSettings();
+        const baselineId = (await baselineRequest).postDataJSON().params.clientTraceId;
+        await checkSelection();
+        const baselinePaint = await measurePaint(baselineId);
+
+        const startupId = "startup:fixture-opencode-warm";
+        const afterReadyMs = await boot({ name: "fixture-opencode-warm", gate: "hold" });
+        await waitFor(async () => (await readAttempts()).length === 1, "the native model read starts without a UI request");
+        await openStreamPage();
+        const blockedRequest = catalogRequest(true);
+        await openSettings();
+        const blockedId = (await blockedRequest).postDataJSON().params.clientTraceId;
+        assert.match(await model.locator("option").innerText(), /Сохранено:.*Загрузка каталога/u);
+        assert.match(await reasoning.locator("option").innerText(), /Сохранено: high.*Загрузка каталога/u);
+        const parallelId = "fixture-opencode-second-cold-reader";
+        const concurrent = control("opencode-credentials", { view: "catalog", preferCached: true, clientTraceId: parallelId });
+        void concurrent.catch(() => {});
+        await waitFor(() => [blockedId, parallelId].every(id => spans.all(id).some(span =>
+          span.stage === "opencode-account-catalog-join" && span.outcome === "started"
+          && JSON.parse(span.metadata).requestTraceId === startupId)), "both requests join the original startup trace");
+        assert.deepEqual(await readAttempts(), ["1"]);
+        assert.equal((await control("runtime-health")).ready, true);
+        const startup = spans.all(startupId);
+        const ready = startup.find(span => span.stage === "startup-readiness" && span.outcome === "succeeded");
+        const connect = startup.filter(span => span.stage === "opencode-account-connect" && span.outcome === "started");
+        assert.equal(connect.length, 1);
+        assert.ok(ready.at <= connect[0].at);
+        await writeFile(catalogGate, "");
+        await concurrent;
+        await checkSelection();
+        const joinedPaint = await measurePaint(blockedId);
+
+        await writeFile(catalogGate, "hold");
+        await openStreamPage();
+        const cachedRequest = catalogRequest(true);
+        const refreshRequest = catalogRequest(false);
+        await openSettings();
+        const cachedId = (await cachedRequest).postDataJSON().params.clientTraceId;
+        assert.equal((await refreshRequest).postDataJSON().params.clientTraceId, cachedId);
+        await checkSelection();
+        const cachedPaint = await measurePaint(cachedId);
+        await writeFile(catalogGate, "fail");
+        await waitFor(() => spans.all(cachedId).some(span => span.stage === "opencode-catalog-attempt" && span.outcome === "failed"),
+          "the failed refresh stays visible in the original trace");
+        await checkSelection();
+        const retained = await control("opencode-credentials", { view: "catalog", preferCached: true });
+        assert.equal(retained.cached, true);
+        assert.ok(retained.providers.find(item => item.id === "openai")?.models.some(model => model.id === OPEN_CODE_MODEL));
+
+        const coldFailure = "startup:fixture-opencode-cold-failure";
+        await boot({ name: "fixture-opencode-cold-failure", gate: "fail" });
+        await waitFor(() => spans.all(coldFailure).some(span => span.stage === "opencode-account-catalog" && span.outcome === "failed"),
+          "cold startup refusal is traced after Ready");
+        await openStreamPage();
+        await openSettings();
+        await page.waitForFunction(() => document.querySelector('select[data-dialog-options="model"]').textContent
+          .includes("Каталог недоступен"));
+        assert.equal(await model.isDisabled(), true);
+        await closeSettings();
+        await writeFile(catalogGate, "");
+        await openSettings();
+        await checkSelection();
+        assert.ok((await readAttempts()).every(id => id === "1"), "retry reuses the same private OpenCode process");
+        assert.equal(requests + anthropicRequests, 0, "metadata discovery never calls a model");
+        assert.deepEqual(errors, []);
+        t.diagnostic(JSON.stringify({ baselineId, startupId, blockedId, cachedId, coldFailure, beforeReadyMs, afterReadyMs,
+          baselineSettingsPaintMs: baselinePaint.ms, joinedSettingsPaintMs: joinedPaint.ms, cachedSettingsPaintMs: cachedPaint.ms }));
+      } finally { db.close(); }
+      return;
+    }
     const activeTask = async () => {
       const snapshot = await control("snapshot");
       return (snapshot.tasks ?? snapshot.conversations).find(task => task.threadId === threadId);
@@ -1875,6 +2030,8 @@ async function openCodeBrowserFixture(executable, v2, t) {
       providerDialogOpen: document.querySelector("[data-opencode-providers]")?.open,
       status: document.querySelector("[data-opencode-credentials-status]")?.textContent,
       streamSettingsOpen: document.querySelector("[data-dialog-settings]")?.open,
+      catalogSettings: [...document.querySelectorAll('select[data-dialog-options="model"], select[data-dialog-options="reasoning"]')]
+        .map(select => ({ value: select.value, disabled: select.disabled, message: select.selectedOptions[0]?.textContent })),
     })).catch(() => null)));
     throw owner.failure(error);
   } finally {

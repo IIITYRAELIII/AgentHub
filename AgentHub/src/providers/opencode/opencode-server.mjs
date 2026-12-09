@@ -272,6 +272,11 @@ export class OpenCodeServer {
       && this.#connection === connection && !connection.lifetime.aborted;
   }
 
+  cachedProviders() {
+    const connection = this.#connection;
+    if (connection && this.ownsConnection(connection)) return connection.providerCatalog;
+  }
+
   async readSavedAccounts() {
     const records = await this.vault.read();
     const accounts = new Map(Object.entries(records).filter(([, encrypted]) => encrypted !== null)
@@ -496,7 +501,11 @@ export class OpenCodeServer {
     const version = await measure("opencode-catalog-version", () => this.#catalogVersion())
       .catch(() => connection.catalogVersion);
     if (version !== connection.catalogVersion && this.ownsConnection(connection) && canReconnect()) {
+      const cached = connection.providerCatalog;
       connection = await measure("opencode-catalog-reconnect", () => this.reconnect(connection));
+      // This reconnect only reloads vendor metadata. A key change uses its
+      // own replacement path and never inherits a catalog.
+      if (cached && this.ownsConnection(connection)) connection.providerCatalog ??= cached;
     }
     return this.providers(connection, { refresh: true, measure });
   }

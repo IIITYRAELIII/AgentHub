@@ -72,6 +72,7 @@ export class AgentHubStartupCoordinator {
     sanitizeRollouts,
     initializeProvider,
     providerIsRunning,
+    warmOpenCodeCatalog,
     backfillProviderMetadata,
     prepareStartupCommandAdmission = async () => {},
     retryTerminalProjections,
@@ -105,6 +106,7 @@ export class AgentHubStartupCoordinator {
       sanitizeRollouts,
       initializeProvider,
       providerIsRunning,
+      warmOpenCodeCatalog,
       backfillProviderMetadata,
       prepareStartupCommandAdmission,
       retryTerminalProjections,
@@ -342,6 +344,10 @@ export class AgentHubStartupCoordinator {
 
     this.health.complete();
     this.#initialStartupFinished = true;
+    if (this.warmOpenCodeCatalog) {
+      void setImmediate().then(() => this.warmOpenCodeCatalog(`startup:${this.startupTraceId}`))
+        .catch(() => this.logError("Cannot warm the OpenCode model catalog"));
+    }
     if (this.startMiniAppTransports) {
       void this.startMiniAppTransports().catch(error => this.#capture(error, "web-transports"));
     }
