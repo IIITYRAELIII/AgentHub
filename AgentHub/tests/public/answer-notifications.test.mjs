@@ -22,6 +22,8 @@ test("browser denial explains how to restore permission without requesting again
   const section = page.locator("[data-notice-section]");
   const allow = section.getByRole("button", { name: "Разрешить", exact: true });
   const denied = section.getByText(/Заблокировано браузером/);
+  assert.equal(await allow.isVisible(), false);
+  await section.getByText("Подробно", { exact: true }).press("Enter");
   await allow.click();
   assert.equal(await allow.isEnabled(), true);
   await allow.click();
@@ -102,9 +104,11 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
     if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ bank: "prism", volume: 39, sound: false }));
     window.notices = [];
     window.sounds = [];
+    window.permissionRequests = 0;
     window.Notification = class {
       static permission = "default";
       static async requestPermission() {
+        window.permissionRequests++;
         this.permission = "granted";
         return this.permission;
       }
@@ -123,8 +127,9 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, localWeb: true });
   const open = () => page.locator('[data-panel-open="settings"]:visible').first().click();
   const switches = page.locator("[data-notice-switch]");
-  const toggle = key => page.locator(`label:has([data-notice-switch="${key}"]) .switch-track`).click();
+  const toggle = (key, options) => page.locator(`label:has([data-notice-switch="${key}"]) .switch-track`).click(options);
   const section = page.locator("[data-notice-section]");
+  const details = section.getByText("Подробно", { exact: true });
   const volume = section.getByRole("slider");
   const task = initial.tasks[1];
   async function publish(tag) {
@@ -141,7 +146,9 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
       revision: 1, completedAt: initial.generatedAt, interstreamOnly };
   }
   await open();
-  assert.equal(await section.evaluate(el => el.previousElementSibling.querySelector("h3").textContent), "Интерфейс");
+  assert.equal(await section.evaluate(el => el.previousElementSibling.querySelector("h3").textContent), "Потоки");
+  assert.equal(await volume.isVisible(), false);
+  await details.click();
   assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, true, true, false, true]);
   assert.equal(await volume.inputValue(), "0");
   assert.equal(await section.getByRole("combobox").count(), 0);
@@ -160,23 +167,38 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   await hint.waitFor({ state: "hidden" });
   await help.focus();
   await help.press("Enter");
-  assert.equal(await section.locator("details").getAttribute("open"), "");
+  assert.equal(await help.locator("..").getAttribute("open"), "");
   await help.press("Escape");
   await hint.waitFor({ state: "hidden" });
   assert.equal(await help.evaluate(el => el === document.activeElement), true);
-  assert.equal(await section.locator("details").getAttribute("open"), null);
+  assert.equal(await help.locator("..").getAttribute("open"), null);
   const allow = section.getByRole("button", { name: "Разрешить", exact: true });
   await toggle("enabled");
-  async function checkCollapsed() {
-    assert.equal(await section.locator("label:visible").count(), 1);
-    assert.equal(await section.getByText("Включить уведомления", { exact: true }).isVisible(), true);
-    assert.equal(await volume.isVisible(), false);
-    assert.equal(await allow.isVisible(), false);
+  async function checkReadOnly() {
+    assert.equal(await details.isVisible(), true);
+    assert.equal(await switches.first().isEnabled(), true);
+    assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.matches(":disabled"))),
+      [false, true, true, true, true]);
+    assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [false, true, true, false, true]);
+    assert.equal(await volume.isVisible(), true);
+    assert.equal(await volume.isDisabled(), true);
+    assert.equal(await volume.inputValue(), "0");
+    assert.equal(await allow.isVisible(), true);
+    assert.equal(await allow.isDisabled(), true);
   }
-  await checkCollapsed();
+  await checkReadOnly();
+  await toggle("reply", { force: true });
+  await allow.click({ force: true });
+  assert.equal(await page.evaluate(() => window.permissionRequests), 0);
+  await checkReadOnly();
+  await details.click();
+  assert.equal(await volume.isVisible(), false);
+  await details.press("Enter");
+  await checkReadOnly();
   await page.reload();
   await open();
-  await checkCollapsed();
+  await details.click();
+  await checkReadOnly();
   await toggle("enabled");
   assert.equal(await volume.inputValue(), "0");
   await volume.focus();
@@ -201,6 +223,7 @@ test("legacy sound choices use Ocean and preserve independent sound and system s
   assert.equal(await page.evaluate(() => window.notices.length), 1);
   await page.reload();
   await open();
+  await details.click();
   assert.deepEqual(await switches.evaluateAll(els => els.map(el => el.checked)), [true, false, true, true, false]);
   await allow.click();
   await toggle("system");
@@ -252,6 +275,7 @@ for (const outcome of ["playing", "timeout"]) {
     initial.generatedAt = new Date().toISOString();
     const errors = await openFixture(page, { surface: "web", fixtureSnapshot: initial, localWeb: true });
     await page.locator('[data-panel-open="settings"]:visible').first().click();
+    await page.locator("[data-notice-section]").getByText("Подробно", { exact: true }).click();
     const slider = page.locator("[data-notice-volume]");
     await slider.focus();
     const held = Promise.withResolvers();

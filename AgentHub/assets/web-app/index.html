@@ -2191,76 +2191,22 @@
             <span class="setting-name">Фон</span>
             <select data-background-select aria-label="Фон интерфейса"></select>
           </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-background-motion-toggle>
-            <span class="switch-text">Анимация фона
-              <span class="switch-note">Дождь, молнии, туман и другие движущиеся фоновые эффекты.</span>
-            </span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-chat-background-toggle>
-            <span class="switch-text">Прозрачный фон переписки
-              <span class="switch-note">Убирает только заливку области сообщений; панели, карточки и рамки остаются.</span>
-            </span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <div class="setting-row ready-read-setting">
-            <span class="setting-name" id="ready-read-label">Снятие отметок готовых ответов</span>
-            <span class="settings-segmented" role="group" aria-labelledby="ready-read-label">
-              <button type="button" data-ready-read-mode="auto" aria-pressed="true">Авто</button>
-              <button type="button" data-ready-read-mode="manual" aria-pressed="false">Ручное</button>
-            </span>
-          </div>
-        </div>
-      </section>
-      <section class="settings-section" data-notice-section>
-        <h3 class="settings-section-title">Уведомления</h3>
-        <div class="settings-card">
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="enabled" checked>
-            <span class="switch-text">Включить уведомления</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="reply" checked>
-            <span class="switch-text">Об ответе</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="question" checked>
-            <span class="switch-text">О вопросе</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <label class="setting-switch">
-            <input type="checkbox" data-notice-switch="interstream">
-            <span class="switch-text">О межпоточном ответе</span>
-            <span class="switch-track" aria-hidden="true"></span>
-          </label>
-          <div class="workspace-task-workflow-setting notice-system-setting">
-            <label class="setting-switch workspace-task-workflow-switch">
-              <input type="checkbox" data-notice-switch="system" aria-describedby="notice-system-hint" checked>
-              <span class="switch-text">Системные уведомления</span>
+          <div class="setting-with-hint">
+            <label class="setting-switch">
+              <input type="checkbox" data-background-motion-toggle aria-describedby="background-motion-hint">
+              <span class="switch-text">Анимация фона</span>
               <span class="switch-track" aria-hidden="true"></span>
             </label>
-            <details class="workspace-task-workflow-help-popover">
-              <summary class="workspace-task-workflow-help" aria-label="Что такое системные уведомления" aria-describedby="notice-system-hint">?</summary>
-              <div id="notice-system-hint" class="workspace-task-workflow-tooltip" role="tooltip">Показывать уведомления о выбранных событиях на рабочем столе, даже когда вкладка Hub в фоне. В VS Code уведомления появляются в окне редактора.</div>
-            </details>
+            <span class="setting-hover-tooltip" id="background-motion-hint" role="tooltip" hidden>Дождь, молнии, туман и другие движущиеся фоновые эффекты.</span>
           </div>
-          <label class="setting-row notice-volume">
-            <span class="setting-name">Громкость</span>
-            <input type="range" min="0" max="100" value="65" data-notice-volume>
-            <output data-notice-level>65%</output>
-          </label>
-          <div class="setting-row" data-answer-notification-setting hidden>
-            <span class="setting-name">Разрешение браузера</span>
-            <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
-            <span class="switch-note" data-answer-notification-blocked role="status" hidden>Заблокировано браузером. В разрешениях сайта в адресной строке включи уведомления, затем вернись в Hub.</span>
+          <div class="setting-with-hint">
+            <label class="setting-switch">
+              <input type="checkbox" data-chat-background-toggle aria-describedby="chat-background-hint">
+              <span class="switch-text">Прозрачный фон переписки</span>
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+            <span class="setting-hover-tooltip" id="chat-background-hint" role="tooltip" hidden>Убирает только заливку области сообщений; панели, карточки и рамки остаются.</span>
           </div>
-          <audio data-answer-notification-sound="ocean-reply" preload="none" src="/sounds/ocean-reply.wav"></audio>
-          <audio data-answer-notification-sound="ocean-question" preload="none" src="/sounds/ocean-question.wav"></audio>
-          <audio data-answer-notification-sound="ocean-interstream" preload="none" src="/sounds/ocean-interstream.wav"></audio>
         </div>
       </section>
       <section class="settings-section">
@@ -2274,12 +2220,19 @@
             </span>
           </div>
           <div class="setting-row stream-preference-row">
+            <span class="setting-name" id="ready-read-label">Снятие отметок готовых ответов</span>
+            <span class="stream-preference-segment" role="group" aria-labelledby="ready-read-label">
+              <button type="button" data-ready-read-mode="auto" aria-pressed="true">Авто</button>
+              <button type="button" data-ready-read-mode="manual" aria-pressed="false">Ручное</button>
+            </span>
+          </div>
+          <div class="setting-row stream-preference-row">
             <span class="setting-name">Язык голосового ввода</span>
             <select data-voice-input-language aria-label="Язык голосового ввода">
               <option value="en-US">Английский</option>
             </select>
           </div>
-          <details class="stream-preference-group">
+          <details class="settings-disclosure">
             <summary>Верхняя панель</summary>
             <div class="stream-preference-options">
               <div class="setting-row stream-preference-row">
@@ -2307,7 +2260,7 @@
               </label>
             </div>
           </details>
-          <details class="stream-preference-group">
+          <details class="settings-disclosure">
             <summary>Правая панель</summary>
             <div class="stream-preference-options">
               <label class="setting-switch">
@@ -2358,6 +2311,60 @@
           </button>
         </div>
         <p class="switch-note composer-shortcuts-saved" data-composer-shortcuts-saved role="status" aria-live="polite"></p>
+      </section>
+      <section class="settings-section" data-notice-section>
+        <h3 class="settings-section-title">Уведомления</h3>
+        <div class="settings-card">
+          <label class="setting-switch">
+            <input type="checkbox" data-notice-switch="enabled" checked>
+            <span class="switch-text">Включить уведомления</span>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <details class="settings-disclosure">
+            <summary>Подробно</summary>
+            <fieldset class="notice-preferences" data-notice-preferences>
+              <label class="setting-switch">
+                <input type="checkbox" data-notice-switch="reply" checked>
+                <span class="switch-text">Об ответе</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <label class="setting-switch">
+                <input type="checkbox" data-notice-switch="question" checked>
+                <span class="switch-text">О вопросе</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <label class="setting-switch">
+                <input type="checkbox" data-notice-switch="interstream">
+                <span class="switch-text">О межпоточном ответе</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <div class="workspace-task-workflow-setting notice-system-setting">
+                <label class="setting-switch workspace-task-workflow-switch">
+                  <input type="checkbox" data-notice-switch="system" aria-describedby="notice-system-hint" checked>
+                  <span class="switch-text">Системные уведомления</span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <details class="workspace-task-workflow-help-popover">
+                  <summary class="workspace-task-workflow-help" aria-label="Что такое системные уведомления" aria-describedby="notice-system-hint">?</summary>
+                  <div id="notice-system-hint" class="workspace-task-workflow-tooltip" role="tooltip">Показывать уведомления о выбранных событиях на рабочем столе, даже когда вкладка Hub в фоне. В VS Code уведомления появляются в окне редактора.</div>
+                </details>
+              </div>
+              <label class="setting-row notice-volume">
+                <span class="setting-name">Громкость</span>
+                <input type="range" min="0" max="100" value="65" data-notice-volume>
+                <output data-notice-level>65%</output>
+              </label>
+              <div class="setting-row" data-answer-notification-setting hidden>
+                <span class="setting-name">Разрешение браузера</span>
+                <button type="button" class="chip-button" data-answer-notification-permission>Разрешить</button>
+                <span class="switch-note" data-answer-notification-blocked role="status" hidden>Заблокировано браузером. В разрешениях сайта в адресной строке включи уведомления, затем вернись в Hub.</span>
+              </div>
+            </fieldset>
+          </details>
+          <audio data-answer-notification-sound="ocean-reply" preload="none" src="/sounds/ocean-reply.wav"></audio>
+          <audio data-answer-notification-sound="ocean-question" preload="none" src="/sounds/ocean-question.wav"></audio>
+          <audio data-answer-notification-sound="ocean-interstream" preload="none" src="/sounds/ocean-interstream.wav"></audio>
+        </div>
       </section>
       <section class="settings-section">
         <h3 class="settings-section-title">Обратная связь</h3>

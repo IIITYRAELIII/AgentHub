@@ -13395,6 +13395,61 @@ function trustedDeviceRow(device, revoked) {
 const noticeHelp = settingsPanel.querySelector(".notice-system-setting details");
 const noticeHelpTrigger = noticeHelp.querySelector("summary");
 const noticeHint = noticeHelp.querySelector('[role="tooltip"]');
+const settingsBody = settingsPanel.querySelector(".settings-body");
+let activeSettingHint = null;
+let dismissedSettingHint = null;
+
+function closeSettingHint() {
+  if (!activeSettingHint) return;
+  activeSettingHint.hint.hidden = true;
+  activeSettingHint = null;
+}
+
+function positionSettingHint() {
+  if (!activeSettingHint) return;
+  const { row, hint } = activeSettingHint;
+  const body = settingsBody.getBoundingClientRect();
+  const anchor = row.getBoundingClientRect();
+  if (anchor.bottom <= body.top || anchor.top >= body.bottom) {
+    closeSettingHint();
+    return;
+  }
+  hint.style.maxHeight = `${body.height}px`;
+  const height = hint.getBoundingClientRect().height;
+  const above = anchor.top - body.top;
+  const below = body.bottom - anchor.bottom;
+  const preferredTop = below >= height || below >= above ? anchor.bottom : anchor.top - height;
+  const top = Math.max(body.top, Math.min(preferredTop, body.bottom - height));
+  hint.style.top = `${top - anchor.top - row.clientTop}px`;
+}
+
+for (const row of settingsBody.querySelectorAll(".setting-with-hint")) {
+  const setting = row.querySelector("input");
+  const hint = row.querySelector(".setting-hover-tooltip");
+  const show = () => {
+    if (activeSettingHint?.row === row) return;
+    closeSettingHint();
+    activeSettingHint = { row, hint };
+    hint.hidden = false;
+    positionSettingHint();
+  };
+  // A hit-test change after Escape must not open the row under the hidden hint.
+  row.addEventListener("pointermove", (event) => {
+    if (event.pointerType !== "touch" && dismissedSettingHint !== row) show();
+  });
+  row.addEventListener("pointerleave", () => {
+    if (dismissedSettingHint === row) dismissedSettingHint = null;
+    if (activeSettingHint?.row === row && !setting.matches(":focus-visible")) closeSettingHint();
+  });
+  setting.addEventListener("focus", () => {
+    if (setting.matches(":focus-visible")) show();
+  });
+  setting.addEventListener("blur", () => {
+    if (activeSettingHint?.row === row && !row.matches(":hover")) closeSettingHint();
+  });
+}
+settingsBody.addEventListener("scroll", positionSettingHint);
+window.addEventListener("resize", positionSettingHint);
 
 function resetNoticeHelp() {
   noticeHelp.open = false;
@@ -13406,6 +13461,8 @@ for (const type of ["pointerenter", "focus", "click"]) {
 }
 
 function closePanel() {
+  closeSettingHint();
+  dismissedSettingHint = null;
   resetNoticeHelp();
   const returnFocus = settingsPanelReturnFocus;
   settingsPanelReturnFocus = null;
@@ -14530,6 +14587,12 @@ document.addEventListener("keydown", (event) => {
      панель под ним остаётся: иначе форма шаблонов, открытая из настроек,
      уносила бы за собой и сами настройки. */
   if (document.querySelector("dialog[open]")) return;
+  if (activeSettingHint) {
+    event.preventDefault();
+    dismissedSettingHint = activeSettingHint.row;
+    closeSettingHint();
+    return;
+  }
   if (!settingsPanel.hidden && noticeHint.getClientRects().length) {
     event.preventDefault();
     noticeHelp.open = false;
