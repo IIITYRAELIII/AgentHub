@@ -1046,6 +1046,36 @@ console.log(JSON.stringify({oldTargetLength:path.join(old,'data',name).length,fl
         self.assertEqual(kernel.killed,[])
         self.assertEqual(timings[-1]['outcome'],'failed')
 
+    def test_displaced_panel_with_separately_installed_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            displaced = root/".stable-runtime-replaced-fcc410be-8293-41ad-96d2-dc79b328d678.exe"
+            displaced.write_bytes(b"launcher from a different installed release")
+            panel = root/"releases"/"older-panel"
+            entry = panel/installer.PANEL_NODE_ENTRY
+            entry.parent.mkdir(parents=True)
+            entry.write_bytes(b"independent panel")
+            host = root/"releases"/"installed-launcher"
+            host.mkdir()
+            host_record = {"path": "AgentHub.RuntimeHost.exe", "sha256": installer.file_hash(displaced)}
+            host_manifest = host/"runtime-manifest.json"
+            host_manifest.write_text(json.dumps({"releaseId": host.name, "files": [host_record]})
+                                     + " "*installer.MAX_METADATA_BYTES, encoding="utf-8")
+            (panel/"runtime-manifest.json").write_text(json.dumps({"releaseId": panel.name, "files": [
+                {"path": host_record["path"], "sha256": "0"*64},
+                {"path": installer.PANEL_NODE_ENTRY.as_posix(), "sha256": installer.file_hash(entry)},
+            ]}), encoding="utf-8")
+            relative = entry.relative_to(root/"releases")
+            self.assertFalse(installer.displaced_panel_image_matches(root, displaced, relative))
+            receipt = {"releaseId": host.name, "manifestSha256": installer.file_hash(host_manifest)}
+            (root/"current.json").write_text(json.dumps({"runtimeRetention": {"version": 1, "retired": [receipt]}}), encoding="utf-8")
+            self.assertTrue(installer.displaced_panel_image_matches(root, displaced, relative))
+            host_manifest.write_bytes(host_manifest.read_bytes()+b" ")
+            self.assertFalse(installer.displaced_panel_image_matches(root, displaced, relative))
+            host_manifest.write_bytes(host_manifest.read_bytes()[:-1])
+            entry.write_bytes(b"changed independent panel")
+            self.assertFalse(installer.displaced_panel_image_matches(root, displaced, relative))
+
     def test_retirement_keeps_only_the_proved_independent_panel(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

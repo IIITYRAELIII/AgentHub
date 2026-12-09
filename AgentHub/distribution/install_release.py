@@ -32,6 +32,7 @@ MAX_ARCHIVE_BYTES = 2 * 1024**3
 MAX_EXPANDED_BYTES = 4 * 1024**3
 MAX_FILES = 100_000
 MAX_METADATA_BYTES = 1024 * 1024
+MAX_RUNTIME_MANIFEST_BYTES = 4 * 1024 * 1024
 REPOSITORY = "IIITYRAELIII/AgentHub"
 PACKAGE_ASSET = "AgentHub-win32-x64.zip"
 ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
@@ -546,9 +547,9 @@ def ready_rollback_command(node, package, root, release_id):
             node_path(package),str(root)]
 
 
-def _read_record(path: Path, *, allow_null=False, with_digest=False) -> dict | None | tuple:
+def _read_record(path: Path, *, allow_null=False, with_digest=False, max_bytes=MAX_METADATA_BYTES) -> dict | None | tuple:
     before = _plain(path)
-    if before.st_size > MAX_METADATA_BYTES:
+    if before.st_size > max_bytes:
         raise ValueError("Oversized update preparation record")
     body = windows_filesystem_path(path).read_bytes()
     after = _plain(path)
@@ -1405,31 +1406,68 @@ def panel_outside_runtime_cohorts(root, child, rows):
     return all(parent in runtime_hosts for parent in runtime_nodes)
 
 
+def manifest_contains_digest(manifest, path, digest):
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return False
+    entries = [item for item in files if isinstance(item, dict) and item.get("path") == path]
+    return len(entries) == 1 and entries[0].get("sha256") == digest
+
+
+def retained_host_image_matches(root, host_name, digest):
+    try:
+        retention = _read_record(root/"current.json").get("runtimeRetention")
+    except FileNotFoundError:
+        return False
+    if not isinstance(retention, dict) or retention.get("version") != 1:
+        return False
+    retired = retention.get("retired")
+    refs = [retention.get("current"), retention.get("previous")]
+    if isinstance(retired, list):
+        refs.extend(reversed(retired))
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        release_id = ref.get("releaseId")
+        manifest_digest = ref.get("manifestSha256")
+        if (not isinstance(release_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id)
+                or not isinstance(manifest_digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest)):
+            continue
+        release_root = root/"releases"/release_id
+        try:
+            _plain_chain(release_root)
+            manifest, actual_digest = _read_record(
+                release_root/"runtime-manifest.json", with_digest=True, max_bytes=MAX_RUNTIME_MANIFEST_BYTES)
+        except (FileNotFoundError, ValueError):
+            continue
+        if (actual_digest == manifest_digest and manifest.get("releaseId") == release_id
+                and manifest_contains_digest(manifest, host_name, digest)):
+            return True
+    return False
+
+
 def displaced_panel_image_matches(root, native_image, relative_entry):
-    # WMI can retain the stable path while the live panel maps the old image
-    # moved aside by package installation. Bind the image to the release
-    # from which the independent child is already running.
+    # The stable launcher and the pinned panel payload can come from different
+    # installed releases. Prove the payload separately from the mapped launcher.
     stable_image = root/"AgentHub.RuntimeHost.exe"
     if native_image == stable_image or not installed_panel_host_image(root, native_image):
         return False
     release_root = root/"releases"/relative_entry.parts[0]
     _plain_chain(release_root)
-    manifest_path = release_root/"runtime-manifest.json"
-    _plain(manifest_path)
-    manifest = json.loads(windows_filesystem_path(manifest_path).read_bytes())
-    if not isinstance(manifest, dict) or manifest.get("releaseId") != release_root.name:
+    manifest = _read_record(release_root/"runtime-manifest.json", max_bytes=MAX_RUNTIME_MANIFEST_BYTES)
+    if manifest.get("releaseId") != release_root.name:
         return False
-    files = manifest.get("files")
-    if not isinstance(files, list):
+    entry = release_root/PANEL_NODE_ENTRY
+    _plain_chain(entry.parent)
+    _plain(entry)
+    if not manifest_contains_digest(manifest, PANEL_NODE_ENTRY.as_posix(), file_hash(entry)):
         return False
-    for name, actual in ((stable_image.name, native_image),
-                         (PANEL_NODE_ENTRY.as_posix(), release_root/PANEL_NODE_ENTRY)):
-        entries = [item for item in files if isinstance(item, dict) and item.get("path") == name]
-        _plain_chain(actual.parent)
-        _plain(actual)
-        if len(entries) != 1 or file_hash(actual) != entries[0].get("sha256"):
-            return False
-    return True
+    _plain(native_image)
+    digest = file_hash(native_image)
+    return (manifest_contains_digest(manifest, stable_image.name, digest)
+            or retained_host_image_matches(root, stable_image.name, digest))
 
 
 def retain_independent_panel(root, host, rows):

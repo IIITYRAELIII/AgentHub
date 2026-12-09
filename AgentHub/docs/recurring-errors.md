@@ -360,9 +360,11 @@ last blocker during that save. The controller still rechecks at cutover.
 The cutover owner coordinates admission and proves the old process tree retired
 before backup. Check new input at the boundary, caller exit, descendants and PID
 reuse. Read back the new Ready state or the verified previous runtime.
-When WMI reports a stable image name for a surviving independent panel, check
-the displaced live image and panel entry against the exact installed release.
-Exercise both path reports and a replacement image with the wrong digest.
+When WMI reports a stable image name for a surviving independent panel, verify
+the displaced live image and the panel entry independently. The stable launcher
+can come from a different installed release than the panel entry. In that case
+bind its manifest digest to the existing runtime retention record. Exercise
+both path reports, distinct releases, an unpinned manifest, and wrong digests.
 For historical upgrades, check authenticated fenced wait with held work and
 durable queued input. Exercise manual compaction and rotation arriving after
 the closed-idle snapshot and before native stop. A counter sampled at the
