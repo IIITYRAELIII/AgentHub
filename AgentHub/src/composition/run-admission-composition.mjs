@@ -78,6 +78,7 @@ export function createRunAdmissionComposition({
   commandTrace = null,
   runtimeStateStore = null,
   workspaceCatalogStore = null,
+  openCodeWorktreeRecovery = null,
 }) {
   const removeRuntimeFile = (file) => unlink(file).catch(() => {});
   if (typeof stageLaunchAdmission !== "function") {
@@ -252,7 +253,7 @@ export function createRunAdmissionComposition({
   }
 
   function deferredTarget(item) {
-    return {
+    const target = {
       streamId: item.streamId,
       provider: item.provider,
       projectRoot: item.projectRoot,
@@ -267,7 +268,9 @@ export function createRunAdmissionComposition({
       steerTargetTurnId: item.steerTargetTurnId,
       ...(item.messageOrigin ? { messageOrigin: item.messageOrigin } : {}),
     };
+    return openCodeWorktreeRecovery?.resolveTarget(target) ?? target;
   }
+  runCoordinator.resolveDeferredLaunchTarget = openCodeWorktreeRecovery?.resolveTarget;
 
   function settledDeferredInput(item) {
     const record = runtimeStateStore?.messageCommand(item.clientUserMessageId);
@@ -413,7 +416,7 @@ export function createRunAdmissionComposition({
         item.waitReason = occupancy.waitReason ?? "provider-temporarily-unavailable";
         return true;
       }
-      if (await runConflictPolicy.check(target)) { item.waitReason = "repository-conflict"; return true; }
+      if (await runConflictPolicy.check(deferredTarget(item))) { item.waitReason = "repository-conflict"; return true; }
       delete item.waitReason;
       return false;
     },

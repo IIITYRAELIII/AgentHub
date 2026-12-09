@@ -89,8 +89,9 @@ export class DeferredInputPresentationService {
       });
     }
     const queued = ["queued", "dispatching", "retrying", "reconciling"].includes(state);
+    const provider = item.deliveryTarget?.provider ?? item.provider;
     const unsupportedSteer = state === "queued" && item.steerUnsupportedProvider
-      && item.steerUnsupportedProvider === (item.deliveryTarget?.provider ?? item.provider);
+      && item.steerUnsupportedProvider === provider;
     return this.receipts.updateResult(identity, {
       ...base,
       deferred: true,
@@ -105,7 +106,7 @@ export class DeferredInputPresentationService {
       message: unsupportedSteer ? `${PROVIDER_STEER_UNSUPPORTED_MESSAGE} Сообщение сохранено в очереди потока.` : state === "dispatching"
         ? "Сообщение отправляется в поток."
         : state === "reconciling"
-          ? "Сообщение принято Hub; уточняется точный запуск Codex без повторной отправки."
+          ? `Сообщение принято Hub; уточняется запуск ${provider === "opencode" ? "OpenCode" : "Codex"} без повторной отправки.`
         : state === "retrying"
           ? "Запуск временно недоступен; сообщение остаётся первым в очереди."
           : state === "pending"

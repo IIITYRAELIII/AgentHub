@@ -21,6 +21,7 @@ export function isRetryableDeferredLaunchError(error) {
     "ECONNREFUSED",
     "ERR_STREAM_DESTROYED",
     "ERR_STREAM_BINDING_CHANGED",
+    "ERR_OPENCODE_DIRECTORY_MISSING",
   ].includes(code)) return true;
   const message = String(error?.message ?? error ?? "");
   return /(?:codex )?app-server (?:stopped|is not running)|write EPIPE|broken pipe|thread\s+\S+\s+already has an active writer/i.test(message);
@@ -96,11 +97,13 @@ function autoReleasablePendingConflict(item) {
     || recoverableStreamMessage(item);
 }
 
-const ROLLOUT_WAIT_ERRORS = Object.freeze({
+const ACTIVITY_WAIT_ERRORS = Object.freeze({
   "codex-rollout-missing": "ERR_CODEX_ROLLOUT_MISSING",
   "codex-rollout-corrupt": "ERR_CODEX_ROLLOUT_CORRUPT",
   "codex-rollout-mismatch": "ERR_CODEX_ROLLOUT_MISMATCH",
   "codex-rollout-decoder-unavailable": "ERR_CODEX_ROLLOUT_DECODER_UNAVAILABLE",
+  "opencode-directory-missing": "ERR_OPENCODE_DIRECTORY_MISSING",
+  "opencode-worktree-closed": "ERR_OPENCODE_WORKTREE_CLOSED",
 });
 
 const DEFERRED_ERROR_MESSAGES = Object.freeze({
@@ -111,6 +114,7 @@ const DEFERRED_ERROR_MESSAGES = Object.freeze({
   ERR_CLAUDE_EXTERNAL_OWNER_ACTIVE: "Внешний процесс Claude всё ещё выполняет этот поток.",
   ERR_CLAUDE_EXTERNAL_OWNER_UNKNOWN: "Не удалось надёжно проверить внешний процесс Claude.",
   ERR_CODEX_TURN_START_UNCONFIRMED: "Codex не подтвердил запуск; автоматический повтор не выполнялся.",
+  ERR_OPENCODE_TURN_START_UNCONFIRMED: "OpenCode не подтвердил запуск; автоматический повтор не выполнялся.",
   ERR_DEFERRED_INPUT_PROCESSING: "Не удалось обработать сохранённое сообщение.",
   ERR_DEFERRED_INPUT_START: "Не удалось запустить сохранённое сообщение.",
   ERR_OPENCODE_ATTACHMENT_TYPE: "OpenCode принимает PDF, DOCX, ZIP с текстом UTF-8, PNG, JPEG, GIF, WebP и текстовые файлы UTF-8 (.txt, .md, .csv, .json, .xml). Сообщение и вложения сохранены.",
@@ -121,6 +125,8 @@ const DEFERRED_ERROR_MESSAGES = Object.freeze({
   ERR_OPENCODE_DOCUMENT_NO_TEXT: "В документе или архиве OpenCode нет читаемого текста. Сообщение и вложения сохранены.",
   ERR_OPENCODE_PDF_NO_TEXT: "В PDF нет читаемого текстового слоя. Для скана выбери модель OpenCode с поддержкой PDF. Сообщение и вложения сохранены.",
   ERR_OPENCODE_MODEL_NO_IMAGE: "Выбранная модель OpenCode не принимает изображения. Сообщение и вложения сохранены.",
+  ERR_OPENCODE_DIRECTORY_MISSING: 'Рабочая папка OpenCode недоступна. Сообщение сохранено. Если вернёшь исходную папку, нажми "Продолжить".',
+  ERR_OPENCODE_WORKTREE_CLOSED: 'Рабочая копия OpenCode закрыта. Автоматический перенос недоступен. Чтобы вернуть сообщение в поле ввода, нажми "Изменить".',
   ERR_PROVIDER_STEER_NOT_DELIVERED: "Уточнение не доставлено в исходный ход; выберите дальнейшее действие.",
   [PROVIDER_STEER_UNSUPPORTED_ERROR_CODE]: PROVIDER_STEER_UNSUPPORTED_MESSAGE,
   ERR_PROVIDER_STEER_UNCONFIRMED: "Провайдер не подтвердил уточнение; автоматический повтор не выполнялся.",
@@ -130,6 +136,11 @@ function safeDeferredError(error, fallbackCode = "ERR_DEFERRED_INPUT_PROCESSING"
   const candidate = String(error?.code ?? "").trim().toUpperCase();
   const code = Object.hasOwn(DEFERRED_ERROR_MESSAGES, candidate) ? candidate : fallbackCode;
   return { code, message: DEFERRED_ERROR_MESSAGES[code] };
+}
+
+function unconfirmedStartCode(item) {
+  return (item.deliveryTarget?.provider ?? item.provider) === "opencode"
+    ? "ERR_OPENCODE_TURN_START_UNCONFIRMED" : "ERR_CODEX_TURN_START_UNCONFIRMED";
 }
 
 export class DeferredInputController {
@@ -467,8 +478,8 @@ export class DeferredInputController {
         delete item.waitReason;
         delete item.providerReconciliationStartedAt;
         delete item.providerReconciliationChecks;
-        item.lastError = "Codex не подтвердил запуск; автоматический повтор не выполнялся.";
-        item.lastErrorCode = "ERR_CODEX_TURN_START_UNCONFIRMED";
+        item.lastErrorCode = unconfirmedStartCode(item);
+        item.lastError = DEFERRED_ERROR_MESSAGES[item.lastErrorCode];
         this.queuedInputs.delete(id);
         this.pendingInputs.set(id, item);
         this.onStateChange(item, "pending");
@@ -491,9 +502,9 @@ export class DeferredInputController {
       const blocked = await trace("deferred-eligibility", () => this.isBlocked(item, trace));
       if (this.queuedInputs.get(id) !== item || intentionallyPaused(item)) return;
       if (blocked) {
-        const rolloutError = ROLLOUT_WAIT_ERRORS[item.waitReason];
-        if (rolloutError) {
-          await this.pauseForDeferredActivity(item, { error: { code: rolloutError }, retry: false });
+        const activityError = ACTIVITY_WAIT_ERRORS[item.waitReason];
+        if (activityError) {
+          await this.pauseForDeferredActivity(item, { error: { code: activityError }, retry: false });
           return;
         }
         if (priorWaitReason !== item.waitReason) {
@@ -554,7 +565,7 @@ export class DeferredInputController {
           item.waitReason = "provider-start-unconfirmed";
           item.providerReconciliationStartedAt ||= item.lastAttemptAt;
           item.providerReconciliationChecks = 0;
-          const detail = safeDeferredError(error, "ERR_CODEX_TURN_START_UNCONFIRMED");
+          const detail = safeDeferredError(error, unconfirmedStartCode(item));
           item.lastErrorCode = detail.code;
           item.lastError = detail.message;
           this.onStateChange(item, "reconciling", detail);
@@ -969,9 +980,9 @@ export class DeferredInputController {
     const current = await this.occupancy(item, this.admissionTrace(item));
     if (this.queuedInputs.get(item.id) !== item || intentionallyPaused(item)) return true;
     if (current?.occupied) {
-      const rolloutError = ROLLOUT_WAIT_ERRORS[current.waitReason];
-      if (rolloutError) {
-        await this.pauseForDeferredActivity(item, { error: { code: rolloutError }, retry: false });
+      const activityError = ACTIVITY_WAIT_ERRORS[current.waitReason];
+      if (activityError) {
+        await this.pauseForDeferredActivity(item, { error: { code: activityError }, retry: false });
         return true;
       }
       if (normalizeTaskExecutionOwner(current.run?.executionOwner) === TASK_EXECUTION_OWNERS.HUB) {

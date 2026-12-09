@@ -348,6 +348,7 @@ export function createInteractionShellPhase({
     },
     admission: {
       config,
+      openCodeWorktreeRecovery: provider.openCodeWorktreeRecovery,
       workspaceCatalogStore: infrastructure.workspaceCatalogStore,
       runtimeStateStore: infrastructure.runtimeStateStore,
       samePath,

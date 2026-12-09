@@ -484,6 +484,10 @@ export class TaskBoardService {
     return this.store.finalizeCleanupTransition(operationId, payload);
   }
 
+  closedWorktreeEvidence(scope) {
+    return this.store.closedWorktreeEvidence(scope);
+  }
+
   mutationDiagnostics() {
     return this.store.mutationDiagnostics?.() ?? {};
   }

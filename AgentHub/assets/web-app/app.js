@@ -10776,6 +10776,7 @@ function renderQueueForTask(taskId, container) {
       }));
     }
     const entryAnnotations = Array.isArray(entry.annotations) ? entry.annotations : [];
+    const waitingProvider = providerLabels[entry.provider || task?.provider];
     const rawText = String(entry.text || entry.summary || "").trim();
     const rawPreview = String(entry.preview || "").trim();
     const annotationEnvelope = /(?:^#\s*Response annotations:|<response-annotations>)/iu;
@@ -10790,7 +10791,9 @@ function renderQueueForTask(taskId, container) {
       entry.waitReason === "provider-thread-active"
         ? el("div", { class: "queue-status", text: "Сообщение в очереди. Hub проверяет, свободен ли чат." })
         : entry.waitReason === "provider-temporarily-unavailable"
-          ? el("div", { class: "queue-status", text: "Связь с Codex временно недоступна; сообщение сохранено и будет отправлено автоматически." })
+          ? el("div", { class: "queue-status", text: `Связь с ${waitingProvider || "провайдером"} временно недоступна; сообщение сохранено и будет отправлено автоматически.` })
+          : entry.waitReason === "opencode-worktree-moving"
+            ? el("div", { class: "queue-status", text: 'Hub проверяет перенос сессии OpenCode. Сообщение сохранено. Чтобы вернуть его в поле ввода, нажми "Изменить".' })
           : ["queued", "pending", "paused"].includes(entry.state)
             && (entry.waitReason || entry.conflictKind) === "runtime-restart"
             ? el("div", { class: "queue-status", text: "Ожидает перезапуска Hub; сообщение сохранено в очереди." })

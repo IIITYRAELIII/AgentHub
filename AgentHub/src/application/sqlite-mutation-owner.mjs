@@ -16,7 +16,7 @@ const WORKSPACE_MUTATIONS = new Set([
   "moveStreamToStart", "reorderStream", "moveStreamOrdered", "bindThread", "rebindThread", "commitDashBotThread",
   "registerDashBotStream",
   "assignUnknownThread", "assignCatalogEntries", "moveThreadToNewStream", "setMeta",
-  "deleteMeta", "completeThreadNaming",
+  "deleteMeta", "completeThreadNaming", "checkpointOpenCodeWorktreeMove",
 ]);
 
 const WORKSPACE_READS = new Set([
@@ -26,7 +26,8 @@ const WORKSPACE_READS = new Set([
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
   "developerRulesForStream", "thread", "activeThread", "threadsForStream", "resolveThread", "resolveThreads", "hierarchy",
   "backgroundVisibility",
-  "taskOperationExecutions", "latestTaskRebaseOperation", "meta", "threadNaming", "mutationDiagnostics", "close",
+  "taskOperationExecutions", "latestTaskRebaseOperation", "meta", "threadNaming", "openCodeWorktreeMove",
+  "ownsOpenCodeWorktreeMoveReservation", "mutationDiagnostics", "close",
 ]);
 
 const TASK_MUTATIONS = new Set([
@@ -55,7 +56,7 @@ const TASK_READS = new Set([
   "committedNativeTestForDev",
   "returnedNativeTestPriorResult",
   "assertSelectedAbsorptionState",
-  "checklistRequestResult", "manualDeliveryReleaseReference", "awaitRebuildPending", "releaseFinalizationOutcome",
+  "checklistRequestResult", "manualDeliveryReleaseReference", "awaitRebuildPending", "releaseFinalizationOutcome", "closedWorktreeEvidence",
 ]);
 
 const READ_PROPERTIES = new Set(["revision", "snapshotRevision"]);
