@@ -47,13 +47,14 @@ The V2 plugin is release-owned and strips private server and provider
 environment values before ordinary shell execution. A fresh managed V2 turn
 requires the module to be active in that working directory.
 
-An active V2 Task Claim binds the existing turn and makes the issued worktree
-available through the session's native `external_directory` permissions. The
-agent uses that worktree for absolute tool paths and shell `workdir`. Session
-Location, native session ID, run, and message routing stay the same. Claim still
-uses its existing Git and Task owners; permission update precedes the successful
-Claim receipt. The V1 transport keeps the legacy handoff for a worktree outside
-the native project until V1 support is retired.
+An active V2 Task Claim records the issued worktree in the existing turn
+binding. The private native plugin answers `external_directory` requests
+from that committed binding, limited to the eligible native turn and the
+issued worktree. The agent uses the worktree for absolute tool paths and shell
+`workdir`. The Claim has no separate provider write; native session ID,
+Location, run and message routing are unchanged. The V1 transport keeps the
+legacy handoff for a worktree outside the native project until V1 support is
+retired.
 
 The OpenCode selector measures the menu's natural width, caps it to the
 viewport, and wraps labels only when the available width runs out. The

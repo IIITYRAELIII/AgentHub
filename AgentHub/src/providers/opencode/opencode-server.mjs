@@ -361,6 +361,7 @@ export class OpenCodeServer {
     }
     const hubTools = this.callHubTool && await startOpenCodeHubToolBridge(
       this.listHubTools(), this.callHubTool, path.join(this.profileDirectory, "hub-tool-catalog.json"),
+      v2 ? this.mayUseClaimedWorktree : undefined,
     );
     if (this.#closing) {
       hubTools?.close();
@@ -387,6 +388,7 @@ export class OpenCodeServer {
       }];
       if (hubTools) {
         for (const name of hubTools.names) configuration.permission[name] = "allow";
+        if (hubTools.options.scopedWorktree) configuration.permission.external_directory = "ask";
       }
       for (const [provider, key] of credentials) {
         const name = `AGENT_HUB_KEY_${Buffer.from(provider).toString("hex")}`;

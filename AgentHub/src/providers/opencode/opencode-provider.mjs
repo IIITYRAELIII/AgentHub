@@ -171,7 +171,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   measureAccount = (_trace, _stage, operation) => operation(),
   resolveSystemInstructions = async () => undefined,
   resolveSpendScope = () => undefined,
-  listHubTools, callHubTool,
+  listHubTools, callHubTool, readClaimedProjectRoot,
   resolveModel = async () => ({ providerID: "openai", modelID: OPEN_CODE_MODEL, label: OPEN_CODE_MODEL_LABEL }) }) {
   const active = new Map();
   const transientCompactionBilling = new Map();
@@ -189,6 +189,19 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
   let creating = 0;
   const canConfigureServer = () => !creating && ![...active.values()].some(state => !state.settling)
     && !hasNativeCompaction();
+
+  if (readClaimedProjectRoot) server.mayUseClaimedWorktree = (sessionID, resources) => {
+    const state = active.get(sessionID);
+    if (!state?.posting || state.settling || !server.ownsConnection(state.connection)) return false;
+    const root = readClaimedProjectRoot(state.run);
+    return Boolean(root && resources.length && resources.every(resource => {
+      // OpenCode requests a directory as "absolute/path/*".
+      const directory = resource.endsWith("/*") ? resource.slice(0, -2) : resource;
+      if (!path.isAbsolute(directory)) return false;
+      const relative = path.relative(root, directory);
+      return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    }));
+  };
 
   if (listHubTools && callHubTool) {
     server.listHubTools = listHubTools;
@@ -383,24 +396,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     await assertSessionDirectory(session, directory);
   }
 
-  function claimWorktree(run) {
+  function supportsActiveClaim(run) {
     const state = active.get(run.threadId);
-    if (state?.run !== run || !state.connection.v2) return null;
-    const { connection, directory } = state;
-    const route = openCodeV2Route(run.threadId);
-    return async projectRoot => {
-      const { data } = await connection.request(route, { directory });
-      if (active.get(run.threadId) !== state || state.settling) {
-        throw new Error("OpenCode turn ended before the claimed worktree could be enabled");
-      }
-      // Keep the native session Location for history and turn routing. Native
-      // file tools and shell accept the claimed path explicitly.
-      const resource = `${projectRoot.replaceAll("\\", "/")}/*`;
-      const rule = { action: "external_directory", resource, effect: "allow" };
-      const permissions = data.permissions ?? [];
-      if (isDeepStrictEqual(permissions.at(-1), rule)) return;
-      await connection.request(route, { directory, method: "PATCH", body: { permissions: [...permissions, rule] } });
-    };
+    return Boolean(readClaimedProjectRoot && state?.run === run && state.connection.v2);
   }
 
   async function createTask(target = creationTarget()) {
@@ -1042,7 +1040,7 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     id: "opencode", name: "OpenCode",
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
-    createTask, launchTurn, cancelRun, currentOpenCodeLimit, claimWorktree,
+    createTask, launchTurn, cancelRun, currentOpenCodeLimit, supportsActiveClaim,
     async credentials({ operation = "list", view, provider, key, amount, resetDay, range, fromDay, throughDay,
       workspaceId, streamId, clientTraceId } = {}, context = {}) {
       const commandId = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(clientTraceId ?? "") ? clientTraceId : context?.commandId;

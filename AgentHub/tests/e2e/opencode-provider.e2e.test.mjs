@@ -1912,7 +1912,7 @@ test("OpenCode 2.4.5 continues an active Hub Claim in the issued worktree", {
   const catalog = new WorkspaceCatalogStore({ databaseFile });
   const taskStore = new TaskBoardStore({ databaseFile });
   const tasks = new TaskBoardService({ store: taskStore, workspaceCatalog: catalog });
-  let currentRun, task, worktree, server, terminal, sawOutsideDenial;
+  let currentRun, task, worktree, server, terminal, sawOutsideDenial, claimReceipt;
   const requestId = "native-active-claim";
   const outsideFile = path.join(root, "outside.txt");
   const upstream = createServer((req, res) => void (async () => {
@@ -1949,6 +1949,7 @@ test("OpenCode 2.4.5 continues an active Hub Claim in the issued worktree", {
       assert.equal(result.taskOperation.status, "succeeded", JSON.stringify(result));
       assert.equal(result.result.claimedTurnId, currentRun.turnId);
       assert.equal(result.result.requiresWorktreeStart, undefined);
+      claimReceipt = result;
       worktree = result.result.gitWorkspace;
       return tool("read", { path: path.join(worktree.projectRoot, "app.txt") });
     }
@@ -1999,10 +2000,18 @@ test("OpenCode 2.4.5 continues an active Hub Claim in the issued worktree", {
       server, saveState: async () => {}, reindexRun() {}, complete: async (run, result) => { terminal = { run, result }; },
       resolveModel: connection => server.modelFor(connection, `openai/${OPEN_CODE_MODEL}`, { mode: "default", autoApprove: true }),
       listHubTools: () => hub.tools(),
+      readClaimedProjectRoot: run => hub.openCodeClaimedProjectRoot(run),
       callHubTool: (run, tool, args, callID) => mcp.callBoundTool(tool, { ...args, context_token: hub.contextToken(run) }, callID),
     });
-    hub.setOpenCodeClaimWorktree(adapter.claimWorktree);
+    hub.setOpenCodeSupportsActiveClaim(adapter.supportsActiveClaim);
     const connection = await server.connect();
+    const request = connection.request;
+    connection.request = (route, options) => {
+      if (options?.method === "PATCH" && route.startsWith("/api/session/")) {
+        throw new Error("Fixture refuses native session mutations");
+      }
+      return request(route, options);
+    };
     await waitFor(async () => (await server.providers(connection, { refresh: true }))
       .find(row => row.id === "openai")?.models.length, "Claim fixture model");
     const original = await adapter.createTask({ projectRoot });
@@ -2018,6 +2027,11 @@ test("OpenCode 2.4.5 continues an active Hub Claim in the issued worktree", {
     const session = await connection.request(`/api/session/${original.threadId}`, { directory: original.projectRoot });
     assert.equal(session.data.id, original.threadId);
     assert.equal(path.relative(original.projectRoot, session.data.location.directory), "");
+    const retained = await hub.call("hub_task_operation_get", {
+      context_token: hub.contextToken(currentRun), operation_request_id: requestId,
+    });
+    assert.deepEqual(retained.result, claimReceipt.result);
+    assert.equal(retained.taskOperation.status, "succeeded");
     assert.equal(tasks.task(task.id).assignedStartPending, undefined);
     assert.equal(await readFile(path.join(projectRoot, "app.txt"), "utf8"), "main\n");
   } finally {

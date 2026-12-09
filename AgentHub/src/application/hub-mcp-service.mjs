@@ -500,7 +500,7 @@ export class HubMcpService {
   #deferredInputs = () => [];
   #taskLauncher = async () => { throw new Error("Agent Hub task launcher is not ready"); };
   #streamMessenger = async () => { throw new Error("Agent Hub Stream messenger is not ready"); };
-  #openCodeClaimWorktree = () => null;
+  #openCodeSupportsActiveClaim = () => false;
   #pendingMutations = new Map();
   #contextCapabilities = new Map();
   #startupReconciliation = Promise.resolve();
@@ -671,8 +671,17 @@ export class HubMcpService {
     this.#activeRuns = () => value().filter(taskRunIsActive);
   }
 
-  setOpenCodeClaimWorktree(value) {
-    this.#openCodeClaimWorktree = value;
+  setOpenCodeSupportsActiveClaim(value) {
+    this.#openCodeSupportsActiveClaim = value;
+  }
+
+  openCodeClaimedProjectRoot(run) {
+    const claim = this.taskBoard.claimedTaskForTurn({
+      provider: run.provider, threadId: run.threadId, turnId: run.turnId,
+    });
+    return claim?.operationKind === "claim" && claim.streamId === run.streamId
+      && claim.status !== "done" && !claim.assignmentDisplaced
+      ? claim.gitBaseline?.openCodeProjectRoot ?? null : null;
   }
 
   setDeferredInputs(value) {
@@ -2223,8 +2232,8 @@ export class HubMcpService {
     const gitBaseline = (gitWorkspace ? gitWorkspace.gitBaseline : active.gitBaseline) ?? null;
     const differentOpenCodeWorktree = context.provider === "opencode" && Boolean(gitWorkspace?.projectRoot)
       && !samePath(gitWorkspace.projectRoot, active.projectRoot ?? "");
-    const applyWorktree = differentOpenCodeWorktree && this.#openCodeClaimWorktree(active);
-    const openCodeWorktreeStart = differentOpenCodeWorktree && !applyWorktree;
+    const openCodeWorktreeStart = differentOpenCodeWorktree && !this.#openCodeSupportsActiveClaim(active);
+    const openCodeProjectRoot = differentOpenCodeWorktree && !openCodeWorktreeStart ? gitWorkspace.projectRoot : null;
     const claimed = await this.measureOperation("task-binding", () => this.taskBoard.claim({
       id: task.id,
       workspaceId: context.workspaceId,
@@ -2235,14 +2244,13 @@ export class HubMcpService {
       operationId,
       operationKind: "claim",
       expectedRevision: task.revision,
-      gitBaseline, forwardCustodyRequestId, openCodeWorktreeStart,
+      gitBaseline, forwardCustodyRequestId, openCodeWorktreeStart, openCodeProjectRoot,
       validateClaimAdmission: validateClaimAdmission ? () => {
         validateClaimAdmission(true);
         this.#assertClaimContinuation(task.id, operationId, forwardCustodyRequestId);
       } : null,
     }));
     if (gitWorkspace) active.gitBaseline = gitWorkspace.gitBaseline;
-    if (applyWorktree) await this.measureOperation("opencode-claim-worktree", () => applyWorktree(gitWorkspace.projectRoot));
     return {
       ...compactTask(claimed),
       claimedTurnId: turnId,
