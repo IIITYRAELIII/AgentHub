@@ -54,6 +54,26 @@ function paintedTileFrame(card, layer, owner) {
   };
 }
 
+function leadingDividerCenter(card) {
+  const group = card.parentElement;
+  if (!group?.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group')) return null;
+  const divider = group.querySelector(":scope > .stream-tab-divider");
+  if (divider && getComputedStyle(divider).visibility === "visible") {
+    const box = divider.getBoundingClientRect();
+    return box.left + box.width / 2;
+  }
+  // The first group owns its leading stroke. A selected inner tab uses the
+  // preceding group's stroke while its own is hidden.
+  const preceding = group.previousElementSibling;
+  const owner = preceding ?? group;
+  const edge = preceding ? "right" : "left";
+  if (!owner.matches(".stream-tab-group:not([hidden])")) return null;
+  const stroke = getComputedStyle(owner, preceding ? "::after" : "::before");
+  if (stroke.content === "none" || stroke.visibility !== "visible") return null;
+  const offset = parseFloat(stroke[edge]) + parseFloat(stroke.width) / 2;
+  return owner.getBoundingClientRect()[edge] + (preceding ? -offset : offset);
+}
+
 function fitContour(card) {
   const layer = card.querySelector(":scope > .stream-effect-layer");
   if (!layer) return;
@@ -74,28 +94,33 @@ function fitContour(card) {
     height: height + top + Number.parseFloat(style.borderBottomWidth),
     cut, edge: 0,
   };
-  const transform = `translate(${frame.x} ${frame.y})`;
+  const compositor = card.querySelector(":scope > .stream-run-compositor");
+  // A separate painted tile or a bevel needs the exact SVG path.
+  const fitted = compositor && ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
+    && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
   const runInset = Math.max(frame.edge, card.hasAttribute("data-interstream-run") ? 1.75 : 1);
-  for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), 4.5]]) {
-    const d = contourPath(frame.width, frame.height, corners, frame.cut, inset);
+  const leading = fitted ? leadingDividerCenter(card) : null;
+  const leadingOutset = Number.isFinite(leading)
+    ? Math.max(0, layer.getBoundingClientRect().left + frame.x + runInset - leading)
+    : 0;
+  for (const [path, inset, outset] of [[outline, runInset, leadingOutset], [layer.querySelector(".stream-frame-inner"), 4.5, 0]]) {
+    const transform = `translate(${frame.x - outset} ${frame.y})`;
+    const d = contourPath(frame.width + outset, frame.height, corners, frame.cut, inset);
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
     if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   }
 
-  const compositor = card.querySelector(":scope > .stream-run-compositor");
   if (!compositor) return;
-  // The CSS ring follows the card border box. A separate painted tile or a
-  // bevel still needs the exact SVG path above.
-  const fitted = ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
-    && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
+  card.style.setProperty("--stream-run-leading-outset", `${leadingOutset}px`);
   if (fitted) {
-    const side = Math.max(frame.width, frame.height);
-    compositor.style.setProperty("--stream-run-left", `${frame.x}px`);
+    const width = frame.width + leadingOutset;
+    const side = Math.max(width, frame.height);
+    compositor.style.setProperty("--stream-run-left", `${frame.x - leadingOutset}px`);
     compositor.style.setProperty("--stream-run-top", `${frame.y}px`);
-    compositor.style.setProperty("--stream-run-width", `${frame.width}px`);
+    compositor.style.setProperty("--stream-run-width", `${width}px`);
     compositor.style.setProperty("--stream-run-height", `${frame.height}px`);
     compositor.style.setProperty("--stream-run-side", `${side}px`);
-    compositor.style.setProperty("--stream-run-scale-x", frame.width / side);
+    compositor.style.setProperty("--stream-run-scale-x", width / side);
     compositor.style.setProperty("--stream-run-scale-y", frame.height / side);
   }
   compositor.toggleAttribute("data-fitted", fitted);
@@ -153,8 +178,7 @@ function start() {
   new MutationObserver(records => {
     for (const record of records) {
       if (record.type === "attributes") {
-        if (record.attributeName === "data-stream-card-width-mode") forCards(record.target, schedule);
-        else schedule(record.target);
+        forCards(record.target, schedule);
         continue;
       }
       for (const node of record.removedNodes) {
@@ -164,7 +188,8 @@ function start() {
         if (node instanceof HTMLElement && node.isConnected) forCards(node, observe);
       }
     }
-  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-interstream-run", "data-stream-card-width-mode"] });
+  }).observe(document.body, { childList: true, subtree: true, attributes: true,
+    attributeFilter: ["data-interstream-run", "data-stream-card-width-mode", "data-stream-card-gap-mode", "data-current"] });
   // A theme switch can change just the corners without resizing the card.
   new MutationObserver(() => forCards(document, schedule)).observe(document.documentElement, {
     attributes: true, attributeFilter: ["data-theme", "data-view", "data-surface"],

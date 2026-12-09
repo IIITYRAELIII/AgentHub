@@ -248,6 +248,12 @@ html[data-view="chat"][data-surface][data-theme] {
   --stream-tab-inline-padding: 0.5rem;
 }
 
+&:is([data-theme="nexus"], [data-theme="nexus-sky"])
+  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running] {
+  overflow: clip;
+  overflow-clip-margin: border-box var(--stream-run-leading-outset, 0px);
+}
+
 .stream-tabs-track .stream-tab:hover,
 .stream-tabs-track .stream-tab:focus-visible {
   background: var(--dialog-control-hover) !important;
