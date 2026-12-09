@@ -2905,6 +2905,12 @@ async function controlTransport(action, params = {}, signal) {
 window.AgentHubVoiceControl = Object.freeze({
   request: (action, params, signal) => control(action, { ...params, clientTraceId: params.id }, { signal }),
   openInBrowser: ({ id, language, ticket }) => bridgeCall("voice-dictation-window", { recordingId: id, language, ticket }),
+  async initializeLanguage(signal) {
+    const snapshot = await control("update-setting", { name: "voiceInputLanguage", value: "en-US", initialize: true }, { signal });
+    applySnapshot(snapshot);
+    if (!snapshot?.settings?.voiceInputLanguage) throw new Error("Hub не подтвердил язык диктовки.");
+    return snapshot.setting?.changed === true && snapshot.settings.voiceInputLanguage === "en-US";
+  },
   async saveLanguage(value, signal) {
     const snapshot = await control("update-setting", { name: "voiceInputLanguage", value }, { signal });
     applySnapshot(snapshot);

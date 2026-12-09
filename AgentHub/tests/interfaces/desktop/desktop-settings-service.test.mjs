@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DesktopSettingsService } from "../../../src/interfaces/desktop/desktop-settings-service.mjs";
+import { AgentPreferencesStore } from "../../../src/application/agent-preferences-store.mjs";
 
 test("Desktop settings service saves the dictation language independently of Stream selection", async () => {
-  let language;
+  let preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
   const saved = [];
   const noop = () => {};
-  const service = new DesktopSettingsService({
+  const dependencies = {
     isSelected: () => false, selectedTask: () => ({}), switchProvider: noop, isCodex: noop,
     threadId: noop, isCompacting: noop, switchCodexModel: noop, switchClaudeModel: noop,
-    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: async () => { saved.push(language); },
+    updateCodexThreadSettings: noop, createCodexThread: noop, saveState: async () => { saved.push(preferences.snapshot()); },
     getCodexReasoning: noop, setCodexReasoning: noop, getClaudeReasoning: noop, setClaudeReasoning: noop,
     getCodexMode: noop, setCodexMode: noop, getClaudeMode: noop, setClaudeMode: noop,
     getAutoApprove: noop, setAutoApprove: noop, getIncludeClaudeUsage: noop, setIncludeClaudeUsage: noop,
@@ -19,12 +20,24 @@ test("Desktop settings service saves the dictation language independently of Str
     getPinnedWorkspaceStreams: noop, setPinnedWorkspaceStreams: noop,
     getQuickMessages: noop, setQuickMessages: noop, getQuickMessageActionMode: noop, setQuickMessageActionMode: noop,
     projectUsage: noop, findProjectIndex: noop, switchProject: noop,
-    snapshot: async () => ({ settings: { voiceInputLanguage: language } }),
-    preferences: { setVoiceInputLanguage(value) { language = value; return { changed: true }; } },
-  });
-  const result = await service.update({ name: "voiceInputLanguage", value: "ru-RU", streamId: "old-stream" });
-  assert.deepEqual(saved, ["ru-RU"]);
+    snapshot: async () => ({ settings: { voiceInputLanguage: preferences.voiceInputLanguage } }),
+  };
+  const service = new DesktopSettingsService({ ...dependencies, preferences });
+  const setting = { name: "voiceInputLanguage" };
+  const firstUse = { ...setting, value: "en-US", initialize: true };
+  const results = await Promise.all([service.update(firstUse), service.update(firstUse)]);
+  assert.deepEqual(results.map(result => result.setting.changed), [true, false]);
+  assert.equal(saved[0].voiceInputLanguage, "en-US");
+  assert.equal(saved.length, 1);
+
+  preferences = new AgentPreferencesStore({ normalizeCodexModel: value => value });
+  preferences.restore(saved[0]);
+  const restored = new DesktopSettingsService({ ...dependencies, preferences });
+  assert.equal((await restored.update(firstUse)).setting.changed, false);
+  const result = await restored.update({ ...setting, value: "ru-RU", streamId: "old-stream" });
   assert.equal(result.settings.voiceInputLanguage, "ru-RU");
+  assert.equal((await restored.update(firstUse)).settings.voiceInputLanguage, "ru-RU");
+  assert.deepEqual(saved.map(snapshot => snapshot.voiceInputLanguage), ["en-US", "ru-RU"]);
 });
 
 test("Desktop settings service rejects a stale task-scoped mutation", async () => {

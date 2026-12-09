@@ -6,6 +6,7 @@ import { DEFAULT_VOICE_INPUT_LANGUAGE, VOICE_INPUT_LANGUAGES } from "../../domai
 const origin = "http://127.0.0.1:48921";
 const componentTimeout = "90s";
 const provisioningLaunchTimeoutMs = 115_000;
+const warmIdleMs = 30_000;
 
 function sodaPreferencePrefix(language) {
   if (!VOICE_INPUT_LANGUAGES.includes(language)) throw new Error("Неизвестный язык голосового ввода");
@@ -302,22 +303,96 @@ export async function recognizeChromiumDictation({ dataDir, bytes, signal, langu
   if (!await chromiumDictationPackageAvailable({ dataDir, language })) {
     throw new Error("Пакет диктовки ещё не загружен. Нажми микрофон, чтобы загрузить его.");
   }
-  return withDictationProfile({ dataDir, language, signal, trace }, async context => {
-    await context.route("**/*", route => route.request().url() === origin + "/"
-      ? route.fulfill({ contentType: "text/html", body: "<!doctype html><meta charset=utf-8>" })
-      : route.abort());
-    const started = performance.now();
-    let result;
-    try {
-      const page = await context.newPage();
-      await page.goto(origin);
-      result = await page.evaluate(recognize, { language, audio: bytes.toString("base64") });
-    } catch (error) {
-      trace?.("voice-dictation-engine", performance.now() - started, "failed", { result: signal.aborted ? "aborted" : "page-error" });
-      throw error;
-    }
-    trace?.("voice-dictation-engine", performance.now() - started, result.text ? "succeeded" : "failed", result.diagnostics);
-    if (result.error) throw new Error(result.error);
-    return result.text;
-  });
+  return withDictationProfile({ dataDir, language, signal, trace }, context =>
+    recognizeOnPage(() => openDictationPage(context), bytes, language, signal, trace));
+}
+
+async function openDictationPage(context) {
+  await context.route("**/*", route => route.request().url() === origin + "/"
+    ? route.fulfill({ contentType: "text/html", body: "<!doctype html><meta charset=utf-8>" })
+    : route.abort());
+  const page = await context.newPage();
+  await page.goto(origin);
+  return page;
+}
+
+async function recognizeOnPage(getPage, bytes, language, signal, trace) {
+  const started = performance.now();
+  let result;
+  try {
+    const page = await getPage();
+    result = await page.evaluate(recognize, { language, audio: bytes.toString("base64") });
+  } catch (error) {
+    trace?.("voice-dictation-engine", performance.now() - started, "failed", { result: signal.aborted ? "aborted" : "page-error" });
+    throw error;
+  }
+  trace?.("voice-dictation-engine", performance.now() - started, result.text ? "succeeded" : "failed", result.diagnostics);
+  if (result.error) throw new Error(result.error);
+  return result.text;
+}
+
+export function createChromiumDictationEngine(dataDir) {
+  // The dictation service serializes entry to this profile. A warm page is empty and is used at most once.
+  let prepared;
+
+  async function closePrepared() {
+    const session = prepared;
+    if (!session) return;
+    prepared = undefined;
+    clearTimeout(session.timer);
+    session.release();
+    await session.closed;
+  }
+
+  return {
+    async warm(language, signal, trace) {
+      if (prepared?.language === language && !prepared.expired) return;
+      await closePrepared();
+      const started = performance.now();
+      const ready = Promise.withResolvers();
+      const idle = Promise.withResolvers();
+      const session = { language, release: idle.resolve, expired: false };
+      prepared = session;
+      session.closed = withDictationProfile({ dataDir, language, signal, trace }, async context => {
+        const page = await openDictationPage(context);
+        session.timer = setTimeout(() => {
+          session.expired = true;
+          idle.resolve();
+        }, warmIdleMs).unref();
+        ready.resolve(page);
+        await idle.promise;
+      });
+      void session.closed.catch(ready.reject);
+      try {
+        session.page = await ready.promise;
+        trace?.("voice-dictation-warm-page", performance.now() - started, "succeeded");
+      } catch (error) {
+        prepared = undefined;
+        trace?.("voice-dictation-warm-page", performance.now() - started, "failed");
+        throw error;
+      }
+    },
+    async preparePackage(language, signal, trace) {
+      await closePrepared();
+      return prepareChromiumDictation({ dataDir, language, signal, trace });
+    },
+    async recognize(bytes, signal, language, trace) {
+      const session = prepared;
+      if (session?.language !== language || session.expired || session.page.isClosed()) {
+        await closePrepared();
+        return recognizeChromiumDictation({ dataDir, bytes, signal, language, trace });
+      }
+      clearTimeout(session.timer);
+      trace?.("voice-dictation-warm-reuse", 0, "succeeded");
+      const abort = () => session.release();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        signal.throwIfAborted();
+        return await recognizeOnPage(() => session.page, bytes, language, signal, trace);
+      } finally {
+        signal.removeEventListener("abort", abort);
+        await closePrepared();
+      }
+    },
+  };
 }

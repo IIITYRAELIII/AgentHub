@@ -1,3 +1,5 @@
+import { DEFAULT_VOICE_INPUT_LANGUAGE } from "../../domain/voice-input-language.mjs";
+
 // Applies Desktop/Mini App settings through injected application operations.
 function requiredFunction(value, name) {
   if (typeof value !== "function") throw new TypeError(`${name} is required`);
@@ -147,8 +149,16 @@ export class DesktopSettingsService {
       d.setQuickMessageActionMode(value);
       await d.saveState();
     } else if (name === "voiceInputLanguage") {
-      ({ changed } = d.preferences.setVoiceInputLanguage(value));
-      await d.saveState();
+      if (params.initialize === true) {
+        // Store the default before offering the picker. Cancelling leaves this setting in place.
+        if (d.preferences.voiceInputLanguage == null) {
+          ({ changed } = d.preferences.setVoiceInputLanguage(DEFAULT_VOICE_INPUT_LANGUAGE));
+          await d.saveState();
+        }
+      } else {
+        ({ changed } = d.preferences.setVoiceInputLanguage(value));
+        await d.saveState();
+      }
     } else if (name === "project") {
       const index = d.findProjectIndex(value);
       if (index < 0) throw new Error("Проект не найден");

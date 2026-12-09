@@ -10574,12 +10574,14 @@ function renderVoiceLanguage(select, selected) {
 }
 
 function askVoiceLanguage(language, download = false) {
+  if (voiceLanguageDialog.open) return Promise.resolve(null);
   const select = voiceLanguageDialog.querySelector("[data-voice-language-choice]");
   const copy = voiceLanguageDialog.querySelector("[data-voice-language-copy]");
   const accept = voiceLanguageDialog.querySelector("[data-voice-language-accept]");
   voiceLanguageDialog.querySelector("[data-voice-language-title]").textContent =
     download ? "Загрузить пакет диктовки?" : "Язык голосового ввода";
   select.form.hidden = download;
+  voiceLanguageDialog.querySelector("[data-voice-language-hint]").hidden = download;
   copy.hidden = !download;
   copy.textContent = download ? voiceLanguageLabel(language) + ". Пакет загрузится на сервер Hub." : "";
   accept.textContent = download ? "Загрузить" : "Сохранить";
@@ -10591,6 +10593,15 @@ function askVoiceLanguage(language, download = false) {
   }, { once: true }));
 }
 
+async function offerVoicePackage(language, id, signal, onDownload) {
+  const download = await askVoiceLanguage(language, true);
+  if (!download) return false;
+  onDownload?.();
+  const status = await window.AgentHubVoiceControl.request("voice-dictation-package", { download, id }, signal);
+  if (status.language === download && !status.installed) throw new Error("Пакет диктовки ещё не загружен.");
+  return true;
+}
+
 async function prepareVoiceLanguage(id, signal) {
   const control = window.AgentHubVoiceControl;
   for (;;) {
@@ -10598,18 +10609,14 @@ async function prepareVoiceLanguage(id, signal) {
     const admission = await control.request("voice-dictation-start", { id }, signal);
     if (admission.admitted) return { id, language: admission.language, ticket: admission.ticket };
     if (!admission.configured) {
+      if (!await control.initializeLanguage(signal)) continue;
       const language = await askVoiceLanguage(admission.language);
       if (!language) return null;
       await control.saveLanguage(language, signal);
       continue;
     }
-    const download = await askVoiceLanguage(admission.language, true);
-    if (!download) return null;
-    voiceRecordingLabel("Загружаю пакет диктовки…");
-    const packageStatus = await control.request("voice-dictation-package", { download, id }, signal);
-    if (packageStatus.language === download && !packageStatus.installed) {
-      throw new Error("Пакет диктовки ещё не загружен.");
-    }
+    const downloading = () => voiceRecordingLabel("Загружаю пакет диктовки…");
+    if (!await offerVoicePackage(admission.language, id, signal, downloading)) return null;
   }
 }
 
@@ -10618,7 +10625,13 @@ voiceLanguageSetting?.addEventListener("change", async () => {
   savingVoiceLanguage = true;
   voiceLanguageSetting.disabled = true;
   voiceLanguageSetting.__themedSelect?.render();
-  try { await window.AgentHubVoiceControl.saveLanguage(value); }
+  try {
+    const control = window.AgentHubVoiceControl;
+    const id = crypto.randomUUID();
+    await control.saveLanguage(value);
+    const status = await control.request("voice-dictation-package", { id });
+    if (status.language === value && !status.installed) await offerVoicePackage(value, id);
+  }
   catch (error) { showToast(error.message); }
   finally {
     savingVoiceLanguage = false;

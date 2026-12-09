@@ -114,3 +114,26 @@ test("failed recognition retains content-free timing under the original recordin
   ]);
   assert.ok(traces.every(span => span.monotonicDurationMs >= 0));
 });
+
+test("recognizer warmup overlaps capture without delaying admission or stacking jobs", async () => {
+  const actor = { source: "trusted-device", userId: "owner", deviceId: "device-a" };
+  const id = "287a2612-3913-40e8-9d28-7ac0b2f3fdea";
+  const otherId = "0142c7af-443d-4c8f-a269-8428a650e62a";
+  const warmed = Promise.withResolvers();
+  const steps = [];
+  const service = createVoiceDictationService({
+    getLanguage: () => "ru-RU",
+    packageAvailable: () => true,
+    warmRecognizer: async locale => { steps.push(["warm", locale]); await warmed.promise; },
+    recognize: (_bytes, _signal, locale) => { steps.push(["recognize", locale]); return "Текст"; },
+  });
+  const { language, ticket, admitted } = await service.start({ id }, actor);
+  assert.equal(admitted, true);
+  assert.equal((await service.start({ id: otherId }, actor)).admitted, true);
+  service.chunk({ id, index: 0, audio: Buffer.from("audio").toString("base64"), language, ticket }, actor);
+  const result = service.finish({ id, count: 1, language }, actor);
+  assert.deepEqual(steps, [["warm", "ru-RU"]]);
+  warmed.resolve();
+  assert.deepEqual(await result, { text: "Текст" });
+  assert.deepEqual(steps, [["warm", "ru-RU"], ["recognize", "ru-RU"]]);
+});
