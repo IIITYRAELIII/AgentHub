@@ -107,7 +107,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
     actionSignal.throwIfAborted();
     if (hub) unavailableProbes = 0;
     else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) {
-      if (reopening) throw new Error("The local Agent Hub listener did not prove readiness");
+      if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
       return;
     }
     if (hub && sessionConfirmed && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
@@ -120,7 +120,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
           await hub.target.restoreSession(context, page);
         } catch (error) {
           if (!actionSignal.aborted) record(phase, error);
-          throw error;
+          return { refreshError: error };
         }
         sessionConfirmed = true;
       }
@@ -174,8 +174,13 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
       },
     },
   });
-  const control = new DesktopControlServer({ runtimeRoot: windowRoot(layout.root), handler: ({ action, params }) => {
-    if (action === "refresh-window") return synchronize(signal, true).then(() => ({ refreshed: true }));
+  const control = new DesktopControlServer({ runtimeRoot: windowRoot(layout.root), handler: async ({ action, params }) => {
+    if (action === "refresh-window") {
+      // The poll may share the same probe. Only the shortcut receives its refresh failure.
+      const outcome = await synchronize(signal, true);
+      if (outcome) throw outcome.refreshError;
+      return { refreshed: true };
+    }
     if (action !== "browser-session" && action !== "browser-call") throw new Error("Unknown Chromium window action");
     if (!sessionConfirmed || unavailableProbes > 0) {
       if (action === "browser-session") return unavailable();
