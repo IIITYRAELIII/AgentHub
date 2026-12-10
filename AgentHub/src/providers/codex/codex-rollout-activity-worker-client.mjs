@@ -54,7 +54,7 @@ function createRolloutWorkerClient(admission = false) {
         if (!message.ok) reads.failures++;
         reads.streamBytes += message.readMetrics.streamBytes;
         if (message.readMetrics.kind === "activity") {
-          const { caller, scan, forced, streamBytes } = message.readMetrics;
+          const { caller, scan, forced, streamBytes, proofBytes } = message.readMetrics;
           // A coalesced read belongs to the request that opened the worker stream.
           const key = (activityCallers.has(caller) ? caller : "other") + "." + scan;
           const totals = activityScans.get(key) ?? { replies: 0, failures: 0, forcedReplies: 0, streamBytes: 0 };
@@ -62,6 +62,7 @@ function createRolloutWorkerClient(admission = false) {
           if (!message.ok) totals.failures++;
           if (forced) totals.forcedReplies++;
           totals.streamBytes += streamBytes;
+          if (proofBytes) totals.proofBytes = (totals.proofBytes ?? 0) + proofBytes;
           activityScans.set(key, totals);
         }
       }
@@ -148,6 +149,7 @@ const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = cre
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
 const { request: requestExactTraceWorker } = createRolloutWorkerClient();
 const { request: requestVisualizationWorker } = createRolloutWorkerClient();
+const { request: requestAttachmentRecoveryWorker } = createRolloutWorkerClient();
 
 const MAX_ADMISSION_READS = 8;
 const admissionReads = new Map();
@@ -181,6 +183,10 @@ export function readCodexRolloutActivityInWorker(rolloutPath, options = {}) {
 export function readCodexTerminalRolloutInWorker(rolloutPath, options, timing) {
   const request = rolloutWorkerBusy() || terminalWorkerBusy() ? requestTerminalWorker : requestWorker;
   return request("read", { rolloutPath, options }, timing);
+}
+
+export function readCodexAttachmentRecoveryInWorker(rolloutPath, options) {
+  return requestAttachmentRecoveryWorker("read", { rolloutPath, options });
 }
 
 export function pinCodexRolloutActivityCacheInWorker(rolloutPath) {

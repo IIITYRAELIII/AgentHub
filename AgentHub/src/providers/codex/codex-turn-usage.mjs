@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { serialize, deserialize } from "node:v8";
 import { homedir } from "node:os";
@@ -987,15 +988,20 @@ export async function readCodexRecentTerminalTurns(transcriptPath, {
   );
 }
 
-async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, { signal, onRead } = {}) {
+async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, {
+  signal, onRead, acceptBytes,
+} = {}) {
   let pendingParts = [];
   let pendingLength = 0;
   let bytesRead = 0;
 
   const acceptLine = (buffer, start, end) => {
     if (end === start || (end === start + 1 && buffer[start] === 0x0d)) return;
+    if (acceptBytes && !acceptBytes(buffer.subarray(start, end))) return;
     try {
-      acceptEntry(JSON.parse(buffer.toString("utf8", start, end)));
+      const entry = JSON.parse(buffer.toString("utf8", start, end));
+      if (acceptBytes) acceptEntry(entry, buffer.subarray(start, end));
+      else acceptEntry(entry);
     } catch {
       // Ignore one malformed complete line without losing later JSONL records.
     }
@@ -1035,6 +1041,62 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
       ? pendingParts[0]
       : Buffer.concat(pendingParts, pendingLength),
   };
+}
+
+const ATTACHMENT_RECOVERY_RECORD_MARKERS = [
+  "task_started", "task_complete", "turn_aborted", "imagegen", "image_generation_end",
+  "image_gen.generation", "custom_tool_call_output", "customToolCallOutput",
+  "function_call_output", "functionCallOutput", "\\u",
+].map(value => Buffer.from(value));
+
+export async function scanCodexAttachmentRecoveryRollout(input, state) {
+  const { turns, owners, resolvedImageResults } = state;
+  const ensureTurn = id => {
+    if (!turns.has(id)) turns.set(id, {
+      started: false, status: "", completed: new Set(), paths: new Set(), pending: new Set(),
+    });
+    return turns.get(id);
+  };
+  const accept = (entry, bytes) => {
+    const lifecycle = entry?.type === "event_msg" ? entry.payload?.type : "";
+    const lifecycleId = lifecycle ? String(entry.payload?.turn_id ?? "").trim() : "";
+    if (lifecycleId && lifecycle === "task_started") ensureTurn(lifecycleId).started = true;
+    const status = lifecycleTerminalStatus(lifecycle, entry?.payload);
+    if (lifecycleId && status) ensureTurn(lifecycleId).status = status;
+
+    const exactId = entryTurnId(entry);
+    const callStarted = imageGenerationCallId(entry);
+    if (callStarted && exactId) {
+      rememberImageGenerationCallOwner(owners, callStarted, exactId);
+      ensureTurn(exactId).pending.add(callStarted);
+    }
+    const completedId = completedImageGenerationId(entry);
+    const paths = generatedImageOutputPaths(entry);
+    if (!completedId && !paths.length) return;
+    const callId = String(entry.payload?.call_id ?? "").trim();
+    const ownerId = exactId || imageGenerationCallOwnerTurnId(owners, callId);
+    const digest = callId && createHash("sha256").update(bytes).digest("hex");
+    const previousOwner = digest && resolvedImageResults.get(digest);
+    if (previousOwner) {
+      if ((ownerId && ownerId !== previousOwner) || (!ownerId && owners.has(callId))) state.ambiguousImage = true;
+      return;
+    }
+    if (!ownerId) {
+      state.ambiguousImage = true;
+      return;
+    }
+    const turn = ensureTurn(ownerId);
+    if (digest) resolvedImageResults.set(digest, ownerId);
+    if (completedId) turn.completed.add(completedId);
+    for (const file of paths) turn.paths.add(file);
+    if (paths.length) {
+      consumeImageGenerationCallOwner(owners, callId, ownerId);
+      turn.pending.delete(callId);
+    }
+  };
+  return scanJsonlChunks(input, accept, Number.POSITIVE_INFINITY, {
+    acceptBytes: line => ATTACHMENT_RECOVERY_RECORD_MARKERS.some(marker => line.includes(marker)),
+  });
 }
 
 export async function scanCodexTerminalEventsFromOffset(transcriptPath, {

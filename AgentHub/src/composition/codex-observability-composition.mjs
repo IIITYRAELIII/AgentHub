@@ -32,6 +32,7 @@ import { CodexUsageTracker } from "../providers/codex/codex-usage-tracker.mjs";
 import { ContextCompactionTracker } from "../providers/codex/context-compaction-tracker.mjs";
 import {
   readCodexRolloutActivity,
+  readCodexAttachmentRecoveryActivity,
   readCodexTerminalAttachmentActivity,
 } from "../providers/codex/codex-rollout-activity.mjs";
 import {
@@ -158,6 +159,7 @@ export function createCodexObservabilityComposition({
       ...options, readCaller: "terminalAttachment",
     }),
     readTerminalRolloutActivity: readCodexTerminalAttachmentActivity,
+    readAttachmentRecoveryActivity: readCodexAttachmentRecoveryActivity,
     importAttachments: importCodexAssistantAttachments,
   });
   const generatedImages = createCodexGeneratedImageCapture({

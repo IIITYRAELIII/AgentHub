@@ -28,10 +28,12 @@ import { latestTurnExchangeUser } from "../../domain/run-activity.mjs";
 import { codexParentThreadId } from "./codex-subagent-accounting.mjs";
 import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
+import { scanCodexAttachmentRecoveryRollout } from "./codex-turn-usage.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
   readCodexTerminalRolloutInWorker,
+  readCodexAttachmentRecoveryInWorker,
   readCodexAdmissionActivityInWorker,
 } from "./codex-rollout-activity-worker-client.mjs";
 
@@ -1619,8 +1621,116 @@ function exactTerminalKnown(cached, turnId) {
     || (cached?.scannedTerminalTurnIds ?? []).includes(turnId);
 }
 
-export function readCodexRolloutActivityOnCurrentThread(rolloutPath, options, readMetrics) {
+export async function readCodexRolloutActivityOnCurrentThread(rolloutPath, options, readMetrics) {
+  const { attachmentRecoveryThreadId: threadId, exactTerminalTurnId: turnId } = options ?? {};
+  if (threadId && turnId) {
+    const info = await stat(rolloutPath).catch(() => null);
+    if (info?.size > CODEX_EXACT_TERMINAL_COLD_SCAN_MAX_BYTES) {
+      return readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics);
+    }
+  }
   return scanRolloutActivity(rolloutPath, options, readMetrics);
+}
+
+const attachmentRecoveryIndexes = new Map();
+const ATTACHMENT_RECOVERY_INDEXED_FILES = 16;
+const ATTACHMENT_RECOVERY_READ_BYTES = 1024 * 1024;
+
+async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics) {
+  const key = codexActivityReadPathKey(rolloutPath);
+  const cached = attachmentRecoveryIndexes.get(key);
+  if (cached?.threadId === threadId && sameRolloutFile(cached.info, info)
+    && sameRolloutRevision(cached.info, info) && cached.verified) {
+    if (readMetrics) readMetrics.scan = "attachmentRecoveryCached";
+    attachmentRecoveryIndexes.delete(key);
+    attachmentRecoveryIndexes.set(key, cached);
+    return attachmentRecoveryActivity(cached, turnId);
+  }
+  const handle = await open(rolloutPath, "r").catch(() => null);
+  if (!handle) return { sourceUnavailable: true };
+  try {
+    const opened = await handle.stat();
+    if (!sameRolloutFile(info, opened) || !sameRolloutRevision(info, opened)) return { sourceUnavailable: true };
+    const generation = await rolloutObservationGeneration(rolloutPath, info,
+      CODEX_ROLLOUT_PROVENANCE_BYTES, { handle, expectedSessionId: threadId });
+    if (!generation) return { sourceUnavailable: true };
+
+    // Growth and unchanged sample records cannot prove there were no image
+    // records inserted elsewhere in the old prefix. Check its raw bytes once
+    // per observed revision, without decoding or reparsing that prefix.
+    const reusable = cached?.generation === generation && sameRolloutFile(cached.info, info)
+      && info.size >= cached.info.size;
+    const extendsIndex = reusable && await matchesAttachmentRecoveryPrefix(handle, cached, readMetrics);
+    const index = extendsIndex ? cached : {
+      offset: 0, turns: new Map(), owners: new Map(), resolvedImageResults: new Map(), ambiguousImage: false,
+    };
+    const prefixSize = extendsIndex ? cached.info.size : 0;
+    const hash = extendsIndex ? cached.hash.copy() : createHash("sha256");
+    // Keep an in-progress index out of the cache until the read finishes.
+    attachmentRecoveryIndexes.delete(key);
+    if (readMetrics) readMetrics.scan = extendsIndex ? "attachmentRecoveryAppend" : "attachmentRecoveryIndex";
+    if (index.offset < info.size) {
+      async function* readRecords() {
+        let position = index.offset;
+        const input = handle.createReadStream({
+          start: position, end: info.size - 1, autoClose: false, highWaterMark: ATTACHMENT_RECOVERY_READ_BYTES,
+        });
+        for await (const chunk of input) {
+          // A partial last line can be reparsed from the old prefix.
+          hash.update(chunk.subarray(Math.max(0, prefixSize - position)));
+          position += chunk.length;
+          if (readMetrics) readMetrics.streamBytes += chunk.length;
+          yield chunk;
+        }
+      }
+      const { bytesRead, pending } = await scanCodexAttachmentRecoveryRollout(readRecords(), index);
+      if (index.offset + bytesRead !== info.size) return { sourceUnavailable: true };
+      index.offset += bytesRead - pending.length;
+    }
+
+    const after = await stat(rolloutPath).catch(() => null);
+    if (!after || !sameRolloutFile(info, after) || after.size < info.size) return { sourceUnavailable: true };
+    index.verified = sameRolloutRevision(info, after);
+    index.info = info;
+    index.generation = generation;
+    index.threadId = threadId;
+    index.hash = hash;
+    index.digest = hash.copy().digest("hex");
+    attachmentRecoveryIndexes.set(key, index);
+    if (attachmentRecoveryIndexes.size > ATTACHMENT_RECOVERY_INDEXED_FILES) {
+      attachmentRecoveryIndexes.delete(attachmentRecoveryIndexes.keys().next().value);
+    }
+    if (!index.verified) return { sourceUnavailable: true };
+    return attachmentRecoveryActivity(index, turnId);
+  } finally { await handle.close(); }
+}
+
+async function matchesAttachmentRecoveryPrefix(handle, cached, readMetrics) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(ATTACHMENT_RECOVERY_READ_BYTES);
+  for (let position = 0; position < cached.info.size;) {
+    const length = Math.min(buffer.length, cached.info.size - position);
+    const { bytesRead } = await handle.read(buffer, 0, length, position);
+    if (readMetrics) readMetrics.proofBytes = (readMetrics.proofBytes ?? 0) + bytesRead;
+    if (!bytesRead) return false;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("hex") === cached.digest;
+}
+
+function attachmentRecoveryActivity(index, turnId) {
+  const turn = index.turns.get(turnId);
+  const full = index.offset === index.info.size;
+  return {
+    terminalStatusesByTurnId: full && turn?.started && turn.status ? { [turnId]: turn.status } : {},
+    generatedImageSources: {
+      [turnId]: [...(turn?.paths ?? [])].map(value => ({ type: "generated-path", value })),
+    },
+    ambiguousGeneratedImageOwner: index.ambiguousImage,
+    pendingGeneratedImageTurnIds: turn?.pending.size ? [turnId] : [],
+    expectedGeneratedImageCount: turn?.completed.size ?? 0,
+  };
 }
 
 async function restoreDeferredImages(rolloutPath, checkpoint, info, readMetrics) {
@@ -2295,6 +2405,10 @@ export function readCodexAdmissionActivity(rolloutPath, threadId = "", deadlineA
 
 export function readCodexTerminalAttachmentActivity(rolloutPath, options, onTiming) {
   return readCodexTerminalRolloutInWorker(rolloutPath, { ...options, readCaller: "terminalAttachment" }, onTiming);
+}
+
+export function readCodexAttachmentRecoveryActivity(rolloutPath, options) {
+  return readCodexAttachmentRecoveryInWorker(rolloutPath, { ...options, readCaller: "terminalAttachment" });
 }
 
 export function readCodexRolloutActivity(rolloutPath, options = {}) {

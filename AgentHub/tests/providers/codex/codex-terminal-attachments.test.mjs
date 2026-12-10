@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 
 import { TerminalTurnCommitService } from "../../../src/application/terminal-turn-commit-service.mjs";
 import { TurnEndDeliveryService } from "../../../src/application/turn-end-delivery-service.mjs";
@@ -16,9 +16,11 @@ import {
 } from "../../../src/providers/codex/codex-terminal-attachments.mjs";
 import {
   parseCodexRolloutActivity,
+  readCodexAttachmentRecoveryActivity,
   readCodexRolloutActivityOnCurrentThread,
 } from "../../../src/providers/codex/codex-rollout-activity.mjs";
 import { CodexLifecycleController } from "../../../src/providers/codex/codex-lifecycle-controller.mjs";
+import { codexRolloutActivityScanDiagnostics } from "../../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { handleCodexStopHook } from "../../../src/providers/codex/codex-stop-hook.mjs";
 import { readCodexTurnUsage } from "../../../src/providers/codex/codex-turn-usage.mjs";
 
@@ -533,6 +535,126 @@ test("background completeness verification preserves a known image if the rollou
     "turn-1", { verifySnapshotCompleteness: true });
   assert.deepEqual(result, [{ id: early.value }]);
   assert.equal(errors.length, 1);
+});
+
+test("attachment recovery settles old exact turns outside the tail of a large rollout", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-attachment-large-rollout-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const entry = (type, payload) => JSON.stringify({ type, payload }) + "\n";
+  const event = (type, turn_id, details = {}) => entry("event_msg", { type, turn_id, ...details });
+  const done = turnId => event("task_complete", turnId, { last_agent_message: "Done" });
+  const imagePath = "C:/generated/for-original.png";
+  const imageOutput = entry("response_item", { type: "custom_tool_call_output", call_id: "original-image",
+    output: [{ type: "input_text", text: `Generated images are saved to disk as ${imagePath}` }],
+  });
+  const textStart = event("task_started", "text-turn");
+  const replacedPath = "C:/generated/for-rewritten-turn.png";
+  const insertedImage = event("image_generation_end", "rewritten-turn", {
+    saved_path: replacedPath, call_id: "rewritten-image", status: "completed",
+  });
+  const neutralRecord = entry("metadata", { ignored: "x".repeat(
+    Buffer.byteLength(insertedImage) - Buffer.byteLength(entry("metadata", { ignored: "" })),
+  ) });
+  const rewrittenStart = event("task_started", "rewritten-turn");
+  await writeFile(rolloutPath, entry("session_meta", { id: "original-thread" }));
+  const file = await open(rolloutPath, "r+");
+  try {
+    for (let mib = 1; mib <= 246; mib++) await file.write("\n", mib * 1024 * 1024 - 1);
+  } finally { await file.close(); }
+  await appendFile(rolloutPath, "\n"
+    + textStart + done("text-turn")
+    + event("task_started", "image-turn")
+    + entry("response_item", { type: "custom_tool_call", name: "imagegen", call_id: "original-image", turn_id: "image-turn" })
+    + imageOutput
+    + done("image-turn")
+    + event("task_started", "pending-turn")
+    + entry("response_item", { type: "custom_tool_call", name: "imagegen", call_id: "pending", turn_id: "pending-turn" })
+    + done("pending-turn")
+    + event("task_started", "newer-turn")
+    + rewrittenStart);
+  const neutralOffset = (await stat(rolloutPath)).size;
+  await appendFile(rolloutPath, neutralRecord + done("rewritten-turn"));
+  const filler = entry("metadata", { ignored: "x".repeat(256 * 1024) });
+  await appendFile(rolloutPath, filler.repeat(68) + done("newer-turn"));
+  const tail = await readCodexRolloutActivityOnCurrentThread(rolloutPath, {
+    tailBytes: CODEX_TERMINAL_ATTACHMENT_TAIL_BYTES, exactTerminalTurnId: "text-turn",
+    includeHistoricalImages: false, freshnessMs: Infinity,
+  });
+  assert.equal(tail.terminalStatusesByTurnId["text-turn"], undefined);
+  assert.equal(tail.terminalStatusesByTurnId["newer-turn"], "completed");
+  const imported = [];
+  const resolver = createCodexTerminalAttachmentResolver({
+    readAttachmentRecoveryActivity: readCodexAttachmentRecoveryActivity,
+    readRolloutActivity: () => assert.fail("historical recovery used the bounded tail"),
+    importAttachments(sources) {
+      imported.push(...sources);
+      return sources.map(() => ({ id: "codex-generated-original.png" }));
+    },
+  });
+  async function resolve(turnId, threadId = "original-thread") {
+    let settled = false;
+    const items = await resolver({ rolloutPath, threadId, historicalRecovery: true }, turnId, {
+      verifySnapshotCompleteness: true,
+      onSettled: () => { settled = true; },
+    });
+    return { settled, items };
+  }
+  const fullScan = "terminalAttachment.attachmentRecoveryIndex";
+  const appendScan = "terminalAttachment.attachmentRecoveryAppend";
+  const cachedScan = "terminalAttachment.attachmentRecoveryCached";
+  const before = codexRolloutActivityScanDiagnostics();
+  const initialSize = (await stat(rolloutPath)).size;
+  assert.deepEqual(await resolve("text-turn"), { settled: true, items: [] });
+  assert.deepEqual(await resolve("rewritten-turn"), { settled: true, items: [] });
+  assert.deepEqual(await resolve("pending-turn"), { settled: false, items: [] });
+  assert.deepEqual(await resolve("image-turn", "different-thread"), { settled: false, items: [] });
+  assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
+  assert.deepEqual(imported, [{ type: "generated-path", value: imagePath }]);
+  await appendFile(rolloutPath, imageOutput);
+  assert.deepEqual(await resolve("text-turn"), { settled: true, items: [] });
+  assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
+  const latePath = "C:/generated/for-pending.png";
+  const append = event("image_generation_end", "pending-turn", {
+    saved_path: latePath, call_id: "pending", status: "completed",
+  });
+  const cut = Math.floor(append.length / 2);
+  await appendFile(rolloutPath, append.slice(0, cut));
+  assert.deepEqual(await resolve("pending-turn"), { settled: false, items: [] });
+  await appendFile(rolloutPath, append.slice(cut));
+  assert.deepEqual(await resolve("pending-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
+  assert.deepEqual(imported.at(-1), { type: "generated-path", value: latePath });
+  const after = codexRolloutActivityScanDiagnostics();
+  assert.equal(after[fullScan].replies - (before[fullScan]?.replies ?? 0), 1);
+  assert.equal(after[appendScan].streamBytes - (before[appendScan]?.streamBytes ?? 0),
+    Buffer.byteLength(imageOutput) + cut + Buffer.byteLength(append));
+  assert.equal(after[appendScan].proofBytes - (before[appendScan]?.proofBytes ?? 0),
+    3 * initialSize + 2 * Buffer.byteLength(imageOutput) + cut);
+  assert.equal(after[cachedScan].streamBytes - (before[cachedScan]?.streamBytes ?? 0), 0);
+  assert.equal((after[cachedScan].proofBytes ?? 0) - (before[cachedScan]?.proofBytes ?? 0), 0);
+
+  const insert = await open(rolloutPath, "r+");
+  try { await insert.write(insertedImage, neutralOffset); }
+  finally { await insert.close(); }
+  await appendFile(rolloutPath, event("task_complete", "foreign-turn"));
+  assert.deepEqual(await resolve("rewritten-turn"),
+    { settled: true, items: [{ id: "codex-generated-original.png" }] });
+  assert.deepEqual(imported.at(-1), { type: "generated-path", value: replacedPath });
+  const afterImageRewrite = codexRolloutActivityScanDiagnostics();
+  assert.equal(afterImageRewrite[fullScan].replies - after[fullScan].replies, 1);
+
+  const removed = done("text-turn").replace("task_complete", "task_unproven");
+  assert.equal(Buffer.byteLength(removed), Buffer.byteLength(done("text-turn")));
+  const rewrite = await open(rolloutPath, "r+");
+  try { await rewrite.write(removed, 246 * 1024 * 1024 + 1 + Buffer.byteLength(textStart)); }
+  finally { await rewrite.close(); }
+  await appendFile(rolloutPath, event("task_started", "appended-turn"));
+  assert.deepEqual(await resolve("text-turn"), { settled: false, items: [] });
+  assert.equal(codexRolloutActivityScanDiagnostics()[fullScan].replies - afterImageRewrite[fullScan].replies, 1);
+
+  await appendFile(rolloutPath, imageOutput.replace("for-original", "unattributed"));
+  assert.deepEqual(await resolve("image-turn"), { settled: false, items: [{ id: "codex-generated-original.png" }] });
+  assert.equal(imported.some(source => source.value.includes("unattributed")), false);
 });
 
 test("terminal resolver retries until the exact rollout final is visible", async () => {
