@@ -306,7 +306,6 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tab-group::after {
-  /* Keep the same axis whether the next tab shows or hides its own divider. */
   right: -1px;
 }
 
@@ -316,7 +315,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child:not([hidden]) > .stream-tab:not([data-current])),
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:not([hidden])),
       .stream-tabs-track:has(> .stream-tab-group:not([hidden])))::after {
   background: var(--dialog-hairline);
   content: "";
@@ -333,13 +332,6 @@ html[data-view="chat"][data-surface][data-theme] {
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track::after {
   flex: 0 0 1px;
   margin-block: var(--stream-tab-divider-inset, 6px);
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:has(> .stream-tab[data-current]) {
-  > .stream-tab-divider,
-  &::after {
-    visibility: hidden;
-  }
 }
 
 .stream-tabs-track .stream-tab-card {

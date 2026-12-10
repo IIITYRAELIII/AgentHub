@@ -819,11 +819,14 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
           const tab = group.querySelector(".stream-tab");
           const innerRight = getComputedStyle(group, "::after");
           const innerLeft = group.querySelector(".stream-tab-divider");
+          const firstLeft = getComputedStyle(group, "::before");
           return {
             current: tab.hasAttribute("data-current"),
             rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
-            leftVisible: innerLeft ? getComputedStyle(innerLeft).visibility === "visible" : null,
+            leftVisible: innerLeft ? getComputedStyle(innerLeft).visibility === "visible"
+              : firstLeft.content !== "none" && firstLeft.visibility === "visible",
             edges: [tab.getBoundingClientRect().left, tab.getBoundingClientRect().right,
+              innerLeft?.getBoundingClientRect().left ?? group.getBoundingClientRect().left + parseFloat(firstLeft.left),
               group.getBoundingClientRect().right - parseFloat(innerRight.right) - parseFloat(innerRight.width)],
           };
         }),
@@ -840,16 +843,16 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
-    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [false, true],
-      "the first tab gains its extra outer line as soon as selection moves away");
+    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [true, true],
+      "the line beside the add button stays visible in both selections");
     assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, ...visibility }) => visibility)), [
-      [{ current: true, rightVisible: false, leftVisible: null },
+      [{ current: true, rightVisible: true, leftVisible: true },
         { current: false, rightVisible: true, leftVisible: true }],
-      [{ current: false, rightVisible: true, leftVisible: null },
-        { current: true, rightVisible: false, leftVisible: false }],
-    ], "the painted dividers follow the current tab while the selection response is held");
+      [{ current: false, rightVisible: true, leftVisible: true },
+        { current: true, rightVisible: true, leftVisible: true }],
+    ], "both dividers stay visible on every tab while the selection response is held");
     assert.deepEqual(evidence[0].dividers.map(row => row.edges), evidence[1].dividers.map(row => row.edges),
-      "switching tabs changes divider visibility without moving the strokes or tabs");
+      "switching tabs preserves the divider and tab positions");
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
