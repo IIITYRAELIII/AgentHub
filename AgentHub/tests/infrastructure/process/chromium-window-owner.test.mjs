@@ -73,6 +73,7 @@ test("the open chat switches to the panel on the fifth consecutive failed probe"
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-probe-"));
   const secret = "a".repeat(43);
   const failures = new Set([3, 4, 5, 6, 8, 9, 10, 11, 12]);
+  const readyAfterMisses = Promise.withResolvers();
   let probes = 0;
   const hub = createServer((request, response) => {
     if (failures.has(++probes)) return response.writeHead(200).end();
@@ -80,6 +81,7 @@ test("the open chat switches to the panel on the fifth consecutive failed probe"
       "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]),
       "X-Agent-Hub-Entry-Instance": "same-instance",
     }).end();
+    if (probes === 7) readyAfterMisses.resolve();
   }).listen(0, "127.0.0.1");
   const panel = createServer((_request, response) => response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end())
     .listen(0, "127.0.0.1");
@@ -118,6 +120,18 @@ test("the open chat switches to the panel on the fifth consecutive failed probe"
     await Promise.race([ready.promise, worker]);
     savedRoute = origin + "/#/saved-route";
     address = savedRoute;
+    const client = chromiumWindowClient(root);
+    const caller = { provider: "codex", workspaceId: "workspace", streamId: "stream" };
+    const status = () => client.manage(caller, { action: "status" });
+    await assert.rejects(callDesktopControl("refresh-window", {}, { runtimeRoot: path.join(root, "chromium-window") }),
+      /did not prove readiness/u);
+    assert.equal((await status()).state, "idle");
+    assert.equal(address, savedRoute);
+    await readyAfterMisses.promise;
+    const deadline = performance.now() + 600;
+    while ((await status()).state !== "ready" && performance.now() < deadline) await delay(25);
+    assert.equal((await status()).state, "ready");
+    assert.equal(address, savedRoute);
     await Promise.race([restored.promise, worker, delay(13_000, undefined, { ref: false })]);
     assert.deepEqual(navigations, [
       { url: origin + "/", probes: 2 },

@@ -92,7 +92,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   let unavailableProbes = 0;
   let savedRoute = null;
   let panelDisplayed = false;
-  let available = false;
+  let sessionConfirmed = false;
   let context, page, phase = "launch";
   let syncing;
 
@@ -106,10 +106,13 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
     const hub = await currentHub(layout, actionSignal);
     actionSignal.throwIfAborted();
     if (hub) unavailableProbes = 0;
-    else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) return;
-    if (hub && available && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
+    else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) {
+      if (reopening) throw new Error("The local Agent Hub listener did not prove readiness");
+      return;
+    }
+    if (hub && sessionConfirmed && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
       if (reopening) {
-        available = false;
+        sessionConfirmed = false;
         phase = "hub-session";
         await Promise.allSettled([...admitted]);
         actionSignal.throwIfAborted();
@@ -119,12 +122,12 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
           if (!actionSignal.aborted) record(phase, error);
           throw error;
         }
-        available = true;
+        sessionConfirmed = true;
       }
       return;
     }
     if (!hub && panelDisplayed && new URL(page.url()).origin === panelOrigin) return;
-    available = false;
+    sessionConfirmed = false;
     await Promise.allSettled([...admitted]);
     actionSignal.throwIfAborted();
     if (selectedHub && new URL(page.url()).origin === selectedHub.target.origin) savedRoute = page.url();
@@ -135,7 +138,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
         actionSignal);
       selectedHub = hub;
       panelDisplayed = false;
-      available = true;
+      sessionConfirmed = true;
     } else {
       phase = "panel";
       await openPanel(page, panelOrigin, actionSignal);
@@ -174,9 +177,9 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   const control = new DesktopControlServer({ runtimeRoot: windowRoot(layout.root), handler: ({ action, params }) => {
     if (action === "refresh-window") return synchronize(signal, true).then(() => ({ refreshed: true }));
     if (action !== "browser-session" && action !== "browser-call") throw new Error("Unknown Chromium window action");
-    if (!available) {
+    if (!sessionConfirmed || unavailableProbes > 0) {
       if (action === "browser-session") return unavailable();
-      throw new Error("The Agent Hub window is showing the independent panel");
+      throw new Error("The Agent Hub window does not have a confirmed Hub session");
     }
     const result = action === "browser-session" ? browser.manage(params.caller, params.args)
       : browser.call(params.caller, params.args);
@@ -197,7 +200,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
         if (!signal.aborted) {
           selectedHub = null;
           panelDisplayed = false;
-          available = false;
+          sessionConfirmed = false;
           record(phase, error);
         }
       }
