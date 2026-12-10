@@ -490,7 +490,8 @@ export async function createHubInfrastructure({
     taskGitWorkspaces,
     releasePreflight: workspaceReleasePreflight,
   });
-  const hubMcpService = new HubMcpService({
+  const safeStartupTiming = { failureCodeOnly: true };
+  const hubMcpService = await startupStep("hub-mcp-compose", () => new HubMcpService({
     browserSessions: new CodexEmbeddedBrowser({ dataDir: config.dataDir }),
     chromiumApp: process.platform === "win32" && config.miniApp.enabled
       ? chromiumWindowClient(runtimeCommandRoot) : null,
@@ -507,7 +508,7 @@ export async function createHubInfrastructure({
     releasePreflight: workspaceReleasePreflight,
     taskGitWorkspaces,
     releaseGitWorkspaces,
-  });
+  }), safeStartupTiming);
   agentHubRuntimeHealth.setDiagnosticSource("sqliteContention", () => (
     hubMcpService.databaseContentionDiagnostics()
   ));
@@ -564,24 +565,28 @@ export async function createHubInfrastructure({
     recordCommandTrace: (span) => commandTrace?.service?.recordBestEffort?.(span) ?? false,
     reportUnexpectedError: (error, context) => sentryDiagnostics.captureUnexpectedException(error, context),
   };
-  if (miniAppServer) miniAppServer.configureRuntime({
+  if (miniAppServer) {
+    await startupStep("local-web-configure", () => miniAppServer.configureRuntime({
       ...config.miniApp,
       ...serverOptions,
       localAccessSecret: localWebSecret,
       localAccessSecretFile: path.join(runtimeCommandRoot, "local-web.secret"),
       copyWorkspaceFile: copyWindowsFileObject,
       revealWorkspaceFile: revealWindowsFile,
-    });
-  if (publicMiniAppServer) publicMiniAppServer.configureRuntime({
+    }), safeStartupTiming);
+  }
+  if (publicMiniAppServer) {
+    await startupStep("public-web-configure", () => publicMiniAppServer.configureRuntime({
       ...serverOptions,
       host: config.miniApp.host,
       port: config.miniApp.quickTunnel.publicPort,
       requireTelegramAuth: true,
-    });
-  await mkdir(path.dirname(stateFile), { recursive: true });
-  commandTrace = createCommandTraceComposition({ dataDir: config.dataDir,
+    }), safeStartupTiming);
+  }
+  await startupStep("state-directory", () => mkdir(path.dirname(stateFile), { recursive: true }), safeStartupTiming);
+  commandTrace = await startupStep("command-trace-compose", () => createCommandTraceComposition({ dataDir: config.dataDir,
     instanceId: serverInstanceId, releaseId: serverReleaseId,
-    readHealth: () => agentHubRuntimeHealth.snapshot() });
+    readHealth: () => agentHubRuntimeHealth.snapshot() }), safeStartupTiming);
   await startupStep("command-trace-initialize", () => commandTrace.initialize());
   await startupStep("task-board-recovery", () => recoverTaskBoardStartup(taskBoard));
   for (const record of startupRecords) record(commandTrace.service);

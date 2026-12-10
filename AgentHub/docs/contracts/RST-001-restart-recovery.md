@@ -35,8 +35,19 @@ startup generation opens the existing startup screen in the same window,
 using the saved Hub route when it belongs to that origin. The screen follows
 the existing stage model. Its startup session permits only the shell and
 stage reads, including after the web routes become active. The window
-upgrades that session after confirming readiness of the same generation.
+upgrades that session after DOMContentLoaded and confirming readiness of the
+same generation.
 This enables the working interface and its agent calls.
+When the listener issues a startup session, the window records its document
+at verified navigation commit. A working session issued during entry waits
+for DOMContentLoaded before agent calls can resume. While the startup document
+is shown and Web is enabled, missing HTTP probes keep it on screen as long as
+the configured data directory's single-instance channel remains held or its
+status is inconclusive.
+After the existing five misses, confirmed channel absence or an explicit Web
+disable opens the panel.
+Channel presence preserves the display only. Ready proof and session
+promotion are still required for business routes and agent calls.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the

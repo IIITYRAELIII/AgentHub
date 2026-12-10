@@ -22,9 +22,9 @@ function isFilesystemSocket(endpoint) {
   return !endpoint.startsWith("\0") && !endpoint.startsWith("\\\\.\\pipe\\");
 }
 
-function socketHasOwner(endpoint) {
+function socketHasOwner(endpoint, signal) {
   return new Promise((resolve, reject) => {
-    const socket = connect(endpoint);
+    const socket = connect({ path: endpoint, signal });
     socket.once("connect", () => {
       socket.destroy();
       resolve(true);
@@ -43,6 +43,12 @@ export function instanceLockEndpoint(dataDir) {
     if (error.code !== "ENOENT") throw error;
     return pipeName(dataDir);
   }
+}
+
+// Connecting to the OS-owned channel does not require the Hub event loop
+// to handle a request or send its identity.
+export function instanceLockIsHeld(dataDir, signal) {
+  return socketHasOwner(instanceLockEndpoint(dataDir), signal);
 }
 
 function readInstanceToken(endpoint, timeoutMs) {

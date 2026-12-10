@@ -165,11 +165,15 @@ export function chromiumAppSession({ host, port, readSecret,
     await session.dispose();
     if (!authenticated) throw entryFailure("HUB_SESSION_OPEN_REJECTED", "Could not establish the local Agent Hub session");
     signal?.throwIfAborted();
+    return entry.state;
   }
 
-  async function load(context, page, reload = false, target = hub, preserveDocument = false) {
-    const options = { waitUntil: "domcontentloaded" };
+  async function load(context, page, reload = false, target = hub, { startup = false, preserveDocument = false } = {}) {
+    // The verified startup document can already be visible while its
+    // subresources still depend on the starting listener.
+    const options = { waitUntil: startup ? "commit" : "domcontentloaded" };
     const current = new URL(page.url());
+    const protectDocument = current.origin === hub.origin || (preserveDocument && current.href !== "about:blank");
     const navigate = async () => {
       if (reload || current.href === target.href) return page.reload(options);
       const navigation = await page.goto(target.href, options);
@@ -177,7 +181,7 @@ export function chromiumAppSession({ host, port, readSecret,
       if (navigation === null && page.url() === target.href) return page.reload(options);
       return navigation;
     };
-    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => preserveDocument || current.origin === hub.origin
+    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => protectDocument
       ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, requestOptions, navigate)
       : navigate());
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
@@ -197,15 +201,19 @@ export function chromiumAppSession({ host, port, readSecret,
     async enter(context, page, target, signal, { startingInstance } = {}) {
       const url = target ? new URL(target) : hub;
       if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
-      await authenticate(context, signal, { startingInstance });
-      await load(context, page, false, url, Boolean(startingInstance) && page.url() !== "about:blank");
+      const sessionState = await authenticate(context, signal, { startingInstance });
+      await load(context, page, false, url, {
+        startup: sessionState === "starting", preserveDocument: Boolean(startingInstance),
+      });
     },
     async prepare(context, page, signal) {
       await authenticate(context, signal);
       await load(context, page);
       await brand(context);
     },
-    async finishStartup(context, instance, signal) {
+    async finishStartup(context, page, instance, signal) {
+      await entryOperation("HUB_PAGE_DOM_READY", () => page.waitForLoadState("domcontentloaded"));
+      signal?.throwIfAborted();
       await authenticate(context, signal, { readyInstance: instance });
     },
     async restoreSession(context, page) {

@@ -9,6 +9,7 @@ import test from "node:test";
 import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
 import { callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
 import { chromiumWindowClient, runChromiumWindow } from "../../../src/infrastructure/process/chromium-window-owner.mjs";
+import { SingleInstanceGuard } from "../../../src/infrastructure/process/instance-lock.mjs";
 
 class ChromiumTestSession extends EventEmitter {
   async send(method) {
@@ -17,6 +18,109 @@ class ChromiumTestSession extends EventEmitter {
 
   async detach() {}
 }
+
+async function verifyStartupFallback({ disableWeb }) {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-window-startup-probe-"));
+  const guard = new SingleInstanceGuard({ dataDir: path.join(root, "data") });
+  const secret = "a".repeat(43);
+  const instance = "one-startup";
+  const missed = Promise.withResolvers();
+  const waitingForDom = Promise.withResolvers();
+  const domLoaded = Promise.withResolvers();
+  let probes = 0;
+  let ready = false;
+  const sessionScopes = [];
+  const hub = createServer((request, response) => {
+    const probe = ++probes;
+    const challenge = request.headers["x-agent-hub-entry-challenge"];
+    if (ready) return response.writeHead(200, {
+      "X-Agent-Hub-Entry-Instance": instance, "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, challenge),
+    }).end();
+    if (probe > 2) {
+      if (probe === 9) missed.resolve();
+      return response.writeHead(200).end();
+    }
+    response.writeHead(200, { "X-Agent-Hub-Entry-Instance": instance,
+      "X-Agent-Hub-Starting-Proof": localBrowserEntryProof(secret, challenge, { startingInstance: instance }),
+    }).end();
+  }).listen(0, "127.0.0.1");
+  const panel = createServer((_request, response) =>
+    response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end()).listen(0, "127.0.0.1");
+  const page = new EventEmitter();
+  const context = new EventEmitter();
+  let address = "about:blank", worker;
+  const navigations = [];
+  Object.assign(page, {
+    isClosed: () => false, url: () => address,
+    async goto(url) { address = url; navigations.push(url); return { ok: () => true }; },
+    async waitForLoadState(state) {
+      assert.equal(state, "domcontentloaded");
+      waitingForDom.resolve(true);
+      await domLoaded.promise;
+    },
+  });
+  Object.assign(context, {
+    pages: () => [page], setDefaultTimeout() {}, async close() {},
+    request: { async post(_url, { headers }) {
+      sessionScopes.push(headers["X-Agent-Hub-Starting-Instance"] ? "starting" : "ready");
+      return { ok: () => true, async dispose() {} };
+    } },
+  });
+  try {
+    await Promise.all([hub, panel].map(server => once(server, "listening")));
+    await guard.acquire();
+    const port = hub.address().port;
+    const origin = "http://127.0.0.1:" + port;
+    const panelOrigin = "http://127.0.0.1:" + panel.address().port;
+    const configFile = path.join(root, "config.json");
+    const writeConfig = enabled => writeFile(configFile, JSON.stringify({ miniApp: { enabled, host: "127.0.0.1", port } }));
+    await writeConfig(true);
+    await writeFile(path.join(root, "local-web.secret"), secret);
+    const opened = Promise.withResolvers();
+    worker = runChromiumWindow(root, { panelOrigin, ready: opened.resolve, launch: async () => context, async brand() {} });
+    await Promise.race([opened.promise, worker]);
+    address += "#/saved-route";
+    const savedRoute = address;
+    const client = chromiumWindowClient(root);
+    const caller = { provider: "codex", workspaceId: "workspace", streamId: "stream" };
+    const status = () => client.manage(caller, { action: "status" });
+    if (disableWeb) {
+      await writeConfig(false);
+      const deadline = performance.now() + 6000;
+      while (address !== panelOrigin + "/" && performance.now() < deadline) await delay(50);
+      assert.deepEqual(navigations, [origin + "/", panelOrigin + "/"]);
+      assert.equal((await status()).state, "idle");
+      return;
+    }
+    await Promise.race([missed.promise, worker]);
+    assert.equal((await status()).state, "idle");
+    assert.deepEqual(navigations, [origin + "/"]);
+    ready = true;
+    assert.equal(await Promise.race([waitingForDom.promise, worker, delay(3000, false, { ref: false })]), true);
+    assert.equal((await status()).state, "idle");
+    assert.deepEqual(sessionScopes, ["starting"]);
+    domLoaded.resolve();
+    const deadline = performance.now() + 3000;
+    while ((await status()).state !== "ready" && performance.now() < deadline) await delay(50);
+    assert.equal((await status()).state, "ready");
+    assert.deepEqual(sessionScopes, ["starting", "ready"]);
+    assert.equal(address, savedRoute);
+    assert.deepEqual(navigations, [origin + "/"]);
+  } finally {
+    domLoaded.resolve();
+    page.emit("close");
+    await worker?.catch(() => {});
+    await guard.release();
+    await Promise.all([hub, panel].map(server => new Promise(resolve => server.close(resolve))));
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("confirmed startup survives missed proofs while the system instance channel is held",
+  { timeout: 15_000 }, () => verifyStartupFallback({ disableWeb: false }));
+
+test("disabling Web dismisses startup while the system instance channel is held",
+  { timeout: 15_000 }, () => verifyStartupFallback({ disableWeb: true }));
 
 test("the window recovers MCP on the same Ready listener after one failed refresh", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-refresh-"));

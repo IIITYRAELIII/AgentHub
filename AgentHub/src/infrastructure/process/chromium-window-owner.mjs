@@ -10,6 +10,7 @@ import { configuredRuntimeDataDir, runtimeLayout } from "../filesystem/runtime-l
 import { LOCAL_WINDOW_ORIGIN } from "../network/loopback-web-access.mjs";
 import { callDesktopControl, DesktopControlServer } from "./desktop-control.mjs";
 import { brandChromiumApp, launchEmbeddedChromium } from "./embedded-chromium.mjs";
+import { instanceLockIsHeld } from "./instance-lock.mjs";
 import { chromiumAppSession } from "./open-chromium-app.mjs";
 
 const execute = promisify(execFile);
@@ -49,12 +50,12 @@ async function currentHub(layout, signal) {
   try {
     const config = JSON.parse((await readFile(layout.configFile, "utf8")).replace(/^\uFEFF/u, ""));
     const settings = miniAppSettings(config.miniApp, { configDirectory: layout.root });
-    if (!settings.enabled) return null;
+    if (!settings.enabled) return { state: "disabled" };
     const target = chromiumAppSession({ ...settings,
       readSecret: async () => (await readFile(path.join(layout.root, "local-web.secret"), "utf8")).trim(),
     });
     const observed = await target.observeInstance(signal);
-    return observed ? { target, ...observed } : null;
+    return observed ? { target, dataDir: path.resolve(layout.root, config.dataDir ?? "data"), ...observed } : null;
   } catch {
     return null;
   }
@@ -103,12 +104,26 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   }
 
   async function selectPage(actionSignal, reopening) {
-    const hub = await currentHub(layout, actionSignal);
+    const observation = await currentHub(layout, actionSignal);
+    const webDisabled = observation?.state === "disabled";
+    const hub = webDisabled ? null : observation;
     actionSignal.throwIfAborted();
     if (hub) unavailableProbes = 0;
-    else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) {
-      if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
-      return;
+    else if (selectedHub) {
+      unavailableProbes = Math.min(unavailableProbes + 1, unavailableProbesBeforePanel);
+      let keepPage = unavailableProbes < unavailableProbesBeforePanel;
+      if (!keepPage && !webDisabled && selectedHub.state === "starting"
+        && new URL(page.url()).origin === selectedHub.target.origin) {
+        // A slow or inconclusive probe keeps the last confirmed startup
+        // screen while Web is configured, without granting any access.
+        keepPage = await instanceLockIsHeld(selectedHub.dataDir,
+          AbortSignal.any([actionSignal, AbortSignal.timeout(750)])).catch(() => true);
+        actionSignal.throwIfAborted();
+      }
+      if (keepPage) {
+        if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
+        return;
+      }
     }
     const sameListener = hub && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin;
     const sameStartup = sameListener && hub.state === "starting" && selectedHub.state === "starting"
@@ -139,7 +154,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
       const { target, state, instance } = hub;
       phase = state === "starting" ? "hub-startup" : "hub-session";
       if (state === "ready" && sameListener && selectedHub.state === "starting" && pageOrigin === target.origin) {
-        await target.finishStartup(context, instance, actionSignal);
+        await target.finishStartup(context, page, instance, actionSignal);
         const confirmed = await target.observeInstance(actionSignal);
         if (confirmed?.state !== "ready" || confirmed.instance !== instance) return;
       } else {

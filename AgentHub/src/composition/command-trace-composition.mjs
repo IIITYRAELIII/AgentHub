@@ -10,18 +10,21 @@ import { createRuntimePerformanceSampler } from "../application/runtime-performa
 // A failure before the worker exists still belongs to the ordinary startup log.
 export async function measureStartupBeforeTrace(stage, operation, {
   clock = Date.now, monotonicClock = () => performance.now(), logger = console,
-  providePhaseRecorder = false, startupTraceId = null,
+  providePhaseRecorder = false, startupTraceId = null, failureCodeOnly = false,
 } = {}) {
   const operationSpanId = randomUUID();
   const startedAtMs = clock();
   const startedMonotonicMs = monotonicClock();
   const checkpoint = (outcome, error = null) => {
     try {
+      const failure = error && (failureCodeOnly
+        ? { errorCode: /^[A-Z0-9_]{1,64}$/u.test(error.code ?? "") ? error.code : "FAILED" }
+        : { error: String(error.message ?? error) });
       const logged = logger.info("[startup]", JSON.stringify({
         pid: process.pid, releaseId: process.env.AGENT_HUB_RELEASE_ID ?? "",
         operationSpanId, stage, outcome, ...(startupTraceId ? { startupTraceId } : {}),
         durationMs: Math.max(0, monotonicClock() - startedMonotonicMs),
-        ...(error ? { error: String(error.message ?? error) } : {}),
+        ...failure,
       }));
       logged?.catch?.(() => {});
     } catch {}
