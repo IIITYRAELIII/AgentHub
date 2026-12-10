@@ -12,9 +12,10 @@ its own profile, Job and lifecycle.
 A separate local challenge proof binds startup to the listener instance
 and lets the same Page display the existing startup shell. The worker
 opens a startup-only view of the stages and keeps agent calls closed.
-When the same listener proves Ready, it replaces the startup cookie with
-a local session and leaves the document in place for the existing startup
-screen to clear.
+After DOMContentLoaded and a Ready proof from the same listener, it replaces
+the startup cookie with a local session and leaves the document in place for
+the existing startup screen to clear. If the entry obtains a working session
+directly, the same browser load boundary applies before admitting agent calls.
 The worker confirms Ready using the existing local challenge proof. A
 lightweight authenticated readiness probe identifies the listener so even
 a fast in-place restart renews the session and reloads the same route.

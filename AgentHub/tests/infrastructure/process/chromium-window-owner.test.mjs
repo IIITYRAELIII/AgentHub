@@ -25,8 +25,11 @@ async function verifyStartupFallback({ disableWeb }) {
   const secret = "a".repeat(43);
   const instance = "one-startup";
   const missed = Promise.withResolvers();
+  const waitingForDom = Promise.withResolvers();
+  const domLoaded = Promise.withResolvers();
   let probes = 0;
   let ready = false;
+  const sessionScopes = [];
   const hub = createServer((request, response) => {
     const probe = ++probes;
     const challenge = request.headers["x-agent-hub-entry-challenge"];
@@ -50,10 +53,18 @@ async function verifyStartupFallback({ disableWeb }) {
   Object.assign(page, {
     isClosed: () => false, url: () => address,
     async goto(url) { address = url; navigations.push(url); return { ok: () => true }; },
+    async waitForLoadState(state) {
+      assert.equal(state, "domcontentloaded");
+      waitingForDom.resolve(true);
+      await domLoaded.promise;
+    },
   });
   Object.assign(context, {
     pages: () => [page], setDefaultTimeout() {}, async close() {},
-    request: { async post() { return { ok: () => true, async dispose() {} }; } },
+    request: { async post(_url, { headers }) {
+      sessionScopes.push(headers["X-Agent-Hub-Starting-Instance"] ? "starting" : "ready");
+      return { ok: () => true, async dispose() {} };
+    } },
   });
   try {
     await Promise.all([hub, panel].map(server => once(server, "listening")));
@@ -85,12 +96,18 @@ async function verifyStartupFallback({ disableWeb }) {
     assert.equal((await status()).state, "idle");
     assert.deepEqual(navigations, [origin + "/"]);
     ready = true;
+    assert.equal(await Promise.race([waitingForDom.promise, worker, delay(3000, false, { ref: false })]), true);
+    assert.equal((await status()).state, "idle");
+    assert.deepEqual(sessionScopes, ["starting"]);
+    domLoaded.resolve();
     const deadline = performance.now() + 3000;
     while ((await status()).state !== "ready" && performance.now() < deadline) await delay(50);
     assert.equal((await status()).state, "ready");
+    assert.deepEqual(sessionScopes, ["starting", "ready"]);
     assert.equal(address, savedRoute);
     assert.deepEqual(navigations, [origin + "/"]);
   } finally {
+    domLoaded.resolve();
     page.emit("close");
     await worker?.catch(() => {});
     await guard.release();

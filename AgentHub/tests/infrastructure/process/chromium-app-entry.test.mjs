@@ -153,27 +153,45 @@ test("startup proof cannot authorize readiness or a different listener generatio
   instance = "new-startup";
   assert.equal(await entry.observeInstance(), null);
   signedInstance = instance;
-  let sessionRequests = 0;
-  const context = { request: { async post() {
-    sessionRequests++;
-    return { ok: () => true, dispose: async () => {} };
-  } } };
+  const sessionScopes = [];
+  let protectedNavigations = 0;
+  const context = {
+    async newCDPSession() {
+      protectedNavigations++;
+      const session = new EventEmitter();
+      session.send = async method => method === "Page.getFrameTree" ? { frameTree: { frame: { id: "main" } } } : undefined;
+      session.detach = async () => {};
+      return session;
+    },
+    request: { async post(_url, { headers }) {
+      sessionScopes.push(headers["X-Agent-Hub-Starting-Instance"] ? "starting" : "ready");
+      return { ok: () => true, dispose: async () => {} };
+    } },
+  };
   let address = "about:blank";
   const page = {
     url: () => address,
     async goto(url, { waitUntil }) {
       address = url;
-      if (waitUntil !== "commit") throw Object.assign(new Error("a startup subresource is held"), { name: "TimeoutError" });
+      assert.equal(waitUntil, ready ? "domcontentloaded" : "commit");
       return { ok: () => true };
     },
   };
   await assert.rejects(entry.enter(context, page, null, undefined, { startingInstance: old }),
     { code: "HUB_ENTRY_START_UNPROVEN" });
   await assert.rejects(entry.enter(context, page), { code: "HUB_ENTRY_READY_UNPROVEN" });
-  assert.equal(sessionRequests, 0);
-  ready = true;
+  assert.deepEqual(sessionScopes, []);
   await entry.enter(context, page, null, undefined, { startingInstance: instance });
-  assert.equal(sessionRequests, 1);
+  assert.deepEqual(sessionScopes, ["starting"]);
+  const startup = await entry.observeInstance();
+  assert.deepEqual(startup, { state: "starting", instance });
+  // The same generation becomes Ready before the signed login probe. Its
+  // working document must still be guarded even when replacing the panel.
+  address = "http://127.0.0.1:1/";
+  ready = true;
+  await entry.enter(context, page, null, undefined, { startingInstance: startup.instance });
+  assert.deepEqual(sessionScopes, ["starting", "ready"]);
+  assert.equal(protectedNavigations, 1);
   assert.equal(address, entry.origin + "/");
 });
 

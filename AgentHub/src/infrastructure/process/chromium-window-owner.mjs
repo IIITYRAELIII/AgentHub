@@ -154,7 +154,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
       const { target, state, instance } = hub;
       phase = state === "starting" ? "hub-startup" : "hub-session";
       if (state === "ready" && sameListener && selectedHub.state === "starting" && pageOrigin === target.origin) {
-        await target.finishStartup(context, instance, actionSignal);
+        await target.finishStartup(context, page, instance, actionSignal);
         const confirmed = await target.observeInstance(actionSignal);
         if (confirmed?.state !== "ready" || confirmed.instance !== instance) return;
       } else {
