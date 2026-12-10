@@ -514,6 +514,7 @@ export async function createProviderApplicationComposition({
     delay,
   });
   const providerOperations = createProviderOperationComposition({
+    resolveCodexLaunchDirectory: infrastructure.resolveCodexLaunchDirectory,
     removeRuntimeFile: (file) => unlink(file).catch(() => {}),
     nameCreatedThread: hubThreadNaming.nameCreatedThread,
     claudeContextMaintenance,

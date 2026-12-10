@@ -54,6 +54,7 @@ export class DesktopTaskService {
     supersededAnswer = () => false,
     searchMessage = () => null,
     threadsForStream = () => [],
+    retainedManagedThread = () => null,
     currentThread = () => null,
     streamSettings = () => null,
     streamDetails = () => null,
@@ -73,6 +74,7 @@ export class DesktopTaskService {
     this.supersededAnswer = supersededAnswer;
     this.searchMessage = searchMessage;
     this.threadsForStream = threadsForStream;
+    this.retainedManagedThread = retainedManagedThread;
     this.currentThread = currentThread;
     this.streamSettings = streamSettings;
     this.streamDetails = streamDetails;
@@ -89,6 +91,8 @@ export class DesktopTaskService {
       return this.#findCurrentStream(reference.streamId, entries);
     }
     const cached = entries.find((entry) => entryMatchesReference(entry, reference));
+    const retained = reference.provider === "codex" && reference.threadId && this.retainedManagedThread(reference);
+    if (retained) return { ...cached, ...retained };
     if (cached || !reference.streamId || reference.provider !== "opencode") return cached ?? null;
     const bound = this.#boundOpenCodeEntry(reference.streamId);
     return bound && entryMatchesReference(bound, reference) ? bound : null;
@@ -97,11 +101,13 @@ export class DesktopTaskService {
   #findCurrentStream(streamId, entries = this.catalog()) {
     const current = this.currentThread(streamId);
     if (!current) return null;
-    return entries.find((entry) => (
+    const cached = entries.find((entry) => (
       String(entry?.streamId ?? "") === String(streamId)
       && String(entry?.provider ?? "") === String(current.provider ?? "")
       && String(entry?.threadId ?? "") === String(current.threadId ?? "")
-    )) ?? this.#boundOpenCodeEntry(streamId, current);
+    ));
+    const retained = current.provider === "codex" && this.retainedManagedThread(current);
+    return retained ? { ...cached, ...retained } : cached ?? this.#boundOpenCodeEntry(streamId, current);
   }
 
   #findHistoricalThread(params, entries = this.catalog()) {
@@ -144,6 +150,11 @@ export class DesktopTaskService {
 
   async resolveTarget(params, context = null, measure = (_stage, operation) => operation()) {
     const reference = normalizedTaskReference(params);
+    // The composer sends its snapshot's Thread fields along with the Stream.
+    // Only the catalog's current binding determines delivery for a Stream.
+    const lookup = (entries = this.catalog()) => reference.streamId
+      ? this.#findCurrentStream(reference.streamId, entries)
+      : entries.find(entry => entryMatchesReference(entry, reference));
     let entry = reference.streamId ? await measure("message-target-opencode-binding",
       () => this.#boundOpenCodeEntry(reference.streamId)) : null;
     const launchTarget = context?.taskBoardLaunchTarget;
@@ -152,16 +163,14 @@ export class DesktopTaskService {
       throw new TaskBoardTargetChangedError();
     }
     if (!entry) {
-      entry = await measure("message-target-catalog-lookup", () => reference.streamId
-        ? this.#findCurrentStream(reference.streamId)
-        : this.#find(params));
+      entry = await measure("message-target-catalog-lookup", () => lookup());
     }
     if (!entry) {
       entry = await measure("message-target-catalog-refresh", async () => {
         const refreshed = await this.refreshCatalog();
         return reference.streamId
-          ? this.#boundOpenCodeEntry(reference.streamId) ?? this.#findCurrentStream(reference.streamId, refreshed)
-          : this.#find(params, refreshed);
+          ? this.#boundOpenCodeEntry(reference.streamId) ?? lookup(refreshed)
+          : lookup(refreshed);
       });
     }
     if (!entry) throw new Error("Поток сообщения больше не существует в локальном каталоге");
@@ -170,7 +179,7 @@ export class DesktopTaskService {
       && String(thread?.threadId ?? "") === String(entry.threadId ?? "")
     )) : null;
     if (binding?.detachedAtMs != null) {
-      throw new Error("Этот Thread отсоединён. Сначала создай новый Thread в этом Stream");
+      throw new Error("Этот исторический Thread отсоединён. Сначала создай новый Thread в этом Stream");
     }
     const settings = entry.streamId ? this.streamSettings(entry.streamId) : null;
     const settingsProvider = String(settings?.provider ?? "").trim();

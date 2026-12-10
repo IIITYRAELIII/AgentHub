@@ -420,6 +420,8 @@ export function createDesktopShellComposition({
     fallbackTitle: selectedTaskTitle,
     findProject,
     resolveProjectRoot: resolveSelectionProjectRoot,
+    isManagedCodexThread: binding => binding.provider === "codex"
+      && Boolean(taskGitWorkspaces.worktreeTaskScope(binding.projectRoot)),
     catalogEntries: getTaskCatalog,
     catalogEntryIsSelected,
     preferences: agentPreferences,
@@ -478,6 +480,7 @@ export function createDesktopShellComposition({
       threadsForStream: visibleThreadsForStream,
       currentThread,
       streamDetails,
+      taskGitWorkspaces,
       samePath,
       warn: (...args) => console.warn(...args),
       pinTitle: pinTaskTitle,

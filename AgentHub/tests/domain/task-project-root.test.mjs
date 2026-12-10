@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
 
 import {
   configuredProjectForTaskWorkingDirectory,
@@ -56,6 +57,34 @@ test("managed Codex selection checks the exact Thread and Task ownership across 
   thread = { ...thread, projectRoot: "D:/hub/data/replaced" };
   releaseGit(sourceDirectory);
   assert.equal(await selecting, null);
+});
+
+test("an already retired checkout opens only under the repository retained on its closed Task", async () => {
+  const projectRoot = "D:/checkout/project";
+  const repositoryKey = taskRepositoryKey(projectRoot);
+  const checkout = `D:/hub/data/task-worktrees/task-a/${repositoryKey}`;
+  let absent = true;
+  const binding = { projectRoot: checkout, provider: "codex", threadId: "thread-a", streamId: "stream-a" };
+  const task = { streamId: binding.streamId, status: "done", completedAt: new Date(5000).toISOString(),
+    gitReferences: [{ projectRoot }] };
+  const resolve = createTaskSelectionProjectResolver({
+    findProject: () => null,
+    findThread: () => ({ ...binding, linkedAtMs: 4000 }),
+    findTask: () => task,
+    closedWorktreeEvidence: () => null,
+    samePath: (left, right) => left === right,
+    taskGitWorkspaces: {
+      worktreeTaskScope: () => ({ taskId: "task-a", repositoryKey, checkout }),
+      taskWorktreeIsAbsent: async () => absent,
+      managedSourceWorkingDirectory: async () => null,
+    },
+  });
+  assert.equal(await resolve(binding), checkout);
+  absent = false;
+  assert.equal(await resolve(binding), null);
+  absent = true;
+  task.gitReferences = [{ projectRoot: "D:/different/repository" }];
+  assert.equal(await resolve(binding), null);
 });
 
 test("a verified managed Task worktree resolves through its configured repository", async () => {

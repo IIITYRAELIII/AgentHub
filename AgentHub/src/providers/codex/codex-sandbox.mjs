@@ -12,7 +12,9 @@ export function codexThreadSandboxSettings(mode) {
   };
 }
 
-export function codexTurnSandboxSettings(mode, projectRoot, visualizationDirectory = "", commandSpoolDirectory = "") {
+export function codexTurnSandboxSettings(
+  mode, projectRoot, visualizationDirectory = "", commandSpoolDirectory = "", extraWritableRoots = [],
+) {
   const normalized = normalizeCodexSandboxMode(mode);
   if (normalized === "danger-full-access") {
     return {
@@ -25,7 +27,7 @@ export function codexTurnSandboxSettings(mode, projectRoot, visualizationDirecto
     approvalPolicy: "on-request",
     sandboxPolicy: {
       type: "workspaceWrite",
-      writableRoots: [projectRoot, ...[visualizationDirectory, commandSpoolDirectory].filter(Boolean)],
+      writableRoots: [...new Set([projectRoot, visualizationDirectory, commandSpoolDirectory, ...extraWritableRoots].filter(Boolean))],
       networkAccess: false,
     },
   };

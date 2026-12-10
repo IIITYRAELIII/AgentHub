@@ -479,6 +479,14 @@ Keep the project, current cwd and provider lookup context separate. Resolve the
 same session after a directory change, rename or restart. Test both root and
 nested-directory creation with retained history and queue.
 
+Ordinary Task Close can delete the checkout recorded on a Codex Thread. Open
+the exact retained Thread after a real Close and after cleanup that predates
+Close. Reopen it through Desktop/Web and Telegram without a provider request.
+Exercise an explicit Stream cwd different from the Task edit checkout. Check the
+same Thread and effective cwd in both start and resume, while Task edits and
+Git operations use the managed checkout. Reject a foreign or fabricated
+binding and check that a live managed checkout still resolves.
+
 ### R36. Extraction breaks startup wiring
 Place dependencies in the existing composition root according to when callers
 need them. Test the real startup entry point to Ready, including the changed

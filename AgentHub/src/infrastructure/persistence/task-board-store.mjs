@@ -3053,6 +3053,23 @@ export class TaskBoardStore {
     });
   }
 
+  latestTaskClaimForThread({ provider, threadId } = {}) {
+    if (!provider || !threadId) return null;
+    return this.#withDatabase(database => {
+      const row = database.prepare(`
+        SELECT task.id, task.task_number, task.workspace_id, task.stream_id, task.status, binding.assignment_displaced
+        FROM hub_task_turn_bindings AS binding
+        JOIN hub_board_tasks AS task ON task.id = binding.task_id
+        WHERE binding.provider = ? AND binding.provider_thread_id = ?
+        ORDER BY binding.claimed_at_ms DESC, binding.turn_id DESC, binding.operation_id DESC
+        LIMIT 1
+      `).get(provider, threadId);
+      return row && !row.assignment_displaced ? {
+        id: row.id, taskNumber: row.task_number, workspaceId: row.workspace_id, streamId: row.stream_id, status: row.status,
+      } : null;
+    });
+  }
+
   claimBindingForOperation(operationId) {
     const operation = String(operationId ?? "").trim();
     if (!operation) return null;

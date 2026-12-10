@@ -12,6 +12,14 @@ import { TaskBoardStore } from "../../src/infrastructure/persistence/task-board-
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { TaskGitWorkspaceService } from "../../src/infrastructure/filesystem/task-git-workspace.mjs";
 import { taskBranchName, taskRepositoryKey } from "../../src/domain/task-git-reference.mjs";
+import { createTaskSelectionProjectResolver } from "../../src/domain/task-project-root.mjs";
+import { createCodexLaunchDirectoryResolver } from "../../src/application/codex-launch-directory.mjs";
+import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
+import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
+import { createDesktopMessageController } from "../../src/interfaces/desktop/desktop-message-controller.mjs";
+import { ClientTaskSelectionService } from "../../src/application/client-task-selection-service.mjs";
+import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
+import { HubSessionState } from "../../src/runtime/hub-session-state.mjs";
 
 
 
@@ -75,9 +83,147 @@ async function fixture(t, { wipOverrides = false, trackedWipRules = null } = {})
     return { task, root: prepared.projectRoot };
   }
   const status = (id, value, operationId) => lifecycle.updateWorkflowStatus({ taskId: id, status: value, operationId });
-  return { root, primary, workspace, store, taskBoard, taskGitWorkspaces, lifecycle, create, status, timings,
+  return { root, primary, workspace, catalog, store, taskBoard, taskGitWorkspaces, lifecycle, create, status, timings,
     publish: (value) => { publication = value; } };
 }
+
+test("ordinary Close retains the exact Codex selection after removing its Git checkout", async t => {
+  const f = await fixture(t);
+  const stream = f.catalog.createStream({ workspaceId: f.workspace.id, name: "Executor",
+    settings: { workingDirectory: f.primary } });
+  const task = f.store.create({ text: "Task using a separate checkout", bucket: "workspace",
+    workspaceId: f.workspace.id });
+  const { projectRoot } = await f.taskGitWorkspaces.prepare({
+    taskId: task.id, taskNumber: task.taskNumber, projectRoot: f.primary,
+  });
+  const binding = { streamId: stream.id, provider: "codex", threadId: "retained-codex", projectRoot };
+  await f.catalog.bindThread({ ...binding, source: "created" });
+  await f.taskBoard.claim({ ...binding, id: task.id, workspaceId: f.workspace.id,
+    turnId: "task-turn", operationId: "claim-codex" });
+  const retained = f.catalog.thread(binding);
+  assert.equal(f.taskBoard.task(task.id).streamId, stream.id);
+  assert.equal(retained.projectRoot, projectRoot);
+  const source = await f.taskGitWorkspaces.managedSourceWorkingDirectory(projectRoot, {
+    taskId: task.id, taskNumber: f.taskBoard.task(task.id).taskNumber,
+  });
+  assert.ok(source);
+  assert.equal(path.relative(f.primary, source), "");
+  const resolve = createTaskSelectionProjectResolver({
+    findProject: directory => path.relative(directory, f.primary) === "" ? { path: f.primary } : null,
+    findThread: identity => f.catalog.thread(identity),
+    findTask: id => f.taskBoard.task(id, { required: false }),
+    closedWorktreeEvidence: scope => f.taskBoard.closedWorktreeEvidence(scope),
+    taskGitWorkspaces: f.taskGitWorkspaces,
+    samePath: (left, right) => path.relative(left, right) === "",
+  });
+  const launch = createCodexLaunchDirectoryResolver({
+    workspaceCatalog: f.catalog, taskBoard: f.taskBoard, taskGitWorkspaces: f.taskGitWorkspaces,
+    resolveSelectionProjectRoot: resolve,
+    samePath: (left, right) => path.relative(left, right) === "",
+  });
+  const rawPrompt = messageWithTaskReferences("Edit the Task", [{ taskId: task.id, intent: "start" }]);
+  assert.deepEqual(await launch({ ...binding, rawPrompt }), { cwd: f.primary, taskEditDirectory: projectRoot });
+  assert.deepEqual(await launch({ ...binding, rawPrompt: "Continue the Task" }),
+    { cwd: f.primary, taskEditDirectory: projectRoot });
+  const external = path.join(f.root, "cwd-outside-project-catalog");
+  await mkdir(external);
+  await f.catalog.updateStreamSettings(stream.id, { workingDirectory: external });
+  assert.deepEqual(await launch({ ...binding, rawPrompt: "Continue the Task" }),
+    { cwd: external, taskEditDirectory: projectRoot });
+  const unavailable = path.join(f.root, "temporarily-unavailable-checkout");
+  await rename(projectRoot, unavailable);
+  try {
+    assert.deepEqual(await launch({ ...binding, rawPrompt: "Explain the result" }), {
+      cwd: external, taskEditDirectory: null, workspaceWriteRoot: external, taskEditDirectoryUnavailable: true,
+    });
+  } finally {
+    await rename(unavailable, projectRoot);
+    await f.catalog.updateStreamSettings(stream.id, { workingDirectory: f.primary });
+  }
+  assert.equal(await resolve(binding), projectRoot);
+  assert.equal((await f.lifecycle.complete({
+    taskId: task.id, operationId: "close-codex", completionMode: "close",
+  })).status, "done");
+  await assert.rejects(lstat(projectRoot), { code: "ENOENT" });
+  assert.deepEqual(f.catalog.thread(binding), retained);
+  assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null, workspaceWriteRoot: f.primary });
+  await assert.rejects(launch({ ...binding, rawPrompt }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
+  await assert.rejects(launch({ ...binding, streamId: "foreign-stream" }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
+  assert.equal(await resolve(binding), projectRoot);
+  assert.equal(await resolve(binding), projectRoot);
+  assert.equal(await resolve({ ...binding, streamId: "foreign-stream" }), null);
+
+  const sessionState = new HubSessionState();
+  sessionState.setChatId(42);
+  const telegram = new ClientTaskSelectionService({
+    sessionState, fallbackSelection: () => ({ ...binding, threadId: "other-thread" }), fallbackTitle: () => "",
+    resolveProjectRoot: resolve, isManagedCodexThread: () => true,
+    catalogEntries: () => [], catalogEntryIsSelected: () => false,
+    preferences: { current: () => ({}) }, samePath: (left, right) => path.relative(left, right) === "",
+    save: async () => {},
+  });
+  assert.equal((await telegram.select(binding)).changed, true);
+  assert.equal((await telegram.select(binding)).changed, false);
+  assert.equal(telegram.turnTarget().threadId, binding.threadId);
+  assert.equal((await launch(telegram.turnTarget())).cwd, f.primary);
+
+  const history = { items: [{ id: "original-turn", answer: "Retained answer" }] };
+  let selected = null;
+  const desktop = new DesktopTaskService({
+    catalog: () => [binding], refreshCatalog: async () => [binding],
+    currentThread: id => f.catalog.activeThread(id),
+    threadsForStream: id => f.catalog.threadsForStream(id),
+    retainedManagedThread: reference => {
+      const thread = f.catalog.thread(reference);
+      return thread?.provider === "codex" && (!reference.streamId || thread.streamId === reference.streamId) ? thread : null;
+    },
+    activateBinding: async reference => {
+      assert.equal(await resolve(reference), projectRoot);
+      const changed = selected !== reference.threadId;
+      selected = reference.threadId;
+      return { changed };
+    },
+    dispatchCommand: (_type, params) => desktop.select(params),
+    commandTaskTarget: params => params,
+    taskHistory: async params => {
+      assert.equal(params.threadId, binding.threadId);
+      return history;
+    },
+    samePath: (left, right) => path.relative(left, right) === "",
+    streamDetails: () => ({ workspaceName: f.workspace.name, streamName: stream.name }),
+    chatId: () => 42,
+  });
+  assert.deepEqual((await desktop.openTask({ streamId: stream.id })).history, history);
+  assert.equal((await desktop.select({ ...binding, deferSnapshot: true })).selectionChanged, false);
+  assert.equal((await launch(await desktop.resolveTarget({ streamId: stream.id }))).cwd, f.primary);
+  const successor = { ...binding, provider: "opencode", threadId: "new-thread", projectRoot: f.primary };
+  await f.catalog.bindThread({ ...successor, source: "rebirth" });
+  desktop.catalog = () => [successor];
+  desktop.refreshCatalog = async () => desktop.catalog();
+  assert.deepEqual((await desktop.openTask(binding)).history, history);
+  assert.equal(selected, binding.threadId);
+  const admitted = [];
+  const { sendMessage } = createDesktopMessageController({
+    resolveTarget: (...args) => desktop.resolveTarget(...args), attachmentPaths: async () => [],
+    receipts: new MessageReceiptRegistry(), persistReceipts: async () => {},
+    runCoordinator: {
+      submitClientInput: async ({ target }) => {
+        admitted.push(target);
+        return { accepted: true, queued: true };
+      },
+      steer: async () => assert.fail("This is an ordinary send"),
+    },
+  });
+  await assert.rejects(sendMessage({ provider: binding.provider, threadId: binding.threadId,
+    text: "Legacy send", clientUserMessageId: "legacy-history-send" }), /Поток сообщения больше не существует/u);
+  assert.equal(admitted.length, 0);
+  desktop.catalog = () => [binding, successor];
+  await sendMessage({ ...binding, text: "Continue this stream", clientUserMessageId: "stale-composer-snapshot" });
+  assert.equal(admitted.length, 1);
+  assert.equal(admitted[0].threadId, successor.threadId);
+  assert.equal(admitted[0].provider, successor.provider);
+  assert.equal((await desktop.resolveTarget({ streamId: stream.id })).threadId, successor.threadId);
+});
 
 test("Close follows an installation-root junction registered by Windows Git", { skip: process.platform !== "win32" }, async t => {
   const f = await fixture(t);
