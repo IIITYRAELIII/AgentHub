@@ -136,6 +136,7 @@ export function createRuntimeOrchestrationComposition({
     githubAccount,
     fileTransferService,
     taskReadStateStore,
+    closeDesktopBoardReader,
     runtimeStateStore,
     commandTrace,
   } = persistence;
@@ -375,6 +376,7 @@ export function createRuntimeOrchestrationComposition({
       providerTurnTelemetryStore,
       fileTransferService,
       taskReadStateStore,
+      closeDesktopBoardReader,
       runtimeStateStore,
       commandTrace,
       maintenanceOperations: restartRequestService.operationStore,

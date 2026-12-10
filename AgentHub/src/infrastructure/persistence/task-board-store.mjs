@@ -1801,6 +1801,17 @@ export class TaskBoardStore {
     });
   }
 
+  readDesktopBoard(read) {
+    return this.#withDatabase(database => {
+      database.exec("BEGIN");
+      try {
+        return read(database);
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    });
+  }
+
   list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
     return this.#withDatabase((database) => {
       const compact = compactPresentation && !includeDetails;

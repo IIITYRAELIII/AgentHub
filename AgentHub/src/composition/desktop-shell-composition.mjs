@@ -289,6 +289,7 @@ export function createDesktopShellComposition({
       workspaceFolderCatalog: () => workspaceCatalogStore.workspaceFolderCatalog(),
       archivedWorkspaces: () => workspaceCatalogStore.archivedWorkspaces(),
       taskBoardSnapshot: (options) => taskBoard.snapshot({ ...options, compactPresentation: true }),
+      readDesktopTaskBoard: taskBoard?.readDesktopBoard ? () => taskBoard.readDesktopBoard() : undefined,
       taskBoardSnapshotRevision: () => taskBoard.snapshotRevision,
       workspaceCatalogRevision: () => workspaceCatalogStore.snapshotRevision,
       taskBoardWorkspaces: () => taskBoard.workspaces(),

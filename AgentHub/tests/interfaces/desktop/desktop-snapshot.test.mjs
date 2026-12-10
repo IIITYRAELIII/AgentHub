@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { MessageReceiptRegistry } from "../../../src/infrastructure/persistence/message-receipts.mjs";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { createRecentRestartFailure } from "../../../src/application/restart-failure-notice.mjs";
 import { RESTART_FAILURE_NOTICE_WINDOW_MS } from "../../../src/domain/maintenance-operation.mjs";
 import { MaintenanceOperationStore } from "../../../src/infrastructure/persistence/maintenance-operation-store.mjs";
@@ -24,7 +25,7 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   const catalog = new WorkspaceCatalogStore({ databaseFile });
   await catalog.load();
   const store = new TaskBoardStore({ databaseFile });
-  const board = new TaskBoardService({ store, workspaceCatalog: catalog });
+  const board = new TaskBoardService({ store, workspaceCatalog: catalog, desktopDatabaseFile: databaseFile });
   const workspace = catalog.createWorkspace({ name: "Snapshot presentation" });
   const details = "retained presentation ".repeat(20_000);
   for (let index = 0; index < 4; index += 1) {
@@ -33,7 +34,12 @@ test("Desktop snapshot transports deferred Task presentation within the existing
     });
   }
   const canonical = board.snapshot();
-  const setup = fixture({ board, revision: () => `snapshot:${board.snapshotRevision}` });
+  const setup = fixture({ board: {
+    get snapshotRevision() { return board.snapshotRevision; },
+    readBoard: () => board.readDesktopBoard(),
+    snapshot: () => assert.fail("compact Desktop snapshot read cards on the main thread"),
+    workspaces: () => board.workspaces(),
+  }, revision: () => `snapshot:${board.snapshotRevision}` });
   const server = new DesktopControlServer({
     runtimeRoot: directory,
     protectSecret: async () => {},
@@ -42,6 +48,7 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   });
   t.after(async () => {
     await server.close();
+    await board.closeDesktopCards();
     store.close();
     catalog.close();
     await rm(directory, { recursive: true, force: true });
@@ -56,7 +63,7 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   assert.ok(legacySnapshot.boardTasks.every(task => task.presentationDeferred === true));
   const summaries = snapshot.collectionDeltas.boardTasks.reset;
   assert.equal(canonical.length, 4);
-  assert.deepEqual(summaries.map(task => task.id), canonical.map(task => task.id));
+  assert.deepEqual(summaries, board.snapshot({ compactPresentation: true }));
   for (const [index, task] of summaries.entries()) {
     assert.equal(task.presentationDeferred, true);
     assert.equal(task.detailsDeferred, true);
@@ -78,6 +85,145 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   const updated = changed.collectionDeltas.boardTasks.upserts.find(task => task.id === addressed.id);
   assert.notEqual(updated.detailsRevision, oldRevision);
   assert.equal(board.card(addressed.id).description, "changed exact presentation");
+});
+
+test("Desktop board retries a moved card before sending either protocol's first snapshot", async () => {
+  let revision = "original";
+  const reads = [];
+  const traces = [];
+  const workspaceId = () => `workspace-${revision}`;
+  const { desktopSnapshot } = fixture({
+    commandTrace: { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) },
+    board: {
+      get snapshotRevision() { return revision; },
+      get catalogRevision() { return revision; },
+      readBoard: () => new Promise(resolve => reads.push({
+        revision, resolve,
+        board: {
+          workspaces: [{ id: workspaceId() }],
+          boardLayout: { columnOrder: ["workspace:" + workspaceId()] },
+          boardTasks: [{ id: "moving-card", workspaceId: workspaceId(), detailsRevision: revision }],
+        },
+      })),
+    },
+    revision: () => revision,
+  });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const first = desktopSnapshot({ clientTraceId: "first-board-read" });
+  const compact = desktopSnapshot({ compactSnapshot: true, snapshotProtocol: 4 });
+  await flush();
+  assert.deepEqual(reads.map(read => read.revision), ["original"]);
+
+  revision = "updated";
+  const later = desktopSnapshot();
+  reads[0].resolve({ board: reads[0].board, workMs: 25 });
+  await flush();
+  assert.deepEqual(reads.map(read => read.revision), ["original", "updated"]);
+  reads[1].resolve({ board: reads[1].board, workMs: 10 });
+
+  const [legacy, modern, subsequent] = await Promise.all([first, compact, later]);
+  for (const [snapshot, cards, workspaces] of [
+    [legacy, legacy.boardTasks, legacy.workspaces],
+    [modern, modern.collectionDeltas.boardTasks.reset, modern.collectionDeltas.workspaces.reset],
+    [subsequent, subsequent.boardTasks, subsequent.workspaces],
+  ]) {
+    assert.equal(snapshot.catalogRevision, "updated");
+    assert.deepEqual(snapshot.boardLayout.columnOrder, ["workspace:workspace-updated"]);
+    assert.deepEqual(workspaces, [{ id: "workspace-updated" }]);
+    assert.deepEqual(cards, [{ id: "moving-card", workspaceId: "workspace-updated", detailsRevision: "updated" }]);
+  }
+  assert.equal(legacy.snapshotTiming.boardWorkerMs, 35);
+  assert.deepEqual(traces.map(({ commandId, stage, outcome, metadata }) => [commandId, stage, outcome, metadata]),
+    [["first-board-read", "snapshot-board-read", "succeeded", { workerMs: 35, revisionRetries: 1 }]]);
+  assert.deepEqual((await desktopSnapshot()).boardTasks, reads[1].board.boardTasks);
+  assert.equal(reads.length, 2);
+});
+
+test("Desktop board publishes a coherent SQLite snapshot during continuous external commits", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-hub-board-wal-progress-"));
+  const databaseFile = path.join(directory, "journal.sqlite");
+  const catalog = new WorkspaceCatalogStore({ databaseFile });
+  await catalog.load();
+  const store = new TaskBoardStore({ databaseFile });
+  const board = new TaskBoardService({ store, workspaceCatalog: catalog, desktopDatabaseFile: databaseFile });
+  const writer = new DatabaseSync(databaseFile);
+  t.after(async () => {
+    await board.closeDesktopCards();
+    writer.close();
+    store.close();
+    catalog.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const workspace = catalog.createWorkspace({ name: "Unchanged column" });
+  const task = await board.create({ text: "Unchanged card", workspaceId: workspace.id, bucket: "workspace" });
+  writer.exec("CREATE TABLE unrelated_fixture (id INTEGER PRIMARY KEY)");
+  let reads = 0;
+  let commitDuringRead = true;
+  let revisionAtDispatch;
+  const { desktopSnapshot } = fixture({
+    board: {
+      get snapshotRevision() { return board.snapshotRevision; },
+      get catalogRevision() { return catalog.snapshotRevision; },
+      async readBoard() {
+        reads += 1;
+        if (commitDuringRead) assert.ok(reads <= 2, "the same request must not wait for SQLite commits to stop");
+        revisionAtDispatch = catalog.snapshotRevision;
+        const before = board.snapshotRevision;
+        const result = await board.readDesktopBoard();
+        if (commitDuringRead) {
+          writer.exec("INSERT INTO unrelated_fixture DEFAULT VALUES");
+          assert.notEqual(board.snapshotRevision, before);
+        }
+        return result;
+      },
+    },
+    revision: () => board.snapshotRevision,
+  });
+
+  const [legacy, modern] = await Promise.all([
+    desktopSnapshot(),
+    desktopSnapshot({ snapshotProtocol: 4, compactSnapshot: true }),
+  ]);
+  assert.equal(reads, 2);
+  assert.equal(writer.prepare("SELECT COUNT(*) AS count FROM unrelated_fixture").get().count, 2);
+  const expected = board.snapshot({ compactPresentation: true });
+  assert.equal(expected[0].id, task.id);
+  for (const [snapshot, cards, workspaces] of [
+    [legacy, legacy.boardTasks, legacy.workspaces],
+    [modern, modern.collectionDeltas.boardTasks.reset, modern.collectionDeltas.workspaces.reset],
+  ]) {
+    assert.equal(snapshot.catalogRevision, revisionAtDispatch);
+    assert.deepEqual(cards, expected);
+    assert.deepEqual(workspaces, board.workspaces());
+    assert.deepEqual(snapshot.boardLayout, board.layout());
+  }
+
+  commitDuringRead = false;
+  const stable = await desktopSnapshot({ knownVersion: legacy.version });
+  assert.equal(reads, 3, "the overlapping read must not certify the cache at the latest revision");
+  assert.equal(stable.catalogRevision, catalog.snapshotRevision);
+  assert.deepEqual(stable.boardTasks, expected);
+  assert.equal((await desktopSnapshot({ knownVersion: stable.version })).notModified, true);
+  assert.equal(reads, 3);
+});
+
+test("Desktop board can read again after a worker failure", async () => {
+  const traces = [];
+  let fail = true;
+  const { desktopSnapshot } = fixture({
+    commandTrace: { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) },
+    board: {
+      snapshotRevision: "unchanged",
+      readBoard: async () => {
+        if (fail) throw new Error("reader lost");
+        return { board: { boardTasks: [{ id: "retry" }], workspaces: [] }, workMs: 5 };
+      },
+    },
+  });
+  await assert.rejects(desktopSnapshot({ clientTraceId: "failed-board-read" }), /reader lost/);
+  assert.deepEqual(traces.map(({ commandId, outcome }) => [commandId, outcome]), [["failed-board-read", "failed"]]);
+  fail = false;
+  assert.deepEqual((await desktopSnapshot()).boardTasks, [{ id: "retry" }]);
 });
 
 async function cancelledReceiptFixture(t, later = 0) {
@@ -460,6 +606,7 @@ function fixture(overrides = {}) {
       hasUnread: (value) => value.accountId === "owner" && value.answerTurnId !== "turn-previous",
     },
     monotonicNow: overrides.monotonicNow,
+    commandTrace: overrides.commandTrace,
     warn: (...args) => state.warnings.push(args),
   }, state);
   return { ...factory, state, selected, run, entry };

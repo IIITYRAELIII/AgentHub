@@ -374,6 +374,7 @@ export async function createHubInfrastructure({
   const taskBoard = new TaskBoardService({
     store: taskBoardStore,
     workspaceCatalog: workspaceCatalogStore,
+    desktopDatabaseFile: journalDatabaseFile,
     classify: taskClassifier ? (input) => taskClassifier.classify(input) : null,
     autoPlaceConfidence: config.taskBoard.autoPlaceConfidence,
     recordEvent: (event) => workspaceCatalogStore.recordWorkspaceEvent(event),

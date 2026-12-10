@@ -162,6 +162,7 @@ export function createExecutionBootstrapPhase({
       githubAccount: infrastructure.githubAccount,
       fileTransferService: infrastructure.fileTransferService,
       taskReadStateStore: infrastructure.taskReadStateStore,
+      closeDesktopBoardReader: () => infrastructure.taskBoard.closeDesktopCards(),
       runtimeStateStore: infrastructure.runtimeStateStore,
       commandTrace: infrastructure.commandTrace,
     },

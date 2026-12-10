@@ -524,12 +524,22 @@ export class RuntimeStateStore {
       sync: (_stage, operation) => operation(),
       writerPosted() {
         const sentAt = performance.now();
+        const cpu = process.threadCpuUsage?.();
+        const loop = performance.eventLoopUtilization();
         return reply => {
+          const receivedReplyAt = performance.now();
+          const spentCpu = cpu && process.threadCpuUsage(cpu);
+          const { active, idle } = performance.eventLoopUtilization(loop);
+          Object.assign(metadata, {
+            writerRoundTripMainActiveMs: active,
+            writerRoundTripMainIdleMs: idle,
+            ...(spentCpu ? { writerRoundTripMainCpuMs: (spentCpu.user + spentCpu.system) / 1_000 } : {}),
+          });
           if (!reply) return;
           const { receivedAt, replyAt, ...workerTiming } = reply;
           Object.assign(metadata, workerTiming, {
             workerRequestTransitMs: Math.max(0, receivedAt - sentAt),
-            workerReplyTransitMs: Math.max(0, performance.now() - replyAt),
+            workerReplyTransitMs: Math.max(0, receivedReplyAt - replyAt),
           });
         };
       },
