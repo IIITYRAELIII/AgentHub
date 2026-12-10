@@ -23,6 +23,9 @@ app per runtime installation. Its native owner and private Playwright pipe
 are independent of both Hub and the management panel. The same Page displays
 the proven Ready Hub, shows the independent panel during a stop or update,
 and restores its last Hub route when the listener proves readiness again.
+After displaying a Ready Hub, the window switches to the panel on the fifth
+consecutive unsuccessful readiness probe. A successful probe resets the count.
+Opening the window without a Ready Hub still shows the panel immediately.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the
