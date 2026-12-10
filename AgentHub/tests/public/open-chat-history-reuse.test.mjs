@@ -817,17 +817,20 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         held: window.__reuse.held.map(m => ({ action: m.action, streamId: m.params.streamId })),
         dividers: [...document.querySelectorAll(".stream-tab-group")].map(group => {
           const tab = group.querySelector(".stream-tab");
+          const tabBox = tab.getBoundingClientRect();
+          const groupBox = group.getBoundingClientRect();
           const innerRight = getComputedStyle(group, "::after");
-          const innerLeft = group.querySelector(".stream-tab-divider");
-          const firstLeft = getComputedStyle(group, "::before");
+          const innerLeft = group.querySelector(".stream-tab-divider") ?? group;
+          const leftStyle = getComputedStyle(innerLeft, innerLeft === group ? "::before" : null);
+          const left = innerLeft === group ? groupBox.left + parseFloat(leftStyle.left)
+            : innerLeft.getBoundingClientRect().left;
+          const right = groupBox.right - parseFloat(innerRight.right) - parseFloat(innerRight.width);
           return {
             current: tab.hasAttribute("data-current"),
             rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
-            leftVisible: innerLeft ? getComputedStyle(innerLeft).visibility === "visible"
-              : firstLeft.content !== "none" && firstLeft.visibility === "visible",
-            edges: [tab.getBoundingClientRect().left, tab.getBoundingClientRect().right,
-              innerLeft?.getBoundingClientRect().left ?? group.getBoundingClientRect().left + parseFloat(firstLeft.left),
-              group.getBoundingClientRect().right - parseFloat(innerRight.right) - parseFloat(innerRight.width)],
+            leftVisible: leftStyle.content !== "none" && leftStyle.visibility === "visible",
+            edges: [tabBox.left, tabBox.right, left, right],
+            clearance: [tabBox.left - left - parseFloat(leftStyle.width), right - tabBox.right],
           };
         }),
         firstExtraVisible: getComputedStyle(document.querySelector(".stream-tabs-controls"), "::after")
@@ -845,7 +848,7 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
     assert.deepEqual(evidence.map(row => row.firstExtraVisible), [true, true],
       "the line beside the add button stays visible in both selections");
-    assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, ...visibility }) => visibility)), [
+    assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, clearance, ...visibility }) => visibility)), [
       [{ current: true, rightVisible: true, leftVisible: true },
         { current: false, rightVisible: true, leftVisible: true }],
       [{ current: false, rightVisible: true, leftVisible: true },
@@ -853,6 +856,10 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     ], "both dividers stay visible on every tab while the selection response is held");
     assert.deepEqual(evidence[0].dividers.map(row => row.edges), evidence[1].dividers.map(row => row.edges),
       "switching tabs preserves the divider and tab positions");
+    for (const { dividers } of evidence) {
+      assert.deepEqual(dividers.map(row => row.clearance), [[3, 3], [3, 3]],
+        "both strokes are separated from the first and next tab frames by the same gap");
+    }
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());

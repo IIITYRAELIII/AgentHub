@@ -184,6 +184,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs-track {
   --stream-tab-divider-inset: 6px;
+  --stream-tab-divider-clearance: 3px;
   align-self: center;
   align-items: stretch;
   display: flex;
@@ -296,7 +297,15 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  padding-inline-start: 4px;
+  padding-inline-start: calc(var(--stream-tab-divider-clearance) + 1px);
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-divider {
+  margin-inline-end: var(--stream-tab-divider-clearance);
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group {
+  padding-inline-end: var(--stream-tab-divider-clearance);
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
