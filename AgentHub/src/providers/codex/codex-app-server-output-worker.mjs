@@ -11,6 +11,7 @@ const METADATA_RESUME_WINDOW = 64;
 let batch = [];
 let activeSince = performance.now();
 let framingMs = 0;
+let lastReceivedAt;
 
 lines.on("line", (line) => {
   const start = performance.now();
@@ -41,11 +42,11 @@ lines.on("line", (line) => {
 });
 
 function sendBatch(chunkBytes, ended = false) {
-  parentPort.postMessage({ chunkBytes, ended, batch, sentAt: performance.now() });
+  parentPort.postMessage({ chunkBytes, ended, batch, sentAt: performance.now(), receivedAt: lastReceivedAt });
   batch = [];
 }
 
-parentPort.on("message", ({ chunk, end, metadataResumeId, forgetResumeId }) => {
+parentPort.on("message", ({ chunk, end, receivedAt, metadataResumeId, forgetResumeId }) => {
   if (metadataResumeId !== undefined) {
     metadataResumes.add(metadataResumeId);
     if (metadataResumes.size > METADATA_RESUME_WINDOW) {
@@ -63,6 +64,7 @@ parentPort.on("message", ({ chunk, end, metadataResumeId, forgetResumeId }) => {
     input.end();
     return;
   }
+  lastReceivedAt = receivedAt;
   input.write(Buffer.from(chunk));
   framingMs += performance.now() - activeSince;
   sendBatch(chunk.byteLength);

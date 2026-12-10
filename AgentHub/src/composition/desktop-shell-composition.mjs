@@ -501,6 +501,17 @@ export function createDesktopShellComposition({
       },
       saveTitles: savePinnedTaskTitles,
       saveState,
+      saveTaskSelection: options => {
+        const { activeProjectRoot, streamId, activeThreadTitle, activeProvider, threadIds } = selectionStore.serialize();
+        const { codexModel, codexReasoningEffort, codexCollaborationMode,
+          claudeModel, claudeReasoningEffort, claudeCollaborationMode } = agentPreferences.snapshot();
+        const { codexTaskSettings } = runtime.taskMetadata.snapshot();
+        return runtimeStateStore.saveTaskSelection({
+          activeProjectRoot, streamId, activeThreadTitle, activeProvider, threadIds,
+          codexModel, codexReasoningEffort, codexCollaborationMode,
+          claudeModel, claudeReasoningEffort, claudeCollaborationMode, codexTaskSettings,
+        }, options);
+      },
       deleteCodexSettings: (targetThreadId) => runtime.taskMetadata.deleteCodexSettings(targetThreadId),
       listCodexTasks: listThreads,
       codexTaskTitle: threadTitle,

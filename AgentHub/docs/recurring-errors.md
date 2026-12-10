@@ -399,6 +399,23 @@ its own installer and reader, including a save followed by reopening.
 Keep the stable completion bytes before frequently edited fields in a large
 runtime snapshot. Measure WAL growth with different UTF-8 sizes and check
 that a snapshot crossing a size boundary still reopens in the old reader.
+An ordinary Stream selection must not serialize or rewrite retained runs.
+Exercise two successive clicks, a failed scoped write, a cold reopen, and
+a later full checkpoint. Keep the write under the runtime SQLite owner and
+compare committed snapshot bytes and the original selection trace.
+Terminal attachment searches without image evidence must not repeat at a
+fixed rate indefinitely. Reopen SQLite between timed attempts and prove
+that a late exact generated file updates the same attachment once. An exact
+generated attachment already recorded as missing retains the short interval
+through reopen and transient rollout loss. Repeating the lookup must not
+reproject an unchanged attachment or settle it from a scan with no file.
+For slow Codex turn acceptance, trace each actual start or resume RPC under
+the original command. Distinguish scheduler wait, stdin write, reply arrival
+and stdout processing. Time from writing to the stdout read includes local
+pipe and scheduling time as well as work in App Server.
+End the current RPC interval before releasing its slot to the next dispatch.
+Hold two requests on one slot and delay the second serialization. Verify that
+the delay belongs to the second request and that both trace intervals add up.
 Journal statistics already count local turns from the canonical ledger. Skip
 those copies in sync fact reads and reuse prepared remote facts only across an
 exact revision. Exercise local writes, remote writes through another connection,

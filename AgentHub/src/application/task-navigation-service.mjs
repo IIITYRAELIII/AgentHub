@@ -28,6 +28,7 @@ export class TaskNavigationService {
     initializeCodex,
     attachCodexThread,
     saveState,
+    saveTaskSelection = saveState,
     applyStreamAgentSettings,
     rememberStreamAgentSettings,
   }) {
@@ -57,6 +58,7 @@ export class TaskNavigationService {
       initializeCodex,
       attachCodexThread,
       saveState,
+      saveTaskSelection,
       applyStreamAgentSettings,
       rememberStreamAgentSettings,
     });
@@ -160,7 +162,7 @@ export class TaskNavigationService {
     try {
       // A UI selection is local state. Provider startup belongs to the first
       // command that actually needs the provider, never to a harmless click.
-      await measure("select-state-save", () => this.saveState({ commandId: timing?.commandId }));
+      await measure("select-state-save", () => this.saveTaskSelection({ commandId: timing?.commandId }));
       return { changed: true, activeTitle: this.activeTaskTitle() };
     } catch (error) {
       this.selectionStore.restore(previousSelection);

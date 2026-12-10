@@ -259,6 +259,7 @@ export function createDesktopCommandWiring({
       initializeCodex: services.initializeCodex,
       attachCodexThread: services.attachCodexThread,
       saveState: services.saveState,
+      saveTaskSelection: services.saveTaskSelection,
       applyStreamAgentSettings: (streamId) => streamAgentSettings.apply(streamId),
       rememberStreamAgentSettings: (streamId) => streamAgentSettings.remember(streamId),
     },

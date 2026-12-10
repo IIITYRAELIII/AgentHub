@@ -76,7 +76,7 @@ test("provider switch starts Codex only when provider work requires it", async (
 });
 
 test("task activation changes local selection without starting a provider", async () => {
-  const setup = fixture();
+  const setup = fixture({ saveTaskSelection: async () => setup.state.events.push("save-selection") });
   const result = await setup.value.activate({
     streamId: "stream-1",
     provider: "codex",
@@ -88,6 +88,8 @@ test("task activation changes local selection without starting a provider", asyn
   assert.equal(setup.state.projectRoot, "D:/two");
   assert.equal(setup.state.threadId, "thread-2");
   assert.equal(setup.state.events.includes("start"), false);
+  assert.equal(setup.state.events.includes("save"), false);
+  assert.equal(setup.state.events.at(-1), "save-selection");
 });
 
 test("stream selection applies the agent settings saved for that stream", async () => {
