@@ -50,30 +50,56 @@ async function entryOperation(code, run) {
   }
 }
 
-async function navigateWithoutReplacingOnFailure(context, page, target, navigate) {
+const documentRedirectStatuses = new Set([301, 302, 303, 307, 308]);
+const decodedDocumentHeaders = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+
+async function navigateWithoutReplacingOnFailure(context, page, target, requestOptions, navigate) {
   const session = await context.newCDPSession(page);
   try {
     const { frameTree } = await session.send("Page.getFrameTree");
     const documentUrl = target.href.split("#", 1)[0];
     const navigationRequests = new Set();
     let refused = false;
-    session.on("Fetch.requestPaused", event => {
-      const { request, requestId, responseStatusCode, responseErrorReason } = event;
-      const isNavigation = event.frameId === frameTree.frame.id
-        && (navigationRequests.has(event.redirectedRequestId)
-          || (request.method === "GET" && request.url.split("#", 1)[0] === documentUrl));
-      if (isNavigation) navigationRequests.add(requestId);
-      const foreignDocument = responseStatusCode >= 200 && responseStatusCode < 300
-        && new URL(request.url).origin !== target.origin;
-      if (isNavigation && (responseErrorReason || responseStatusCode >= 400 || foreignDocument)) {
+    async function relayDocument({ request, requestId }) {
+      let response;
+      try {
+        const url = new URL(request.url);
+        if (url.origin !== target.origin) throw new Error("The document request left the Hub origin");
+        // This is the intercepted navigation's only GET. The browser receives
+        // the very same response only after its network transfer completes.
+        response = await context.request.get(url.href, { ...requestOptions, headers: request.headers });
+        const status = response.status();
+        const location = response.headers().location?.trim();
+        const redirect = documentRedirectStatuses.has(status) && location
+          && new URL(location, url).origin === target.origin;
+        if (!response.ok() && !redirect) throw new Error("The Hub refused the document request");
+        const body = await response.body();
+        // APIRequestContext has already decoded and de-framed the HTTP body.
+        const responseHeaders = response.headersArray()
+          .filter(({ name }) => !decodedDocumentHeaders.has(name.toLowerCase()));
+        await session.send("Fetch.fulfillRequest", {
+          requestId, responseCode: status, responseHeaders, body: body.toString("base64"),
+        });
+      } catch {
         refused = true;
         // ERR_ABORTED leaves the currently displayed document in place.
-        void session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
-        return;
+        await session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+      } finally {
+        await response?.dispose().catch(() => {});
       }
-      void session.send("Fetch.continueRequest", { requestId }).catch(() => {});
+    }
+    session.on("Fetch.requestPaused", event => {
+      const { request, requestId } = event;
+      const isNavigation = event.frameId === frameTree.frame.id && request.method === "GET"
+        && (navigationRequests.has(event.redirectedRequestId) || request.url.split("#", 1)[0] === documentUrl);
+      if (isNavigation) {
+        navigationRequests.add(requestId);
+        void relayDocument(event);
+      } else {
+        void session.send("Fetch.continueRequest", { requestId }).catch(() => {});
+      }
     });
-    await session.send("Fetch.enable", { patterns: [{ resourceType: "Document", requestStage: "Response" }] });
+    await session.send("Fetch.enable", { patterns: [{ resourceType: "Document", requestStage: "Request" }] });
     try {
       return await navigate();
     } catch (error) {
@@ -141,7 +167,7 @@ export function chromiumAppSession({ host, port, readSecret,
       return navigation;
     };
     const response = await entryOperation("HUB_PAGE_NAVIGATION", () => current.origin === hub.origin
-      ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, navigate)
+      ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, requestOptions, navigate)
       : navigate());
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
       throw entryFailure("HUB_PAGE_NOT_LOADED", "The Agent Hub window did not load");

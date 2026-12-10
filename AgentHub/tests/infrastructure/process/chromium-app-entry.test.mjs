@@ -85,11 +85,16 @@ test("a failed document navigation aborts before replacing the current chat", as
   const session = new EventEmitter();
   const aborted = [];
   const continued = [];
+  const requested = [];
+  const rejected = Promise.withResolvers();
   let detached = false;
   Object.assign(session, {
     async send(method, params) {
       if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
-      if (method === "Fetch.failRequest") aborted.push(params);
+      if (method === "Fetch.failRequest") {
+        aborted.push(params);
+        rejected.resolve();
+      }
       if (method === "Fetch.continueRequest") continued.push(params.requestId);
     },
     async detach() { detached = true; },
@@ -99,20 +104,28 @@ test("a failed document navigation aborts before replacing the current chat", as
     url: () => url,
     async reload() {
       session.emit("Fetch.requestPaused", {
-        frameId: "iframe", requestId: "iframe-response", request, responseStatusCode: 503,
+        frameId: "iframe", requestId: "iframe-request", request,
       });
       session.emit("Fetch.requestPaused", {
-        frameId: "main", requestId: "main-response", request, responseStatusCode: 503,
+        frameId: "main", requestId: "main-request", request,
       });
-      assert.deepEqual(aborted, [{ requestId: "main-response", errorReason: "Aborted" }]);
+      await rejected.promise;
       throw new Error("net::ERR_ABORTED");
     },
   };
   await assert.rejects(entry.enter({
     async newCDPSession(target) { assert.equal(target, page); return session; },
-    request: { async post() { return { ok: () => true, async dispose() {} }; } },
+    request: {
+      async post() { return { ok: () => true, async dispose() {} }; },
+      async get(url, options) {
+        requested.push({ url, redirects: options.maxRedirects });
+        return { status: () => 503, ok: () => false, headers: () => ({}), async dispose() {} };
+      },
+    },
   }, page, url), { code: "HUB_PAGE_NOT_LOADED" });
-  assert.deepEqual(continued, ["iframe-response"]);
+  assert.deepEqual(requested, [{ url: entry.origin + "/", redirects: 0 }]);
+  assert.deepEqual(aborted, [{ requestId: "main-request", errorReason: "Aborted" }]);
+  assert.deepEqual(continued, ["iframe-request"]);
   assert.equal(detached, true);
 });
 
