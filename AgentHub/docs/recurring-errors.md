@@ -334,6 +334,14 @@ observes the first affected frame or exact navigation result.
 
 ## Persistence, timing and execution
 
+### R56. GitHub refresh loops without restoring access
+Exercise a saved uncertain refresh on restart. The credential owner reads the
+original result first. An unknown result permits a new exchange with the same
+proof after the Worker checks its current admission and stored result. A pending
+exchange or a saved rotated pair must not cause another provider request.
+Verify that an expired credential shows recovery or a sign-in request, and that
+the connected status returns only when usable credentials are available.
+
 ### R01. A database write failure obscures an earlier effect
 Retry only the SQL callback through the existing writer with the original
 operation ID and revision. Test a busy SQLite database after an external effect:

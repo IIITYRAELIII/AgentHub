@@ -91,12 +91,16 @@ Hub. Both tokens are protected by DPAPI and rotated atomically under the same
 Git profile identity. Temporary failures keep the account selected and save the
 five-minute retry deadline with the original attempt across restart.
 The Worker holds the encrypted result long enough for the next recovery cycle.
-For an uncertain admission, a readback proves the same attempt and cannot
-admit another exchange of the grant. A disconnected or replaced profile stops
+For an uncertain admission, readback first reconciles the original attempt.
+An unknown result permits an explicit retry of the exchange with the original
+proof after reconciliation. The Worker rechecks admission and the stored result
+before retrying, preserving an active exchange, a completed result or a rejection.
+An expired access token with recoverable authorization is shown as recovering,
+and only a usable access credential is shown as connected. A disconnected or replaced profile stops
 the old recovery. A legacy connection without a refresh grant, an expired or
 rejected grant, or a confirmed unavailable completed result requires explicit
 sign-in. Application registration and real grants belong to the deployment
-owner. See ADR-HUB-640.
+owner. See ADR-HUB-640 and ADR-HUB-733.
 Cancellation/replacement invalidate pending authorization immediately, but replies
 join the existing credential writer through publication/readback and cleanup.
 Pre-publication cancellation preserves the original selection; a publication that

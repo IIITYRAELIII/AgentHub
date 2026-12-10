@@ -121,6 +121,12 @@ for (const width of [1366, 390]) test(`GitHub connection controls preserve secre
     assert.equal(await link.isVisible(), false);
     assert.equal((await panel.textContent()).includes("Hub User <hub-user@example.invalid>"), true);
     await page.evaluate(() => {
+      const state = { status: "recovering", account: window.__agentHubFixture.snapshot.server.githubAccount.account };
+      window.AgentHub.setGitHubAccount(state);
+    });
+    await panel.getByText("Доступ временно потерян — восстанавливаем вход", { exact: true }).waitFor();
+    assert.equal(await panel.getByText("Подключён", { exact: true }).count(), 0);
+    await page.evaluate(() => {
       window.__githubAllow = false;
       const state = { status: "expired", account: window.__agentHubFixture.snapshot.server.githubAccount.account };
       window.AgentHub.setGitHubAccount(state);
