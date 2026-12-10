@@ -414,12 +414,14 @@ On a large Codex rollout, the bounded tail may omit the exact terminal even
 when the journal is present. Exercise the background queue with older turns
 before that tail. Verify an exact no-image final settles, an image still
 imports, and outstanding generation or a foreign session stays pending.
-Read the large file once for its queued turns and read only the new bytes
-for ordinary appends. Re-read indexed evidence before settling a turn from
-the cache. Replace a terminal in the middle and append, then check that the
-old terminal cannot settle recovery. Replay a byte-identical image result
-without a turn ID after its call was consumed and keep both the original and
-an unrelated text turn settleable. Keep independent activity reads responsive.
+Read the large file once for its queued turns on the same revision. When
+the file grows, verify its old bytes once with a streaming digest and parse
+only the appended records if the digest matches. Replace a terminal or turn
+a neutral record into an exact image result in the middle, then append. The
+old terminal or an old absence of images must not settle recovery. Replay a
+byte-identical image result without a turn ID after its call was consumed and
+keep both the original and an unrelated text turn settleable. Keep independent
+activity reads responsive.
 For slow Codex turn acceptance, trace each actual start or resume RPC under
 the original command. Distinguish scheduler wait, stdin write, reply arrival
 and stdout processing. Time from writing to the stdout read includes local

@@ -1634,103 +1634,96 @@ export async function readCodexRolloutActivityOnCurrentThread(rolloutPath, optio
 
 const attachmentRecoveryIndexes = new Map();
 const ATTACHMENT_RECOVERY_INDEXED_FILES = 16;
+const ATTACHMENT_RECOVERY_READ_BYTES = 1024 * 1024;
 
 async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics) {
   const key = codexActivityReadPathKey(rolloutPath);
   const cached = attachmentRecoveryIndexes.get(key);
   if (cached?.threadId === threadId && sameRolloutFile(cached.info, info)
-    && sameRolloutRevision(cached.info, info)) {
+    && sameRolloutRevision(cached.info, info) && cached.verified) {
     if (readMetrics) readMetrics.scan = "attachmentRecoveryCached";
-    const activity = await readIndexedAttachmentRecovery(rolloutPath, cached, turnId, readMetrics);
     attachmentRecoveryIndexes.delete(key);
-    if (activity) {
-      attachmentRecoveryIndexes.set(key, cached);
-      return activity;
-    }
-    return readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics);
+    attachmentRecoveryIndexes.set(key, cached);
+    return attachmentRecoveryActivity(cached, turnId);
   }
-  const generation = await rolloutObservationGeneration(rolloutPath, info,
-    CODEX_ROLLOUT_PROVENANCE_BYTES, { expectedSessionId: threadId });
-  if (!generation) return { sourceUnavailable: true };
-  const appending = cached?.generation === generation && sameRolloutFile(cached.info, info)
-    && info.size > cached.info.size
-    && cached.suffix === await rolloutSuffix(rolloutPath, cached.info.size);
-  const index = appending ? cached : {
-    offset: 0, turns: new Map(), owners: new Map(), resolvedImageResults: new Map(), ambiguousImage: false,
-  };
-  // Keep mutable parser state private until the same file revision is observed after reading.
-  attachmentRecoveryIndexes.delete(key);
-  const start = index.offset;
-  const suffix = await rolloutSuffix(rolloutPath, info.size);
-  if (readMetrics) readMetrics.scan = appending ? "attachmentRecoveryAppend" : "attachmentRecoveryIndex";
-  const input = createReadStream(rolloutPath, { start, end: info.size - 1 });
-  const { bytesRead, pending } = await scanCodexAttachmentRecoveryRollout(input, index, bytes => {
-    if (readMetrics) readMetrics.streamBytes += bytes;
-  });
-  index.offset = start + bytesRead - pending.length;
-  const after = await stat(rolloutPath).catch(() => null);
-  if (!after || !sameRolloutFile(info, after) || start + bytesRead !== info.size) {
-    return { sourceUnavailable: true };
-  }
-  const stable = sameRolloutRevision(info, after);
-  if (!stable && (after.size <= info.size || suffix !== await rolloutSuffix(rolloutPath, info.size)
-    || generation !== await rolloutObservationGeneration(rolloutPath, after,
-      CODEX_ROLLOUT_PROVENANCE_BYTES, { expectedSessionId: threadId }))) return { sourceUnavailable: true };
-  index.suffix = suffix;
-  index.info = info;
-  index.generation = generation;
-  index.threadId = threadId;
-  attachmentRecoveryIndexes.set(key, index);
-  if (attachmentRecoveryIndexes.size > ATTACHMENT_RECOVERY_INDEXED_FILES) {
-    attachmentRecoveryIndexes.delete(attachmentRecoveryIndexes.keys().next().value);
-  }
-  // An append may contain late image evidence. Reuse this prefix on the next read.
-  if (!stable) return { sourceUnavailable: true };
-  if (!appending) return attachmentRecoveryActivity(index, turnId);
-  const activity = await readIndexedAttachmentRecovery(rolloutPath, index, turnId, readMetrics);
-  if (activity) return activity;
-  attachmentRecoveryIndexes.delete(key);
-  return readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics);
-}
-
-async function readIndexedAttachmentRecovery(rolloutPath, index, turnId, readMetrics) {
-  const turn = index.turns.get(turnId);
-  if (!turn) return attachmentRecoveryActivity(index, turnId);
-  const proofs = [turn.startRecord, turn.terminalRecord, ...turn.imageRecords.values()].filter(Boolean);
-  if (!proofs.length) return attachmentRecoveryActivity(index, turnId);
   const handle = await open(rolloutPath, "r").catch(() => null);
   if (!handle) return { sourceUnavailable: true };
   try {
-    const info = await handle.stat();
-    if (!sameRolloutFile(index.info, info) || !sameRolloutRevision(index.info, info)) return { sourceUnavailable: true };
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    const read = async (position, length) => {
-      const { bytesRead } = await handle.read(buffer, 0, length, position);
-      if (readMetrics) readMetrics.proofBytes = (readMetrics.proofBytes ?? 0) + bytesRead;
-      return bytesRead;
+    const opened = await handle.stat();
+    if (!sameRolloutFile(info, opened) || !sameRolloutRevision(info, opened)) return { sourceUnavailable: true };
+    const generation = await rolloutObservationGeneration(rolloutPath, info,
+      CODEX_ROLLOUT_PROVENANCE_BYTES, { handle, expectedSessionId: threadId });
+    if (!generation) return { sourceUnavailable: true };
+
+    // Growth and unchanged sample records cannot prove there were no image
+    // records inserted elsewhere in the old prefix. Check its raw bytes once
+    // per observed revision, without decoding or reparsing that prefix.
+    const reusable = cached?.generation === generation && sameRolloutFile(cached.info, info)
+      && info.size >= cached.info.size;
+    const extendsIndex = reusable && await matchesAttachmentRecoveryPrefix(handle, cached, readMetrics);
+    const index = extendsIndex ? cached : {
+      offset: 0, turns: new Map(), owners: new Map(), resolvedImageResults: new Map(), ambiguousImage: false,
     };
-    for (const { offset, length, sha256 } of proofs) {
-      if (offset > 0 && (await read(offset - 1, 1) !== 1 || buffer[0] !== 0x0a)) return null;
-      const hash = createHash("sha256");
-      for (let cursor = offset; cursor < offset + length;) {
-        const bytesRead = await read(cursor, Math.min(buffer.length, offset + length - cursor));
-        if (!bytesRead) return null;
-        hash.update(buffer.subarray(0, bytesRead));
-        cursor += bytesRead;
+    const prefixSize = extendsIndex ? cached.info.size : 0;
+    const hash = extendsIndex ? cached.hash.copy() : createHash("sha256");
+    // Keep an in-progress index out of the cache until the read finishes.
+    attachmentRecoveryIndexes.delete(key);
+    if (readMetrics) readMetrics.scan = extendsIndex ? "attachmentRecoveryAppend" : "attachmentRecoveryIndex";
+    if (index.offset < info.size) {
+      async function* readRecords() {
+        let position = index.offset;
+        const input = handle.createReadStream({
+          start: position, end: info.size - 1, autoClose: false, highWaterMark: ATTACHMENT_RECOVERY_READ_BYTES,
+        });
+        for await (const chunk of input) {
+          // A partial last line can be reparsed from the old prefix.
+          hash.update(chunk.subarray(Math.max(0, prefixSize - position)));
+          position += chunk.length;
+          if (readMetrics) readMetrics.streamBytes += chunk.length;
+          yield chunk;
+        }
       }
-      if (hash.digest("hex") !== sha256 || await read(offset + length, 1) !== 1 || buffer[0] !== 0x0a) return null;
+      const { bytesRead, pending } = await scanCodexAttachmentRecoveryRollout(readRecords(), index);
+      if (index.offset + bytesRead !== info.size) return { sourceUnavailable: true };
+      index.offset += bytesRead - pending.length;
     }
+
     const after = await stat(rolloutPath).catch(() => null);
-    if (!after || !sameRolloutFile(info, after) || !sameRolloutRevision(info, after)) return { sourceUnavailable: true };
+    if (!after || !sameRolloutFile(info, after) || after.size < info.size) return { sourceUnavailable: true };
+    index.verified = sameRolloutRevision(info, after);
+    index.info = info;
+    index.generation = generation;
+    index.threadId = threadId;
+    index.hash = hash;
+    index.digest = hash.copy().digest("hex");
+    attachmentRecoveryIndexes.set(key, index);
+    if (attachmentRecoveryIndexes.size > ATTACHMENT_RECOVERY_INDEXED_FILES) {
+      attachmentRecoveryIndexes.delete(attachmentRecoveryIndexes.keys().next().value);
+    }
+    if (!index.verified) return { sourceUnavailable: true };
     return attachmentRecoveryActivity(index, turnId);
   } finally { await handle.close(); }
+}
+
+async function matchesAttachmentRecoveryPrefix(handle, cached, readMetrics) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(ATTACHMENT_RECOVERY_READ_BYTES);
+  for (let position = 0; position < cached.info.size;) {
+    const length = Math.min(buffer.length, cached.info.size - position);
+    const { bytesRead } = await handle.read(buffer, 0, length, position);
+    if (readMetrics) readMetrics.proofBytes = (readMetrics.proofBytes ?? 0) + bytesRead;
+    if (!bytesRead) return false;
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest("hex") === cached.digest;
 }
 
 function attachmentRecoveryActivity(index, turnId) {
   const turn = index.turns.get(turnId);
   const full = index.offset === index.info.size;
   return {
-    terminalStatusesByTurnId: full && turn?.startRecord && turn.terminalRecord ? { [turnId]: turn.status } : {},
+    terminalStatusesByTurnId: full && turn?.started && turn.status ? { [turnId]: turn.status } : {},
     generatedImageSources: {
       [turnId]: [...(turn?.paths ?? [])].map(value => ({ type: "generated-path", value })),
     },
