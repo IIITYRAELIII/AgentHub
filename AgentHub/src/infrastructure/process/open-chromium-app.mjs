@@ -142,7 +142,7 @@ export function chromiumAppSession({ host, port, readSecret,
       ? { instance, state: "starting" } : null;
   }
 
-  async function authenticate(context, signal, startingInstance) {
+  async function authenticate(context, signal, { startingInstance, readyInstance } = {}) {
     const secret = await entryOperation("HUB_ENTRY_SECRET_READ", readSecret);
     const entry = await entryOperation("HUB_ENTRY_READY_REQUEST", () => probeInstance(secret, signal));
     if (startingInstance) {
@@ -150,13 +150,16 @@ export function chromiumAppSession({ host, port, readSecret,
       if (entry?.instance !== startingInstance) {
         throw entryFailure("HUB_ENTRY_START_UNPROVEN", "The local Agent Hub listener did not confirm the same startup");
       }
-    } else if (entry?.state !== "ready") {
+    } else if (entry?.state !== "ready" || (readyInstance && entry.instance !== readyInstance)) {
       throw entryFailure("HUB_ENTRY_READY_UNPROVEN", "The local Agent Hub listener did not prove readiness");
     }
     // Use the existing local session endpoint and Chromium's cookie jar. The
     // bootstrap secret never appears in a browser URL, history or tool result.
+    const headers = { Authorization: `local ${secret}` };
+    if (entry.state === "starting") headers["X-Agent-Hub-Starting-Instance"] = entry.instance;
+    else if (startingInstance || readyInstance) headers["X-Agent-Hub-Ready-Instance"] = entry.instance;
     const session = await entryOperation("HUB_SESSION_OPEN", () => context.request.post(sessionUrl, {
-      ...requestOptions, headers: { Authorization: `local ${secret}` }, data: {},
+      ...requestOptions, headers, data: {},
     }));
     const authenticated = session.ok();
     await session.dispose();
@@ -194,13 +197,16 @@ export function chromiumAppSession({ host, port, readSecret,
     async enter(context, page, target, signal, { startingInstance } = {}) {
       const url = target ? new URL(target) : hub;
       if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
-      await authenticate(context, signal, startingInstance);
+      await authenticate(context, signal, { startingInstance });
       await load(context, page, false, url, Boolean(startingInstance) && page.url() !== "about:blank");
     },
     async prepare(context, page, signal) {
       await authenticate(context, signal);
       await load(context, page);
       await brand(context);
+    },
+    async finishStartup(context, instance, signal) {
+      await authenticate(context, signal, { readyInstance: instance });
     },
     async restoreSession(context, page) {
       const session = await entryOperation("HUB_SESSION_CHECK", () => context.request.head(sessionUrl, requestOptions));

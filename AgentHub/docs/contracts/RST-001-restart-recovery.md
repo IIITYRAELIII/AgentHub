@@ -33,8 +33,10 @@ When no Hub listener can prove startup or readiness, opening the window
 shows the panel immediately. A loopback listener that proves its active
 startup generation opens the existing startup screen in the same window,
 using the saved Hub route when it belongs to that origin. The screen follows
-the existing stage model. Confirmed readiness of that generation and its
-local session enables the working window and its agent calls.
+the existing stage model. Its startup session permits only the shell and
+stage reads, including after the web routes become active. The window
+upgrades that session after confirming readiness of the same generation.
+This enables the working interface and its agent calls.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the
