@@ -1640,10 +1640,14 @@ async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, t
   const cached = attachmentRecoveryIndexes.get(key);
   if (cached?.threadId === threadId && sameRolloutFile(cached.info, info)
     && sameRolloutRevision(cached.info, info)) {
-    attachmentRecoveryIndexes.delete(key);
-    attachmentRecoveryIndexes.set(key, cached);
     if (readMetrics) readMetrics.scan = "attachmentRecoveryCached";
-    return attachmentRecoveryActivity(cached, turnId);
+    const activity = await readIndexedAttachmentRecovery(rolloutPath, cached, turnId, readMetrics);
+    attachmentRecoveryIndexes.delete(key);
+    if (activity) {
+      attachmentRecoveryIndexes.set(key, cached);
+      return activity;
+    }
+    return readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics);
   }
   const generation = await rolloutObservationGeneration(rolloutPath, info,
     CODEX_ROLLOUT_PROVENANCE_BYTES, { expectedSessionId: threadId });
@@ -1651,7 +1655,9 @@ async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, t
   const appending = cached?.generation === generation && sameRolloutFile(cached.info, info)
     && info.size > cached.info.size
     && cached.suffix === await rolloutSuffix(rolloutPath, cached.info.size);
-  const index = appending ? cached : { offset: 0, turns: new Map(), owners: new Map(), ambiguousImage: false };
+  const index = appending ? cached : {
+    offset: 0, turns: new Map(), owners: new Map(), resolvedImageResults: new Map(), ambiguousImage: false,
+  };
   // Keep mutable parser state private until the same file revision is observed after reading.
   attachmentRecoveryIndexes.delete(key);
   const start = index.offset;
@@ -1679,14 +1685,52 @@ async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, t
     attachmentRecoveryIndexes.delete(attachmentRecoveryIndexes.keys().next().value);
   }
   // An append may contain late image evidence. Reuse this prefix on the next read.
-  return stable ? attachmentRecoveryActivity(index, turnId) : { sourceUnavailable: true };
+  if (!stable) return { sourceUnavailable: true };
+  if (!appending) return attachmentRecoveryActivity(index, turnId);
+  const activity = await readIndexedAttachmentRecovery(rolloutPath, index, turnId, readMetrics);
+  if (activity) return activity;
+  attachmentRecoveryIndexes.delete(key);
+  return readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, turnId, readMetrics);
+}
+
+async function readIndexedAttachmentRecovery(rolloutPath, index, turnId, readMetrics) {
+  const turn = index.turns.get(turnId);
+  if (!turn) return attachmentRecoveryActivity(index, turnId);
+  const proofs = [turn.startRecord, turn.terminalRecord, ...turn.imageRecords.values()].filter(Boolean);
+  if (!proofs.length) return attachmentRecoveryActivity(index, turnId);
+  const handle = await open(rolloutPath, "r").catch(() => null);
+  if (!handle) return { sourceUnavailable: true };
+  try {
+    const info = await handle.stat();
+    if (!sameRolloutFile(index.info, info) || !sameRolloutRevision(index.info, info)) return { sourceUnavailable: true };
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const read = async (position, length) => {
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      if (readMetrics) readMetrics.proofBytes = (readMetrics.proofBytes ?? 0) + bytesRead;
+      return bytesRead;
+    };
+    for (const { offset, length, sha256 } of proofs) {
+      if (offset > 0 && (await read(offset - 1, 1) !== 1 || buffer[0] !== 0x0a)) return null;
+      const hash = createHash("sha256");
+      for (let cursor = offset; cursor < offset + length;) {
+        const bytesRead = await read(cursor, Math.min(buffer.length, offset + length - cursor));
+        if (!bytesRead) return null;
+        hash.update(buffer.subarray(0, bytesRead));
+        cursor += bytesRead;
+      }
+      if (hash.digest("hex") !== sha256 || await read(offset + length, 1) !== 1 || buffer[0] !== 0x0a) return null;
+    }
+    const after = await stat(rolloutPath).catch(() => null);
+    if (!after || !sameRolloutFile(info, after) || !sameRolloutRevision(info, after)) return { sourceUnavailable: true };
+    return attachmentRecoveryActivity(index, turnId);
+  } finally { await handle.close(); }
 }
 
 function attachmentRecoveryActivity(index, turnId) {
   const turn = index.turns.get(turnId);
   const full = index.offset === index.info.size;
   return {
-    terminalStatusesByTurnId: full && turn?.started && turn.status ? { [turnId]: turn.status } : {},
+    terminalStatusesByTurnId: full && turn?.startRecord && turn.terminalRecord ? { [turnId]: turn.status } : {},
     generatedImageSources: {
       [turnId]: [...(turn?.paths ?? [])].map(value => ({ type: "generated-path", value })),
     },
