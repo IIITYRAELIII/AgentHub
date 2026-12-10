@@ -304,10 +304,6 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-inline-end: var(--stream-tab-divider-clearance);
 }
 
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group {
-  padding-inline-end: var(--stream-tab-divider-clearance);
-}
-
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tab-group:first-child::before {
   left: 0;
@@ -341,6 +337,14 @@ html[data-view="chat"][data-surface][data-theme] {
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track::after {
   flex: 0 0 1px;
   margin-block: var(--stream-tab-divider-inset, 6px);
+}
+
+/* Keep the following group's leading stroke (or the track's final stroke)
+   fixed. Only the extra stroke disappears when the boundary touches selection. */
+.stream-tabs[data-stream-card-gap-mode="on"]
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child > .stream-tab[data-current]),
+      .stream-tab-group:has(> .stream-tab[data-current], + .stream-tab-group:not([hidden]) > .stream-tab[data-current]))::after {
+  visibility: hidden;
 }
 
 .stream-tabs-track .stream-tab-card {

@@ -825,16 +825,20 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
           const left = innerLeft === group ? groupBox.left + parseFloat(leftStyle.left)
             : innerLeft.getBoundingClientRect().left;
           const right = groupBox.right - parseFloat(innerRight.right) - parseFloat(innerRight.width);
+          const nextDivider = group.nextElementSibling?.querySelector(".stream-tab-divider");
+          const track = group.parentElement;
+          const sharedRight = nextDivider?.getBoundingClientRect().left
+            ?? groupBox.right + parseFloat(getComputedStyle(track).columnGap);
           return {
             current: tab.hasAttribute("data-current"),
             rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
             leftVisible: leftStyle.content !== "none" && leftStyle.visibility === "visible",
-            edges: [tabBox.left, tabBox.right, left, right],
-            clearance: [tabBox.left - left - parseFloat(leftStyle.width), right - tabBox.right],
+            edges: [tabBox.left, tabBox.right, left, right, sharedRight],
+            clearance: [tabBox.left - left - parseFloat(leftStyle.width), sharedRight - tabBox.right],
           };
         }),
         firstExtraVisible: getComputedStyle(document.querySelector(".stream-tabs-controls"), "::after")
-          .content !== "none",
+          .visibility === "visible",
       }), { suffix, start }));
     }
     t.diagnostic(JSON.stringify({ coldRequests, evidence, expectedScrollB, errors }));
@@ -846,14 +850,14 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
-    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [true, true],
-      "the line beside the add button stays visible in both selections");
+    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [false, true],
+      "the extra line beside the add button is only shown when the first tab is inactive");
     assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, clearance, ...visibility }) => visibility)), [
-      [{ current: true, rightVisible: true, leftVisible: true },
+      [{ current: true, rightVisible: false, leftVisible: true },
         { current: false, rightVisible: true, leftVisible: true }],
-      [{ current: false, rightVisible: true, leftVisible: true },
-        { current: true, rightVisible: true, leftVisible: true }],
-    ], "both dividers stay visible on every tab while the selection response is held");
+      [{ current: false, rightVisible: false, leftVisible: true },
+        { current: true, rightVisible: false, leftVisible: true }],
+    ], "the shared divider stays visible at the same boundary in both selections");
     assert.deepEqual(evidence[0].dividers.map(row => row.edges), evidence[1].dividers.map(row => row.edges),
       "switching tabs preserves the divider and tab positions");
     for (const { dividers } of evidence) {
