@@ -118,47 +118,62 @@ export function chromiumAppSession({ host, port, readSecret,
   const sessionUrl = new URL("/api/local-session", hub).href;
   const requestOptions = { maxRedirects: 0, timeout: 5000 };
 
-  async function proveReady(secret, signal, method = "HEAD") {
+  async function probeInstance(secret, signal, method = "HEAD") {
     const challenge = randomBytes(16).toString("hex");
     const expected = localBrowserEntryProof(secret, challenge);
     const health = await fetch(new URL("/health", hub), {
       method, headers: { "X-Agent-Hub-Entry-Challenge": challenge },
       redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(750), ...(signal ? [signal] : [])]),
     });
-    if (!health.ok || !expected || health.headers.get("X-Agent-Hub-Entry-Proof") !== expected) {
-      await health.body?.cancel();
-      return null;
-    }
     const instance = health.headers.get("X-Agent-Hub-Entry-Instance");
-    if (instance) {
-      await health.body?.cancel();
-      return instance;
+    if (health.ok && expected && health.headers.get("X-Agent-Hub-Entry-Proof") === expected) {
+      if (instance) {
+        await health.body?.cancel();
+        return { instance, state: "ready" };
+      }
+      if (method === "HEAD") return probeInstance(secret, signal, "GET");
+      // Older installed releases support the proof without the instance header.
+      const body = await health.json().catch(() => null);
+      return { instance: body?.startup?.startedAtMs ? String(body.startup.startedAtMs) : "legacy", state: "ready" };
     }
-    if (method === "HEAD") return proveReady(secret, signal, "GET");
-    // Older installed releases support the proof without the instance header.
-    const body = await health.json().catch(() => null);
-    return body?.startup?.startedAtMs ? String(body.startup.startedAtMs) : "legacy";
+    await health.body?.cancel();
+    const startupProof = localBrowserEntryProof(secret, challenge, { startingInstance: instance });
+    return health.ok && startupProof && health.headers.get("X-Agent-Hub-Starting-Proof") === startupProof
+      ? { instance, state: "starting" } : null;
   }
 
-  async function authenticate(context, signal) {
+  async function authenticate(context, signal, { startingInstance, readyInstance } = {}) {
     const secret = await entryOperation("HUB_ENTRY_SECRET_READ", readSecret);
-    if (!await entryOperation("HUB_ENTRY_READY_REQUEST", () => proveReady(secret, signal))) {
+    const entry = await entryOperation("HUB_ENTRY_READY_REQUEST", () => probeInstance(secret, signal));
+    if (startingInstance) {
+      // The exact listener may finish startup before the session is established.
+      if (entry?.instance !== startingInstance) {
+        throw entryFailure("HUB_ENTRY_START_UNPROVEN", "The local Agent Hub listener did not confirm the same startup");
+      }
+    } else if (entry?.state !== "ready" || (readyInstance && entry.instance !== readyInstance)) {
       throw entryFailure("HUB_ENTRY_READY_UNPROVEN", "The local Agent Hub listener did not prove readiness");
     }
     // Use the existing local session endpoint and Chromium's cookie jar. The
     // bootstrap secret never appears in a browser URL, history or tool result.
+    const headers = { Authorization: `local ${secret}` };
+    if (entry.state === "starting") headers["X-Agent-Hub-Starting-Instance"] = entry.instance;
+    else if (startingInstance || readyInstance) headers["X-Agent-Hub-Ready-Instance"] = entry.instance;
     const session = await entryOperation("HUB_SESSION_OPEN", () => context.request.post(sessionUrl, {
-      ...requestOptions, headers: { Authorization: `local ${secret}` }, data: {},
+      ...requestOptions, headers, data: {},
     }));
     const authenticated = session.ok();
     await session.dispose();
     if (!authenticated) throw entryFailure("HUB_SESSION_OPEN_REJECTED", "Could not establish the local Agent Hub session");
     signal?.throwIfAborted();
+    return entry.state;
   }
 
-  async function load(context, page, reload = false, target = hub) {
-    const options = { waitUntil: "domcontentloaded" };
+  async function load(context, page, reload = false, target = hub, { startup = false, preserveDocument = false } = {}) {
+    // The verified startup document can already be visible while its
+    // subresources still depend on the starting listener.
+    const options = { waitUntil: startup ? "commit" : "domcontentloaded" };
     const current = new URL(page.url());
+    const protectDocument = current.origin === hub.origin || (preserveDocument && current.href !== "about:blank");
     const navigate = async () => {
       if (reload || current.href === target.href) return page.reload(options);
       const navigation = await page.goto(target.href, options);
@@ -166,7 +181,7 @@ export function chromiumAppSession({ host, port, readSecret,
       if (navigation === null && page.url() === target.href) return page.reload(options);
       return navigation;
     };
-    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => current.origin === hub.origin
+    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => protectDocument
       ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, requestOptions, navigate)
       : navigate());
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
@@ -176,19 +191,30 @@ export function chromiumAppSession({ host, port, readSecret,
 
   return {
     origin: hub.origin,
-    async readyInstance(signal) {
-      return proveReady(await readSecret(), signal);
+    async observeInstance(signal) {
+      return probeInstance(await readSecret(), signal);
     },
-    async enter(context, page, target, signal) {
+    async readyInstance(signal) {
+      const entry = await probeInstance(await readSecret(), signal);
+      return entry?.state === "ready" ? entry.instance : null;
+    },
+    async enter(context, page, target, signal, { startingInstance } = {}) {
       const url = target ? new URL(target) : hub;
       if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
-      await authenticate(context, signal);
-      await load(context, page, false, url);
+      const sessionState = await authenticate(context, signal, { startingInstance });
+      await load(context, page, false, url, {
+        startup: sessionState === "starting", preserveDocument: Boolean(startingInstance),
+      });
     },
     async prepare(context, page, signal) {
       await authenticate(context, signal);
       await load(context, page);
       await brand(context);
+    },
+    async finishStartup(context, page, instance, signal) {
+      await entryOperation("HUB_PAGE_DOM_READY", () => page.waitForLoadState("domcontentloaded"));
+      signal?.throwIfAborted();
+      await authenticate(context, signal, { readyInstance: instance });
     },
     async restoreSession(context, page) {
       const session = await entryOperation("HUB_SESSION_CHECK", () => context.request.head(sessionUrl, requestOptions));

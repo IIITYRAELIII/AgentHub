@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   instanceLockEndpoint,
+  instanceLockIsHeld,
   readInstanceLockOwner,
   SingleInstanceGuard,
 } from "../../../src/infrastructure/process/instance-lock.mjs";
@@ -28,6 +29,7 @@ test("single-instance guard rejects a concurrent owner and releases cleanly", as
   assert.equal(JSON.parse(await readFile(path.join(dataDir, "bot.lock"), "utf8")).ready, true);
   await first.release();
   assert.equal(await readInstanceLockOwner(dataDir), null);
+  assert.equal(await instanceLockIsHeld(dataDir), false);
   await second.acquire();
   await second.release();
 });
@@ -82,6 +84,7 @@ test("instance owner read has an absolute deadline when a channel stays silent",
     readInstanceLockOwner(dataDir, { timeoutMs: 50 }),
     /Timed out reading Agent Hub instance identity/u,
   );
+  assert.equal(await instanceLockIsHeld(dataDir, AbortSignal.timeout(500)), true);
 });
 
 test("legacy live PID is preserved during migration", async (context) => {

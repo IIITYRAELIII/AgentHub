@@ -24,7 +24,8 @@
       method: "HEAD",
       cache: "no-store",
     });
-    return response.status === 204;
+    return response.status === 204
+      || (response.status === 200 && response.headers.get("X-Agent-Hub-Startup-View") === "1");
   }
 
   const initialLocalAccessSecret = telegramInitData ? "" : localAccessSecret();

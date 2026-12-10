@@ -31,3 +31,18 @@ test("pre-worker startup failure retains the original failure", async () => {
   await assert.rejects(measureStartupBeforeTrace("configuration", async () => { throw failure; }),
     (error) => error === failure);
 });
+
+test("a bounded pre-worker checkpoint logs the stage and code on failure", async () => {
+  const failure = Object.assign(new Error("private diagnostic detail"), { code: "EACCES" });
+  const checkpoints = [];
+  await assert.rejects(measureStartupBeforeTrace("state-directory", () => { throw failure; }, {
+    startupTraceId: "original-startup",
+    failureCodeOnly: true,
+    logger: { info: (_prefix, line) => checkpoints.push(JSON.parse(line)) },
+  }), error => error === failure);
+  assert.deepEqual(checkpoints.map(({ stage, startupTraceId, outcome, errorCode, error }) =>
+    [stage, startupTraceId, outcome, errorCode, error]), [
+    ["state-directory", "original-startup", "started", undefined, undefined],
+    ["state-directory", "original-startup", "failed", "EACCES", undefined],
+  ]);
+});

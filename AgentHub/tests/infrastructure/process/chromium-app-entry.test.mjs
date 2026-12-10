@@ -57,8 +57,9 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
       address = url;
       return null;
     },
-    reload: async () => {
+    reload: async ({ waitUntil }) => {
       assert.equal(address, target);
+      assert.equal(waitUntil, "domcontentloaded");
       reloaded = true;
       return { ok: () => true };
     },
@@ -127,6 +128,71 @@ test("a failed document navigation aborts before replacing the current chat", as
   assert.deepEqual(aborted, [{ requestId: "main-request", errorReason: "Aborted" }]);
   assert.deepEqual(continued, ["iframe-request"]);
   assert.equal(detached, true);
+});
+
+test("startup proof cannot authorize readiness or a different listener generation", async t => {
+  const secret = "s".repeat(43);
+  let instance = "first-startup";
+  let signedInstance = instance;
+  let ready = false;
+  const server = createServer((request, response) => {
+    const challenge = request.headers["x-agent-hub-entry-challenge"];
+    response.writeHead(200, {
+      ...(ready
+        ? { "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, challenge) }
+        : { "X-Agent-Hub-Starting-Proof": localBrowserEntryProof(secret, challenge, { startingInstance: signedInstance }) }),
+      "X-Agent-Hub-Entry-Instance": instance,
+    }).end();
+  }).listen(0, "127.0.0.1");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, "listening");
+  const entry = chromiumAppSession({ host: "127.0.0.1", port: server.address().port, readSecret: () => secret });
+  assert.deepEqual(await entry.observeInstance(), { state: "starting", instance });
+  assert.equal(await entry.readyInstance(), null);
+  const old = instance;
+  instance = "new-startup";
+  assert.equal(await entry.observeInstance(), null);
+  signedInstance = instance;
+  const sessionScopes = [];
+  let protectedNavigations = 0;
+  const context = {
+    async newCDPSession() {
+      protectedNavigations++;
+      const session = new EventEmitter();
+      session.send = async method => method === "Page.getFrameTree" ? { frameTree: { frame: { id: "main" } } } : undefined;
+      session.detach = async () => {};
+      return session;
+    },
+    request: { async post(_url, { headers }) {
+      sessionScopes.push(headers["X-Agent-Hub-Starting-Instance"] ? "starting" : "ready");
+      return { ok: () => true, dispose: async () => {} };
+    } },
+  };
+  let address = "about:blank";
+  const page = {
+    url: () => address,
+    async goto(url, { waitUntil }) {
+      address = url;
+      assert.equal(waitUntil, ready ? "domcontentloaded" : "commit");
+      return { ok: () => true };
+    },
+  };
+  await assert.rejects(entry.enter(context, page, null, undefined, { startingInstance: old }),
+    { code: "HUB_ENTRY_START_UNPROVEN" });
+  await assert.rejects(entry.enter(context, page), { code: "HUB_ENTRY_READY_UNPROVEN" });
+  assert.deepEqual(sessionScopes, []);
+  await entry.enter(context, page, null, undefined, { startingInstance: instance });
+  assert.deepEqual(sessionScopes, ["starting"]);
+  const startup = await entry.observeInstance();
+  assert.deepEqual(startup, { state: "starting", instance });
+  // The same generation becomes Ready before the signed login probe. Its
+  // working document must still be guarded even when replacing the panel.
+  address = "http://127.0.0.1:1/";
+  ready = true;
+  await entry.enter(context, page, null, undefined, { startingInstance: startup.instance });
+  assert.deepEqual(sessionScopes, ["starting", "ready"]);
+  assert.equal(protectedNavigations, 1);
+  assert.equal(address, entry.origin + "/");
 });
 
 test("readiness uses the startup identity of an older installed listener", async t => {

@@ -252,6 +252,8 @@ const PUBLIC_AUTH_BUCKET_CAPACITY = 2_000;
 const TELEGRAM_AUTH_MAX_AGE_SECONDS = 86_400;
 const LOCAL_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const LOCAL_SESSION_COOKIE = "agent_hub_local";
+const LOCAL_STARTUP_COOKIE = "agent_hub_startup";
+const LOCAL_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; SameSite=Strict";
 const DEVICE_SESSION_COOKIE = "agent_hub_device";
 const DEVICE_SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const VSCODE_WEBVIEW_ORIGIN = /^(?:vscode-webview:\/\/[a-z0-9-]+|https:\/\/[a-z0-9-]+\.vscode-cdn\.net)$/iu;
@@ -1093,7 +1095,9 @@ export class MiniAppServer {
   async #handle(request, response, transportReceivedAtMs, transportReceivedAtMonotonicMs) {
     const method = String(request.method ?? "GET").toUpperCase();
     const url = new URL(request.url ?? "/", "http://localhost");
-    if (this.#startupOnly) {
+    const startupView = cookieValue(request, LOCAL_STARTUP_COOKIE) === "1"
+      && !this.#requireTelegramAuth && loopbackRequest(request);
+    if (this.#startupOnly || startupView) {
       const read = ["GET", "HEAD"].includes(method);
       const localSession = url.pathname === "/api/local-session";
       const staticRead = read && Boolean(this.#staticDescriptor(url.pathname, await this.#activeAssetBundle()));
@@ -1139,6 +1143,14 @@ export class MiniAppServer {
     )) return;
     if (url.pathname === "/api/local-session") {
       if (method === "HEAD" && !this.#requireTelegramAuth && loopbackRequest(request)) {
+        if (startupView) {
+          response.writeHead(200, {
+            ...responseHeaders("text/plain; charset=utf-8"),
+            "X-Agent-Hub-Startup-View": "1",
+          });
+          response.end();
+          return;
+        }
         const cookie = cookieValue(request, LOCAL_SESSION_COOKIE);
         let localAccessSecret = this.#localAccessSecret;
         if (localAccessSecret && !validLocalSession(cookie, localAccessSecret)) {
@@ -1171,10 +1183,40 @@ export class MiniAppServer {
         json(response, 403, { error: "Локальная авторизация недействительна." }, method);
         return;
       }
+      const startingInstance = request.headers["x-agent-hub-starting-instance"];
+      const readyInstance = request.headers["x-agent-hub-ready-instance"];
+      const expectedInstance = startingInstance ?? readyInstance;
+      if (expectedInstance !== undefined && expectedInstance !== this.#localEntryInstance) {
+        json(response, 409, { error: "Локальный экземпляр Agent Hub сменился." }, method);
+        return;
+      }
+      if (startingInstance !== undefined) {
+        if (!this.#health.entryStarting?.()) {
+          json(response, 409, { error: "Agent Hub больше не на стадии запуска." }, method);
+          return;
+        }
+        json(response, 200, { ok: true }, method, {
+          headers: { "Set-Cookie": [
+            `${LOCAL_STARTUP_COOKIE}=1; ${LOCAL_COOKIE_ATTRIBUTES}`,
+            `${LOCAL_SESSION_COOKIE}=; Max-Age=0; ${LOCAL_COOKIE_ATTRIBUTES}`,
+          ] },
+        });
+        return;
+      }
+      if (startupView || readyInstance !== undefined) {
+        const ready = this.#health.entryReady?.() ?? this.#health.snapshot().ready;
+        if (this.#startupOnly || !ready) {
+          json(response, 503, { error: "Agent Hub запускается", starting: true }, method);
+          return;
+        }
+      }
+      const localSession = `${LOCAL_SESSION_COOKIE}=${localSessionValue(localAccessSecret)};`
+        + ` Max-Age=${LOCAL_SESSION_MAX_AGE_SECONDS}; ${LOCAL_COOKIE_ATTRIBUTES}`;
       json(response, 200, { ok: true }, method, {
         headers: {
-          "Set-Cookie": `${LOCAL_SESSION_COOKIE}=${localSessionValue(localAccessSecret)};`
-            + ` Max-Age=${LOCAL_SESSION_MAX_AGE_SECONDS}; Path=/; HttpOnly; SameSite=Strict`,
+          "Set-Cookie": startupView
+            ? [localSession, `${LOCAL_STARTUP_COOKIE}=; Max-Age=0; ${LOCAL_COOKIE_ATTRIBUTES}`]
+            : localSession,
         },
       });
       return;
@@ -2039,10 +2081,15 @@ export class MiniAppServer {
       const challenge = request.headers["x-agent-hub-entry-challenge"];
       if (method === "HEAD" && challenge && !this.#requireTelegramAuth && loopbackRequest(request)) {
         const ready = this.#health.entryReady?.() ?? this.#health.snapshot().ready;
-        const proof = ready ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
+        const starting = !ready && this.#health.entryStarting?.();
+        const secret = ready || starting ? await this.#refreshLocalAccessSecret() : null;
+        const proof = ready ? localBrowserEntryProof(secret, challenge) : null;
+        const startupProof = starting ? localBrowserEntryProof(secret, challenge, { startingInstance: this.#localEntryInstance }) : null;
         response.writeHead(200, {
           "Cache-Control": "no-store",
-          ...(proof ? { "X-Agent-Hub-Entry-Proof": proof, "X-Agent-Hub-Entry-Instance": this.#localEntryInstance } : {}),
+          ...(proof || startupProof ? { "X-Agent-Hub-Entry-Instance": this.#localEntryInstance } : {}),
+          ...(proof ? { "X-Agent-Hub-Entry-Proof": proof } : {}),
+          ...(startupProof ? { "X-Agent-Hub-Starting-Proof": startupProof } : {}),
         });
         response.end();
         return;
@@ -2057,6 +2104,8 @@ export class MiniAppServer {
       json(response, 200, {
         ok: true,
         ...summary,
+        // The startup screen clears once this window can use its working session.
+        ...(startupView ? { ready: false } : {}),
         capabilities: capabilities.map(({ error: _error, ...capability }) => capability),
         ...(startup ? {
           startup: {

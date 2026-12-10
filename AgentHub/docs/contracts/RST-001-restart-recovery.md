@@ -29,7 +29,25 @@ A failed attempt to reestablish the local session or load its replacement
 document keeps the last displayed chat subject to the same five-probe rule.
 The window admits agent calls only after confirming the session and loading
 the Hub document successfully.
-Opening the window without a Ready Hub still shows the panel immediately.
+When no Hub listener can prove startup or readiness, opening the window
+shows the panel immediately. A loopback listener that proves its active
+startup generation opens the existing startup screen in the same window,
+using the saved Hub route when it belongs to that origin. The screen follows
+the existing stage model. Its startup session permits only the shell and
+stage reads, including after the web routes become active. The window
+upgrades that session after DOMContentLoaded and confirming readiness of the
+same generation.
+This enables the working interface and its agent calls.
+When the listener issues a startup session, the window records its document
+at verified navigation commit. A working session issued during entry waits
+for DOMContentLoaded before agent calls can resume. While the startup document
+is shown and Web is enabled, missing HTTP probes keep it on screen as long as
+the configured data directory's single-instance channel remains held or its
+status is inconclusive.
+After the existing five misses, confirmed channel absence or an explicit Web
+disable opens the panel.
+Channel presence preserves the display only. Ready proof and session
+promotion are still required for business routes and agent calls.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the
