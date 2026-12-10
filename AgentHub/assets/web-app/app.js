@@ -1681,7 +1681,7 @@ function indexRenderedCards(container, selector, attribute) {
   return index;
 }
 
-function adoptRenderedCard(index, key, next, answerIdentity = "") {
+function adoptRenderedCard(index, key, next, answerIdentity = "", retainedContent = null) {
   const previous = index.get(key);
   renderedCardAnswerIdentities.set(next, answerIdentity);
   if (!previous || previous.node.tagName !== next.tagName) return next;
@@ -1694,6 +1694,8 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
     && (next.hasAttribute("data-unread") || next.hasAttribute("data-answer-ready"))) {
     next.setAttribute("data-answer-arrived", "");
   }
+  const restartAnswerFlash = retainedContent && !sameAnswer
+    && node.hasAttribute("data-answer-arrived") && next.hasAttribute("data-answer-arrived");
   renderedCardAnswerIdentities.set(node, answerIdentity);
   /* Наблюдатель видимости помечает карточку своим атрибутом, и рендер им не
      владеет: при обновлении он сохраняется. */
@@ -1705,6 +1707,18 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
     if (node.getAttribute(attribute.name) !== attribute.value) {
       node.setAttribute(attribute.name, attribute.value);
     }
+  }
+  // A tab in the same slot can keep its status layers connected while its
+  // label and timer update. Moving the layers would restart CSS animations.
+  if (retainedContent) {
+    const nextContent = next.firstElementChild;
+    if (!retainedContent.isEqualNode(nextContent)) retainedContent.replaceWith(nextContent);
+    if (restartAnswerFlash) {
+      // Only a new answer restarts the flash. Leave the running highlight attached.
+      const strike = node.querySelector(":scope > .stream-effect-layer > .stream-ready-strike");
+      strike?.replaceWith(strike.cloneNode(false));
+    }
+    return node;
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
@@ -4922,6 +4936,7 @@ function renderStreamTabs() {
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
     if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    const retainedContent = oldButton?.querySelector(":scope > .stream-tab-card");
     if (oldButton) reusableStreamTabs.set(stream.id, {
       node: oldButton,
       ...statusAnimationSnapshot(oldButton),
@@ -4952,9 +4967,9 @@ function renderStreamTabs() {
       class: "stream-tab",
       draggable,
     }, [
-      ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
+      ...(retainedContent ? [] : streamEffectLayers(reusableStreamTabs.get(stream.id))),
       el("span", { class: "stream-tab-card" }, content()),
-    ]), answerIdentity);
+    ]), answerIdentity, retainedContent);
     renderedStreamTabPresentation.set(button, presentation);
     const oldOverflowItem = oldGroup ? existingMenu.children[index] : null;
     const overflowItem = el("button", {
@@ -4964,17 +4979,13 @@ function renderStreamTabs() {
       hidden: oldOverflowItem?.hidden ?? true,
     }, content());
     if (oldGroup) {
-      oldGroup.toggleAttribute("data-current", task?.id === selected.id);
       if (button !== oldButton) oldGroup.append(button);
       oldOverflowItem.replaceWith(overflowItem);
       updated = true;
       return oldGroup;
     }
     overflowItems.push(overflowItem);
-    return el("span", {
-      class: "stream-tab-group",
-      "data-current": task?.id === selected.id ? "" : null,
-    }, [
+    return el("span", { class: "stream-tab-group" }, [
       index > 0 ? el("span", { class: "stream-tab-divider", "aria-hidden": "true" }) : null,
       button,
     ]);

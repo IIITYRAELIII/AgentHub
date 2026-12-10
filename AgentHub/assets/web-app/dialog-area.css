@@ -184,6 +184,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs-track {
   --stream-tab-divider-inset: 6px;
+  --stream-tab-divider-clearance: 3px;
   align-self: center;
   align-items: stretch;
   display: flex;
@@ -283,7 +284,11 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:first-child {
-  padding-inline-start: 4px;
+  padding-inline-start: calc(var(--stream-tab-divider-clearance) + 1px);
+}
+
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-divider {
+  margin-inline-end: var(--stream-tab-divider-clearance);
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
@@ -293,7 +298,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tab-group::after {
-  right: 0;
+  right: -1px;
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
@@ -302,7 +307,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"]
-  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child:not([data-current], [hidden])),
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:not([hidden])),
       .stream-tabs-track:has(> .stream-tab-group:not([hidden])))::after {
   background: var(--dialog-hairline);
   content: "";
@@ -321,16 +326,35 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-block: var(--stream-tab-divider-inset, 6px);
 }
 
-.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group[data-current] {
-  > .stream-tab-divider,
-  &::after {
-    visibility: hidden;
-  }
+/* Keep the following group's leading stroke (or the track's final stroke)
+   fixed. Only the extra stroke disappears when the boundary touches selection. */
+&:not(:is([data-theme="nexus"], [data-theme="nexus-sky"]))
+  .stream-tabs[data-stream-card-gap-mode="on"]
+  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child > .stream-tab[data-current]),
+      .stream-tab-group:has(> .stream-tab[data-current], + .stream-tab-group:not([hidden]) > .stream-tab[data-current]))::after {
+  visibility: hidden;
 }
 
-.stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:has(+ .stream-tab-group[data-current]:not([hidden]))::after {
-  right: -1px;
+&:is([data-theme="nexus"], [data-theme="nexus-sky"])
+  .stream-tabs[data-stream-card-gap-mode="on"] {
+  .stream-tab-group:first-child {
+    padding-inline-start: 0;
+  }
+
+  .stream-tab-group::before,
+  .stream-tab-group::after,
+  .stream-tab-divider {
+    display: none;
+  }
+
+  /* The active frame paints the same two edges as the resting side strokes. */
+  .stream-tabs-track .stream-tab:not([data-current])::before {
+    border-inline: 1px solid var(--dialog-hairline);
+    content: "";
+    inset: var(--stream-tab-divider-inset) 0;
+    pointer-events: none;
+    position: absolute;
+  }
 }
 
 .stream-tabs-track .stream-tab-card {

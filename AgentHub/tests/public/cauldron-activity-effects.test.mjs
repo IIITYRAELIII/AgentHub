@@ -475,6 +475,98 @@ test("Running frames follow the saved effect in both system motion modes", async
   } finally { await browser.close(); }
 });
 
+test("Nexus: tab edges and the running highlight stay aligned through hover and selection", async () => {
+  const browser = await launch();
+  try {
+    const scale = 4;
+    const page = await browser.newPage({ viewport: { width: 1379, height: 900 }, deviceScaleFactor: scale });
+    await open(page);
+    await setting(page, "streamStatusEffect", "dynamic");
+    await publish(page, { otherRunning: true });
+    const first = page.locator(TAB);
+    const second = page.locator('.stream-tab[data-stream-tab-id="stream-1"]');
+    const axis = tab => tab.evaluate(node => {
+      const compositor = node.querySelector(".stream-run-compositor");
+      const rect = compositor.getBoundingClientRect();
+      const inset = parseFloat(getComputedStyle(compositor).paddingLeft) / 2;
+      return { x: rect.left + inset, right: rect.right - inset };
+    });
+    const svgLeftAxis = tab => tab.locator(".stream-frame-outline").evaluate(path => {
+      const length = path.getTotalLength();
+      const left = Math.min(...Array.from({ length: 64 }, (_, index) => path.getPointAtLength(length * index / 64).x));
+      return path.ownerSVGElement.getBoundingClientRect().left + path.transform.baseVal.getItem(0).matrix.e + left;
+    });
+    async function paintedSide(tab, x, time) {
+      const bounds = await tab.boundingBox();
+      const ring = tab.locator(".stream-run-compositor");
+      const clip = { x: Math.floor(x) - 2, y: Math.floor(bounds.y + bounds.height / 2) - 2, width: 5, height: 4 };
+      await ring.evaluate((node, at) => {
+        const [animation] = node.getAnimations({ subtree: true });
+        animation.pause();
+        animation.currentTime = at;
+        node.style.opacity = "0";
+      }, time);
+      const idle = await page.screenshot({ clip });
+      await ring.evaluate(node => { node.style.opacity = ""; });
+      const active = await page.screenshot({ clip });
+      await ring.evaluate(node => node.getAnimations({ subtree: true })[0].play());
+      return await paintChange(page, idle, active, { inset: 0 }) / (clip.height * scale);
+    }
+    for (const theme of ["nexus", "nexus-sky"]) {
+      await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+      await page.evaluate(() => window.AgentHub.setSelection({
+        streamCardGapEnabled: true, streamOrderMode: "manual", streamCardWidthMode: "fixed", streamCardFixedWidth: 112,
+      }));
+      await page.locator('.stream-tabs[data-stream-card-gap-mode="on"]').waitFor();
+      const positions = await Promise.all([first, second].map(tab => tab.boundingBox()));
+      for (const current of [first, second]) {
+        await current.click();
+        await frames(page);
+        if (current === first) {
+          // A fresh snapshot refreshes the tab in place without changing its size.
+          await publish(page, { otherRunning: true, tick: 1 });
+        }
+        for (const [index, tab] of [first, second].entries()) {
+          await tab.locator(".stream-run-compositor").waitFor();
+          await page.mouse.move(2, 2);
+          const atRest = await axis(tab);
+          await tab.hover();
+          await frames(page);
+          const highlight = await axis(tab);
+          const bounds = positions[index];
+          const expected = bounds.x + 1;
+          assert.deepEqual(await tab.boundingBox(), bounds, `${theme}: tab layout is fixed`);
+          assert.deepEqual(highlight, atRest, `${theme}: hover does not move the outline`);
+          assert.ok(Math.abs(highlight.x - expected) < .1,
+            `${theme}: left edge at ${expected}, highlight at ${highlight.x}`);
+          assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
+          assert.ok(Math.abs(await svgLeftAxis(tab) - expected) < .1, `${theme}: SVG and animated axes agree`);
+          const leftWidth = await paintedSide(tab, highlight.x, 967);
+          const rightWidth = await paintedSide(tab, highlight.right, 0);
+          assert.ok(leftWidth >= 2 * scale - 1 && Math.abs(leftWidth - rightWidth) <= 1,
+            `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
+        }
+      }
+      await publish(page, { running: false, otherRunning: true, interstreamCompaction: true });
+      for (const current of [first, second]) {
+        await current.click();
+        await frames(page);
+        const bounds = await first.boundingBox();
+        const [left, right] = await first.locator(".stream-maintenance-track").evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return [box.left, box.right];
+        });
+        assert.ok(Math.abs(left - (bounds.x + 1)) < .1, `${theme}: compaction starts at ${left}, frame at ${bounds.x + 1}`);
+        assert.ok(Math.abs(right - (bounds.x + bounds.width - 1)) < .1, `${theme}: compaction ends at ${right}, frame at ${bounds.x + bounds.width - 1}`);
+      }
+      await publish(page, { otherRunning: true });
+      await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: false }));
+      await frames(page);
+      assert.ok(Math.abs((await axis(first)).x - ((await first.boundingBox()).x + 1)) < .1);
+    }
+  } finally { await browser.close(); }
+});
+
 test("Nexus: the running highlight follows the full frame without resetting on snapshots", async () => {
   const browser = await launch();
   try {
@@ -506,7 +598,18 @@ test("Nexus: the running highlight follows the full frame without resetting on s
       assert.equal(new Set(positions).size, 4, selector);
     }
 
-    await publish(page, { tick: 1 });
+    const tabCompositor = page.locator(TAB).locator(".stream-run-compositor");
+    const tabAnimation = await tabCompositor.evaluateHandle(node => node.getAnimations({ subtree: true })[0]);
+    try {
+      for (const tick of [1, 2, 3]) {
+        await publish(page, { tick });
+        assert.ok(await tabCompositor.evaluate((node, expected) =>
+          node.getAnimations({ subtree: true }).includes(expected), tabAnimation),
+        "snapshot refresh keeps the tab animation itself running");
+      }
+    } finally {
+      await tabAnimation.dispose();
+    }
     for (const selector of cards) {
       assert.ok(await page.locator(selector).first().locator(".stream-run-compositor").evaluate(node =>
         node.getAnimations({ subtree: true })[0]?.currentTime >= 6500));
@@ -523,6 +626,55 @@ test("Nexus: the running highlight follows the full frame without resetting on s
     assert.equal(await rail.locator(".stream-run-track").isVisible(), false);
     assert.ok(await rail.evaluate(node =>
       node.getAnimations({ subtree: true })[0]?.currentTime >= 6500));
+  } finally { await browser.close(); }
+});
+
+test("A new unread final restarts only the tab flash while a previous flash is active", async (t) => {
+  const browser = await launch();
+  try {
+    for (const theme of ["nexus", "nexus-sky"]) await t.test(theme, async () => {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      try {
+        await open(page);
+        await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+        await setting(page, "streamStatusEffect", "dynamic");
+        const tab = page.locator(TAB);
+        await publish(page, { tick: 1, unread: true, revision: 101 });
+        await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          window.firstAnswerFlash = animations.find(a => a.animationName === "stream-answer-arrival");
+          window.runningHighlight = animations.find(a => a.animationName === "stream-sprite-clockwise");
+          window.firstAnswerFlash.currentTime = 890;
+          window.firstAnswerFlash.pause();
+        });
+        await publish(page, { tick: 2, unread: true, revision: 101 });
+        const repeat = await tab.evaluate(node => {
+          const flash = node.getAnimations({ subtree: true }).find(a => a.animationName === "stream-answer-arrival");
+          return { same: flash === window.firstAnswerFlash, time: flash?.currentTime };
+        });
+        assert.deepEqual(repeat, { same: true, time: 890 });
+
+        await publish(page, { tick: 3, unread: true, revision: 102 });
+        const arrival = await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          const flash = animations.find(a => a.animationName === "stream-answer-arrival");
+          return {
+            sameFlash: flash === window.firstAnswerFlash, time: flash?.currentTime,
+            sameRunning: animations.includes(window.runningHighlight),
+          };
+        });
+        assert.equal(arrival.sameRunning, true);
+        assert.equal(arrival.sameFlash, false, "the newer final needs its own flash");
+        assert.ok(arrival.time >= 0 && arrival.time < repeat.time);
+
+        await publish(page, { tick: 4, unread: false, revision: 102 });
+        assert.deepEqual(await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          return { flash: animations.some(a => a.animationName === "stream-answer-arrival"),
+            sameRunning: animations.includes(window.runningHighlight) };
+        }), { flash: false, sameRunning: true });
+      } finally { await page.close(); }
+    });
   } finally { await browser.close(); }
 });
 
