@@ -619,6 +619,55 @@ test("Nexus: the running highlight follows the full frame without resetting on s
   } finally { await browser.close(); }
 });
 
+test("A new unread final restarts only the tab flash while a previous flash is active", async (t) => {
+  const browser = await launch();
+  try {
+    for (const theme of ["nexus", "nexus-sky"]) await t.test(theme, async () => {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      try {
+        await open(page);
+        await page.locator("[data-theme-select]").selectOption(theme, { force: true });
+        await setting(page, "streamStatusEffect", "dynamic");
+        const tab = page.locator(TAB);
+        await publish(page, { tick: 1, unread: true, revision: 101 });
+        await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          window.firstAnswerFlash = animations.find(a => a.animationName === "stream-answer-arrival");
+          window.runningHighlight = animations.find(a => a.animationName === "stream-sprite-clockwise");
+          window.firstAnswerFlash.currentTime = 890;
+          window.firstAnswerFlash.pause();
+        });
+        await publish(page, { tick: 2, unread: true, revision: 101 });
+        const repeat = await tab.evaluate(node => {
+          const flash = node.getAnimations({ subtree: true }).find(a => a.animationName === "stream-answer-arrival");
+          return { same: flash === window.firstAnswerFlash, time: flash?.currentTime };
+        });
+        assert.deepEqual(repeat, { same: true, time: 890 });
+
+        await publish(page, { tick: 3, unread: true, revision: 102 });
+        const arrival = await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          const flash = animations.find(a => a.animationName === "stream-answer-arrival");
+          return {
+            sameFlash: flash === window.firstAnswerFlash, time: flash?.currentTime,
+            sameRunning: animations.includes(window.runningHighlight),
+          };
+        });
+        assert.equal(arrival.sameRunning, true);
+        assert.equal(arrival.sameFlash, false, "the newer final needs its own flash");
+        assert.ok(arrival.time >= 0 && arrival.time < repeat.time);
+
+        await publish(page, { tick: 4, unread: false, revision: 102 });
+        assert.deepEqual(await tab.evaluate(node => {
+          const animations = node.getAnimations({ subtree: true });
+          return { flash: animations.some(a => a.animationName === "stream-answer-arrival"),
+            sameRunning: animations.includes(window.runningHighlight) };
+        }), { flash: false, sameRunning: true });
+      } finally { await page.close(); }
+    });
+  } finally { await browser.close(); }
+});
+
 test("Inter-stream dots stay separated through a full lap under the server style policy", async () => {
   const browser = await launch();
   try {

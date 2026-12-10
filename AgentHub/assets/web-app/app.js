@@ -1694,6 +1694,8 @@ function adoptRenderedCard(index, key, next, answerIdentity = "", retainedConten
     && (next.hasAttribute("data-unread") || next.hasAttribute("data-answer-ready"))) {
     next.setAttribute("data-answer-arrived", "");
   }
+  const restartAnswerFlash = retainedContent && !sameAnswer
+    && node.hasAttribute("data-answer-arrived") && next.hasAttribute("data-answer-arrived");
   renderedCardAnswerIdentities.set(node, answerIdentity);
   /* Наблюдатель видимости помечает карточку своим атрибутом, и рендер им не
      владеет: при обновлении он сохраняется. */
@@ -1711,6 +1713,11 @@ function adoptRenderedCard(index, key, next, answerIdentity = "", retainedConten
   if (retainedContent) {
     const nextContent = next.firstElementChild;
     if (!retainedContent.isEqualNode(nextContent)) retainedContent.replaceWith(nextContent);
+    if (restartAnswerFlash) {
+      // Only a new answer restarts the flash. Leave the running highlight attached.
+      const strike = node.querySelector(":scope > .stream-effect-layer > .stream-ready-strike");
+      strike?.replaceWith(strike.cloneNode(false));
+    }
     return node;
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
