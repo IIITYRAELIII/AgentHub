@@ -7309,7 +7309,11 @@ async function attachmentBlob(attachment, clientTraceId, { signal, previewLimit 
     cache: "no-store",
     signal,
   }, true, clientTraceId);
-  if (!response.ok) throw new Error(`Файл вложения недоступен: HTTP ${response.status}`);
+  if (!response.ok) {
+    throw Object.assign(new Error(`Файл вложения недоступен: HTTP ${response.status}`), {
+      statusCode: response.status,
+    });
+  }
   return {
     blob: await readBody(response),
     name: access?.name ?? attachment?.name,
@@ -7797,7 +7801,7 @@ agentHub.on("resource:image-preview", ({ localPath, name, generation }) => void 
   }
 })());
 
-async function loadAttachmentDocument({ attachment, localPath, location, format, resource, name, interaction }) {
+async function loadAttachmentDocument({ attachment, localPath, location, format, resource, name, interaction, onUnsupported }) {
   const preview = window.AgentHubDocumentPreview;
   const file = { resource, openOriginal: Boolean(localPath || (vscode && attachment?.id)) };
   const generation = agentHub.openAttachmentViewer({ name, interaction, file });
@@ -7807,27 +7811,37 @@ async function loadAttachmentDocument({ attachment, localPath, location, format,
   const signal = attempt.controller.signal;
   const limit = preview.maxBytes(format);
   const traceId = attempt.clientTraceId;
+  const useOriginalAction = (result) => {
+    if (!ownsAttachmentViewerResource(attempt)) return;
+    agentHub.closeAttachmentViewer();
+    return onUnsupported?.(result);
+  };
   try {
-    let blob;
+    let result;
     if (localPath) {
       await localSessionReady;
       if (vscode && !await window.__agentHubDirectTransport?.available()) {
+        if (!format) return useOriginalAction();
         throw new Error("Для предпросмотра файла нужно локальное подключение к Hub");
       }
       if (!ownsAttachmentViewerResource(attempt)) return;
       const response = await hubFetch(`/api/workspace-file?path=${encodeURIComponent(localPath)}&preview=document`, {
         headers: { ...authorizationHeaders(), "X-Agent-Hub-Trace-Id": traceId }, cache: "no-store", signal,
       }, true, traceId);
-      if (!response.ok) throw new Error(`Файл недоступен для предпросмотра: HTTP ${response.status}`);
-      blob = await commandTrace.measure("ui-control", "attachment-viewer-body",
-        () => preview.boundedBlob(response, limit), traceId);
+      if (!response.ok) {
+        if (!format && [404, 413, 415].includes(response.status)) return useOriginalAction();
+        throw new Error(`Файл недоступен для предпросмотра: HTTP ${response.status}`);
+      }
+      result = { blob: await commandTrace.measure("ui-control", "attachment-viewer-body",
+        () => preview.boundedBlob(response, limit), traceId) };
     } else {
-      ({ blob } = await attachmentBlob(attachment, traceId, { signal, previewLimit: limit }));
+      result = await attachmentBlob(attachment, traceId, { signal, previewLimit: limit });
     }
     if (!ownsAttachmentViewerResource(attempt)) return;
     const rendered = await commandTrace.measure("ui-render", "attachment-viewer-source",
-      () => preview.content(blob, format, location), traceId);
+      () => preview.content(result.blob, format, location), traceId);
     if (!ownsAttachmentViewerResource(attempt)) return;
+    if (!rendered) return useOriginalAction(result);
     window.clearTimeout(attempt.timer);
     attempt.timer = null;
     if (rendered.pdf) {
@@ -7839,13 +7853,26 @@ async function loadAttachmentDocument({ attachment, localPath, location, format,
     }
   } catch (error) {
     if (!ownsAttachmentViewerResource(attempt)) return;
+    if (!format && error.statusCode === 413) return useOriginalAction();
     agentHub.failAttachmentViewer({ generation, index, message: hubErrorMessage(error) });
   }
 }
 
-agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction, localPath, location, format, resource, name }) => runAction(async () => {
-  if (localPath && format) {
-    await loadAttachmentDocument({ localPath, location, format, resource, name, interaction });
+async function openOriginalAttachment(attachment, loaded) {
+  const id = String(attachment?.id ?? "").trim();
+  if (vscode && id) {
+    await bridgeCall("open-attachment", { id });
+    return;
+  }
+  const result = loaded ?? await attachmentBlob(attachment);
+  await saveBlob(result.blob, result.name);
+}
+
+agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interaction, localPath, location, resource, name, onUnsupported }) => runAction(async () => {
+  const preview = window.AgentHubDocumentPreview;
+  if (localPath) {
+    const format = preview.kind({ name });
+    await loadAttachmentDocument({ localPath, location, format, resource, name, interaction, onUnsupported });
     return;
   }
   const image = String(attachment?.type ?? "").toLowerCase().startsWith("image/") || attachment?.isImage;
@@ -7865,21 +7892,15 @@ agentHub.on("attachment:open", ({ attachment, gallery = [], index = 0, interacti
     if (!viewerAttachment?.dataUrl) await loadAttachmentImage(viewerAttachment, index, generation);
     return;
   }
-  const documentFormat = window.AgentHubDocumentPreview.kind(attachment);
-  if (documentFormat) {
+  if (preview.canPreview(attachment)) {
     await loadAttachmentDocument({
-      attachment, format: documentFormat, resource: { kind: "attachment", attachment },
+      attachment, format: preview.kind(attachment), resource: { kind: "attachment", attachment },
       name: attachment.name || "Вложение", interaction,
+      onUnsupported: (loaded) => openOriginalAttachment(attachment, loaded),
     });
     return;
   }
-  const id = String(attachment?.id ?? "").trim();
-  if (vscode && id) {
-    await bridgeCall("open-attachment", { id });
-    return;
-  }
-  const result = await attachmentBlob(attachment);
-  await saveBlob(result.blob, result.name);
+  await openOriginalAttachment(attachment);
 }));
 
 agentHub.on("attachment:open-original", ({ resource }) => runAction(async () => {

@@ -8451,7 +8451,7 @@ function markdownLink(raw, fileContext = currentFileLinkContext()) {
       return null;
     }
   }
-  return desktopFileLink(value, fileContext);
+  return desktopFileLink(value, fileContext, { markdownTarget: true, rejectExternalUris: true });
 }
 
 function projectedImageLink(value, attachments) {
@@ -9681,7 +9681,8 @@ function renderMessage(message, { readOnly = false, task = currentTask() } = {})
             const value = markdownLinkValue(raw);
             const taskLink = TaskReferences.link(value);
             if (taskLink) return taskLink;
-            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task), { rejectExternalUris: true });
+            return desktopFileLink(value, fileContext ??= currentFileLinkContext(task),
+              { markdownTarget: true, rejectExternalUris: true });
           });
         } else {
           preview.textContent = text;
@@ -9832,13 +9833,16 @@ document.addEventListener("click", (event) => {
       if (preview.localPath) emit("resource:image-preview", { localPath, name, generation }, interaction?.commandId);
       return;
     }
-    const location = messageBody && localPath && resourceInteractions.fileReferenceParts(localPath);
-    const format = location && documentPreview.kind({ name: location.file });
-    if (format) {
+    const location = localPath && resourceInteractions.fileReferenceParts(localPath);
+    if (location) {
       event.preventDefault();
       const name = location.file.replaceAll("\\", "/").split("/").at(-1);
       const resource = resourceInteractions.linkResource({ href: link.href, localPath, name });
-      emitAttachmentOpen({ localPath: location.file, location, format, resource, name }, event);
+      const menuPosition = { clientX: event.clientX, clientY: event.clientY, target: link };
+      emitAttachmentOpen({
+        localPath: location.file, location, resource, name,
+        onUnsupported: () => openResourceContextMenu(menuPosition, resource),
+      }, event);
       return;
     }
   }
@@ -11695,7 +11699,7 @@ function renderAttachmentStrip(items, { readOnly, taskReferenceList = false, rem
     }
     const source = item.dataUrl || item.thumbnailUrl || item.url || "";
     const image = resourceInteractions.isImageAttachment(item);
-    const previewable = image || Boolean(documentPreview.kind(item));
+    const previewable = image || documentPreview.canPreview(item);
     const missing = readOnly && (item.missing || (!source && !item.id));
     const queueThumbnail = queue && image && !missing;
     const thumb = el(readOnly ? "button" : "div", {

@@ -16,6 +16,8 @@ test("workspace file HTTP keeps protected-local priority, device tickets and pat
   await mkdir(files);
   const target = path.join(files, "Расширение.cfe"), outside = path.join(root, "outside.epf");
   await writeFile(target, "synthetic extension"); await writeFile(outside, "outside");
+  const binary = path.join(files, "archive.unknown");
+  await writeFile(binary, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0xff]));
   const secret = "s".repeat(43), device = { Authorization: "device fixture-device-session" };
   const server = new MiniAppServer({ port: 0, localAccessSecret: secret, workspaceFileRoots: [files],
     journalDatabase: { subscribe: () => () => {} },
@@ -61,7 +63,15 @@ test("workspace file HTTP keeps protected-local priority, device tickets and pat
     await writeFile(doc, markup);
     const docPreview = `${url}api/workspace-file?path=${encodeURIComponent(doc)}&preview=document`;
     assert.equal((await fetch(docPreview)).status, 401);
-    assert.equal((await fetch(`${direct}&preview=document`, { headers: device })).status, 415);
+    const textPreview = await fetch(`${direct}&preview=document`, { headers: forwarded });
+    assert.equal(textPreview.status, 200);
+    assert.equal(textPreview.headers.get("content-type"), "application/octet-stream");
+    assert.equal(textPreview.headers.get("cache-control"), "no-store");
+    assert.equal(await textPreview.text(), "synthetic extension");
+    const binaryPreview = `${url}api/workspace-file?path=${encodeURIComponent(binary)}&preview=document`;
+    for (const method of ["GET", "HEAD"]) {
+      assert.equal((await fetch(binaryPreview, { method, headers: device })).status, 415);
+    }
     for (const headers of [device, webview, { Cookie: cookie }]) {
       const preview = await fetch(docPreview, { headers });
       assert.equal(preview.status, 200);

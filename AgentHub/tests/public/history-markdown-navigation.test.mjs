@@ -283,7 +283,7 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
   const doubleTickCode = "``" + codeSpan + "``";
   const clipped = "``" + codeSpan + " " + "x".repeat(1650) + "``";
   const fileUri = "[File URI](file://" + file + ")";
-  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7"];
+  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7", "README:2-3", "build:9:4"];
   const messages = [["report", fileLink + "\n\nFull report"], ["literals", literals],
     ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri],
     ...positionedFiles.map((target, index) => ["positioned-" + index, "[Source](" + target + ")"])];
@@ -308,6 +308,12 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
         const errors = await openFixture(page, { surface: "web", localWeb: true, fixtureSnapshot: initial, fixtureHistory: history,
           initialHash: "#/chat/codex/thread-a" });
         const revealed = [];
+        const source = '{"status":"failed"}';
+        await page.route(url => url.pathname === "/api/workspace-file" && url.searchParams.get("preview") === "document",
+          async route => {
+            assert.equal(new URL(route.request().url()).searchParams.get("path"), localPath);
+            await route.fulfill({ contentType: "application/octet-stream", body: source });
+          });
         await page.route("**/api/workspace-file/reveal", async (route) => {
           revealed.push(route.request().postDataJSON().path);
           await route.fulfill({ json: { ok: true } });
@@ -322,7 +328,7 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
           await fileAnchor.scrollIntoViewIfNeeded();
           // Let scroll events settle before opening the menu, which closes on scroll.
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          await fileAnchor.click();
+          await fileAnchor.click({ button: "right" });
           const response = page.waitForResponse((response) => response.url().endsWith("/api/workspace-file/reveal"));
           await menuItem.click();
           assert.equal((await response).status(), 200);
@@ -342,6 +348,11 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
         assert.deepEqual(geometry, { linkFits: true, oneLine: true });
         const screenshotDir = process.env.AGENT_HUB_QA_SCREENSHOT_DIR;
         if (screenshotDir) await report.screenshot({ path: screenshotDir + "/compact-local-file-" + width + ".png" });
+        await fileAnchor.click();
+        const viewerSource = page.locator("[data-attachment-viewer-document] pre");
+        assert.equal(await viewerSource.textContent(), source);
+        await page.keyboard.press("Escape");
+        await viewerSource.waitFor({ state: "hidden" });
         await reveal();
         const disclosure = report.getByRole("button", { name: "Показать ещё", exact: true });
         assert.equal(await disclosure.getAttribute("aria-expanded"), "false");

@@ -526,15 +526,19 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
   and item ID for an exact message. Navigation opens in the current tab.
   External links keep their browser behavior. The exact item, including one
   in an earlier Thread, must match the addressed response before focus.
-- Supported document attachments and indicated local document links open in
-  the existing attachment viewer. The current viewer generation and deadline
+- Supported document attachments and ordinary clicks on local document links
+  in messages and commentary open in the existing attachment viewer. Unknown
+  formats open as plain text when their bounded content is recognized as text,
+  including files with arbitrary extensions and files without extensions.
+  Other targets retain their existing file actions. The current viewer generation and deadline
   own fetch, decode and display. Markdown uses the chat renderer. HTML and
   DOCX enter the page as inert content, PDF uses the browser's PDF viewer
   with a transient URL, and plain text, including JavaScript source, stays
   inert. A local text link ending in `:line`, `:line:column`, or `:line-endLine`
   opens the source at the addressed line or inclusive range and highlights it.
   Closing restores the chat and its focus. The original-file and download
-  actions still use their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
+  actions still use their existing owners. See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md)
+  and [ADR-HUB-730](../decisions/ADR-HUB-730-text-file-preview.md).
 - Current Codex limits expose every available provider window separately. A
   healthy short window cannot hide an exhausted longer window for the same model.
 - Agent response-annotation locators cross either provider boundary as unique
