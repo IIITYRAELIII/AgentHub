@@ -475,7 +475,7 @@ test("Running frames follow the saved effect in both system motion modes", async
   } finally { await browser.close(); }
 });
 
-test("Nexus: the running highlight follows the selected frame or the leading divider", async () => {
+test("Nexus: tab edges and the running highlight stay aligned through hover and selection", async () => {
   const browser = await launch();
   try {
     const scale = 4;
@@ -490,16 +490,6 @@ test("Nexus: the running highlight follows the selected frame or the leading div
       const rect = compositor.getBoundingClientRect();
       const inset = parseFloat(getComputedStyle(compositor).paddingLeft) / 2;
       return { x: rect.left + inset, right: rect.right - inset };
-    });
-    const dividerCenter = tab => tab.evaluate(node => {
-      const group = node.parentElement;
-      const divider = group.querySelector(".stream-tab-divider");
-      if (divider) {
-        const rect = divider.getBoundingClientRect();
-        return rect.left + rect.width / 2;
-      }
-      const stroke = getComputedStyle(group, "::before");
-      return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
     });
     const svgLeftAxis = tab => tab.locator(".stream-frame-outline").evaluate(path => {
       const length = path.getTotalLength();
@@ -528,6 +518,7 @@ test("Nexus: the running highlight follows the selected frame or the leading div
         streamCardGapEnabled: true, streamOrderMode: "manual", streamCardWidthMode: "fixed", streamCardFixedWidth: 112,
       }));
       await page.locator('.stream-tabs[data-stream-card-gap-mode="on"]').waitFor();
+      const positions = await Promise.all([first, second].map(tab => tab.boundingBox()));
       for (const current of [first, second]) {
         await current.click();
         await frames(page);
@@ -535,13 +526,19 @@ test("Nexus: the running highlight follows the selected frame or the leading div
           // A fresh snapshot refreshes the tab in place without changing its size.
           await publish(page, { otherRunning: true, tick: 1 });
         }
-        for (const tab of [first, second]) {
+        for (const [index, tab] of [first, second].entries()) {
           await tab.locator(".stream-run-compositor").waitFor();
+          await page.mouse.move(2, 2);
+          const atRest = await axis(tab);
+          await tab.hover();
+          await frames(page);
           const highlight = await axis(tab);
-          const bounds = await tab.boundingBox();
-          const expected = tab === current ? bounds.x + 1 : await dividerCenter(tab);
+          const bounds = positions[index];
+          const expected = bounds.x + 1;
+          assert.deepEqual(await tab.boundingBox(), bounds, `${theme}: tab layout is fixed`);
+          assert.deepEqual(highlight, atRest, `${theme}: hover does not move the outline`);
           assert.ok(Math.abs(highlight.x - expected) < .1,
-            `${theme}: ${tab === current ? "selected frame" : "divider"} at ${expected}, highlight at ${highlight.x}`);
+            `${theme}: left edge at ${expected}, highlight at ${highlight.x}`);
           assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
           assert.ok(Math.abs(await svgLeftAxis(tab) - expected) < .1, `${theme}: SVG and animated axes agree`);
           const leftWidth = await paintedSide(tab, highlight.x, 967);
@@ -550,6 +547,19 @@ test("Nexus: the running highlight follows the selected frame or the leading div
             `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
         }
       }
+      await publish(page, { running: false, otherRunning: true, interstreamCompaction: true });
+      for (const current of [first, second]) {
+        await current.click();
+        await frames(page);
+        const bounds = await first.boundingBox();
+        const [left, right] = await first.locator(".stream-maintenance-track").evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return [box.left, box.right];
+        });
+        assert.ok(Math.abs(left - (bounds.x + 1)) < .1, `${theme}: compaction starts at ${left}, frame at ${bounds.x + 1}`);
+        assert.ok(Math.abs(right - (bounds.x + bounds.width - 1)) < .1, `${theme}: compaction ends at ${right}, frame at ${bounds.x + bounds.width - 1}`);
+      }
+      await publish(page, { otherRunning: true });
       await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: false }));
       await frames(page);
       assert.ok(Math.abs((await axis(first)).x - ((await first.boundingBox()).x + 1)) < .1);
