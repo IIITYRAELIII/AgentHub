@@ -55,23 +55,17 @@ function paintedTileFrame(card, layer, owner) {
 }
 
 function leadingDividerCenter(card) {
+  if (card.hasAttribute("data-current")) return null;
   const group = card.parentElement;
   if (!group?.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group')) return null;
   const divider = group.querySelector(":scope > .stream-tab-divider");
-  if (divider && getComputedStyle(divider).visibility === "visible") {
+  if (divider) {
     const box = divider.getBoundingClientRect();
     return box.left + box.width / 2;
   }
-  // The first group owns its leading stroke. A selected inner tab uses the
-  // preceding group's stroke while its own is hidden.
-  const preceding = group.previousElementSibling;
-  const owner = preceding ?? group;
-  const edge = preceding ? "right" : "left";
-  if (!owner.matches(".stream-tab-group:not([hidden])")) return null;
-  const stroke = getComputedStyle(owner, preceding ? "::after" : "::before");
+  const stroke = getComputedStyle(group, "::before");
   if (stroke.content === "none" || stroke.visibility !== "visible") return null;
-  const offset = parseFloat(stroke[edge]) + parseFloat(stroke.width) / 2;
-  return owner.getBoundingClientRect()[edge] + (preceding ? -offset : offset);
+  return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
 }
 
 function fitContour(card) {

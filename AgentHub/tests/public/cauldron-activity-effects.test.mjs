@@ -475,7 +475,7 @@ test("Running frames follow the saved effect in both system motion modes", async
   } finally { await browser.close(); }
 });
 
-test("Nexus: the running highlight meets the leading divider with Stream gaps enabled", async () => {
+test("Nexus: the running highlight follows the selected frame or the leading divider", async () => {
   const browser = await launch();
   try {
     const scale = 4;
@@ -493,18 +493,18 @@ test("Nexus: the running highlight meets the leading divider with Stream gaps en
     });
     const dividerCenter = tab => tab.evaluate(node => {
       const group = node.parentElement;
-      const previous = group.previousElementSibling;
       const divider = group.querySelector(".stream-tab-divider");
-      if (!previous) {
-        const stroke = getComputedStyle(group, "::before");
-        return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
-      }
-      if (getComputedStyle(divider).visibility === "visible") {
+      if (divider) {
         const rect = divider.getBoundingClientRect();
         return rect.left + rect.width / 2;
       }
-      const stroke = getComputedStyle(previous, "::after");
-      return previous.getBoundingClientRect().right - parseFloat(stroke.right) - parseFloat(stroke.width) / 2;
+      const stroke = getComputedStyle(group, "::before");
+      return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
+    });
+    const svgLeftAxis = tab => tab.locator(".stream-frame-outline").evaluate(path => {
+      const length = path.getTotalLength();
+      const left = Math.min(...Array.from({ length: 64 }, (_, index) => path.getPointAtLength(length * index / 64).x));
+      return path.ownerSVGElement.getBoundingClientRect().left + path.transform.baseVal.getItem(0).matrix.e + left;
     });
     async function paintedSide(tab, x, time) {
       const bounds = await tab.boundingBox();
@@ -526,30 +526,24 @@ test("Nexus: the running highlight meets the leading divider with Stream gaps en
       await page.locator("[data-theme-select]").selectOption(theme, { force: true });
       await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: true, streamOrderMode: "manual" }));
       await page.locator('.stream-tabs[data-stream-card-gap-mode="on"]').waitFor();
-      await frames(page);
-      for (const tab of [first, second]) {
-        await tab.locator(".stream-run-compositor").waitFor();
-        const highlight = await axis(tab);
-        const divider = await dividerCenter(tab);
-        assert.ok(Math.abs(highlight.x - divider) < .1, `${theme}: leading axis ${highlight.x}, divider ${divider}`);
-        const bounds = await tab.boundingBox();
-        assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
-        const leftWidth = await paintedSide(tab, highlight.x, 967);
-        const rightWidth = await paintedSide(tab, highlight.right, 0);
-        assert.ok(leftWidth >= 2 * scale - 1 && Math.abs(leftWidth - rightWidth) <= 1,
-          `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
+      for (const current of [first, second]) {
+        await current.click();
+        await frames(page);
+        for (const tab of [first, second]) {
+          await tab.locator(".stream-run-compositor").waitFor();
+          const highlight = await axis(tab);
+          const bounds = await tab.boundingBox();
+          const expected = tab === current ? bounds.x + 1 : await dividerCenter(tab);
+          assert.ok(Math.abs(highlight.x - expected) < .1,
+            `${theme}: ${tab === current ? "selected frame" : "divider"} at ${expected}, highlight at ${highlight.x}`);
+          assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
+          assert.ok(Math.abs(await svgLeftAxis(tab) - expected) < .1, `${theme}: SVG and animated axes agree`);
+          const leftWidth = await paintedSide(tab, highlight.x, 967);
+          const rightWidth = await paintedSide(tab, highlight.right, 0);
+          assert.ok(leftWidth >= 2 * scale - 1 && Math.abs(leftWidth - rightWidth) <= 1,
+            `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
+        }
       }
-      const svgAxis = await first.locator(".stream-frame-outline").evaluate(path => {
-        const length = path.getTotalLength();
-        const left = Math.min(...Array.from({ length: 64 }, (_, index) => path.getPointAtLength(length * index / 64).x));
-        return path.ownerSVGElement.getBoundingClientRect().left + path.transform.baseVal.getItem(0).matrix.e + left;
-      });
-      const divider = await dividerCenter(first);
-      assert.ok(Math.abs(svgAxis - divider) < .1, `${theme}: static stroke axis ${svgAxis}, divider ${divider}`);
-      await second.click();
-      await frames(page);
-      assert.ok(Math.abs((await axis(second)).x - await dividerCenter(second)) < .1);
-      await first.click();
       await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: false }));
       await frames(page);
       assert.ok(Math.abs((await axis(first)).x - ((await first.boundingBox()).x + 1)) < .1);

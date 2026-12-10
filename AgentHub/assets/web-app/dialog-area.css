@@ -256,7 +256,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 &:is([data-theme="nexus"], [data-theme="nexus-sky"])
-  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running] {
+  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running]:not([data-current]) {
   overflow: clip;
   overflow-clip-margin: border-box calc(var(--stream-run-leading-outset, 0px) + 1px);
 }
@@ -306,7 +306,8 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tab-group::after {
-  right: 0;
+  /* Keep the same axis whether the next tab shows or hides its own divider. */
+  right: -1px;
 }
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls {
@@ -339,11 +340,6 @@ html[data-view="chat"][data-surface][data-theme] {
   &::after {
     visibility: hidden;
   }
-}
-
-.stream-tabs[data-stream-card-gap-mode="on"]
-  .stream-tab-group:has(+ .stream-tab-group:not([hidden]) > .stream-tab[data-current])::after {
-  right: -1px;
 }
 
 .stream-tabs-track .stream-tab-card {

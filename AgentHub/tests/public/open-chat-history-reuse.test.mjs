@@ -823,6 +823,8 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
             current: tab.hasAttribute("data-current"),
             rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
             leftVisible: innerLeft ? getComputedStyle(innerLeft).visibility === "visible" : null,
+            edges: [tab.getBoundingClientRect().left, tab.getBoundingClientRect().right,
+              group.getBoundingClientRect().right - parseFloat(innerRight.right) - parseFloat(innerRight.width)],
           };
         }),
         firstExtraVisible: getComputedStyle(document.querySelector(".stream-tabs-controls"), "::after")
@@ -840,12 +842,14 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
     assert.deepEqual(evidence.map(row => row.firstExtraVisible), [false, true],
       "the first tab gains its extra outer line as soon as selection moves away");
-    assert.deepEqual(evidence.map(row => row.dividers), [
+    assert.deepEqual(evidence.map(row => row.dividers.map(({ edges, ...visibility }) => visibility)), [
       [{ current: true, rightVisible: false, leftVisible: null },
         { current: false, rightVisible: true, leftVisible: true }],
       [{ current: false, rightVisible: true, leftVisible: null },
         { current: true, rightVisible: false, leftVisible: false }],
     ], "the painted dividers follow the current tab while the selection response is held");
+    assert.deepEqual(evidence[0].dividers.map(row => row.edges), evidence[1].dividers.map(row => row.edges),
+      "switching tabs changes divider visibility without moving the strokes or tabs");
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
