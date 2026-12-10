@@ -184,7 +184,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs-track {
   --stream-tab-divider-inset: 6px;
-  --stream-tab-divider-clearance: 3px;
+  --stream-tab-divider-clearance: 1px;
   align-self: center;
   align-items: stretch;
   display: flex;
@@ -257,7 +257,7 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 &:is([data-theme="nexus"], [data-theme="nexus-sky"])
-  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running]:not([data-current]) {
+  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab:is([data-running], [data-maintenance]):not([data-current]) {
   /* The unselected highlight extends to the divider. The track clips the strip. */
   overflow: visible;
 }
@@ -300,6 +300,10 @@ html[data-view="chat"][data-surface][data-theme] {
   padding-inline-start: calc(var(--stream-tab-divider-clearance) + 1px);
 }
 
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group {
+  padding-inline-end: var(--stream-tab-divider-clearance);
+}
+
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-divider {
   margin-inline-end: var(--stream-tab-divider-clearance);
 }
@@ -330,7 +334,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-controls::after {
   inset-block: 6px;
-  inset-inline-end: -1px;
+  inset-inline-end: -3px;
   position: absolute;
 }
 
@@ -339,12 +343,13 @@ html[data-view="chat"][data-surface][data-theme] {
   margin-block: var(--stream-tab-divider-inset, 6px);
 }
 
-/* Keep the following group's leading stroke (or the track's final stroke)
-   fixed. Only the extra stroke disappears when the boundary touches selection. */
-.stream-tabs[data-stream-card-gap-mode="on"]
-  :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child > .stream-tab[data-current]),
-      .stream-tab-group:has(> .stream-tab[data-current], + .stream-tab-group:not([hidden]) > .stream-tab[data-current]))::after {
-  visibility: hidden;
+/* Selection leaves the neighboring strokes in place and hides the tab's own pair. */
+.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group:has(> .stream-tab[data-current]) {
+  > .stream-tab-divider,
+  &::before,
+  &::after {
+    visibility: hidden;
+  }
 }
 
 .stream-tabs-track .stream-tab-card {

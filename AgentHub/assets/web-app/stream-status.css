@@ -132,6 +132,12 @@
     z-index: 3;
     mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
     mask-composite: exclude;
+
+    &[data-divider-aligned] {
+      border-radius: 0;
+      clip-path: var(--stream-run-clip);
+      mask: none;
+    }
   }
 
   .stream-run-sprite {

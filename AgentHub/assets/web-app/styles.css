@@ -7248,7 +7248,7 @@ html[data-surface="mobile"]
 
   html:not([data-surface="mobile"])
     .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track {
-    column-gap: 3px !important;
+    column-gap: 2px !important;
   }
 
   html:not([data-surface="mobile"])
