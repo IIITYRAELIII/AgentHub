@@ -148,6 +148,7 @@ const { request: requestAdmissionWorker, prepare: prepareAdmissionWorker } = cre
 // Interactive exact reads cannot wait behind background rollout scans or page browsing.
 const { request: requestExactTraceWorker } = createRolloutWorkerClient();
 const { request: requestVisualizationWorker } = createRolloutWorkerClient();
+const { request: requestAttachmentRecoveryWorker } = createRolloutWorkerClient();
 
 const MAX_ADMISSION_READS = 8;
 const admissionReads = new Map();
@@ -181,6 +182,10 @@ export function readCodexRolloutActivityInWorker(rolloutPath, options = {}) {
 export function readCodexTerminalRolloutInWorker(rolloutPath, options, timing) {
   const request = rolloutWorkerBusy() || terminalWorkerBusy() ? requestTerminalWorker : requestWorker;
   return request("read", { rolloutPath, options }, timing);
+}
+
+export function readCodexAttachmentRecoveryInWorker(rolloutPath, options) {
+  return requestAttachmentRecoveryWorker("read", { rolloutPath, options });
 }
 
 export function pinCodexRolloutActivityCacheInWorker(rolloutPath) {

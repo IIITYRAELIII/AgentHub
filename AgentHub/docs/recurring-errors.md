@@ -410,6 +410,12 @@ that a late exact generated file updates the same attachment once. An exact
 generated attachment already recorded as missing retains the short interval
 through reopen and transient rollout loss. Repeating the lookup must not
 reproject an unchanged attachment or settle it from a scan with no file.
+On a large Codex rollout, the bounded tail may omit the exact terminal even
+when the journal is present. Exercise the background queue with older turns
+before that tail. Verify an exact no-image final settles, an image still
+imports, and outstanding generation or a foreign session stays pending.
+Read the large file once for its queued turns and read only the new bytes
+after a verified append. Keep independent activity reads responsive.
 For slow Codex turn acceptance, trace each actual start or resume RPC under
 the original command. Distinguish scheduler wait, stdin write, reply arrival
 and stdout processing. Time from writing to the stdout read includes local
