@@ -109,6 +109,11 @@ export class GitHubAccountVault {
     return await this.rejected(row.id, row.generation) || this.#expired(row)
       && !this.#canRefresh(row);
   }
+  async connectionStatus(row) {
+    if (!row) return "disconnected";
+    if (await this.needsReconnect(row)) return "expired";
+    return this.#expired(row) ? "recovering" : "connected";
+  }
   async nextRefreshAt(row) {
     if (!row || !this.#canRefresh(row) || await this.rejected(row.id, row.generation)) return null;
     return Math.min(row.refreshExpiresAt, Math.max(row.expiresAt, row.refreshAttempt?.retryAt ?? 0));
@@ -153,8 +158,16 @@ export class GitHubAccountVault {
     await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: pending }));
     if (!isCurrent() || (await this.selection())?.id !== row.id) throw unavailable();
     await lease.assertOwned();
-    const result = await this.authorization.refresh({ verifier, deadline: attempt.deadline, refreshToken },
-      { signal: lease.signal, readbackOnly: attempt.uncertain === true });
+    const proof = { verifier, deadline: attempt.deadline, refreshToken };
+    const readbackOnly = attempt.uncertain === true;
+    let result = await this.authorization.refresh(proof, { signal: lease.signal, readbackOnly });
+    if (readbackOnly && result.status === "unknown") {
+      if ((await this.selection())?.id !== row.id) throw reconnect();
+      await lease.assertOwned();
+      if (!isCurrent()) throw unavailable();
+      if (this.now() >= attempt.deadline) throw reconnect();
+      result = await this.authorization.refresh(proof, { signal: lease.signal, retryUnknown: true });
+    }
     if ((await this.selection())?.id !== row.id) throw reconnect();
     await lease.assertOwned();
     if (result.status === "reconnect") { await this.#markRejected(row); throw reconnect(); }

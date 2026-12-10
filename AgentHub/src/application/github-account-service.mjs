@@ -103,7 +103,7 @@ export class GitHubAccountService {
   async #snapshot() {
     const row = await this.vault.read();
     const account = row ? { id: row.account.id, login: row.account.login, name: row.account.name, email: row.account.email } : null;
-    return { status: !row ? "disconnected" : await this.vault.needsReconnect(row) ? "expired" : "connected", account };
+    return { status: await this.vault.connectionStatus(row), account };
   }
   startLogin() { return this.#admit(async () => {
     const revision = ++this.#revision;

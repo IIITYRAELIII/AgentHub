@@ -590,6 +590,7 @@
         "docs/decisions/ADR-HUB-254-github-account.md",
         "docs/decisions/ADR-HUB-511-github-token-refresh.md",
         "docs/decisions/ADR-HUB-640-github-refresh-recovery.md",
+        "docs/decisions/ADR-HUB-733-github-refresh-retry.md",
         "src/application/github-account-service.mjs",
         "src/infrastructure/filesystem/github-account-vault.mjs",
         "src/infrastructure/filesystem/github-git-profile.mjs",

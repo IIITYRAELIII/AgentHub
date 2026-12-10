@@ -180,7 +180,7 @@ export function serverPageSnapshot({
     // local start responses; credentials never enter this shared snapshot.
     accounts: publicProviderAccounts(accounts),
     githubAccount: {
-      status: ["connected", "disconnected", "expired"].includes(githubAccount.status) ? githubAccount.status : "unavailable",
+      status: ["connected", "disconnected", "expired", "recovering"].includes(githubAccount.status) ? githubAccount.status : "unavailable",
       account: githubAccount.account ? { id: githubAccount.account.id, login: githubAccount.account.login,
         name: githubAccount.account.name, email: githubAccount.account.email } : null,
     },

@@ -45,7 +45,7 @@ async function fixture(t, { refreshToken = oldRefresh } = {}) {
     start: async () => ({ authorizationUrl: "https://github.com/fixture" }),
     poll: async () => ({ status: "authorized", token: original, expiresAt: now() + 28_800_000,
       ...(refreshToken && { refreshToken, refreshExpiresAt: now() + 15897600000 }) }),
-    refresh: async (input, options) => { calls.push(input); readbacks.push(options?.readbackOnly === true); return respond(); },
+    refresh: async (input, options) => { calls.push(input); readbacks.push(options?.readbackOnly === true); return respond(options); },
   };
   const makeVault = () => new GitHubAccountVault({ directory, now, authorization,
     crypt: async b => Buffer.from(b).reverse(), protect: async () => {} });
@@ -74,7 +74,7 @@ test("API, Git and gh share one rotation across vault owners and reopen", async 
   const f = await fixture(t);
   const profile = await readFile(f.vault.profileFile);
   f.advance(28_800_001);
-  assert.equal((await f.service.snapshot()).status, "connected");
+  assert.equal((await f.service.snapshot()).status, "recovering");
   const [api, git, gh] = await Promise.all([
     f.service.request("/repos/owned/repo"),
     githubCredential({ directory: f.directory, vault: f.makeVault(), id: f.row.id, operation: "get", input: gitRequest }),
@@ -109,7 +109,7 @@ test("lost replies keep the selected pair and reuse the same attempt after resta
   f.advance(28_800_001);
   f.respond(async () => ({ status: "unavailable" }));
   await assert.rejects(f.service.request("/repos/owned/repo"), /Повторите операцию/u);
-  assert.equal((await f.service.snapshot()).status, "connected");
+  assert.equal((await f.service.snapshot()).status, "recovering");
   const saved = await f.vault.read();
   assert.equal(saved.secret, f.row.secret);
   assert.equal(saved.refreshSecret, f.row.refreshSecret);
@@ -186,7 +186,7 @@ test("background recovery resumes a legacy uncertain attempt and observes the fi
   f.respond(async () => ({ status: "unknown" }));
   await assert.rejects(f.service.request("/repos/owned/repo"), /Повторите операцию/u);
   const saved = await f.vault.read();
-  assert.equal((await f.service.snapshot()).status, "connected");
+  assert.equal((await f.service.snapshot()).status, "recovering");
   assert.equal(saved.secret, f.row.secret);
   assert.equal(saved.refreshSecret, f.row.refreshSecret);
   assert.equal(saved.refreshAttempt.uncertain, true);
@@ -197,21 +197,27 @@ test("background recovery resumes a legacy uncertain attempt and observes the fi
 
   const reopened = await f.openService();
   await f.runTimers();
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 3);
   assert.deepEqual(f.calls[0], f.calls[1]);
-  assert.equal(f.readbacks[0], false);
-  assert.equal(f.readbacks[1], true);
+  assert.deepEqual(f.readbacks, [false, true, false]);
   assert.equal((await f.vault.read()).refreshAttempt.retryAt, f.now() + 300_000);
-  f.respond(async () => f.pair());
+  f.respond(async options => options.readbackOnly ? { status: "pending" } : { status: "unknown" });
   f.advance(299_999);
   await f.runTimers();
   await assert.rejects(reopened.request("/repos/owned/repo"), /Повторите операцию/u);
-  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls.length, 3);
   f.advance(1);
   await f.runTimers();
-  assert.equal(f.calls.length, 3);
+  assert.equal(f.calls.length, 4);
   assert.deepEqual(f.calls[2], f.calls[0]);
-  assert.equal(f.readbacks[2], true);
+  assert.deepEqual(f.readbacks, [false, true, false, true]);
+  assert.equal((await reopened.snapshot()).status, "recovering");
+  f.respond(async options => options.readbackOnly ? { status: "unknown" } : f.pair());
+  f.advance(300_000);
+  await f.runTimers();
+  assert.deepEqual(f.readbacks, [false, true, false, true, true, false]);
+  assert.ok(f.calls.every(call => JSON.stringify(call) === JSON.stringify(f.calls[0])));
+  assert.equal((await reopened.snapshot()).status, "connected");
   assert.equal((await f.vault.read()).refreshAttempt, undefined);
   assert.deepEqual(await (await reopened.request("/repos/owned/repo")).json(), { authorized: true });
 });
@@ -318,7 +324,7 @@ test("API 401 after natural expiry allows the next request to rotate", async t =
   f.advance(28_800_001);
   finish.resolve();
   await old;
-  assert.equal((await f.service.snapshot()).status, "connected");
+  assert.equal((await f.service.snapshot()).status, "recovering");
   assert.equal((await (await f.service.request("/repos/owned/repo")).json()).authorized, true);
   assert.equal(f.calls.length, 1);
 });
