@@ -32,9 +32,12 @@ for SVG. See [ADR-HUB-604](../decisions/ADR-HUB-604-trusted-device-image-preview
 
 Chat document previews use the same session and path resolution as image
 previews. An explicit document preview mode accepts supported document formats
-and returns bounded, non-cacheable attachment bytes as octet-stream. It does
-not change authorization for direct Workspace file downloads or tickets.
-See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md).
+and classifies bounded files outside that set by content. For a recognized
+plain-text file it returns the same bytes it classified. Successful previews
+use non-cacheable sandboxed attachment responses as octet-stream. Direct
+Workspace file downloads and tickets keep their original authorization.
+See [ADR-HUB-641](../decisions/ADR-HUB-641-chat-links-and-document-preview.md)
+and [ADR-HUB-730](../decisions/ADR-HUB-730-text-file-preview.md).
 
 ## Runtime command transport
 
