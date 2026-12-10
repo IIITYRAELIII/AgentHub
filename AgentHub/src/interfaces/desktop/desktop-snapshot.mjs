@@ -216,57 +216,49 @@ export function createDesktopSnapshotFactory({
   function boardRevision() {
     try {
       const value = board.snapshotRevision;
-      if (value != null && value !== "") return String(value);
+      return value == null ? "" : String(value);
     } catch (error) {
-      if (board.readCards) throw error;
       warn?.("Cannot read TaskBoard snapshot revision:", error.message);
+      return "";
     }
-    if (board.readCards) throw new Error("Cannot read asynchronous TaskBoard without a snapshot revision");
-    return "";
   }
 
   async function readBoardSnapshot(revision) {
-    const { cards, workMs } = board.readCards ? await board.readCards() : {
-      cards: board.snapshot?.({ compactPresentation: true }) ?? [], workMs: 0,
+    // This token belongs to the main connection. Read it before dispatch so
+    // it never acknowledges a catalog change newer than the worker snapshot.
+    const catalogRevision = board.catalogRevision ?? null;
+    const result = board.readBoard ? await board.readBoard() : {
+      board: {
+        workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
+        workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
+        archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
+        boardTasks: board.snapshot?.({ compactPresentation: true }) ?? [],
+        boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
+      },
+      workMs: 0,
     };
-    const state = {
-      catalogRevision: board.catalogRevision ?? null,
-      workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
-      workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
-      archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
-      boardTasks: cards,
-      boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
-      sourceVersion: revision,
-    };
-    // A write during the worker read makes the cards and catalog unsafe to
-    // publish together. Discard that attempt even for the request that began it.
-    if (revision !== boardRevision()) return { state: null, workMs };
-    if (revision) boardStateCache = state;
-    return { state, workMs };
+    const changed = revision !== boardRevision();
+    const state = { ...result.board, catalogRevision, sourceVersion: changed ? "" : revision };
+    if (state.sourceVersion) boardStateCache = state;
+    return { state, changed, workMs: result.workMs };
+  }
+
+  function readSharedBoardSnapshot() {
+    const revision = boardRevision();
+    if (revision && boardStateCache?.sourceVersion === revision) {
+      return { state: boardStateCache, changed: false, workMs: 0 };
+    }
+    boardStateRead ??= readBoardSnapshot(revision).finally(() => { boardStateRead = null; });
+    return boardStateRead;
   }
 
   async function boardSnapshotState() {
-    let workMs = 0;
-    let revisionRetries = 0;
-    for (;;) {
-      const revision = boardRevision();
-      if (revision && boardStateCache?.sourceVersion === revision) {
-        return { state: boardStateCache, workMs, revisionRetries };
-      }
-      if (boardStateRead && boardStateRead.revision !== revision) {
-        // A caller after a mutation must not join an earlier revision's read.
-        await boardStateRead.result.catch(() => {});
-        continue;
-      }
-      if (!boardStateRead) {
-        const result = readBoardSnapshot(revision).finally(() => { boardStateRead = null; });
-        boardStateRead = { revision, result };
-      }
-      const result = await boardStateRead.result;
-      workMs += result.workMs;
-      if (result.state) return { state: result.state, workMs, revisionRetries };
-      revisionRetries += 1;
-    }
+    const first = await readSharedBoardSnapshot();
+    if (!first.changed) return { ...first, revisionRetries: 0 };
+    // Refresh once after a racing commit. Each read is already coherent, so
+    // another commit can prevent cache reuse but cannot hold up publication.
+    const next = await readSharedBoardSnapshot();
+    return { state: next.state, workMs: first.workMs + next.workMs, revisionRetries: 1 };
   }
 
   function catalogActiveRun(entry, lastMessage) {
@@ -1209,7 +1201,8 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const afterRevision = await sourceRevision(revisionParams);
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
-    if (beforeRevision !== null && beforeRevision === afterRevision) {
+    if (beforeRevision !== null && beforeRevision === afterRevision
+      && boardState.sourceVersion && boardState.sourceVersion === boardRevision()) {
       versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
     } else {
       versionCache.delete(cacheKey);

@@ -20,6 +20,36 @@ function withPinnedLast(order, workspaceId) {
   return [...order.filter((id) => id !== workspaceId), workspaceId];
 }
 
+function taskBoardColumnOrder(store, workspaces) {
+  return withPinnedLast(
+    store.orderedColumnIds(workspaces.map((workspace) => workspace.id)),
+    pinnedLastWorkspaceId(workspaces),
+  );
+}
+
+function orderTaskBoardWorkspaces(workspaces, order) {
+  const position = new Map(order.map((id, index) => [id, index]));
+  return workspaces.slice().sort((left, right) => position.get(left.id) - position.get(right.id));
+}
+
+function projectTaskBoardLayout(store, order) {
+  return {
+    columnOrder: order.map((id) => id === "notes" ? "notes" : "workspace:" + id),
+    notesComment: store.notesComment(),
+  };
+}
+
+export function projectDesktopTaskBoard(store, readCatalog, readCards) {
+  const catalog = readCatalog();
+  const order = taskBoardColumnOrder(store, catalog.workspaces);
+  return {
+    ...catalog,
+    workspaces: orderTaskBoardWorkspaces(catalog.workspaces, order),
+    boardTasks: readCards(),
+    boardLayout: projectTaskBoardLayout(store, order),
+  };
+}
+
 function publicTaskCard(task) {
   const sourceDetails = { ...(task.sourceDetails ?? {}) };
   const attachments = taskAttachmentDescriptors(task);
@@ -188,8 +218,16 @@ export class TaskBoardService {
     });
   }
 
-  readDesktopCards() {
-    return this.desktopCardReader?.read() ?? { cards: this.snapshot({ compactPresentation: true }), workMs: 0 };
+  readDesktopBoard() {
+    if (this.desktopCardReader) return this.desktopCardReader.read();
+    return {
+      board: projectDesktopTaskBoard(this.store, () => ({
+        workspaces: this.workspaceCatalog.hierarchy(),
+        workspaceFolders: this.workspaceCatalog.workspaceFolderCatalog?.() ?? null,
+        archivedWorkspaces: this.workspaceCatalog.archivedWorkspaces?.() ?? [],
+      }), () => this.snapshot({ compactPresentation: true })),
+      workMs: 0,
+    };
   }
 
   closeDesktopCards() {
@@ -198,25 +236,12 @@ export class TaskBoardService {
 
   workspaces() {
     const workspaces = this.workspaceCatalog.hierarchy();
-    const order = withPinnedLast(
-      this.store.orderedColumnIds(workspaces.map((workspace) => workspace.id)),
-      pinnedLastWorkspaceId(workspaces),
-    );
-    const position = new Map(order.map((id, index) => [id, index]));
-    return workspaces.slice().sort((left, right) => position.get(left.id) - position.get(right.id));
+    return orderTaskBoardWorkspaces(workspaces, taskBoardColumnOrder(this.store, workspaces));
   }
 
   layout() {
     const workspaces = this.workspaceCatalog.hierarchy();
-    const workspaceIds = workspaces.map((workspace) => workspace.id);
-    return {
-      columnOrder: withPinnedLast(
-        this.store.orderedColumnIds(workspaceIds),
-        pinnedLastWorkspaceId(workspaces),
-      )
-        .map((id) => id === "notes" ? "notes" : `workspace:${id}`),
-      notesComment: this.store.notesComment(),
-    };
+    return projectTaskBoardLayout(this.store, taskBoardColumnOrder(this.store, workspaces));
   }
 
   create(payload = {}) {

@@ -1801,11 +1801,11 @@ export class TaskBoardStore {
     });
   }
 
-  readCompactCards() {
+  readDesktopBoard(read) {
     return this.#withDatabase(database => {
       database.exec("BEGIN");
       try {
-        return this.list({ includeDetails: false, compactPresentation: true });
+        return read(database);
       } finally {
         database.exec("ROLLBACK");
       }
