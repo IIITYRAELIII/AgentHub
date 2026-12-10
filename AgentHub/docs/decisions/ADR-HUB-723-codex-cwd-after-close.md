@@ -22,8 +22,10 @@ Git work when starting a Task with a separate cwd. Follow-up turns use the
 latest durable claim on that exact Thread while the Task remains open and
 assigned to the same Stream. A closed or displaced claim cannot authorize
 edits or revive an older claim. The checkout augments the existing workspace-write
-roots. A missing checkout leaves the turn available for independent requests
-and defers Task file edits and Git operations until the checkout is available.
+roots. In a release-enabled Workspace, a missing Task checkout leaves the turn
+available for independent requests and defers Task file edits and Git operations
+until the checkout is available. When the release workflow is disabled, a Task
+without a managed checkout uses the ordinary project access rules.
 
 Desktop/Web and Telegram keep the original Thread and project binding for
 history, receipts and selection. Ordinary Desktop/Web sends resolve the current
