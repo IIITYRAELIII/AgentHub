@@ -86,50 +86,73 @@ test("Desktop snapshot transports deferred Task presentation within the existing
   assert.equal(board.card(addressed.id).description, "changed exact presentation");
 });
 
-test("Desktop board reads coalesce and cannot certify a later revision", async () => {
+test("Desktop board retries a moved card before sending either protocol's first snapshot", async () => {
   let revision = "original";
   const reads = [];
   const traces = [];
+  const workspaceId = () => `workspace-${revision}`;
   const { desktopSnapshot } = fixture({
     commandTrace: { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) },
     board: {
       get snapshotRevision() { return revision; },
-      readCards: () => new Promise((resolve, reject) => reads.push({ revision, resolve, reject })),
+      get catalogRevision() { return revision; },
+      workspaces: () => [{ id: workspaceId() }],
+      layout: () => ({ columnOrder: [`workspace:${workspaceId()}`] }),
+      readCards: () => new Promise(resolve => reads.push({
+        revision, resolve,
+        cards: [{ id: "moving-card", workspaceId: workspaceId(), detailsRevision: revision }],
+      })),
     },
     revision: () => revision,
   });
   const flush = () => new Promise(resolve => setImmediate(resolve));
   const first = desktopSnapshot({ clientTraceId: "first-board-read" });
-  const concurrent = desktopSnapshot();
+  const compact = desktopSnapshot({ compactSnapshot: true, snapshotProtocol: 4 });
   await flush();
   assert.deepEqual(reads.map(read => read.revision), ["original"]);
+
   revision = "updated";
   const later = desktopSnapshot();
-  reads[0].resolve({ cards: [{ id: "original" }], workMs: 25 });
-  for (const snapshot of await Promise.all([first, concurrent])) {
-    assert.deepEqual(snapshot.boardTasks, [{ id: "original" }]);
-    assert.equal(snapshot.snapshotTiming.boardWorkerMs, 25);
-  }
+  reads[0].resolve({ cards: reads[0].cards, workMs: 25 });
   await flush();
   assert.deepEqual(reads.map(read => read.revision), ["original", "updated"]);
-  reads[1].resolve({ cards: [{ id: "updated" }], workMs: 10 });
-  assert.deepEqual((await later).boardTasks, [{ id: "updated" }]);
-  assert.deepEqual((await desktopSnapshot()).boardTasks, [{ id: "updated" }]);
-  assert.equal(reads.length, 2);
-  assert.deepEqual(traces.map(({ commandId, stage, outcome, metadata }) => [commandId, stage, outcome, metadata]),
-    [["first-board-read", "snapshot-board-read", "succeeded", { workerMs: 25 }]]);
+  reads[1].resolve({ cards: reads[1].cards, workMs: 10 });
 
-  revision = "failing";
-  const failed = desktopSnapshot({ clientTraceId: "failed-board-read" });
-  await flush();
-  reads[2].reject(new Error("reader lost"));
-  await assert.rejects(failed, /reader lost/);
-  assert.deepEqual(traces.map(({ commandId, outcome }) => [commandId, outcome]),
-    [["first-board-read", "succeeded"], ["failed-board-read", "failed"]]);
-  const retry = desktopSnapshot();
-  await flush();
-  reads[3].resolve({ cards: [{ id: "retry" }], workMs: 5 });
-  assert.deepEqual((await retry).boardTasks, [{ id: "retry" }]);
+  const [legacy, modern, subsequent] = await Promise.all([first, compact, later]);
+  for (const [snapshot, cards, workspaces] of [
+    [legacy, legacy.boardTasks, legacy.workspaces],
+    [modern, modern.collectionDeltas.boardTasks.reset, modern.collectionDeltas.workspaces.reset],
+    [subsequent, subsequent.boardTasks, subsequent.workspaces],
+  ]) {
+    assert.equal(snapshot.catalogRevision, "updated");
+    assert.deepEqual(snapshot.boardLayout.columnOrder, ["workspace:workspace-updated"]);
+    assert.deepEqual(workspaces, [{ id: "workspace-updated" }]);
+    assert.deepEqual(cards, [{ id: "moving-card", workspaceId: "workspace-updated", detailsRevision: "updated" }]);
+  }
+  assert.equal(legacy.snapshotTiming.boardWorkerMs, 35);
+  assert.deepEqual(traces.map(({ commandId, stage, outcome, metadata }) => [commandId, stage, outcome, metadata]),
+    [["first-board-read", "snapshot-board-read", "succeeded", { workerMs: 35, revisionRetries: 1 }]]);
+  assert.deepEqual((await desktopSnapshot()).boardTasks, reads[1].cards);
+  assert.equal(reads.length, 2);
+});
+
+test("Desktop board can read again after a worker failure", async () => {
+  const traces = [];
+  let fail = true;
+  const { desktopSnapshot } = fixture({
+    commandTrace: { startBestEffortSpan: input => ({ finish: result => traces.push({ ...input, ...result }) }) },
+    board: {
+      snapshotRevision: "unchanged",
+      readCards: async () => {
+        if (fail) throw new Error("reader lost");
+        return { cards: [{ id: "retry" }], workMs: 5 };
+      },
+    },
+  });
+  await assert.rejects(desktopSnapshot({ clientTraceId: "failed-board-read" }), /reader lost/);
+  assert.deepEqual(traces.map(({ commandId, outcome }) => [commandId, outcome]), [["failed-board-read", "failed"]]);
+  fail = false;
+  assert.deepEqual((await desktopSnapshot()).boardTasks, [{ id: "retry" }]);
 });
 
 async function cancelledReceiptFixture(t, later = 0) {

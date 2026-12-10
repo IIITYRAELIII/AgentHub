@@ -394,7 +394,7 @@ test("composed board snapshot invalidates for board and journal-only commits", a
   assert.equal(f.boardReads(), beforeJournal + 1, "the journal invalidation is consumed once");
 });
 
-test("composed board snapshot does not cache a revision that changes during its read", async (t) => {
+test("composed board snapshot includes a SQLite commit that races its first read", async (t) => {
   const f = await composedBoardFixture(t);
   let task;
   f.onBoardRead(() => {
@@ -402,9 +402,9 @@ test("composed board snapshot does not cache a revision that changes during its 
     task = f.externalStore.create({ text: "Raced", bucket: "workspace", workspaceId: f.workspace.id });
   });
   const raced = await f.snapshot();
-  assert.equal(raced.boardTasks.some((item) => item.id === task.id), false);
+  assert.ok(raced.boardTasks.some((item) => item.id === task.id));
+  assert.equal(f.boardReads(), 2, "the first response waits for the stable read");
   const current = await f.snapshot();
-  assert.equal(f.boardReads(), 2, "a changed revision cannot admit the pre-write board into the cache");
   assert.ok(current.boardTasks.some((item) => item.id === task.id));
   f.taskRuns.revision += 1;
   await f.snapshot();

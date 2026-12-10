@@ -216,47 +216,57 @@ export function createDesktopSnapshotFactory({
   function boardRevision() {
     try {
       const value = board.snapshotRevision;
-      return value == null ? "" : String(value);
+      if (value != null && value !== "") return String(value);
     } catch (error) {
+      if (board.readCards) throw error;
       warn?.("Cannot read TaskBoard snapshot revision:", error.message);
-      return "";
     }
+    if (board.readCards) throw new Error("Cannot read asynchronous TaskBoard without a snapshot revision");
+    return "";
+  }
+
+  async function readBoardSnapshot(revision) {
+    const { cards, workMs } = board.readCards ? await board.readCards() : {
+      cards: board.snapshot?.({ compactPresentation: true }) ?? [], workMs: 0,
+    };
+    const state = {
+      catalogRevision: board.catalogRevision ?? null,
+      workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
+      workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
+      archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
+      boardTasks: cards,
+      boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
+      sourceVersion: revision,
+    };
+    // A write during the worker read makes the cards and catalog unsafe to
+    // publish together. Discard that attempt even for the request that began it.
+    if (revision !== boardRevision()) return { state: null, workMs };
+    if (revision) boardStateCache = state;
+    return { state, workMs };
   }
 
   async function boardSnapshotState() {
-    const beforeRevision = boardRevision();
-    if (beforeRevision && boardStateCache?.sourceVersion === beforeRevision) {
-      return { state: boardStateCache, workMs: 0 };
-    }
-    if (boardStateRead) {
-      if (beforeRevision === boardStateRead.revision) return boardStateRead.result;
-      // A caller after a mutation must not join an earlier revision's read.
-      await boardStateRead.result.catch(() => {});
-      return boardSnapshotState();
-    }
-    const read = async () => {
-      const result = board.readCards ? await board.readCards() : {
-        cards: board.snapshot?.({ compactPresentation: true }) ?? [], workMs: 0,
-      };
-      const state = {
-        catalogRevision: board.catalogRevision ?? null,
-        workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
-        workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
-        archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
-        boardTasks: result.cards,
-        boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
-        sourceVersion: "",
-      };
-      // Across worker delivery, only a stable revision can certify the cache.
-      if (beforeRevision && beforeRevision === boardRevision()) {
-        state.sourceVersion = beforeRevision;
-        boardStateCache = state;
+    let workMs = 0;
+    let revisionRetries = 0;
+    for (;;) {
+      const revision = boardRevision();
+      if (revision && boardStateCache?.sourceVersion === revision) {
+        return { state: boardStateCache, workMs, revisionRetries };
       }
-      return { state, workMs: result.workMs };
-    };
-    const result = read().finally(() => { boardStateRead = null; });
-    boardStateRead = { revision: beforeRevision, result };
-    return result;
+      if (boardStateRead && boardStateRead.revision !== revision) {
+        // A caller after a mutation must not join an earlier revision's read.
+        await boardStateRead.result.catch(() => {});
+        continue;
+      }
+      if (!boardStateRead) {
+        const result = readBoardSnapshot(revision).finally(() => { boardStateRead = null; });
+        boardStateRead = { revision, result };
+      }
+      const result = await boardStateRead.result;
+      workMs += result.workMs;
+      if (result.state) return { state: result.state, workMs, revisionRetries };
+      revisionRetries += 1;
+    }
   }
 
   function catalogActiveRun(entry, lastMessage) {
@@ -907,7 +917,9 @@ export function createDesktopSnapshotFactory({
       boardState = result.state;
       snapshotTiming.boardReadMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
       snapshotTiming.boardWorkerMs = Math.round(result.workMs * 10) / 10;
-      boardTrace?.finish({ outcome: "succeeded", metadata: { workerMs: result.workMs } });
+      boardTrace?.finish({ outcome: "succeeded", metadata: {
+        workerMs: result.workMs, revisionRetries: result.revisionRetries,
+      } });
     } catch (error) {
       boardTrace?.finish({ outcome: "failed" });
       throw error;
