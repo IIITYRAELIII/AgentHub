@@ -404,6 +404,10 @@ An ordinary Stream selection must not serialize or rewrite retained runs.
 Exercise two successive clicks, a failed scoped write, a cold reopen, and
 a later full checkpoint. Keep the write under the runtime SQLite owner and
 compare committed snapshot bytes and the original selection trace.
+A compact Desktop snapshot can still hold the main loop while reading all Task
+cards. Compare real SQLite selection acknowledgments with a cold board read
+in progress. Keep card ordering, details revisions, and collection deltas
+identical. An in-flight read must not certify a later board revision.
 Terminal attachment searches without image evidence must not repeat at a
 fixed rate indefinitely. Reopen SQLite between timed attempts and prove
 that a late exact generated file updates the same attachment once. An exact

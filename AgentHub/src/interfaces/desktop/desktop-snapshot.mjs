@@ -211,6 +211,7 @@ export function createDesktopSnapshotFactory({
   const messagePinDelta = createSnapshotCollectionDelta({ keyOf: (item) => item?.id });
   let catalogRefresh = null;
   let boardStateCache = null;
+  let boardStateRead = null;
 
   function boardRevision() {
     try {
@@ -222,27 +223,40 @@ export function createDesktopSnapshotFactory({
     }
   }
 
-  function boardSnapshotState() {
+  async function boardSnapshotState() {
     const beforeRevision = boardRevision();
     if (beforeRevision && boardStateCache?.sourceVersion === beforeRevision) {
-      return boardStateCache;
+      return { state: boardStateCache, workMs: 0 };
     }
-    const state = {
-      // Capture before reading hierarchy so a racing writer cannot certify older data.
-      catalogRevision: board.catalogRevision ?? null,
-      workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
-      workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
-      archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
-      boardTasks: board.snapshot?.({ compactPresentation: true }) ?? [],
-      boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
-      sourceVersion: "",
+    if (boardStateRead) {
+      if (beforeRevision === boardStateRead.revision) return boardStateRead.result;
+      // A caller after a mutation must not join an earlier revision's read.
+      await boardStateRead.result.catch(() => {});
+      return boardSnapshotState();
+    }
+    const read = async () => {
+      const result = board.readCards ? await board.readCards() : {
+        cards: board.snapshot?.({ compactPresentation: true }) ?? [], workMs: 0,
+      };
+      const state = {
+        catalogRevision: board.catalogRevision ?? null,
+        workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
+        workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
+        archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
+        boardTasks: result.cards,
+        boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
+        sourceVersion: "",
+      };
+      // Across worker delivery, only a stable revision can certify the cache.
+      if (beforeRevision && beforeRevision === boardRevision()) {
+        state.sourceVersion = beforeRevision;
+        boardStateCache = state;
+      }
+      return { state, workMs: result.workMs };
     };
-    const afterRevision = boardRevision();
-    if (beforeRevision && beforeRevision === afterRevision) {
-      state.sourceVersion = afterRevision;
-      boardStateCache = state;
-    }
-    return state;
+    const result = read().finally(() => { boardStateRead = null; });
+    boardStateRead = { revision: beforeRevision, result };
+    return result;
   }
 
   function catalogActiveRun(entry, lastMessage) {
@@ -883,7 +897,22 @@ export function createDesktopSnapshotFactory({
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
     phaseStartedAt = monotonicNow();
-    const boardState = boardSnapshotState();
+    const boardTrace = settingsTraceId ? commandTrace?.startBestEffortSpan?.({
+      commandId: settingsTraceId, stage: "snapshot-board-read",
+      transport: requestContext?.source || "desktop-control",
+    }) : null;
+    let boardState;
+    try {
+      const result = await boardSnapshotState();
+      boardState = result.state;
+      snapshotTiming.boardReadMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
+      snapshotTiming.boardWorkerMs = Math.round(result.workMs * 10) / 10;
+      boardTrace?.finish({ outcome: "succeeded", metadata: { workerMs: result.workMs } });
+    } catch (error) {
+      boardTrace?.finish({ outcome: "failed" });
+      throw error;
+    }
+    phaseStartedAt = monotonicNow();
     const { workspaces } = boardState;
     const visibility = backgroundVisibility();
     const background = visibility?.thread;

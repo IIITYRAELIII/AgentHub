@@ -1801,6 +1801,17 @@ export class TaskBoardStore {
     });
   }
 
+  readCompactCards() {
+    return this.#withDatabase(database => {
+      database.exec("BEGIN");
+      try {
+        return this.list({ includeDetails: false, compactPresentation: true });
+      } finally {
+        database.exec("ROLLBACK");
+      }
+    });
+  }
+
   list({ includeDone = true, includeDetails = true, compactPresentation = false } = {}) {
     return this.#withDatabase((database) => {
       const compact = compactPresentation && !includeDetails;

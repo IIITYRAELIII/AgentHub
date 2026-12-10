@@ -309,7 +309,7 @@ export function createDesktopControlRouter({
       if (snapshotTiming && Number.isFinite(snapshotTiming.totalMs) && snapshotTiming.totalMs >= 0) {
         const phases = {};
         for (const key of [
-          "revisionBeforeMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
+          "revisionBeforeMs", "boardReadMs", "boardWorkerMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
           "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
         ]) {
           const value = snapshotTiming[key];
