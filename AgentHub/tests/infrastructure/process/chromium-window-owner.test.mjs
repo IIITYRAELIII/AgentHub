@@ -19,7 +19,7 @@ class ChromiumTestSession extends EventEmitter {
   async detach() {}
 }
 
-test("confirmed startup survives missed proofs while the system instance channel is held", { timeout: 15_000 }, async () => {
+async function verifyStartupFallback({ disableWeb }) {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-startup-probe-"));
   const guard = new SingleInstanceGuard({ dataDir: path.join(root, "data") });
   const secret = "a".repeat(43);
@@ -61,7 +61,9 @@ test("confirmed startup survives missed proofs while the system instance channel
     const port = hub.address().port;
     const origin = "http://127.0.0.1:" + port;
     const panelOrigin = "http://127.0.0.1:" + panel.address().port;
-    await writeFile(path.join(root, "config.json"), JSON.stringify({ miniApp: { enabled: true, host: "127.0.0.1", port } }));
+    const configFile = path.join(root, "config.json");
+    const writeConfig = enabled => writeFile(configFile, JSON.stringify({ miniApp: { enabled, host: "127.0.0.1", port } }));
+    await writeConfig(true);
     await writeFile(path.join(root, "local-web.secret"), secret);
     const opened = Promise.withResolvers();
     worker = runChromiumWindow(root, { panelOrigin, ready: opened.resolve, launch: async () => context, async brand() {} });
@@ -71,6 +73,14 @@ test("confirmed startup survives missed proofs while the system instance channel
     const client = chromiumWindowClient(root);
     const caller = { provider: "codex", workspaceId: "workspace", streamId: "stream" };
     const status = () => client.manage(caller, { action: "status" });
+    if (disableWeb) {
+      await writeConfig(false);
+      const deadline = performance.now() + 6000;
+      while (address !== panelOrigin + "/" && performance.now() < deadline) await delay(50);
+      assert.deepEqual(navigations, [origin + "/", panelOrigin + "/"]);
+      assert.equal((await status()).state, "idle");
+      return;
+    }
     await Promise.race([missed.promise, worker]);
     assert.equal((await status()).state, "idle");
     assert.deepEqual(navigations, [origin + "/"]);
@@ -87,7 +97,13 @@ test("confirmed startup survives missed proofs while the system instance channel
     await Promise.all([hub, panel].map(server => new Promise(resolve => server.close(resolve))));
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+test("confirmed startup survives missed proofs while the system instance channel is held",
+  { timeout: 15_000 }, () => verifyStartupFallback({ disableWeb: false }));
+
+test("disabling Web dismisses startup while the system instance channel is held",
+  { timeout: 15_000 }, () => verifyStartupFallback({ disableWeb: true }));
 
 test("the window recovers MCP on the same Ready listener after one failed refresh", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-refresh-"));

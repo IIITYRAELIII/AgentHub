@@ -167,9 +167,12 @@ export function chromiumAppSession({ host, port, readSecret,
     signal?.throwIfAborted();
   }
 
-  async function load(context, page, reload = false, target = hub, preserveDocument = false) {
-    const options = { waitUntil: "domcontentloaded" };
+  async function load(context, page, reload = false, target = hub, startup = false) {
+    // The verified startup document can already be visible while its
+    // subresources still depend on the starting listener.
+    const options = { waitUntil: startup ? "commit" : "domcontentloaded" };
     const current = new URL(page.url());
+    const preserveDocument = current.origin === hub.origin || (startup && current.href !== "about:blank");
     const navigate = async () => {
       if (reload || current.href === target.href) return page.reload(options);
       const navigation = await page.goto(target.href, options);
@@ -177,7 +180,7 @@ export function chromiumAppSession({ host, port, readSecret,
       if (navigation === null && page.url() === target.href) return page.reload(options);
       return navigation;
     };
-    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => preserveDocument || current.origin === hub.origin
+    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => preserveDocument
       ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, requestOptions, navigate)
       : navigate());
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
@@ -198,7 +201,7 @@ export function chromiumAppSession({ host, port, readSecret,
       const url = target ? new URL(target) : hub;
       if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
       await authenticate(context, signal, { startingInstance });
-      await load(context, page, false, url, Boolean(startingInstance) && page.url() !== "about:blank");
+      await load(context, page, false, url, Boolean(startingInstance));
     },
     async prepare(context, page, signal) {
       await authenticate(context, signal);

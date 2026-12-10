@@ -50,7 +50,7 @@ async function currentHub(layout, signal) {
   try {
     const config = JSON.parse((await readFile(layout.configFile, "utf8")).replace(/^\uFEFF/u, ""));
     const settings = miniAppSettings(config.miniApp, { configDirectory: layout.root });
-    if (!settings.enabled) return null;
+    if (!settings.enabled) return { state: "disabled" };
     const target = chromiumAppSession({ ...settings,
       readSecret: async () => (await readFile(path.join(layout.root, "local-web.secret"), "utf8")).trim(),
     });
@@ -104,15 +104,18 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   }
 
   async function selectPage(actionSignal, reopening) {
-    const hub = await currentHub(layout, actionSignal);
+    const observation = await currentHub(layout, actionSignal);
+    const webDisabled = observation?.state === "disabled";
+    const hub = webDisabled ? null : observation;
     actionSignal.throwIfAborted();
     if (hub) unavailableProbes = 0;
     else if (selectedHub) {
       unavailableProbes = Math.min(unavailableProbes + 1, unavailableProbesBeforePanel);
       let keepPage = unavailableProbes < unavailableProbesBeforePanel;
-      if (!keepPage && selectedHub.state === "starting" && new URL(page.url()).origin === selectedHub.target.origin) {
-        // Only a missing system owner is a stop. A slow or inconclusive probe
-        // keeps the last confirmed startup screen without granting any access.
+      if (!keepPage && !webDisabled && selectedHub.state === "starting"
+        && new URL(page.url()).origin === selectedHub.target.origin) {
+        // A slow or inconclusive probe keeps the last confirmed startup
+        // screen while Web is configured, without granting any access.
         keepPage = await instanceLockIsHeld(selectedHub.dataDir,
           AbortSignal.any([actionSignal, AbortSignal.timeout(750)])).catch(() => true);
         actionSignal.throwIfAborted();

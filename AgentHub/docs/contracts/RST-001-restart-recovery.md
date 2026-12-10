@@ -37,10 +37,12 @@ the existing stage model. Its startup session permits only the shell and
 stage reads, including after the web routes become active. The window
 upgrades that session after confirming readiness of the same generation.
 This enables the working interface and its agent calls.
-Once the startup screen is visible, missing HTTP probes keep the last
-confirmed startup document while the configured data directory's
-single-instance channel remains held or its status is inconclusive.
-Confirmed channel absence after the existing five misses opens the panel.
+The window records the startup document once its verified navigation commits,
+without waiting for subresources. While that document is shown and Web is
+enabled, missing HTTP probes keep it on screen as long as the configured data
+directory's single-instance channel remains held or its status is inconclusive.
+After the existing five misses, confirmed channel absence or an explicit Web
+disable opens the panel.
 Channel presence preserves the display only. Ready proof and session
 promotion are still required for business routes and agent calls.
 The installed shortcut reports a failed open without launching the ordinary

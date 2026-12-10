@@ -20,11 +20,12 @@ lightweight authenticated readiness probe identifies the listener so even
 a fast in-place restart renews the session and reloads the same route.
 After five consecutive unsuccessful Ready probes the worker loads the
 independent management panel in the same Page. Once the startup screen is
-displayed, its fallback also requires absence of the runtime's existing OS
-instance channel. Channel presence or an inconclusive check retains the
-confirmed startup document through a stalled event loop. A successful HTTP
-probe resets the count. The first open selects the panel immediately if Hub
-is unavailable.
+displayed and Web is enabled, its fallback also requires absence of the
+runtime's existing OS instance channel. An explicit Web disable allows
+fallback at the same five-observation threshold. Channel presence or an
+inconclusive check retains the confirmed startup document through a stalled
+event loop. A successful HTTP probe resets the count. The first open selects
+the panel immediately if Hub is unavailable.
 While the chat stays visible with readiness unconfirmed, the worker refuses
 new MCP actions and reports a failed shortcut refresh. If the same listener
 proves readiness again, its confirmed session continues in the same Page.

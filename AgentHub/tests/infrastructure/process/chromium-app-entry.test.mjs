@@ -57,8 +57,9 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
       address = url;
       return null;
     },
-    reload: async () => {
+    reload: async ({ waitUntil }) => {
       assert.equal(address, target);
+      assert.equal(waitUntil, "domcontentloaded");
       reloaded = true;
       return { ok: () => true };
     },
@@ -160,7 +161,11 @@ test("startup proof cannot authorize readiness or a different listener generatio
   let address = "about:blank";
   const page = {
     url: () => address,
-    async goto(url) { address = url; return { ok: () => true }; },
+    async goto(url, { waitUntil }) {
+      address = url;
+      if (waitUntil !== "commit") throw Object.assign(new Error("a startup subresource is held"), { name: "TimeoutError" });
+      return { ok: () => true };
+    },
   };
   await assert.rejects(entry.enter(context, page, null, undefined, { startingInstance: old }),
     { code: "HUB_ENTRY_START_UNPROVEN" });
