@@ -25,9 +25,10 @@ the proven Ready Hub, shows the independent panel during a stop or update,
 and restores its last Hub route when the listener proves readiness again.
 After displaying a Ready Hub, the window switches to the panel on the fifth
 consecutive unsuccessful readiness probe. A successful probe resets the count.
-A failed attempt to reestablish the local session keeps the last displayed
-chat subject to the same five-probe rule. The window admits agent calls only
-after confirming the session.
+A failed attempt to reestablish the local session or load its replacement
+document keeps the last displayed chat subject to the same five-probe rule.
+The window admits agent calls only after confirming the session and loading
+the Hub document successfully.
 Opening the window without a Ready Hub still shows the panel immediately.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and

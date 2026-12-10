@@ -50,6 +50,41 @@ async function entryOperation(code, run) {
   }
 }
 
+async function navigateWithoutReplacingOnFailure(context, page, target, navigate) {
+  const session = await context.newCDPSession(page);
+  try {
+    const { frameTree } = await session.send("Page.getFrameTree");
+    const documentUrl = target.href.split("#", 1)[0];
+    const navigationRequests = new Set();
+    let refused = false;
+    session.on("Fetch.requestPaused", event => {
+      const { request, requestId, responseStatusCode, responseErrorReason } = event;
+      const isNavigation = event.frameId === frameTree.frame.id
+        && (navigationRequests.has(event.redirectedRequestId)
+          || (request.method === "GET" && request.url.split("#", 1)[0] === documentUrl));
+      if (isNavigation) navigationRequests.add(requestId);
+      const foreignDocument = responseStatusCode >= 200 && responseStatusCode < 300
+        && new URL(request.url).origin !== target.origin;
+      if (isNavigation && (responseErrorReason || responseStatusCode >= 400 || foreignDocument)) {
+        refused = true;
+        // ERR_ABORTED leaves the currently displayed document in place.
+        void session.send("Fetch.failRequest", { requestId, errorReason: "Aborted" }).catch(() => {});
+        return;
+      }
+      void session.send("Fetch.continueRequest", { requestId }).catch(() => {});
+    });
+    await session.send("Fetch.enable", { patterns: [{ resourceType: "Document", requestStage: "Response" }] });
+    try {
+      return await navigate();
+    } catch (error) {
+      if (refused) return null;
+      throw error;
+    }
+  } finally {
+    await session.detach().catch(() => {});
+  }
+}
+
 export function chromiumAppSession({ host, port, readSecret,
   brand = async context => (await import("./embedded-chromium.mjs")).brandChromiumApp(context),
 }) {
@@ -95,15 +130,19 @@ export function chromiumAppSession({ host, port, readSecret,
     signal?.throwIfAborted();
   }
 
-  async function load(page, reload = false, target = hub) {
+  async function load(context, page, reload = false, target = hub) {
     const options = { waitUntil: "domcontentloaded" };
-    const response = await entryOperation("HUB_PAGE_NAVIGATION", async () => {
-      if (reload || page.url() === target.href) return page.reload(options);
+    const current = new URL(page.url());
+    const navigate = async () => {
+      if (reload || current.href === target.href) return page.reload(options);
       const navigation = await page.goto(target.href, options);
       // A fragment-only navigation has no response from the current Hub listener.
       if (navigation === null && page.url() === target.href) return page.reload(options);
       return navigation;
-    });
+    };
+    const response = await entryOperation("HUB_PAGE_NAVIGATION", () => current.origin === hub.origin
+      ? navigateWithoutReplacingOnFailure(context, page, reload ? current : target, navigate)
+      : navigate());
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
       throw entryFailure("HUB_PAGE_NOT_LOADED", "The Agent Hub window did not load");
     }
@@ -118,11 +157,11 @@ export function chromiumAppSession({ host, port, readSecret,
       const url = target ? new URL(target) : hub;
       if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
       await authenticate(context, signal);
-      await load(page, false, url);
+      await load(context, page, false, url);
     },
     async prepare(context, page, signal) {
       await authenticate(context, signal);
-      await load(page);
+      await load(context, page);
       await brand(context);
     },
     async restoreSession(context, page) {
@@ -130,12 +169,12 @@ export function chromiumAppSession({ host, port, readSecret,
       const status = session.status();
       await session.dispose();
       if (status === 204) {
-        if (new URL(page.url()).origin !== hub.origin) await load(page);
+        if (new URL(page.url()).origin !== hub.origin) await load(context, page);
         return;
       }
       if (status !== 401) throw entryFailure("HUB_SESSION_CHECK_REJECTED", "Could not check the local Agent Hub session");
       await authenticate(context);
-      await load(page, new URL(page.url()).origin === hub.origin);
+      await load(context, page, new URL(page.url()).origin === hub.origin);
     },
   };
 }

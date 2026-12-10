@@ -10,6 +10,14 @@ import { localBrowserEntryProof } from "../../../src/infrastructure/network/loop
 import { callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
 import { chromiumWindowClient, runChromiumWindow } from "../../../src/infrastructure/process/chromium-window-owner.mjs";
 
+class ChromiumTestSession extends EventEmitter {
+  async send(method) {
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+  }
+
+  async detach() {}
+}
+
 test("the window recovers MCP on the same Ready listener after one failed refresh", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-refresh-"));
   const secret = "a".repeat(43);
@@ -33,6 +41,7 @@ test("the window recovers MCP on the same Ready listener after one failed refres
   });
   Object.assign(context, {
     pages: () => [page],
+    async newCDPSession() { return new ChromiumTestSession(); },
     setDefaultTimeout() {},
     async close() {},
     request: {
@@ -120,6 +129,7 @@ async function verifyAutomaticSessionRenewal({ showPanel }) {
     });
     Object.assign(context, {
       pages: () => [page],
+      async newCDPSession() { return new ChromiumTestSession(); },
       setDefaultTimeout() {},
       async close() {},
       request: {

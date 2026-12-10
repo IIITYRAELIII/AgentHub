@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { localBrowserEntryProof } from "../../../src/infrastructure/network/loopback-web-access.mjs";
@@ -38,7 +38,15 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
   const target = entry.origin + "/#/chat/fake";
   let address = entry.origin + "/#/chat/previous";
   let reloaded = false;
+  const session = new EventEmitter();
+  Object.assign(session, {
+    async send(method) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+    },
+    async detach() {},
+  });
   await entry.enter({
+    async newCDPSession() { return session; },
     request: { post: async (_url, { headers }) => {
       assert.equal(headers.Authorization, "local " + secret);
       return { ok: () => true, dispose: async () => {} };
@@ -59,6 +67,53 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
   assert.equal(reloaded, true);
   assert.equal(reads, 1);
   assert.deepEqual(methods, ["HEAD", "HEAD", "HEAD", "HEAD"]);
+});
+
+test("a failed document navigation aborts before replacing the current chat", async t => {
+  const secret = "a".repeat(43);
+  const server = createServer((request, response) => {
+    const proof = localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]);
+    response.writeHead(200, {
+      "X-Agent-Hub-Entry-Proof": proof,
+      "X-Agent-Hub-Entry-Instance": "instance",
+    }).end();
+  }).listen(0, "127.0.0.1");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, "listening");
+  const entry = chromiumAppSession({ host: "127.0.0.1", port: server.address().port, readSecret: () => secret });
+  const url = entry.origin + "/#/chat/fake";
+  const session = new EventEmitter();
+  const aborted = [];
+  const continued = [];
+  let detached = false;
+  Object.assign(session, {
+    async send(method, params) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+      if (method === "Fetch.failRequest") aborted.push(params);
+      if (method === "Fetch.continueRequest") continued.push(params.requestId);
+    },
+    async detach() { detached = true; },
+  });
+  const request = { method: "GET", url: entry.origin + "/" };
+  const page = {
+    url: () => url,
+    async reload() {
+      session.emit("Fetch.requestPaused", {
+        frameId: "iframe", requestId: "iframe-response", request, responseStatusCode: 503,
+      });
+      session.emit("Fetch.requestPaused", {
+        frameId: "main", requestId: "main-response", request, responseStatusCode: 503,
+      });
+      assert.deepEqual(aborted, [{ requestId: "main-response", errorReason: "Aborted" }]);
+      throw new Error("net::ERR_ABORTED");
+    },
+  };
+  await assert.rejects(entry.enter({
+    async newCDPSession(target) { assert.equal(target, page); return session; },
+    request: { async post() { return { ok: () => true, async dispose() {} }; } },
+  }, page, url), { code: "HUB_PAGE_NOT_LOADED" });
+  assert.deepEqual(continued, ["iframe-response"]);
+  assert.equal(detached, true);
 });
 
 test("readiness uses the startup identity of an older installed listener", async t => {
