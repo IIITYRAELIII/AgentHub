@@ -12,8 +12,10 @@ its own profile, Job and lifecycle.
 The worker confirms Ready using the existing local challenge proof. A
 lightweight authenticated readiness probe identifies the listener so even
 a fast in-place restart renews the session and reloads the same route.
-During loss of Ready the worker loads the independent management panel in
-the same Page. An open window pins the exact installed release of its owner
+After five consecutive unsuccessful Ready probes the worker loads the
+independent management panel in the same Page. A successful probe resets
+the count. The first open selects the panel immediately if Hub is unavailable.
+An open window pins the exact installed release of its owner
 until that window closes. The application restart and installer can retire
 and replace the Hub process independently of this Job.
 

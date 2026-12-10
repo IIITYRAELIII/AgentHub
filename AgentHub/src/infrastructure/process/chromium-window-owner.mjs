@@ -13,6 +13,7 @@ import { brandChromiumApp, launchEmbeddedChromium } from "./embedded-chromium.mj
 import { chromiumAppSession } from "./open-chromium-app.mjs";
 
 const execute = promisify(execFile);
+const unavailableProbesBeforePanel = 5;
 const windowRoot = root => path.join(root, "chromium-window");
 const unavailable = () => ({ route: "hub", state: "idle", mode: null });
 
@@ -88,6 +89,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   const { signal } = controller;
   const admitted = new Set();
   let selectedHub = null;
+  let unavailableProbes = 0;
   let savedRoute = null;
   let panelDisplayed = false;
   let available = false;
@@ -103,6 +105,8 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   async function selectPage(actionSignal, reopening) {
     const hub = await currentHub(layout, actionSignal);
     actionSignal.throwIfAborted();
+    if (hub) unavailableProbes = 0;
+    else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) return;
     if (hub && available && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
       if (reopening) {
         available = false;

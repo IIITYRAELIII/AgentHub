@@ -68,3 +68,66 @@ test("the window recovers MCP on the same Ready listener after one failed refres
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("the open chat switches to the panel on the fifth consecutive failed probe", { timeout: 20_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-window-probe-"));
+  const secret = "a".repeat(43);
+  const failures = new Set([3, 4, 5, 6, 8, 9, 10, 11, 12]);
+  let probes = 0;
+  const hub = createServer((request, response) => {
+    if (failures.has(++probes)) return response.writeHead(200).end();
+    response.writeHead(200, {
+      "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]),
+      "X-Agent-Hub-Entry-Instance": "same-instance",
+    }).end();
+  }).listen(0, "127.0.0.1");
+  const panel = createServer((_request, response) => response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end())
+    .listen(0, "127.0.0.1");
+  const page = new EventEmitter();
+  const context = new EventEmitter();
+  const navigations = [];
+  const restored = Promise.withResolvers();
+  let address = "about:blank";
+  let savedRoute;
+  Object.assign(page, {
+    isClosed: () => false,
+    url: () => address,
+    async goto(url) {
+      address = url;
+      navigations.push({ url, probes });
+      if (url === savedRoute && probes >= 12) restored.resolve();
+      return { ok: () => true };
+    },
+  });
+  Object.assign(context, {
+    pages: () => [page],
+    setDefaultTimeout() {},
+    async close() {},
+    request: { async post() { return { ok: () => true, async dispose() {} }; } },
+  });
+  let worker;
+  try {
+    await Promise.all([hub, panel].map(server => server.listening ? null : once(server, "listening")));
+    const port = hub.address().port;
+    const origin = "http://127.0.0.1:" + port;
+    const panelOrigin = "http://127.0.0.1:" + panel.address().port;
+    await writeFile(path.join(root, "config.json"), JSON.stringify({ miniApp: { enabled: true, host: "127.0.0.1", port } }));
+    await writeFile(path.join(root, "local-web.secret"), secret);
+    const ready = Promise.withResolvers();
+    worker = runChromiumWindow(root, { panelOrigin, ready: ready.resolve, launch: async () => context, async brand() {} });
+    await Promise.race([ready.promise, worker]);
+    savedRoute = origin + "/#/saved-route";
+    address = savedRoute;
+    await Promise.race([restored.promise, worker, delay(13_000, undefined, { ref: false })]);
+    assert.deepEqual(navigations, [
+      { url: origin + "/", probes: 2 },
+      { url: panelOrigin + "/", probes: 12 },
+      { url: savedRoute, probes: 14 },
+    ]);
+  } finally {
+    page.emit("close");
+    await worker?.catch(() => {});
+    await Promise.all([hub, panel].map(server => new Promise(resolve => server.close(resolve))));
+    await rm(root, { recursive: true, force: true });
+  }
+});
