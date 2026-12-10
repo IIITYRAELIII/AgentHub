@@ -702,12 +702,11 @@ export class HubMcpService {
   }
 
   stopBrowserSessions() {
-    return Promise.all([this.browserSessions?.stop(), this.chromiumApp?.stop()]);
+    return this.browserSessions?.stop();
   }
 
   resumeBrowserSessions() {
     this.browserSessions?.resume();
-    this.chromiumApp?.resume();
   }
 
   openChromiumApp(options) {

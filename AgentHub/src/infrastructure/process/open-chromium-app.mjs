@@ -44,18 +44,31 @@ export function chromiumAppSession({ host, port, readSecret,
   const sessionUrl = new URL("/api/local-session", hub).href;
   const requestOptions = { maxRedirects: 0, timeout: 5000 };
 
-  async function authenticate(context, signal) {
+  async function proveReady(secret, signal, method = "HEAD") {
     const challenge = randomBytes(16).toString("hex");
-    const secret = await readSecret();
     const expected = localBrowserEntryProof(secret, challenge);
     const health = await fetch(new URL("/health", hub), {
-      headers: { "X-Agent-Hub-Entry-Challenge": challenge },
+      method, headers: { "X-Agent-Hub-Entry-Challenge": challenge },
       redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(750), ...(signal ? [signal] : [])]),
     });
-    await health.body?.cancel();
     if (!health.ok || !expected || health.headers.get("X-Agent-Hub-Entry-Proof") !== expected) {
-      throw new Error("The local Agent Hub listener did not prove readiness");
+      await health.body?.cancel();
+      return null;
     }
+    const instance = health.headers.get("X-Agent-Hub-Entry-Instance");
+    if (instance) {
+      await health.body?.cancel();
+      return instance;
+    }
+    if (method === "HEAD") return proveReady(secret, signal, "GET");
+    // Older installed releases support the proof without the instance header.
+    const body = await health.json().catch(() => null);
+    return body?.startup?.startedAtMs ? String(body.startup.startedAtMs) : "legacy";
+  }
+
+  async function authenticate(context, signal) {
+    const secret = await readSecret();
+    if (!await proveReady(secret, signal)) throw new Error("The local Agent Hub listener did not prove readiness");
     // Use the existing local session endpoint and Chromium's cookie jar. The
     // bootstrap secret never appears in a browser URL, history or tool result.
     const session = await context.request.post(sessionUrl, {
@@ -67,13 +80,23 @@ export function chromiumAppSession({ host, port, readSecret,
     signal?.throwIfAborted();
   }
 
-  async function load(page, reload = false) {
+  async function load(page, reload = false, target = hub) {
     const options = { waitUntil: "domcontentloaded" };
-    const response = reload ? await page.reload(options) : await page.goto(hub.href, options);
+    const response = reload ? await page.reload(options) : await page.goto(target.href, options);
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) throw new Error("The Agent Hub window did not load");
   }
 
   return {
+    origin: hub.origin,
+    async readyInstance(signal) {
+      return proveReady(await readSecret(), signal);
+    },
+    async enter(context, page, target, signal) {
+      const url = target ? new URL(target) : hub;
+      if (url.origin !== hub.origin) throw new Error("The saved Hub route belongs to a different listener");
+      await authenticate(context, signal);
+      await load(page, false, url);
+    },
     async prepare(context, page, signal) {
       await authenticate(context, signal);
       await load(page);

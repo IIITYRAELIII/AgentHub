@@ -220,11 +220,15 @@ export class RuntimeHealth {
     return this;
   }
 
+  entryReady() {
+    return this.#phase === "complete"
+      && [...this.#capabilities.values()].every(item => !item.critical || item.state === "ready" || item.state === "disabled");
+  }
+
   snapshot() {
     const capabilities = [...this.#capabilities.values()].map(capabilitySnapshot);
     const impaired = capabilities.filter((capability) => ["degraded", "failed"].includes(capability.state));
-    const required = capabilities.filter((capability) => capability.critical && capability.state !== "disabled");
-    const ready = this.#phase === "complete" && required.every((capability) => capability.state === "ready");
+    const ready = this.entryReady();
     const degraded = impaired.length > 0;
     const diagnostics = {};
     for (const name of this.#diagnosticSources.keys()) {

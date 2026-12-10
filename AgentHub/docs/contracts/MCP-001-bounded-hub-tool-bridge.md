@@ -70,7 +70,11 @@ and preserves the current page without reloading when the session is still valid
 Stream tab creation and close remain available on the ordinary browser surface.
 The user's app window closing retires its context, including any popups. An
 ordinary browser mode change, tab close or idle retirement does not affect it.
-See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
+The Ready Hub forwards these calls over authenticated local IPC to the
+independent window owner. The owner checks that its Hub route is available,
+stops admitting calls during a listener change and drains admitted actions
+before navigating the shared page to the independent management panel.
+See [ADR-HUB-725](../decisions/ADR-HUB-725-independent-chromium-window.md).
 
 OpenCode obtains the shared MCP tool catalog through its private native bridge.
 Hub supplies caller credentials after verifying the exact live native call.
