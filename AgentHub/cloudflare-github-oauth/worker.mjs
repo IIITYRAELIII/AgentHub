@@ -115,6 +115,8 @@ export default {
 };
 
 export class GitHubOAuthAttempt {
+  #activeRefresh = false;
+
   constructor(ctx, env) {
     this.storage = ctx.storage;
     this.env = env;
@@ -178,19 +180,34 @@ export class GitHubOAuthAttempt {
     return json({ status: "authorized", ...(includeRefresh ? token : { token: token.token, expiresAt: token.expiresAt }) });
   }
 
-  async #refresh({ refreshToken, verifier, deadline, key }) {
+  async #refresh({ refreshToken, verifier, deadline, key, retryUnknown }) {
     const challenge = await githubOAuthChallenge(verifier);
-    const resultName = "refresh-result:" + key;
     const current = this.storage.kv.get("refresh");
-    const now = Date.now();
-    if (deadline <= now) return status("unknown");
-    if (current) return this.#refreshReadback(current, challenge, deadline, key);
-    const admitted = { challenge, deadline, status: "exchanging", startedAt: now };
+    if (current) {
+      const previous = await this.#refreshReadback(current, challenge, deadline, key);
+      if (retryUnknown !== true || current.challenge !== challenge || current.deadline !== deadline
+          || !["unknown", "exchanging"].includes(current.status)) return previous;
+      if ((await previous.clone().json()).status !== "unknown") return previous;
+      const latest = this.storage.kv.get("refresh");
+      if (this.#activeRefresh || latest?.status !== current.status || latest.revision !== current.revision) {
+        return this.#refreshReadback(latest, challenge, deadline, key);
+      }
+    }
+    const startedAt = Date.now();
+    if (deadline <= startedAt) return status("unknown");
+    const admitted = { challenge, deadline, status: "exchanging", startedAt, revision: (current?.revision ?? 0) + 1 };
+    this.#activeRefresh = true;
+    try { return await this.#exchangeRefresh(refreshToken, verifier, key, admitted); }
+    finally { this.#activeRefresh = false; }
+  }
+
+  async #exchangeRefresh(refreshToken, verifier, key, admitted) {
+    const { challenge, deadline } = admitted;
     this.storage.kv.put("refresh", admitted);
     await this.storage.setAlarm(deadline);
     await this.storage.sync();
     if (Date.now() >= deadline) return status("unknown");
-    const completed = { challenge, deadline, status: "unknown" };
+    const completed = { ...admitted, status: "unknown" };
     let result;
     try {
       const pair = await exchange(this.env, { grant_type: "refresh_token", refresh_token: refreshToken });
@@ -200,10 +217,10 @@ export class GitHubOAuthAttempt {
         result = await sealGitHubRefreshResult(pair, verifier);
         // A previous Worker can delete one whole object on alarm. Purging the
         // sealed result must never delete the separate provider admission.
-        const stored = await attempt(this.env, resultName, "store-refresh-result", { challenge, until, result });
+        const stored = await attempt(this.env, "refresh-result:" + key, "store-refresh-result", { challenge, until, result });
         if (stored.ok) completed.status = "refreshed";
       }
-    } catch { /* An indeterminate provider exchange cannot be replayed. */ }
+    } catch { /* Preserve an indeterminate outcome for readback before another exchange. */ }
     if (Date.now() >= deadline) return status("unknown");
     this.storage.kv.put("refresh", completed);
     await this.storage.sync();

@@ -87,9 +87,11 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
   const nextRefreshToken = "ghr_REFRESH_FIXTURE_ROTATED_123456789";
   const nextToken = "gho_REFRESH_FIXTURE_ROTATED_123456789";
   const brokenToken = "ghr_REFRESH_FIXTURE_UNKNOWN_123456789";
+  const recoveringToken = "ghr_REFRESH_FIXTURE_RECOVERING_123456789";
   const revokedToken = "ghr_REFRESH_FIXTURE_REVOKED_123456789";
   const lostToken = "ghr_REFRESH_FIXTURE_LOST_123456789";
   const exchangeStarted = Promise.withResolvers(), releaseExchange = Promise.withResolvers();
+  const retryStarted = Promise.withResolvers(), releaseRetry = Promise.withResolvers();
   const exchanges = [];
   const pair = { token_type: "bearer", access_token: nextToken, expires_in: 28_800,
     refresh_token: nextRefreshToken, refresh_token_expires_in: 15_897_600 };
@@ -110,6 +112,13 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
         case lostToken: return Response.json(pair);
         case revokedToken: return Response.json({ error: "bad_refresh_token" });
         case brokenToken: return Response.json({ error: "indeterminate" }, { status: 502 });
+        case recoveringToken:
+          if (exchanges.filter(form => form.get("refresh_token") === recoveringToken).length === 1) {
+            return Response.json({ error: "indeterminate" }, { status: 502 });
+          }
+          retryStarted.resolve();
+          await releaseRetry.promise;
+          return Response.json(pair);
         default: throw new Error("Unexpected synthetic refresh");
       }
     },
@@ -159,6 +168,20 @@ test("native Worker gives a rotated pair back once admitted, including a lost Hu
     for (let i = 0; i < 2; i++) assert.deepEqual(await authorization.refresh(same), { status });
     assert.equal(exchanges.filter(form => form.get("refresh_token") === refreshToken).length, 1);
   }
+  const recovering = { ...proof, refreshToken: recoveringToken };
+  assert.deepEqual(await authorization.refresh(recovering), { status: "unknown" });
+  assert.deepEqual(await authorization.refresh(recovering, { readbackOnly: true }), { status: "unknown" });
+  assert.deepEqual(await authorization.refresh({ ...recovering, verifier: "x".repeat(43) }, { retryUnknown: true }),
+    { status: "unknown" });
+  const retry = authorization.refresh(recovering, { retryUnknown: true });
+  try {
+    const observed = await Promise.race([retryStarted.promise.then(() => "started"), retry.then(outcome => outcome.status)]);
+    assert.equal(observed, "started");
+    assert.deepEqual(await authorization.refresh(recovering, { retryUnknown: true }), { status: "pending" });
+  } finally { releaseRetry.resolve(); }
+  assert.equal((await retry).token, nextToken);
+  assert.equal((await authorization.refresh(recovering, { retryUnknown: true })).token, nextToken);
+  assert.equal(exchanges.filter(form => form.get("refresh_token") === recoveringToken).length, 2);
 
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-worker-refresh-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

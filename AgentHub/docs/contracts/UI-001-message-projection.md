@@ -43,7 +43,10 @@ does not create a phantom row. Identical polling states do not repeatedly
 announce; terminal outcomes announce once. See ADR-HUB-121.
 
 The Server accounts panel projects the shared GitHub account's public identity and
-connected/disconnected/expired state. Connect, reconnect and disconnect use the
+connected/disconnected/recovering/expired state. While an expired access token
+is being recovered, the feedback form shows the selected author and postpones
+submission. A confirmed need to sign in shows the sign-in action. Connect,
+reconnect and disconnect use the
 existing authenticated Hub control. A signed-in Hub client can start, poll or
 cancel GitHub OAuth from either a local or a remote session (ADR-HUB-610).
 Primary sign-in is GitHub OAuth in the browser, including from VS Code. The existing

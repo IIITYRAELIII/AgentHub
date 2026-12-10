@@ -56,11 +56,12 @@ export class GitHubBrowserAuthorization {
       ...(result.refreshToken != null && { refreshToken: result.refreshToken, refreshExpiresAt: result.refreshExpiresAt }) };
   }
 
-  async refresh({ refreshToken, verifier, deadline }, { signal, readbackOnly = false } = {}) {
+  async refresh({ refreshToken, verifier, deadline }, { signal, readbackOnly = false, retryUnknown = false } = {}) {
     try {
       const bounded = AbortSignal.timeout(20_000);
       const endpoint = readbackOnly ? "/github/refresh-result" : "/github/refresh";
-      const proof = readbackOnly ? { key: await githubOAuthRefreshKey(refreshToken) } : { refreshToken };
+      const proof = readbackOnly ? { key: await githubOAuthRefreshKey(refreshToken) }
+        : { refreshToken, ...(retryUnknown && { retryUnknown: true }) };
       const response = await this.#post(endpoint, { ...proof, verifier, deadline },
         signal ? AbortSignal.any([bounded, signal]) : bounded);
       if (["pending", "reconnect", "unknown"].includes(response.status)) return { status: response.status };

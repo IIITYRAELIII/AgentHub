@@ -64,6 +64,7 @@
     const account = accountState.account;
     const available = Boolean(accountState.status && accountState.status !== "unavailable");
     view.status.textContent = ({ connected: "Подключён", disconnected: "Не подключён",
+      recovering: "Доступ временно потерян — восстанавливаем вход",
       expired: "Авторизация истекла — войди через GitHub снова" })[accountState.status] ?? "Подключение недоступно";
     view.identity.textContent = account ? `${account.login} · ${account.name} <${account.email}>` : "";
     view.disconnect.hidden = !account;

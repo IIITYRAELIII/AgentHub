@@ -7,6 +7,7 @@ import vm from "node:vm";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
 import { openClientEventFixture } from "./client-event.fixture.mjs";
 import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
+import { serverPageSnapshot } from "../../src/interfaces/web/server-page.mjs";
 
 const source = await readFile(new URL("../../assets/web-app/bug-report-flow.js", import.meta.url), "utf8");
 const context = vm.createContext({ window: {}, URL });
@@ -89,6 +90,15 @@ test("settings feedback requires a GitHub account, retains refused drafts and ex
       await text.fill("Шаги воспроизведения.");
       await form.dispatchEvent("submit");
       assert.equal(requests.length, 0);
+      const { githubAccount: recovering } = serverPageSnapshot({ githubAccount: {
+        status: "recovering", account: { id: 7, login: "test-author", name: "Test", email: "test@example.invalid" },
+      } });
+      await page.evaluate(githubAccount => window.AgentHub.setGitHubAccount(githubAccount), recovering);
+      await form.getByText("Автор в GitHub: test-author. Восстанавливаем доступ к GitHub.", { exact: true }).waitFor();
+      assert.equal(await form.getByText("Войдите в GitHub", { exact: false }).count(), 0);
+      assert.equal(await submit.isDisabled(), true);
+      assert.match(await page.locator("[data-github-account]").textContent(), /Доступ временно потерян/u);
+      assert.equal(await title.inputValue(), "Исчез ползунок");
       await page.evaluate(() => {
         const githubAccount = { status: "connected", account: { id: 7, login: "test-author" } };
         window.__agentHubFixture.snapshot.server.githubAccount = githubAccount;
