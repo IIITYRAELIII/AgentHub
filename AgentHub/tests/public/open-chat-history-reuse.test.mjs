@@ -744,7 +744,12 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.setDefaultTimeout(5000);
-    const errors = await openFixture(page, { surface: "web", fixtureSnapshot: snapshot(), fixtureHistory: history("a"), assetOverrides });
+    const fixtureSnapshot = snapshot();
+    Object.assign(fixtureSnapshot.settings, { streamCardGapEnabled: true, streamOrderMode: "manual" });
+    const errors = await openFixture(page, { surface: "web", fixtureSnapshot, fixtureHistory: history("a"), assetOverrides });
+    await page.evaluate(settings => window.AgentHub.setSelection(settings), fixtureSnapshot.settings);
+    const strip = page.locator('[data-stream-tabs][data-stream-card-gap-mode="on"]');
+    await strip.waitFor();
     const activeHistory = page.locator("[data-chat-log]");
     await activeHistory.locator('[data-turn-id="turn-a-0"]').first().waitFor();
     await page.evaluate(() => {
@@ -810,6 +815,18 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
         sameNode: Boolean(window[`__view${suffix.toUpperCase()}`]?.isConnected),
         scrollTop: document.querySelector("[data-chat-scroll]").scrollTop,
         held: window.__reuse.held.map(m => ({ action: m.action, streamId: m.params.streamId })),
+        dividers: [...document.querySelectorAll(".stream-tab-group")].map(group => {
+          const tab = group.querySelector(".stream-tab");
+          const innerRight = getComputedStyle(group, "::after");
+          const innerLeft = group.querySelector(".stream-tab-divider");
+          return {
+            current: tab.hasAttribute("data-current"),
+            rightVisible: innerRight.content !== "none" && innerRight.visibility === "visible",
+            leftVisible: innerLeft ? getComputedStyle(innerLeft).visibility === "visible" : null,
+          };
+        }),
+        firstExtraVisible: getComputedStyle(document.querySelector(".stream-tabs-controls"), "::after")
+          .content !== "none",
       }), { suffix, start }));
     }
     t.diagnostic(JSON.stringify({ coldRequests, evidence, expectedScrollB, errors }));
@@ -821,6 +838,14 @@ test("A-B-A-B reuses loaded canonical history before an unavailable selection re
     }
     assert.deepEqual(evidence.map(row => row.hasLoadedText), [true, true], "both previously loaded chats must paint while selection/history I/O is held");
     assert.deepEqual(evidence.map(row => row.sameNode), [true, true], "warm switching reattaches the existing history nodes");
+    assert.deepEqual(evidence.map(row => row.firstExtraVisible), [false, true],
+      "the first tab gains its extra outer line as soon as selection moves away");
+    assert.deepEqual(evidence.map(row => row.dividers), [
+      [{ current: true, rightVisible: false, leftVisible: null },
+        { current: false, rightVisible: true, leftVisible: true }],
+      [{ current: false, rightVisible: true, leftVisible: null },
+        { current: true, rightVisible: false, leftVisible: false }],
+    ], "the painted dividers follow the current tab while the selection response is held");
     assert.ok(Math.abs(evidence[1].scrollTop - expectedScrollB) <= 2, "ordinary re-entry restores the reader on the first retained paint");
     assert.equal(evidence[1].held.some(row => row.action === "open-task"), false, "cached repeats do not request another complete open-task page");
     await page.evaluate(() => window.__reuse.release());
