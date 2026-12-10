@@ -150,17 +150,16 @@ export class DesktopTaskService {
 
   async resolveTarget(params, context = null, measure = (_stage, operation) => operation()) {
     const reference = normalizedTaskReference(params);
-    let entry = reference.streamId ? await measure("message-target-opencode-binding",
+    const explicitCodex = reference.provider === "codex" && Boolean(reference.threadId);
+    let entry = explicitCodex ? this.#find(params) : reference.streamId ? await measure("message-target-opencode-binding",
       () => this.#boundOpenCodeEntry(reference.streamId)) : null;
     const launchTarget = context?.taskBoardLaunchTarget;
     if (launchTarget && (!entry || !entryMatchesReference(entry, launchTarget)
       || !this.samePath(entry.projectRoot, launchTarget.projectRoot))) {
       throw new TaskBoardTargetChangedError();
     }
-    if (!entry) {
-      const historical = reference.provider === "codex" && reference.threadId
-        && this.retainedManagedThread(reference);
-      if (historical) entry = this.#find(params);
+    if (!entry && explicitCodex && this.retainedManagedThread({ ...reference, streamId: "" })) {
+      throw new Error("Указанный Codex Thread не относится к выбранному Stream");
     }
     if (!entry) {
       entry = await measure("message-target-catalog-lookup", () => reference.streamId
@@ -170,10 +169,17 @@ export class DesktopTaskService {
     if (!entry) {
       entry = await measure("message-target-catalog-refresh", async () => {
         const refreshed = await this.refreshCatalog();
+        if (explicitCodex) {
+          return this.#find(params, refreshed) ?? (reference.streamId
+            ? this.#findCurrentStream(reference.streamId, refreshed) : null);
+        }
         return reference.streamId
           ? this.#boundOpenCodeEntry(reference.streamId) ?? this.#findCurrentStream(reference.streamId, refreshed)
           : this.#find(params, refreshed);
       });
+    }
+    if (explicitCodex && entry?.provider !== "codex") {
+      throw new Error("Указанный Codex Thread недоступен для отправки");
     }
     if (!entry) throw new Error("Поток сообщения больше не существует в локальном каталоге");
     const binding = entry.streamId ? this.threadsForStream(entry.streamId).find((thread) => (

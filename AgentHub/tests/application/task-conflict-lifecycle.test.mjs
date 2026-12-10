@@ -16,7 +16,9 @@ import { createTaskSelectionProjectResolver } from "../../src/domain/task-projec
 import { createCodexLaunchDirectoryResolver } from "../../src/application/codex-launch-directory.mjs";
 import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
+import { createDesktopMessageController } from "../../src/interfaces/desktop/desktop-message-controller.mjs";
 import { ClientTaskSelectionService } from "../../src/application/client-task-selection-service.mjs";
+import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
 import { HubSessionState } from "../../src/runtime/hub-session-state.mjs";
 
 
@@ -122,6 +124,8 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   });
   const rawPrompt = messageWithTaskReferences("Edit the Task", [{ taskId: task.id, intent: "start" }]);
   assert.deepEqual(await launch({ ...binding, rawPrompt }), { cwd: f.primary, taskEditDirectory: projectRoot });
+  assert.deepEqual(await launch({ ...binding, rawPrompt: "Continue the Task" }),
+    { cwd: f.primary, taskEditDirectory: projectRoot });
   assert.equal(await resolve(binding), projectRoot);
   assert.equal((await f.lifecycle.complete({
     taskId: task.id, operationId: "close-codex", completionMode: "close",
@@ -157,7 +161,7 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
     threadsForStream: id => f.catalog.threadsForStream(id),
     retainedManagedThread: reference => {
       const thread = f.catalog.thread(reference);
-      return thread && (!reference.streamId || thread.streamId === reference.streamId) ? thread : null;
+      return thread?.provider === "codex" && (!reference.streamId || thread.streamId === reference.streamId) ? thread : null;
     },
     activateBinding: async reference => {
       assert.equal(await resolve(reference), projectRoot);
@@ -172,17 +176,37 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
       return history;
     },
     samePath: (left, right) => path.relative(left, right) === "",
+    streamDetails: () => ({ workspaceName: f.workspace.name, streamName: stream.name }),
     chatId: () => 42,
   });
   assert.deepEqual((await desktop.openTask({ streamId: stream.id })).history, history);
   assert.equal((await desktop.select({ ...binding, deferSnapshot: true })).selectionChanged, false);
   assert.equal((await launch(await desktop.resolveTarget({ streamId: stream.id }))).cwd, f.primary);
-  const successor = { ...binding, threadId: "new-thread", projectRoot: f.primary };
+  const successor = { ...binding, provider: "opencode", threadId: "new-thread", projectRoot: f.primary };
   await f.catalog.bindThread({ ...successor, source: "rebirth" });
   desktop.catalog = () => [successor];
   assert.deepEqual((await desktop.openTask(binding)).history, history);
   assert.equal(selected, binding.threadId);
-  assert.equal((await desktop.resolveTarget(binding)).threadId, binding.threadId);
+  const admitted = [];
+  const { sendMessage } = createDesktopMessageController({
+    resolveTarget: (...args) => desktop.resolveTarget(...args), attachmentPaths: async () => [],
+    receipts: new MessageReceiptRegistry(), persistReceipts: async () => {},
+    runCoordinator: {
+      submitClientInput: async ({ target }) => {
+        admitted.push(target);
+        return { accepted: true, queued: true };
+      },
+      steer: async () => assert.fail("This is an ordinary send"),
+    },
+  });
+  await sendMessage({ ...binding, text: "Continue this conversation", clientUserMessageId: "exact-old" });
+  assert.equal(admitted[0].threadId, binding.threadId);
+  assert.equal(admitted[0].provider, "codex");
+  assert.equal((await launch(admitted[0])).cwd, f.primary);
+  assert.equal((await desktop.resolveTarget({ streamId: stream.id })).threadId, successor.threadId);
+  await assert.rejects(sendMessage({ ...binding, threadId: "invalid-codex", text: "Another message",
+    clientUserMessageId: "wrong-codex" }), /недоступен для отправки/u);
+  assert.equal(admitted.length, 1);
 });
 
 test("Close follows an installation-root junction registered by Windows Git", { skip: process.platform !== "win32" }, async t => {

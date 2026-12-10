@@ -17,7 +17,10 @@ Stream setting. A closed checkout can use the configured Workspace directory
 when it has no Stream override. A missing, foreign, or unavailable directory
 fails before a provider turn starts. Pass the chosen cwd explicitly on Codex
 start and resume. Supply the verified Task checkout to the agent for file and
-Git work when starting a Task with a separate cwd.
+Git work when starting a Task with a separate cwd. Follow-up turns use the
+latest durable claim on that exact Thread while the Task remains open and
+assigned to the same Stream. A closed or displaced claim cannot authorize
+edits or revive an older claim.
 
 Desktop/Web and Telegram keep the original Thread and project binding for
 history, receipts and selection. Existing queue identity and provider

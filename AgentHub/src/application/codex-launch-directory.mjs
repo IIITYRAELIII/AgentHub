@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
+import { trustedInterstreamMessageDetails } from "../domain/interstream-message.mjs";
 
 export const CODEX_WORKING_DIRECTORY_UNAVAILABLE = "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE";
 export const CODEX_WORKING_DIRECTORY_MESSAGE = "Рабочая директория Codex недоступна. Укажи доступную рабочую директорию потока.";
@@ -37,17 +38,25 @@ export function createCodexLaunchDirectoryResolver({
         || !await stat(cwd).then(info => info.isDirectory(), () => false)) throw directoryUnavailable();
     }
 
-    const taskId = taskReferencePromptDetails(run.rawPrompt)?.references.find(ref => ref.intent === "start")?.taskId;
-    const task = taskId && stream && taskBoard.task(taskId, { required: false });
+    const request = trustedInterstreamMessageDetails(run.rawPrompt, {
+      origin: run.messageOrigin, clientUserMessageId: run.clientUserMessageId,
+    })?.text ?? run.rawPrompt;
+    const taskId = taskReferencePromptDetails(request)?.references.find(ref => ref.intent === "start")?.taskId;
+    const requestedTask = taskId && stream && taskBoard.task(taskId, { required: false });
+    const assignedStart = requestedTask && requestedTask.workspaceId === workspace?.id
+      && (requestedTask.streamId === stream.id || requestedTask.startDestinationStreamId === stream.id);
+    const claim = stream && !assignedStart && taskBoard.latestTaskClaimForThread(binding);
+    const assignedClaim = claim?.status === "started" && claim.workspaceId === workspace?.id && claim.streamId === stream.id;
+    const task = assignedStart ? requestedTask : assignedClaim ? claim : null;
     let taskEditDirectory = null;
-    if (task && task.workspaceId === workspace?.id && (task.streamId === stream.id || task.startDestinationStreamId === stream.id)) {
+    if (task) {
       if (task.status === "done") throw directoryUnavailable();
       const source = taskProjectRoot({ workspace, stream });
-      if (source && cwd && !taskGitWorkspaces.worktreeTaskScope(source)) {
+      if (source && !taskGitWorkspaces.worktreeTaskScope(source)) {
         taskEditDirectory = await taskGitWorkspaces.preparedTaskEditDirectory(source, {
           taskId: task.id, taskNumber: task.taskNumber,
         });
-        if (configured && task.startRequestId && !taskEditDirectory) throw directoryUnavailable();
+        if (configured && (assignedClaim || task.startRequestId) && !taskEditDirectory) throw directoryUnavailable();
       }
     }
     return { cwd, taskEditDirectory };
