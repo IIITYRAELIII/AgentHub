@@ -489,12 +489,6 @@ test("Nexus: the running highlight follows the selected frame or the leading div
       const compositor = node.querySelector(".stream-run-compositor");
       const rect = compositor.getBoundingClientRect();
       const inset = parseFloat(getComputedStyle(compositor).paddingLeft) / 2;
-      if (compositor.hasAttribute("data-divider-aligned")) {
-        const path = node.querySelector(".stream-frame-outline");
-        const offset = path.transform.baseVal.getItem(0).matrix.e;
-        const layerLeft = path.ownerSVGElement.getBoundingClientRect().left;
-        return { x: layerLeft + offset + inset, right: Math.round(rect.right) - inset };
-      }
       return { x: rect.left + inset, right: rect.right - inset };
     });
     const dividerCenter = tab => tab.evaluate(node => {
@@ -502,10 +496,10 @@ test("Nexus: the running highlight follows the selected frame or the leading div
       const divider = group.querySelector(".stream-tab-divider");
       if (divider) {
         const rect = divider.getBoundingClientRect();
-        return Math.round(rect.left) + rect.width / 2;
+        return rect.left + rect.width / 2;
       }
       const stroke = getComputedStyle(group, "::before");
-      return Math.round(group.getBoundingClientRect().left + parseFloat(stroke.left)) + parseFloat(stroke.width) / 2;
+      return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
     });
     const svgLeftAxis = tab => tab.locator(".stream-frame-outline").evaluate(path => {
       const length = path.getTotalLength();
@@ -548,8 +542,7 @@ test("Nexus: the running highlight follows the selected frame or the leading div
           const expected = tab === current ? bounds.x + 1 : await dividerCenter(tab);
           assert.ok(Math.abs(highlight.x - expected) < .1,
             `${theme}: ${tab === current ? "selected frame" : "divider"} at ${expected}, highlight at ${highlight.x}`);
-          const right = bounds.x + bounds.width;
-          assert.ok(Math.abs(highlight.right - ((tab === current ? right : Math.round(right)) - 1)) < .1);
+          assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
           assert.ok(Math.abs(await svgLeftAxis(tab) - expected) < .1, `${theme}: SVG and animated axes agree`);
           const leftWidth = await paintedSide(tab, highlight.x, 967);
           const rightWidth = await paintedSide(tab, highlight.right, 0);
@@ -557,17 +550,6 @@ test("Nexus: the running highlight follows the selected frame or the leading div
             `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
         }
       }
-      await publish(page, { running: false, otherRunning: true, interstreamCompaction: true });
-      for (const current of [first, second]) {
-        await current.click();
-        await frames(page);
-        const track = first.locator(".stream-maintenance-track");
-        await track.waitFor();
-        const left = await track.evaluate(node => node.getBoundingClientRect().left);
-        const expected = current === first ? (await first.boundingBox()).x + 1 : await dividerCenter(first);
-        assert.ok(Math.abs(left - expected) < .1, `${theme}: the dashed compaction stroke follows the same left edge`);
-      }
-      await publish(page, { otherRunning: true });
       await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: false }));
       await frames(page);
       assert.ok(Math.abs((await axis(first)).x - ((await first.boundingBox()).x + 1)) < .1);

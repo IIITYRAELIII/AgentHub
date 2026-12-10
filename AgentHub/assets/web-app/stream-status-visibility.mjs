@@ -7,18 +7,17 @@
 const CARD_SELECTOR = ".task-workspace-item, .stream-tab";
 
 // Trace the border box clockwise, starting at the top-left tangent.
-function contourPath(width, height, corners, cut, inset, offset = 0) {
-  const left = offset + inset;
-  const x = offset + width - inset;
+function contourPath(width, height, corners, cut, inset) {
+  const x = width - inset;
   const y = height - inset;
-  if (x <= left || y <= inset) return "";
+  if (x <= inset || y <= inset) return "";
   const radii = corners.map(radius => {
     if (cut) {
       const bevel = Math.max(0, cut - (2 - Math.SQRT2) * inset);
       return [bevel, bevel];
     }
     return [
-      Math.min((x - left) / 2, Math.max(0, radius - inset)),
+      Math.min((x - inset) / 2, Math.max(0, radius - inset)),
       Math.min((y - inset) / 2, Math.max(0, radius - inset)),
     ];
   });
@@ -26,10 +25,10 @@ function contourPath(width, height, corners, cut, inset, offset = 0) {
   const corner = ([rx, ry], endX, endY) =>
     cut || !rx || !ry ? `L ${endX} ${endY}` : `A ${rx} ${ry} 0 0 1 ${endX} ${endY}`;
   return [
-    `M ${left + tl[0]} ${inset} H ${x - tr[0]}`, corner(tr, x, inset + tr[1]),
+    `M ${inset + tl[0]} ${inset} H ${x - tr[0]}`, corner(tr, x, inset + tr[1]),
     `V ${y - br[1]}`, corner(br, x - br[0], y),
-    `H ${left + bl[0]}`, corner(bl, left, y - bl[1]),
-    `V ${inset + tl[1]}`, corner(tl, left + tl[0], inset), "Z",
+    `H ${inset + bl[0]}`, corner(bl, inset, y - bl[1]),
+    `V ${inset + tl[1]}`, corner(tl, inset + tl[0], inset), "Z",
   ].join(" ");
 }
 
@@ -55,13 +54,18 @@ function paintedTileFrame(card, layer, owner) {
   };
 }
 
-function leadingDividerCenter(group) {
+function leadingDividerCenter(card) {
+  if (card.hasAttribute("data-current")) return null;
+  const group = card.parentElement;
+  if (!group?.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group')) return null;
   const divider = group.querySelector(":scope > .stream-tab-divider");
-  const box = (divider ?? group).getBoundingClientRect();
-  const left = box.left;
-  const right = divider ? box.right : left + 1;
-  // The divider's background is painted on whole CSS pixel boundaries.
-  return (Math.round(left) + Math.round(right)) / 2;
+  if (divider) {
+    const box = divider.getBoundingClientRect();
+    return box.left + box.width / 2;
+  }
+  const stroke = getComputedStyle(group, "::before");
+  if (stroke.content === "none" || stroke.visibility !== "visible") return null;
+  return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
 }
 
 function fitContour(card) {
@@ -89,15 +93,11 @@ function fitContour(card) {
   const fitted = compositor && ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
     && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
   const runInset = Math.max(frame.edge, card.hasAttribute("data-interstream-run") ? 1.75 : 1);
-  const tabHasDividers = fitted && card.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group > .stream-tab');
-  const leading = tabHasDividers && !card.hasAttribute("data-current") ? leadingDividerCenter(card.parentElement) : null;
-  const frameLeft = layer.getBoundingClientRect().left + frame.x;
-  const leadingOutset = leading === null ? 0 : frameLeft + runInset - leading;
-  const maintenanceOutset = leading === null ? 0 : frameLeft + 1 - leading;
-  for (const [path, inset, outset] of [
-    [outline, runInset, leadingOutset],
-    [layer.querySelector(".stream-frame-inner"), tabHasDividers ? 1 : 4.5, maintenanceOutset],
-  ]) {
+  const leading = fitted ? leadingDividerCenter(card) : null;
+  const leadingOutset = Number.isFinite(leading)
+    ? Math.max(0, layer.getBoundingClientRect().left + frame.x + runInset - leading)
+    : 0;
+  for (const [path, inset, outset] of [[outline, runInset, leadingOutset], [layer.querySelector(".stream-frame-inner"), 4.5, 0]]) {
     const transform = `translate(${frame.x - outset} ${frame.y})`;
     const d = contourPath(frame.width + outset, frame.height, corners, frame.cut, inset);
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
@@ -106,29 +106,16 @@ function fitContour(card) {
 
   if (!compositor) return;
   if (fitted) {
-    const outsideLeft = frameLeft - leadingOutset;
-    const rasterLeft = leading === null ? outsideLeft : Math.floor(outsideLeft);
-    const offset = outsideLeft - rasterLeft;
-    const width = frame.width + leadingOutset + offset;
+    const width = frame.width + leadingOutset;
     const side = Math.max(width, frame.height);
-    compositor.style.setProperty("--stream-run-left", `${frame.x - leadingOutset - offset}px`);
+    compositor.style.setProperty("--stream-run-left", `${frame.x - leadingOutset}px`);
     compositor.style.setProperty("--stream-run-top", `${frame.y}px`);
     compositor.style.setProperty("--stream-run-width", `${width}px`);
     compositor.style.setProperty("--stream-run-height", `${frame.height}px`);
     compositor.style.setProperty("--stream-run-side", `${side}px`);
     compositor.style.setProperty("--stream-run-scale-x", width / side);
     compositor.style.setProperty("--stream-run-scale-y", frame.height / side);
-    // The box mask snaps both sides to whole pixels. A path preserves the
-    // two-pixel stroke centered over the divider, including at 1x scale.
-    if (leading !== null) {
-      const paintedRight = Math.round(frameLeft + frame.width);
-      const paintWidth = paintedRight - outsideLeft;
-      const outside = contourPath(paintWidth, frame.height, corners, 0, 0, offset);
-      const inside = contourPath(paintWidth, frame.height, corners, 0, 2, offset);
-      compositor.style.setProperty("--stream-run-clip", `path(evenodd, "${outside} ${inside}")`);
-    }
   }
-  compositor.toggleAttribute("data-divider-aligned", leading !== null);
   compositor.toggleAttribute("data-fitted", fitted);
 }
 
@@ -154,13 +141,7 @@ function start() {
     });
   };
   const size = new ResizeObserver(entries => {
-    const tracks = new Set();
-    for (const { target } of entries) {
-      const track = target.closest(".stream-tabs-track");
-      if (track) tracks.add(track);
-      else schedule(target);
-    }
-    for (const track of tracks) forCards(track, schedule);
+    for (const { target } of entries) schedule(target);
   });
   const visibility = new IntersectionObserver(entries => {
     for (const entry of entries) {
@@ -202,7 +183,6 @@ function start() {
     }
   }).observe(document.body, { childList: true, subtree: true, attributes: true,
     attributeFilter: ["data-interstream-run", "data-stream-card-width-mode", "data-stream-card-gap-mode", "data-current"] });
-  window.addEventListener("resize", () => forCards(document, schedule));
   // A theme switch can change just the corners without resizing the card.
   new MutationObserver(() => forCards(document, schedule)).observe(document.documentElement, {
     attributes: true, attributeFilter: ["data-theme", "data-view", "data-surface"],
