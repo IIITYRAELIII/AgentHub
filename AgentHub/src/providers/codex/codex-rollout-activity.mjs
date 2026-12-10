@@ -805,7 +805,10 @@ function rolloutToolActivity(entry) {
   if (!payloadType.endsWith("_call") || payloadType.endsWith("_call_output")) return null;
   const input = String(payload.input ?? payload.arguments ?? "");
   const nestedTool = /\btools\.([A-Za-z0-9_]+)/u.exec(input)?.[1] ?? "";
-  const tool = (nestedTool || String(payload.name ?? payload.tool ?? payloadType).trim()).slice(0, 200);
+  const declaredTool = String(payload.name ?? payload.tool ?? payloadType).trim();
+  // Attachment recovery reads these activities as evidence of pending images.
+  const quotedImageTool = nestedTool === "image_gen__imagegen" && !imageGenerationCallId(entry);
+  const tool = ((quotedImageTool ? "" : nestedTool) || declaredTool).slice(0, 200);
   const type = tool === "shell_command" ? "command" : tool === "apply_patch" ? "file" : "tool";
   const completed = !["in_progress", "running", "started"].includes(String(payload.status ?? "").toLowerCase());
   const labels = {
