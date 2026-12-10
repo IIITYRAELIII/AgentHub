@@ -185,6 +185,7 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   const successor = { ...binding, provider: "opencode", threadId: "new-thread", projectRoot: f.primary };
   await f.catalog.bindThread({ ...successor, source: "rebirth" });
   desktop.catalog = () => [successor];
+  desktop.refreshCatalog = async () => desktop.catalog();
   assert.deepEqual((await desktop.openTask(binding)).history, history);
   assert.equal(selected, binding.threadId);
   const admitted = [];
@@ -199,14 +200,15 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
       steer: async () => assert.fail("This is an ordinary send"),
     },
   });
-  await sendMessage({ ...binding, text: "Continue this conversation", clientUserMessageId: "exact-old" });
-  assert.equal(admitted[0].threadId, binding.threadId);
-  assert.equal(admitted[0].provider, "codex");
-  assert.equal((await launch(admitted[0])).cwd, f.primary);
-  assert.equal((await desktop.resolveTarget({ streamId: stream.id })).threadId, successor.threadId);
-  await assert.rejects(sendMessage({ ...binding, threadId: "invalid-codex", text: "Another message",
-    clientUserMessageId: "wrong-codex" }), /недоступен для отправки/u);
+  await assert.rejects(sendMessage({ provider: binding.provider, threadId: binding.threadId,
+    text: "Legacy send", clientUserMessageId: "legacy-history-send" }), /Поток сообщения больше не существует/u);
+  assert.equal(admitted.length, 0);
+  desktop.catalog = () => [binding, successor];
+  await sendMessage({ ...binding, text: "Continue this stream", clientUserMessageId: "stale-composer-snapshot" });
   assert.equal(admitted.length, 1);
+  assert.equal(admitted[0].threadId, successor.threadId);
+  assert.equal(admitted[0].provider, successor.provider);
+  assert.equal((await desktop.resolveTarget({ streamId: stream.id })).threadId, successor.threadId);
 });
 
 test("Close follows an installation-root junction registered by Windows Git", { skip: process.platform !== "win32" }, async t => {

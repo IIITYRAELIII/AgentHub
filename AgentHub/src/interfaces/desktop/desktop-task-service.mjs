@@ -150,36 +150,28 @@ export class DesktopTaskService {
 
   async resolveTarget(params, context = null, measure = (_stage, operation) => operation()) {
     const reference = normalizedTaskReference(params);
-    const explicitCodex = reference.provider === "codex" && Boolean(reference.threadId);
-    let entry = explicitCodex ? this.#find(params) : reference.streamId ? await measure("message-target-opencode-binding",
+    // The composer sends its snapshot's Thread fields along with the Stream.
+    // Only the catalog's current binding determines delivery for a Stream.
+    const lookup = (entries = this.catalog()) => reference.streamId
+      ? this.#findCurrentStream(reference.streamId, entries)
+      : entries.find(entry => entryMatchesReference(entry, reference));
+    let entry = reference.streamId ? await measure("message-target-opencode-binding",
       () => this.#boundOpenCodeEntry(reference.streamId)) : null;
     const launchTarget = context?.taskBoardLaunchTarget;
     if (launchTarget && (!entry || !entryMatchesReference(entry, launchTarget)
       || !this.samePath(entry.projectRoot, launchTarget.projectRoot))) {
       throw new TaskBoardTargetChangedError();
     }
-    if (!entry && explicitCodex && this.retainedManagedThread({ ...reference, streamId: "" })) {
-      throw new Error("Указанный Codex Thread не относится к выбранному Stream");
-    }
     if (!entry) {
-      entry = await measure("message-target-catalog-lookup", () => reference.streamId
-        ? this.#findCurrentStream(reference.streamId)
-        : this.#find(params));
+      entry = await measure("message-target-catalog-lookup", () => lookup());
     }
     if (!entry) {
       entry = await measure("message-target-catalog-refresh", async () => {
         const refreshed = await this.refreshCatalog();
-        if (explicitCodex) {
-          return this.#find(params, refreshed) ?? (reference.streamId
-            ? this.#findCurrentStream(reference.streamId, refreshed) : null);
-        }
         return reference.streamId
-          ? this.#boundOpenCodeEntry(reference.streamId) ?? this.#findCurrentStream(reference.streamId, refreshed)
-          : this.#find(params, refreshed);
+          ? this.#boundOpenCodeEntry(reference.streamId) ?? lookup(refreshed)
+          : lookup(refreshed);
       });
-    }
-    if (explicitCodex && entry?.provider !== "codex") {
-      throw new Error("Указанный Codex Thread недоступен для отправки");
     }
     if (!entry) throw new Error("Поток сообщения больше не существует в локальном каталоге");
     const binding = entry.streamId ? this.threadsForStream(entry.streamId).find((thread) => (

@@ -23,5 +23,7 @@ assigned to the same Stream. A closed or displaced claim cannot authorize
 edits or revive an older claim.
 
 Desktop/Web and Telegram keep the original Thread and project binding for
-history, receipts and selection. Existing queue identity and provider
-acceptance rules continue to apply. No catalog migration is needed.
+history, receipts and selection. Ordinary Desktop/Web sends resolve the current
+Stream binding, including when the composer carries stale Thread fields.
+Existing queue identity and provider acceptance rules continue to apply.
+No catalog migration is needed.
