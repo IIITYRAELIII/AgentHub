@@ -588,7 +588,18 @@ test("Nexus: the running highlight follows the full frame without resetting on s
       assert.equal(new Set(positions).size, 4, selector);
     }
 
-    await publish(page, { tick: 1 });
+    const tabCompositor = page.locator(TAB).locator(".stream-run-compositor");
+    const tabAnimation = await tabCompositor.evaluateHandle(node => node.getAnimations({ subtree: true })[0]);
+    try {
+      for (const tick of [1, 2, 3]) {
+        await publish(page, { tick });
+        assert.ok(await tabCompositor.evaluate((node, expected) =>
+          node.getAnimations({ subtree: true }).includes(expected), tabAnimation),
+        "snapshot refresh keeps the tab animation itself running");
+      }
+    } finally {
+      await tabAnimation.dispose();
+    }
     for (const selector of cards) {
       assert.ok(await page.locator(selector).first().locator(".stream-run-compositor").evaluate(node =>
         node.getAnimations({ subtree: true })[0]?.currentTime >= 6500));

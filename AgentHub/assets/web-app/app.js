@@ -1681,7 +1681,7 @@ function indexRenderedCards(container, selector, attribute) {
   return index;
 }
 
-function adoptRenderedCard(index, key, next, answerIdentity = "") {
+function adoptRenderedCard(index, key, next, answerIdentity = "", retainedContent = null) {
   const previous = index.get(key);
   renderedCardAnswerIdentities.set(next, answerIdentity);
   if (!previous || previous.node.tagName !== next.tagName) return next;
@@ -1705,6 +1705,13 @@ function adoptRenderedCard(index, key, next, answerIdentity = "") {
     if (node.getAttribute(attribute.name) !== attribute.value) {
       node.setAttribute(attribute.name, attribute.value);
     }
+  }
+  // A tab in the same slot can keep its status layers connected while its
+  // label and timer update. Moving the layers would restart CSS animations.
+  if (retainedContent) {
+    const nextContent = next.firstElementChild;
+    if (!retainedContent.isEqualNode(nextContent)) retainedContent.replaceWith(nextContent);
+    return node;
   }
   /* У вкладки Stream анимацию несёт собственный слой статуса, поэтому он
      переносится в обновлённое содержимое вместо заново созданного. */
@@ -4922,6 +4929,7 @@ function renderStreamTabs() {
     const oldGroup = retainLayout ? existingTrack.children[index] : null;
     const oldButton = oldGroup?.querySelector(".stream-tab");
     if (oldButton && renderedStreamTabPresentation.get(oldButton) === presentation) return oldGroup;
+    const retainedContent = oldButton?.querySelector(":scope > .stream-tab-card");
     if (oldButton) reusableStreamTabs.set(stream.id, {
       node: oldButton,
       ...statusAnimationSnapshot(oldButton),
@@ -4952,9 +4960,9 @@ function renderStreamTabs() {
       class: "stream-tab",
       draggable,
     }, [
-      ...streamEffectLayers(reusableStreamTabs.get(stream.id)),
+      ...(retainedContent ? [] : streamEffectLayers(reusableStreamTabs.get(stream.id))),
       el("span", { class: "stream-tab-card" }, content()),
-    ]), answerIdentity);
+    ]), answerIdentity, retainedContent);
     renderedStreamTabPresentation.set(button, presentation);
     const oldOverflowItem = oldGroup ? existingMenu.children[index] : null;
     const overflowItem = el("button", {
