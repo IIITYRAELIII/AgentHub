@@ -10,6 +10,8 @@ import { StreamContextMaintenanceService } from "../../../src/application/stream
 import { StreamMaintenanceRegistry } from "../../../src/application/stream-maintenance-registry.mjs";
 import { TaskRunRegistry, createManagedTaskRun } from "../../../src/domain/task-runs.mjs";
 import { TaskProgressController } from "../../../src/interfaces/telegram/task-progress-controller.mjs";
+import { createCodexLaunchDirectoryResolver } from "../../../src/application/codex-launch-directory.mjs";
+import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 
 function codexTurnService(overrides = {}) {
   const noop = async () => {};
@@ -90,6 +92,52 @@ test("Codex can answer an independent request while the Task checkout is missing
   assert.equal(start.cwd, cwd);
   assert.deepEqual(start.sandboxPolicy.writableRoots, [cwd]);
   assert.match(start.additionalContext["agent-hub"].value, /Defer its file edits and Git operations/u);
+});
+
+test("Codex defers unprepared Task edits only when the Workspace requires the release workflow", async () => {
+  const projectRoot = process.cwd();
+  const task = { id: "task-1", workspaceId: "workspace-1", streamId: "stream-1", status: "started" };
+  const edit = "Edit project files";
+  const startTask = messageWithTaskReferences(edit, [{ taskId: task.id, intent: "start" }]);
+  const binding = { provider: "codex", threadId: "codex-thread", streamId: task.streamId, projectRoot };
+
+  for (const enabled of [false, true]) {
+    let start;
+    let claim;
+    const resolveLaunchDirectory = createCodexLaunchDirectoryResolver({
+      workspaceCatalog: {
+        thread: () => binding,
+        stream: () => ({ id: task.streamId, workspaceId: task.workspaceId }),
+        workspace: () => ({ id: task.workspaceId, settings: { releaseWorkflowEnabled: enabled } }),
+      },
+      taskBoard: {
+        task: id => id === task.id ? task : null,
+        latestTaskClaimForThread: () => claim,
+      },
+      taskGitWorkspaces: { worktreeTaskScope: () => null },
+    });
+    const service = codexTurnService({
+      resolveLaunchDirectory,
+      developerInstructions: async () => "Keep the normal project access rules.",
+      sendRpc: async (method, params) => {
+        assert.equal(method, "turn/start");
+        start = params;
+        return { turn: { id: "turn-1" } };
+      },
+    });
+
+    for (const rawPrompt of [edit, startTask]) {
+      claim = rawPrompt === edit ? task : null;
+      const run = createManagedTaskRun({ ...binding, rawPrompt, modelId: "gpt-5.6-codex",
+        collaborationMode: "default", reasoningId: "high" });
+      await service.launch(run, rawPrompt);
+      assert.equal(start.threadId, binding.threadId);
+      assert.deepEqual(start.sandboxPolicy.writableRoots, [projectRoot]);
+      const context = start.additionalContext["agent-hub"].value;
+      assert.match(context, /Keep the normal project access rules/u);
+      assert.equal(context.includes("Defer its file edits and Git operations"), enabled, rawPrompt);
+    }
+  }
 });
 
 test("active-writer launch refusals release real progress/admission without starting context maintenance", async () => {

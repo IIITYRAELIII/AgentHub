@@ -3,6 +3,7 @@ import path from "node:path";
 import { taskReferencePromptDetails } from "../domain/task-board-task.mjs";
 import { taskProjectRoot } from "../domain/task-project-root.mjs";
 import { trustedInterstreamMessageDetails } from "../domain/interstream-message.mjs";
+import { releaseWorkflowEnabled } from "../domain/workspace-task-workflow.mjs";
 
 export const CODEX_WORKING_DIRECTORY_UNAVAILABLE = "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE";
 export const CODEX_WORKING_DIRECTORY_MESSAGE = "Рабочая директория Codex недоступна. Укажи доступную рабочую директорию потока.";
@@ -64,7 +65,8 @@ export function createCodexLaunchDirectoryResolver({
     return {
       cwd, taskEditDirectory,
       ...(managedDirectoryUnavailable ? { workspaceWriteRoot: cwd } : {}),
-      ...(task && !taskEditDirectory ? { taskEditDirectoryUnavailable: true } : {}),
+      ...(task && !taskEditDirectory && releaseWorkflowEnabled(workspace?.settings)
+        ? { taskEditDirectoryUnavailable: true } : {}),
     };
   };
 }

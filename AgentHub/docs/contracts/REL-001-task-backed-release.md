@@ -154,7 +154,9 @@ separate Task artifacts remain available.
 
 An explicit Codex Stream working directory is its effective provider cwd,
 including on Dashboard Task Start and when resuming an existing Thread.
-The Task still has its own managed edit checkout and Git operation binding.
+An available managed Task checkout remains the edit and Git operation binding.
+With the release workflow disabled, a Task without a managed checkout uses the
+ordinary project access rules.
 See [ADR-HUB-723](../decisions/ADR-HUB-723-codex-cwd-after-close.md).
 
 Explicit `archive` with `retain_artifacts=true` closes the card in the Task
