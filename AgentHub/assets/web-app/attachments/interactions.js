@@ -22,6 +22,9 @@
   const homeRelativeFolders = new Set([
     "appdata", "desktop", "documents", "downloads", "music", "pictures", "videos",
   ]);
+  const uriSchemes = new Set([
+    "callto", "data", "file", "ftp", "ftps", "javascript", "mailto", "sip", "sips", "sms", "ssh", "tel", "urn", "ws", "wss",
+  ]);
 
   function windowsPathAbsolute(raw) {
     return /^\/?[A-Za-z]:[\\/]/u.test(String(raw ?? "").trim());
@@ -175,8 +178,9 @@
     const markdownPath = markdownTarget && name && !/^[\\/]|[:?#]/u.test(file);
     const recognizableFile = knownFileExtensions.has(extension) || markdownPath;
     const scheme = rejectExternalUris ? value.match(/^([a-z][a-z0-9+.-]*):/iu)?.[1] : null;
-    // A filename with an extension can look like a scheme before its line number.
-    if (scheme && !absolute && (scheme !== file || !extension || !recognizableFile)) return null;
+    // A bare filename with a location can look like a URI, including README:2-3.
+    if (scheme && !absolute
+      && (scheme !== file || !recognizableFile || uriSchemes.has(scheme.toLowerCase()))) return null;
     if (!file || (!absolute && !explicitlyRelative && !positioned && !recognizableFile)) return null;
     const line = Number(positioned?.groups.line ?? 0);
     const column = Number(positioned?.groups.column ?? 0);

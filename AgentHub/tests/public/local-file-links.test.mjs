@@ -207,12 +207,14 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   const script = path.join(workspace, "Исходник #1.js");
   await writeFile(script, source);
   const bsl = 'Процедура Проверка()\n    Сообщить("Привет");\nКонецПроцедуры\n';
-  const readme = "Текст без расширения\n";
+  const readme = "Текст без расширения\nВторая строка\nТретья строка\n";
+  const oneLineBsl = 'Сообщить("Привет");';
+  const windows1251 = Buffer.from("d1eeeee1f9e8f2fc2822cff0e8e2e5f222293b", "hex");
   const unknownText = '<script>window.previewFixtureRan = true</script>\nСтрока для просмотра';
   const binary = Buffer.from([0x49, 0x49, 0x2a, 0, 0x08, 0, 0, 0, 0xff]);
   const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()],
     ["module.mjs", "export const module = 1;\n"], ["Module.bsl", bsl], ["notes.customfixture", unknownText],
-    ["source/README", Buffer.from(`\ufeff${readme}`, "utf16le")]];
+    ["source/README", Buffer.from(`\ufeff${readme}`, "utf16le")], ["README", readme], ["OneLine.bsl", windows1251]];
   await mkdir(path.join(workspace, "source"));
   await Promise.all(documents.map(([name, body]) => writeFile(path.join(workspace, name), body)));
   const docxId = createAttachmentStorageName("report.docx", "document-preview-fixture");
@@ -237,6 +239,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         "[ordinary-tiff-file](photo.TIFF)",
         ...documents.map(([name]) => `[${name}](${name})`),
         "[bsl-range](Module.bsl:2-3)",
+        "[readme-range](README:2-3)",
         `[single-source](vscode://file/${encodeURI(script.replaceAll("\\", "/")).replaceAll("#", "%23")}:5975)`,
         "[range-source](<Исходник #1.js:5975-5980>)",
         "[column-source](<Исходник #1.js:5975:10>)",
@@ -347,7 +350,9 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       await viewer.locator("[data-attachment-viewer-close]").click();
       await viewer.waitFor({ state: "hidden" });
     };
-    for (const [label, expected] of [["Module.bsl", bsl], ["source/README", readme], ["notes.customfixture", unknownText]]) {
+    for (const [label, expected] of [
+      ["Module.bsl", bsl], ["source/README", readme], ["notes.customfixture", unknownText], ["OneLine.bsl", oneLineBsl],
+    ]) {
       await documentLink(label).click();
       assert.equal(await preview.locator("pre").textContent({ timeout: 5000 }), expected);
       assert.equal(await preview.locator("script").count(), 0);
@@ -396,6 +401,8 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     assert.equal(await page.evaluate(() => window.previewFixtureRan), undefined);
     await closeDocument();
     await openSource("bsl-range", bsl.split("\n").slice(1, 3).join("\n"));
+    await closeDocument();
+    await openSource("readme-range", readme.split("\n").slice(1, 3).join("\n"));
     await closeDocument();
     await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
     const rangeDownload = page.waitForEvent("download");

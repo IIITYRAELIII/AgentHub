@@ -16,6 +16,6 @@ unsupported attachment falls back to its original open or download action.
 
 The plain-text path is bounded by the existing 2 MiB text viewer budget. The
 decoder accepts valid UTF-8, BOM-marked UTF-16 and Windows-1251 with Cyrillic
-and text-like whitespace. It rejects non-text control characters. New plain
-text previews render literal source in the existing viewer, including line
-and range highlighting. The formatted viewers and download bytes are unchanged.
+and text-like whitespace or punctuation. It rejects non-text control characters.
+New plain text previews render literal source in the existing viewer, including
+line and range highlighting. The formatted viewers and download bytes are unchanged.

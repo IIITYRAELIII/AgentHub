@@ -283,7 +283,7 @@ test("Inter-Stream local file links work in compact and expanded cards", { timeo
   const doubleTickCode = "``" + codeSpan + "``";
   const clipped = "``" + codeSpan + " " + "x".repeat(1650) + "``";
   const fileUri = "[File URI](file://" + file + ")";
-  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7"];
+  const positionedFiles = ["README.md:42", "app.js:42:7", "src/app.js:42:7", "README:2-3", "build:9:4"];
   const messages = [["report", fileLink + "\n\nFull report"], ["literals", literals],
     ["double-tick", doubleTickCode], ["clipped-code", clipped], ["file-uri", fileUri],
     ...positionedFiles.map((target, index) => ["positioned-" + index, "[Source](" + target + ")"])];
