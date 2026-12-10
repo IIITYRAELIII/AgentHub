@@ -270,6 +270,7 @@ function execCallsImageGeneration(source) {
   try {
     syntax = parseJavaScript(source, {
       ecmaVersion: "latest",
+      sourceType: "module",
       allowAwaitOutsideFunction: true,
       allowReturnOutsideFunction: true,
     });

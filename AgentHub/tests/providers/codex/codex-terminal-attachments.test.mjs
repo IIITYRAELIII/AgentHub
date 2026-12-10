@@ -573,14 +573,18 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   try {
     for (let mib = 1; mib <= 246; mib++) await file.write("\n", mib * 1024 * 1024 - 1);
   } finally { await file.close(); }
-  await appendFile(rolloutPath, "\n"
-    + textTurn
-    + event("task_started", "image-turn")
+  const imageTurn = event("task_started", "image-turn")
     + entry("response_item", { type: "custom_tool_call", name: "exec", call_id: "original-image", turn_id: "image-turn",
-      input: 'const result = await tools.image_gen__imagegen({ prompt: "diagram" }); generatedImage(result);',
+      input: 'void import.meta; const result = await tools.image_gen__imagegen({ prompt: "diagram" }); generatedImage(result);',
     })
     + imageOutput
-    + done("image-turn")
+    + done("image-turn");
+  const expectedSources = [{ type: "generated-path", value: imagePath }];
+  assert.deepEqual(codexTerminalAttachmentSources(parseCodexRolloutActivity(imageTurn), "image-turn"), expectedSources);
+  assert.deepEqual(codexTurnUsageFromJsonl(imageTurn, "image-turn").generatedImageSources, expectedSources);
+  await appendFile(rolloutPath, "\n"
+    + textTurn
+    + imageTurn
     + event("task_started", "pending-turn")
     + entry("response_item", { type: "custom_tool_call", name: "imagegen", call_id: "pending", turn_id: "pending-turn" })
     + done("pending-turn")
