@@ -661,6 +661,7 @@ export class MiniAppServer {
   #heartbeatTimer = null;
   #host;
   #health;
+  #localEntryInstance = randomUUID();
   #fileTransferRoutes;
   #handlerCloseTimeoutMs;
   #journalCache = null;
@@ -2012,12 +2013,22 @@ export class MiniAppServer {
       return;
     }
     if (url.pathname === "/health") {
+      const challenge = request.headers["x-agent-hub-entry-challenge"];
+      if (method === "HEAD" && challenge && !this.#requireTelegramAuth && loopbackRequest(request)) {
+        const ready = this.#health.entryReady?.() ?? this.#health.snapshot().ready;
+        const proof = ready ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
+        response.writeHead(200, {
+          "Cache-Control": "no-store",
+          ...(proof ? { "X-Agent-Hub-Entry-Proof": proof, "X-Agent-Hub-Entry-Instance": this.#localEntryInstance } : {}),
+        });
+        response.end();
+        return;
+      }
       // The probe stays unauthenticated, so it reports liveness and state without
       // the startup error text, which carries local paths and provider messages.
       const timing = readTiming("health");
       const read = () => this.#health.snapshot();
       const { capabilities, startup, ...summary } = timing ? timing.sync("http-health-read", read) : read();
-      const challenge = request.headers["x-agent-hub-entry-challenge"];
       const entryProof = challenge && summary.ready && !this.#requireTelegramAuth && loopbackRequest(request)
         ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
       json(response, 200, {

@@ -1,12 +1,31 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstat, readdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { runtimeLayout, runtimeReleaseDirectory } from "./runtime-layout.mjs";
 import { captureRuntimeReleaseBinding, readRuntimeManifest, readRuntimePointer, sameRuntimeBinding,
   withRuntimeInstallationLease, writeRuntimePointer } from "./runtime-installation-custody.mjs";
 import { MAX_RETIRED_RUNTIMES, runtimePreviousRelease, runtimeRetirementCandidates } from "./runtime-release-retention-policy.mjs";
 import { retireSealedRuntimeRelease } from "./sealed-runtime-release.mjs";
 import { verifyRuntimeGeneratedCache } from "./runtime-generated-cache.mjs";
+
+const execute = promisify(execFile);
+
+async function chromiumReleasePin(runtimeRoot, releaseId) {
+  try {
+    await lstat(path.join(runtimeRoot, "chromium-window"));
+  } catch (error) {
+    return error.code === "ENOENT" ? null : "runtime-chromium-window-pin-unavailable";
+  }
+  try {
+    await execute(runtimeLayout(runtimeRoot).launcherFile, ["--chromium-window-release-status", releaseId],
+      { windowsHide: true, timeout: 5000 });
+    return "runtime-chromium-window-pinned";
+  } catch (error) {
+    return error.code === 3 ? null : "runtime-chromium-window-pin-unavailable";
+  }
+}
 
 const key = binding => createHash("sha256").update(JSON.stringify({ releaseId: binding.releaseId,
   manifestSha256: binding.manifestSha256, root: binding.root })).digest("hex");
@@ -98,7 +117,8 @@ export class RuntimeReleaseRetention {
     // A release leaf cannot itself become a junction even if its final target
     // happens to carry the expected object. The native owner checks ancestors.
     if ((await lstat(runtimeReleaseDirectory(this.runtimeRoot, record.releaseId))).isSymbolicLink()) return { reason: "runtime-release-root-refused" };
-    const pinned = await this.#pins(root, pointer, context.releaseId);
+    const pinned = await this.#pins(root, pointer, context.releaseId)
+      ?? await chromiumReleasePin(this.runtimeRoot, record.releaseId);
     if (pinned) return { reason: pinned };
     if (!record.operationId) {
       const current = await captureRuntimeReleaseBinding(root, record.releaseId);
