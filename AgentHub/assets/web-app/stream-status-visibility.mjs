@@ -54,20 +54,6 @@ function paintedTileFrame(card, layer, owner) {
   };
 }
 
-function leadingDividerCenter(card) {
-  if (card.hasAttribute("data-current")) return null;
-  const group = card.parentElement;
-  if (!group?.matches('.stream-tabs[data-stream-card-gap-mode="on"] .stream-tab-group')) return null;
-  const divider = group.querySelector(":scope > .stream-tab-divider");
-  if (divider) {
-    const box = divider.getBoundingClientRect();
-    return box.left + box.width / 2;
-  }
-  const stroke = getComputedStyle(group, "::before");
-  if (stroke.content === "none" || stroke.visibility !== "visible") return null;
-  return group.getBoundingClientRect().left + parseFloat(stroke.left) + parseFloat(stroke.width) / 2;
-}
-
 function fitContour(card) {
   const layer = card.querySelector(":scope > .stream-effect-layer");
   if (!layer) return;
@@ -93,22 +79,19 @@ function fitContour(card) {
   const fitted = compositor && ["nexus", "nexus-sky"].includes(document.documentElement.dataset.theme)
     && !tileOwner && !cut && frame.width > 2 && frame.height > 2;
   const runInset = Math.max(frame.edge, card.hasAttribute("data-interstream-run") ? 1.75 : 1);
-  const leading = fitted ? leadingDividerCenter(card) : null;
-  const leadingOutset = Number.isFinite(leading)
-    ? Math.max(0, layer.getBoundingClientRect().left + frame.x + runInset - leading)
-    : 0;
-  for (const [path, inset, outset] of [[outline, runInset, leadingOutset], [layer.querySelector(".stream-frame-inner"), 4.5, 0]]) {
-    const transform = `translate(${frame.x - outset} ${frame.y})`;
-    const d = contourPath(frame.width + outset, frame.height, corners, frame.cut, inset);
+  const innerInset = fitted && card.matches(".stream-tabs-track .stream-tab") ? 1 : 4.5;
+  for (const [path, inset] of [[outline, runInset], [layer.querySelector(".stream-frame-inner"), innerInset]]) {
+    const transform = `translate(${frame.x} ${frame.y})`;
+    const d = contourPath(frame.width, frame.height, corners, frame.cut, inset);
     if (path.getAttribute("transform") !== transform) path.setAttribute("transform", transform);
     if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   }
 
   if (!compositor) return;
   if (fitted) {
-    const width = frame.width + leadingOutset;
+    const { width } = frame;
     const side = Math.max(width, frame.height);
-    compositor.style.setProperty("--stream-run-left", `${frame.x - leadingOutset}px`);
+    compositor.style.setProperty("--stream-run-left", `${frame.x}px`);
     compositor.style.setProperty("--stream-run-top", `${frame.y}px`);
     compositor.style.setProperty("--stream-run-width", `${width}px`);
     compositor.style.setProperty("--stream-run-height", `${frame.height}px`);

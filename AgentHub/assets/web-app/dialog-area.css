@@ -193,13 +193,6 @@ html[data-view="chat"][data-surface][data-theme] {
   overflow: hidden;
 }
 
-&:is([data-theme="nexus"], [data-theme="nexus-sky"])
-  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track {
-  /* The first divider is centered half a pixel inside the track. */
-  overflow: clip;
-  overflow-clip-margin: 1px;
-}
-
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tabs-track:has(> [data-stream-drop-marker="between"]) {
   clip-path: inset(-6px 0);
@@ -254,12 +247,6 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .stream-tabs[data-stream-card-width-mode="fixed"] .stream-tabs-track .stream-tab {
   --stream-tab-inline-padding: 0.5rem;
-}
-
-&:is([data-theme="nexus"], [data-theme="nexus-sky"])
-  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running]:not([data-current]) {
-  /* The unselected highlight extends to the divider. The track clips the strip. */
-  overflow: visible;
 }
 
 .stream-tabs-track .stream-tab:hover,
@@ -341,10 +328,33 @@ html[data-view="chat"][data-surface][data-theme] {
 
 /* Keep the following group's leading stroke (or the track's final stroke)
    fixed. Only the extra stroke disappears when the boundary touches selection. */
-.stream-tabs[data-stream-card-gap-mode="on"]
+&:not(:is([data-theme="nexus"], [data-theme="nexus-sky"]))
+  .stream-tabs[data-stream-card-gap-mode="on"]
   :is(.stream-tabs-controls:has(+ .stream-tabs-track > .stream-tab-group:first-child > .stream-tab[data-current]),
       .stream-tab-group:has(> .stream-tab[data-current], + .stream-tab-group:not([hidden]) > .stream-tab[data-current]))::after {
   visibility: hidden;
+}
+
+&:is([data-theme="nexus"], [data-theme="nexus-sky"])
+  .stream-tabs[data-stream-card-gap-mode="on"] {
+  .stream-tab-group:first-child {
+    padding-inline-start: 0;
+  }
+
+  .stream-tab-group::before,
+  .stream-tab-group::after,
+  .stream-tab-divider {
+    display: none;
+  }
+
+  /* The active frame paints the same two edges as the resting side strokes. */
+  .stream-tabs-track .stream-tab:not([data-current])::before {
+    border-inline: 1px solid var(--dialog-hairline);
+    content: "";
+    inset: var(--stream-tab-divider-inset) 0;
+    pointer-events: none;
+    position: absolute;
+  }
 }
 
 .stream-tabs-track .stream-tab-card {
