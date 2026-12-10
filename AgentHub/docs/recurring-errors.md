@@ -413,8 +413,10 @@ reproject an unchanged attachment or settle it from a scan with no file.
 If a command prints a test fixture containing an image-tool result, match
 the output to its command call ID before treating the quoted path as an image.
 Exercise an exact text turn with a quoted path and a genuine ImageGen call
-through the same exec tool. Confirm attachment recovery closes the text turn
-and still imports the genuine output.
+through the same exec tool. Repeat with the invocation printed as text or in a
+comment, and append the command's result after more than 128 other calls.
+Confirm attachment recovery closes the text turn and still imports the genuine
+output. Keep legacy results available when the source contains no call record.
 On a large Codex rollout, the bounded tail may omit the exact terminal even
 when the journal is present. Exercise the background queue with older turns
 before that tail. Verify an exact no-image final settles, an image still

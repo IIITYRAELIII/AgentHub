@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { setImmediate } from "node:timers/promises";
+import { parse as parseJavaScript } from "acorn";
 
 import { uuidV7TimestampMs } from "./codex-subagent-accounting.mjs";
 import { IMAGE_GENERATION_ESTIMATE_CREDITS } from "../../domain/codex-usage-estimate.mjs";
@@ -261,6 +262,38 @@ function entryTurnId(entry) {
   ).trim();
 }
 
+const EXEC_IMAGE_GENERATION_TOOL = "image_gen__imagegen";
+
+function execCallsImageGeneration(source) {
+  if (!source.includes(EXEC_IMAGE_GENERATION_TOOL)) return false;
+  let syntax;
+  try {
+    syntax = parseJavaScript(source, {
+      ecmaVersion: "latest",
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return false;
+  }
+  const pending = [syntax];
+  while (pending.length) {
+    const node = pending.pop();
+    const target = node.type === "CallExpression" ? node.callee : null;
+    if (target?.type === "MemberExpression" && target.object.type === "Identifier"
+      && target.object.name === "tools"
+      && (target.computed
+        ? target.property.type === "Literal" && target.property.value === EXEC_IMAGE_GENERATION_TOOL
+        : target.property.name === EXEC_IMAGE_GENERATION_TOOL)) return true;
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child?.type) pending.push(child);
+      } else if (value?.type) pending.push(value);
+    }
+  }
+  return false;
+}
+
 export function imageGenerationCallId(entry) {
   const payload = entry?.payload ?? {};
   const payloadType = String(payload.type ?? "");
@@ -272,8 +305,8 @@ export function imageGenerationCallId(entry) {
   const input = String(payload.input ?? payload.arguments ?? "");
   return callId && (
     name === "imagegen"
-    || name === "image_gen__imagegen"
-    || /\btools\.image_gen__imagegen\s*\(/u.test(input)
+    || name === EXEC_IMAGE_GENERATION_TOOL
+    || (name === "exec" && execCallsImageGeneration(input))
   ) ? callId : "";
 }
 
@@ -298,9 +331,9 @@ export function rememberCodexCommandOnlyCall(calls, entry, imageCallId) {
   }
   const name = String(payload.name ?? "").trim().toLowerCase();
   if (!["exec", "exec_command", "write_stdin"].includes(name)) return;
-  calls.delete(callId);
+  // The result can arrive after later calls or in a later scan of this file.
+  // Preserve the known origin so replay cannot look like a legacy result.
   calls.add(callId);
-  if (calls.size > IMAGE_GENERATION_CALL_OWNER_LIMIT) calls.delete(calls.values().next().value);
 }
 
 export function generatedImageOutputPaths(entry, commandOnlyCalls) {
@@ -1351,7 +1384,7 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
   const imageGenerationCalls = restoredImageGenerationCallOwners(
     resumeState?.imageGenerationCalls,
   );
-  const commandOnlyCalls = new Set((resumeState?.commandOnlyCalls ?? []).slice(-IMAGE_GENERATION_CALL_OWNER_LIMIT));
+  const commandOnlyCalls = new Set(resumeState?.commandOnlyCalls ?? []);
   const observedGeneratedImages = new Map();
   const knownSkills = new Set(resumeState?.knownSkills ?? []);
   let latestResponseTurnId = String(resumeState?.latestResponseTurnId ?? "").trim();

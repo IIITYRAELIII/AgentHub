@@ -550,7 +550,8 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   });
   const textStart = event("task_started", "text-turn");
   const commandCall = entry("response_item", { type: "custom_tool_call", name: "exec", call_id: "print-fixture",
-    turn_id: "text-turn", input: 'text(await tools.exec_command({ cmd: "Get-Content fixture.mjs" }))',
+    turn_id: "text-turn",
+    input: 'text("tools.image_gen__imagegen({ prompt: ... })"); /* tools.image_gen__imagegen({}) */',
   });
   const quotedImage = entry("response_item", { type: "custom_tool_call_output", call_id: "print-fixture",
     turn_id: "text-turn",
@@ -649,7 +650,11 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   assert.deepEqual(await resolve("image-turn", "different-thread"), { settled: false, items: [] });
   assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
   assert.deepEqual(imported, [{ type: "generated-path", value: imagePath }]);
-  const repeatedOutputs = imageOutput + quotedImage;
+  const laterCalls = Array.from({ length: 130 }, (_, index) =>
+    entry("response_item", { type: "custom_tool_call", name: "exec", call_id: `later-${index}`,
+      turn_id: "newer-turn", input: 'text("log")',
+    })).join("");
+  const repeatedOutputs = laterCalls + imageOutput + quotedImage;
   await appendFile(rolloutPath, repeatedOutputs);
   assert.deepEqual(await resolve("text-turn"), { settled: true, items: [] });
   assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
