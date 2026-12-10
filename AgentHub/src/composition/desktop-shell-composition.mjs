@@ -221,7 +221,7 @@ export function createDesktopShellComposition({
       },
       backgroundVisibility: () => workspaceCatalogStore.backgroundVisibility?.(),
       backgroundJobCount: () => backgroundJobs.size,
-      readRateLimitHistory: (params) => rateLimitTelemetry.history(params),
+      readRateLimitHistory: (params, onTiming) => rateLimitTelemetry.history(params, onTiming),
       readProviderTurnTelemetry: (params) => providerTurnTelemetryStore?.recent?.(params) ?? [],
       readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
       refreshCatalog: refreshTaskCatalog,
@@ -808,13 +808,33 @@ export function createDesktopShellComposition({
       },
       retryStartup: retryAgentHubStartup,
       taskHistory: desktopReadSystem.desktopTaskHistory,
-      rateLimitHistory: async (params) => {
-        const history = desktopReadSystem.desktopRateLimitHistory(params);
+      rateLimitHistory: async (params, _context, trace) => {
+        const { commandId, transport } = trace ?? {};
+        const historySpan = commandId ? commandTraceService?.startBestEffortSpan?.({
+          commandId, transport, stage: "rate-limit-history-store",
+        }) : null;
+        let storeTiming;
+        const history = (async () => {
+          let outcome = "failed";
+          try {
+            const result = await desktopReadSystem.desktopRateLimitHistory(
+              params, historySpan ? details => { storeTiming = details; } : undefined,
+            );
+            outcome = "succeeded";
+            return result;
+          } finally {
+            historySpan?.finish({
+              outcome, sqliteBusyWaitMs: storeTiming?.sqliteBusyWaitMs, metadata: storeTiming,
+            });
+          }
+        })();
         if (params?.includeOpenCodeLimit !== true || !currentOpenCodeLimit) return history;
-        const [result, openCodeLimit] = await Promise.all([
-          history,
-          currentOpenCodeLimit().catch(() => null),
-        ]);
+        const openCode = commandId && commandTraceService?.measureBestEffort
+          ? commandTraceService.measureBestEffort({
+            commandId, transport, stage: "rate-limit-opencode",
+          }, currentOpenCodeLimit)
+          : currentOpenCodeLimit();
+        const [result, openCodeLimit] = await Promise.all([history, openCode.catch(() => null)]);
         return { ...result, openCodeLimit };
       },
       usageHistory: desktopReadSystem.desktopUsageHistory,

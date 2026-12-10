@@ -510,7 +510,10 @@ export class RuntimeStateStore {
           timing.writerAdmissionDepth = queueDepth;
         }),
       });
-    }, { timeoutMs: 5_000 });
+    }, {
+      timeoutMs: 5_000,
+      onTiming: timing && (({ queueWaitMs }) => { timing.snapshotQueueWaitMs = queueWaitMs; }),
+    });
   }
 
   async saveTaskSelection(value, { commandId } = {}) {

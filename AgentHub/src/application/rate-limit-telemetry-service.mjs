@@ -72,9 +72,9 @@ export class RateLimitTelemetryService {
     return this.codexRefreshInFlight;
   }
 
-  async history(params = {}) {
+  async history(params = {}, onTiming) {
     if (this.codexRunning()) this.#refreshHistoryInBackground();
-    return this.historyStore.read(params);
+    return this.historyStore.read(params, onTiming);
   }
 
   #refreshHistoryInBackground() {

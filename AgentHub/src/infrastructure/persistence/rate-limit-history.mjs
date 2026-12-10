@@ -752,15 +752,29 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
   };
 }
 
-function readRateLimitHistoryOffThread(databaseFile, options) {
+function readRateLimitHistoryOffThread(databaseFile, options, timing) {
   return new Promise((resolve, reject) => {
+    const dispatchedAt = timing ? performance.now() : 0;
     const worker = new Worker(new URL("./rate-limit-history-reader-worker.mjs", import.meta.url), {
-      workerData: { databaseFile, options },
+      workerData: { databaseFile, options, trace: Boolean(timing) },
     });
     let reply;
-    worker.once("message", (message) => { reply = message; });
+    let messageAt;
+    worker.once("message", (message) => {
+      reply = message;
+      if (!timing || !message.timing) return;
+      messageAt = performance.now();
+      const { startedAt, replyAt } = message.timing;
+      // Sum attempts; the outer queue supplies retry time separately.
+      timing.workerStartMs = (timing.workerStartMs ?? 0) + Math.max(0, startedAt - dispatchedAt);
+      timing.workerReadMs = (timing.workerReadMs ?? 0) + Math.max(0, replyAt - startedAt);
+      timing.workerReplyTransitMs = (timing.workerReplyTransitMs ?? 0) + Math.max(0, messageAt - replyAt);
+    });
     worker.once("error", reject);
     worker.once("exit", (code) => {
+      if (messageAt !== undefined) {
+        timing.workerExitAfterMessageMs = (timing.workerExitAfterMessageMs ?? 0) + performance.now() - messageAt;
+      }
       if (code !== 0 || !reply) {
         reject(new Error(`Rate-limit history worker exited without a result (code ${code})`));
       } else if (reply.error) {
@@ -811,8 +825,8 @@ export class RateLimitHistoryStore {
     }
   }
 
-  #retryBusy(operation) {
-    return this.#mutations.run(operation, { timeoutMs: SQLITE_BUSY_TIMEOUT_MS });
+  #retryBusy(operation, onTiming) {
+    return this.#mutations.run(operation, { timeoutMs: SQLITE_BUSY_TIMEOUT_MS, onTiming });
   }
 
   async #importLegacy() {
@@ -1036,9 +1050,17 @@ export class RateLimitHistoryStore {
     });
   }
 
-  read(options = {}) {
-    return this.#enqueue(async () => {
-      await this.#open();
+  read(options = {}, onTiming) {
+    const timing = onTiming ? {} : null;
+    const enqueuedAt = timing ? performance.now() : 0;
+    const result = this.#enqueue(async () => {
+      const admittedAt = timing ? performance.now() : 0;
+      if (timing) timing.storeQueueWaitMs = admittedAt - enqueuedAt;
+      try {
+        await this.#open();
+      } finally {
+        if (timing) timing.storeOpenMs = performance.now() - admittedAt;
+      }
       const nowMs = Number(options.nowMs);
       const request = {
         range: normalizeRateLimitRange(options.range),
@@ -1046,7 +1068,20 @@ export class RateLimitHistoryStore {
         maxPointsPerSeries: Number(options.maxPointsPerSeries) || 600,
       };
       // Keep the existing store ordering while the read runs off the Hub event loop.
-      return this.#retryBusy(() => readRateLimitHistoryOffThread(this.#databaseFile, request));
+      return this.#retryBusy(
+        () => readRateLimitHistoryOffThread(this.#databaseFile, request, timing),
+        timing && (({ queueWaitMs, persistenceMs, contentionWaitMs, attempts }) => {
+          timing.sqliteQueueWaitMs = queueWaitMs;
+          timing.workerRoundTripMs = persistenceMs;
+          timing.sqliteBusyWaitMs = contentionWaitMs;
+          timing.attempts = attempts;
+        }),
+      );
+    });
+    if (!timing) return result;
+    return result.finally(() => {
+      try { onTiming(timing)?.catch?.(() => {}); }
+      catch { /* Diagnostics cannot change the read result. */ }
     });
   }
 

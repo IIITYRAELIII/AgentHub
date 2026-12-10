@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
+import { RateLimitTelemetryService } from "../../src/application/rate-limit-telemetry-service.mjs";
+import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
+import { RateLimitHistoryStore } from "../../src/infrastructure/persistence/rate-limit-history.mjs";
+import { createDesktopControlRouter } from "../../src/interfaces/desktop/desktop-control-router.mjs";
 import vm from "node:vm";
 import { WorkspaceCatalogService } from "../../src/application/workspace-catalog-service.mjs";
 import { createWorkspaceActions } from "../../src/composition/desktop-command-wiring-composition.mjs";
@@ -90,7 +97,7 @@ async function fixture(taskLifecycle, releaseServices = {}) {
   return { composition, boundCommands, snapshot };
 }
 
-async function composedBoardFixture(t) {
+async function composedBoardFixture(t, runtimeOverrides = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-board-wiring-"));
   const databaseFile = path.join(root, "journal.sqlite");
   const catalog = new WorkspaceCatalogStore({ databaseFile });
@@ -119,7 +126,10 @@ async function composedBoardFixture(t) {
   // owners. Only unrelated command, launch and selection services are replaced.
   const desktop = await loadComposition("desktop-shell-composition.mjs", {
     createDesktopCommandWiring: () => ({ desktopSnapshotActions: {} }),
-    createDesktopRunRouterWiring: () => ({}),
+    createDesktopRunRouterWiring: ({ desktop, services }) => createDesktopControlRouter({
+      handlers: { "rate-limit-history": desktop.rateLimitHistory },
+      commandTrace: services.commandTrace,
+    }),
     createDesktopTaskCreationPreparation: () => () => {},
     WorkspaceCatalogService: class {}, ClientTaskSelectionService: class {},
     StreamMessagePinService: class { snapshot() { return []; } },
@@ -147,17 +157,102 @@ async function composedBoardFixture(t) {
       contextCompactions: { runningCount: () => 0 }, streamMaintenance: { entry: () => null },
       taskReadStateStore: { revision: 0, get: () => null, markRead() {} }, usdRubRateStore: { snapshot: () => ({}) },
       lastTaskMessageRevision: () => 0, savedLastTaskMessageRecord: () => null, restartBlockingRuns: () => [],
-      backgroundJobs: { size: 0, mediaSize: 0, speechSize: 0 } },
+      backgroundJobs: { size: 0, mediaSize: 0, speechSize: 0 }, ...runtimeOverrides },
     provider: {}, clients: { desktopMessageReceipts: receipts },
     presentation: { samePath: (a, b) => a === b }, repositories: {},
     serverControlController: { projectSnapshot: () => ({}), refreshSnapshotSettings: () => {} },
     desktopCommandsPort: { api: {}, bind(value) { bound = value; } },
   });
-  return { snapshot: (options) => bound.snapshot(options), boardReads: () => boardReads,
+  return { snapshot: (options) => bound.snapshot(options), handleDesktopControl: bound.handleDesktopControl, boardReads: () => boardReads,
     onBoardRead: (callback) => { afterBoardRead = callback; }, taskRuns, board, store, externalStore,
     journal, workspace, root, receipts, runtimeStateStore };
 }
 
+
+test("rate limit handler traces the real queued worker and the parallel OpenCode branch under the client ID", async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-rate-limit-trace-"));
+  const exportEntered = Promise.withResolvers();
+  const releaseExport = Promise.withResolvers();
+  const providerEntered = Promise.withResolvers();
+  const historyStore = new RateLimitHistoryStore({
+    databaseFile: path.join(directory, "journal.sqlite"),
+    rawFile: path.join(directory, "limits.jsonl"),
+    csvFile: path.join(directory, "limits.csv"),
+    async afterRawExport() {
+      exportEntered.resolve();
+      await releaseExport.promise;
+    },
+  });
+  const traceFile = path.join(directory, "trace.sqlite");
+  let traceStore = new CommandTraceWorkerStore({ databaseFile: traceFile });
+  t.after(async () => {
+    releaseExport.resolve();
+    await historyStore.close();
+    await traceStore.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await traceStore.initialize();
+  const trace = new CommandTraceService({ store: traceStore, metadata: { releaseId: "limits-fixture" } });
+  const f = await composedBoardFixture(t, {
+    commandTraceService: trace,
+    rateLimitTelemetry: new RateLimitTelemetryService({ historyStore, codexRunning: () => false }),
+    currentOpenCodeLimit: async () => {
+      providerEntered.resolve();
+      throw new Error("private provider failure");
+    },
+  });
+  await historyStore.record({ rateLimits: { limitId: "codex", primary: { usedPercent: 25 } } });
+  const exportResult = historyStore.rebuildCompatibilityExports();
+  await exportEntered.promise;
+  const response = f.handleDesktopControl({
+    action: "rate-limit-history",
+    params: { clientTraceId: "limits-click", includeOpenCodeLimit: true },
+    context: { commandId: "transport-id", source: "local-mini-app" },
+  });
+  await providerEntered.promise;
+  await delay(50);
+  releaseExport.resolve();
+  await exportResult;
+  const result = await response;
+  assert.equal(result.series[0].points[0].usedPercent, 25);
+  assert.equal(result.openCodeLimit, null);
+  const traces = await trace.readCommandTimeline("limits-click");
+  const history = traces.find(event => event.stage === "rate-limit-history-store");
+  assert.equal(history.outcome, "succeeded");
+  assert.equal(history.metadata.releaseId, "limits-fixture");
+  assert.ok(history.metadata.storeQueueWaitMs >= 40);
+  assert.equal(history.metadata.attempts, 1);
+  for (const phase of [
+    "storeOpenMs", "sqliteQueueWaitMs", "workerRoundTripMs", "workerStartMs",
+    "workerReadMs", "workerReplyTransitMs", "workerExitAfterMessageMs",
+  ]) assert.ok(Number.isFinite(history.metadata[phase]) && history.metadata[phase] >= 0, phase);
+  assert.equal(traces.find(event => event.stage === "rate-limit-opencode" && event.outcome !== "started").outcome, "failed");
+  assert.doesNotMatch(JSON.stringify(traces), /private provider failure/u);
+
+  const fixtureWriter = new DatabaseSync(path.join(directory, "journal.sqlite"));
+  try {
+    fixtureWriter.exec("DROP INDEX rate_limit_snapshots_observed_idx");
+  } finally {
+    fixtureWriter.close();
+  }
+  await assert.rejects(f.handleDesktopControl({
+    action: "rate-limit-history", params: { clientTraceId: "limits-worker-failure" },
+    context: { source: "local-mini-app" },
+  }), /no such index/u);
+  const workerFailure = (await trace.readCommandTimeline("limits-worker-failure"))
+    .find(event => event.stage === "rate-limit-history-store");
+  assert.equal(workerFailure.outcome, "failed");
+  assert.equal(workerFailure.metadata.attempts, 1);
+  assert.ok(workerFailure.metadata.workerReadMs >= 0);
+  assert.doesNotMatch(JSON.stringify(workerFailure), /no such index|rate_limit_snapshots_observed_idx/u);
+
+  await traceStore.close();
+  traceStore = new CommandTraceWorkerStore({ databaseFile: traceFile });
+  await traceStore.initialize();
+  const reopened = new CommandTraceService({ store: traceStore });
+  assert.equal((await reopened.readCommandTimeline("limits-click"))
+    .find(event => event.stage === "rate-limit-history-store").metadata.attempts, 1);
+});
 
 test("addressed snapshot retains an accepted steer from runtime receipts during and beyond the recent window", async t => {
   const f = await composedBoardFixture(t);
