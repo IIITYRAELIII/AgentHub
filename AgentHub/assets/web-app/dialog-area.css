@@ -192,6 +192,13 @@ html[data-view="chat"][data-surface][data-theme] {
   overflow: hidden;
 }
 
+&:is([data-theme="nexus"], [data-theme="nexus-sky"])
+  .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track {
+  /* The first divider is centered half a pixel inside the track. */
+  overflow: clip;
+  overflow-clip-margin: 1px;
+}
+
 .stream-tabs[data-stream-card-gap-mode="on"]
   .stream-tabs-track:has(> [data-stream-drop-marker="between"]) {
   clip-path: inset(-6px 0);
@@ -251,7 +258,7 @@ html[data-view="chat"][data-surface][data-theme] {
 &:is([data-theme="nexus"], [data-theme="nexus-sky"])
   .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running] {
   overflow: clip;
-  overflow-clip-margin: border-box var(--stream-run-leading-outset, 0px);
+  overflow-clip-margin: border-box calc(var(--stream-run-leading-outset, 0px) + 1px);
 }
 
 .stream-tabs-track .stream-tab:hover,

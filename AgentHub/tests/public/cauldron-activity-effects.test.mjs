@@ -478,7 +478,8 @@ test("Running frames follow the saved effect in both system motion modes", async
 test("Nexus: the running highlight meets the leading divider with Stream gaps enabled", async () => {
   const browser = await launch();
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const scale = 4;
+    const page = await browser.newPage({ viewport: { width: 1379, height: 900 }, deviceScaleFactor: scale });
     await open(page);
     await setting(page, "streamStatusEffect", "dynamic");
     await publish(page, { otherRunning: true });
@@ -505,6 +506,22 @@ test("Nexus: the running highlight meets the leading divider with Stream gaps en
       const stroke = getComputedStyle(previous, "::after");
       return previous.getBoundingClientRect().right - parseFloat(stroke.right) - parseFloat(stroke.width) / 2;
     });
+    async function paintedSide(tab, x, time) {
+      const bounds = await tab.boundingBox();
+      const ring = tab.locator(".stream-run-compositor");
+      const clip = { x: Math.floor(x) - 2, y: Math.floor(bounds.y + bounds.height / 2) - 2, width: 5, height: 4 };
+      await ring.evaluate((node, at) => {
+        const [animation] = node.getAnimations({ subtree: true });
+        animation.pause();
+        animation.currentTime = at;
+        node.style.opacity = "0";
+      }, time);
+      const idle = await page.screenshot({ clip });
+      await ring.evaluate(node => { node.style.opacity = ""; });
+      const active = await page.screenshot({ clip });
+      await ring.evaluate(node => node.getAnimations({ subtree: true })[0].play());
+      return await paintChange(page, idle, active, { inset: 0 }) / (clip.height * scale);
+    }
     for (const theme of ["nexus", "nexus-sky"]) {
       await page.locator("[data-theme-select]").selectOption(theme, { force: true });
       await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: true, streamOrderMode: "manual" }));
@@ -517,6 +534,10 @@ test("Nexus: the running highlight meets the leading divider with Stream gaps en
         assert.ok(Math.abs(highlight.x - divider) < .1, `${theme}: leading axis ${highlight.x}, divider ${divider}`);
         const bounds = await tab.boundingBox();
         assert.ok(Math.abs(highlight.right - (bounds.x + bounds.width - 1)) < .1);
+        const leftWidth = await paintedSide(tab, highlight.x, 967);
+        const rightWidth = await paintedSide(tab, highlight.right, 0);
+        assert.ok(leftWidth >= 2 * scale - 1 && Math.abs(leftWidth - rightWidth) <= 1,
+          `${theme}: painted widths left=${leftWidth}, right=${rightWidth}`);
       }
       const svgAxis = await first.locator(".stream-frame-outline").evaluate(path => {
         const length = path.getTotalLength();
