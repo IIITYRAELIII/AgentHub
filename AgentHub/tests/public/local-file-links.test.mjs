@@ -206,10 +206,24 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   const source = sourceLines.join("\r\n");
   const script = path.join(workspace, "Исходник #1.js");
   await writeFile(script, source);
-  const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()], ["module.mjs", "export const module = 1;\n"]];
+  const bsl = 'Процедура Проверка()\n    Сообщить("Привет");\nКонецПроцедуры\n';
+  const readme = "Текст без расширения\n";
+  const unknownText = '<script>window.previewFixtureRan = true</script>\nСтрока для просмотра';
+  const binary = Buffer.from([0x49, 0x49, 0x2a, 0, 0x08, 0, 0, 0, 0xff]);
+  const documents = [["markup.md", markdown], ["page.html", html], ["paper.pdf", pdfFixture()],
+    ["module.mjs", "export const module = 1;\n"], ["Module.bsl", bsl], ["notes.customfixture", unknownText],
+    ["source/README", Buffer.from(`\ufeff${readme}`, "utf16le")]];
+  await mkdir(path.join(workspace, "source"));
   await Promise.all(documents.map(([name, body]) => writeFile(path.join(workspace, name), body)));
   const docxId = createAttachmentStorageName("report.docx", "document-preview-fixture");
-  await writeFile(path.join(root, docxId), docxFixture());
+  const textId = createAttachmentStorageName("Attachment.bsl", "text-attachment-fixture");
+  const binaryId = createAttachmentStorageName("photo.TIFF", "binary-attachment-fixture");
+  await Promise.all([
+    writeFile(path.join(root, docxId), docxFixture()),
+    writeFile(path.join(root, textId), bsl),
+    writeFile(path.join(root, binaryId), binary),
+    writeFile(path.join(workspace, "photo.TIFF"), binary),
+  ]);
   const revealed = [], copied = [], calls = [], errors = [];
   const initial = snapshot();
   initial.tasks[0].projectRoot = workspace;
@@ -222,6 +236,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
         "[relative-vector](Vector.SVG)",
         "[ordinary-tiff-file](photo.TIFF)",
         ...documents.map(([name]) => `[${name}](${name})`),
+        "[bsl-range](Module.bsl:2-3)",
         `[single-source](vscode://file/${encodeURI(script.replaceAll("\\", "/")).replaceAll("#", "%23")}:5975)`,
         "[range-source](<Исходник #1.js:5975-5980>)",
         "[column-source](<Исходник #1.js:5975:10>)",
@@ -245,6 +260,8 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       { id: linkedId, name: "linked.gif", url: linkedUrl, type: "image/gif", isImage: true },
       { id: docxId, name: "report.docx",
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+      { id: textId, name: "Attachment.bsl", type: "application/octet-stream" },
+      { id: binaryId, name: "photo.TIFF", type: "application/octet-stream" },
     ],
   }];
   const secret = "b".repeat(43);
@@ -330,6 +347,22 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
       await viewer.locator("[data-attachment-viewer-close]").click();
       await viewer.waitFor({ state: "hidden" });
     };
+    for (const [label, expected] of [["Module.bsl", bsl], ["source/README", readme], ["notes.customfixture", unknownText]]) {
+      await documentLink(label).click();
+      assert.equal(await preview.locator("pre").textContent({ timeout: 5000 }), expected);
+      assert.equal(await preview.locator("script").count(), 0);
+      if (label === "Module.bsl" && process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "Module-bsl.png") });
+      }
+      await closeDocument();
+    }
+    await page.getByRole("button", { name: "Открыть Attachment.bsl" }).click();
+    assert.equal(await preview.locator("pre").textContent({ timeout: 5000 }), bsl);
+    await closeDocument();
+    const binaryDownload = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Открыть photo.TIFF" }).click();
+    assert.deepEqual(await readFile(await (await binaryDownload).path()), binary);
+    assert.equal(await viewer.isVisible(), false);
     await documentLink("markup.md").click();
     await preview.getByRole("heading", { name: "Markdown title" }).waitFor();
     assert.equal(await preview.getByRole("listitem").textContent(), "A list item");
@@ -361,6 +394,8 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
     }
     await openSource("single-source", sourceLines[5974], true);
     assert.equal(await page.evaluate(() => window.previewFixtureRan), undefined);
+    await closeDocument();
+    await openSource("bsl-range", bsl.split("\n").slice(1, 3).join("\n"));
     await closeDocument();
     await openSource("range-source", sourceLines.slice(5974, 5980).join("\n"), true);
     const rangeDownload = page.waitForEvent("download");
@@ -482,7 +517,7 @@ test("real Edge opens chat images and keeps file commands on explicit actions", 
   }
 });
 
-test("real Edge opens linked PNGs in live and retained commentary", { timeout: 30_000 }, async (t) => {
+test("real Edge opens images and documents in live and retained commentary", { timeout: 30_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-commentary-image-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const png = Buffer.from(
@@ -492,9 +527,11 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
   const externalPng = "https://image-review.invalid/remote.png";
   const commentary = (id, label) => ({
     id, phase: "commentary",
-    reasoning: `[${label}](new.png) · [Notes](notes.md) · [External PNG](${externalPng})`,
+    reasoning: `[${label}](new.png) · [Notes](notes.md) · [Source](./Module.bsl) · [External PNG](${externalPng})`,
     activities: [],
   });
+  const source = 'Сообщить("Привет");\n';
+  await writeFile(path.join(root, "Module.bsl"), source);
   const initial = snapshot();
   Object.assign(initial.tasks[0], {
     projectRoot: root, sessionCwd: root, running: true,
@@ -567,10 +604,13 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
       await page.keyboard.press("Escape");
       await menu.waitFor({ state: "hidden" });
       await scope.getByRole("link", { name: "Notes", exact: true }).click();
-      await menu.waitFor();
-      assert.equal(await viewer.isVisible(), false);
+      await viewer.getByRole("heading", { name: "Fixture notes" }).waitFor();
       await page.keyboard.press("Escape");
-      await menu.waitFor({ state: "hidden" });
+      await viewer.waitFor({ state: "hidden" });
+      await scope.getByRole("link", { name: "Source", exact: true }).click();
+      assert.equal(await viewer.locator("pre").textContent(), source);
+      await page.keyboard.press("Escape");
+      await viewer.waitFor({ state: "hidden" });
       const [popup] = await Promise.all([
         page.waitForEvent("popup", { timeout: 3000 }),
         scope.getByRole("link", { name: "External PNG", exact: true }).click(),
@@ -588,9 +628,15 @@ test("real Edge opens linked PNGs in live and retained commentary", { timeout: 3
 
 test("VS Code follows a positioned file link through the authenticated preview route", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-source-"));
-  const file = path.join(root, "agent.mjs");
-  const lines = Array.from({ length: 300 }, (_, index) => `export const value${index + 1} = ${index + 1};`);
-  await writeFile(file, lines.join("\n"));
+  const file = path.join(root, "Module.bsl");
+  const lines = Array.from({ length: 300 }, (_, index) => `Сообщить("Привет ${index + 1}");`);
+  const text = lines.join("\n");
+  const windows1251 = Buffer.from(text, "latin1");
+  for (let offset = 0; offset < text.length; offset += 1) {
+    const code = text.charCodeAt(offset);
+    if (code >= 0x410 && code <= 0x44f) windows1251[offset] = code - 0x350;
+  }
+  await writeFile(file, windows1251);
   const secret = "v".repeat(43);
   const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), localAccessSecret: secret });
   let browser;
@@ -655,7 +701,7 @@ test("VS Code follows a positioned file link through the authenticated preview r
   } finally { await browser?.close(); await server.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("VS Code previews an ID-only DOCX with web components disabled", { timeout: 30_000 }, async () => {
+test("VS Code previews ID-only DOCX and text attachments with web components disabled", { timeout: 30_000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-vscode-preview-"));
   const nativeBridge = new AgentHubBridge({ runtimeRoot: root });
   let browser;
@@ -664,8 +710,14 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     const id = "exact-report.docx";
+    const textId = "exact-source.bsl";
+    const source = 'Сообщить("Привет");\n';
     await mkdir(nativeBridge.attachmentDirectory());
-    await writeFile(path.join(nativeBridge.attachmentDirectory(), id), docxFixture());
+    await Promise.all([
+      writeFile(path.join(nativeBridge.attachmentDirectory(), id), docxFixture()),
+      writeFile(path.join(nativeBridge.attachmentDirectory(), textId),
+        Buffer.from("d1eeeee1f9e8f2fc2822cff0e8e2e5f222293b0a", "hex")),
+    ]);
     const reads = [];
     await page.exposeFunction("__readVscodePreview", async (message) => {
       reads.push(new URL(message.path, "https://fixture.test").searchParams.get("id"));
@@ -676,7 +728,8 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
         provider: "codex", threadId: "thread-a", streamId: "stream-a",
         items: [{ id: "document-turn", completed: true, status: "completed", terminalRevision: 1,
           messages: [{ role: "agent", phase: "final_answer", itemId: "document-answer", text: "Report",
-            attachments: [{ id, name: "report.docx" }] }] }],
+            attachments: [{ id, name: "report.docx" },
+              { id: textId, name: "source.bsl", type: "text/plain" }] }] }],
         start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "document",
       },
     });
@@ -721,6 +774,10 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
     await viewer.getByRole("button", { name: "Открыть файл", exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
     await viewer.locator("[data-attachment-viewer-close]").click();
+    await page.getByRole("button", { name: "Открыть source.bsl" }).click();
+    assert.equal(await viewer.locator("pre").textContent(), source);
+    assert.deepEqual(reads, [id, textId]);
+    await viewer.locator("[data-attachment-viewer-close]").click();
     assert.equal(await page.evaluate(() => {
       window.documentDirectSession = {
         baseUrl: "http://127.0.0.1:8787", token: "fixture", expiresAt: Date.now() + 60_000,
@@ -729,7 +786,7 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
     }), true);
     await attachment.click();
     await viewer.getByRole("heading", { name: "Документ Word" }).waitFor();
-    assert.deepEqual(reads, [id, id]);
+    assert.deepEqual(reads, [id, textId, id]);
     assert.deepEqual(await page.evaluate(() => window.documentBridgeCalls), [["open-attachment", id]]);
     assert.deepEqual(diagnostics, []);
   } finally {
@@ -739,18 +796,20 @@ test("VS Code previews an ID-only DOCX with web components disabled", { timeout:
   }
 });
 
-test("a trusted browser opens historical workspace images from the Hub domain with its HttpOnly cookie", { timeout: 45_000 }, async (t) => {
+test("a trusted browser previews historical workspace files from the Hub domain with its HttpOnly cookie", { timeout: 45_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-domain-image-ui-"));
   const host = "hub-preview.test";
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII=", "base64");
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="6"><rect width="8" height="6" fill="red"/><script>document.documentElement.dataset.executed = "true"</script></svg>';
   const imagePath = path.join(root, "phased-output-live.png");
   const vectorPath = path.join(root, "Vector.SVG");
+  const textPath = path.join(root, "Module.bsl");
+  const source = 'Сообщить("Привет с сервера");\n';
   const deviceStore = new TrustedDeviceStore({ filePath: path.join(root, "devices.json") });
   const initial = snapshot();
   const history = { provider: "codex", threadId: "thread-a", streamId: "stream-a",
     items: [{ id: "image-link-turn", completed: true, status: "completed", terminalRevision: 1,
-      answer: `[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)` }],
+      answer: `[Past PNG](<${imagePath.replaceAll("\\", "/")}>)\n\n[Past SVG](<${vectorPath.replaceAll("\\", "/")}>)\n\n[Past BSL](<${textPath.replaceAll("\\", "/")}>)` }],
     start: 0, end: 1, total: 1, messageTotal: 1, nextBefore: null, version: "domain-image-link" };
   const server = new MiniAppServer({ port: 0, journalDatabase: journal(), health: readyHealth(), deviceStore, localAccessSecret: "m".repeat(43),
     controlHandler: async ({ action }) => {
@@ -764,7 +823,7 @@ test("a trusted browser opens historical workspace images from the Hub domain wi
   try {
     const config = path.join(root, "openssl.cnf");
     const key = path.join(root, "key.pem"), cert = path.join(root, "cert.pem");
-    await Promise.all([writeFile(imagePath, png), writeFile(vectorPath, svg),
+    await Promise.all([writeFile(imagePath, png), writeFile(vectorPath, svg), writeFile(textPath, source),
       writeFile(config, "[req]\ndistinguished_name=dn\n[dn]\n"), deviceStore.load()]);
     await promisify(execFile)("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-config", config,
       "-keyout", key, "-out", cert, "-days", "1", "-subj", `/CN=${host}`,
@@ -834,6 +893,13 @@ test("a trusted browser opens historical workspace images from the Hub domain wi
     await openImage("Past SVG", 8);
     const vectorUrl = await image.evaluate(node => node.src);
     assert.equal(await page.evaluate(() => document.documentElement.dataset.executed), undefined);
+    await page.keyboard.press("Escape");
+    const documentRequest = page.waitForResponse(response => new URL(response.url()).searchParams.get("preview") === "document");
+    await page.getByRole("link", { name: "Past BSL", exact: true }).click();
+    const documentResponse = await documentRequest;
+    assert.equal(documentResponse.status(), 200);
+    assert.equal(documentResponse.request().headers().authorization, undefined);
+    assert.equal(await viewer.locator("pre").textContent(), source);
     await page.keyboard.press("Escape");
     const svgHeaders = await page.evaluate(async url => {
       const response = await fetch(url, { method: "HEAD" });

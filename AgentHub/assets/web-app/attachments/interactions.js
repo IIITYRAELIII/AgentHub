@@ -135,8 +135,8 @@
     return homeRelativeFolders.has(first);
   }
 
-  function resolveFileReference(raw, context = {}, { rejectExternalUris = false } = {}) {
-    const reference = fileReferenceParts(raw, rejectExternalUris);
+  function resolveFileReference(raw, context = {}, options) {
+    const reference = fileReferenceParts(raw, options);
     if (!reference) return null;
     const absolute = windowsPathAbsolute(reference.file);
     const candidates = [];
@@ -163,7 +163,7 @@
     };
   }
 
-  function fileReferenceParts(raw, rejectExternalUris) {
+  function fileReferenceParts(raw, { rejectExternalUris = false, markdownTarget = false } = {}) {
     const value = normalizeFileReferenceValue(raw);
     if (!value || /^(?:https?|vscode):/iu.test(value)) return null;
     const positioned = /^(?<file>.+?):(?<line>[1-9]\d*)(?::(?<column>[1-9]\d*)|-(?<endLine>[1-9]\d*))?$/u.exec(value);
@@ -172,10 +172,11 @@
     const explicitlyRelative = /^\.{1,2}[\\/]/u.test(file);
     const name = file.replaceAll("\\", "/").split("/").at(-1) ?? "";
     const extension = name.match(/\.([^./\\\s:]+)$/u)?.[1]?.toLowerCase() ?? "";
-    const recognizableFile = knownFileExtensions.has(extension);
+    const markdownPath = markdownTarget && name && !/^[\\/]|[:?#]/u.test(file);
+    const recognizableFile = knownFileExtensions.has(extension) || markdownPath;
     const scheme = rejectExternalUris ? value.match(/^([a-z][a-z0-9+.-]*):/iu)?.[1] : null;
-    // A filename can look like a scheme when a line or column immediately follows it.
-    if (scheme && !absolute && (scheme !== file || !recognizableFile)) return null;
+    // A filename with an extension can look like a scheme before its line number.
+    if (scheme && !absolute && (scheme !== file || !extension || !recognizableFile)) return null;
     if (!file || (!absolute && !explicitlyRelative && !positioned && !recognizableFile)) return null;
     const line = Number(positioned?.groups.line ?? 0);
     const column = Number(positioned?.groups.column ?? 0);

@@ -31,6 +31,7 @@ import { hasHubOwnerAccess } from "../desktop/desktop-control-router.mjs";
 import { acquireAttachmentUploadService } from "../../infrastructure/filesystem/attachment-upload-service.mjs";
 import { ATTACHMENT_SINGLE_REQUEST_MAX_BYTES, attachmentUploadLimits } from "../../domain/attachment-upload-policy.mjs";
 import { LOCAL_WINDOW_ORIGIN, localBrowserEntryProof, localWindowFrameUrl } from "../../infrastructure/network/loopback-web-access.mjs";
+import { decodePreviewText, PLAIN_TEXT_PREVIEW_BYTES } from "../../../assets/web-app/attachments/plain-text.mjs";
 
 export { extractWorkLogHtml } from "./mini-app-journal-data.mjs";
 
@@ -555,6 +556,15 @@ export function createJsonResponder({ compress = gzip, maxConcurrentCompressions
 
 const json = createJsonResponder();
 
+function writeFileResponseHeaders(response, bytes, contentType, headers, timing) {
+  timing?.responseBody({ responseBytes: bytes });
+  response.writeHead(200, {
+    ...responseHeaders(contentType),
+    "Content-Length": String(bytes),
+    ...headers,
+  });
+}
+
 async function sendBoundedFile(
   response,
   target,
@@ -564,17 +574,21 @@ async function sendBoundedFile(
   headers = {},
   timing = null,
 ) {
-  timing?.responseBody({ responseBytes: bytes });
-  response.writeHead(200, {
-    ...responseHeaders(contentType),
-    "Content-Length": String(bytes),
-    ...headers,
-  });
+  writeFileResponseHeaders(response, bytes, contentType, headers, timing);
   if (method === "HEAD") {
     response.end();
     return;
   }
   await pipeline(createReadStream(target, { start: 0, end: bytes - 1 }), response);
+}
+
+async function readWorkspaceTextPreview(file) {
+  const chunks = [];
+  for await (const chunk of createReadStream(file.target, { start: 0, end: file.bytes - 1 })) {
+    chunks.push(chunk);
+  }
+  const body = Buffer.concat(chunks);
+  return body.length === file.bytes && decodePreviewText(body) !== null ? body : null;
 }
 
 /**
@@ -1631,15 +1645,24 @@ export class MiniAppServer {
         headers["Cross-Origin-Resource-Policy"] = "same-origin";
         const extension = path.extname(file.name).toLowerCase();
         if (documentPreview) {
-          if (!WORKSPACE_DOCUMENT_EXTENSIONS.has(extension)) {
-            json(response, 415, { error: "Формат файла не поддерживается" }, method);
-            return;
-          }
-          if (file.bytes > MAX_ATTACHMENT_BYTES) {
+          const knownFormat = WORKSPACE_DOCUMENT_EXTENSIONS.has(extension);
+          if (file.bytes > (knownFormat ? MAX_ATTACHMENT_BYTES : PLAIN_TEXT_PREVIEW_BYTES)) {
             json(response, 413, { error: "Файл слишком большой для предпросмотра" }, method);
             return;
           }
-          await sendBoundedFile(response, file.target, file.bytes, "application/octet-stream", method, headers, timing);
+          const type = "application/octet-stream";
+          if (knownFormat) {
+            await sendBoundedFile(response, file.target, file.bytes, type, method, headers, timing);
+            return;
+          }
+          const classifyFile = () => readWorkspaceTextPreview(file);
+          const body = await (timing ? timing.measure("attachment-file-classify", classifyFile) : classifyFile());
+          if (!body) {
+            json(response, 415, { error: "Формат файла не поддерживается" }, method);
+            return;
+          }
+          writeFileResponseHeaders(response, body.length, type, headers, timing);
+          response.end(method === "HEAD" ? undefined : body);
           return;
         }
         const type = WORKSPACE_IMAGE_TYPES.get(extension) ?? STATIC_CONTENT_TYPES.get(extension) ?? file.type;

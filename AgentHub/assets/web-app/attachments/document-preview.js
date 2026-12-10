@@ -36,7 +36,9 @@
   }
 
   function tooLarge() {
-    return new Error("Файл слишком большой для предпросмотра. Можно скачать оригинал.");
+    return Object.assign(new Error("Файл слишком большой для предпросмотра. Можно скачать оригинал."), {
+      statusCode: 413,
+    });
   }
 
   function invalidWord() {
@@ -44,7 +46,12 @@
   }
 
   function maxBytes(format) {
+    if (!format) return window.AgentHubPlainText.PLAIN_TEXT_PREVIEW_BYTES;
     return format === "pdf" || format === "word" ? PREVIEW_BYTES : MARKUP_BYTES;
+  }
+
+  function canPreview(attachment) {
+    return Boolean(kind(attachment)) || !(Number(attachment.size) > maxBytes());
   }
 
   async function boundedBlob(response, limit) {
@@ -282,6 +289,11 @@
       appendWordBlocks(node, body.children, body.namespaceURI);
       return { node };
     }
+    if (!format || format === "text") {
+      const text = window.AgentHubPlainText.decodePreviewText(new Uint8Array(await blob.arrayBuffer()));
+      if (text !== null) return sourceContent(text, location);
+      if (!format) return null;
+    }
     const text = await documentText(blob);
     if (location?.line) return sourceContent(text, location);
     if (format === "markdown") return { markdown: text };
@@ -289,5 +301,5 @@
     return sourceContent(text);
   }
 
-  window.AgentHubDocumentPreview = Object.freeze({ kind, maxBytes, boundedBlob, content });
+  window.AgentHubDocumentPreview = Object.freeze({ kind, canPreview, maxBytes, boundedBlob, content });
 })();
