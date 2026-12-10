@@ -588,6 +588,10 @@ monotonic durations and original UTC endpoints are captured before the work and
 submitted to that same worker once it exists, marked `bufferedUntilTraceReady`.
 A process failure before trace initialization cannot leave these records; the
 startup error log remains the evidence for that boundary.
+After Git reconciliation, MCP construction, web listener configuration,
+state-directory preparation and trace construction use separate buffered
+startup spans under the original operation ID. Their pre-worker failure
+checkpoints contain a fixed stage and bounded error code.
 The same startup span may record content-free SQLite recovery phases before the
 trace worker exists: database-lock admission, recovery-lock acquisition, marker
 and intent reads, rollback/resume, database inspection/quarantine and lock release.

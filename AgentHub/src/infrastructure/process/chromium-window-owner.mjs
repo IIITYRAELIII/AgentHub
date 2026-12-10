@@ -10,6 +10,7 @@ import { configuredRuntimeDataDir, runtimeLayout } from "../filesystem/runtime-l
 import { LOCAL_WINDOW_ORIGIN } from "../network/loopback-web-access.mjs";
 import { callDesktopControl, DesktopControlServer } from "./desktop-control.mjs";
 import { brandChromiumApp, launchEmbeddedChromium } from "./embedded-chromium.mjs";
+import { instanceLockIsHeld } from "./instance-lock.mjs";
 import { chromiumAppSession } from "./open-chromium-app.mjs";
 
 const execute = promisify(execFile);
@@ -54,7 +55,7 @@ async function currentHub(layout, signal) {
       readSecret: async () => (await readFile(path.join(layout.root, "local-web.secret"), "utf8")).trim(),
     });
     const observed = await target.observeInstance(signal);
-    return observed ? { target, ...observed } : null;
+    return observed ? { target, dataDir: path.resolve(layout.root, config.dataDir ?? "data"), ...observed } : null;
   } catch {
     return null;
   }
@@ -106,9 +107,20 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
     const hub = await currentHub(layout, actionSignal);
     actionSignal.throwIfAborted();
     if (hub) unavailableProbes = 0;
-    else if (selectedHub && ++unavailableProbes < unavailableProbesBeforePanel) {
-      if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
-      return;
+    else if (selectedHub) {
+      unavailableProbes = Math.min(unavailableProbes + 1, unavailableProbesBeforePanel);
+      let keepPage = unavailableProbes < unavailableProbesBeforePanel;
+      if (!keepPage && selectedHub.state === "starting" && new URL(page.url()).origin === selectedHub.target.origin) {
+        // Only a missing system owner is a stop. A slow or inconclusive probe
+        // keeps the last confirmed startup screen without granting any access.
+        keepPage = await instanceLockIsHeld(selectedHub.dataDir,
+          AbortSignal.any([actionSignal, AbortSignal.timeout(750)])).catch(() => true);
+        actionSignal.throwIfAborted();
+      }
+      if (keepPage) {
+        if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
+        return;
+      }
     }
     const sameListener = hub && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin;
     const sameStartup = sameListener && hub.state === "starting" && selectedHub.state === "starting"

@@ -37,6 +37,12 @@ the existing stage model. Its startup session permits only the shell and
 stage reads, including after the web routes become active. The window
 upgrades that session after confirming readiness of the same generation.
 This enables the working interface and its agent calls.
+Once the startup screen is visible, missing HTTP probes keep the last
+confirmed startup document while the configured data directory's
+single-instance channel remains held or its status is inconclusive.
+Confirmed channel absence after the existing five misses opens the panel.
+Channel presence preserves the display only. Ready proof and session
+promotion are still required for business routes and agent calls.
 The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the
