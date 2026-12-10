@@ -22,7 +22,7 @@ import {
 import { CodexLifecycleController } from "../../../src/providers/codex/codex-lifecycle-controller.mjs";
 import { codexRolloutActivityScanDiagnostics } from "../../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
 import { handleCodexStopHook } from "../../../src/providers/codex/codex-stop-hook.mjs";
-import { readCodexTurnUsage } from "../../../src/providers/codex/codex-turn-usage.mjs";
+import { codexTurnUsageFromJsonl, readCodexTurnUsage } from "../../../src/providers/codex/codex-turn-usage.mjs";
 
 test("terminal resolver imports all ideate outputs from a production-shaped rollout", async () => {
   const imported = [];
@@ -549,6 +549,16 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
     output: [{ type: "input_text", text: `Generated images are saved to disk as ${imagePath}` }],
   });
   const textStart = event("task_started", "text-turn");
+  const commandCall = entry("response_item", { type: "custom_tool_call", name: "exec", call_id: "print-fixture",
+    turn_id: "text-turn", input: 'text(await tools.exec_command({ cmd: "Get-Content fixture.mjs" }))',
+  });
+  const quotedImage = entry("response_item", { type: "custom_tool_call_output", call_id: "print-fixture",
+    turn_id: "text-turn",
+    output: [{ type: "input_text", text: 'Output:\nconst result = "Generated images are saved to disk as C:/generated/fake.png";' }],
+  });
+  const textTurn = textStart + commandCall + quotedImage + done("text-turn");
+  assert.deepEqual(codexTerminalAttachmentSources(parseCodexRolloutActivity(textTurn), "text-turn"), []);
+  assert.deepEqual(codexTurnUsageFromJsonl(textTurn, "text-turn").generatedImageSources ?? [], []);
   const replacedPath = "C:/generated/for-rewritten-turn.png";
   const insertedImage = event("image_generation_end", "rewritten-turn", {
     saved_path: replacedPath, call_id: "rewritten-image", status: "completed",
@@ -563,9 +573,11 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
     for (let mib = 1; mib <= 246; mib++) await file.write("\n", mib * 1024 * 1024 - 1);
   } finally { await file.close(); }
   await appendFile(rolloutPath, "\n"
-    + textStart + done("text-turn")
+    + textTurn
     + event("task_started", "image-turn")
-    + entry("response_item", { type: "custom_tool_call", name: "imagegen", call_id: "original-image", turn_id: "image-turn" })
+    + entry("response_item", { type: "custom_tool_call", name: "exec", call_id: "original-image", turn_id: "image-turn",
+      input: 'const result = await tools.image_gen__imagegen({ prompt: "diagram" }); generatedImage(result);',
+    })
     + imageOutput
     + done("image-turn")
     + event("task_started", "pending-turn")
@@ -606,12 +618,39 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   const before = codexRolloutActivityScanDiagnostics();
   const initialSize = (await stat(rolloutPath)).size;
   assert.deepEqual(await resolve("text-turn"), { settled: true, items: [] });
+  const store = new ProviderTurnTerminalStore({ dataDir: root });
+  const terminalCommits = new TerminalTurnCommitService({ store });
+  const completion = {
+    provider: "codex", threadId: "original-thread", turnId: "text-turn",
+    status: "completed", finalAnswer: "Done", projectRoot: root, responseAttachments: [],
+  };
+  await terminalCommits.commit(completion, { attachmentRecovery: { rolloutPath, imageGenerationCount: 0 } });
+  assert.equal((await store.nextAttachmentRecoveries()).length, 1);
+  let wake;
+  const delivery = new TurnEndDeliveryService({
+    terminalCommits, attachmentRecoveryStore: store, resolveCodexTerminalAttachments: resolver,
+    setTimer(fn) { wake = fn; return fn; }, clearTimer() {},
+  });
+  delivery.retryPendingProjections = async () => {};
+  delivery.startProjectionRecovery();
+  try {
+    wake();
+    for (let attempt = 0; attempt < 100 && (await store.nextAttachmentRecoveries()).length; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const reopened = new ProviderTurnTerminalStore({ dataDir: root });
+    assert.deepEqual(await reopened.nextAttachmentRecoveries(), []);
+    const durable = await reopened.get(completion);
+    assert.equal(durable.terminalRevision, 1);
+    assert.deepEqual(durable.payload.completion.responseAttachments, []);
+  } finally { delivery.stopProjectionRecovery(); }
   assert.deepEqual(await resolve("rewritten-turn"), { settled: true, items: [] });
   assert.deepEqual(await resolve("pending-turn"), { settled: false, items: [] });
   assert.deepEqual(await resolve("image-turn", "different-thread"), { settled: false, items: [] });
   assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
   assert.deepEqual(imported, [{ type: "generated-path", value: imagePath }]);
-  await appendFile(rolloutPath, imageOutput);
+  const repeatedOutputs = imageOutput + quotedImage;
+  await appendFile(rolloutPath, repeatedOutputs);
   assert.deepEqual(await resolve("text-turn"), { settled: true, items: [] });
   assert.deepEqual(await resolve("image-turn"), { settled: true, items: [{ id: "codex-generated-original.png" }] });
   const latePath = "C:/generated/for-pending.png";
@@ -627,9 +666,9 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   const after = codexRolloutActivityScanDiagnostics();
   assert.equal(after[fullScan].replies - (before[fullScan]?.replies ?? 0), 1);
   assert.equal(after[appendScan].streamBytes - (before[appendScan]?.streamBytes ?? 0),
-    Buffer.byteLength(imageOutput) + cut + Buffer.byteLength(append));
+    Buffer.byteLength(repeatedOutputs) + cut + Buffer.byteLength(append));
   assert.equal(after[appendScan].proofBytes - (before[appendScan]?.proofBytes ?? 0),
-    3 * initialSize + 2 * Buffer.byteLength(imageOutput) + cut);
+    3 * initialSize + 2 * Buffer.byteLength(repeatedOutputs) + cut);
   assert.equal(after[cachedScan].streamBytes - (before[cachedScan]?.streamBytes ?? 0), 0);
   assert.equal((after[cachedScan].proofBytes ?? 0) - (before[cachedScan]?.proofBytes ?? 0), 0);
 
@@ -646,7 +685,7 @@ test("attachment recovery settles old exact turns outside the tail of a large ro
   const removed = done("text-turn").replace("task_complete", "task_unproven");
   assert.equal(Buffer.byteLength(removed), Buffer.byteLength(done("text-turn")));
   const rewrite = await open(rolloutPath, "r+");
-  try { await rewrite.write(removed, 246 * 1024 * 1024 + 1 + Buffer.byteLength(textStart)); }
+  try { await rewrite.write(removed, 246 * 1024 * 1024 + 1 + Buffer.byteLength(textStart + commandCall + quotedImage)); }
   finally { await rewrite.close(); }
   await appendFile(rolloutPath, event("task_started", "appended-turn"));
   assert.deepEqual(await resolve("text-turn"), { settled: false, items: [] });

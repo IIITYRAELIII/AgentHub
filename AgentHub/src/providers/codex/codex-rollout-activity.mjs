@@ -28,7 +28,9 @@ import { latestTurnExchangeUser } from "../../domain/run-activity.mjs";
 import { codexParentThreadId } from "./codex-subagent-accounting.mjs";
 import { generatedImagePathIdentity } from "./codex-generated-image-path.mjs";
 import { codexRolloutLatestAnswer } from "./codex-turn-answers.mjs";
-import { scanCodexAttachmentRecoveryRollout } from "./codex-turn-usage.mjs";
+import {
+  generatedImageOutputPaths, imageGenerationCallId, rememberCodexCommandOnlyCall, scanCodexAttachmentRecoveryRollout,
+} from "./codex-turn-usage.mjs";
 import {
   pinCodexRolloutActivityCacheInWorker,
   readCodexRolloutActivityInWorker,
@@ -658,16 +660,6 @@ function responseItemImageCount(entry) {
   )).length;
 }
 
-function generatedImagePathsFromText(text) {
-  const paths = [];
-  const pattern = /Generated images are saved to[\s\S]*?\sas\s+((?:[A-Za-z]:)?(?:\\|\/)[^"\r\n]+?\.(?:png|jpe?g|webp|gif|bmp))/giu;
-  for (const match of String(text ?? "").matchAll(pattern)) {
-    const value = String(match[1] ?? "").replace(/\\\\/gu, "\\").trim();
-    if (value) paths.push(value);
-  }
-  return [...new Set(paths)];
-}
-
 function generatedImagePathsFromJsonSample(sample) {
   const paths = [];
   const pattern = /Generated images are saved to[\s\S]*?\sas\s+((?:[A-Za-z]:)?(?:\\\\|\\\/|\/)(?:\\.|[^"\\\r\n])*?\.(?:png|jpe?g|webp|gif|bmp))/giu;
@@ -681,37 +673,6 @@ function generatedImagePathsFromJsonSample(sample) {
     if (value) paths.push(value);
   }
   return [...new Set(paths)];
-}
-
-function generatedImagePaths(entry) {
-  const payload = entry?.payload ?? {};
-  if (entry?.type === "event_msg" && payload.type === "item_completed") {
-    const item = payload.item;
-    if (item?.type !== "Extension" || item.kind !== "image_gen.generation"
-      || item.status !== "completed" || item.failure != null) return [];
-    const value = String(item.savedPath ?? "").trim();
-    return value ? [value] : [];
-  }
-  if (entry?.type === "event_msg" && payload.type === "image_generation_end") {
-    const value = String(payload.saved_path ?? "").trim();
-    return value ? [value] : [];
-  }
-  if (entry?.type !== "response_item" || ![
-    "custom_tool_call_output",
-    "customToolCallOutput",
-    "function_call_output",
-    "functionCallOutput",
-  ].includes(String(payload.type ?? ""))) return [];
-  const blocks = Array.isArray(payload.output)
-    ? payload.output
-    : Array.isArray(payload.content)
-      ? payload.content
-      : [];
-  const text = blocks
-    .filter((block) => ["input_text", "output_text", "text"].includes(String(block?.type ?? "")))
-    .map((block) => String(block?.text ?? ""))
-    .join("\n");
-  return generatedImagePathsFromText(text);
 }
 
 function rememberCodexImagePaths(metadata, turnId, paths, type = "generated-path") {
@@ -736,19 +697,8 @@ function rememberCodexImagePaths(metadata, turnId, paths, type = "generated-path
   }
 }
 
-function rememberPendingGeneratedImageCall(metadata, turnId, entry) {
-  const payload = entry?.payload ?? {};
-  const payloadType = String(payload.type ?? "");
-  if (entry?.type !== "response_item"
-    || !payloadType.endsWith("_call")
-    || payloadType.endsWith("_call_output")) return;
-  const callId = String(payload.call_id ?? "").trim();
-  const tool = String(payload.name ?? "").trim().toLowerCase();
-  const input = String(payload.input ?? payload.arguments ?? "");
-  const imageGenerationCall = tool === "image_gen__imagegen"
-    || tool === "imagegen"
-    || /\btools\.image_gen__imagegen\s*\(/u.test(input);
-  if (!callId || !turnId || !imageGenerationCall) return;
+function rememberPendingGeneratedImageCall(metadata, turnId, callId) {
+  if (!callId || !turnId) return;
   const currentOwner = metadata.pendingGeneratedImageCalls.get(callId);
   const nextOwner = currentOwner === undefined || currentOwner === turnId
     ? turnId
@@ -1043,7 +993,7 @@ function observeOversizedCodexLine(metadata, { head = "", tail = "" } = {}) {
     const turnId = explicitTurnId
       || pendingGeneratedImageCallOwner(metadata, callId);
     const paths = generatedImagePathsFromJsonSample(sample);
-    if (turnId && paths.length) {
+    if (turnId && paths.length && !metadata.commandOnlyCalls.has(callId)) {
       rememberCodexImagePaths(metadata, turnId, paths);
       consumePendingGeneratedImageCall(metadata, callId, turnId);
     }
@@ -1117,10 +1067,12 @@ function assignPendingCodexUserMessages(metadata, turnId) {
 
 function observeCodexGeneratedImageEntry(metadata, entry) {
   const turnId = codexEntryTurnId(entry);
-  rememberPendingGeneratedImageCall(metadata, turnId, entry);
+  const imageCallId = imageGenerationCallId(entry);
+  rememberCodexCommandOnlyCall(metadata.commandOnlyCalls, entry, imageCallId);
+  rememberPendingGeneratedImageCall(metadata, turnId, imageCallId);
   const generatedImageTurnId = generatedImageOwnerTurnId(metadata, turnId, entry);
   if (!generatedImageTurnId) return;
-  const paths = generatedImagePaths(entry);
+  const paths = generatedImageOutputPaths(entry, metadata.commandOnlyCalls);
   if (!paths.length) return;
   rememberCodexImagePaths(metadata, generatedImageTurnId, paths);
   const callId = String(entry?.payload?.call_id ?? "").trim();
@@ -1406,6 +1358,7 @@ export function parseCodexRolloutActivity(text, options = {}) {
     activityGroupSequenceByTurnId: new Map(),
     pendingViewImageCalls: new Map(),
     pendingGeneratedImageCalls: new Map(),
+    commandOnlyCalls: new Set(),
     pendingUserMessages: [],
     pendingUserResponseProjection: null,
     unscopedLatestMessage: "",
@@ -1663,6 +1616,7 @@ async function readLargeAttachmentRecoveryRollout(rolloutPath, info, threadId, t
     const extendsIndex = reusable && await matchesAttachmentRecoveryPrefix(handle, cached, readMetrics);
     const index = extendsIndex ? cached : {
       offset: 0, turns: new Map(), owners: new Map(), resolvedImageResults: new Map(), ambiguousImage: false,
+      commandOnlyCalls: new Set(),
     };
     const prefixSize = extendsIndex ? cached.info.size : 0;
     const hash = extendsIndex ? cached.hash.copy() : createHash("sha256");
@@ -1849,7 +1803,7 @@ async function scanRolloutActivity(
         if (entry && sameRolloutRevision(prior, info) && entry.suffix === prior.suffix) {
           prior = { ...prior, generatedImageSources: entry.generatedImageSources,
             pendingGeneratedImageCalls: entry.pendingGeneratedImageCalls,
-            pendingViewImageCalls: entry.pendingViewImageCalls };
+            pendingViewImageCalls: entry.pendingViewImageCalls, commandOnlyCalls: entry.commandOnlyCalls };
           delete prior.deferredImageScan;
         } else {
           prior = entry;
@@ -2005,6 +1959,8 @@ async function scanRolloutActivity(
     sharedActivityGroups: new Set((appendOnly ? cached.activityGroups ?? [] : []).map(([turnId]) => turnId)),
     sharedTraceGroups: new WeakSet((appendOnly ? cached.activityGroups ?? [] : []).flatMap(([, groups]) => groups)),
     pendingViewImageCalls: new Map(appendOnly ? cached.pendingViewImageCalls ?? [] : []),
+    commandOnlyCalls: new Set(appendOnly || generatedImageCacheReusable
+      ? (appendOnly ? cached : identityCached).commandOnlyCalls ?? [] : []),
     pendingGeneratedImageCalls: new Map(
       appendOnly || generatedImageCacheReusable
         ? (appendOnly ? cached : identityCached).pendingGeneratedImageCalls ?? []
@@ -2305,6 +2261,7 @@ async function scanRolloutActivity(
     activityGroupSequenceByTurnId: [...metadata.activityGroupSequenceByTurnId],
     pendingViewImageCalls: [...metadata.pendingViewImageCalls],
     pendingGeneratedImageCalls: [...metadata.pendingGeneratedImageCalls],
+    commandOnlyCalls: [...metadata.commandOnlyCalls],
     pendingUserMessages: metadata.pendingUserMessages.map((message) => ({ ...message })),
     pendingUserResponseProjection: metadata.pendingUserResponseProjection
       ? { ...metadata.pendingUserResponseProjection }

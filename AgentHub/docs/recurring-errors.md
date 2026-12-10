@@ -410,6 +410,11 @@ that a late exact generated file updates the same attachment once. An exact
 generated attachment already recorded as missing retains the short interval
 through reopen and transient rollout loss. Repeating the lookup must not
 reproject an unchanged attachment or settle it from a scan with no file.
+If a command prints a test fixture containing an image-tool result, match
+the output to its command call ID before treating the quoted path as an image.
+Exercise an exact text turn with a quoted path and a genuine ImageGen call
+through the same exec tool. Confirm attachment recovery closes the text turn
+and still imports the genuine output.
 On a large Codex rollout, the bounded tail may omit the exact terminal even
 when the journal is present. Exercise the background queue with older turns
 before that tail. Verify an exact no-image final settles, an image still
