@@ -417,7 +417,10 @@ through the same exec tool using module syntax such as import.meta. Repeat with
 the invocation printed as text or in a comment, and append the command's result
 after more than 128 other calls.
 Confirm attachment recovery closes the text turn and still imports the genuine
-output. Keep legacy results available when the source contains no call record.
+output. Exercise both rollout readers: the small-file reader includes the
+activity list, where a quoted tool reference must not look like a completed
+ImageGen call and keep recovery scheduled. Keep legacy results available when
+the source contains no call record.
 On a large Codex rollout, the bounded tail may omit the exact terminal even
 when the journal is present. Exercise the background queue with older turns
 before that tail. Verify an exact no-image final settles, an image still

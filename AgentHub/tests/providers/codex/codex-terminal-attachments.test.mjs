@@ -537,6 +537,90 @@ test("background completeness verification preserves a known image if the rollou
   assert.equal(errors.length, 1);
 });
 
+test("attachment recovery settles quoted ImageGen activity in a small rollout", { timeout: 5000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-attachment-quoted-image-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const rolloutPath = path.join(root, "rollout.jsonl");
+  const threadId = "thread";
+  const entry = (type, payload) => JSON.stringify({ type, payload }) + "\n";
+  const turn = (turnId, call) => entry("event_msg", { type: "task_started", turn_id: turnId })
+    + entry("response_item", { ...call, turn_id: turnId })
+    + entry("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Done" });
+  await writeFile(rolloutPath, entry("session_meta", { id: threadId })
+    + turn("text-turn", {
+      type: "custom_tool_call", name: "exec", call_id: "printed",
+      input: 'text("tools.image_gen__imagegen({})"); /* tools.image_gen__imagegen({}) */',
+    })
+    + turn("command-turn", {
+      type: "function_call", name: "exec_command", call_id: "searched",
+      arguments: JSON.stringify({ cmd: "rg 'tools.image_gen__imagegen' tests" }),
+    })
+    + turn("image-turn", {
+      type: "custom_tool_call", name: "exec", call_id: "generated",
+      input: 'void import.meta; const result = await tools.image_gen__imagegen({ prompt: "diagram" }); generatedImage(result);',
+    }));
+  const imported = [];
+  const resolver = createCodexTerminalAttachmentResolver({
+    readAttachmentRecoveryActivity: readCodexAttachmentRecoveryActivity,
+    importAttachments(sources) {
+      imported.push(...sources);
+      return [{ id: "codex-generated-diagram.png" }];
+    },
+  });
+  const store = new ProviderTurnTerminalStore({ dataDir: root });
+  const terminalCommits = new TerminalTurnCommitService({ store });
+  const original = {
+    provider: "codex", threadId, turnId: "text-turn",
+    status: "completed", finalAnswer: "Done", projectRoot: root, responseAttachments: [],
+  };
+  await terminalCommits.commit(original, { attachmentRecovery: { rolloutPath, imageGenerationCount: 0 } });
+  let wake;
+  let finishRecovery;
+  const recovery = new Promise(resolve => { finishRecovery = resolve; });
+  const delivery = new TurnEndDeliveryService({
+    terminalCommits, attachmentRecoveryStore: store, resolveCodexTerminalAttachments: resolver,
+    setTimer(fn) { wake = fn; return fn; }, clearTimer() {},
+    commandTrace: {
+      startBestEffortSpan({ stage }) {
+        return stage === "codex-terminal-attachment-recovery" ? { finish: finishRecovery } : undefined;
+      },
+    },
+  });
+  delivery.retryPendingProjections = async () => {};
+  delivery.startProjectionRecovery();
+  try {
+    wake();
+    const result = await recovery;
+    assert.equal(result.outcome, "succeeded");
+    assert.equal(result.metadata.recoveryCheck, "settled");
+    assert.equal(result.metadata.retryDelayMs, null);
+    const reopened = new ProviderTurnTerminalStore({ dataDir: root });
+    assert.deepEqual(await reopened.nextAttachmentRecoveries(), []);
+    assert.equal((await reopened.get(original)).terminalRevision, 1);
+  } finally { delivery.stopProjectionRecovery(); }
+
+  async function resolve(turnId) {
+    let settled = false;
+    const items = await resolver({ rolloutPath, threadId, historicalRecovery: true }, turnId, {
+      verifySnapshotCompleteness: true,
+      onSettled: () => { settled = true; },
+    });
+    return { settled, items };
+  }
+  assert.deepEqual(await resolve("command-turn"), { settled: true, items: [] });
+  assert.deepEqual(await resolve("image-turn"), { settled: false, items: [] });
+  assert.deepEqual(imported, []);
+  const imagePath = "C:/generated/diagram.png";
+  await appendFile(rolloutPath, entry("response_item", {
+    type: "custom_tool_call_output", call_id: "generated", turn_id: "image-turn",
+    output: [{ type: "input_text", text: "Generated images are saved to disk as " + imagePath }],
+  }));
+  assert.deepEqual(await resolve("image-turn"), {
+    settled: true, items: [{ id: "codex-generated-diagram.png" }],
+  });
+  assert.deepEqual(imported, [{ type: "generated-path", value: imagePath }]);
+});
+
 test("attachment recovery settles old exact turns outside the tail of a large rollout", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-attachment-large-rollout-"));
   t.after(() => rm(root, { force: true, recursive: true }));
