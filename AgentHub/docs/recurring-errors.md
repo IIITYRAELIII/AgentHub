@@ -343,6 +343,9 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+For a slow limits read, measure store admission, reader startup, SQLite work,
+worker delivery and the parallel OpenCode lookup under the original request.
+Hold a queued operation and fail a reader or provider branch independently.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
 Fast terminal projection wakes can repeatedly reclaim old completions whose

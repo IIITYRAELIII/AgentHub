@@ -364,8 +364,10 @@ test("slow runtime save exposes its synchronous phases under the original IDs ev
   assert.ok(metadata.phases.serialization.elapsedMs >= 100);
   assert.ok(metadata.phases.ledger.startOffsetMs < metadata.phases.serialization.startOffsetMs);
   assert.ok(metadata.writerReplyWaitMs >= 0);
+  assert.ok(metadata.snapshotQueueWaitMs >= 0);
   assert.equal(metadata.writer.sqliteAttempts, 1);
-  for (const phase of ["workerQueueMs", "sqliteQueueMs", "sqliteWorkMs", "sqliteContentionMs", "requestTransitMs", "replyTransitMs"]) {
+  for (const phase of ["workerQueueMs", "sqliteQueueMs", "sqliteWorkMs", "sqliteContentionMs", "requestTransitMs", "replyTransitMs",
+    "writerRoundTripMainActiveMs", "writerRoundTripMainIdleMs", "writerRoundTripMainCpuMs"]) {
     assert.ok(Number.isFinite(metadata.writer[phase]) && metadata.writer[phase] >= 0, phase);
   }
 

@@ -84,11 +84,11 @@ export class DesktopSystemService {
     };
   }
 
-  rateLimitHistory(params = {}) {
+  rateLimitHistory(params = {}, onTiming) {
     return this.readRateLimitHistory({
       range: params.range,
       maxPointsPerSeries: params.maxPointsPerSeries,
-    });
+    }, onTiming);
   }
 
   async usageHistory(params = {}) {
