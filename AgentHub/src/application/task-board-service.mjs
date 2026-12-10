@@ -371,6 +371,10 @@ export class TaskBoardService {
     return this.store.claimedTaskForTurn(identity);
   }
 
+  latestTaskClaimForThread(identity = {}) {
+    return this.store.latestTaskClaimForThread(identity);
+  }
+
   claimBindingForOperation(operationId) {
     requiredMethod(this.store, "claimBindingForOperation");
     return this.store.claimBindingForOperation(operationId);

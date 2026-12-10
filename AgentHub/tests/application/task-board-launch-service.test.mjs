@@ -135,8 +135,8 @@ function fixture({ interruptAfterCreate = false, gitWorktree = false, started = 
         return { projectRoot: "D:/task-worktree" };
       },
     } : null,
-    dispatchCommand: async (type, payload) => {
-      calls.push(["command", type, payload]);
+    dispatchCommand: async (type, payload, context, options) => {
+      calls.push(["command", type, payload, options]);
       if (type === "task.select") return {};
       const target = {
         streamId: payload.streamId,
@@ -297,7 +297,7 @@ test("TaskBoardLaunchService forwards the audited assignment origin to message i
   assert.deepEqual(calls.find(([kind]) => kind === "send")[2].messageOrigin, messageOrigin);
 });
 
-test("TaskBoardLaunchService ignores a historical Thread root for an existing Stream", async () => {
+test("TaskBoardLaunchService keeps an existing Codex Thread when its configured cwd differs", async () => {
   const { launch, calls, streams, threads } = fixture({ gitWorktree: true });
   streams.set("stream-1", {
     id: "stream-1", workspaceId: "workspace-1", settings: { workingDirectory: "D:/stream" },
@@ -317,6 +317,9 @@ test("TaskBoardLaunchService ignores a historical Thread root for an existing St
   assert.deepEqual(calls.find(([kind]) => kind === "git-worktree"), [
     "git-worktree", "board-1", "D:/stream",
   ]);
+  assert.equal(calls.find(([, command]) => command === "task.create"), undefined);
+  assert.equal(calls.find(([, command]) => command === "task.select")[3].target.threadId, "old-thread");
+  assert.equal(calls.find(([kind]) => kind === "send")[1].threadId, "old-thread");
 });
 
 test("TaskBoardLaunchService falls back from an empty Stream root to the Workspace root", async () => {

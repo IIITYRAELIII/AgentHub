@@ -40,6 +40,58 @@ function codexTurnService(overrides = {}) {
   });
 }
 
+for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preserves ${mode} with a separate Task checkout on start and resume`, async () => {
+  const cwd = "D:/configured";
+  const taskEditDirectory = "D:/task-checkout";
+  const projectRoot = "D:/existing-root";
+  const calls = [];
+  const service = codexTurnService({
+    sandboxMode: () => mode,
+    resolveLaunchDirectory: async () => ({ cwd, taskEditDirectory }),
+    sendRpc: async (method, params) => {
+      calls.push({ method, params });
+      if (calls.length === 1) throw new Error("thread not found: retained-codex");
+      if (method === "thread/resume") return { thread: { id: params.threadId } };
+      return { turn: { id: "turn-1" } };
+    },
+  });
+  const run = createManagedTaskRun({ provider: "codex", threadId: "retained-codex",
+    projectRoot, modelId: "gpt-5.6-codex", collaborationMode: "default", reasoningId: "high" });
+  await service.launch(run, "Edit the Task");
+  assert.deepEqual(calls.map(({ method, params }) => [method, params.threadId, params.cwd]), [
+    ["turn/start", "retained-codex", cwd],
+    ["thread/resume", "retained-codex", cwd],
+    ["turn/start", "retained-codex", cwd],
+  ]);
+  const policy = mode === "workspace-write"
+    ? { type: "workspaceWrite", networkAccess: false, writableRoots: [projectRoot, cwd, taskEditDirectory] }
+    : { type: "dangerFullAccess" };
+  assert.deepEqual(calls[0].params.sandboxPolicy, policy);
+  assert.deepEqual(calls[2].params.sandboxPolicy, policy);
+  assert.equal(calls[1].params.sandbox, mode);
+  assert.ok(calls[0].params.additionalContext["agent-hub"].value.includes(taskEditDirectory));
+  assert.equal(run.projectRoot, projectRoot);
+});
+
+test("Codex can answer an independent request while the Task checkout is missing", async () => {
+  const cwd = "D:/configured";
+  let start;
+  const service = codexTurnService({
+    resolveLaunchDirectory: async () => ({ cwd, workspaceWriteRoot: cwd, taskEditDirectoryUnavailable: true }),
+    sendRpc: async (method, params) => {
+      assert.equal(method, "turn/start");
+      start = params;
+      return { turn: { id: "turn-1" } };
+    },
+  });
+  const run = createManagedTaskRun({ provider: "codex", threadId: "retained-codex",
+    projectRoot: "D:/missing-checkout", modelId: "gpt-5.6-codex", collaborationMode: "default", reasoningId: "high" });
+  await service.launch(run, "Explain the result");
+  assert.equal(start.cwd, cwd);
+  assert.deepEqual(start.sandboxPolicy.writableRoots, [cwd]);
+  assert.match(start.additionalContext["agent-hub"].value, /Defer its file edits and Git operations/u);
+});
+
 test("active-writer launch refusals release real progress/admission without starting context maintenance", async () => {
   const noop = async () => {};
   const registry = new StreamMaintenanceRegistry();

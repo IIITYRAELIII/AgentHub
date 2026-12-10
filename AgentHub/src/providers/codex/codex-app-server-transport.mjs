@@ -419,7 +419,7 @@ export class CodexAppServerTransport {
         await release.result.catch(() => {});
         this.#assertRejoinProcess(release);
         const result = await this.#request("thread/resume",
-          explicitResume ? params : { threadId, excludeTurns: true },
+          explicitResume ? params : { threadId, excludeTurns: true, ...(params.cwd ? { cwd: params.cwd } : {}) },
           explicitResume ? options : undefined);
         if (result?.thread?.id !== threadId) throw new Error("Codex resumed a different Thread");
         if (this.#releasedThreads.get(threadId) === release) this.#releasedThreads.delete(threadId);

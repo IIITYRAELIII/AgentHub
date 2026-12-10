@@ -29,6 +29,7 @@ import { ClaudeProviderTaskService, CodexProviderTaskService } from "../provider
 import { CodexTurnService, ProviderCancellationService } from "../providers/provider-turn-services.mjs";
 
 export function createProviderOperationComposition({
+  resolveCodexLaunchDirectory,
   claudeContextMaintenance = null,
   removeRuntimeFile,
   taskRuns,
@@ -193,6 +194,7 @@ export function createProviderOperationComposition({
     logError: (...args) => console.error(...args),
   });
   const codexTurnService = new CodexTurnService({
+    resolveLaunchDirectory: resolveCodexLaunchDirectory,
     ensureThreadNamed: (reference) => nameCreatedThread({ ...reference, recovering: true }),
     sendRpc,
     sandboxMode: codexSandboxMode,

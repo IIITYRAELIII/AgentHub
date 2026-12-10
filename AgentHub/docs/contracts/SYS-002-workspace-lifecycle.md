@@ -54,6 +54,10 @@ Ordinary Dashboard Close removes the Task's managed branches and working
 directories. Explicit archive with artifact retention keeps them. The Tasks
 archive displays cards under their retained workflow status. A user can reassign
 an archived card without reopening it.
+The exact retained Codex Thread and its history remain selectable after Close.
+A retained binding keeps its original path and identity even when that checkout
+has been removed. Selection does not create, resume or replace a Thread.
+See [ADR-HUB-723](../decisions/ADR-HUB-723-codex-cwd-after-close.md).
 When cleanup leaves paths or branches, the confirmation asks
 "Всё равно закрыть?" and lists the remaining items. A second confirmation is
 required if unexpected leftovers first appear after cleanup, and the user can

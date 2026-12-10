@@ -40,6 +40,7 @@ export class ClientTaskSelectionService {
     fallbackSelection,
     fallbackTitle,
     findProject,
+    isManagedCodexThread = () => false,
     resolveProjectRoot = (binding) => projectRootForTaskSelection(binding, findProject),
     catalogEntries,
     catalogEntryIsSelected,
@@ -53,6 +54,7 @@ export class ClientTaskSelectionService {
       fallbackSelection,
       fallbackTitle,
       resolveProjectRoot,
+      isManagedCodexThread,
       catalogEntries,
       catalogEntryIsSelected,
       preferences,
@@ -112,7 +114,7 @@ export class ClientTaskSelectionService {
     let entry = this.catalogEntries().find((candidate) => (
       this.catalogEntryIsSelected(candidate, binding)
     ));
-    if (explicitBinding && binding.threadId && !entry) {
+    if (explicitBinding && binding.threadId && !entry && !this.isManagedCodexThread(binding)) {
       binding = this.fallbackBinding();
       entry = this.catalogEntries().find((candidate) => (
         this.catalogEntryIsSelected(candidate, binding)

@@ -8,6 +8,7 @@ import {
 } from "../domain/deferred-input.mjs";
 import { taskRunKey } from "../domain/task-runs.mjs";
 import { normalizeTaskExecutionOwner, TASK_EXECUTION_OWNERS } from "../domain/task-execution-owner.mjs";
+import { CODEX_WORKING_DIRECTORY_MESSAGE, CODEX_WORKING_DIRECTORY_UNAVAILABLE } from "./codex-launch-directory.mjs";
 
 export function isRetryableDeferredLaunchError(error) {
   const code = String(error?.code ?? "").trim().toUpperCase();
@@ -107,6 +108,7 @@ const ACTIVITY_WAIT_ERRORS = Object.freeze({
 });
 
 const DEFERRED_ERROR_MESSAGES = Object.freeze({
+  [CODEX_WORKING_DIRECTORY_UNAVAILABLE]: CODEX_WORKING_DIRECTORY_MESSAGE,
   ERR_CODEX_ROLLOUT_MISSING: 'Журнал диалога Codex отсутствует. Сообщение сохранено. После восстановления журнала нажми "Продолжить".',
   ERR_CODEX_ROLLOUT_CORRUPT: 'Журнал диалога Codex повреждён. Сообщение сохранено. После восстановления журнала нажми "Продолжить".',
   ERR_CODEX_ROLLOUT_MISMATCH: 'Сжатый журнал принадлежит другому диалогу Codex. Сообщение сохранено. После восстановления журнала нажми "Продолжить".',
