@@ -267,7 +267,7 @@ async function composeAfterInfrastructure() {
   });
   const resolveCodexLaunchDirectory = createCodexLaunchDirectoryResolver({
     workspaceCatalog: workspaceCatalogStore, taskBoard, taskGitWorkspaces, resolveSelectionProjectRoot,
-    findProject: agentHubDeferred.api.findProject, samePath,
+    samePath,
   });
   const providerApplication = await measureComposition("pre-web-provider-composition", () => createProviderApplicationComposition({
     config,

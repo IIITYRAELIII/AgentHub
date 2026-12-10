@@ -168,7 +168,8 @@ export class CodexTurnService {
     run.toolMetricsKnown = true;
     try {
       assertCodexModelAvailable(run.modelId);
-      const { cwd, taskEditDirectory } = await d.resolveLaunchDirectory?.(run) ?? {};
+      const { cwd, taskEditDirectory, taskEditDirectoryUnavailable, workspaceWriteRoot } =
+        await d.resolveLaunchDirectory?.(run) ?? {};
       run.skillsUsed = await d.resolvedSkillNames(input, cwd ?? run.projectRoot);
       const namedTitle = await d.ensureThreadNamed?.({ provider: "codex", threadId: run.threadId });
       if (namedTitle) run.taskTitle = namedTitle;
@@ -183,10 +184,14 @@ export class CodexTurnService {
         ? "\n\nFor the visualize skill, save the HTML fragment in this Thread's writable output directory: "
           + JSON.stringify(visualizationDirectory) + ". Refer to the file's absolute path in the visualize marker."
         : "";
-      const taskEditContext = taskEditDirectory
-        ? "\n\nUse this managed Task checkout for all Task file edits and Git operations: "
-          + JSON.stringify(taskEditDirectory) + ". Run Task commands with that directory explicitly."
-        : "";
+      let taskEditContext = "";
+      if (taskEditDirectory) {
+        taskEditContext = "\n\nUse this managed Task checkout for all Task file edits and Git operations: "
+          + JSON.stringify(taskEditDirectory) + ". Run Task commands with that directory explicitly.";
+      } else if (taskEditDirectoryUnavailable) {
+        taskEditContext = "\n\nThe managed checkout for this Task is unavailable. Defer its file edits and Git operations "
+          + "until the Task checkout is available. Handle independent requests under the existing access rules.";
+      }
       const applicationContext = buildCodexApplicationContext(
         String(developerInstructions ?? "") + taskEditContext + visualizationContext, run.id,
       );
@@ -227,8 +232,8 @@ export class CodexTurnService {
               model: run.modelId,
               reasoningEffort: run.reasoningId,
             }),
-            ...codexTurnSandboxSettings(sandboxMode, taskEditDirectory ?? cwd ?? run.projectRoot,
-              visualizationDirectory, d.commandSpoolDirectory),
+            ...codexTurnSandboxSettings(sandboxMode, workspaceWriteRoot ?? run.projectRoot,
+              visualizationDirectory, d.commandSpoolDirectory, [cwd, taskEditDirectory]),
           });
         },
         resume: (params) => d.sendRpc("thread/resume", {

@@ -14,7 +14,7 @@ function directoryUnavailable() {
 }
 
 export function createCodexLaunchDirectoryResolver({
-  workspaceCatalog, taskBoard, taskGitWorkspaces, resolveSelectionProjectRoot, findProject, samePath,
+  workspaceCatalog, taskBoard, taskGitWorkspaces, resolveSelectionProjectRoot, samePath,
 }) {
   return async function resolveLaunchDirectory(run) {
     const binding = workspaceCatalog.thread(run);
@@ -27,14 +27,15 @@ export function createCodexLaunchDirectoryResolver({
     const boundRoot = binding?.projectRoot || run.projectRoot;
     const managed = taskGitWorkspaces.worktreeTaskScope(boundRoot);
     const managedThread = managed && await resolveSelectionProjectRoot.managedThread({ ...binding, ...run, projectRoot: boundRoot });
-    if (managed && !managedThread) throw directoryUnavailable();
+    if (managed && !managedThread && (!configured || !binding?.projectRoot)) throw directoryUnavailable();
+    const managedDirectoryUnavailable = managed && (!managedThread || managedThread.closed);
 
     const cwd = configured || (managedThread?.closed ? taskProjectRoot({ workspace }) : null)
       || (managedThread ? boundRoot : null);
     if (cwd) {
       const managedCwd = taskGitWorkspaces.worktreeTaskScope(cwd);
       if (!path.isAbsolute(cwd)
-        || (managedCwd ? !managedThread || managedThread.closed || !samePath(cwd, boundRoot) : !findProject(cwd))
+        || (managedCwd && (!managedThread || managedThread.closed || !samePath(cwd, boundRoot)))
         || !await stat(cwd).then(info => info.isDirectory(), () => false)) throw directoryUnavailable();
     }
 
@@ -52,13 +53,18 @@ export function createCodexLaunchDirectoryResolver({
     if (task) {
       if (task.status === "done") throw directoryUnavailable();
       const source = taskProjectRoot({ workspace, stream });
-      if (source && !taskGitWorkspaces.worktreeTaskScope(source)) {
+      if (managedThread && !managedThread.closed && managed.taskId === task.id) {
+        taskEditDirectory = boundRoot;
+      } else if (source && !taskGitWorkspaces.worktreeTaskScope(source)) {
         taskEditDirectory = await taskGitWorkspaces.preparedTaskEditDirectory(source, {
           taskId: task.id, taskNumber: task.taskNumber,
         });
-        if (configured && (assignedClaim || task.startRequestId) && !taskEditDirectory) throw directoryUnavailable();
       }
     }
-    return { cwd, taskEditDirectory };
+    return {
+      cwd, taskEditDirectory,
+      ...(managedDirectoryUnavailable ? { workspaceWriteRoot: cwd } : {}),
+      ...(task && !taskEditDirectory ? { taskEditDirectoryUnavailable: true } : {}),
+    };
   };
 }

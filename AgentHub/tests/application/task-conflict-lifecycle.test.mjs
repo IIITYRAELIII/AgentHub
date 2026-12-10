@@ -119,20 +119,34 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   const launch = createCodexLaunchDirectoryResolver({
     workspaceCatalog: f.catalog, taskBoard: f.taskBoard, taskGitWorkspaces: f.taskGitWorkspaces,
     resolveSelectionProjectRoot: resolve,
-    findProject: directory => ({ path: directory }),
     samePath: (left, right) => path.relative(left, right) === "",
   });
   const rawPrompt = messageWithTaskReferences("Edit the Task", [{ taskId: task.id, intent: "start" }]);
   assert.deepEqual(await launch({ ...binding, rawPrompt }), { cwd: f.primary, taskEditDirectory: projectRoot });
   assert.deepEqual(await launch({ ...binding, rawPrompt: "Continue the Task" }),
     { cwd: f.primary, taskEditDirectory: projectRoot });
+  const external = path.join(f.root, "cwd-outside-project-catalog");
+  await mkdir(external);
+  await f.catalog.updateStreamSettings(stream.id, { workingDirectory: external });
+  assert.deepEqual(await launch({ ...binding, rawPrompt: "Continue the Task" }),
+    { cwd: external, taskEditDirectory: projectRoot });
+  const unavailable = path.join(f.root, "temporarily-unavailable-checkout");
+  await rename(projectRoot, unavailable);
+  try {
+    assert.deepEqual(await launch({ ...binding, rawPrompt: "Explain the result" }), {
+      cwd: external, taskEditDirectory: null, workspaceWriteRoot: external, taskEditDirectoryUnavailable: true,
+    });
+  } finally {
+    await rename(unavailable, projectRoot);
+    await f.catalog.updateStreamSettings(stream.id, { workingDirectory: f.primary });
+  }
   assert.equal(await resolve(binding), projectRoot);
   assert.equal((await f.lifecycle.complete({
     taskId: task.id, operationId: "close-codex", completionMode: "close",
   })).status, "done");
   await assert.rejects(lstat(projectRoot), { code: "ENOENT" });
   assert.deepEqual(f.catalog.thread(binding), retained);
-  assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null });
+  assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null, workspaceWriteRoot: f.primary });
   await assert.rejects(launch({ ...binding, rawPrompt }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
   await assert.rejects(launch({ ...binding, streamId: "foreign-stream" }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
   assert.equal(await resolve(binding), projectRoot);

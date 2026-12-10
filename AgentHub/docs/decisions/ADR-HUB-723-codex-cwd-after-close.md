@@ -14,13 +14,16 @@ Dashboard Start retains the explicit Codex Stream working directory and keeps
 the managed Task checkout for edits and Task Git operations. Existing Codex
 Threads retain their ID. Before sending, resolve the exact binding and current
 Stream setting. A closed checkout can use the configured Workspace directory
-when it has no Stream override. A missing, foreign, or unavailable directory
-fails before a provider turn starts. Pass the chosen cwd explicitly on Codex
+when it has no Stream override. A missing cwd or a foreign managed cwd fails
+before a provider turn starts. An existing explicit cwd can be outside the
+project catalog. Pass the chosen cwd explicitly on Codex
 start and resume. Supply the verified Task checkout to the agent for file and
 Git work when starting a Task with a separate cwd. Follow-up turns use the
 latest durable claim on that exact Thread while the Task remains open and
 assigned to the same Stream. A closed or displaced claim cannot authorize
-edits or revive an older claim.
+edits or revive an older claim. The checkout augments the existing workspace-write
+roots. A missing checkout leaves the turn available for independent requests
+and defers Task file edits and Git operations until the checkout is available.
 
 Desktop/Web and Telegram keep the original Thread and project binding for
 history, receipts and selection. Ordinary Desktop/Web sends resolve the current
