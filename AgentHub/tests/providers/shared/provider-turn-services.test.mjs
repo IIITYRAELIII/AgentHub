@@ -47,17 +47,23 @@ for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preser
   const taskEditDirectory = "D:/task-checkout";
   const projectRoot = "D:/existing-root";
   const calls = [];
+  const traces = [];
   const service = codexTurnService({
     sandboxMode: () => mode,
     resolveLaunchDirectory: async () => ({ cwd, taskEditDirectory }),
-    sendRpc: async (method, params) => {
+    commandTrace: { recordBestEffort: trace => traces.push(trace) },
+    sendRpc: async (method, params, options) => {
       calls.push({ method, params });
+      options.observeTiming({
+        method, requestId: calls.length, generation: 1, durationMs: 1,
+        disposition: calls.length === 1 ? "rejected" : "succeeded",
+      });
       if (calls.length === 1) throw new Error("thread not found: retained-codex");
       if (method === "thread/resume") return { thread: { id: params.threadId } };
       return { turn: { id: "turn-1" } };
     },
   });
-  const run = createManagedTaskRun({ provider: "codex", threadId: "retained-codex",
+  const run = createManagedTaskRun({ provider: "codex", threadId: "retained-codex", clientUserMessageId: "original-command",
     projectRoot, modelId: "gpt-5.6-codex", collaborationMode: "default", reasoningId: "high" });
   await service.launch(run, "Edit the Task");
   assert.deepEqual(calls.map(({ method, params }) => [method, params.threadId, params.cwd]), [
@@ -73,6 +79,12 @@ for (const mode of ["workspace-write", "danger-full-access"]) test(`Codex preser
   assert.equal(calls[1].params.sandbox, mode);
   assert.ok(calls[0].params.additionalContext["agent-hub"].value.includes(taskEditDirectory));
   assert.equal(run.projectRoot, projectRoot);
+  assert.deepEqual(traces.filter(trace => trace.stage === "codex-rpc-transport")
+    .map(trace => [trace.commandId, trace.metadata.method, trace.outcome]), [
+    ["original-command", "turn/start", "failed"],
+    ["original-command", "thread/resume", "succeeded"],
+    ["original-command", "turn/start", "succeeded"],
+  ]);
 });
 
 test("Codex can answer an independent request while the Task checkout is missing", async () => {

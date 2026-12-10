@@ -652,9 +652,10 @@ export class TurnEndDeliveryService {
     });
     let outcome = "failed";
     let retryDelayMs = null;
+    let currentTerminal = terminal;
     try {
       try {
-        await this.reconcileResponseAttachments(job, {
+        const result = await this.reconcileResponseAttachments(job, {
           mergeRecovered: true,
           resolveAttachments: () => this.resolveCodexTerminalAttachments(
             { ...job.details, threadId: job.threadId, historicalRecovery: true },
@@ -668,12 +669,19 @@ export class TurnEndDeliveryService {
             },
           ),
         });
+        currentTerminal = result?.terminal ?? terminal;
       } catch (error) {
         this.logger.error("Cannot reconcile terminal attachments:", error?.code ?? error?.name);
         complete = false;
         check = "reconciliation-failed";
       }
-      const hasImageEvidence = check === "image-evidence"
+      const missingGeneratedImage = [currentTerminal.payload?.completion, currentTerminal.payload?.history]
+        .some(item => Array.isArray(item?.responseAttachments) && item.responseAttachments.some(attachment =>
+          attachment?.missing === true && String(attachment.id ?? "").startsWith("codex-generated-")));
+      // Discovery can temporarily lose access to the rollout after the exact
+      // attachment was recorded. That cannot settle this still-missing file.
+      if (missingGeneratedImage) complete = false;
+      const hasImageEvidence = missingGeneratedImage || check === "image-evidence"
         || job.details.imageGenerationCount > 0 || job.details.generatedImageSources?.length > 0;
       const previousQuietAttempts = Number.isSafeInteger(job.details.quietAttempts)
         ? Math.max(0, job.details.quietAttempts) : 0;

@@ -62,6 +62,40 @@ test("CodexAppServerTransport routes RPC responses and notifications", async () 
   assert.deepEqual(messages, [{ method: "turn/started", params: { turnId: "t1" } }]);
 });
 
+test("Codex App Server timings split queue, stdin and stdout on the observed request", async t => {
+  const { child, transport } = await startedTransport({ createInterfaceImpl: undefined, maxCriticalRequests: 1 });
+  t.after(() => transport.stop());
+  const observations = [];
+  const options = { observeTiming: observation => observations.push(observation) };
+  const holdWire = nextWrittenJson(child.stdin);
+  const hold = transport.request("turn/start", { threadId: "hold" });
+  const held = await holdWire;
+
+  const turn = transport.request("turn/start", { input: [{ type: "text", text: "private prompt" }] }, options);
+  const turnWire = nextWrittenJson(child.stdin);
+  const reply = (id, result) => child.stdout.write(`${JSON.stringify({ id, result })}\n`);
+  assert.equal(transport.requestQueues.critical.length, 1);
+  reply(held.id, {});
+  await hold;
+  const request = await turnWire;
+  await new Promise(resolve => setImmediate(resolve));
+  reply(request.id, { turn: { id: "current" } });
+  assert.equal((await turn).turn.id, "current");
+  assert.equal(observations.length, 1);
+  const [sample] = observations;
+  assert.equal(sample.requestId, request.id);
+  assert.equal(sample.generation, transport.generation);
+  assert.equal(sample.method, "turn/start");
+  assert.equal(sample.disposition, "succeeded");
+  assert.ok(sample.queueMs > 0);
+  for (const field of ["prepareWriteMs", "stdinWriteMs", "writeToStdoutMs", "stdoutHandlingMs", "parseMs", "deliveryMs"]) {
+    assert.ok(Number.isFinite(sample[field]) && sample[field] >= 0, field);
+  }
+  assert.ok(Math.abs(sample.durationMs - sample.queueMs - sample.prepareWriteMs
+    - sample.writeToStdoutMs - sample.stdoutHandlingMs) < 0.001);
+  assert.equal(JSON.stringify(sample).includes("private prompt"), false);
+});
+
 test("CodexAppServerTransport confirms an elicitation response was flushed", async () => {
   const { child, transport } = await startedTransport();
   const written = nextWrittenJson(child.stdin);
@@ -305,6 +339,7 @@ test("CodexAppServerTransport dispatches critical RPC before queued background w
 
 test("CodexAppServerTransport includes queue wait in the RPC timeout", async () => {
   const timeouts = [];
+  const observations = [];
   const { child, transport } = await startedTransport({
     maxConcurrentRequests: 1,
     maxBackgroundRequests: 1,
@@ -312,7 +347,9 @@ test("CodexAppServerTransport includes queue wait in the RPC timeout", async () 
   });
   const first = transport.request("thread/list", { limit: 1 }, { timeoutMs: 5_000 });
   await assert.rejects(
-    transport.request("thread/read", { threadId: "thread-1" }, { timeoutMs: 10 }),
+    transport.request("thread/read", { threadId: "thread-1" }, {
+      timeoutMs: 10, observeTiming: timing => observations.push(timing),
+    }),
     (error) => {
       assert.match(error.message, /timed out after 10 ms/u);
       assert.equal(error.deliveryOutcome, "not-sent");
@@ -321,6 +358,12 @@ test("CodexAppServerTransport includes queue wait in the RPC timeout", async () 
     },
   );
   assert.equal(timeouts.at(-1)?.method, "thread/read");
+  assert.equal(observations.length, 1);
+  const [sample] = observations;
+  assert.equal(sample.reason, "timeout");
+  assert.equal(sample.disposition, "not-sent");
+  assert.equal(sample.queueMs, sample.durationMs);
+  assert.equal(sample.writeToStdoutMs, null);
   child.emit("exit", 1, null);
   await assert.rejects(first, /stopped/u);
 });
@@ -781,12 +824,14 @@ test("queued Thread release is skipped when work starts before dispatch", async 
 
 test("in-flight Thread release orders same-Thread rejoin without delaying another Thread", async () => {
   const { child, transport } = await startedTransport();
+  const observations = [];
   const requests = [];
   child.stdin.on("data", (chunk) => requests.push(JSON.parse(String(chunk))));
   const reply = (request, result) => child.stdout.write(JSON.stringify({ id: request.id, result }) + "\n");
   const release = transport.request("thread/unsubscribe", { threadId: "a" });
   const resumedWire = nextWrittenJson(child.stdin);
-  const same = transport.request("turn/start", { threadId: "a", clientUserMessageId: "original-id" });
+  const same = transport.request("turn/start", { threadId: "a", clientUserMessageId: "original-id" },
+    { observeTiming: timing => observations.push(timing) });
   const other = transport.request("turn/start", { threadId: "b" });
   assert.deepEqual(requests.map(({ method, params }) => [method, params.threadId]),
     [["thread/unsubscribe", "a"], ["turn/start", "b"]]);
@@ -809,6 +854,8 @@ test("in-flight Thread release orders same-Thread rejoin without delaying anothe
   assert.deepEqual(turn.params, { threadId: "a", clientUserMessageId: "original-id" });
   reply(turn, { turn: { id: "a2" } });
   assert.equal((await same).turn.id, "a2");
+  assert.deepEqual(observations.map(({ method, requestId, disposition }) => [method, requestId, disposition]),
+    [["thread/resume", rejoin.id, "succeeded"], ["turn/start", turn.id, "succeeded"]]);
 });
 
 test("Thread rejoin failure does not send the pending turn and a later attempt can rejoin", async () => {
