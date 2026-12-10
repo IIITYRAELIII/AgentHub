@@ -37,6 +37,19 @@ export async function claimChromiumAppFirstOpen(runtimeRoot) {
   }
 }
 
+function entryFailure(code, message, cause) {
+  return Object.assign(new Error(message, { cause }), { code });
+}
+
+async function entryOperation(code, run) {
+  try {
+    return await run();
+  } catch (error) {
+    const failureCode = error?.name === "TimeoutError" ? code + "_TIMEOUT" : code + "_FAILED";
+    throw entryFailure(failureCode, error instanceof Error ? error.message : "The local Agent Hub request failed", error);
+  }
+}
+
 export function chromiumAppSession({ host, port, readSecret,
   brand = async context => (await import("./embedded-chromium.mjs")).brandChromiumApp(context),
 }) {
@@ -67,23 +80,28 @@ export function chromiumAppSession({ host, port, readSecret,
   }
 
   async function authenticate(context, signal) {
-    const secret = await readSecret();
-    if (!await proveReady(secret, signal)) throw new Error("The local Agent Hub listener did not prove readiness");
+    const secret = await entryOperation("HUB_ENTRY_SECRET_READ", readSecret);
+    if (!await entryOperation("HUB_ENTRY_READY_REQUEST", () => proveReady(secret, signal))) {
+      throw entryFailure("HUB_ENTRY_READY_UNPROVEN", "The local Agent Hub listener did not prove readiness");
+    }
     // Use the existing local session endpoint and Chromium's cookie jar. The
     // bootstrap secret never appears in a browser URL, history or tool result.
-    const session = await context.request.post(sessionUrl, {
+    const session = await entryOperation("HUB_SESSION_OPEN", () => context.request.post(sessionUrl, {
       ...requestOptions, headers: { Authorization: `local ${secret}` }, data: {},
-    });
+    }));
     const authenticated = session.ok();
     await session.dispose();
-    if (!authenticated) throw new Error("Could not establish the local Agent Hub session");
+    if (!authenticated) throw entryFailure("HUB_SESSION_OPEN_REJECTED", "Could not establish the local Agent Hub session");
     signal?.throwIfAborted();
   }
 
   async function load(page, reload = false, target = hub) {
     const options = { waitUntil: "domcontentloaded" };
-    const response = reload ? await page.reload(options) : await page.goto(target.href, options);
-    if (!response?.ok() || new URL(page.url()).origin !== hub.origin) throw new Error("The Agent Hub window did not load");
+    const response = await entryOperation("HUB_PAGE_NAVIGATION",
+      () => reload ? page.reload(options) : page.goto(target.href, options));
+    if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
+      throw entryFailure("HUB_PAGE_NOT_LOADED", "The Agent Hub window did not load");
+    }
   }
 
   return {
@@ -103,14 +121,14 @@ export function chromiumAppSession({ host, port, readSecret,
       await brand(context);
     },
     async restoreSession(context, page) {
-      const session = await context.request.head(sessionUrl, requestOptions);
+      const session = await entryOperation("HUB_SESSION_CHECK", () => context.request.head(sessionUrl, requestOptions));
       const status = session.status();
       await session.dispose();
       if (status === 204) {
         if (new URL(page.url()).origin !== hub.origin) await load(page);
         return;
       }
-      if (status !== 401) throw new Error("Could not check the local Agent Hub session");
+      if (status !== 401) throw entryFailure("HUB_SESSION_CHECK_REJECTED", "Could not check the local Agent Hub session");
       await authenticate(context);
       await load(page, new URL(page.url()).origin === hub.origin);
     },

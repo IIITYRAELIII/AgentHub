@@ -69,6 +69,82 @@ test("the window recovers MCP on the same Ready listener after one failed refres
   }
 });
 
+test("a failed automatic session renewal preserves the chat through four missed probes", { timeout: 15_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "hub-window-renewal-"));
+  const secret = "a".repeat(43);
+  let probes = 0;
+  let sessionStarts = 0;
+  const hub = createServer((request, response) => {
+    const probe = ++probes;
+    if (probe >= 5 && probe <= 9) return response.writeHead(200).end();
+    response.writeHead(200, {
+      "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]),
+      "X-Agent-Hub-Entry-Instance": probe < 3 ? "original" : "replacement",
+    }).end();
+  }).listen(0, "127.0.0.1");
+  const panel = createServer((_request, response) => response.writeHead(204, { "X-Agent-Hub-Panel": "1" }).end())
+    .listen(0, "127.0.0.1");
+  const context = new EventEmitter();
+  const page = new EventEmitter();
+  const navigations = [];
+  const failures = [];
+  const recovered = Promise.withResolvers();
+  let address = "about:blank";
+  let worker;
+  try {
+    await Promise.all([hub, panel].map(server => once(server, "listening")));
+    const port = hub.address().port;
+    const origin = "http://127.0.0.1:" + port;
+    const panelOrigin = "http://127.0.0.1:" + panel.address().port;
+    const savedRoute = origin + "/#/saved-route";
+    Object.assign(page, {
+      isClosed: () => false,
+      url: () => address,
+      async goto(url) {
+        address = url;
+        navigations.push({ url, probes });
+        if (url === savedRoute) recovered.resolve();
+        return { ok: () => true };
+      },
+    });
+    Object.assign(context, {
+      pages: () => [page],
+      setDefaultTimeout() {},
+      async close() {},
+      request: {
+        async post() {
+          const accepted = ++sessionStarts !== 2;
+          return { ok: () => accepted, async dispose() {} };
+        },
+      },
+    });
+    await writeFile(path.join(root, "config.json"), JSON.stringify({ miniApp: { enabled: true, host: "127.0.0.1", port } }));
+    await writeFile(path.join(root, "local-web.secret"), secret);
+    const ready = Promise.withResolvers();
+    worker = runChromiumWindow(root, {
+      panelOrigin, ready: ready.resolve, launch: async () => context, async brand() {},
+      record: (phase, error) => failures.push({ phase, code: error.code }),
+    });
+    await Promise.race([ready.promise, worker]);
+    address = savedRoute;
+    await Promise.race([recovered.promise, worker]);
+    assert.deepEqual(navigations, [
+      { url: origin + "/", probes: 2 },
+      { url: panelOrigin + "/", probes: 9 },
+      { url: savedRoute, probes: 11 },
+    ]);
+    assert.deepEqual(failures, [{ phase: "hub-session", code: "HUB_SESSION_OPEN_REJECTED" }]);
+    const client = chromiumWindowClient(root);
+    const caller = { provider: "codex", workspaceId: "workspace", streamId: "stream" };
+    assert.equal((await client.manage(caller, { action: "status" })).state, "ready");
+  } finally {
+    page.emit("close");
+    await worker?.catch(() => {});
+    await Promise.all([hub, panel].map(server => new Promise(resolve => server.close(resolve))));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("a shortcut timeout overlapping the poll counts as one of five consecutive failed probes", { timeout: 20_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-probe-"));
   const secret = "a".repeat(43);

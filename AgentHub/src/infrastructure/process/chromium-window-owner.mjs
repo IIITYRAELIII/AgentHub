@@ -203,8 +203,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
       try { await synchronize(signal); }
       catch (error) {
         if (!signal.aborted) {
-          selectedHub = null;
-          panelDisplayed = false;
+          // Keep the last confirmed presentation so probe grace still applies.
           sessionConfirmed = false;
           record(phase, error);
         }
