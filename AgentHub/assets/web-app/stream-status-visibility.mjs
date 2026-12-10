@@ -105,7 +105,6 @@ function fitContour(card) {
   }
 
   if (!compositor) return;
-  card.style.setProperty("--stream-run-leading-outset", `${leadingOutset}px`);
   if (fitted) {
     const width = frame.width + leadingOutset;
     const side = Math.max(width, frame.height);

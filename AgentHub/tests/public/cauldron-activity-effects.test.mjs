@@ -524,11 +524,17 @@ test("Nexus: the running highlight follows the selected frame or the leading div
     }
     for (const theme of ["nexus", "nexus-sky"]) {
       await page.locator("[data-theme-select]").selectOption(theme, { force: true });
-      await page.evaluate(() => window.AgentHub.setSelection({ streamCardGapEnabled: true, streamOrderMode: "manual" }));
+      await page.evaluate(() => window.AgentHub.setSelection({
+        streamCardGapEnabled: true, streamOrderMode: "manual", streamCardWidthMode: "fixed", streamCardFixedWidth: 112,
+      }));
       await page.locator('.stream-tabs[data-stream-card-gap-mode="on"]').waitFor();
       for (const current of [first, second]) {
         await current.click();
         await frames(page);
+        if (current === first) {
+          // A fresh snapshot refreshes the tab in place without changing its size.
+          await publish(page, { otherRunning: true, tick: 1 });
+        }
         for (const tab of [first, second]) {
           await tab.locator(".stream-run-compositor").waitFor();
           const highlight = await axis(tab);

@@ -257,8 +257,8 @@ html[data-view="chat"][data-surface][data-theme] {
 
 &:is([data-theme="nexus"], [data-theme="nexus-sky"])
   .stream-tabs[data-stream-card-gap-mode="on"] .stream-tabs-track .stream-tab[data-running]:not([data-current]) {
-  overflow: clip;
-  overflow-clip-margin: border-box calc(var(--stream-run-leading-outset, 0px) + 1px);
+  /* The unselected highlight extends to the divider. The track clips the strip. */
+  overflow: visible;
 }
 
 .stream-tabs-track .stream-tab:hover,
