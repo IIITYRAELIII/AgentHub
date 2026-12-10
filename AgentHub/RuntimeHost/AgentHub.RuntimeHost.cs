@@ -1766,7 +1766,7 @@ namespace AgentHub.RuntimeHost
                     string directory = InstalledReleaseDirectory(root, hostArgs[3]);
                     return String.Equals(ProcessImage(host.Handle), Path.Combine(directory, "AgentHub.RuntimeHost.exe"),
                             StringComparison.OrdinalIgnoreCase)
-                        && String.Equals(Path.GetFullPath(nodeArgs[1]), Path.Combine(directory, ChromiumPanelEntry),
+                        && String.Equals(Path.GetFullPath(nodeArgs[1]), Path.GetFullPath(Path.Combine(directory, ChromiumPanelEntry)),
                             StringComparison.OrdinalIgnoreCase)
                         && !ManifestDeclares(directory, ChromiumWindowEntry)
                         && ProcessParentId(browser.Id) == node.Id && ProcessParentId(node.Id) == host.Id;
