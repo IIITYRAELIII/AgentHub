@@ -102,7 +102,11 @@ export class TaskBoardLaunchService {
       throw new TaskLifecycleBeginRejectedError("Start must use the current Task assignment");
     }
     this.#assertHandoffAvailable(task);
-    const sourceRoot = taskProjectRoot({ workspace, stream: requestedStream });
+    const streamSettings = requestedStream ? requestedStream.settings : params.settings;
+    const provider = params.provider || (requestedStream && this.workspaceCatalog.activeThread(requestedStreamId)?.provider)
+      || streamSettings?.provider || "codex";
+    const explicitCodexDirectory = provider === "codex" ? String(streamSettings?.workingDirectory ?? "").trim() : "";
+    const sourceRoot = explicitCodexDirectory || taskProjectRoot({ workspace, stream: requestedStream });
     const gitWorkspace = this.taskGitWorkspaces && sourceRoot
       ? await this.taskGitWorkspaces.prepare({
           taskId: task.id, taskNumber: task.taskNumber, projectRoot: sourceRoot,
@@ -111,7 +115,9 @@ export class TaskBoardLaunchService {
       : null;
     const launchParams = {
       ...params,
-      ...(gitWorkspace ? { workingDirectory: gitWorkspace.projectRoot } : {}),
+      ...(explicitCodexDirectory || gitWorkspace ? {
+        workingDirectory: explicitCodexDirectory || gitWorkspace.projectRoot,
+      } : {}),
     };
     if (requestedStreamId && this.#openCodeRebindBusy(requestedStreamId, gitWorkspace)) {
       throw new TaskLifecycleBeginRejectedError("Поток назначения ещё выполняет ход или имеет очередь задач");
@@ -301,8 +307,10 @@ export class TaskBoardLaunchService {
     const provider = params.provider || target?.provider || stream.settings?.provider;
     const taskBoardOpenCode = provider === "opencode" && Boolean(gitWorkspace?.projectRoot);
     const selectionContext = taskBoardOpenCode ? { ...context, taskBoardOpenCode } : context;
+    const configuredCodex = provider === "codex" && Boolean(stream.settings?.workingDirectory?.trim());
     if (target && (!taskBoardOpenCode || target.provider === provider)
-        && (!params.workingDirectory || samePath(target.projectRoot, params.workingDirectory))) {
+        && (configuredCodex ? target.provider === provider
+          : !params.workingDirectory || samePath(target.projectRoot, params.workingDirectory))) {
       target = {
         streamId: stream.id,
         provider: target.provider,
@@ -320,7 +328,7 @@ export class TaskBoardLaunchService {
         ...(params.settings ? { settings: params.settings } : {}),
         ...(params.workingDirectory ? {
           workingDirectory: params.workingDirectory,
-          handoffReason: "Task Git worktree",
+          ...(configuredCodex ? {} : { handoffReason: "Task Git worktree" }),
         } : {}),
       }, selectionContext);
       target = created.createdTask;

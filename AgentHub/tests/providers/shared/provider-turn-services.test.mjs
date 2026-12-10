@@ -40,6 +40,32 @@ function codexTurnService(overrides = {}) {
   });
 }
 
+test("Codex uses the configured cwd on start and exact resume while Task edits retain their checkout", async () => {
+  const cwd = "D:/configured";
+  const taskEditDirectory = "D:/task-checkout";
+  const calls = [];
+  const service = codexTurnService({
+    resolveLaunchDirectory: async () => ({ cwd, taskEditDirectory }),
+    sendRpc: async (method, params) => {
+      calls.push({ method, params });
+      if (calls.length === 1) throw new Error("thread not found: retained-codex");
+      if (method === "thread/resume") return { thread: { id: params.threadId } };
+      return { turn: { id: "turn-1" } };
+    },
+  });
+  const run = createManagedTaskRun({ provider: "codex", threadId: "retained-codex",
+    projectRoot: taskEditDirectory, modelId: "gpt-5.6-codex", collaborationMode: "default", reasoningId: "high" });
+  await service.launch(run, "Edit the Task");
+  assert.deepEqual(calls.map(({ method, params }) => [method, params.threadId, params.cwd]), [
+    ["turn/start", "retained-codex", cwd],
+    ["thread/resume", "retained-codex", cwd],
+    ["turn/start", "retained-codex", cwd],
+  ]);
+  assert.deepEqual(calls[0].params.sandboxPolicy.writableRoots, [taskEditDirectory]);
+  assert.ok(calls[0].params.additionalContext["agent-hub"].value.includes(taskEditDirectory));
+  assert.equal(run.projectRoot, taskEditDirectory);
+});
+
 test("active-writer launch refusals release real progress/admission without starting context maintenance", async () => {
   const noop = async () => {};
   const registry = new StreamMaintenanceRegistry();

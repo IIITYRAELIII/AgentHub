@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { canonicalizeProjectRoots, AGENT_HUB_ROOT, loadConfig, samePath } from "../infrastructure/filesystem/config.mjs";
 import { createTaskSelectionProjectResolver } from "../domain/task-project-root.mjs";
+import { createCodexLaunchDirectoryResolver } from "../application/codex-launch-directory.mjs";
 import { stopProcessTree } from "../providers/claude/claude-run-io.mjs";
 import {
   CODEX_COLLABORATION_MODE_LABELS, CODEX_COLLABORATION_MODES,
@@ -256,6 +257,18 @@ async function composeAfterInfrastructure() {
     updateDeferredDesktopReceipt, wakeDeferredInputs,
     },
   } = agentHubDeferred;
+  const resolveSelectionProjectRoot = createTaskSelectionProjectResolver({
+    findProject: agentHubDeferred.api.findProject,
+    findThread: identity => workspaceCatalogStore.thread(identity),
+    findTask: taskId => taskBoard.task(taskId, { required: false }),
+    closedWorktreeEvidence: scope => taskBoard.closedWorktreeEvidence(scope),
+    taskGitWorkspaces,
+    samePath,
+  });
+  const resolveCodexLaunchDirectory = createCodexLaunchDirectoryResolver({
+    workspaceCatalog: workspaceCatalogStore, taskBoard, taskGitWorkspaces, resolveSelectionProjectRoot,
+    findProject: agentHubDeferred.api.findProject, samePath,
+  });
   const providerApplication = await measureComposition("pre-web-provider-composition", () => createProviderApplicationComposition({
     config,
     measureStartup: measureComposition,
@@ -291,7 +304,7 @@ async function composeAfterInfrastructure() {
     },
     infrastructure: {
       runJournal,
-      taskBoard, taskGitWorkspaces, releaseGitWorkspaces,
+      taskBoard, taskGitWorkspaces, releaseGitWorkspaces, resolveCodexLaunchDirectory,
       turnEndNotifications,
       workLogUsageStore, workLogUsageIdentityStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, hubMcpService, hubMcpServer,
       providerTurnTelemetryStore, commandTraceService, codexRolloutContextSanitizer, runtimeStateStore,
@@ -602,13 +615,7 @@ async function composeAfterInfrastructure() {
     },
     infrastructure: {
       trustedDeviceStore, workLogUsageStore, workLogUsageRemoteConfigStore, workspaceCatalogStore, preTurnInstructions, taskBoard, taskVoiceTranscriber,
-      resolveSelectionProjectRoot: createTaskSelectionProjectResolver({
-        findProject: agentHubDeferred.api.findProject,
-        findThread: (identity) => workspaceCatalogStore.thread(identity),
-        findTask: (taskId) => taskBoard.task(taskId, { required: false }),
-        taskGitWorkspaces,
-        samePath,
-      }),
+      resolveSelectionProjectRoot,
       hubMcpService, instanceGuard,
       githubAccount,
       taskReleasePlanner,

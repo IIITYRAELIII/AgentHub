@@ -196,6 +196,9 @@
       "title": "Workspace cards and permanent archive",
       "document": "SYS-002-workspace-lifecycle.md",
       "paths": [
+        "docs/decisions/ADR-HUB-723-codex-cwd-after-close.md",
+        "src/domain/task-project-root.mjs",
+        "src/application/codex-launch-directory.mjs",
         "docs/decisions/ADR-HUB-447-local-file-location.md",
         "docs/decisions/ADR-HUB-683-owner-access.md",
         "docs/decisions/ADR-HUB-604-trusted-device-image-preview.md",
@@ -577,6 +580,8 @@
       "title": "Task Git integration",
       "document": "REL-001-task-backed-release.md",
       "paths": [
+        "docs/decisions/ADR-HUB-723-codex-cwd-after-close.md",
+        "src/application/codex-launch-directory.mjs",
         "docs/decisions/ADR-HUB-616-settings-and-github-feedback.md",
         "src/application/github-issue-feedback.mjs",
         "tests/application/github-issue-feedback.test.mjs",

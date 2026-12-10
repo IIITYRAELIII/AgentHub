@@ -4286,8 +4286,26 @@ export class TaskGitWorkspaceService {
     const candidate = canonicalPath(projectRoot);
     if (!pathInside(this.taskWorktreesRoot, candidate)) return null;
     const [taskId, repositoryKey] = path.relative(this.taskWorktreesRoot, candidate).split(path.sep);
-    return { taskId: /^[a-z0-9][a-z0-9._-]{2,79}$/u.test(taskId) && /^[a-f0-9]{12}$/u.test(repositoryKey)
-      ? taskId : null };
+    if (!/^[a-z0-9][a-z0-9._-]{2,79}$/u.test(taskId) || !/^[a-f0-9]{12}$/u.test(repositoryKey)) {
+      return { taskId: null };
+    }
+    return { taskId, repositoryKey, checkout: path.join(this.taskWorktreesRoot, taskId, repositoryKey) };
+  }
+
+  async taskWorktreeIsAbsent(checkout) {
+    return lstat(checkout).then(() => false, error => error.code === "ENOENT");
+  }
+
+  async preparedTaskEditDirectory(projectRoot, identity) {
+    try {
+      const [gitRoot, repository] = await Promise.all([worktreeRoot(projectRoot), repositoryRoot(projectRoot)]);
+      const checkout = path.join(this.taskWorktreesRoot, normalizedTaskId(identity.taskId), taskRepositoryKey(repository));
+      const directory = path.resolve(checkout, path.relative(gitRoot, projectRoot));
+      const source = await this.managedSourceWorkingDirectory(directory, identity);
+      return source && samePath(projectRoot, source) ? directory : null;
+    } catch {
+      return null;
+    }
   }
 
   async managedRepositoryRoot(projectRoot, identity) {
@@ -4324,6 +4342,8 @@ export class TaskGitWorkspaceService {
       const ownerTaskId = path.relative(this.taskWorktreesRoot, taskRoot).split(path.sep)[0];
       if (normalizedTaskId(ownerTaskId) !== id) return null;
       const repoRoot = await repositoryRoot(taskRoot);
+      const expectedRoot = path.join(this.taskWorktreesRoot, id, taskRepositoryKey(repoRoot));
+      if (!samePath(taskRoot, expectedRoot) || !samePath(await realpath(candidate), candidate)) return null;
       const branch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: taskRoot });
       const numberedBranch = String(taskNumber ?? "").trim();
       if (branch !== taskBranchName(id, repoRoot)

@@ -164,11 +164,12 @@ export class CodexTurnService {
     const recycle = d.compactionRecycle();
     if (recycle) await recycle;
     const items = codexInputItems(input);
-    run.skillsUsed = await d.resolvedSkillNames(input, run.projectRoot);
     run.mcpCalls = [];
     run.toolMetricsKnown = true;
     try {
       assertCodexModelAvailable(run.modelId);
+      const { cwd, taskEditDirectory } = await d.resolveLaunchDirectory?.(run) ?? {};
+      run.skillsUsed = await d.resolvedSkillNames(input, cwd ?? run.projectRoot);
       const namedTitle = await d.ensureThreadNamed?.({ provider: "codex", threadId: run.threadId });
       if (namedTitle) run.taskTitle = namedTitle;
       const sandboxMode = d.sandboxMode();
@@ -182,7 +183,13 @@ export class CodexTurnService {
         ? "\n\nFor the visualize skill, save the HTML fragment in this Thread's writable output directory: "
           + JSON.stringify(visualizationDirectory) + ". Refer to the file's absolute path in the visualize marker."
         : "";
-      const applicationContext = buildCodexApplicationContext(String(developerInstructions ?? "") + visualizationContext, run.id);
+      const taskEditContext = taskEditDirectory
+        ? "\n\nUse this managed Task checkout for all Task file edits and Git operations: "
+          + JSON.stringify(taskEditDirectory) + ". Run Task commands with that directory explicitly."
+        : "";
+      const applicationContext = buildCodexApplicationContext(
+        String(developerInstructions ?? "") + taskEditContext + visualizationContext, run.id,
+      );
       markProviderTurnRequested(run, { provider: "codex" });
       const requestSave = d.commandTrace?.startBestEffortSpan?.({
         commandId: String(run.clientUserMessageId ?? ""),
@@ -209,6 +216,7 @@ export class CodexTurnService {
           turnStartAttempted = true;
           return d.sendRpc("turn/start", {
             threadId: run.threadId,
+            ...(cwd ? { cwd } : {}),
             input: items,
             clientUserMessageId: run.clientUserMessageId ?? undefined,
             model: run.modelId,
@@ -219,11 +227,13 @@ export class CodexTurnService {
               model: run.modelId,
               reasoningEffort: run.reasoningId,
             }),
-            ...codexTurnSandboxSettings(sandboxMode, run.projectRoot, visualizationDirectory, d.commandSpoolDirectory),
+            ...codexTurnSandboxSettings(sandboxMode, taskEditDirectory ?? cwd ?? run.projectRoot,
+              visualizationDirectory, d.commandSpoolDirectory),
           });
         },
         resume: (params) => d.sendRpc("thread/resume", {
           ...params,
+          ...(cwd ? { cwd } : {}),
           ...codexThreadSandboxSettings(sandboxMode),
         }),
       });
