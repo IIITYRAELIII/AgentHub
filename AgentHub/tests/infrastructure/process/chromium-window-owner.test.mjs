@@ -24,10 +24,12 @@ test("the window recovers MCP on the same Ready listener after one failed refres
   const context = new EventEmitter();
   let address = "about:blank";
   let sessionStarts = 0;
+  let reloads = 0;
   Object.assign(page, {
     isClosed: () => false,
     url: () => address,
     async goto(url) { address = url; return { ok: () => true }; },
+    async reload() { reloads++; return { ok: () => true }; },
   });
   Object.assign(context, {
     pages: () => [page],
@@ -61,6 +63,7 @@ test("the window recovers MCP on the same Ready listener after one failed refres
     const tabs = await client.call(caller, { name: "browser_tabs", arguments: { action: "list" } });
     assert.equal(tabs.content[0].text, "### Open tabs\n- 0: (current) " + savedRoute);
     assert.equal(sessionStarts, 2);
+    assert.equal(reloads, 1);
   } finally {
     page.emit("close");
     await worker?.catch(() => {});
@@ -69,14 +72,14 @@ test("the window recovers MCP on the same Ready listener after one failed refres
   }
 });
 
-test("a failed automatic session renewal preserves the chat through four missed probes", { timeout: 15_000 }, async () => {
+async function verifyAutomaticSessionRenewal({ showPanel }) {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-renewal-"));
   const secret = "a".repeat(43);
   let probes = 0;
   let sessionStarts = 0;
   const hub = createServer((request, response) => {
     const probe = ++probes;
-    if (probe >= 5 && probe <= 9) return response.writeHead(200).end();
+    if (showPanel && probe >= 5 && probe <= 9) return response.writeHead(200).end();
     response.writeHead(200, {
       "X-Agent-Hub-Entry-Proof": localBrowserEntryProof(secret, request.headers["x-agent-hub-entry-challenge"]),
       "X-Agent-Hub-Entry-Instance": probe < 3 ? "original" : "replacement",
@@ -89,6 +92,7 @@ test("a failed automatic session renewal preserves the chat through four missed 
   const navigations = [];
   const failures = [];
   const recovered = Promise.withResolvers();
+  const rejected = Promise.withResolvers();
   let address = "about:blank";
   let worker;
   try {
@@ -101,9 +105,16 @@ test("a failed automatic session renewal preserves the chat through four missed 
       isClosed: () => false,
       url: () => address,
       async goto(url) {
+        const sameDocument = url === address;
         address = url;
-        navigations.push({ url, probes });
+        navigations.push({ method: "goto", url, probes });
+        if (sameDocument) return null;
         if (url === savedRoute) recovered.resolve();
+        return { ok: () => true };
+      },
+      async reload() {
+        navigations.push({ method: "reload", url: address, probes });
+        recovered.resolve();
         return { ok: () => true };
       },
     });
@@ -123,27 +134,45 @@ test("a failed automatic session renewal preserves the chat through four missed 
     const ready = Promise.withResolvers();
     worker = runChromiumWindow(root, {
       panelOrigin, ready: ready.resolve, launch: async () => context, async brand() {},
-      record: (phase, error) => failures.push({ phase, code: error.code }),
+      record(phase, error) {
+        failures.push({ phase, code: error.code });
+        rejected.resolve();
+      },
     });
     await Promise.race([ready.promise, worker]);
     address = savedRoute;
-    await Promise.race([recovered.promise, worker]);
-    assert.deepEqual(navigations, [
-      { url: origin + "/", probes: 2 },
-      { url: panelOrigin + "/", probes: 9 },
-      { url: savedRoute, probes: 11 },
-    ]);
-    assert.deepEqual(failures, [{ phase: "hub-session", code: "HUB_SESSION_OPEN_REJECTED" }]);
     const client = chromiumWindowClient(root);
     const caller = { provider: "codex", workspaceId: "workspace", streamId: "stream" };
-    assert.equal((await client.manage(caller, { action: "status" })).state, "ready");
+    const status = () => client.manage(caller, { action: "status" });
+    await Promise.race([rejected.promise, worker]);
+    assert.equal(address, savedRoute);
+    assert.equal((await status()).state, "idle");
+    await Promise.race([recovered.promise, worker, delay(showPanel ? 9000 : 2400, undefined, { ref: false })]);
+    assert.deepEqual(navigations, showPanel ? [
+      { method: "goto", url: origin + "/", probes: 2 },
+      { method: "goto", url: panelOrigin + "/", probes: 9 },
+      { method: "goto", url: savedRoute, probes: 11 },
+    ] : [
+      { method: "goto", url: origin + "/", probes: 2 },
+      { method: "reload", url: savedRoute, probes: 6 },
+    ]);
+    assert.deepEqual(failures, [{ phase: "hub-session", code: "HUB_SESSION_OPEN_REJECTED" }]);
+    assert.equal((await status()).state, "ready");
+    const tabs = await client.call(caller, { name: "browser_tabs", arguments: { action: "list" } });
+    assert.equal(tabs.content[0].text, "### Open tabs\n- 0: (current) " + savedRoute);
   } finally {
     page.emit("close");
     await worker?.catch(() => {});
     await Promise.all([hub, panel].map(server => new Promise(resolve => server.close(resolve))));
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+test("a failed automatic session renewal preserves the chat through four missed probes",
+  { timeout: 15_000 }, () => verifyAutomaticSessionRenewal({ showPanel: true }));
+
+test("automatic session renewal reloads the same visible chat after a refused session",
+  { timeout: 8000 }, () => verifyAutomaticSessionRenewal({ showPanel: false }));
 
 test("a shortcut timeout overlapping the poll counts as one of five consecutive failed probes", { timeout: 20_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "hub-window-probe-"));

@@ -97,8 +97,13 @@ export function chromiumAppSession({ host, port, readSecret,
 
   async function load(page, reload = false, target = hub) {
     const options = { waitUntil: "domcontentloaded" };
-    const response = await entryOperation("HUB_PAGE_NAVIGATION",
-      () => reload ? page.reload(options) : page.goto(target.href, options));
+    const response = await entryOperation("HUB_PAGE_NAVIGATION", async () => {
+      if (reload || page.url() === target.href) return page.reload(options);
+      const navigation = await page.goto(target.href, options);
+      // A fragment-only navigation has no response from the current Hub listener.
+      if (navigation === null && page.url() === target.href) return page.reload(options);
+      return navigation;
+    });
     if (!response?.ok() || new URL(page.url()).origin !== hub.origin) {
       throw entryFailure("HUB_PAGE_NOT_LOADED", "The Agent Hub window did not load");
     }
