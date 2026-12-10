@@ -34,9 +34,11 @@ export function localWindowFrameParent(url, secret, now = Date.now()) {
   return timingSafeEqual(Buffer.from(proof), Buffer.from(expected)) ? parentOrigin : null;
 }
 
-export function localBrowserEntryProof(secret, challenge) {
-  return LOCAL_WEB_SECRET_PATTERN.test(secret) && /^[a-f0-9]{32}$/u.test(challenge ?? "")
-    ? signLocalProof(secret, "browser-entry", challenge) : null;
+export function localBrowserEntryProof(secret, challenge, { startingInstance } = {}) {
+  if (!LOCAL_WEB_SECRET_PATTERN.test(secret) || !/^[a-f0-9]{32}$/u.test(challenge ?? "")) return null;
+  if (startingInstance === undefined) return signLocalProof(secret, "browser-entry", challenge);
+  return typeof startingInstance === "string" && startingInstance.length > 0
+    ? signLocalProof(secret, "browser-startup", challenge + "\n" + startingInstance) : null;
 }
 
 export function localWebAccessUrl(baseUrl, secret) {

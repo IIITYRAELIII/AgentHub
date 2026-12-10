@@ -9,6 +9,7 @@ import test from "node:test";
 import { chromium } from "playwright";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { SharedSqliteRecoveryCoordinator } from "../../src/infrastructure/persistence/shared-sqlite-recovery.mjs";
+import { localBrowserEntryProof } from "../../src/infrastructure/network/loopback-web-access.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
@@ -153,11 +154,38 @@ test("the same listener activates guarded runtime routes only at ordinary start"
     health, localAccessSecret: secret, telegramRuntime: false });
   t.after(() => server.close());
   const address = await server.start();
+  const challenge = "a".repeat(32);
+  const probe = (extra = {}) => fetch(address.url + "health", {
+    method: "HEAD", headers: { "X-Agent-Hub-Entry-Challenge": challenge, ...extra },
+  });
+  const early = await probe();
+  const instance = early.headers.get("X-Agent-Hub-Entry-Instance");
+  assert.ok(instance);
+  assert.equal(early.headers.get("X-Agent-Hub-Starting-Proof"), localBrowserEntryProof(secret, challenge, { startingInstance: instance }));
+  assert.equal(early.headers.get("X-Agent-Hub-Entry-Proof"), null);
+  assert.equal((await probe({ "X-Forwarded-For": "127.0.0.1" })).headers.get("X-Agent-Hub-Starting-Proof"), null);
   const url = address.url + "api/control";
   const headers = { "Content-Type": "application/json",
     Authorization: `webview ${createLocalWebviewSession(secret).token}` };
   const command = { action: "fixture-command", params: {}, commandId: "one-original" };
-  const send = () => fetch(url, { method: "POST", headers, body: JSON.stringify(command) });
+  const send = (requestHeaders = headers) =>
+    fetch(url, { method: "POST", headers: requestHeaders, body: JSON.stringify(command) });
+  const sessionUrl = address.url + "api/local-session";
+  const session = (extra = {}) => fetch(sessionUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `local ${secret}`, ...extra },
+    body: "{}",
+  });
+  assert.equal((await session({ "X-Agent-Hub-Starting-Instance": "previous-listener" })).status, 409);
+  const startupSession = await session({ "X-Agent-Hub-Starting-Instance": instance });
+  assert.equal(startupSession.status, 200);
+  const [startupCookie, clearedLocal] = startupSession.headers.getSetCookie();
+  assert.match(startupCookie, /^agent_hub_startup=1; .*HttpOnly/u);
+  assert.match(clearedLocal, /^agent_hub_local=; Max-Age=0;/u);
+  const view = { Cookie: startupCookie.split(";", 1)[0] };
+  const viewCheck = await fetch(sessionUrl, { method: "HEAD", headers: view });
+  assert.equal(viewCheck.status, 200);
+  assert.equal(viewCheck.headers.get("X-Agent-Hub-Startup-View"), "1");
   assert.equal((await send()).status, 503);
   assert.throws(() => server.configureRuntime({ host: "0.0.0.0", port: 0, journalDatabase: journal }),
     /listener identity changed/);
@@ -172,8 +200,37 @@ test("the same listener activates guarded runtime routes only at ordinary start"
   assert.equal((await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(command) })).status, 401);
   assert.equal((await send()).status, 200);
+  assert.equal((await send({ ...headers, ...view })).status, 503,
+    "the startup window cannot use business routes even with existing ordinary proof");
+  assert.equal((await fetch(address.url, { headers: view })).status, 200);
+  const premature = await session({ ...view, "X-Agent-Hub-Ready-Instance": instance });
+  assert.equal(premature.status, 503);
+  assert.deepEqual(premature.headers.getSetCookie(), []);
   assert.equal(calls, 1);
   assert.equal((await (await fetch(address.url + "health")).json()).ready, false);
+  assert.equal((await probe()).headers.get("X-Agent-Hub-Starting-Proof"), localBrowserEntryProof(secret, challenge, { startingInstance: instance }));
+  health.completeOperation("database");
+  health.complete();
+  const ready = await probe();
+  assert.equal(ready.headers.get("X-Agent-Hub-Entry-Instance"), instance);
+  assert.equal(ready.headers.get("X-Agent-Hub-Entry-Proof"), localBrowserEntryProof(secret, challenge));
+  assert.equal(ready.headers.get("X-Agent-Hub-Starting-Proof"), null);
+  const healthWith = async (requestHeaders) =>
+    (await (await fetch(address.url + "health", { headers: requestHeaders })).json()).ready;
+  assert.equal(await healthWith(view), false, "the seen screen stays blocked until session promotion");
+  assert.equal(await healthWith({}), true);
+  assert.equal((await send({ ...headers, ...view })).status, 503);
+  assert.equal((await session({ ...view, "X-Agent-Hub-Ready-Instance": "previous-listener" })).status, 409);
+  const promoted = await session({ ...view, "X-Agent-Hub-Ready-Instance": instance });
+  assert.equal(promoted.status, 200);
+  const [localCookie, clearedStartup] = promoted.headers.getSetCookie();
+  assert.match(localCookie, /^agent_hub_local=[^;]+;/u);
+  assert.match(clearedStartup, /^agent_hub_startup=; Max-Age=0;/u);
+  const working = { Cookie: localCookie.split(";", 1)[0] };
+  assert.equal((await fetch(sessionUrl, { method: "HEAD", headers: working })).status, 204);
+  assert.equal(await healthWith(working), true);
+  assert.equal((await send({ "Content-Type": "application/json", ...working })).status, 200);
+  assert.equal(calls, 2);
   assert.throws(() => server.configureRuntime({ journalDatabase: journal }), /already configured/);
 });
 
