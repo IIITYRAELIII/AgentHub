@@ -70,7 +70,10 @@ export class GitHubAccountVault {
     return path.join(this.directory, `connection-${id}.json`);
   }
   async publish(row) {
-    await atomicAccountFile(this.profileFile, githubGitConfig({ directory: this.directory, ...row }));
+    await withInterprocessLocks([this.profileFile], async lease => {
+      await lease.assertOwned();
+      await atomicAccountFile(this.profileFile, githubGitConfig({ directory: this.directory, ...row }));
+    });
   }
   #rejectionFile(id) {
     if (!/^[0-9a-f-]{36}$/u.test(id)) throw new Error("Invalid GitHub connection identity");
@@ -143,6 +146,19 @@ export class GitHubAccountVault {
     });
   }
   async token(row) { return (await this.access(row)).token; }
+  async #dispatchRefresh(id, proof, options, credentialLease, isCurrent) {
+    const { response } = await withInterprocessLocks([this.profileFile], async selectionLease => {
+      await credentialLease.assertOwned();
+      await selectionLease.assertOwned();
+      if ((await this.selection())?.id !== id || this.now() >= proof.deadline) throw reconnect();
+      if (!isCurrent()) throw unavailable();
+      // Join publication through dispatch. Release it before waiting for OAuth.
+      const response = this.authorization.refresh(proof, { signal: credentialLease.signal, ...options });
+      void response.catch(() => {});
+      return { response };
+    });
+    return response;
+  }
   async #refresh(row, lease, isCurrent) {
     const file = this.credentialFile(row.id);
     const attempt = row.refreshAttempt
@@ -156,17 +172,11 @@ export class GitHubAccountVault {
     await lease.assertOwned();
     if (!isCurrent()) throw unavailable();
     await atomicAccountFile(file, JSON.stringify({ ...row, refreshAttempt: pending }));
-    if (!isCurrent() || (await this.selection())?.id !== row.id) throw unavailable();
-    await lease.assertOwned();
     const proof = { verifier, deadline: attempt.deadline, refreshToken };
     const readbackOnly = attempt.uncertain === true;
-    let result = await this.authorization.refresh(proof, { signal: lease.signal, readbackOnly });
+    let result = await this.#dispatchRefresh(row.id, proof, { readbackOnly }, lease, isCurrent);
     if (readbackOnly && result.status === "unknown") {
-      if ((await this.selection())?.id !== row.id) throw reconnect();
-      await lease.assertOwned();
-      if (!isCurrent()) throw unavailable();
-      if (this.now() >= attempt.deadline) throw reconnect();
-      result = await this.authorization.refresh(proof, { signal: lease.signal, retryUnknown: true });
+      result = await this.#dispatchRefresh(row.id, proof, { retryUnknown: true }, lease, isCurrent);
     }
     if ((await this.selection())?.id !== row.id) throw reconnect();
     await lease.assertOwned();

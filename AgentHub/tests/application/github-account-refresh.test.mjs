@@ -266,6 +266,31 @@ test("disconnect and replacement cancel a scheduled background retry", async t =
   }
 });
 
+test("disconnect during uncertain readback prevents a new exchange", async t => {
+  const f = await fixture(t);
+  f.advance(28_800_001);
+  f.respond(async () => ({ status: "unknown" }));
+  await assert.rejects(f.service.request("/repos/owned/repo"), /Повторите операцию/u);
+  f.advance(300_000);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), published = Promise.withResolvers();
+  f.respond(async options => {
+    assert.equal(options.readbackOnly, true);
+    entered.resolve();
+    await release.promise;
+    return { status: "unknown" };
+  });
+  const request = assert.rejects(f.service.request("/repos/owned/repo"), /Переподключите/u);
+  await entered.promise;
+  const publish = f.vault.publish.bind(f.vault);
+  f.vault.publish = async row => { await publish(row); published.resolve(); };
+  const disconnect = f.service.disconnect();
+  await published.promise;
+  assert.equal((await f.service.snapshot()).status, "disconnected");
+  release.resolve();
+  await Promise.all([request, disconnect]);
+  assert.deepEqual(f.readbacks, [false, true]);
+});
+
 for (const action of ["disconnect", "reconnect"]) test(`late rotation cannot resurrect a ${action}ed selection`, async t => {
   const f = await fixture(t);
   f.advance(28_800_001);

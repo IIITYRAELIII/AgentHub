@@ -13131,19 +13131,24 @@ bugReportAttachmentsBox?.addEventListener("click", (event) => {
   if (!bugReportSending && remove) removeBugReportAttachment(Number(remove.dataset.attachmentIndex));
 });
 
-function feedbackGitHubAccount() {
+const bugReportGitHubRecovering = "Восстанавливаем доступ к GitHub.";
+
+function feedbackGitHub() {
   const github = lastServerPayload?.githubAccount;
-  return github?.status === "connected" && Number.isSafeInteger(github.account?.id) && github.account.id > 0
-    ? github.account : null;
+  const account = Number.isSafeInteger(github?.account?.id) && github.account.id > 0 ? github.account : null;
+  return { account, ready: Boolean(account && github.status === "connected"),
+    recovering: Boolean(account && github.status === "recovering") };
 }
 
 function renderBugReportAccount() {
-  const account = feedbackGitHubAccount();
-  if (bugReportAccount) bugReportAccount.textContent = account
-    ? "Автор в GitHub: " + account.login
-    : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
-  if (bugReportLogin) bugReportLogin.hidden = Boolean(account);
-  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !account;
+  const { account, ready, recovering } = feedbackGitHub();
+  if (bugReportAccount) {
+    bugReportAccount.textContent = ready || recovering
+      ? "Автор в GitHub: " + account.login + (recovering ? ". " + bugReportGitHubRecovering : "")
+      : "Войдите в GitHub через Сервер → Аккаунты, чтобы опубликовать отчёт.";
+  }
+  if (bugReportLogin) bugReportLogin.hidden = ready || recovering;
+  if (bugReportSubmit) bugReportSubmit.disabled = bugReportSending || !ready;
 }
 
 function setBugReportStatus(message = "", state = "", link = null) {
@@ -13188,7 +13193,8 @@ bugReportToggle?.addEventListener("click", () => {
   if (bugReportForm) bugReportForm.hidden = !visible;
   bugReportToggle.setAttribute("aria-expanded", String(visible));
   renderBugReportAccount();
-  if (visible) (feedbackGitHubAccount() ? bugReportTitle : bugReportLogin)?.focus();
+  const { ready, recovering } = feedbackGitHub();
+  if (visible) (ready || recovering ? bugReportTitle : bugReportLogin)?.focus();
 });
 bugReportLogin?.addEventListener("click", () => {
   closePanel();
@@ -13424,10 +13430,11 @@ function currentBugReportDraft(account) {
 bugReportForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   if (bugReportSending) return;
-  const account = feedbackGitHubAccount();
-  if (!account) {
+  const { account, ready, recovering } = feedbackGitHub();
+  if (!ready) {
     renderBugReportAccount();
-    setBugReportStatus("Войдите в GitHub, чтобы опубликовать отчёт.", "error");
+    setBugReportStatus(recovering ? bugReportGitHubRecovering : "Войдите в GitHub, чтобы опубликовать отчёт.",
+      recovering ? "pending" : "error");
     return;
   }
   const draft = currentBugReportDraft(account);
