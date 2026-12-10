@@ -27,8 +27,11 @@ The installed shortcut reports a failed open without launching the ordinary
 browser. An incomplete pinned Chromium cache with an installation marker and
 a missing executable is repaired before launch. The worker confirms the
 window after loading and branding it. Closing it leaves Hub and the panel
-running. Restart and package update leave an existing window open and leave a
-closed window closed. The ordinary browser shortcut retains its existing entry.
+running. Restart and package update preserve an existing independent window
+and leave a closed window closed. On the first upgrade, a legacy chat exits
+with its Hub, while a legacy management window stays open until the user next
+invokes the shortcut. The shortcut then joins the legacy owner before opening
+the replacement. The ordinary browser shortcut retains its existing entry.
 Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.

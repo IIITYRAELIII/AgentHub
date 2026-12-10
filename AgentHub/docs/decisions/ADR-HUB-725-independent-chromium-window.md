@@ -21,7 +21,9 @@ The installed app shortcut focuses the existing Windows window and checks
 its local session on repeated use. The window confirms a successful first
 open after it loads and applies the installed branding. An open failure is
 returned by the shortcut. The separate ordinary browser shortcut keeps its
-existing routing.
+existing routing. If refreshing an existing session fails, the worker
+continues to probe the listener and reconciles the saved route and MCP
+availability without another shortcut invocation.
 
 The signed local window endpoint receives browser operations only from the
 normal authenticated Hub MCP route. Each call retains the existing caller
@@ -29,7 +31,12 @@ Stream for client and output ownership. While changing surfaces the worker
 drains admitted calls before navigating. The independent panel stays
 available as its own local service without a window or a running Hub.
 
-An already-running app window from the pre-change release belongs to that
-old Hub process. The first upgrade cannot transfer its private Chromium
-pipe. The shortcut opens the independent owner after that upgrade. Later
-restarts and upgrades preserve that owner and window.
+The first upgrade cannot transfer a private Chromium pipe. An open chat
+window owned by the pre-change Hub exits with that Hub. An open legacy
+management window survives in its own Job. On the first explicit shortcut
+invocation after the upgrade, RuntimeHost confirms the existing legacy
+window belongs to that installation, closes it through its original owner
+and waits for the owner mutex before starting the new window. A closed
+legacy window needs no handoff. This path applies only while a pre-change
+management worker is running. Later restarts and upgrades preserve the
+independent owner and window.

@@ -1593,16 +1593,36 @@ namespace AgentHub.RuntimeHost
         private static int OpenChromiumPanel(string root, string directory, EventWaitHandle opened)
         {
             string name = ChromiumPanelJob(root);
+            bool independent = ManifestDeclares(directory, ChromiumWindowEntry);
             using (var gate = new Mutex(false, name + ".owner"))
             using (var panelReady = new EventWaitHandle(false, EventResetMode.ManualReset, name + ".ready"))
             {
                 int result;
-                try { result = WaitHandle.WaitAny(new WaitHandle[] { gate, panelReady }, ChromiumPanelOpenTimeout); }
-                catch (AbandonedMutexException) { result = 0; }
+                // Serialize shortcut handoff until the same owner mutex is acquired.
+                // Competing clicks can then only start one replacement.
+                using (var activation = new Mutex(false, name + ".activate"))
+                {
+                    if (!WaitForChromiumPanelOwner(activation)) return 2;
+                    try
+                    {
+                        try { result = WaitHandle.WaitAny(new WaitHandle[] { gate, panelReady }, ChromiumPanelOpenTimeout); }
+                        catch (AbandonedMutexException) { result = 0; }
+                        if (result == 1)
+                        {
+                            bool retiring;
+                            if (!ActivateChromiumPanel(root, name, independent, out retiring)) return 2;
+                            if (retiring)
+                            {
+                                if (!WaitForChromiumPanelOwner(gate)) return 2;
+                                result = 0;
+                            }
+                        }
+                    }
+                    finally { activation.ReleaseMutex(); }
+                }
                 if (result == 1)
                 {
-                    if (!FocusChromiumPanel(name)) return 2;
-                    if (ManifestDeclares(directory, ChromiumWindowEntry))
+                    if (independent)
                     {
                         var refresh = ChromiumCommand(root, directory, true);
                         refresh.Arguments = QuoteArgument(Path.Combine(directory, ChromiumWindowEntry))
@@ -1621,7 +1641,7 @@ namespace AgentHub.RuntimeHost
                 {
                     panelReady.Reset();
                     // The management server is independent of the window Job.
-                    if (ManifestDeclares(directory, ChromiumWindowEntry)) StartLocalWindowWebAtStartup(root);
+                    if (independent) StartLocalWindowWebAtStartup(root);
                     else WaitForLocalPanel(root);
                     job = CreateRuntimeJob(name);
                     var command = ChromiumCommand(root, directory, true);
@@ -1648,6 +1668,12 @@ namespace AgentHub.RuntimeHost
                     gate.ReleaseMutex();
                 }
             }
+        }
+
+        private static bool WaitForChromiumPanelOwner(Mutex gate)
+        {
+            try { return gate.WaitOne(ChromiumPanelOpenTimeout); }
+            catch (AbandonedMutexException) { return true; }
         }
 
         private static bool ChromiumWindowOwnsRelease(string root, string release)
@@ -1686,8 +1712,9 @@ namespace AgentHub.RuntimeHost
             finally { CloseHandle(job); }
         }
 
-        private static bool FocusChromiumPanel(string name)
+        private static bool ActivateChromiumPanel(string root, string name, bool independent, out bool retiring)
         {
+            retiring = false;
             IntPtr job = OpenJobObject(4, false, name);
             if (job == IntPtr.Zero) return false;
             try
@@ -1700,6 +1727,13 @@ namespace AgentHub.RuntimeHost
                         {
                             IntPtr window = OwnedChromiumWindow(process, job);
                             if (window == IntPtr.Zero) continue;
+                            if (independent && IsLegacyChromiumPanel(root, job, process))
+                            {
+                                // The legacy private Playwright pipe cannot be transferred.
+                                // Its own worker closes the browser before releasing the mutex.
+                                retiring = process.CloseMainWindow();
+                                return retiring;
+                            }
                             if (IsIconic(window)) ShowWindowAsync(window, 9);
                             SetForegroundWindow(window);
                             return true;
@@ -1710,6 +1744,38 @@ namespace AgentHub.RuntimeHost
                 return false;
             }
             finally { CloseHandle(job); }
+        }
+
+        private static bool IsLegacyChromiumPanel(string root, IntPtr job, Process browser)
+        {
+            try
+            {
+                using (Process node = Process.GetProcessById(ProcessParentId(browser.Id)))
+                using (Process host = Process.GetProcessById(ProcessParentId(node.Id)))
+                {
+                    bool member;
+                    if (!IsProcessInJob(node.Handle, job, out member) || !member
+                        || !IsProcessInJob(host.Handle, job, out member) || !member
+                        || host.StartTime > node.StartTime || node.StartTime > browser.StartTime) return false;
+                    string[] hostArgs = PanelProcessArguments(host.Handle);
+                    string[] nodeArgs = PanelProcessArguments(node.Handle);
+                    if (hostArgs == null || hostArgs.Length != 5 || hostArgs[1] != "--chromium-panel-worker"
+                        || !String.Equals(Path.GetFullPath(hostArgs[2]), root, StringComparison.OrdinalIgnoreCase)
+                        || nodeArgs == null || nodeArgs.Length != 3
+                        || !String.Equals(Path.GetFullPath(nodeArgs[2]), root, StringComparison.OrdinalIgnoreCase)) return false;
+                    string directory = InstalledReleaseDirectory(root, hostArgs[3]);
+                    return String.Equals(ProcessImage(host.Handle), Path.Combine(directory, "AgentHub.RuntimeHost.exe"),
+                            StringComparison.OrdinalIgnoreCase)
+                        && String.Equals(Path.GetFullPath(nodeArgs[1]), Path.Combine(directory, ChromiumPanelEntry),
+                            StringComparison.OrdinalIgnoreCase)
+                        && !ManifestDeclares(directory, ChromiumWindowEntry)
+                        && ProcessParentId(browser.Id) == node.Id && ProcessParentId(node.Id) == host.Id;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (Win32Exception) { return false; }
+            catch (IOException) { return false; }
         }
 
         private static void CloseChromiumPanel(string root)

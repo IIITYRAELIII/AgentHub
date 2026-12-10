@@ -80,6 +80,7 @@ async function openPanel(page, origin, signal) {
 
 export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDOW_ORIGIN,
   ready = () => {}, record = () => {},
+  launch = launchEmbeddedChromium, brand = brandChromiumApp,
 } = {}) {
   const layout = runtimeLayout(runtimeRoot);
   const dataDir = await configuredRuntimeDataDir(layout);
@@ -102,12 +103,18 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
   async function selectPage(actionSignal, reopening) {
     const hub = await currentHub(layout, actionSignal);
     actionSignal.throwIfAborted();
-    if (hub && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
+    if (hub && available && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
       if (reopening) {
         available = false;
+        phase = "hub-session";
         await Promise.allSettled([...admitted]);
         actionSignal.throwIfAborted();
-        await hub.target.restoreSession(context, page);
+        try {
+          await hub.target.restoreSession(context, page);
+        } catch (error) {
+          if (!actionSignal.aborted) record(phase, error);
+          throw error;
+        }
         available = true;
       }
       return;
@@ -137,7 +144,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
     dataDir,
     launch: async (directory, launchSignal, options) => {
       try {
-        return await launchEmbeddedChromium(directory, launchSignal, path.join(dataDir, "embedded-browser", "browsers"), options);
+        return await launch(directory, launchSignal, path.join(dataDir, "embedded-browser", "browsers"), options);
       } catch (error) {
         record("launch", error);
         throw error;
@@ -152,7 +159,7 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
         try {
           await synchronize(launchSignal);
           phase = "brand";
-          await brandChromiumApp(context, { panel: true });
+          await brand(context, { panel: true });
         } catch (error) {
           record(phase, error);
           throw error;
