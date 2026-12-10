@@ -414,6 +414,9 @@ For slow Codex turn acceptance, trace each actual start or resume RPC under
 the original command. Distinguish scheduler wait, stdin write, reply arrival
 and stdout processing. Time from writing to the stdout read includes local
 pipe and scheduling time as well as work in App Server.
+End the current RPC interval before releasing its slot to the next dispatch.
+Hold two requests on one slot and delay the second serialization. Verify that
+the delay belongs to the second request and that both trace intervals add up.
 Journal statistics already count local turns from the canonical ledger. Skip
 those copies in sync fact reads and reuse prepared remote facts only across an
 exact revision. Exercise local writes, remote writes through another connection,

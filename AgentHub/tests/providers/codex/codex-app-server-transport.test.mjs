@@ -68,21 +68,42 @@ test("Codex App Server timings split queue, stdin and stdout on the observed req
   const observations = [];
   const options = { observeTiming: observation => observations.push(observation) };
   const holdWire = nextWrittenJson(child.stdin);
-  const hold = transport.request("turn/start", { threadId: "hold" });
+  const hold = transport.request("turn/start", { threadId: "hold" }, options);
   const held = await holdWire;
 
-  const turn = transport.request("turn/start", { input: [{ type: "text", text: "private prompt" }] }, options);
+  const serializationGate = new Int32Array(new SharedArrayBuffer(4));
+  let serializationStartedAt;
+  const turn = transport.request("turn/start", { input: {
+    toJSON() {
+      serializationStartedAt = performance.now();
+      Atomics.wait(serializationGate, 0, 0, 120);
+      return [{ type: "text", text: "private prompt" }];
+    },
+  } }, options);
   const turnWire = nextWrittenJson(child.stdin);
   const reply = (id, result) => child.stdout.write(`${JSON.stringify({ id, result })}\n`);
   assert.equal(transport.requestQueues.critical.length, 1);
+  assert.equal(serializationStartedAt, undefined);
+  const beforeFirstStdout = performance.now();
   reply(held.id, {});
   await hold;
   const request = await turnWire;
+  assert.equal(transport.activeRequests.critical, 1);
   await new Promise(resolve => setImmediate(resolve));
   reply(request.id, { turn: { id: "current" } });
   assert.equal((await turn).turn.id, "current");
-  assert.equal(observations.length, 1);
-  const [sample] = observations;
+  assert.equal(transport.activeRequests.critical, 0);
+  assert.equal(observations.length, 2);
+  const [first, sample] = observations;
+  assert.equal(first.requestId, held.id);
+  t.diagnostic(JSON.stringify({
+    firstStdoutHandlingMs: first.stdoutHandlingMs,
+    secondPrepareWriteMs: sample.prepareWriteMs,
+    secondQueueMs: sample.queueMs,
+  }));
+  assert.ok(beforeFirstStdout + first.stdoutHandlingMs <= serializationStartedAt,
+    `First stdout handling (${first.stdoutHandlingMs} ms) overlaps the second request serialization`);
+  assert.ok(sample.prepareWriteMs >= 100);
   assert.equal(sample.requestId, request.id);
   assert.equal(sample.generation, transport.generation);
   assert.equal(sample.method, "turn/start");
@@ -91,8 +112,10 @@ test("Codex App Server timings split queue, stdin and stdout on the observed req
   for (const field of ["prepareWriteMs", "stdinWriteMs", "writeToStdoutMs", "stdoutHandlingMs", "parseMs", "deliveryMs"]) {
     assert.ok(Number.isFinite(sample[field]) && sample[field] >= 0, field);
   }
-  assert.ok(Math.abs(sample.durationMs - sample.queueMs - sample.prepareWriteMs
-    - sample.writeToStdoutMs - sample.stdoutHandlingMs) < 0.001);
+  for (const timing of observations) {
+    assert.ok(Math.abs(timing.durationMs - timing.queueMs - timing.prepareWriteMs
+      - timing.writeToStdoutMs - timing.stdoutHandlingMs) < 0.001);
+  }
   assert.equal(JSON.stringify(sample).includes("private prompt"), false);
 });
 
