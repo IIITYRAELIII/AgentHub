@@ -53,8 +53,8 @@ async function currentHub(layout, signal) {
     const target = chromiumAppSession({ ...settings,
       readSecret: async () => (await readFile(path.join(layout.root, "local-web.secret"), "utf8")).trim(),
     });
-    const instance = await target.readyInstance(signal);
-    return instance ? { target, instance } : null;
+    const observed = await target.observeInstance(signal);
+    return observed ? { target, ...observed } : null;
   } catch {
     return null;
   }
@@ -110,8 +110,11 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
       if (reopening) return { refreshError: new Error("The local Agent Hub listener did not prove readiness") };
       return;
     }
-    if (hub && sessionConfirmed && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
-      if (reopening) {
+    const sameListener = hub && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin;
+    const sameStartup = sameListener && hub.state === "starting" && selectedHub.state === "starting"
+      && new URL(page.url()).origin === hub.target.origin;
+    if (sameStartup || (sameListener && hub.state === "ready" && sessionConfirmed)) {
+      if (reopening && sessionConfirmed) {
         sessionConfirmed = false;
         phase = "hub-session";
         await Promise.allSettled([...admitted]);
@@ -130,15 +133,23 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
     sessionConfirmed = false;
     await Promise.allSettled([...admitted]);
     actionSignal.throwIfAborted();
-    if (selectedHub && new URL(page.url()).origin === selectedHub.target.origin) savedRoute = page.url();
+    const pageOrigin = new URL(page.url()).origin;
+    if (selectedHub?.state === "ready" && pageOrigin === selectedHub.target.origin) savedRoute = page.url();
     if (hub) {
-      phase = "hub-session";
-      const { target } = hub;
-      await target.enter(context, page, savedRoute && new URL(savedRoute).origin === target.origin ? savedRoute : null,
-        actionSignal);
+      const { target, state, instance } = hub;
+      phase = state === "starting" ? "hub-startup" : "hub-session";
+      if (state === "ready" && sameListener && selectedHub.state === "starting" && pageOrigin === target.origin) {
+        await target.restoreSession(context, page);
+        const confirmed = await target.observeInstance(actionSignal);
+        if (confirmed?.state !== "ready" || confirmed.instance !== instance) return;
+      } else {
+        const route = savedRoute && new URL(savedRoute).origin === target.origin ? savedRoute : null;
+        await target.enter(context, page, route, actionSignal,
+          state === "starting" ? { startingInstance: instance } : undefined);
+      }
       selectedHub = hub;
       panelDisplayed = false;
-      sessionConfirmed = true;
+      sessionConfirmed = state === "ready";
     } else {
       phase = "panel";
       await openPanel(page, panelOrigin, actionSignal);
@@ -164,7 +175,13 @@ export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDO
         page.once("close", () => controller.abort());
         context.once("close", () => controller.abort());
         try {
-          await synchronize(launchSignal);
+          await synchronize(launchSignal).catch(async error => {
+            if (phase !== "hub-startup" || launchSignal.aborted) throw error;
+            record(phase, error);
+            phase = "panel";
+            await openPanel(openedPage, panelOrigin, launchSignal);
+            panelDisplayed = true;
+          });
           phase = "brand";
           await brand(context, { panel: true });
         } catch (error) {

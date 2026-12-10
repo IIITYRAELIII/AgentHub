@@ -2016,10 +2016,15 @@ export class MiniAppServer {
       const challenge = request.headers["x-agent-hub-entry-challenge"];
       if (method === "HEAD" && challenge && !this.#requireTelegramAuth && loopbackRequest(request)) {
         const ready = this.#health.entryReady?.() ?? this.#health.snapshot().ready;
-        const proof = ready ? localBrowserEntryProof(await this.#refreshLocalAccessSecret(), challenge) : null;
+        const starting = !ready && this.#health.entryStarting?.();
+        const secret = ready || starting ? await this.#refreshLocalAccessSecret() : null;
+        const proof = ready ? localBrowserEntryProof(secret, challenge) : null;
+        const startupProof = starting ? localBrowserEntryProof(secret, challenge, { startingInstance: this.#localEntryInstance }) : null;
         response.writeHead(200, {
           "Cache-Control": "no-store",
-          ...(proof ? { "X-Agent-Hub-Entry-Proof": proof, "X-Agent-Hub-Entry-Instance": this.#localEntryInstance } : {}),
+          ...(proof || startupProof ? { "X-Agent-Hub-Entry-Instance": this.#localEntryInstance } : {}),
+          ...(proof ? { "X-Agent-Hub-Entry-Proof": proof } : {}),
+          ...(startupProof ? { "X-Agent-Hub-Starting-Proof": startupProof } : {}),
         });
         response.end();
         return;

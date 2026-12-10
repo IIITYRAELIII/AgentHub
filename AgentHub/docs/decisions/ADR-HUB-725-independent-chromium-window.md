@@ -9,6 +9,12 @@ runtime Job. It owns the persistent app profile and the one Page for as
 long as the user keeps the window open. The ordinary agent browser keeps
 its own profile, Job and lifecycle.
 
+A separate local challenge proof binds startup to the listener instance
+and lets the same Page display the existing startup shell. The worker
+keeps agent calls closed until the listener proves Ready and the local
+session is confirmed. During a same-instance transition to Ready with a
+valid local session, the window leaves the document in place for the
+existing startup screen to clear.
 The worker confirms Ready using the existing local challenge proof. A
 lightweight authenticated readiness probe identifies the listener so even
 a fast in-place restart renews the session and reloads the same route.

@@ -9,6 +9,7 @@ import test from "node:test";
 import { chromium } from "playwright";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { SharedSqliteRecoveryCoordinator } from "../../src/infrastructure/persistence/shared-sqlite-recovery.mjs";
+import { localBrowserEntryProof } from "../../src/infrastructure/network/loopback-web-access.mjs";
 import { createRuntimeHealth } from "../../src/application/runtime-health.mjs";
 import { createLocalWebviewSession } from "../../src/interfaces/web/local-webview-session.mjs";
 import { importCompositionWithPorts } from "../helpers/composition-ports.fixture.mjs";
@@ -153,6 +154,16 @@ test("the same listener activates guarded runtime routes only at ordinary start"
     health, localAccessSecret: secret, telegramRuntime: false });
   t.after(() => server.close());
   const address = await server.start();
+  const challenge = "a".repeat(32);
+  const probe = (extra = {}) => fetch(address.url + "health", {
+    method: "HEAD", headers: { "X-Agent-Hub-Entry-Challenge": challenge, ...extra },
+  });
+  const early = await probe();
+  const instance = early.headers.get("X-Agent-Hub-Entry-Instance");
+  assert.ok(instance);
+  assert.equal(early.headers.get("X-Agent-Hub-Starting-Proof"), localBrowserEntryProof(secret, challenge, { startingInstance: instance }));
+  assert.equal(early.headers.get("X-Agent-Hub-Entry-Proof"), null);
+  assert.equal((await probe({ "X-Forwarded-For": "127.0.0.1" })).headers.get("X-Agent-Hub-Starting-Proof"), null);
   const url = address.url + "api/control";
   const headers = { "Content-Type": "application/json",
     Authorization: `webview ${createLocalWebviewSession(secret).token}` };
@@ -174,6 +185,13 @@ test("the same listener activates guarded runtime routes only at ordinary start"
   assert.equal((await send()).status, 200);
   assert.equal(calls, 1);
   assert.equal((await (await fetch(address.url + "health")).json()).ready, false);
+  assert.equal((await probe()).headers.get("X-Agent-Hub-Starting-Proof"), localBrowserEntryProof(secret, challenge, { startingInstance: instance }));
+  health.completeOperation("database");
+  health.complete();
+  const ready = await probe();
+  assert.equal(ready.headers.get("X-Agent-Hub-Entry-Instance"), instance);
+  assert.equal(ready.headers.get("X-Agent-Hub-Entry-Proof"), localBrowserEntryProof(secret, challenge));
+  assert.equal(ready.headers.get("X-Agent-Hub-Starting-Proof"), null);
   assert.throws(() => server.configureRuntime({ journalDatabase: journal }), /already configured/);
 });
 

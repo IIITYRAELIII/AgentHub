@@ -220,6 +220,10 @@ export class RuntimeHealth {
     return this;
   }
 
+  entryStarting() {
+    return this.#phase === "starting" && this.#startup !== null;
+  }
+
   entryReady() {
     return this.#phase === "complete"
       && [...this.#capabilities.values()].every(item => !item.critical || item.state === "ready" || item.state === "disabled");
