@@ -36,6 +36,8 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
   reads = 0;
   rotateDuringLogin = true;
   const target = entry.origin + "/#/chat/fake";
+  let address = entry.origin + "/#/chat/previous";
+  let reloaded = false;
   await entry.enter({
     request: { post: async (_url, { headers }) => {
       assert.equal(headers.Authorization, "local " + secret);
@@ -44,10 +46,17 @@ test("the Chromium entry identifies Ready listener changes and uses one secret f
   }, {
     goto: async url => {
       assert.equal(url, target);
+      address = url;
+      return null;
+    },
+    reload: async () => {
+      assert.equal(address, target);
+      reloaded = true;
       return { ok: () => true };
     },
-    url: () => target,
+    url: () => address,
   }, target);
+  assert.equal(reloaded, true);
   assert.equal(reads, 1);
   assert.deepEqual(methods, ["HEAD", "HEAD", "HEAD", "HEAD"]);
 });
