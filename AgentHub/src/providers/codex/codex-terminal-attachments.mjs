@@ -110,6 +110,7 @@ export function createCodexTerminalAttachmentResolver({
   knownRolloutPath,
   readRolloutActivity,
   readTerminalRolloutActivity = readRolloutActivity,
+  readAttachmentRecoveryActivity = readRolloutActivity,
   importAttachments,
   retryDelaysMs = CODEX_TERMINAL_ATTACHMENT_RETRY_DELAYS_MS,
   wait = delay,
@@ -117,7 +118,7 @@ export function createCodexTerminalAttachmentResolver({
 }) {
   return async function resolveCodexTerminalAttachments(run, turnId, {
     foreground = false, onRolloutTiming, onRolloutLookup, imageGenerationCount = 0,
-    verifySnapshotCompleteness = false, onSettled,
+    verifySnapshotCompleteness = false, onSettled, onRecoveryCheck,
   } = {}) {
     let bestAttachments = [];
     try {
@@ -150,7 +151,10 @@ export function createCodexTerminalAttachmentResolver({
           || (onRolloutLookup
             ? await onRolloutLookup(() => knownRolloutPath?.(run?.threadId, run?.startedAt))
             : await knownRolloutPath?.(run?.threadId, run?.startedAt));
-        if (!rolloutPath) continue;
+        if (!rolloutPath) {
+          onRecoveryCheck?.("rollout-not-found");
+          continue;
+        }
         const options = {
           ...(onSettled ? { exactTerminalTurnId: normalizedTurnId } : {}),
           freshnessMs: Number.POSITIVE_INFINITY,
@@ -159,7 +163,9 @@ export function createCodexTerminalAttachmentResolver({
         };
         const activity = foreground
           ? await readTerminalRolloutActivity(rolloutPath, options, onRolloutTiming)
-          : await readRolloutActivity(rolloutPath, options);
+          : run?.historicalRecovery === true && onSettled
+            ? await readAttachmentRecoveryActivity(rolloutPath, { ...options, attachmentRecoveryThreadId: run.threadId })
+            : await readRolloutActivity(rolloutPath, options);
         const sources = codexTerminalAttachmentSources(activity, normalizedTurnId);
         for (const source of sources) observedSources?.set(generatedImagePathIdentity(source.value), source);
         const imageTools = imageGenerationTools(activity, normalizedTurnId);
@@ -169,7 +175,9 @@ export function createCodexTerminalAttachmentResolver({
         const pendingImage = (aborted || verifySnapshotCompleteness) && (activity?.ambiguousGeneratedImageOwner
           || activity?.pendingGeneratedImageTurnIds?.includes(normalizedTurnId));
         const expectedImages = Math.max(aborted || onSettled ? imageGenerationCount || 0 : 0,
-          imageTools.filter((item) => item.status === "completed").length);
+          activity.expectedGeneratedImageCount ?? 0, imageTools.filter((item) => item.status === "completed").length);
+        onRecoveryCheck?.(activity.sourceUnavailable ? "rollout-unavailable"
+          : sources.length || pendingImage || expectedImages ? "image-evidence" : "turn-evidence-incomplete");
         if (!sources.length) {
           const settled = aborted
             ? !activity.sourceUnavailable && !pendingImage && !imageTools.length
@@ -204,6 +212,7 @@ export function createCodexTerminalAttachmentResolver({
       }
       return bestAttachments;
     } catch (error) {
+      onRecoveryCheck?.("read-failed");
       logger.error(`Cannot capture terminal attachments for Codex turn ${turnId}:`, error.message);
       return verifySnapshotCompleteness ? bestAttachments : [];
     }

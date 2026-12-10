@@ -15,6 +15,7 @@ import {
 } from "./message-command-ledger-store.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
+export const TASK_SELECTION_STATE_KEY = "task-selection";
 const PROVIDER_MODEL_DEFAULT_KEY_PREFIX = "provider-model-default:";
 const PROVIDER_MODEL_DEFAULT_RECEIPT_LIMIT = 256;
 const PROVIDER_MODEL_DEFAULT_COMMAND_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u;
@@ -164,10 +165,17 @@ function mergeDeferredIntake(value, rows) {
 }
 
 function readMergedRuntimeState(database) {
-  return mergeDeferredIntake(
-    parseStateRow(database.prepare("SELECT value_json FROM runtime_state WHERE key = 'main'").get()),
-    readDeferredIntakeRows(database),
-  );
+  const rows = database.prepare(
+    "SELECT key, value_json, updated_at FROM runtime_state WHERE key IN ('main', ?)",
+  ).all(TASK_SELECTION_STATE_KEY);
+  const main = rows.find(row => row.key === "main");
+  const selection = rows.find(row => row.key === TASK_SELECTION_STATE_KEY);
+  const state = parseStateRow(main);
+  // A full save by an older installed runtime does not consume this key.
+  // Its newer checkpoint then owns the selection as well as the rest of the state.
+  const value = selection && (!main || selection.updated_at >= main.updated_at)
+    ? { ...state, ...parseStateRow(selection) } : state;
+  return mergeDeferredIntake(value, readDeferredIntakeRows(database));
 }
 
 class RuntimeStateWriter {
@@ -502,7 +510,59 @@ export class RuntimeStateStore {
           timing.writerAdmissionDepth = queueDepth;
         }),
       });
-    }, { timeoutMs: 5_000 });
+    }, {
+      timeoutMs: 5_000,
+      onTiming: timing && (({ queueWaitMs }) => { timing.snapshotQueueWaitMs = queueWaitMs; }),
+    });
+  }
+
+  async saveTaskSelection(value, { commandId } = {}) {
+    const content = JSON.stringify(value);
+    const trace = commandId && this.#commandTrace?.startBestEffortSpan?.({
+      commandId, stage: "runtime-task-selection-save", transport: "runtime",
+      metadata: { serializedCodeUnits: content.length },
+    });
+    const metadata = {};
+    const timing = trace && {
+      sync: (_stage, operation) => operation(),
+      writerPosted() {
+        const sentAt = performance.now();
+        const cpu = process.threadCpuUsage?.();
+        const loop = performance.eventLoopUtilization();
+        return reply => {
+          const receivedReplyAt = performance.now();
+          const spentCpu = cpu && process.threadCpuUsage(cpu);
+          const { active, idle } = performance.eventLoopUtilization(loop);
+          Object.assign(metadata, {
+            writerRoundTripMainActiveMs: active,
+            writerRoundTripMainIdleMs: idle,
+            ...(spentCpu ? { writerRoundTripMainCpuMs: (spentCpu.user + spentCpu.system) / 1_000 } : {}),
+          });
+          if (!reply) return;
+          const { receivedAt, replyAt, ...workerTiming } = reply;
+          Object.assign(metadata, workerTiming, {
+            workerRequestTransitMs: Math.max(0, receivedAt - sentAt),
+            workerReplyTransitMs: Math.max(0, receivedReplyAt - replyAt),
+          });
+        };
+      },
+    };
+    let outcome = "failed";
+    try {
+      await this.#snapshotWrites.run(() => this.#writerMutations.run(() => {
+        this.#writer ??= new RuntimeStateWriter(this.#dataDir);
+        return this.#writer.request("save-task-selection", { content }, timing);
+      }, {
+        retryContention: false,
+        onTiming: trace && (({ queueWaitMs }) => { metadata.writerAdmissionWaitMs = queueWaitMs; }),
+      }), {
+        timeoutMs: 5_000,
+        onTiming: trace && (({ queueWaitMs }) => { metadata.snapshotQueueWaitMs = queueWaitMs; }),
+      });
+      outcome = "succeeded";
+    } finally {
+      trace?.finish({ outcome, metadata });
+    }
   }
 
   saveDeferredIntake({ item, destination = "pending", receipt = null }) {

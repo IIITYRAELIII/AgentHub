@@ -20,6 +20,7 @@ export function createCodexAppServerOutput(stdout, { onFrame, onEnd, onFailure }
     onFailure(error);
   };
   const read = (chunk) => {
+    const receivedAt = performance.now();
     const buffer = Uint8Array.from(chunk);
     outstandingBytes += buffer.byteLength;
     peakOutstandingBytes = Math.max(peakOutstandingBytes, outstandingBytes);
@@ -27,7 +28,7 @@ export function createCodexAppServerOutput(stdout, { onFrame, onEnd, onFailure }
       stdout.pause();
       paused = true;
     }
-    worker.postMessage({ chunk: buffer.buffer }, [buffer.buffer]);
+    worker.postMessage({ chunk: buffer.buffer, receivedAt }, [buffer.buffer]);
   };
   const end = () => {
     if (closed || ended) return;
@@ -36,13 +37,13 @@ export function createCodexAppServerOutput(stdout, { onFrame, onEnd, onFailure }
     worker.postMessage({ end: true });
   };
 
-  worker.on("message", ({ chunkBytes, ended: EOF, batch, sentAt }) => {
+  worker.on("message", ({ chunkBytes, ended: EOF, batch, sentAt, receivedAt }) => {
     if (closed) return;
     outstandingBytes -= chunkBytes;
     const deliveryMs = performance.now() - sentAt;
     for (const frame of batch) {
       if (closed) return;
-      onFrame(frame, deliveryMs);
+      onFrame(frame, deliveryMs, receivedAt);
     }
     if (paused && !ended && !closed && outstandingBytes < MAX_IN_TRANSIT_BYTES) {
       paused = false;

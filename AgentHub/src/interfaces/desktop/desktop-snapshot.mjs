@@ -211,6 +211,7 @@ export function createDesktopSnapshotFactory({
   const messagePinDelta = createSnapshotCollectionDelta({ keyOf: (item) => item?.id });
   let catalogRefresh = null;
   let boardStateCache = null;
+  let boardStateRead = null;
 
   function boardRevision() {
     try {
@@ -222,27 +223,42 @@ export function createDesktopSnapshotFactory({
     }
   }
 
-  function boardSnapshotState() {
-    const beforeRevision = boardRevision();
-    if (beforeRevision && boardStateCache?.sourceVersion === beforeRevision) {
-      return boardStateCache;
-    }
-    const state = {
-      // Capture before reading hierarchy so a racing writer cannot certify older data.
-      catalogRevision: board.catalogRevision ?? null,
-      workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
-      workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
-      archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
-      boardTasks: board.snapshot?.({ compactPresentation: true }) ?? [],
-      boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
-      sourceVersion: "",
+  async function readBoardSnapshot(revision) {
+    // This token belongs to the main connection. Read it before dispatch so
+    // it never acknowledges a catalog change newer than the worker snapshot.
+    const catalogRevision = board.catalogRevision ?? null;
+    const result = board.readBoard ? await board.readBoard() : {
+      board: {
+        workspaceFolders: board.workspaceFolderCatalog?.() ?? null,
+        workspaces: board.workspaces?.() ?? catalog.hierarchy?.() ?? [],
+        archivedWorkspaces: board.archivedWorkspaces?.() ?? [],
+        boardTasks: board.snapshot?.({ compactPresentation: true }) ?? [],
+        boardLayout: board.layout?.() ?? { columnOrder: [], notesComment: "" },
+      },
+      workMs: 0,
     };
-    const afterRevision = boardRevision();
-    if (beforeRevision && beforeRevision === afterRevision) {
-      state.sourceVersion = afterRevision;
-      boardStateCache = state;
+    const changed = revision !== boardRevision();
+    const state = { ...result.board, catalogRevision, sourceVersion: changed ? "" : revision };
+    if (state.sourceVersion) boardStateCache = state;
+    return { state, changed, workMs: result.workMs };
+  }
+
+  function readSharedBoardSnapshot() {
+    const revision = boardRevision();
+    if (revision && boardStateCache?.sourceVersion === revision) {
+      return { state: boardStateCache, changed: false, workMs: 0 };
     }
-    return state;
+    boardStateRead ??= readBoardSnapshot(revision).finally(() => { boardStateRead = null; });
+    return boardStateRead;
+  }
+
+  async function boardSnapshotState() {
+    const first = await readSharedBoardSnapshot();
+    if (!first.changed) return { ...first, revisionRetries: 0 };
+    // Refresh once after a racing commit. Each read is already coherent, so
+    // another commit can prevent cache reuse but cannot hold up publication.
+    const next = await readSharedBoardSnapshot();
+    return { state: next.state, workMs: first.workMs + next.workMs, revisionRetries: 1 };
   }
 
   function catalogActiveRun(entry, lastMessage) {
@@ -883,7 +899,24 @@ export function createDesktopSnapshotFactory({
       return finishTiming({ notModified: true, version: knownVersion }, true);
     }
     phaseStartedAt = monotonicNow();
-    const boardState = boardSnapshotState();
+    const boardTrace = settingsTraceId ? commandTrace?.startBestEffortSpan?.({
+      commandId: settingsTraceId, stage: "snapshot-board-read",
+      transport: requestContext?.source || "desktop-control",
+    }) : null;
+    let boardState;
+    try {
+      const result = await boardSnapshotState();
+      boardState = result.state;
+      snapshotTiming.boardReadMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
+      snapshotTiming.boardWorkerMs = Math.round(result.workMs * 10) / 10;
+      boardTrace?.finish({ outcome: "succeeded", metadata: {
+        workerMs: result.workMs, revisionRetries: result.revisionRetries,
+      } });
+    } catch (error) {
+      boardTrace?.finish({ outcome: "failed" });
+      throw error;
+    }
+    phaseStartedAt = monotonicNow();
     const { workspaces } = boardState;
     const visibility = backgroundVisibility();
     const background = visibility?.thread;
@@ -1168,7 +1201,8 @@ export function createDesktopSnapshotFactory({
     phaseStartedAt = monotonicNow();
     const afterRevision = await sourceRevision(revisionParams);
     snapshotTiming.revisionAfterMs = Math.round((monotonicNow() - phaseStartedAt) * 10) / 10;
-    if (beforeRevision !== null && beforeRevision === afterRevision) {
+    if (beforeRevision !== null && beforeRevision === afterRevision
+      && boardState.sourceVersion && boardState.sourceVersion === boardRevision()) {
       versionCache.set(cacheKey, { revision: afterRevision, version, collectionVersions, receiptRequestKey, catalogTerminalReads });
     } else {
       versionCache.delete(cacheKey);

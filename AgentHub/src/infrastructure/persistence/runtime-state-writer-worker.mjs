@@ -1,6 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 
-import { openRuntimeDatabase } from "./runtime-state-store.mjs";
+import { openRuntimeDatabase, TASK_SELECTION_STATE_KEY } from "./runtime-state-store.mjs";
 import { AsyncSqliteMutationQueue } from "./async-sqlite-mutation-queue.mjs";
 
 const RETRY_TIMEOUT_MS = 5_000;
@@ -18,6 +18,12 @@ const writeSnapshot = database.prepare(`
     value_json = excluded.value_json,
     updated_at = excluded.updated_at
 `);
+const writeTaskSelection = database.prepare(`
+  INSERT INTO runtime_state (key, value_json, updated_at)
+  VALUES (?, ?, ?)
+  ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+`);
+const deleteTaskSelection = database.prepare("DELETE FROM runtime_state WHERE key = ?");
 let committedSnapshot;
 
 function snapshotPadding(content) {
@@ -55,6 +61,7 @@ async function saveState(content, timing) {
     // Read under the writer lock so a save from another SQLite connection,
     // including an older runtime, invalidates the last successful commit.
     const dataVersion = readDataVersion.get().data_version;
+    deleteTaskSelection.run(TASK_SELECTION_STATE_KEY);
     if (matchesPrevious && committedSnapshot.dataVersion === dataVersion) {
       return { dataVersion, written: false };
     }
@@ -77,6 +84,13 @@ async function saveState(content, timing) {
 
 async function handle(message, timing) {
   if (message.type === "save-state") return saveState(message.payload.content, timing);
+  if (message.type === "save-task-selection") {
+    return mutations.run(() => {
+      writeTaskSelection.run(TASK_SELECTION_STATE_KEY, message.payload.content, new Date().toISOString());
+    }, { timeoutMs: RETRY_TIMEOUT_MS, onTiming: timing && (({ persistenceMs, contentionWaitMs, attempts }) => {
+      Object.assign(timing, { sqliteWorkMs: persistenceMs, sqliteContentionMs: contentionWaitMs, sqliteAttempts: attempts });
+    }) });
+  }
   if (message.type === "close") {
     database.close();
     return null;
@@ -86,7 +100,7 @@ async function handle(message, timing) {
 
 let queue = Promise.resolve();
 parentPort.on("message", (message) => {
-  const receivedAt = message.type === "save-state" && message.payload.traceTiming ? performance.now() : null;
+  const receivedAt = message.payload.traceTiming ? performance.now() : null;
   queue = queue.then(async () => {
     const timing = receivedAt === null ? null : { receivedAt, workerQueueMs: performance.now() - receivedAt };
     const post = (result) => parentPort.postMessage({

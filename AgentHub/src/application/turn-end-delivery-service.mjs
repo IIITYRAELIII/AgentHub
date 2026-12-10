@@ -11,6 +11,8 @@ const DEFAULT_PROJECTION_RETRY_MAX_MS = 30_000;
 const DEFAULT_PROJECTION_RETRY_LIMIT = 6;
 const MISSING_JOURNAL_PROJECT_RETRY_MS = 5 * 60_000;
 const ATTACHMENT_RECOVERY_RETRY_MS = 30_000;
+const ATTACHMENT_RECOVERY_MAX_QUIET_ATTEMPTS = 7;
+const ATTACHMENT_RECOVERY_MAX_RETRY_MS = 30 * 60_000;
 
 function terminalTraceCommandId(item) {
   const completion = item?.payload?.completion ?? item ?? {};
@@ -643,9 +645,17 @@ export class TurnEndDeliveryService {
       return 0;
     }
     let complete = false;
+    let check = "no-complete-evidence";
+    const span = this.commandTrace?.startBestEffortSpan?.({
+      ...terminalTraceInput("codex-terminal-attachment-recovery", terminal),
+      recordStarted: true,
+    });
+    let outcome = "failed";
+    let retryDelayMs = null;
+    let currentTerminal = terminal;
     try {
-      await this.#measure("codex-terminal-attachment-recovery", terminal, () => (
-        this.reconcileResponseAttachments(job, {
+      try {
+        const result = await this.reconcileResponseAttachments(job, {
           mergeRecovered: true,
           resolveAttachments: () => this.resolveCodexTerminalAttachments(
             { ...job.details, threadId: job.threadId, historicalRecovery: true },
@@ -654,16 +664,36 @@ export class TurnEndDeliveryService {
               imageGenerationCount: job.details.imageGenerationCount,
               verifySnapshotCompleteness: true,
               onRolloutLookup: operation => this.#measureAttachmentLookup(terminal, operation),
+              onRecoveryCheck: result => { check = result; },
               onSettled: () => { complete = true; },
             },
           ),
-        })
-      ));
-    } catch (error) {
-      this.logger.error("Cannot reconcile terminal attachments:", error?.code ?? error?.name);
-      complete = false;
+        });
+        currentTerminal = result?.terminal ?? terminal;
+      } catch (error) {
+        this.logger.error("Cannot reconcile terminal attachments:", error?.code ?? error?.name);
+        complete = false;
+        check = "reconciliation-failed";
+      }
+      const missingGeneratedImage = [currentTerminal.payload?.completion, currentTerminal.payload?.history]
+        .some(item => Array.isArray(item?.responseAttachments) && item.responseAttachments.some(attachment =>
+          attachment?.missing === true && String(attachment.id ?? "").startsWith("codex-generated-")));
+      // Discovery can temporarily lose access to the rollout after the exact
+      // attachment was recorded. That cannot settle this still-missing file.
+      if (missingGeneratedImage) complete = false;
+      const hasImageEvidence = missingGeneratedImage || check === "image-evidence"
+        || job.details.imageGenerationCount > 0 || job.details.generatedImageSources?.length > 0;
+      const previousQuietAttempts = Number.isSafeInteger(job.details.quietAttempts)
+        ? Math.max(0, job.details.quietAttempts) : 0;
+      const quietAttempts = hasImageEvidence ? 0
+        : Math.min(previousQuietAttempts + 1, ATTACHMENT_RECOVERY_MAX_QUIET_ATTEMPTS);
+      if (!complete) retryDelayMs = Math.min(ATTACHMENT_RECOVERY_MAX_RETRY_MS,
+        ATTACHMENT_RECOVERY_RETRY_MS * 2 ** (hasImageEvidence ? 0 : quietAttempts - 1));
+      await store.updateAttachmentRecovery(job, complete ? null : this.now() + retryDelayMs, quietAttempts);
+      outcome = complete ? "succeeded" : "unknown";
+    } finally {
+      span?.finish({ outcome, metadata: { recoveryCheck: complete ? "settled" : check, retryDelayMs } });
     }
-    await store.updateAttachmentRecovery(job, complete ? null : this.now() + ATTACHMENT_RECOVERY_RETRY_MS);
     return 0;
   }
 

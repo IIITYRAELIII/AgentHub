@@ -291,10 +291,11 @@ export class CodexAppServerTransport {
       this.lines = this.createInterfaceImpl({ input: child.stdout });
       this.lines.on("line", (line) => {
         if (this.child !== child) return;
+        const receivedAt = performance.now();
         const wireBytes = Buffer.byteLength(line, "utf8");
         let message;
         try { message = JSON.parse(line); } catch { /* Handled by the normal invalid-frame path. */ }
-        this.#handleFrame({ message, wireBytes });
+        this.#handleFrame({ message, wireBytes }, null, receivedAt);
       });
     } else {
       let processClosed = false;
@@ -320,8 +321,8 @@ export class CodexAppServerTransport {
       });
       try {
         this.lines = createCodexAppServerOutput(child.stdout, {
-          onFrame: (frame, deliveryMs) => {
-            if (this.child === child) this.#handleFrame(frame, deliveryMs);
+          onFrame: (frame, deliveryMs, receivedAt) => {
+            if (this.child === child) this.#handleFrame(frame, deliveryMs, receivedAt);
           },
           onEnd: () => {
             outputEnded = true;
@@ -420,7 +421,7 @@ export class CodexAppServerTransport {
         this.#assertRejoinProcess(release);
         const result = await this.#request("thread/resume",
           explicitResume ? params : { threadId, excludeTurns: true, ...(params.cwd ? { cwd: params.cwd } : {}) },
-          explicitResume ? options : undefined);
+          explicitResume ? options : { observeTiming: options.observeTiming });
         if (result?.thread?.id !== threadId) throw new Error("Codex resumed a different Thread");
         if (this.#releasedThreads.get(threadId) === release) this.#releasedThreads.delete(threadId);
         return result;
@@ -458,7 +459,7 @@ export class CodexAppServerTransport {
     }
   }
 
-  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch } = {}, wireObservation = null) {
+  #request(method, params, { timeoutMs = null, priority = null, beforeDispatch, observeTiming } = {}, wireObservation = null) {
     if (!this.child || this.child === this.endingChild) {
       const error = new Error("Codex App Server is not running");
       error.deliveryOutcome = "not-sent";
@@ -482,7 +483,10 @@ export class CodexAppServerTransport {
         reject,
         timer: null,
         queuedAt: performance.now(),
+        ...(observeTiming ? { queueDepth: REQUEST_PRIORITIES.reduce(
+          (total, lane) => total + this.requestQueues[lane].length, 0) } : {}),
         wireObservation,
+        observeTiming,
       };
       request.timer = setTimeout(() => this.#expireRequest(request), request.timeoutMs);
       this.requestQueues[normalizedPriority].push(request);
@@ -493,9 +497,10 @@ export class CodexAppServerTransport {
   #expireRequest(request) {
     const pending = this.pending.get(request.id);
     const dispatched = Boolean(pending);
+    let finishedAt;
     if (pending) {
       this.pending.delete(request.id);
-      this.#releaseRequest(pending);
+      finishedAt = this.#releaseRequest(pending);
     } else {
       const queue = this.requestQueues[request.priority];
       const index = queue.findIndex((queued) => queued.id === request.id);
@@ -516,6 +521,7 @@ export class CodexAppServerTransport {
     const error = new Error(`Codex RPC ${request.method} timed out after ${request.timeoutMs} ms`);
     error.deliveryOutcome = dispatched ? "unknown" : "not-sent";
     error.uncertain = dispatched;
+    this.#reportRequestTiming(request, error.deliveryOutcome, "timeout", { finishedAt });
     request.reject(error);
     Promise.resolve(this.onTimeout?.({
       id: request.id,
@@ -596,13 +602,15 @@ export class CodexAppServerTransport {
     const metadataResume = request.method === "thread/resume" && request.params?.excludeTurns === true;
     try {
       if (metadataResume) this.lines?.recordMetadataResume?.(request.id);
-      this.#write({ method: request.method, id: request.id, params: request.params });
+      this.#write({ method: request.method, id: request.id, params: request.params },
+        request.observeTiming ? request : null);
     } catch (error) {
       if (metadataResume) this.lines?.forgetMetadataResume?.(request.id);
       this.pending.delete(request.id);
-      this.#releaseRequest(request);
+      const finishedAt = this.#releaseRequest(request);
       error.deliveryOutcome = "not-sent";
       error.uncertain = false;
+      this.#reportRequestTiming(request, "not-sent", "write-failed", { finishedAt });
       request.reject(error);
     }
   }
@@ -610,7 +618,10 @@ export class CodexAppServerTransport {
   #releaseRequest(request) {
     clearTimeout(request.timer);
     this.activeRequests[request.priority] = Math.max(0, this.activeRequests[request.priority] - 1);
+    // Draining can synchronously serialize the next request.
+    const finishedAt = request.observeTiming ? performance.now() : undefined;
     this.#drainRequestQueue();
+    return finishedAt;
   }
 
   notify(method, params = {}) {
@@ -865,16 +876,44 @@ export class CodexAppServerTransport {
     }
   }
 
-  #write(message) {
+  #write(message, timing = null) {
     if (!this.child || this.child === this.endingChild) throw new Error("Codex App Server is not running");
     if (typeof this.child.send === "function") {
+      if (timing) timing.writeAt = performance.now();
       this.child.send(message);
       return;
     }
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    const line = `${JSON.stringify(message)}\n`;
+    if (!timing) {
+      this.child.stdin.write(line);
+      return;
+    }
+    timing.writeAt = performance.now();
+    this.child.stdin.write(line, (error) => {
+      if (!error) timing.writeCompletedAt = performance.now();
+    });
   }
 
-  #handleFrame({ message, wireBytes, assemblyMs, measureBytesMs, parseMs }, deliveryMs = null) {
+  #reportRequestTiming(request, disposition, reason, timing = {}) {
+    if (!request.observeTiming) return;
+    const { finishedAt = performance.now(), receivedAt, assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes } = timing;
+    const elapsed = (start, end) => start == null || end == null ? null : Math.max(0, end - start);
+    try {
+      request.observeTiming({
+        method: request.method, requestId: request.id, generation: request.generation, disposition, reason,
+        durationMs: elapsed(request.queuedAt, finishedAt),
+        queueDepth: request.queueDepth,
+        queueMs: elapsed(request.queuedAt, request.sentAt ?? finishedAt),
+        prepareWriteMs: elapsed(request.sentAt, request.writeAt),
+        stdinWriteMs: elapsed(request.writeAt, request.writeCompletedAt),
+        writeToStdoutMs: elapsed(request.writeAt, receivedAt),
+        stdoutHandlingMs: elapsed(receivedAt, finishedAt),
+        assemblyMs, measureBytesMs, parseMs, deliveryMs, wireBytes,
+      });
+    } catch { /* Timing is best effort, independent of the owning request. */ }
+  }
+
+  #handleFrame({ message, wireBytes, assemblyMs, measureBytesMs, parseMs }, deliveryMs = null, receivedAt = null) {
     this.memoryDiagnostics.wireBytes += wireBytes;
     this.memoryDiagnostics.wireMessages += 1;
     if (!message || typeof message !== "object" || Array.isArray(message)) {
@@ -912,7 +951,9 @@ export class CodexAppServerTransport {
         bytes: wireBytes, requestId: pending.id, generation: pending.generation,
       });
       this.pending.delete(message.id);
-      this.#releaseRequest(pending);
+      const finishedAt = this.#releaseRequest(pending);
+      this.#reportRequestTiming(pending, message.error ? "rejected" : "succeeded", "response",
+        { finishedAt, receivedAt, wireBytes, assemblyMs, measureBytesMs, parseMs, deliveryMs });
       if (message.error) {
         const error = new Error(message.error.message ?? JSON.stringify(message.error));
         if (message.error.code !== undefined) error.code = message.error.code;
@@ -978,6 +1019,7 @@ export class CodexAppServerTransport {
       const error = new Error(`Codex app-server stopped (${detail})`);
       error.deliveryOutcome = "unknown";
       error.uncertain = true;
+      this.#reportRequestTiming(pending, "unknown", "process-exit");
       pending.reject(error);
     }
     this.pending.clear();
@@ -987,6 +1029,7 @@ export class CodexAppServerTransport {
         const error = new Error(`Codex app-server stopped (${detail})`);
         error.deliveryOutcome = "not-sent";
         error.uncertain = false;
+        this.#reportRequestTiming(queued, "not-sent", "process-exit");
         queued.reject(error);
       }
       this.requestQueues[priority] = [];

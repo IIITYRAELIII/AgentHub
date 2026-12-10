@@ -1,10 +1,12 @@
 import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
 import { serialize, deserialize } from "node:v8";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { setImmediate } from "node:timers/promises";
+import { parse as parseJavaScript } from "acorn";
 
 import { uuidV7TimestampMs } from "./codex-subagent-accounting.mjs";
 import { IMAGE_GENERATION_ESTIMATE_CREDITS } from "../../domain/codex-usage-estimate.mjs";
@@ -260,7 +262,40 @@ function entryTurnId(entry) {
   ).trim();
 }
 
-function imageGenerationCallId(entry) {
+const EXEC_IMAGE_GENERATION_TOOL = "image_gen__imagegen";
+
+function execCallsImageGeneration(source) {
+  if (!source.includes(EXEC_IMAGE_GENERATION_TOOL)) return false;
+  let syntax;
+  try {
+    syntax = parseJavaScript(source, {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return false;
+  }
+  const pending = [syntax];
+  while (pending.length) {
+    const node = pending.pop();
+    const target = node.type === "CallExpression" ? node.callee : null;
+    if (target?.type === "MemberExpression" && target.object.type === "Identifier"
+      && target.object.name === "tools"
+      && (target.computed
+        ? target.property.type === "Literal" && target.property.value === EXEC_IMAGE_GENERATION_TOOL
+        : target.property.name === EXEC_IMAGE_GENERATION_TOOL)) return true;
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child?.type) pending.push(child);
+      } else if (value?.type) pending.push(value);
+    }
+  }
+  return false;
+}
+
+export function imageGenerationCallId(entry) {
   const payload = entry?.payload ?? {};
   const payloadType = String(payload.type ?? "");
   if (entry?.type !== "response_item"
@@ -271,8 +306,8 @@ function imageGenerationCallId(entry) {
   const input = String(payload.input ?? payload.arguments ?? "");
   return callId && (
     name === "imagegen"
-    || name === "image_gen__imagegen"
-    || /\btools\.image_gen__imagegen\s*\(/u.test(input)
+    || name === EXEC_IMAGE_GENERATION_TOOL
+    || (name === "exec" && execCallsImageGeneration(input))
   ) ? callId : "";
 }
 
@@ -286,7 +321,23 @@ function generatedImagePathsFromText(value) {
   return [...new Set(paths)];
 }
 
-function generatedImageOutputPaths(entry) {
+export function rememberCodexCommandOnlyCall(calls, entry, imageCallId) {
+  const payload = entry?.payload;
+  if (entry?.type !== "response_item" || !String(payload?.type ?? "").endsWith("_call")) return;
+  const callId = String(payload.call_id ?? "").trim();
+  if (!callId) return;
+  if (imageCallId) {
+    calls.delete(callId);
+    return;
+  }
+  const name = String(payload.name ?? "").trim().toLowerCase();
+  if (!["exec", "exec_command", "write_stdin"].includes(name)) return;
+  // The result can arrive after later calls or in a later scan of this file.
+  // Preserve the known origin so replay cannot look like a legacy result.
+  calls.add(callId);
+}
+
+export function generatedImageOutputPaths(entry, commandOnlyCalls) {
   const payload = entry?.payload ?? {};
   if (entry?.type === "event_msg" && payload.type === "item_completed") {
     const item = payload.item;
@@ -305,6 +356,8 @@ function generatedImageOutputPaths(entry) {
     "function_call_output",
     "functionCallOutput",
   ].includes(String(payload.type ?? ""))) return [];
+  // Shell output can print complete image-tool fixtures from source files.
+  if (commandOnlyCalls.has(String(payload.call_id ?? "").trim())) return [];
   const blocks = Array.isArray(payload.output)
     ? payload.output
     : Array.isArray(payload.content) ? payload.content : [];
@@ -620,6 +673,7 @@ function createTurnAccumulator(turnId) {
   const mcpCalls = new Map();
   const patches = [];
   const imageGenerationCalls = new Map();
+  const commandOnlyCalls = new Set();
   const completedImageGenerationCalls = new Set();
   const generatedImageSources = new Set();
   const spawnedSubagents = new Map();
@@ -690,6 +744,7 @@ function createTurnAccumulator(turnId) {
       serviceTier = String(entry.payload?.service_tier ?? latestServiceTier).trim() || "default";
     }
     const imageCallId = imageGenerationCallId(entry);
+    rememberCodexCommandOnlyCall(commandOnlyCalls, entry, imageCallId);
     if (imageCallId && exactTurnId) {
       rememberImageGenerationCallOwner(imageGenerationCalls, imageCallId, exactTurnId);
     }
@@ -702,7 +757,7 @@ function createTurnAccumulator(turnId) {
         completedImageGenerationCalls.add(completedImageId);
       }
     }
-    const generatedPaths = generatedImageOutputPaths(entry);
+    const generatedPaths = generatedImageOutputPaths(entry, commandOnlyCalls);
     if (generatedPaths.length) {
       const callId = String(entry.payload?.call_id ?? "").trim();
       const attributedTurnId = exactTurnId
@@ -987,15 +1042,20 @@ export async function readCodexRecentTerminalTurns(transcriptPath, {
   );
 }
 
-async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, { signal, onRead } = {}) {
+async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_INFINITY, {
+  signal, onRead, acceptBytes,
+} = {}) {
   let pendingParts = [];
   let pendingLength = 0;
   let bytesRead = 0;
 
   const acceptLine = (buffer, start, end) => {
     if (end === start || (end === start + 1 && buffer[start] === 0x0d)) return;
+    if (acceptBytes && !acceptBytes(buffer.subarray(start, end))) return;
     try {
-      acceptEntry(JSON.parse(buffer.toString("utf8", start, end)));
+      const entry = JSON.parse(buffer.toString("utf8", start, end));
+      if (acceptBytes) acceptEntry(entry, buffer.subarray(start, end));
+      else acceptEntry(entry);
     } catch {
       // Ignore one malformed complete line without losing later JSONL records.
     }
@@ -1035,6 +1095,64 @@ async function scanJsonlChunks(input, acceptEntry, byteLimit = Number.POSITIVE_I
       ? pendingParts[0]
       : Buffer.concat(pendingParts, pendingLength),
   };
+}
+
+const ATTACHMENT_RECOVERY_RECORD_MARKERS = [
+  "task_started", "task_complete", "turn_aborted", "imagegen", "image_generation_end",
+  '"exec"', '"exec_command"', '"write_stdin"',
+  "image_gen.generation", "custom_tool_call_output", "customToolCallOutput",
+  "function_call_output", "functionCallOutput", "\\u",
+].map(value => Buffer.from(value));
+
+export async function scanCodexAttachmentRecoveryRollout(input, state) {
+  const { turns, owners, resolvedImageResults, commandOnlyCalls } = state;
+  const ensureTurn = id => {
+    if (!turns.has(id)) turns.set(id, {
+      started: false, status: "", completed: new Set(), paths: new Set(), pending: new Set(),
+    });
+    return turns.get(id);
+  };
+  const accept = (entry, bytes) => {
+    const lifecycle = entry?.type === "event_msg" ? entry.payload?.type : "";
+    const lifecycleId = lifecycle ? String(entry.payload?.turn_id ?? "").trim() : "";
+    if (lifecycleId && lifecycle === "task_started") ensureTurn(lifecycleId).started = true;
+    const status = lifecycleTerminalStatus(lifecycle, entry?.payload);
+    if (lifecycleId && status) ensureTurn(lifecycleId).status = status;
+
+    const exactId = entryTurnId(entry);
+    const callStarted = imageGenerationCallId(entry);
+    rememberCodexCommandOnlyCall(commandOnlyCalls, entry, callStarted);
+    if (callStarted && exactId) {
+      rememberImageGenerationCallOwner(owners, callStarted, exactId);
+      ensureTurn(exactId).pending.add(callStarted);
+    }
+    const completedId = completedImageGenerationId(entry);
+    const paths = generatedImageOutputPaths(entry, commandOnlyCalls);
+    if (!completedId && !paths.length) return;
+    const callId = String(entry.payload?.call_id ?? "").trim();
+    const ownerId = exactId || imageGenerationCallOwnerTurnId(owners, callId);
+    const digest = callId && createHash("sha256").update(bytes).digest("hex");
+    const previousOwner = digest && resolvedImageResults.get(digest);
+    if (previousOwner) {
+      if ((ownerId && ownerId !== previousOwner) || (!ownerId && owners.has(callId))) state.ambiguousImage = true;
+      return;
+    }
+    if (!ownerId) {
+      state.ambiguousImage = true;
+      return;
+    }
+    const turn = ensureTurn(ownerId);
+    if (digest) resolvedImageResults.set(digest, ownerId);
+    if (completedId) turn.completed.add(completedId);
+    for (const file of paths) turn.paths.add(file);
+    if (paths.length) {
+      consumeImageGenerationCallOwner(owners, callId, ownerId);
+      turn.pending.delete(callId);
+    }
+  };
+  return scanJsonlChunks(input, accept, Number.POSITIVE_INFINITY, {
+    acceptBytes: line => ATTACHMENT_RECOVERY_RECORD_MARKERS.some(marker => line.includes(marker)),
+  });
 }
 
 export async function scanCodexTerminalEventsFromOffset(transcriptPath, {
@@ -1267,6 +1385,7 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
   const imageGenerationCalls = restoredImageGenerationCallOwners(
     resumeState?.imageGenerationCalls,
   );
+  const commandOnlyCalls = new Set(resumeState?.commandOnlyCalls ?? []);
   const observedGeneratedImages = new Map();
   const knownSkills = new Set(resumeState?.knownSkills ?? []);
   let latestResponseTurnId = String(resumeState?.latestResponseTurnId ?? "").trim();
@@ -1376,6 +1495,7 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
       ).trim() || "default";
     }
     const imageCallId = imageGenerationCallId(entry);
+    rememberCodexCommandOnlyCall(commandOnlyCalls, entry, imageCallId);
     if (imageCallId && exactTurnId) {
       rememberImageGenerationCallOwner(imageGenerationCalls, imageCallId, exactTurnId);
     }
@@ -1388,7 +1508,7 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
       if (turn) turn.imageGenerationCalls.add(completedImageId);
       touch(turn, timestamp);
     }
-    const generatedPaths = generatedImageOutputPaths(entry);
+    const generatedPaths = generatedImageOutputPaths(entry, commandOnlyCalls);
     if (generatedPaths.length) {
       const callId = String(entry.payload?.call_id ?? "").trim();
       const ownerTurnId = exactTurnId
@@ -1520,6 +1640,7 @@ export async function scanCodexHistoricalRollout(transcriptPath, {
       turns: activeResults,
       activeTurnIds: [...activeTurnIds],
       imageGenerationCalls: [...imageGenerationCalls.entries()],
+      commandOnlyCalls: [...commandOnlyCalls],
       knownSkills: [...knownSkills],
       latestResponseTurnId,
       latestStartedTurnId,

@@ -1122,16 +1122,17 @@ export class ProviderTurnTerminalStore {
     });
   }
 
-  updateAttachmentRecovery(value, retryAtMs) {
+  updateAttachmentRecovery(value, retryAtMs, quietAttempts = 0) {
     const { provider, threadId, turnId } = identity(value);
     return this.#enqueue(() => {
       const database = this.#database();
       try {
         database.prepare(`
           UPDATE codex_terminal_attachment_recovery
-          SET retry_at_ms = ?, details_json = CASE WHEN ? IS NULL THEN '{}' ELSE details_json END
+          SET retry_at_ms = ?, details_json = CASE WHEN ? IS NULL THEN '{}'
+            ELSE json_set(details_json, '$.quietAttempts', ?) END
           WHERE provider = ? AND thread_id = ? AND turn_id = ? AND retry_at_ms IS NOT NULL
-        `).run(retryAtMs, retryAtMs, provider, threadId, turnId);
+        `).run(retryAtMs, retryAtMs, quietAttempts, provider, threadId, turnId);
       } finally {
         database.close();
       }

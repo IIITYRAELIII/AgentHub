@@ -607,6 +607,18 @@ export class WorkspaceCatalogStore {
     this.#idFactory = idFactory;
   }
 
+  static readDesktopBoard(databaseFile, readerDatabase) {
+    // Borrow the worker's read transaction so the catalog and cards use the
+    // same WAL snapshot. The Task Board store owns the connection.
+    const catalog = new WorkspaceCatalogStore({ databaseFile, readOnly: true });
+    catalog.#database = readerDatabase;
+    return {
+      workspaces: catalog.hierarchy(),
+      workspaceFolders: catalog.workspaceFolderCatalog(),
+      archivedWorkspaces: catalog.archivedWorkspaces(),
+    };
+  }
+
   async load({ onTiming } = {}) {
     if (this.#readOnly) {
       this.#open();

@@ -31,14 +31,24 @@ function observeRuntimeSave(trace, waiters) {
     },
     writerPosted() {
       const before = performance.now();
+      const cpu = process.threadCpuUsage?.();
+      const loop = performance.eventLoopUtilization();
       return (timing) => {
         const received = performance.now();
         writerReplyWaitMs = received - before;
+        const consumed = cpu && process.threadCpuUsage(cpu);
+        const { active, idle } = performance.eventLoopUtilization(loop);
+        writer = {
+          writerRoundTripMainActiveMs: active,
+          writerRoundTripMainIdleMs: idle,
+          ...(consumed ? { writerRoundTripMainCpuMs: (consumed.user + consumed.system) / 1_000 } : {}),
+        };
         if (!timing) return;
         const { receivedAt, replyAt, ...work } = timing;
-        writer = { ...work,
+        Object.assign(writer, work, {
           requestTransitMs: Math.max(0, receivedAt - before),
-          replyTransitMs: Math.max(0, received - replyAt) };
+          replyTransitMs: Math.max(0, received - replyAt),
+        });
       };
     },
     finish(outcome) {
@@ -60,6 +70,7 @@ function observeRuntimeSave(trace, waiters) {
             metadata: { operationSpanId, startedAtMs, queueWaitMs: started - waiter.enqueuedAt, batchQueueWaitMs,
               waiters: waiters.length, phases, ledger, writerReplyWaitMs, writer,
               serializedCodeUnits: this.serializedCodeUnits,
+              snapshotQueueWaitMs: this.snapshotQueueWaitMs,
               writerAdmissionWaitMs: this.writerAdmissionWaitMs, writerAdmissionDepth: this.writerAdmissionDepth } });
         }
       } catch { /* Diagnostics cannot change the persistence result. */ }

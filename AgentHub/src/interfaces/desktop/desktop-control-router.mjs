@@ -237,7 +237,7 @@ export function createDesktopControlRouter({
       metadata: { action, receivedAtMs, handlerEnteredAtMs },
       recordStarted: true,
     });
-    const invokeHandler = () => action === "deferred-input"
+    const invokeHandler = () => ["deferred-input", "rate-limit-history"].includes(action)
       ? handler(resolvedParams, context, {
         commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
       })
@@ -309,7 +309,7 @@ export function createDesktopControlRouter({
       if (snapshotTiming && Number.isFinite(snapshotTiming.totalMs) && snapshotTiming.totalMs >= 0) {
         const phases = {};
         for (const key of [
-          "revisionBeforeMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
+          "revisionBeforeMs", "boardReadMs", "boardWorkerMs", "taskProjectionMs", "telemetryMs", "serverStateMs",
           "messageReceiptProjectionMs", "stateAssemblyMs", "versioningMs", "revisionAfterMs",
         ]) {
           const value = snapshotTiming[key];

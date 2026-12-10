@@ -215,6 +215,17 @@ export class CodexTurnService {
         transport: "codex-app-server",
         metadata: { provider: "codex", runId: run.id, threadId: run.threadId },
       });
+      const rpcOptions = d.commandTrace ? {
+        observeTiming: ({ durationMs, queueDepth, disposition, ...metadata }) => d.commandTrace.recordBestEffort?.({
+          commandId: String(run.clientUserMessageId ?? ""),
+          stage: "codex-rpc-transport",
+          transport: "codex-app-server",
+          outcome: disposition === "succeeded" || disposition === "unknown" ? disposition : "failed",
+          monotonicDurationMs: durationMs,
+          queueDepth,
+          metadata: { ...metadata, disposition, threadId: run.threadId },
+        }),
+      } : undefined;
       const result = await startCodexTurnWithRecovery({
         threadId: run.threadId,
         startTurn: () => {
@@ -234,13 +245,13 @@ export class CodexTurnService {
             }),
             ...codexTurnSandboxSettings(sandboxMode, workspaceWriteRoot ?? run.projectRoot,
               visualizationDirectory, d.commandSpoolDirectory, [cwd, taskEditDirectory]),
-          });
+          }, rpcOptions);
         },
         resume: (params) => d.sendRpc("thread/resume", {
           ...params,
           ...(cwd ? { cwd } : {}),
           ...codexThreadSandboxSettings(sandboxMode),
-        }),
+        }, rpcOptions),
       });
       const turnId = String(result?.turn?.id ?? result?.turnId ?? "").trim();
       if (!turnId) throw turnNotMaterializedError("");

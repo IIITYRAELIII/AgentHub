@@ -351,6 +351,9 @@ one effect, a durable terminal result and refusal after revision drift.
 Persist required receipts promptly and move optional hydration off the critical
 path. Use a targeted read or a real incremental cursor. Measure queue, I/O,
 commit and client paint by original ID, including independent Stop or another Stream.
+For a slow limits read, measure store admission, reader startup, SQLite work,
+worker delivery and the parallel OpenCode lookup under the original request.
+Hold a queued operation and fail a reader or provider branch independently.
 Paint the first committed history page without waiting for provider refresh.
 Seek a single turn for trace details; replaying the complete log blocks opening.
 Fast terminal projection wakes can repeatedly reclaim old completions whose
@@ -408,6 +411,53 @@ its own installer and reader, including a save followed by reopening.
 Keep the stable completion bytes before frequently edited fields in a large
 runtime snapshot. Measure WAL growth with different UTF-8 sizes and check
 that a snapshot crossing a size boundary still reopens in the old reader.
+An ordinary Stream selection must not serialize or rewrite retained runs.
+Exercise two successive clicks, a failed scoped write, a cold reopen, and
+a later full checkpoint. Keep the write under the runtime SQLite owner and
+compare committed snapshot bytes and the original selection trace.
+A compact Desktop snapshot can still hold the main loop while reading all Task
+cards. Compare real SQLite selection acknowledgments with a cold board read
+in progress. Keep card ordering, details revisions, and collection deltas
+identical. Move a card and change its column while the worker result is held.
+Read cards, Workspace catalog and layout in one read transaction. Recheck a
+racing commit with one more read. When unrelated WAL commits overlap every
+attempt, return the coherent result without caching it. Verify both v3 and v4.
+Terminal attachment searches without image evidence must not repeat at a
+fixed rate indefinitely. Reopen SQLite between timed attempts and prove
+that a late exact generated file updates the same attachment once. An exact
+generated attachment already recorded as missing retains the short interval
+through reopen and transient rollout loss. Repeating the lookup must not
+reproject an unchanged attachment or settle it from a scan with no file.
+If a command prints a test fixture containing an image-tool result, match
+the output to its command call ID before treating the quoted path as an image.
+Exercise an exact text turn with a quoted path and a genuine ImageGen call
+through the same exec tool using module syntax such as import.meta. Repeat with
+the invocation printed as text or in a comment, and append the command's result
+after more than 128 other calls.
+Confirm attachment recovery closes the text turn and still imports the genuine
+output. Exercise both rollout readers: the small-file reader includes the
+activity list, where a quoted tool reference must not look like a completed
+ImageGen call and keep recovery scheduled. Keep legacy results available when
+the source contains no call record.
+On a large Codex rollout, the bounded tail may omit the exact terminal even
+when the journal is present. Exercise the background queue with older turns
+before that tail. Verify an exact no-image final settles, an image still
+imports, and outstanding generation or a foreign session stays pending.
+Read the large file once for its queued turns on the same revision. When
+the file grows, verify its old bytes once with a streaming digest and parse
+only the appended records if the digest matches. Replace a terminal or turn
+a neutral record into an exact image result in the middle, then append. The
+old terminal or an old absence of images must not settle recovery. Replay a
+byte-identical image result without a turn ID after its call was consumed and
+keep both the original and an unrelated text turn settleable. Keep independent
+activity reads responsive.
+For slow Codex turn acceptance, trace each actual start or resume RPC under
+the original command. Distinguish scheduler wait, stdin write, reply arrival
+and stdout processing. Time from writing to the stdout read includes local
+pipe and scheduling time as well as work in App Server.
+End the current RPC interval before releasing its slot to the next dispatch.
+Hold two requests on one slot and delay the second serialization. Verify that
+the delay belongs to the second request and that both trace intervals add up.
 Journal statistics already count local turns from the canonical ledger. Skip
 those copies in sync fact reads and reuse prepared remote facts only across an
 exact revision. Exercise local writes, remote writes through another connection,

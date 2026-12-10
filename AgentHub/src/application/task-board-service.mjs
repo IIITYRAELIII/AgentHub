@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Worker } from "node:worker_threads";
 
 import { taskAttachmentDescriptors } from "../domain/attachment-files.mjs";
 import { normalizedTaskBucket, normalizedTaskText, taskDisplayText } from "../domain/task-board-task.mjs";
@@ -19,12 +20,107 @@ function withPinnedLast(order, workspaceId) {
   return [...order.filter((id) => id !== workspaceId), workspaceId];
 }
 
+function taskBoardColumnOrder(store, workspaces) {
+  return withPinnedLast(
+    store.orderedColumnIds(workspaces.map((workspace) => workspace.id)),
+    pinnedLastWorkspaceId(workspaces),
+  );
+}
+
+function orderTaskBoardWorkspaces(workspaces, order) {
+  const position = new Map(order.map((id, index) => [id, index]));
+  return workspaces.slice().sort((left, right) => position.get(left.id) - position.get(right.id));
+}
+
+function projectTaskBoardLayout(store, order) {
+  return {
+    columnOrder: order.map((id) => id === "notes" ? "notes" : "workspace:" + id),
+    notesComment: store.notesComment(),
+  };
+}
+
+export function projectDesktopTaskBoard(store, readCatalog, readCards) {
+  const catalog = readCatalog();
+  const order = taskBoardColumnOrder(store, catalog.workspaces);
+  return {
+    ...catalog,
+    workspaces: orderTaskBoardWorkspaces(catalog.workspaces, order),
+    boardTasks: readCards(),
+    boardLayout: projectTaskBoardLayout(store, order),
+  };
+}
+
 function publicTaskCard(task) {
   const sourceDetails = { ...(task.sourceDetails ?? {}) };
   const attachments = taskAttachmentDescriptors(task);
   delete sourceDetails.attachments;
   delete sourceDetails.dashboardCommandId;
   return { ...task, sourceDetails, attachments, text: taskDisplayText(task) };
+}
+
+export function projectTaskBoardCards(tasks, { includeDetails = false, compactPresentation = false } = {}) {
+  return tasks.map(task => {
+    const card = publicTaskCard(task);
+    if (!compactPresentation || includeDetails) return card;
+    const { rawText, correctedText, description, ...summary } = card;
+    return { ...summary, text: card.title, presentationDeferred: true,
+      ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
+  });
+}
+
+// Cache misses share one reader owned by the Desktop snapshot path.
+export function createTaskBoardCardReader(databaseFile) {
+  let worker = null;
+  let pending = null;
+  let closed = false;
+
+  function open() {
+    const current = new Worker(new URL("./task-board-snapshot-worker.mjs", import.meta.url), {
+      workerData: { databaseFile },
+    });
+    let failure;
+    current.once("error", error => { failure = error; });
+    current.once("exit", () => {
+      if (worker !== current) return;
+      worker = null;
+      pending?.reject(failure ?? new Error("Task Board reader exited before replying"));
+      pending = null;
+    });
+    current.on("message", ({ result, error }) => {
+      if (worker !== current || !pending) return;
+      const request = pending;
+      pending = null;
+      current.unref();
+      if (error) request.reject(Object.assign(new Error(error.message), { code: error.code }));
+      else request.resolve(result);
+    });
+    return current;
+  }
+
+  return {
+    read() {
+      if (closed) return Promise.reject(new Error("Task Board reader is closed"));
+      if (pending) return pending.promise;
+      worker ??= open();
+      worker.ref();
+      const request = {};
+      request.promise = new Promise((resolve, reject) => Object.assign(request, { resolve, reject }));
+      pending = request;
+      try {
+        worker.postMessage(null);
+      } catch (error) {
+        pending = null;
+        worker.unref();
+        request.reject(error);
+      }
+      return request.promise;
+    },
+    async close() {
+      closed = true;
+      await pending?.promise.catch(() => {});
+      await worker?.terminate();
+    },
+  };
 }
 
 export class TaskBoardService {
@@ -38,6 +134,7 @@ export class TaskBoardService {
     autoPlaceConfidence = 0.82,
     logger = console,
     recordEvent = null,
+    desktopDatabaseFile = null,
   } = {}) {
     for (const name of [
       "create", "task", "list", "move", "markStarted", "orderedColumnIds", "moveColumn",
@@ -47,6 +144,7 @@ export class TaskBoardService {
     if (typeof workspaceCatalog?.hierarchy !== "function") throw new TypeError("workspaceCatalog is required");
     this.store = typeof store.runMutation === "function" ? createTaskBoardMutationOwner(store) : store;
     this.workspaceCatalog = workspaceCatalog;
+    this.desktopCardReader = desktopDatabaseFile ? createTaskBoardCardReader(desktopDatabaseFile) : null;
     this.classify = typeof classify === "function" ? classify : null;
     const confidence = Number(autoPlaceConfidence);
     this.autoPlaceConfidence = Number.isFinite(confidence)
@@ -115,36 +213,35 @@ export class TaskBoardService {
   retentionTasks() { return this.store.retentionTasks(); }
 
   snapshot({ includeDetails = false, compactPresentation = false } = {}) {
-    return this.store.list({ includeDetails, compactPresentation }).map(task => {
-      const card = publicTaskCard(task);
-      if (!compactPresentation || includeDetails) return card;
-      const { rawText, correctedText, description, ...summary } = card;
-      return { ...summary, text: card.title, presentationDeferred: true,
-        ...(description ? { descriptionPreview: description.slice(0, 320) } : {}) };
+    return projectTaskBoardCards(this.store.list({ includeDetails, compactPresentation }), {
+      includeDetails, compactPresentation,
     });
+  }
+
+  readDesktopBoard() {
+    if (this.desktopCardReader) return this.desktopCardReader.read();
+    return {
+      board: projectDesktopTaskBoard(this.store, () => ({
+        workspaces: this.workspaceCatalog.hierarchy(),
+        workspaceFolders: this.workspaceCatalog.workspaceFolderCatalog?.() ?? null,
+        archivedWorkspaces: this.workspaceCatalog.archivedWorkspaces?.() ?? [],
+      }), () => this.snapshot({ compactPresentation: true })),
+      workMs: 0,
+    };
+  }
+
+  closeDesktopCards() {
+    return this.desktopCardReader?.close();
   }
 
   workspaces() {
     const workspaces = this.workspaceCatalog.hierarchy();
-    const order = withPinnedLast(
-      this.store.orderedColumnIds(workspaces.map((workspace) => workspace.id)),
-      pinnedLastWorkspaceId(workspaces),
-    );
-    const position = new Map(order.map((id, index) => [id, index]));
-    return workspaces.slice().sort((left, right) => position.get(left.id) - position.get(right.id));
+    return orderTaskBoardWorkspaces(workspaces, taskBoardColumnOrder(this.store, workspaces));
   }
 
   layout() {
     const workspaces = this.workspaceCatalog.hierarchy();
-    const workspaceIds = workspaces.map((workspace) => workspace.id);
-    return {
-      columnOrder: withPinnedLast(
-        this.store.orderedColumnIds(workspaceIds),
-        pinnedLastWorkspaceId(workspaces),
-      )
-        .map((id) => id === "notes" ? "notes" : `workspace:${id}`),
-      notesComment: this.store.notesComment(),
-    };
+    return projectTaskBoardLayout(this.store, taskBoardColumnOrder(this.store, workspaces));
   }
 
   create(payload = {}) {
