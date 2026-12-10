@@ -21,6 +21,7 @@ import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/wor
 import { WorkLogUsageSyncWorkerStore } from "../../src/runtime/work-log-usage-sync-worker-client.mjs";
 import { ProviderTurnTelemetryStore } from "../../src/infrastructure/persistence/provider-turn-telemetry-store.mjs";
 import { TurnEndNotificationRegistry } from "../../src/application/turn-end-notifications.mjs";
+import { createCodexTerminalAttachmentResolver } from "../../src/providers/codex/codex-terminal-attachments.mjs";
 import { CodexRunFinalizer } from "../../src/providers/codex/codex-run-finalizer.mjs";
 import { recoverCompletionFromDatabase } from "../../turn-completion-recovery.mjs";
 import { durationStartForRecord } from "../../src/domain/turn-duration-recovery.mjs";
@@ -510,6 +511,77 @@ test("Codex releases after durable final and resumes attachment discovery after 
   assert.deepEqual(lookups.map(span => span.outcome),
     ["started", "unknown", "started", "failed", "started", "succeeded"]);
   assert.equal(JSON.stringify(lookups).includes("private diagnostic detail"), false);
+});
+
+test("inconclusive attachment lookups back off across restart and still import late evidence", async t => {
+  const saved = await fixture(t, 1);
+  const completion = { ...saved.completions[0], clientUserMessageId: "attachment-backoff" };
+  await saved.terminal.commit(completion, { attachmentRecovery: { imageGenerationCount: 0 } });
+  let now = 1;
+  let rolloutAvailable = false;
+  let lookups = 0;
+  let owner;
+  let pump;
+  const late = { id: "codex-late-file", name: "late.png" };
+  const spans = [];
+  const resolver = createCodexTerminalAttachmentResolver({
+    knownRolloutPath: async () => {
+      lookups++;
+      return rolloutAvailable ? "private-path" : null;
+    },
+    readRolloutActivity: async () => ({
+      terminalStatusesByTurnId: { [completion.turnId]: "completed" },
+      generatedImageSources: { [completion.turnId]: [{ type: "generated-path", value: "private-image" }] },
+    }),
+    importAttachments: async () => [late],
+  });
+  const createOwner = store => {
+    const service = new TurnEndDeliveryService({
+      notifications: { markDelivered() {} },
+      terminalCommits: new TerminalTurnCommitService({ store }),
+      attachmentRecoveryStore: store, resolveCodexTerminalAttachments: resolver,
+      commandTrace: new CommandTraceService({
+        store: { appendBestEffort(span) { spans.push(span); return true; } },
+      }),
+      taskRuns: { forEvent: () => null }, now: () => now,
+      setTimer(fn) { pump = fn; return fn; },
+      clearTimer(fn) { if (pump === fn) pump = null; },
+    });
+    service.retryPendingProjections = async () => {};
+    service.deliverOutbox = async () => {};
+    return service;
+  };
+  t.after(() => owner?.stopProjectionRecovery());
+  const runAt = async (store, at, expected) => {
+    now = at;
+    owner?.stopProjectionRecovery();
+    owner = createOwner(store);
+    owner.startProjectionRecovery();
+    pump();
+    for (let retry = 0; retry < 100; retry++) {
+      const [job] = await store.nextAttachmentRecoveries();
+      if ((job?.retryAtMs ?? null) === expected && pump) return;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.fail("attachment recovery did not reach the expected deadline");
+  };
+  const store = saved.terminal.store;
+  await runAt(store, 1, 30_001);
+  await runAt(new ProviderTurnTerminalStore({ dataDir: saved.root }), 30_001, 90_001);
+  await runAt(store, 60_001, 90_001);
+  assert.equal(lookups, 2);
+  assert.equal((await store.nextAttachmentRecoveries())[0].details.quietAttempts, 2);
+  assert.deepEqual(spans.filter(span => span.stage === "codex-terminal-attachment-recovery" && span.outcome === "unknown")
+    .map(span => span.metadata.recoveryCheck),
+    ["rollout-not-found", "rollout-not-found"]);
+
+  rolloutAvailable = true;
+  await runAt(store, 90_001, null);
+  const terminal = await store.get(completion);
+  assert.equal(terminal.terminalRevision, 2);
+  assert.deepEqual(terminal.payload.completion.responseAttachments, [late]);
+  assert.equal(lookups, 3);
+  assert.equal(JSON.stringify(spans).includes("private-"), false);
 });
 
 test("attachment recovery joins an existing exact terminal and stays settled on replay after reopening", async (t) => {

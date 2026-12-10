@@ -60,6 +60,48 @@ test("runtime state updates one durable SQLite row", async (context) => {
   await store.close();
 });
 
+test("scoped selection leaves the full checkpoint intact and survives reopen, refusal and later full saves", async context => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-task-selection-"));
+  const store = new RuntimeStateStore({ dataDir });
+  const reader = new DatabaseSync(runtimeDatabasePath(dataDir));
+  const selectRow = reader.prepare("SELECT value_json, updated_at FROM runtime_state WHERE key = 'main'");
+  let reopened;
+  context.after(async () => {
+    reader.close();
+    await (reopened ?? store).close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const initial = { streamId: "initial", activeRuns: [{ responseText: "z".repeat(1_100_000) }],
+    threadIds: { codex: "old" }, codexModel: "original" };
+  await store.save(initial);
+  const oldBytes = selectRow.get();
+
+  const first = store.saveTaskSelection({ streamId: "one", threadIds: { codex: "thread-1" } });
+  const last = { streamId: "two", threadIds: { codex: "thread-2" }, codexModel: "preferred" };
+  await Promise.all([first, store.saveTaskSelection(last)]);
+  assert.deepEqual(selectRow.get(), oldBytes);
+  assert.deepEqual(await readRuntimeState(dataDir), { ...initial, ...last });
+
+  reader.exec("CREATE TRIGGER reject_selection BEFORE UPDATE ON runtime_state WHEN old.key = 'task-selection' "
+    + "BEGIN SELECT RAISE(FAIL, 'test rejected selection'); END");
+  await assert.rejects(store.saveTaskSelection({ streamId: "rejected" }), /test rejected selection/u);
+  assert.deepEqual(store.read(), { ...initial, ...last });
+  reader.exec("DROP TRIGGER reject_selection");
+  await store.close();
+
+  reopened = new RuntimeStateStore({ dataDir });
+  assert.deepEqual((await reopened.load()).value, { ...initial, ...last });
+  await reopened.save({ ...initial, streamId: "full-save" });
+  assert.equal(readRawRuntimeState(dataDir).streamId, "full-save");
+  assert.equal(reopened.read().streamId, "full-save");
+
+  await reopened.saveTaskSelection({ streamId: "pending-on-downgrade" });
+  // The released reader knows only main; a later checkpoint from it must win on re-upgrade.
+  reader.prepare("UPDATE runtime_state SET value_json = ?, updated_at = ? WHERE key = 'main'")
+    .run(JSON.stringify({ ...initial, streamId: "older-runtime" }), "2099-01-01T00:00:00.000Z");
+  assert.equal(reopened.read().streamId, "older-runtime");
+});
+
 test("runtime state skips an identical commit and honors another writer", async (context) => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "agent-hub-runtime-repeat-"));
   const store = new RuntimeStateStore({ dataDir });

@@ -400,6 +400,13 @@ its own installer and reader, including a save followed by reopening.
 Keep the stable completion bytes before frequently edited fields in a large
 runtime snapshot. Measure WAL growth with different UTF-8 sizes and check
 that a snapshot crossing a size boundary still reopens in the old reader.
+An ordinary Stream selection must not serialize or rewrite retained runs.
+Exercise two successive clicks, a failed scoped write, a cold reopen, and
+a later full checkpoint. Keep the write under the runtime SQLite owner and
+compare committed snapshot bytes and the original selection trace.
+Terminal attachment searches without image evidence must not repeat at a
+fixed rate indefinitely. Reopen SQLite between timed attempts and prove
+that a late exact generated file is still imported once.
 Journal statistics already count local turns from the canonical ledger. Skip
 those copies in sync fact reads and reuse prepared remote facts only across an
 exact revision. Exercise local writes, remote writes through another connection,
