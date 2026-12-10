@@ -33,13 +33,13 @@ namespace AgentHub.RuntimeHost
         private const string AppUserModelId = "IIITYRAELIII.AgentHub";
         private const string ChromiumAppEntry = "src/infrastructure/process/open-chromium-app.mjs";
         private const string ChromiumPanelEntry = "src/infrastructure/process/open-chromium-panel.mjs";
+        private const string ChromiumWindowEntry = "src/infrastructure/process/chromium-window-owner.mjs";
         private const int ChromiumPanelOpenTimeout = 11 * 60 * 1000;
         private const string ChromiumAppShortcutProof = ".agent-hub-window-shortcut.sha256";
         private const string ChromiumDesktopShortcutProof = ".agent-hub-desktop-window-shortcut.sha256";
         private const string ChromiumAppShortcutName = "Agent Hub Window.lnk";
         // Address the compiled icon group explicitly, independently of the legacy shortcut cache.
         private const string ChromiumWindowIconResource = ",-32512";
-        private const string LocalPanelOrigin = "http://127.0.0.1:47831";
         private const string ChromiumFirstOpenPending = "\nopen-on-ready\n";
         private static readonly Regex ChromiumShortcutPublication = new Regex(
             @"\A([a-f0-9]{64})\npublishing:([a-f0-9]{32})\n\z", RegexOptions.CultureInvariant);
@@ -641,7 +641,11 @@ namespace AgentHub.RuntimeHost
                 if (args.Length == 1 && args[0] == "--open-local")
                     return OpenLocalBrowser(runtimeRoot);
                 if (args.Length == 1 && args[0] == "--open-chromium-app")
-                    return TryOpenChromiumApp(runtimeRoot) ? 0 : OpenLocalBrowser(runtimeRoot);
+                    return TryOpenChromiumApp(runtimeRoot) ? 0 : 2;
+                if (args.Length == 1 && args[0] == "--open-owned-chromium-app")
+                    return TryOpenChromiumApp(runtimeRoot, true) ? 0 : 2;
+                if (args.Length == 2 && args[0] == "--chromium-window-release-status")
+                    return ChromiumWindowOwnsRelease(runtimeRoot, args[1]) ? 0 : 3;
                 if (args.Length == 4 && args[0] == "--chromium-panel-worker")
                 {
                     runtimeRoot = Path.GetFullPath(args[1]);
@@ -1425,10 +1429,11 @@ namespace AgentHub.RuntimeHost
             bool started = false;
             while (elapsed.ElapsedMilliseconds < 15000)
             {
-                string entry = LocalPanelOrigin + "/hub";
+                string origin = LocalPanelOriginFor(root);
+                string entry = origin + "/hub";
                 if (!ProbeLocalBrowserEntry(entry, "HEAD", HttpStatusCode.NoContent, "X-Agent-Hub-Panel", "1"))
                 {
-                    entry = LocalPanelOrigin + "/open";
+                    entry = origin + "/open";
                     if (!ProbeLocalBrowserEntry(entry, "GET", HttpStatusCode.SeeOther, "Location", "/"))
                         entry = null;
                 }
@@ -1441,6 +1446,22 @@ namespace AgentHub.RuntimeHost
                 Thread.Sleep(150);
             }
             throw new InvalidOperationException("The local Agent Hub management panel did not respond");
+        }
+
+        private static string LocalPanelOriginFor(string root)
+        {
+            return "http://127.0.0.1:" + LocalPanelPort(root).ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static int LocalPanelPort(string root)
+        {
+            var acceptance = ReadAcceptanceMarker(root);
+            object value;
+            if (acceptance == null || !acceptance.TryGetValue("localWindowPort", out value)) return 47831;
+            int port = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            if (port < 1024 || port > 65535 || port == 47831)
+                throw new InvalidOperationException("Isolated local window port is invalid");
+            return port;
         }
 
         private static string ReadCurrentRelease(string root)
@@ -1464,45 +1485,22 @@ namespace AgentHub.RuntimeHost
             return directory;
         }
 
-        internal static bool TryOpenChromiumApp(string root)
+        internal static bool TryOpenChromiumApp(string root, bool requireIndependentOwner = false)
         {
-            string directory = null;
-            try
-            {
-                directory = VerifyChromiumEntry(root, ReadCurrentRelease(root));
-                if (directory != null && TryOpenReadyChromiumApp(root, directory)) return true;
-            }
-            catch (Exception error) { WriteFailure(root, error); }
-            string readyDirectory = directory;
-            if (!CanStartChromiumPanel(directory))
-            {
-                try
-                {
-                    directory = null;
-                    string pointerFile = Path.Combine(root, "current.json");
-                    EnsureRegularFile(pointerFile, "Agent Hub current.json is missing or unsafe");
-                    var pointer = ReadJsonObject(pointerFile);
-                    if (pointer.ContainsKey("localWindowRelease"))
-                        directory = VerifyChromiumEntry(root, RequiredString(pointer, "localWindowRelease"));
-                }
-                catch (Exception error) { WriteFailure(root, error); }
-            }
-            if (!CanStartChromiumPanel(directory)) return false;
-            if (StartChromiumPanel(root, directory)) return true;
-            // A worker may have been retired because the real Hub became Ready
-            // and opened its window while the fallback was starting.
-            return readyDirectory != null && TryOpenReadyChromiumApp(root, readyDirectory);
-        }
+            string directory = VerifyChromiumEntry(root, ReadCurrentRelease(root));
+            if (CanStartChromiumPanel(directory) && ManifestDeclares(directory, ChromiumWindowEntry))
+                return StartChromiumPanel(root, directory);
 
-        private static bool TryOpenReadyChromiumApp(string root, string directory)
-        {
-            using (Process command = Process.Start(ChromiumCommand(root, directory)))
+            var pointer = ReadJsonObject(Path.Combine(root, "current.json"));
+            if (pointer.ContainsKey("localWindowRelease"))
             {
-                command.WaitForExit();
-                if (command.ExitCode != 0) return false;
-                CloseChromiumPanel(root);
-                return true;
+                string retained = VerifyChromiumEntry(root, RequiredString(pointer, "localWindowRelease"));
+                if (CanStartChromiumPanel(retained) && ManifestDeclares(retained, ChromiumWindowEntry))
+                    return StartChromiumPanel(root, retained);
+                if (!CanStartChromiumPanel(directory)) directory = retained;
             }
+            if (requireIndependentOwner || !CanStartChromiumPanel(directory)) return false;
+            return StartChromiumPanel(root, directory);
         }
 
         private static string VerifyChromiumEntry(string root, string release)
@@ -1515,8 +1513,11 @@ namespace AgentHub.RuntimeHost
 
         private static ProcessStartInfo ChromiumCommand(string root, string directory, bool panel = false)
         {
+            bool independent = panel && ManifestDeclares(directory, ChromiumWindowEntry);
+            string entry = independent ? ChromiumWindowEntry : panel ? ChromiumPanelEntry : ChromiumAppEntry;
             var start = new ProcessStartInfo(FindNodeExecutable(),
-                QuoteArgument(Path.Combine(directory, panel ? ChromiumPanelEntry : ChromiumAppEntry)) + " " + QuoteArgument(root));
+                QuoteArgument(Path.Combine(directory, entry)) + " " + QuoteArgument(root)
+                + (independent ? " " + LocalPanelOriginFor(root) : ""));
             start.WorkingDirectory = directory;
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
@@ -1592,15 +1593,45 @@ namespace AgentHub.RuntimeHost
         private static int OpenChromiumPanel(string root, string directory, EventWaitHandle opened)
         {
             string name = ChromiumPanelJob(root);
+            bool independent = ManifestDeclares(directory, ChromiumWindowEntry);
             using (var gate = new Mutex(false, name + ".owner"))
             using (var panelReady = new EventWaitHandle(false, EventResetMode.ManualReset, name + ".ready"))
             {
                 int result;
-                try { result = WaitHandle.WaitAny(new WaitHandle[] { gate, panelReady }, ChromiumPanelOpenTimeout); }
-                catch (AbandonedMutexException) { result = 0; }
+                // Serialize shortcut handoff until the same owner mutex is acquired.
+                // Competing clicks can then only start one replacement.
+                using (var activation = new Mutex(false, name + ".activate"))
+                {
+                    if (!WaitForChromiumPanelOwner(activation)) return 2;
+                    try
+                    {
+                        try { result = WaitHandle.WaitAny(new WaitHandle[] { gate, panelReady }, ChromiumPanelOpenTimeout); }
+                        catch (AbandonedMutexException) { result = 0; }
+                        if (result == 1)
+                        {
+                            bool retiring;
+                            if (!ActivateChromiumPanel(root, name, independent, out retiring)) return 2;
+                            if (retiring)
+                            {
+                                if (!WaitForChromiumPanelOwner(gate)) return 2;
+                                result = 0;
+                            }
+                        }
+                    }
+                    finally { activation.ReleaseMutex(); }
+                }
                 if (result == 1)
                 {
-                    if (!FocusChromiumPanel(name)) return 2;
+                    if (independent)
+                    {
+                        var refresh = ChromiumCommand(root, directory, true);
+                        refresh.Arguments = QuoteArgument(Path.Combine(directory, ChromiumWindowEntry))
+                            + " " + QuoteArgument(root) + " --refresh";
+                        using (Process refreshProcess = Process.Start(refresh))
+                        {
+                            if (!refreshProcess.WaitForExit(45000) || refreshProcess.ExitCode != 0) return 2;
+                        }
+                    }
                     opened.Set();
                     return 0;
                 }
@@ -1610,7 +1641,8 @@ namespace AgentHub.RuntimeHost
                 {
                     panelReady.Reset();
                     // The management server is independent of the window Job.
-                    WaitForLocalPanel(root);
+                    if (independent) StartLocalWindowWebAtStartup(root);
+                    else WaitForLocalPanel(root);
                     job = CreateRuntimeJob(name);
                     var command = ChromiumCommand(root, directory, true);
                     command.EnvironmentVariables["AGENT_HUB_LAUNCHER"] = Path.Combine(root, "AgentHub.RuntimeHost.exe");
@@ -1638,8 +1670,51 @@ namespace AgentHub.RuntimeHost
             }
         }
 
-        private static bool FocusChromiumPanel(string name)
+        private static bool WaitForChromiumPanelOwner(Mutex gate)
         {
+            try { return gate.WaitOne(ChromiumPanelOpenTimeout); }
+            catch (AbandonedMutexException) { return true; }
+        }
+
+        private static bool ChromiumWindowOwnsRelease(string root, string release)
+        {
+            string imagePath = Path.Combine(InstalledReleaseDirectory(root, release), "AgentHub.RuntimeHost.exe");
+            IntPtr job = OpenJobObject(4, false, ChromiumPanelJob(root));
+            if (job == IntPtr.Zero)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2) return false;
+                throw new Win32Exception(error);
+            }
+            try
+            {
+                foreach (uint pid in PackageJobProcessIds(job))
+                {
+                    IntPtr process = OpenProcess(0x1000 | 0x100000, false, pid);
+                    if (process == IntPtr.Zero)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error == 87) continue; // Exited since the Job was enumerated.
+                        throw new Win32Exception(error);
+                    }
+                    try
+                    {
+                        bool belongs;
+                        if (!IsProcessInJob(process, job, out belongs))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        if (belongs && WaitForSingleObject(process, 0) == 258
+                            && String.Equals(ProcessImage(process), imagePath, StringComparison.OrdinalIgnoreCase)) return true;
+                    }
+                    finally { CloseHandle(process); }
+                }
+                return false;
+            }
+            finally { CloseHandle(job); }
+        }
+
+        private static bool ActivateChromiumPanel(string root, string name, bool independent, out bool retiring)
+        {
+            retiring = false;
             IntPtr job = OpenJobObject(4, false, name);
             if (job == IntPtr.Zero) return false;
             try
@@ -1652,6 +1727,13 @@ namespace AgentHub.RuntimeHost
                         {
                             IntPtr window = OwnedChromiumWindow(process, job);
                             if (window == IntPtr.Zero) continue;
+                            if (independent && IsLegacyChromiumPanel(root, job, process))
+                            {
+                                // The legacy private Playwright pipe cannot be transferred.
+                                // Its own worker closes the browser before releasing the mutex.
+                                retiring = process.CloseMainWindow();
+                                return retiring;
+                            }
                             if (IsIconic(window)) ShowWindowAsync(window, 9);
                             SetForegroundWindow(window);
                             return true;
@@ -1662,6 +1744,38 @@ namespace AgentHub.RuntimeHost
                 return false;
             }
             finally { CloseHandle(job); }
+        }
+
+        private static bool IsLegacyChromiumPanel(string root, IntPtr job, Process browser)
+        {
+            try
+            {
+                using (Process node = Process.GetProcessById(ProcessParentId(browser.Id)))
+                using (Process host = Process.GetProcessById(ProcessParentId(node.Id)))
+                {
+                    bool member;
+                    if (!IsProcessInJob(node.Handle, job, out member) || !member
+                        || !IsProcessInJob(host.Handle, job, out member) || !member
+                        || host.StartTime > node.StartTime || node.StartTime > browser.StartTime) return false;
+                    string[] hostArgs = PanelProcessArguments(host.Handle);
+                    string[] nodeArgs = PanelProcessArguments(node.Handle);
+                    if (hostArgs == null || hostArgs.Length != 5 || hostArgs[1] != "--chromium-panel-worker"
+                        || !String.Equals(Path.GetFullPath(hostArgs[2]), root, StringComparison.OrdinalIgnoreCase)
+                        || nodeArgs == null || nodeArgs.Length != 3
+                        || !String.Equals(Path.GetFullPath(nodeArgs[2]), root, StringComparison.OrdinalIgnoreCase)) return false;
+                    string directory = InstalledReleaseDirectory(root, hostArgs[3]);
+                    return String.Equals(ProcessImage(host.Handle), Path.Combine(directory, "AgentHub.RuntimeHost.exe"),
+                            StringComparison.OrdinalIgnoreCase)
+                        && String.Equals(Path.GetFullPath(nodeArgs[1]), Path.GetFullPath(Path.Combine(directory, ChromiumPanelEntry)),
+                            StringComparison.OrdinalIgnoreCase)
+                        && !ManifestDeclares(directory, ChromiumWindowEntry)
+                        && ProcessParentId(browser.Id) == node.Id && ProcessParentId(node.Id) == host.Id;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (Win32Exception) { return false; }
+            catch (IOException) { return false; }
         }
 
         private static void CloseChromiumPanel(string root)
@@ -1767,7 +1881,7 @@ namespace AgentHub.RuntimeHost
                 string release = RequiredString(pointer, pointer.ContainsKey("localWindowRelease") ? "localWindowRelease" : "current");
                 CheckLocalWindowIdentity(Guid.Empty.ToString("D"), release);
                 if (!ManifestDeclares(Path.Combine(root, "releases", release), "src/composition/local-window-web/panel-server.mjs")) return;
-                var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--local-window-web");
+                var start = new ProcessStartInfo(StableHostImage(root), "--local-window-web");
                 start.WorkingDirectory = root;
                 start.UseShellExecute = false;
                 start.CreateNoWindow = true;
@@ -1957,7 +2071,8 @@ namespace AgentHub.RuntimeHost
             VerifyManifest(directory, release, root);
             if (!ManifestDeclares(directory, relative))
                 throw new InvalidOperationException("The installed package has no emergency web panel");
-            var start = new ProcessStartInfo(FindNodeExecutable(), QuoteArgument(Path.Combine(directory, relative)));
+            var start = new ProcessStartInfo(FindNodeExecutable(), QuoteArgument(Path.Combine(directory, relative))
+                + " " + LocalPanelPort(root).ToString(CultureInfo.InvariantCulture));
             start.WorkingDirectory = directory;
             start.UseShellExecute = false;
             start.CreateNoWindow = true;

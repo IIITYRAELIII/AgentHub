@@ -11,8 +11,7 @@ import { RunJournalService } from "../application/run-journal-service.mjs";
 import { createClaimCustodyRuntime } from "../infrastructure/process/claim-custody-runtime.mjs";
 import { HubMcpService } from "../application/hub-mcp-service.mjs";
 import { CodexEmbeddedBrowser } from "../providers/codex/codex-embedded-browser.mjs";
-import { launchEmbeddedChromium } from "../infrastructure/process/embedded-chromium.mjs";
-import { chromiumAppSession } from "../infrastructure/process/open-chromium-app.mjs";
+import { chromiumWindowClient } from "../infrastructure/process/chromium-window-owner.mjs";
 import { measureTaskOperation } from "../infrastructure/process/task-operation-timing.mjs";
 import { TaskLifecycleService } from "../application/task-lifecycle-service.mjs";
 import { McpAdmissionCoordinator } from "../application/mcp-admission-coordinator.mjs";
@@ -493,14 +492,8 @@ export async function createHubInfrastructure({
   });
   const hubMcpService = new HubMcpService({
     browserSessions: new CodexEmbeddedBrowser({ dataDir: config.dataDir }),
-    chromiumApp: process.platform === "win32" && config.miniApp.enabled ? new CodexEmbeddedBrowser({
-      dataDir: config.dataDir,
-      launch: (directory, signal, options) => launchEmbeddedChromium(directory, signal,
-        path.resolve(config.dataDir, "embedded-browser", "browsers"), options),
-      app: chromiumAppSession({ ...config.miniApp,
-        readSecret: async () => (await readFile(path.join(runtimeCommandRoot, "local-web.secret"), "utf8")).trim(),
-      }),
-    }) : null,
+    chromiumApp: process.platform === "win32" && config.miniApp.enabled
+      ? chromiumWindowClient(runtimeCommandRoot) : null,
     claimCustodyRuntime: createClaimCustodyRuntime({ dataDir: config.dataDir }),
     withLaunchMessageCommand: (id, operation) => runtimeStateStore.withMessageCommand(id, operation),
     measureOperation: measureTaskOperation,

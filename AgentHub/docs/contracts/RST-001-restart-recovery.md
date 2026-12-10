@@ -18,17 +18,21 @@ An authenticated local session grants an expiring embed URL scoped to its exact
 parent origin. The local browser entry opens Hub only when the running local
 instance proves readiness, and otherwise opens the full independent panel
 without changing the Hub runtime. See ADR-HUB-643.
-The separate Agent Hub Window shortcut requests the branded Chromium app from
-the Ready local Hub over authenticated Desktop IPC. If that Hub is unavailable,
-the same shortcut opens the independent local panel in branded Chromium app
-mode, using the installed browser binary. That window has separate lifetime
-ownership; closing it does not stop the panel. Reopening the shortcut when Hub
-is Ready switches to its managed window. Historical installations with no
-compatible Chromium panel entry and the ordinary browser shortcut retain the
-old browser entry. The independent worker confirms the window after loading
-and branding it; a proven creation refusal or an exited worker without
-confirmation uses the old browser entry. An unresolved wait does not launch a
-second window. Neither shortcut submits a runtime action.
+The separate Agent Hub Window shortcut opens or focuses one branded Chromium
+app per runtime installation. Its native owner and private Playwright pipe
+are independent of both Hub and the management panel. The same Page displays
+the proven Ready Hub, shows the independent panel during a stop or update,
+and restores its last Hub route when the listener proves readiness again.
+The installed shortcut reports a failed open without launching the ordinary
+browser. An incomplete pinned Chromium cache with an installation marker and
+a missing executable is repaired before launch. The worker confirms the
+window after loading and branding it. Closing it leaves Hub and the panel
+running. Restart and package update preserve an existing independent window
+and leave a closed window closed. On the first upgrade, a legacy chat exits
+with its Hub, while a legacy management window stays open until the user next
+invokes the shortcut. The shortcut then joins the legacy owner before opening
+the replacement. The ordinary browser shortcut retains its existing entry.
+Neither shortcut submits a runtime action.
 The Windows installation also creates one Desktop shortcut for the fixed local
 entry. Repeated installs preserve an existing shortcut and respect user removal.
 An interrupted shortcut publication resumes from its exact staged shortcut;
@@ -44,7 +48,7 @@ not block restoration of the older Host.
 The installer verifies displaced bytes before retiring them. Restoring an older
 Host can retire an exact staged shortcut from an interrupted publication even
 if the final shortcut was never moved into place.
-See [ADR-HUB-714](../decisions/ADR-HUB-714-chromium-window.md).
+See [ADR-HUB-725](../decisions/ADR-HUB-725-independent-chromium-window.md).
 The independent HTTP listener binds to loopback and accepts a command only
 with its same-origin panel token. A disconnected health endpoint does not
 establish process absence.

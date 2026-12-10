@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, realpath } from "node:fs/promises";
+import { access, lstat, mkdir, realpath } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -74,10 +74,22 @@ export async function launchEmbeddedChromium(directory, signal, browserDirectory
     throw new Error("The Chromium executable is outside the Hub browser directory");
   }
   const installedMarker = path.join(browserDirectory, browserBuild, "INSTALLATION_COMPLETE");
-  if (!await Promise.all([access(executablePath), access(installedMarker)]).then(() => true, () => false)) {
-    await execute(process.execPath, [cli, "install", "chromium", "--no-shell"], {
-      ...options, timeout: 10 * 60_000,
-    });
+  const cached = await lstat(path.join(browserDirectory, browserBuild)).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (cached && (!cached.isDirectory() || cached.isSymbolicLink())) {
+    throw new Error("The Chromium build directory is unsafe");
+  }
+  const [hasExecutable, hasMarker] = await Promise.all([executablePath, installedMarker].map(file =>
+    access(file).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    })));
+  if (!hasExecutable || !hasMarker) {
+    // Playwright skips an already marked download even if its executable is gone.
+    await execute(process.execPath, [cli, "install", "chromium", "--no-shell",
+      ...(hasMarker && !hasExecutable ? ["--force"] : [])], { ...options, timeout: 10 * 60_000 });
   }
   const [installed, root] = await Promise.all([realpath(executablePath), realpath(browserDirectory)]);
   const relative = path.relative(root, installed);

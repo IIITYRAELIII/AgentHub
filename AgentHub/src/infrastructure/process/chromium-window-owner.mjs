@@ -1,0 +1,245 @@
+import { execFile } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { CodexEmbeddedBrowser } from "../../providers/codex/codex-embedded-browser.mjs";
+import { miniAppSettings } from "../filesystem/config.mjs";
+import { configuredRuntimeDataDir, runtimeLayout } from "../filesystem/runtime-layout.mjs";
+import { LOCAL_WINDOW_ORIGIN } from "../network/loopback-web-access.mjs";
+import { callDesktopControl, DesktopControlServer } from "./desktop-control.mjs";
+import { brandChromiumApp, launchEmbeddedChromium } from "./embedded-chromium.mjs";
+import { chromiumAppSession } from "./open-chromium-app.mjs";
+
+const execute = promisify(execFile);
+const windowRoot = root => path.join(root, "chromium-window");
+const unavailable = () => ({ route: "hub", state: "idle", mode: null });
+
+export function chromiumWindowClient(runtimeRoot) {
+  async function send(action, context, args) {
+    const { provider, workspaceId, streamId } = context;
+    try {
+      return await callDesktopControl(action, { caller: { provider, workspaceId, streamId }, args },
+        { runtimeRoot: windowRoot(runtimeRoot), timeoutMs: action === "browser-call" ? 65_000 : 10_000 });
+    } catch (error) {
+      if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(error.code)) throw error;
+      if (action === "browser-session") return unavailable();
+      throw new Error("The Agent Hub window is not ready");
+    }
+  }
+
+  return {
+    manage: (context, args) => send("browser-session", context, args),
+    call: (context, args) => send("browser-call", context, args),
+    async openApp() {
+      try {
+        await execute(runtimeLayout(runtimeRoot).launcherFile, ["--open-owned-chromium-app"],
+          { windowsHide: true, timeout: 11 * 60_000 + 5_000 });
+        return { route: "hub", state: "ready", mode: "headed" };
+      } catch {
+        return { route: "hub", state: "failed", mode: null, error: "Could not open the Agent Hub window." };
+      }
+    },
+  };
+}
+
+async function currentHub(layout, signal) {
+  try {
+    const config = JSON.parse((await readFile(layout.configFile, "utf8")).replace(/^\uFEFF/u, ""));
+    const settings = miniAppSettings(config.miniApp, { configDirectory: layout.root });
+    if (!settings.enabled) return null;
+    const target = chromiumAppSession({ ...settings,
+      readSecret: async () => (await readFile(path.join(layout.root, "local-web.secret"), "utf8")).trim(),
+    });
+    const instance = await target.readyInstance(signal);
+    return instance ? { target, instance } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function openPanel(page, origin, signal) {
+  const deadline = performance.now() + 15_000;
+  do {
+    signal.throwIfAborted();
+    try {
+      const probe = await fetch(new URL("/hub", origin), { method: "HEAD", redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(750)]) });
+      if (probe.status === 204 && probe.headers.get("X-Agent-Hub-Panel") === "1") {
+        const response = await page.goto(origin + "/", { waitUntil: "domcontentloaded", timeout: 5000 });
+        if (response?.ok() && new URL(page.url()).origin === origin) return;
+      }
+    } catch {
+      // The independent panel may still be starting.
+    }
+    await delay(250, undefined, { signal });
+  } while (performance.now() < deadline);
+  throw new Error("The independent Agent Hub panel did not respond");
+}
+
+export async function runChromiumWindow(runtimeRoot, { panelOrigin = LOCAL_WINDOW_ORIGIN,
+  ready = () => {}, record = () => {},
+  launch = launchEmbeddedChromium, brand = brandChromiumApp,
+} = {}) {
+  const layout = runtimeLayout(runtimeRoot);
+  const dataDir = await configuredRuntimeDataDir(layout);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const admitted = new Set();
+  let selectedHub = null;
+  let savedRoute = null;
+  let panelDisplayed = false;
+  let available = false;
+  let context, page, phase = "launch";
+  let syncing;
+
+  function synchronize(actionSignal, reopening = false) {
+    if (reopening && syncing) return syncing.catch(() => {}).then(() => synchronize(actionSignal, true));
+    syncing ??= selectPage(actionSignal, reopening).finally(() => { syncing = null; });
+    return syncing;
+  }
+
+  async function selectPage(actionSignal, reopening) {
+    const hub = await currentHub(layout, actionSignal);
+    actionSignal.throwIfAborted();
+    if (hub && available && selectedHub?.instance === hub.instance && selectedHub.target.origin === hub.target.origin) {
+      if (reopening) {
+        available = false;
+        phase = "hub-session";
+        await Promise.allSettled([...admitted]);
+        actionSignal.throwIfAborted();
+        try {
+          await hub.target.restoreSession(context, page);
+        } catch (error) {
+          if (!actionSignal.aborted) record(phase, error);
+          throw error;
+        }
+        available = true;
+      }
+      return;
+    }
+    if (!hub && panelDisplayed && new URL(page.url()).origin === panelOrigin) return;
+    available = false;
+    await Promise.allSettled([...admitted]);
+    actionSignal.throwIfAborted();
+    if (selectedHub && new URL(page.url()).origin === selectedHub.target.origin) savedRoute = page.url();
+    if (hub) {
+      phase = "hub-session";
+      const { target } = hub;
+      await target.enter(context, page, savedRoute && new URL(savedRoute).origin === target.origin ? savedRoute : null,
+        actionSignal);
+      selectedHub = hub;
+      panelDisplayed = false;
+      available = true;
+    } else {
+      phase = "panel";
+      await openPanel(page, panelOrigin, actionSignal);
+      selectedHub = null;
+      panelDisplayed = true;
+    }
+  }
+
+  const browser = new CodexEmbeddedBrowser({
+    dataDir,
+    launch: async (directory, launchSignal, options) => {
+      try {
+        return await launch(directory, launchSignal, path.join(dataDir, "embedded-browser", "browsers"), options);
+      } catch (error) {
+        record("launch", error);
+        throw error;
+      }
+    },
+    app: {
+      async prepare(openedContext, openedPage, launchSignal) {
+        context = openedContext;
+        page = openedPage;
+        page.once("close", () => controller.abort());
+        context.once("close", () => controller.abort());
+        try {
+          await synchronize(launchSignal);
+          phase = "brand";
+          await brand(context, { panel: true });
+        } catch (error) {
+          record(phase, error);
+          throw error;
+        }
+      },
+    },
+  });
+  const control = new DesktopControlServer({ runtimeRoot: windowRoot(layout.root), handler: ({ action, params }) => {
+    if (action === "refresh-window") return synchronize(signal, true).then(() => ({ refreshed: true }));
+    if (action !== "browser-session" && action !== "browser-call") throw new Error("Unknown Chromium window action");
+    if (!available) {
+      if (action === "browser-session") return unavailable();
+      throw new Error("The Agent Hub window is showing the independent panel");
+    }
+    const result = action === "browser-session" ? browser.manage(params.caller, params.args)
+      : browser.call(params.caller, params.args);
+    admitted.add(result);
+    void result.then(() => admitted.delete(result), () => admitted.delete(result));
+    return result;
+  } });
+  try {
+    const result = await browser.openApp();
+    if (result.state !== "ready") throw new Error("Could not start the owned Agent Hub window");
+    await control.start();
+    ready();
+    while (!signal.aborted) {
+      await delay(750, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+      if (signal.aborted) break;
+      try { await synchronize(signal); }
+      catch (error) {
+        if (!signal.aborted) {
+          selectedHub = null;
+          panelDisplayed = false;
+          available = false;
+          record(phase, error);
+        }
+      }
+    }
+  } finally {
+    await control.close();
+    await browser.stop();
+  }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const runtimeRoot = process.argv[2];
+  if (process.argv[3] === "--refresh") {
+    try {
+      await callDesktopControl("refresh-window", {}, { runtimeRoot: windowRoot(runtimeRoot), timeoutMs: 40_000 });
+    } catch {
+      process.exitCode = 2;
+    }
+  } else {
+    await runWorker(runtimeRoot, process.argv[3] ?? LOCAL_WINDOW_ORIGIN);
+  }
+}
+
+async function runWorker(runtimeRoot, panelOrigin) {
+  const started = performance.now();
+  const directory = windowRoot(runtimeRoot);
+  await mkdir(directory, { recursive: true });
+  let previous = "";
+  let diagnostics = Promise.resolve();
+  function record(stage, error) {
+    const code = error?.code;
+    const event = { stage, code: typeof code === "string" && /^[A-Z0-9_]{2,64}$/u.test(code) ? code : "FAILED" };
+    const identity = JSON.stringify(event);
+    if (previous === identity) return;
+    previous = identity;
+    diagnostics = diagnostics.then(() => writeFile(path.join(directory, "last-failure.json"),
+      JSON.stringify({ ...event, elapsedMs: Math.round(performance.now() - started) }) + "\n")).catch(() => {});
+  }
+  try {
+    await runChromiumWindow(runtimeRoot, {
+      panelOrigin, record,
+      ready: () => process.stdout.write("chromium-panel-ready\n"),
+    });
+  } catch (error) {
+    if (!previous) record("worker", error);
+    process.exitCode = 2;
+  }
+  await diagnostics;
+}
