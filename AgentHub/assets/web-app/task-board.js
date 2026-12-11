@@ -3091,6 +3091,7 @@
 
   const boardProjection = { rebuild: true, cards: new Map() };
   const panelProjection = { rebuild: true, cards: new Map(), streamCollapsed: false };
+  let boardScopeStripDirty = false;
   let panelHeadingDirty = true;
   let boardPaintGeneration = 0;
   let boardWasVisible = false;
@@ -3121,6 +3122,12 @@
   }
 
   function flushBoardProjection() {
+    if (boardScopeStripDirty) {
+      boardScopeStripDirty = false;
+      if (!boardProjection.rebuild) {
+        window.AgentHubCommandTrace.measure("ui-render", "task-board-scopes", renderScopeStrip);
+      }
+    }
     if (!boardProjection.rebuild && !boardProjection.cards.size) return;
     const trace = window.AgentHubCommandTrace;
     const commandId = trace.currentId() || trace.newId();
@@ -3650,7 +3657,8 @@
     },
     setWorkspaceActivityOrder(order) {
       state.workspaceActivityOrder = order;
-      renderBoard();
+      boardScopeStripDirty = true;
+      syncVisibleProjection();
     },
     setWorkspaceFolderCatalog(folderNames, folderPlacements = state.folderPlacements) {
       const next = window.AgentHubStreamTabs.workspaceFolderNames([], folderNames);

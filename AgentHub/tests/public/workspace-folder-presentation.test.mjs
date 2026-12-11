@@ -316,3 +316,60 @@ test("Standalone Workspaces follow active and recent Streams in Dialogs and Dash
       ["workspace:workspace-1", "workspace:devops", "workspace:chat", "workspace:art"]);
   } finally { await browser.close(); }
 });
+
+test("Dashboard activity ordering preserves an in-progress Task status drag", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const data = snapshot();
+    data.settings.activityRecentMinutes = 0;
+    data.tasks[0].lastAnswerAt = new Date(now).toISOString();
+    data.workspaces.push({ id: "other", name: "Other", kind: "user", streams: [
+      { id: "other-stream", name: "Main", ordinal: 1, threads: [{ id: "thread-other" }] },
+    ] });
+    data.tasks.push({ ...task("other-stream"), workspaceId: "other", workspaceName: "Other",
+      threadId: "thread-other", lastAnswerAt: new Date(now - 3600_000).toISOString() });
+    data.boardTasks = [{ id: "task-1", taskNumber: "SYN-1", title: "Move me",
+      status: "open", workflowStatus: "new", bucket: "workspace", workspaceId: "workspace-1", revision: 1 }];
+    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    await page.locator('[data-view-button="dashboard"]').click();
+    await page.locator('[data-task-board-view="statuses"]').click();
+    const scopes = page.locator(".task-board-workspace-catalog [data-board-scope]");
+    const card = page.locator('[data-board-task-id="task-1"]:visible');
+    const target = page.locator(".is-status-testing:visible").first();
+    await target.scrollIntoViewIfNeeded();
+    await card.scrollIntoViewIfNeeded();
+    assert.equal(await scopes.first().getAttribute("data-board-scope"), "workspace:workspace-1");
+    const box = await card.boundingBox();
+    const destination = await target.boundingBox();
+    await page.evaluate(() => {
+      window.boardStatusMoves = [];
+      document.addEventListener("agenthub:board-action", ({ detail }) => {
+        if (detail.type === "status") window.boardStatusMoves.push(detail);
+      });
+    });
+    const cdp = await page.context().newCDPSession(page);
+    const pen = (type, x, y, down) => cdp.send("Input.dispatchMouseEvent", {
+      type, x, y, pointerType: "pen", button: type === "mouseMoved" ? "none" : "left",
+      buttons: down ? 1 : 0, clickCount: 1,
+    });
+    const x = box.x + 25;
+    const y = box.y + 20;
+    await pen("mouseMoved", x, y, false);
+    await pen("mousePressed", x, y, true);
+    for (let dx = 2; dx <= 12; dx += 2) await pen("mouseMoved", x + dx, y, true);
+    const dragging = card.and(page.locator(".is-pointer-dragging"));
+    await dragging.waitFor();
+    const source = await dragging.elementHandle();
+
+    await page.evaluate(() => window.AgentHub.patchTask("other-stream", { unread: true }));
+    assert.equal(await scopes.first().getAttribute("data-board-scope"), "workspace:other");
+    assert.ok(await source.evaluate(node => node.isConnected && node.classList.contains("is-pointer-dragging")));
+    const dropX = destination.x + 20;
+    const dropY = destination.y + Math.min(60, destination.height / 2);
+    await pen("mouseMoved", dropX, dropY, true);
+    await pen("mouseReleased", dropX, dropY, false);
+    assert.deepEqual(await page.evaluate(() => window.boardStatusMoves.map(({ id, status }) => ({ id, status }))),
+      [{ id: "task-1", status: "testing" }]);
+  } finally { await browser.close(); }
+});
