@@ -542,6 +542,7 @@
       notesComment: String(payload.notesComment ?? ""),
       workspaceNavigation: Array.isArray(payload.workspaceNavigation) ? payload.workspaceNavigation : [],
       folderNames: Array.isArray(payload.folderNames) ? payload.folderNames : [],
+      folderOrder: Array.isArray(payload.folderOrder) ? payload.folderOrder : current.folderOrder ?? [],
       selectedWorkspaceId: payload.selectedWorkspaceId ?? null,
       selectedStreamId: payload.selectedStreamId ?? null,
       provider: payload.provider === "claude" ? "claude" : "codex",
@@ -556,6 +557,7 @@
       || workspacesChanged
       || !sameSnapshotValue(current.workspaceNavigation ?? [], next.workspaceNavigation)
       || !sameSnapshotValue(current.folderNames ?? [], next.folderNames)
+      || !sameSnapshotValue(current.folderOrder ?? [], next.folderOrder)
       || !sameSnapshotValue(current.columnOrder ?? [], next.columnOrder)
       || String(current.notesComment ?? "") !== next.notesComment;
     const panelLayoutChanged = !initialized || workspacesChanged
@@ -1256,6 +1258,7 @@
     workspaces: [],
     workspaceNavigation: [],
     folderNames: [],
+    folderOrder: [],
     columnOrder: [],
     notesComment: "",
     selectedWorkspaceId: null,
@@ -3015,7 +3018,9 @@
       { id: "notes", label: "Заметки", count: modeTasks.filter(t => t.bucket === "notes").length },
     ];
     const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, state.workspaceNavigation);
-    const sections = window.AgentHubStreamTabs.workspaceSections(groups, { folderNames: state.folderNames });
+    const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
+      folderNames: state.folderNames, folderOrder: state.folderOrder,
+    });
     boardScopes.clear();
     for (const scope of globals) boardScopes.set(scope.id, scope);
     const workspaceScope = group => {
@@ -3641,10 +3646,11 @@
       state.selectedWorkspaceId = nextWorkspaceId;
       renderWorkspacePanel();
     },
-    setWorkspaceFolderCatalog(folderNames) {
+    setWorkspaceFolderCatalog(folderNames, folderOrder = state.folderOrder) {
       const next = window.AgentHubStreamTabs.workspaceFolderNames([], folderNames);
-      if (sameSnapshotValue(state.folderNames, next)) return;
+      if (sameSnapshotValue(state.folderNames, next) && sameSnapshotValue(state.folderOrder, folderOrder)) return;
       state.folderNames = next;
+      state.folderOrder = folderOrder;
       renderBoard();
     },
     setSnapshot(payload = {}) {
