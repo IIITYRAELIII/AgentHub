@@ -51,19 +51,35 @@
 [data-folder-order-target="before"] > .folder-order-marker { top: 0; }
 [data-folder-order-target="after"] > .folder-order-marker { bottom: 0; }
 .task-workspace-folder-members-toggle {
-  margin: 0.1rem 0.4rem 0.35rem;
-  min-height: 1.65rem;
-  padding: 0.1rem 0.5rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
+  display: block;
+  position: relative;
+  isolation: isolate;
+  margin-inline-start: auto;
+  min-height: 1.55rem;
+  padding: 0.2rem 1.55rem 0.2rem 0.65rem;
+  border: 0;
   background: transparent;
   color: var(--text-soft);
   font: inherit;
   font-size: 0.72rem;
+  line-height: 1.2;
   cursor: pointer;
 }
-.task-workspace-folder-members-toggle:hover { color: var(--text); background: var(--surface-2); }
-.task-workspace-folder-members-toggle:focus-visible { outline: 2px solid var(--accent); }
+.task-workspace-folder-members-toggle::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-start-start-radius: 0.45rem;
+  clip-path: polygon(0 0, calc(100% - 1.35rem) 0, calc(100% - 0.35rem) 0.65rem, 100% 0.65rem, 100% 100%, 0 100%);
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.task-workspace-folder-members-toggle:hover { color: var(--text); }
+.task-workspace-folder-members-toggle:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
 html[data-surface="mobile"] .task-workspace-folder-members-toggle { min-height: 44px; }
 html[data-surface="mobile"] .folder-catalog-dialog .eyebrow { display: block; }
 [data-folder-move-busy] > .task-workspace-name::after { content: " · Сохраняем…"; color: var(--text-soft); }
