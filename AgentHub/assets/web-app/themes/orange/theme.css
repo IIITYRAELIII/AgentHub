@@ -180,6 +180,10 @@ html[data-theme="orange"] .task-rail {
   border-color: #44353e;
 }
 
+html[data-theme="orange"][data-view="chat"]:not([data-surface="mobile"]) .task-rail > .task-rail-head {
+  --dialog-header-fill: transparent;
+}
+
 html[data-theme="orange"] .chat,
 html[data-theme="orange"] .stream-chat-columns > .chat-pane,
 html[data-theme="orange"] .stream-chat-preview {
