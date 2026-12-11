@@ -43,9 +43,9 @@
   display: none;
   position: relative;
   isolation: isolate;
-  margin-inline-start: auto;
+  margin-inline: auto;
   min-height: 1.55rem;
-  padding: 0.2rem 1.55rem 0.2rem 0.65rem;
+  padding: 0.2rem 1rem;
   border: 0;
   background: transparent;
   color: var(--text-soft);
