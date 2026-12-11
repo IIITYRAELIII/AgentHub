@@ -69,6 +69,10 @@ html[data-view="chat"][data-surface][data-theme] {
   display: none;
 }
 
+&:not([data-surface="mobile"]) .task-rail > .task-list {
+  padding-block-start: 6px;
+}
+
 .chat,
 .stream-chat-columns,
 .stream-chat-columns > .chat-pane,

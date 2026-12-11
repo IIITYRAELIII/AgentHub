@@ -6193,6 +6193,7 @@ html[data-surface="mobile"]
 }
 
 .task-workspace-folder {
+  --workspace-folder-heading-background: color-mix(in srgb, var(--surface-1) 70%, transparent);
   list-style: none;
   margin: 0.58rem 0 0.34rem;
 }
@@ -6208,7 +6209,7 @@ html[data-surface="mobile"]
 
 .task-workspace-folder-summary {
   align-items: center;
-  background: color-mix(in srgb, var(--surface-1) 70%, transparent);
+  background: var(--workspace-folder-heading-background);
   color: var(--text-muted);
   cursor: pointer;
   display: grid;
