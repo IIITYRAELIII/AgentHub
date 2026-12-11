@@ -151,13 +151,14 @@ html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-w
 .mobile-navigation-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 48px; }
 .mobile-navigation-head strong { font-size: 1.2rem; }
 .mobile-workspace-drawer .mobile-navigation-head { min-height: 56px; padding-inline: 8px; }
-.mobile-workspace-drawer .mobile-navigation-head strong { font-size: 18px; line-height: 22px; font-weight: 600; }
+.mobile-workspace-drawer .mobile-navigation-head strong { font-size: 18px; line-height: 22px; font-weight: 600;
+  display: flex; align-items: center; min-width: 0; gap: 8px; flex: 1; }
+.mobile-workspace-drawer .mobile-navigation-head .task-count { font-size: .8rem; flex: 0 0 auto; }
 .mobile-workspace-drawer { margin: 0; height: 100dvh; max-height: 100dvh; width: min(90vw, 24rem);
   max-width: 100%; padding: 0.7rem; border-radius: 0; }
 html[data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-rail { display: flex !important; height: 100%;
   padding: 0; border: 0; background: var(--bg); overflow: hidden; }
-html[data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-rail-title > span:first-child {
-  clip-path: none; height: auto; width: auto; position: static; }
+html[data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-rail-head { display: none; }
 html[data-mobile-dialogs-enabled] [data-mobile-workspace-edit],
 html[data-mobile-dialogs-enabled] [data-mobile-folder-rename] { display: inline-flex; }
 html[data-mobile-dialogs-enabled] .task-workspace-item { min-height: 48px; padding-inline: 0.6rem; }

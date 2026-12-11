@@ -11,6 +11,9 @@
     const rail = doc.querySelector("[data-task-rail]");
     const railHome = rail.parentNode;
     const railNext = rail.nextSibling;
+    const workspaceCount = rail.querySelector("[data-task-count]");
+    const countHome = workspaceCount?.parentNode;
+    const countNext = workspaceCount?.nextSibling;
     const nav = doc.querySelector("[data-mobile-nav]");
     let workspaceId = "";
     let observedWorkspaceId = "";
@@ -110,7 +113,8 @@
     const currentStatus = node("span", { class: "mobile-current-status", "data-mobile-current-status": "" });
     const currentRuntime = node("span", { class: "mobile-current-runtime", "data-mobile-current-runtime": "" });
     meta.append(currentRuntime, currentStatus);
-    const drawer = dialog("Workspace", "mobile-workspace-drawer", "data-mobile-workspace-drawer");
+    const drawer = dialog("Workspaces", "mobile-workspace-drawer", "data-mobile-workspace-drawer");
+    const drawerHeading = drawer.querySelector("header strong");
     const drawerBody = node("div", { class: "mobile-workspace-drawer-body" });
     drawer.append(drawerBody);
     const drawerFooter = node("div", { class: "mobile-workspace-footer" });
@@ -476,12 +480,15 @@
           active = enabled;
           root.toggleAttribute("data-mobile-dialogs-enabled", enabled);
           if (enabled) {
+            // app.js keeps updating this same node while the drawer owns its placement.
+            if (workspaceCount) drawerHeading.append(workspaceCount);
             drawerBody.append(rail); chat.prepend(chatHeader);
             chatHeader.insertBefore(breadcrumb, meta);
             primaryActions.append(headerActions);
             composerActions.append(...composerButtons); composerMain.append(composerActions);
           }
           else {
+            if (workspaceCount) countHome.insertBefore(workspaceCount, countNext);
             ownDialogs.forEach(close); railHome.insertBefore(rail, railNext);
             headerHome.insertBefore(chatHeader, headerNext);
             breadcrumb.remove();
