@@ -73,9 +73,14 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     assert.deepEqual(await ids("a"), ["0", "1", "4"]);
 
     const filter = page.locator("[data-task-filter]");
-    await filter.fill("Alpha 1");
+    const setFilter = value => filter.evaluate((input, value) => {
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }, value);
+    assert.equal(await filter.isVisible(), false);
+    await setFilter("Alpha 1");
     assert.equal(await rail.locator('[data-workspace-select="folder-a-5"]').count(), 1);
-    await filter.fill("");
+    await setFilter("");
     assert.deepEqual(await ids("a"), ["0", "1", "4"]);
 
     await publish(normalized.map(value => value.id === "folder-a-1-stream" ? { ...value, running: false } : value));

@@ -401,6 +401,10 @@ test("Workspace archive is the last row on desktop and in the mobile drawer", as
       const archive = page.getByRole("button", { name: "Архив", exact: true });
       const dialog = page.getByRole("dialog", { name: "Архив Workspace" });
       const filter = page.locator("[data-task-filter]");
+      const setFilter = value => mobile ? filter.fill(value) : filter.evaluate((input, value) => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      }, value);
       const assertLast = async () => {
         assert.equal(await archive.count(), 1);
         assert.equal(await archive.isVisible(), true);
@@ -430,12 +434,14 @@ test("Workspace archive is the last row on desktop and in the mobile drawer", as
         await page.screenshot({ path: path.join(process.env.HUB618_CAPTURES, mobile ? "archive-mobile.png" : "archive-desktop.png") });
       }
 
-      await filter.fill("Alpha");
+      assert.equal(await filter.isVisible(), mobile);
+      await setFilter("Alpha");
       assert.equal(await list.locator("[data-workspace-select]").count(), 1);
       await assertLast();
-      await filter.fill("No matching workspace");
+      await setFilter("No matching workspace");
       assert.equal(await list.locator(":scope > li").count(), 1);
-      await filter.press("Tab");
+      if (mobile) await filter.press("Tab");
+      else await archive.focus();
       assert.equal(await archive.evaluate(button => button === document.activeElement), true);
       await page.keyboard.press("Enter");
       assert.equal(await dialog.isVisible(), true);
@@ -446,9 +452,9 @@ test("Workspace archive is the last row on desktop and in the mobile drawer", as
       if (!mobile) assert.equal(await archive.evaluate(button => button === document.activeElement), true);
 
       await openList();
-      await filter.fill("");
+      await setFilter("");
       await page.evaluate(() => {
-        AgentHub.setWorkspaces([]);
+        AgentHub.setWorkspaces([], [], { version: 1, revision: "archive-fixture-empty", folders: [] });
         AgentHub.setTasks([]);
         AgentHub.setArchivedWorkspaces([{ id: "archive-a", name: "Archived Alpha", kind: "user", streams: [] }]);
       });

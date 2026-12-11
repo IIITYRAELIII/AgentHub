@@ -44,8 +44,9 @@
   position: relative;
   isolation: isolate;
   margin-inline: auto;
-  min-height: 1.55rem;
-  padding: 0.2rem 1rem;
+  min-inline-size: 7rem;
+  min-height: 1.4rem;
+  padding: 0.2rem 1.2rem;
   border: 0;
   background: transparent;
   color: var(--text-soft);
@@ -62,10 +63,13 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  border-start-start-radius: 0.45rem;
-  clip-path: polygon(0 0, calc(100% - 1.35rem) 0, calc(100% - 0.35rem) 0.65rem, 100% 0.65rem, 100% 100%, 0 100%);
-  transform: scaleY(-1);
-  background: color-mix(in srgb, currentColor 16%, transparent);
+  clip-path: polygon(
+    0 0, 100% 0,
+    calc(100% - 0.8rem) calc(100% - 0.2rem), calc(100% - 0.95rem) calc(100% - 0.05rem),
+    calc(100% - 1.12rem) 100%, 1.12rem 100%,
+    0.95rem calc(100% - 0.05rem), 0.8rem calc(100% - 0.2rem)
+  );
+  background: color-mix(in srgb, currentColor 22%, transparent);
 }
 .task-workspace-folder-members-toggle:hover { color: var(--text); }
 .task-workspace-folder-members-toggle:focus-visible {
