@@ -542,7 +542,7 @@
       notesComment: String(payload.notesComment ?? ""),
       workspaceNavigation: Array.isArray(payload.workspaceNavigation) ? payload.workspaceNavigation : [],
       folderNames: Array.isArray(payload.folderNames) ? payload.folderNames : [],
-      folderOrder: Array.isArray(payload.folderOrder) ? payload.folderOrder : current.folderOrder ?? [],
+      folderPlacements: Array.isArray(payload.folderPlacements) ? payload.folderPlacements : current.folderPlacements ?? [],
       selectedWorkspaceId: payload.selectedWorkspaceId ?? null,
       selectedStreamId: payload.selectedStreamId ?? null,
       provider: payload.provider === "claude" ? "claude" : "codex",
@@ -557,7 +557,7 @@
       || workspacesChanged
       || !sameSnapshotValue(current.workspaceNavigation ?? [], next.workspaceNavigation)
       || !sameSnapshotValue(current.folderNames ?? [], next.folderNames)
-      || !sameSnapshotValue(current.folderOrder ?? [], next.folderOrder)
+      || !sameSnapshotValue(current.folderPlacements ?? [], next.folderPlacements)
       || !sameSnapshotValue(current.columnOrder ?? [], next.columnOrder)
       || String(current.notesComment ?? "") !== next.notesComment;
     const panelLayoutChanged = !initialized || workspacesChanged
@@ -1258,7 +1258,8 @@
     workspaces: [],
     workspaceNavigation: [],
     folderNames: [],
-    folderOrder: [],
+    folderPlacements: [],
+    workspaceActivityOrder: null,
     columnOrder: [],
     notesComment: "",
     selectedWorkspaceId: null,
@@ -3019,8 +3020,9 @@
     ];
     const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, state.workspaceNavigation);
     const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
-      folderNames: state.folderNames, folderOrder: state.folderOrder,
+      folderNames: state.folderNames, standaloneByRelevance: true,
     });
+    const entries = window.AgentHubStreamTabs.workspaceCatalogRows(sections, state.folderPlacements, state.workspaceActivityOrder);
     boardScopes.clear();
     for (const scope of globals) boardScopes.set(scope.id, scope);
     const workspaceScope = group => {
@@ -3028,8 +3030,8 @@
       boardScopes.set(scope.id, scope);
       return node("li", {}, [scopeButton(scope)]);
     };
-    const items = sections.active.map(workspaceScope);
-    for (const entry of sections.catalog) {
+    const items = [];
+    for (const entry of entries) {
       if (entry.type === "workspace") { items.push(workspaceScope(entry.group)); continue; }
       const scope = { id: entry.key, label: entry.name, count: entry.items.reduce((sum, group) => sum + (counts.get(group.id) ?? 0), 0) };
       boardScopes.set(scope.id, scope);
@@ -3646,11 +3648,15 @@
       state.selectedWorkspaceId = nextWorkspaceId;
       renderWorkspacePanel();
     },
-    setWorkspaceFolderCatalog(folderNames, folderOrder = state.folderOrder) {
+    setWorkspaceActivityOrder(order) {
+      state.workspaceActivityOrder = order;
+      renderBoard();
+    },
+    setWorkspaceFolderCatalog(folderNames, folderPlacements = state.folderPlacements) {
       const next = window.AgentHubStreamTabs.workspaceFolderNames([], folderNames);
-      if (sameSnapshotValue(state.folderNames, next) && sameSnapshotValue(state.folderOrder, folderOrder)) return;
+      if (sameSnapshotValue(state.folderNames, next) && sameSnapshotValue(state.folderPlacements, folderPlacements)) return;
       state.folderNames = next;
-      state.folderOrder = folderOrder;
+      state.folderPlacements = folderPlacements;
       renderBoard();
     },
     setSnapshot(payload = {}) {

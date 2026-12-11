@@ -124,12 +124,13 @@ test("Dialogs shares recent Streams with compact folders and restores independen
       document.addEventListener("dragover", () => window.orderWritesDuringDrag.push(window.folderOrderWrites));
     });
     for (const cancel of [true, false]) {
-      const source = await heading("b").elementHandle();
-      const from = await source.boundingBox();
+      const from = await heading("b").boundingBox();
       await page.mouse.move(from.x + 15, from.y + 9);
       await page.mouse.down();
       await page.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
-      await heading("b").and(page.locator("[data-folder-order-source]")).waitFor();
+      const dragSource = heading("b").and(page.locator("[data-folder-order-source]"));
+      await dragSource.waitFor();
+      const source = await dragSource.elementHandle();
       await page.evaluate(lastActivity => {
         window.AgentHub.patchTask("folder-b-0-stream", { lastActivity, unread: true });
       }, new Date(now + Number(cancel)).toISOString());
@@ -178,5 +179,124 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     assert.deepEqual(await order(), ["folder-b", "folder-a"]);
     assert.deepEqual(await ids("a"), ["0", "1", "2", "3", "4", "5"]);
     assert.deepEqual(await ids("b"), ["0", "1", "4"]);
+
+    await page.evaluate(() => localStorage.setItem("agent-hub:folder-operations:v1:web:order",
+      JSON.stringify(["folder-b", "folder-a"])));
+    await page.reload();
+    await heading("a").waitFor();
+    assert.deepEqual(await order(), ["folder-b", "folder-a"]);
+  } finally { await browser.close(); }
+});
+
+test("A single folder can be dropped between standalone Workspaces and retains its slot", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const data = snapshot();
+    data.workspaceFolders = { version: 1, revision: "folders-v1", folders: [{ id: "folder-fb", name: "FB", revision: 1 }] };
+    for (const [id, name] of [["art", "Art"], ["chat", "Chat"]]) {
+      const streamId = id + "-stream";
+      const threadId = id + "-thread";
+      data.workspaces.push({ id, name, kind: "user", streams: [{ id: streamId, name: "Main", ordinal: 1, threads: [{ id: threadId }] }] });
+      data.tasks.push({ ...task(streamId), workspaceId: id, workspaceName: name, workspaceKind: "user", threadId });
+    }
+    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    const rail = page.locator("[data-task-list]");
+    const folder = rail.locator('[data-workspace-folder-id="folder-fb"]');
+    const heading = folder.locator("summary");
+    const art = rail.locator(':scope > [data-workspace-select="art"]');
+    const chat = rail.locator(':scope > [data-workspace-select="chat"]');
+    const order = () => rail.locator(":scope > [data-workspace-select], :scope > [data-workspace-folder-id]")
+      .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect ?? row.dataset.workspaceFolderId));
+    const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await chat.waitFor();
+    assert.deepEqual(await order(), ["folder-fb", "art", "chat", "workspace-1"]);
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      window.folderOrderWrites = 0;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("agent-hub:folder-operations:") && key.endsWith(":order")) window.folderOrderWrites++;
+        return original.call(this, key, value);
+      };
+    });
+
+    for (const cancel of [true, false]) {
+      const from = await heading.boundingBox();
+      await page.mouse.move(from.x + 15, from.y + 9);
+      await page.mouse.down();
+      await page.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
+      await heading.and(page.locator("[data-folder-order-source]")).waitFor();
+      const to = await chat.boundingBox();
+      const artBox = await art.boundingBox();
+      const y = to.y > artBox.y + artBox.height ? (to.y + artBox.y + artBox.height) / 2 : to.y + 3;
+      await page.mouse.move(to.x + 15, y, { steps: 8 });
+      await page.mouse.move(to.x + 16, y);
+      assert.equal(await chat.getAttribute("data-folder-order-target"), "before");
+      const marker = await chat.locator(".folder-order-marker").boundingBox();
+      assert.equal(marker.height, 2);
+      assert.ok(marker.y >= to.y && marker.y <= to.y + 2);
+      assert.equal(await page.evaluate(() => window.folderOrderWrites), 0);
+      if (cancel) await page.keyboard.press("Escape");
+      await page.mouse.up();
+      await paint();
+      assert.equal(await rail.locator("[data-folder-order-target]").count(), 0);
+      if (cancel) assert.deepEqual(await order(), ["folder-fb", "art", "chat", "workspace-1"]);
+    }
+    assert.deepEqual(await order(), ["art", "folder-fb", "chat", "workspace-1"]);
+    assert.equal(await page.evaluate(() => window.folderOrderWrites), 1);
+    assert.equal((await bridgeCalls(page)).filter(call => call.action.includes("workspace-folder")).length, 0);
+
+    await page.evaluate(() => window.AgentHub.patchTask("chat-stream", { lastActivity: new Date().toISOString() }));
+    assert.deepEqual(await order(), ["chat", "folder-fb", "art", "workspace-1"]);
+    assert.equal(await page.evaluate(() => window.folderOrderWrites), 1);
+    await page.reload();
+    await chat.waitFor();
+    assert.deepEqual(await order(), ["art", "folder-fb", "chat", "workspace-1"]);
+
+    await page.locator('[data-view-button="dashboard"]').click();
+    const board = page.locator(".task-board-workspace-catalog");
+    await board.locator('[data-board-folder="folder:FB"]').waitFor();
+    assert.deepEqual(await board.locator(":scope > li").evaluateAll(rows =>
+      rows.map(row => row.dataset.boardFolder ?? row.querySelector("[data-board-scope]").dataset.boardScope)),
+    ["workspace:art", "folder:FB", "workspace:chat", "workspace:workspace-1"]);
+  } finally { await browser.close(); }
+});
+
+test("Standalone Workspaces follow active and recent Streams in Dialogs and Dashboard", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const data = snapshot();
+    data.settings.activityRecentMinutes = 420;
+    for (const [id, name, hours] of [["art", "Art", 20], ["chat", "Chat", 4], ["devops", "DevOps", 5]]) {
+      const streamId = id + "-stream";
+      const threadId = id + "-thread";
+      const lastActivity = new Date(now - hours * 3600_000).toISOString();
+      data.workspaces.push({ id, name, kind: "user", streams: [{ id: streamId, name: "Main", ordinal: 1, threads: [{ id: threadId }] }] });
+      data.tasks.push({ ...task(streamId), workspaceId: id, workspaceName: name, workspaceKind: "user",
+        threadId, lastActivity, lastAnswerAt: lastActivity });
+    }
+    data.tasks[0].running = true;
+    data.tasks[0].lastActivity = new Date(now).toISOString();
+    data.tasks[0].lastAnswerAt = data.tasks[0].lastActivity;
+    data.tasks[0].run = { turnId: "active", operationKind: "user-turn", projectionState: "active", startedAt: data.tasks[0].lastActivity };
+    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    const rows = page.locator("[data-task-list] > [data-workspace-select]");
+    const order = () => rows.evaluateAll(items => items.map(row => row.dataset.workspaceSelect));
+    const recent = () => page.locator("[data-activity-recent-list] [data-activity-task-id]")
+      .evaluateAll(items => items.map(row => row.dataset.activityTaskId));
+    await rows.filter({ hasText: "DevOps" }).waitFor();
+    assert.deepEqual(await recent(), ["chat-stream", "devops-stream"]);
+    assert.deepEqual(await order(), ["workspace-1", "chat", "devops", "art"]);
+
+    await page.evaluate(lastActivity => window.AgentHub.patchTask("devops-stream", { lastActivity }),
+      new Date(now - 3.5 * 3600_000).toISOString());
+    assert.deepEqual(await recent(), ["devops-stream", "chat-stream"]);
+    assert.deepEqual(await order(), ["workspace-1", "devops", "chat", "art"]);
+    await page.locator('[data-view-button="dashboard"]').click();
+    const scopes = page.locator(".task-board-workspace-catalog [data-board-scope]");
+    await scopes.first().waitFor();
+    assert.deepEqual(await scopes.evaluateAll(items => items.map(row => row.dataset.boardScope)),
+      ["workspace:workspace-1", "workspace:devops", "workspace:chat", "workspace:art"]);
   } finally { await browser.close(); }
 });

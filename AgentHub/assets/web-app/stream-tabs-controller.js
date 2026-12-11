@@ -763,9 +763,7 @@
     ));
   }
 
-  /* Активные Workspace остаются наверху, а остальной каталог — в стабильном
-     алфавитном порядке. Только явно выбранные пользователем папки группируют
-     Workspace; совпадающие префиксы имён не меняют структуру каталога. */
+  // Only an explicit folder groups Workspaces. Shared name prefixes do not.
   const WORKSPACE_ACTIVE_LIMIT = 6;
   const WORKSPACE_ACTIVE_WINDOW_MS = 3 * 60 * 60 * 1000;
   const WORKSPACE_FOLDER_MAX_LENGTH = 80;
@@ -873,8 +871,8 @@
     activeLimit = WORKSPACE_ACTIVE_LIMIT,
     activeWindowMs = WORKSPACE_ACTIVE_WINDOW_MS,
     folderNames = [],
-    folderOrder = [],
     folderMembersByRelevance = false,
+    standaloneByRelevance = false,
   } = {}) {
     const activity = new Map([...(groups ?? [])].map(group => [group, workspaceGroupLastActivity(group)]));
     const ordered = orderWorkspaceGroups(activity.keys(), activity);
@@ -905,10 +903,8 @@
       }
     }
 
-    const folderPositions = new Map(folderOrder.map((name, index) => [name, index]));
     const catalog = [...manualFolders.entries()]
-      .sort(([left], [right]) => (folderPositions.get(left) ?? Infinity) - (folderPositions.get(right) ?? Infinity)
-        || left.localeCompare(right, "ru"))
+      .sort(([left], [right]) => left.localeCompare(right, "ru"))
       .map(([name, items]) => ({
         type: "folder",
         key: `folder:${name}`,
@@ -917,12 +913,49 @@
           String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
         )),
       }));
-    for (const group of [...unassigned].sort((left, right) => (
+    if (!standaloneByRelevance) unassigned.sort((left, right) => (
       String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
-    ))) {
+    ));
+    for (const group of unassigned) {
       catalog.push({ type: "workspace", group });
     }
     return { active, catalog };
+  }
+
+  function workspaceCatalogRows({ active, catalog }, placements, activityWorkspaceOrder) {
+    const workspaces = active.map(group => ({ type: "workspace", group }));
+    if (!placements?.length && !activityWorkspaceOrder?.length) return workspaces.concat(catalog);
+
+    const folders = new Map();
+    for (const entry of catalog) {
+      if (entry.type === "folder") folders.set(entry.name, entry);
+      else workspaces.push(entry);
+    }
+    if (activityWorkspaceOrder?.length) {
+      const ranks = new Map(activityWorkspaceOrder.map((id, rank) => [id, rank]));
+      const rankOf = entry => ranks.get(entry.group.id) ?? ranks.size;
+      workspaces.sort((left, right) => rankOf(left) - rankOf(right));
+    }
+    const slots = new Map();
+    function place(folder, slot) {
+      let entries = slots.get(slot);
+      if (!entries) slots.set(slot, entries = []);
+      entries.push(folder);
+    }
+    // A slot counts the preceding standalone rows in the canonical Workspace order.
+    for (const { name, slot } of placements) {
+      if (!folders.has(name)) continue;
+      place(folders.get(name), Math.min(slot ?? active.length, workspaces.length));
+      folders.delete(name);
+    }
+    for (const folder of folders.values()) place(folder, active.length);
+    const rows = [];
+    for (const [index, entry] of workspaces.entries()) {
+      if (slots.has(index)) rows.push(...slots.get(index));
+      rows.push(entry);
+    }
+    if (slots.has(workspaces.length)) rows.push(...slots.get(workspaces.length));
+    return rows;
   }
 
   function workspaceFolderOpen(folder, collapsedNames = [], selectedWorkspaceId = "") {
@@ -1550,6 +1583,7 @@
     isExactActiveUserTurn,
     orderWorkspaceGroups,
     workspaceSections,
+    workspaceCatalogRows,
     workspaceCatalogGroups,
     workspaceFolderOpen,
     workspaceFolderNames,

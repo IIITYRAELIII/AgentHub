@@ -10,18 +10,24 @@
     let orderDrag = null, orderTarget = null;
     let foldersById = new Map(), foldersByName = new Map();
     const operations = new Map(), inFlight = new Set(), heldClosed = new Set();
-    const readIds = key => {
+    const readPreference = key => {
       try {
         const values = JSON.parse(localStorage.getItem(`${storageKey}:${key}`) || "[]");
-        return Array.isArray(values) ? [...new Set(values.filter(id => typeof id === "string" && id))] : [];
+        return Array.isArray(values) ? values : [];
       } catch { return []; }
     };
-    const saveIds = (key, ids) => {
-      try { localStorage.setItem(`${storageKey}:${key}`, JSON.stringify([...ids])); }
+    const savePreference = (key, values) => {
+      try { localStorage.setItem(`${storageKey}:${key}`, JSON.stringify(values)); }
       catch { /* Presentation remains available for the current page. */ }
     };
-    let folderOrder = readIds("order");
-    const expandedMembers = new Set(readIds("expanded-members"));
+    let folderOrder = new Map();
+    for (const value of readPreference("order")) {
+      const id = typeof value === "string" ? value : value?.id;
+      if (typeof id !== "string" || !id || folderOrder.has(id)) continue;
+      const slot = value?.slot;
+      folderOrder.set(id, Number.isSafeInteger(slot) && slot >= 0 ? slot : null);
+    }
+    const expandedMembers = new Set(readPreference("expanded-members").filter(id => typeof id === "string" && id));
     let lastAnnouncement = "";
     const node = (tag, text, attrs = {}) => {
       const item = document.createElement(tag);
@@ -31,6 +37,7 @@
     };
     const live = node("div", "", { class: "folder-catalog-live", "aria-live": "polite", "aria-atomic": "true" });
     const notices = node("div", "", { class: "folder-catalog-notices", "data-folder-notices": "" });
+    const orderMarker = node("span", "", { class: "folder-order-marker", "aria-hidden": "true" });
     rail.before(live, notices);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
@@ -518,7 +525,12 @@
       if (row === orderTarget && row?.dataset.folderOrderTarget === position) return;
       orderTarget?.removeAttribute("data-folder-order-target");
       orderTarget = row;
-      if (row) row.dataset.folderOrderTarget = position;
+      if (row) {
+        row.dataset.folderOrderTarget = position;
+        row.append(orderMarker);
+      } else {
+        orderMarker.remove();
+      }
     }
     function clearOrderDrag() {
       const source = orderDrag?.row;
@@ -527,14 +539,29 @@
       orderDrag = null;
       setOrderTarget(null);
     }
+    const isCatalogRow = row => row.matches(".task-workspace-item[data-workspace-select]")
+      || byId(row.dataset.workspaceFolderId);
+    const catalogRows = () => [...rail.children].filter(isCatalogRow);
+
     function orderDestination(event) {
-      const row = event.target.closest("summary[draggable=true]");
-      if (!row || !event.dataTransfer?.types.includes(FOLDER_ORDER_MIME)) return null;
-      const id = row.closest("[data-workspace-folder-id]")?.dataset.workspaceFolderId;
-      if (!byId(id) || id === orderDrag.id) return null;
-      const rect = row.getBoundingClientRect();
-      const after = event.clientY >= rect.top + rect.height / 2;
-      return { id, row, after };
+      if (!event.dataTransfer?.types.includes(FOLDER_ORDER_MIME)) return null;
+      const summary = event.target.closest("summary[draggable=true]");
+      const row = summary?.closest("[data-workspace-folder-id]")
+        ?? event.target.closest(".task-workspace-item[data-workspace-select]");
+      if (row?.parentElement === rail && isCatalogRow(row)) {
+        if (row.dataset.workspaceFolderId === orderDrag.id) return null;
+        const anchor = summary ?? row;
+        const rect = anchor.getBoundingClientRect();
+        const after = event.clientY >= rect.top + rect.height / 2;
+        return { row, marker: after ? row : anchor, after };
+      }
+      if (event.target !== rail) return null;
+      const rows = catalogRows();
+      const next = rows.find(item => event.clientY <= item.getBoundingClientRect().top);
+      const adjacent = next ?? rows.at(-1);
+      if (!adjacent || adjacent.dataset.workspaceFolderId === orderDrag.id) return null;
+      const marker = next ? adjacent.querySelector("summary[draggable=true]") ?? adjacent : adjacent;
+      return { row: adjacent, marker, after: !next };
     }
     rail.addEventListener("dragstart",event => {
       const summary = event.target.closest("summary[draggable=true]");
@@ -563,7 +590,7 @@
     rail.addEventListener("dragover",event => {
       if (orderDrag) {
         const target = orderDestination(event);
-        setOrderTarget(target?.row ?? null, target?.after ? "after" : "before");
+        setOrderTarget(target?.marker ?? null, target?.after ? "after" : "before");
         if (target) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
         return;
       }
@@ -579,17 +606,19 @@
         clearOrderDrag();
         if (!target || !matches) return;
         event.preventDefault();
-        const order = folderOrder.filter(id => byId(id));
-        const placed = new Set(order);
-        for (const folder of model.folders) if (!placed.has(folder.id)) order.push(folder.id);
-        const from = order.indexOf(source);
-        if (from < 0) return;
-        const ordered = order.filter(id => id !== source);
-        const to = ordered.indexOf(target.id) + Number(target.after);
-        if (from === to) return;
-        ordered.splice(to, 0, source);
-        folderOrder = ordered;
-        saveIds("order", folderOrder);
+        const rows = catalogRows();
+        const from = rows.findIndex(row => row.dataset.workspaceFolderId === source);
+        const boundary = rows.indexOf(target.row) + Number(target.after);
+        if (from < 0 || boundary === from || boundary === from + 1) return;
+        const [moved] = rows.splice(from, 1);
+        rows.splice(boundary - Number(boundary > from), 0, moved);
+        let slot = 0;
+        folderOrder = new Map();
+        for (const row of rows) {
+          if (row.dataset.workspaceSelect) slot += 1;
+          else folderOrder.set(row.dataset.workspaceFolderId, slot);
+        }
+        savePreference("order", [...folderOrder].map(([id, slot]) => ({ id, slot })));
         onOrderChanged();
         return;
       }
@@ -660,12 +689,15 @@
       get ready() { return Boolean(model && transport); },
       get revision() { return model?.revision ?? null; },
       names: () => model?.folders.map(folder => folder.name) ?? null,
-      orderedNames: () => folderOrder.map(id => byId(id)?.name).filter(Boolean),
+      placements: () => [...folderOrder].flatMap(([id, slot]) => {
+        const folder = byId(id);
+        return folder ? [{ name: folder.name, slot }] : [];
+      }),
       membersExpanded: id => expandedMembers.has(id),
       toggleMembers(id) {
         if (expandedMembers.has(id)) expandedMembers.delete(id);
         else expandedMembers.add(id);
-        saveIds("expanded-members", expandedMembers);
+        savePreference("expanded-members", [...expandedMembers]);
       },
       folders: () => model?.folders ?? [],
       folder: byName, folderById: byId, blocked, decorate, openRemove, openMove, openFolderEditor,

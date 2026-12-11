@@ -4272,11 +4272,13 @@ function renderTasksContent(activity) {
     } else {
       const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
         folderNames,
-        folderOrder: folderCatalogController?.orderedNames(),
         folderMembersByRelevance: true,
+        standaloneByRelevance: true,
       });
-      for (const group of sections.active) rows.append(renderTaskWorkspaceItem(group, selectedWorkspaceId));
-      for (const entry of sections.catalog) {
+      const entries = window.AgentHubStreamTabs.workspaceCatalogRows(
+        sections, folderCatalogController?.placements(), activity.workspaceOrder,
+      );
+      for (const entry of entries) {
         if (entry.type === "workspace") {
           rows.append(renderTaskWorkspaceItem(entry.group, selectedWorkspaceId));
           continue;
@@ -4529,7 +4531,9 @@ function activityStreamEntries(tasks) {
 function projectActivityRail() {
   return window.AgentHubCommandTrace.measure("ui-render", "activity-projection", () => {
     const sections = window.AgentHubStreamTabs.activityStreamSections(activityStreamEntries(state.tasks));
-    return { ...sections, recentWorkspaceIds: new Set(sections.recent.map(workspaceKey)) };
+    const recentWorkspaceIds = new Set(sections.recent.map(workspaceKey));
+    const workspaceOrder = [...new Set([...sections.active.map(workspaceKey), ...recentWorkspaceIds])];
+    return { ...sections, recentWorkspaceIds, workspaceOrder };
   });
 }
 
@@ -4701,6 +4705,7 @@ function applyActivityRailState({ persist = false } = {}) {
 }
 
 let lastRecentWorkspaceIds = new Set();
+let lastActivityWorkspaceOrder = [];
 function renderActivityRail(activity) {
   if (
     !activityStreamList
@@ -4709,15 +4714,22 @@ function renderActivityRail(activity) {
     || !activityRecentList
     || !activityRecentEmpty
   ) return;
-  if (!activity) {
-    activity = projectActivityRail();
-    const next = activity.recentWorkspaceIds;
-    if (next.size !== lastRecentWorkspaceIds.size || [...next].some(id => !lastRecentWorkspaceIds.has(id))) {
-      renderTasks(activity);
-      return;
-    }
+  const cameFromCatalog = Boolean(activity);
+  activity ??= projectActivityRail();
+  const orderChanged = activity.workspaceOrder.length !== lastActivityWorkspaceOrder.length
+    || activity.workspaceOrder.some((id, index) => id !== lastActivityWorkspaceOrder[index]);
+  const recent = activity.recentWorkspaceIds;
+  const recentChanged = recent.size !== lastRecentWorkspaceIds.size
+    || [...recent].some(id => !lastRecentWorkspaceIds.has(id));
+  if (!cameFromCatalog && (orderChanged || recentChanged)) {
+    renderTasks(activity);
+    return;
   }
-  lastRecentWorkspaceIds = activity.recentWorkspaceIds;
+  lastRecentWorkspaceIds = recent;
+  if (orderChanged) {
+    lastActivityWorkspaceOrder = activity.workspaceOrder;
+    window.AgentHubTaskBoard?.setWorkspaceActivityOrder(activity.workspaceOrder);
+  }
   const selectedTask = currentTask();
   window.AgentHubTaskBoard?.setSelectedContext({
     workspaceId: String(selectedTask?.workspaceId ?? "").trim() || null,
@@ -14993,7 +15005,7 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
   storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
   onOrderChanged() {
     renderTasks();
-    window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.orderedNames());
+    window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.placements());
   },
   toast: showToast,
   focusResult({ kind, origin, record, receipt }) {
@@ -15029,7 +15041,7 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
 const AgentHub = {
   workspaceFolders: folderCatalogController,
   workspaceFolderCatalogNames,
-  workspaceFolderDisplayOrder: () => folderCatalogController.orderedNames(),
+  workspaceFolderPlacements: () => folderCatalogController.placements(),
   legacyWorkspaceFolderNames() { restoreWorkspaceFolders(); return [...state.workspaceFolderNames]; },
   acknowledgeWorkspaceFolderImport() { state.workspaceFolderNames.clear(); persistWorkspaceFolders(); },
   /** Подписка на действия пользователя. */
@@ -15225,7 +15237,7 @@ const AgentHub = {
         state.collapsedWorkspaceFolders.add(`folder:${folder.name}`);
       }
       persistCollapsedWorkspaceFolders();
-      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(names, folderCatalogController.orderedNames());
+      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(names, folderCatalogController.placements());
       renderTasks();
     }
     mobileDialogs?.sync();
