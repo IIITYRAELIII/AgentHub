@@ -47,6 +47,10 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     const rail = page.locator("[data-task-list]");
     const folder = id => rail.locator('[data-workspace-folder-id="folder-' + id + '"]');
     const heading = id => folder(id).locator("summary");
+    const headingPoint = id => heading(id).evaluate(node => {
+      const { x, y } = node.getBoundingClientRect();
+      return { x, y };
+    });
     const toggle = id => folder(id).locator("[data-folder-members-toggle]");
     const order = () => rail.locator(":scope > [data-workspace-folder-id]")
       .evaluateAll(rows => rows.map(row => row.dataset.workspaceFolderId));
@@ -124,7 +128,7 @@ test("Dialogs shares recent Streams with compact folders and restores independen
       document.addEventListener("dragover", () => window.orderWritesDuringDrag.push(window.folderOrderWrites));
     });
     for (const cancel of [true, false]) {
-      const from = await heading("b").boundingBox();
+      const from = await headingPoint("b");
       await page.mouse.move(from.x + 15, from.y + 9);
       await page.mouse.down();
       await page.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
@@ -136,7 +140,7 @@ test("Dialogs shares recent Streams with compact folders and restores independen
       }, new Date(now + Number(cancel)).toISOString());
       assert.equal(await source.evaluate(node => node.isConnected), false);
       await source.dispose();
-      const to = await heading("a").boundingBox();
+      const to = await headingPoint("a");
       await page.mouse.move(to.x + 15, to.y + 3, { steps: 8 });
       await page.mouse.move(to.x + 16, to.y + 3);
       assert.equal(await heading("a").getAttribute("data-folder-order-target"), "before");
