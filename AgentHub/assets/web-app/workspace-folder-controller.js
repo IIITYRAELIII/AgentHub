@@ -37,7 +37,7 @@
     };
     const live = node("div", "", { class: "folder-catalog-live", "aria-live": "polite", "aria-atomic": "true" });
     const notices = node("div", "", { class: "folder-catalog-notices", "data-folder-notices": "" });
-    const orderMarker = node("span", "", { class: "folder-order-marker", "aria-hidden": "true" });
+    const orderMarker = node("span", "", { class: "task-drop-indicator", "aria-hidden": "true", popover: "manual" });
     rail.before(live, notices);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
@@ -521,16 +521,45 @@
       if (!folder || folder.id === drag.sourceFolderId || blocked({ folderId: folder.id })) return null;
       return { row, folder };
     }
-    function setOrderTarget(row, position = "") {
-      if (row === orderTarget && row?.dataset.folderOrderTarget === position) return;
-      orderTarget?.removeAttribute("data-folder-order-target");
-      orderTarget = row;
-      if (row) {
-        row.dataset.folderOrderTarget = position;
-        row.append(orderMarker);
-      } else {
+    function positionOrderMarker() {
+      const { row, after } = orderTarget;
+      const direction = after ? "nextElementSibling" : "previousElementSibling";
+      let neighbor = row[direction];
+      while (neighbor && !isCatalogRow(neighbor)) neighbor = neighbor[direction];
+
+      const bounds = row.getBoundingClientRect();
+      const edge = after ? bounds.bottom : bounds.top;
+      const neighborBounds = neighbor?.getBoundingClientRect();
+      const opposite = neighborBounds ? (after ? neighborBounds.top : neighborBounds.bottom) : edge;
+      const center = (edge + opposite) / 2;
+      const space = Math.max(2.5, Math.abs(edge - opposite) / 2 + 1);
+      const railBounds = rail.getBoundingClientRect();
+      const frameStyle = item => getComputedStyle(item.querySelector(":scope > details") ?? item);
+      const above = frameStyle((after ? row : neighbor) ?? row);
+      const below = frameStyle((after ? neighbor : row) ?? row);
+      orderMarker.style.setProperty("--drop-corner-before", above.borderBottomLeftRadius);
+      orderMarker.style.setProperty("--drop-corner-after", below.borderTopLeftRadius);
+      orderMarker.style.setProperty("--drop-frame-space", space + "px");
+      orderMarker.style.visibility = center < railBounds.top || center > railBounds.bottom ? "hidden" : "";
+      orderMarker.style.top = center + "px";
+      orderMarker.style.left = (bounds.left - space) + "px";
+      orderMarker.style.width = (bounds.width + 2 * space) + "px";
+    }
+
+    function setOrderTarget(target) {
+      if (target?.marker === orderTarget?.marker && target?.after === orderTarget?.after) return;
+      if (orderTarget) {
+        orderTarget.marker.removeAttribute("data-folder-order-target");
         orderMarker.remove();
+        window.removeEventListener("scroll", positionOrderMarker, true);
       }
+      orderTarget = target;
+      if (!target) return;
+      target.marker.dataset.folderOrderTarget = target.after ? "after" : "before";
+      positionOrderMarker();
+      target.marker.append(orderMarker);
+      orderMarker.showPopover();
+      window.addEventListener("scroll", positionOrderMarker, true);
     }
     function clearOrderDrag() {
       const source = orderDrag?.row;
@@ -590,7 +619,7 @@
     rail.addEventListener("dragover",event => {
       if (orderDrag) {
         const target = orderDestination(event);
-        setOrderTarget(target?.marker ?? null, target?.after ? "after" : "before");
+        setOrderTarget(target);
         if (target) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
         return;
       }
@@ -657,6 +686,7 @@
       },
       afterRender(saved) {
         if (!saved) return;
+        if (orderTarget && !orderMarker.matches(":popover-open")) setOrderTarget(null);
         rail.scrollTop = saved.scrollTop; rail.parentElement.scrollTop = saved.parentScrollTop;
         if (!saved.inRail || document.activeElement === saved.active
           || document.activeElement !== document.body && document.activeElement?.isConnected) return;

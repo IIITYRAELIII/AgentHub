@@ -4215,7 +4215,7 @@ html[data-view="dashboard"] .task-board-view {
   transform: translateY(-50%);
 }
 
-.board-task-card > .task-drop-indicator:popover-open {
+:is(.board-task-card, [data-folder-order-target]) > .task-drop-indicator:popover-open {
   height: max(28px, calc(2 * max(var(--drop-radius-before), var(--drop-radius-after)) + 10px));
 }
 

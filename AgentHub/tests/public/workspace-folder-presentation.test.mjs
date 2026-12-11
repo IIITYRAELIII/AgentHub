@@ -236,14 +236,15 @@ test("A single folder can be dropped between standalone Workspaces and retains i
       await page.mouse.move(to.x + 15, y, { steps: 8 });
       await page.mouse.move(to.x + 16, y);
       assert.equal(await chat.getAttribute("data-folder-order-target"), "before");
-      const marker = await chat.locator(".folder-order-marker").boundingBox();
-      assert.equal(marker.height, 2);
-      assert.ok(marker.y >= to.y && marker.y <= to.y + 2);
+      const marker = await chat.locator(".task-drop-indicator:popover-open").boundingBox();
+      assert.ok(marker.height >= 28);
+      assert.ok(Math.abs(marker.y + marker.height / 2 - (artBox.y + artBox.height + to.y) / 2) <= 1);
       assert.equal(await page.evaluate(() => window.folderOrderWrites), 0);
       if (cancel) await page.keyboard.press("Escape");
       await page.mouse.up();
       await paint();
       assert.equal(await rail.locator("[data-folder-order-target]").count(), 0);
+      assert.equal(await rail.locator(".task-drop-indicator:popover-open").count(), 0);
       if (cancel) assert.deepEqual(await order(), ["folder-fb", "art", "chat", "workspace-1"]);
     }
     assert.deepEqual(await order(), ["art", "folder-fb", "chat", "workspace-1"]);

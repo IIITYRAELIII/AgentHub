@@ -39,17 +39,6 @@
 .task-workspace-folder-summary[data-folder-drop-target] .task-workspace-folder-name { color: var(--text); }
 .task-workspace-folder-summary[draggable="true"] { cursor: grab; }
 .task-workspace-folder-summary[data-folder-order-source] { cursor: grabbing; }
-.folder-order-marker {
-  position: absolute;
-  inset-inline: 0;
-  height: 2px;
-  background: var(--accent);
-  z-index: 1;
-  pointer-events: none;
-}
-[data-task-list] [data-folder-order-target] { position: relative; }
-[data-folder-order-target="before"] > .folder-order-marker { top: 0; }
-[data-folder-order-target="after"] > .folder-order-marker { bottom: 0; }
 .task-workspace-folder-members-toggle {
   display: block;
   position: relative;
@@ -73,6 +62,7 @@
   pointer-events: none;
   border-start-start-radius: 0.45rem;
   clip-path: polygon(0 0, calc(100% - 1.35rem) 0, calc(100% - 0.35rem) 0.65rem, 100% 0.65rem, 100% 100%, 0 100%);
+  transform: scaleY(-1);
   background: color-mix(in srgb, currentColor 16%, transparent);
 }
 .task-workspace-folder-members-toggle:hover { color: var(--text); }
