@@ -54,7 +54,8 @@
   line-height: 1.2;
   cursor: pointer;
 }
-.task-workspace-folder-details[open] + .task-workspace-folder-members-toggle { display: block; }
+.task-workspace-folder:has(> .task-workspace-folder-details[open], > .mobile-folder-row > .task-workspace-folder-details[open])
+  > .task-workspace-folder-members-toggle { display: block; }
 .task-workspace-folder-members-toggle::before {
   content: "";
   position: absolute;
