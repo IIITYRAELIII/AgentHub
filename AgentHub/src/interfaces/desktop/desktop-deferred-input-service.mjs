@@ -400,7 +400,7 @@ export class DesktopDeferredInputService {
         ? this.#d.describeAttachments(item.temporaryFiles ?? [])
         : [],
       taskReferences: (referenced?.references ?? []).map((reference) => ({ ...reference })),
-      annotations: (annotated?.items ?? []).map((annotation) => ({
+      annotations: (annotated?.items ?? []).map((annotation) => annotation.source?.version === 3 ? { ...annotation } : ({
         quote: annotation.text,
         annotation: annotation.annotation,
         ...(annotation.source ? { source: annotation.source } : {}),

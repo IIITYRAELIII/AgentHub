@@ -1,4 +1,5 @@
 import { normalizedResponseAnnotations } from "./response-annotation-source.mjs";
+import { taskReferencePromptDetails } from "./task-board-task.mjs";
 
 export function stripInlineImageTags(value) {
   return String(value ?? "")
@@ -13,24 +14,65 @@ export function stripUserServiceMarkup(value) {
     .trim();
 }
 
-export function responseAnnotationDetails(value) {
+function responseAnnotationOpening(text) {
+  const opening = /<response-annotations>/iu.exec(text);
+  if (!opening) return null;
+  const prefix = text.slice(0, opening.index);
+  // Only a leading legacy container or the generated service heading frames
+  // the protocol. A marker in ordinary prose/fenced examples is literal data.
+  return !prefix.trim() || (/^\s*#\s*Response annotations:\s*\r?\n[\s\S]*$/iu.test(prefix)
+    && !/^\s*(?:```|~~~)/mu.test(prefix)) ? opening : null;
+}
+
+export function parseResponseAnnotationEnvelope(value) {
   const text = String(value ?? "");
-  const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/i);
-  if (!block) return null;
-
-  let annotations = [];
-  try {
-    const parsed = JSON.parse(block[1]);
-    if (Array.isArray(parsed)) annotations = parsed;
-  } catch {
-    // A malformed annotation container falls back to the explicit request text.
+  const opening = responseAnnotationOpening(text);
+  if (!opening) return null;
+  let start = opening.index + opening[0].length;
+  while (/\s/u.test(text[start] ?? "") && start < text.length) start++;
+  if (text[start] !== "[") return null;
+  let depth = 0, quoted = false, escaped = false, end = -1;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "[") depth++;
+    else if (char === "]" && --depth === 0) { end = at + 1; break; }
   }
+  if (end < 0 || quoted) return null;
+  const closing = /^\s*<\/response-annotations>/iu.exec(text.slice(end));
+  if (!closing) return null;
+  const tail = text.slice(end + closing[0].length);
+  if (/^\s*<\/?response-annotations>/iu.test(tail)) return null;
+  let items;
+  try { items = JSON.parse(text.slice(start, end)); } catch { return null; }
+  return Array.isArray(items) ? { items, tail } : null;
+}
 
-  const items = normalizedResponseAnnotations(annotations);
+export function responseAnnotationDetails(value) {
+  // The outer Task container keeps its existing parser/owner; the annotation
+  // codec itself never admits arbitrary prose before its opening frame.
+  const text = taskReferencePromptDetails(value)?.request ?? String(value ?? "");
+  const envelope = parseResponseAnnotationEnvelope(text);
+  if (!envelope) {
+    // Retain the old readable request-only projection of damaged legacy input;
+    // it supplies no parsed item, source locator or context authority.
+    const opening = responseAnnotationOpening(text);
+    const fallback = opening && /<\/response-annotations>\s*##\s*My request(?: for Codex)?:\s*([\s\S]*)$/iu.exec(text.slice(opening.index + opening[0].length));
+    if (!fallback) return null;
+    const request = stripUserServiceMarkup(fallback[1]);
+    return { items: [], request, displayText: request || "Аннотация к предыдущему ответу" };
+  }
+  const annotations = envelope.items;
+  let items;
+  try { items = normalizedResponseAnnotations(annotations); } catch { items = []; }
   const comments = items.flatMap((item, index) => (
     item.annotation ? [{ index: index + 1, annotation: item.annotation }] : []
   ));
-  const requestTail = text.slice((block.index ?? 0) + block[0].length);
+  const requestTail = envelope.tail;
   const request = stripUserServiceMarkup(requestTail
     .replace(/^\s*##\s*My request(?: for Codex)?:\s*/i, ""));
   const selections = items

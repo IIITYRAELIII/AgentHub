@@ -432,7 +432,7 @@ const {
   normalizedResponseAnnotations,
   normalizedUserMessage,
   outgoingTaskId,
-  responseAnnotationPrompt,
+  responseAnnotationSubmission,
   reconcile: reconcileMessageLifecycle,
   rememberBounded: rememberBoundedMessage,
   retryConnectionFailure,
@@ -5668,6 +5668,8 @@ function sendUserMessage(request, frozenParams = null) {
         assertCurrentSendTaskOperation(sendTaskOperation);
         return control("send-message", structuredClone(frozenParams));
       }
+      const annotated = responseAnnotationSubmission(request.text, request.annotations, request.requestId);
+      updateOutgoing(request.taskId, request.requestId, { responseAnnotations: annotated.annotations });
       if (request.draftStream) {
         const ownerBeforeCreation = snapshotServerKey(observedServerIdentity);
         const createdSnapshot = await control("new-task", {
@@ -5792,9 +5794,9 @@ function sendUserMessage(request, frozenParams = null) {
       );
       renderOutgoingWithoutBlockingSend(request.taskId, { queue: usesQueueOptimistically });
       const params = {
-        text: responseAnnotationPrompt(request.text, request.annotations, request.requestId),
+        text: annotated.text,
         displayText: visibleText,
-        responseAnnotations: normalizedResponseAnnotations(request.annotations),
+        responseAnnotations: annotated.annotations,
         responseAnnotationRequest: String(request.text ?? "").trim(),
         streamId: identity?.streamId ?? request.streamId,
         provider: identity?.provider,

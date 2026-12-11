@@ -577,3 +577,27 @@ legacy full-body response, and a new runtime may accept a binary response from
 an old Worker that ignored `mode=manifest`. This migration guard is removed
 after all deployed Workers and runtimes advertise the chunk protocol; it is not
 an alternative source of attachment identity or state.
+
+
+## Whole-message reply context
+
+Version-3 response context identifies an entire original user or parent-agent
+body. It carries Workspace/Stream, the existing exact provider-item or user-client
+message key and SHA-256 of canonical version/identity/raw body; no range or
+rendered-surface hash is synthesized. The command context is explicitly bodyPrefix/bodyLength/isTruncated; bodyLength
+is measured from the one captured canonical string in UTF-16 code units. The
+exact locator/hash retains the original independently of its bounded prefix.
+The existing serialization owner budgets its final prompt to the unchanged
+100000 UTF-16 command limit, shrinking only the reply prefix at safe surrogate
+boundaries. Selected quotes, typed request and source identity remain intact.
+Identity-only overflow refuses before effects. Prompt and structured annotations
+are produced together; receipt/retry/queue restoration cannot inflate the prefix.
+JSON string contents escape < and the envelope parser consumes one complete
+JSON value before its exact closing delimiter. Literal marker text round trips;
+malformed/trailing/glued containers supply no source context. These changes do
+not mint a new submission identity or reinterpret selected range locators.
+The existing annotation normalization, draft fingerprint, queue, receipt and
+history own it. A new context owner or submission identity is not created.
+Malformed version-3 locators, multiple reply targets or a foreign Stream are
+refused before provider effects. Existing range locator versions and general
+transport bounds remain intact. See ADR-HUB-134.

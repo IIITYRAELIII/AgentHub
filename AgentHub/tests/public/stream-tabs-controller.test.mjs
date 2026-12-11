@@ -1242,6 +1242,7 @@ test("every production Phosphor icon creates a real namespaced SVG", async () =>
     createElementNS: (namespaceURI, localName) => new FakeSvgNode(namespaceURI, localName),
   };
   for (const name of [
+    "arrow-bend-up-left",
     "arrow-down",
     "arrow-up",
     "arrow-clockwise",

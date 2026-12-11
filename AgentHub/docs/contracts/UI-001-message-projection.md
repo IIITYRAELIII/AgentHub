@@ -1480,3 +1480,37 @@ the ordinary stroke. See ADR-HUB-420 and ADR-HUB-698.
 An unread direct final takes priority over later inter-Stream-only finals in the
 same Thread. One retained final identity and the account cursor determine the
 stroke. The queue remains chronological across answer origins. Explicit clear-all targets the observed newest entry. See ADR-HUB-534.
+
+
+## Whole-message reply (ADR-HUB-134)
+
+The first ghost message action starts a reply without selecting text or sending.
+One whole-body reply context is stored by the existing composer annotation/draft
+owner, alongside independent selected quotes. Replacing/cancelling it preserves
+typed text, attachments and references. The compact two-line plain-text preview
+is directly before composer-main; its source button and separate cancel button
+never expose the full source in titles/accessibility labels. Reply-only is not
+sendable. An invalid/foreign restored scope is visible and blocks sending until
+explicit cancel/reselection. Stream switching restores only its own draft.
+
+Version-3 locators bind Workspace/Stream and the existing exact message identity
+plus canonical body hash. They do not claim a rendered selection range. Exact
+source reveal checks body hash and current navigation before focus/highlight.
+A delayed capture cannot write another Stream, erase typing or restore cancelled
+context. The existing selected-fragment action remains independent.
+
+
+The whole-message reply's retained context is explicitly a bounded bodyPrefix
+with original UTF-16 bodyLength and isTruncated; preview/source navigation do
+not substitute that prefix for the original. Queue/history labels identify it
+as a reply context, preserving existing card primitives and selected-quote labels.
+Source CTA still verifies the full original hash. The canonical codec produces
+prompt plus structured context together; literal envelope markers survive JSON
+and parser round trip. The pre-send budget never edits typed text or selected
+quotes and fails visibly if even the exact locator cannot fit.
+
+A standalone closing response-annotations marker, literal request heading or
+unframed prose/fenced example is ordinary user text. Protocol projection requires
+a leading legacy opening container or generated service heading before its paired
+opening/closing frame. A damaged intentional frame may retain its historical
+request-only presentation, but cannot supply an item or source locator.

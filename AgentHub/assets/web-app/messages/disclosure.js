@@ -61,6 +61,9 @@
   function responseAnnotationSourceContent(message, source = null) {
     const identity = responseAnnotationSourceIdentity(message, source);
     if (!identity) return "";
+    if (source?.version === 3) {
+      return JSON.stringify({ version: 3, ...identity, text: String(message?.text ?? "") });
+    }
     if (source?.version === BODY_ANNOTATION_SOURCE_VERSION) {
       if (identity.role !== "agent" || source.surfaceKind !== "message-body" || source.traceGroupId) return "";
       return JSON.stringify({ version: BODY_ANNOTATION_SOURCE_VERSION, ...identity, text: String(message?.text ?? "") });
@@ -85,7 +88,7 @@
 
   function normalizedResponseAnnotationSource(value) {
     const version = Number(value?.version);
-    if (version !== RESPONSE_ANNOTATION_SOURCE_VERSION && version !== BODY_ANNOTATION_SOURCE_VERSION) return null;
+    if (version !== RESPONSE_ANNOTATION_SOURCE_VERSION && version !== BODY_ANNOTATION_SOURCE_VERSION && version !== 3) return null;
     const provider = cleanSourceIdentity(value.provider, 20).toLowerCase();
     const threadId = cleanSourceIdentity(value.threadId);
     const turnId = cleanSourceIdentity(value.turnId);
@@ -93,6 +96,18 @@
     const role = String(value.role ?? "").trim().toLowerCase();
     const clientUserMessageId = cleanSourceIdentity(value.clientUserMessageId);
     if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
+    if (version === 3) {
+      const workspaceId = cleanSourceIdentity(value.workspaceId);
+      const streamId = cleanSourceIdentity(value.streamId);
+      const contentHash = String(value.contentHash ?? "").trim().toLowerCase();
+      const messageKey = responseAnnotationSourceMessageKey({ provider, threadId, turnId, itemId, role, clientUserMessageId });
+      if (!provider || !threadId || (!clientUserMessageId && (!turnId || !itemId))
+        || !RESPONSE_ANNOTATION_SOURCE_ROLES.has(role) || !workspaceId || !streamId
+        || value.messageKey !== messageKey || !SHA256.test(contentHash)
+        || value.surfaceKind !== "message-body" || value.surfaceIndex !== 0 || value.traceGroupId) return null;
+      return { version, workspaceId, streamId, provider, threadId, turnId, itemId, role, messageKey,
+        ...(clientUserMessageId ? { clientUserMessageId } : {}), surfaceKind: "message-body", surfaceIndex: 0, contentHash };
+    }
     const surfaceKind = String(value.surfaceKind ?? "").trim();
     const traceGroupId = cleanSourceIdentity(value.traceGroupId);
     if (version === BODY_ANNOTATION_SOURCE_VERSION && (role !== "agent" || surfaceKind !== "message-body")) return null;

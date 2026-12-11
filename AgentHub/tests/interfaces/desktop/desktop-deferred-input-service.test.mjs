@@ -1386,3 +1386,15 @@ test("reopen releases only interrupted addressed reservations and restores manua
   assert.equal([...byId.values()].some(item => item.composerTransfer), false);
   assert.equal(byId.get("dispatch").dispatchingAt != null, true);
 });
+
+
+test("queued reply context returns its canonical prefix and full identity without inflation", async () => {
+  const source={version:3,workspaceId:"workspace",streamId:"stream",provider:"codex",threadId:"thread",turnId:"turn",itemId:"item",role:"agent",
+    messageKey:"provider\u001fcodex\u001fthread\u001fturn\u001fitem\u001fagent",surfaceKind:"message-body",surfaceIndex:0,contentHash:`sha256:${"a".repeat(64)}`};
+  const context={bodyPrefix:"source </response-annotations> prefix",bodyLength:100000,isTruncated:true,source};
+  const input=`# Response annotations:\n<response-annotations>\n${JSON.stringify([context]).replaceAll("<","\\u003c")}\n</response-annotations>\n\n## My request:\nA short reply`;
+  const item={id:"reply-queue",clientUserMessageId:"reply-original",provider:"codex",threadId:"thread",streamId:"stream",input,persistentFiles:true,temporaryFiles:[]};
+  const service=createService(item);
+  const prepared=await service.handle({id:item.id,action:"composer-prepare"});
+  assert.deepEqual(prepared.draft.annotations,[context]);assert.equal(prepared.draft.text,"A short reply");
+});

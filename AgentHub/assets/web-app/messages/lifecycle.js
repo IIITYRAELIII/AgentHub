@@ -559,6 +559,16 @@ function userMessageHasVisibleContent(message) {
 
 function normalizedResponseAnnotations(values) {
   return (Array.isArray(values) ? values : []).flatMap((item) => {
+    if (Number(item?.source?.version) === 3) {
+      const source = globalThis.AgentHubMessageDisclosure?.normalizedResponseAnnotationSource(item.source);
+      const { bodyPrefix, bodyLength, isTruncated } = item;
+      if (!source || typeof bodyPrefix !== "string" || !Number.isSafeInteger(bodyLength)
+        || bodyLength < bodyPrefix.length || bodyPrefix.length > 4000 || typeof isTruncated !== "boolean"
+        || isTruncated !== (bodyPrefix.length < bodyLength) || (bodyPrefix && /[\uD800-\uDBFF]/u.test(bodyPrefix.at(-1)))) {
+        throw new Error("Invalid whole-message reply context");
+      }
+      return [{ bodyPrefix, bodyLength, isTruncated, source }];
+    }
     const text = String(item?.text ?? item?.quote ?? "").trim();
     const annotation = String(item?.annotation ?? item?.comment ?? "").trim();
     const source = globalThis.AgentHubMessageDisclosure?.normalizedResponseAnnotationSource?.(item?.source);
@@ -574,33 +584,101 @@ function visibleUserText(value) {
     .trim();
 }
 
-function responseAnnotationPrompt(request, values, clientUserMessageId = "") {
-  const payload = normalizedResponseAnnotations(values);
-  if (!payload.length) return String(request ?? "");
+function responseAnnotationSubmission(request, values, clientUserMessageId = "") {
+  let payload = normalizedResponseAnnotations(values);
+  if (!payload.length) return { text: String(request ?? ""), annotations: payload };
   const batch = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/u.test(clientUserMessageId)
     ? `To refer to an item from this message, use :agent-annotation{index="N" batch="${clientUserMessageId}"} with the item's 1-based position in this list. Keep the batch ID, even when other messages also have an item at that position.\n`
     : "";
-  return "# Response annotations:\n"
-    + "Each item contains text selected from an earlier assistant response and may include a user comment. "
+  const reply = payload.some(item => item.source?.version === 3);
+  const introduction = reply
+    ? "Version-3 reply context has an exact source locator/hash plus bodyPrefix, bodyLength (UTF-16 code units) and isTruncated. A truncated prefix is not the original message. Use the exact locator to open the full source when needed; do not infer omitted text. "
+    : "Each item contains text selected from an earlier assistant response and may include a user comment. ";
+  const serialize = items => "# Response annotations:\n" + introduction
     + "Use every selection as context and address every comment in your response.\n"
-    + batch + `<response-annotations>\n${JSON.stringify(payload)}\n</response-annotations>\n\n`
+    + batch + `<response-annotations>\n${JSON.stringify(items).replaceAll("<", "\\u003c")}\n</response-annotations>\n\n`
     + `## My request:\n${String(request ?? "")}`;
+  let text = serialize(payload);
+  if (reply && text.length > 100000) {
+    // Only the captured reply prefix can shrink. Locators, selected fragments,
+    // user text and the existing UTF-16 command limit retain their owners.
+    const original = payload;
+    const fit = length => original.map(item => {
+      if (item.source?.version !== 3) return item;
+      let end = Math.min(length, item.bodyPrefix.length);
+      if (end && /[\uD800-\uDBFF]/u.test(item.bodyPrefix[end - 1])) end--;
+      const bodyPrefix = item.bodyPrefix.slice(0, end);
+      return { ...item, bodyPrefix, isTruncated: bodyPrefix.length < item.bodyLength };
+    });
+    let low = 0, high = Math.max(...original.filter(item => item.source?.version === 3).map(item => item.bodyPrefix.length));
+    let best = fit(0);
+    if (serialize(best).length > 100000) throw new Error("Сообщение слишком длинное: источник ответа не помещается в общий лимит");
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const candidate = fit(middle);
+      if (serialize(candidate).length <= 100000) { best = candidate; low = middle + 1; }
+      else high = middle - 1;
+    }
+    payload = best; text = serialize(payload);
+  }
+  return { text, annotations: payload };
+}
+function responseAnnotationPrompt(request, values, clientUserMessageId = "") {
+  return responseAnnotationSubmission(request, values, clientUserMessageId).text;
+}
+
+function responseAnnotationOpening(text) {
+  const opening = /<response-annotations>/iu.exec(text);
+  if (!opening) return null;
+  const prefix = text.slice(0, opening.index);
+  // Only a leading legacy container or the generated service heading frames
+  // the protocol. A marker in ordinary prose/fenced examples is literal data.
+  return !prefix.trim() || (/^\s*#\s*Response annotations:\s*\r?\n[\s\S]*$/iu.test(prefix)
+    && !/^\s*(?:```|~~~)/mu.test(prefix)) ? opening : null;
+}
+
+function parseResponseAnnotationEnvelope(value) {
+  const text = String(value ?? "");
+  const opening = responseAnnotationOpening(text);
+  if (!opening) return null;
+  let start = opening.index + opening[0].length;
+  while (/\s/u.test(text[start] ?? "") && start < text.length) start++;
+  if (text[start] !== "[") return null;
+  let depth = 0, quoted = false, escaped = false, end = -1;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "[") depth++;
+    else if (char === "]" && --depth === 0) { end = at + 1; break; }
+  }
+  if (end < 0 || quoted) return null;
+  const closing = /^\s*<\/response-annotations>/iu.exec(text.slice(end));
+  if (!closing) return null;
+  const tail = text.slice(end + closing[0].length);
+  if (/^\s*<\/?response-annotations>/iu.test(tail)) return null;
+  let items;
+  try { items = JSON.parse(text.slice(start, end)); } catch { return null; }
+  return Array.isArray(items) ? { items, tail } : null;
 }
 
 function embeddedResponseAnnotations(value) {
-  const text = String(value ?? "");
-  const block = text.match(/<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>/iu);
-  const requestMarker = /^##\s*My request(?: for Codex)?:\s*$/imu;
-  if (!block || !requestMarker.test(text)) return null;
-  let parsed = [];
-  try {
-    const valueFromJson = JSON.parse(block[1]);
-    if (Array.isArray(valueFromJson)) parsed = valueFromJson;
-  } catch {
-    // Even a damaged legacy envelope must not expose its service wrapper.
+  const envelope = parseResponseAnnotationEnvelope(value);
+  if (!envelope) {
+    // Display-only legacy fallback; it grants no parsed context/source.
+    const text = String(value ?? "");
+    const opening = responseAnnotationOpening(text);
+    const fallback = opening && /<\/response-annotations>\s*##\s*My request(?: for Codex)?:\s*([\s\S]*)$/iu.exec(text.slice(opening.index + opening[0].length));
+    return fallback ? { annotations: [], request: visibleUserText(fallback[1]) } : null;
   }
-  const request = visibleUserText(text.split(requestMarker).slice(1).join("\n"));
-  return { annotations: normalizedResponseAnnotations(parsed), request };
+  if (!/^\s*##\s*My request(?: for Codex)?:/iu.test(envelope.tail)) return null;
+  const request = visibleUserText(envelope.tail.replace(/^\s*##\s*My request(?: for Codex)?:\s*/iu, ""));
+  let annotations;
+  try { annotations = normalizedResponseAnnotations(envelope.items); } catch { annotations = []; }
+  return { annotations, request };
 }
 
 function normalizedUserMessage(message) {
@@ -2201,6 +2279,8 @@ globalThis.AgentHubMessageLifecycle = Object.freeze({
   mergeReconciledUserMessage,
   reconciledUserMetadataConfirmed,
   responseAnnotationPrompt,
+  responseAnnotationSubmission,
+  parseResponseAnnotationEnvelope,
   reconcile,
   rememberBounded,
   retryConnectionFailure,
