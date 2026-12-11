@@ -3893,7 +3893,7 @@ function applySnapshotContent(snapshot, { materialized = false } = {}) {
         workspaceSettings: { catalogFolder: task.workspaceSettings?.catalogFolder },
         title: task.title, lastActivity: task.lastActivity, running: task.running })),
       folderNames: agentHub.workspaceFolderCatalogNames(),
-      folderOrder: agentHub.workspaceFolderDisplayOrder(),
+      folderPlacements: agentHub.workspaceFolderPlacements(),
       deferredInputs: snapshot.deferredInputs ?? [],
     });
     agentHub.setTasks(tasks, {

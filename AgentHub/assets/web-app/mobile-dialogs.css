@@ -87,8 +87,11 @@ html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-w
   color: var(--mobile-navigation-text); opacity: 1;
 }
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer :is(
-  .task-workspace-item, .task-workspace-folder-details, .task-workspace-folder-summary, .task-workspace-folder-list) {
+  .task-workspace-item, .task-workspace-folder-details, .task-workspace-folder-list) {
   background: var(--mobile-navigation-bg); box-shadow: none;
+}
+html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-workspace-folder {
+  --workspace-folder-heading-background: var(--mobile-navigation-bg);
 }
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-workspace-item {
   display: flex; align-items: center; gap: 0.4rem; min-height: 48px; height: 48px; box-sizing: border-box;
@@ -104,6 +107,7 @@ html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-w
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer :is(.task-workspace-item, .task-workspace-folder-details)::after { content: none; }
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-workspace-folder-summary {
   min-height: 44px; height: 44px; box-sizing: border-box; padding: 0 0.5rem;
+  box-shadow: none;
 }
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-workspace-folder-list {
   gap: 2px; padding: 2px 0 2px 0.5rem;
