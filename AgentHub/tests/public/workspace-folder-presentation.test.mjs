@@ -90,6 +90,11 @@ test("Dialogs shares recent Streams with compact folders and restores independen
       : value.id === "folder-a-5-stream" ? { ...value, running: false } : value));
     assert.deepEqual(await ids("a"), ["0", "1", "5"]);
     assert.equal(await right.locator('[data-activity-task-id="folder-a-5-stream"]').count(), 1);
+    const tabGap = await toggle("a").evaluate(button => {
+      const frame = button.closest("[data-workspace-folder-id]").querySelector("details");
+      return button.getBoundingClientRect().top - frame.getBoundingClientRect().bottom;
+    });
+    assert.ok(tabGap >= 0 && tabGap <= 1);
     await toggle("a").click();
     assert.deepEqual(await ids("a"), ["0", "1", "2", "3", "4", "5"]);
     assert.deepEqual(await ids("b"), ["0", "1", "4"]);
@@ -105,6 +110,7 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await publish(quiet);
     await heading("b").click();
     assert.equal(await folder("b").locator("details").evaluate(node => node.open), false);
+    assert.equal(await toggle("b").isVisible(), false);
     await page.waitForFunction(() => Object.keys(localStorage).some(key =>
       key.startsWith("agent-hub:workspace-collapsed-folders:") &&
       JSON.parse(localStorage.getItem(key)).includes("folder-id:folder-b")));

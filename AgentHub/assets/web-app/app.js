@@ -4429,13 +4429,13 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
             text: "Папка пуста",
             role: "presentation",
           })]),
-      folderId && compact.length < items.length ? el("button", {
-        class: "task-workspace-folder-members-toggle",
-        type: "button", "data-folder-members-toggle": folderId,
-        "aria-controls": listId, "aria-expanded": String(expanded),
-        text: expanded ? "Свернуть" : "Развернуть",
-      }) : null,
     ]),
+    folderId && compact.length < items.length ? el("button", {
+      class: "task-workspace-folder-members-toggle",
+      type: "button", "data-folder-members-toggle": folderId,
+      "aria-controls": listId, "aria-expanded": String(expanded),
+      text: expanded ? "Свернуть" : "Развернуть",
+    }) : null,
   ]);
 }
 

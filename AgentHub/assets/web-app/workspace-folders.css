@@ -40,7 +40,7 @@
 .task-workspace-folder-summary[draggable="true"] { cursor: grab; }
 .task-workspace-folder-summary[data-folder-order-source] { cursor: grabbing; }
 .task-workspace-folder-members-toggle {
-  display: block;
+  display: none;
   position: relative;
   isolation: isolate;
   margin-inline-start: auto;
@@ -54,6 +54,7 @@
   line-height: 1.2;
   cursor: pointer;
 }
+.task-workspace-folder-details[open] + .task-workspace-folder-members-toggle { display: block; }
 .task-workspace-folder-members-toggle::before {
   content: "";
   position: absolute;
