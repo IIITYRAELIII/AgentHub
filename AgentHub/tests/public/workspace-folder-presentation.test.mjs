@@ -101,6 +101,9 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await publish(quiet);
     await heading("b").click();
     assert.equal(await folder("b").locator("details").evaluate(node => node.open), false);
+    await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+      key.startsWith("agent-hub:workspace-collapsed-folders:") &&
+      JSON.parse(localStorage.getItem(key)).includes("folder-id:folder-b")));
     await publish(quiet.map(value => value.id === "folder-b-5-stream"
       ? { ...value, lastActivity: new Date(now).toISOString() } : value));
     assert.equal(await folder("b").locator("details").evaluate(node => node.open), false);
@@ -120,7 +123,31 @@ test("Dialogs shares recent Streams with compact folders and restores independen
       };
       document.addEventListener("dragover", () => window.orderWritesDuringDrag.push(window.folderOrderWrites));
     });
-    await heading("b").dragTo(heading("a"), { targetPosition: { x: 15, y: 3 } });
+    for (const cancel of [true, false]) {
+      const source = await heading("b").elementHandle();
+      const from = await source.boundingBox();
+      await page.mouse.move(from.x + 15, from.y + 9);
+      await page.mouse.down();
+      await page.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
+      await heading("b").and(page.locator("[data-folder-order-source]")).waitFor();
+      await page.evaluate(lastActivity => {
+        window.AgentHub.patchTask("folder-b-0-stream", { lastActivity, unread: true });
+      }, new Date(now + Number(cancel)).toISOString());
+      assert.equal(await source.evaluate(node => node.isConnected), false);
+      await source.dispose();
+      const to = await heading("a").boundingBox();
+      await page.mouse.move(to.x + 15, to.y + 3, { steps: 8 });
+      await page.mouse.move(to.x + 16, to.y + 3);
+      assert.equal(await heading("a").getAttribute("data-folder-order-target"), "before");
+      if (cancel) await page.keyboard.press("Escape");
+      await page.mouse.up();
+      await paint();
+      assert.equal(await rail.locator("[data-folder-order-target]").count(), 0);
+      if (cancel) {
+        assert.deepEqual(await order(), ["folder-a", "folder-b"]);
+        assert.equal(await page.evaluate(() => window.folderOrderWrites), 0);
+      }
+    }
     await paint();
     assert.deepEqual(await order(), ["folder-b", "folder-a"]);
     assert.deepEqual(await page.evaluate(() => ({

@@ -521,7 +521,9 @@
       if (row) row.dataset.folderOrderTarget = position;
     }
     function clearOrderDrag() {
-      orderDrag?.row.removeAttribute("data-folder-order-source");
+      const source = orderDrag?.row;
+      source?.removeEventListener("dragend", clearOrderDrag);
+      source?.removeAttribute("data-folder-order-source");
       orderDrag = null;
       setOrderTarget(null);
     }
@@ -541,6 +543,8 @@
         clearDrag();
         clearOrderDrag();
         orderDrag = { id, row: summary };
+        // An activity update can detach the source before its native dragend.
+        summary.addEventListener("dragend", clearOrderDrag);
         event.dataTransfer.setData(FOLDER_ORDER_MIME, id);
         event.dataTransfer.effectAllowed = "move";
         summary.setAttribute("data-folder-order-source", "");
@@ -603,7 +607,6 @@
         });
     });
     rail.addEventListener("dragend",clearDrag);
-    document.addEventListener("dragend",clearOrderDrag);
     document.addEventListener("dragover",event => {
       if (orderDrag && !rail.contains(event.target)) setOrderTarget(null);
       if (drag && !rail.contains(event.target)) rail.querySelectorAll("[data-folder-drop-target]")
