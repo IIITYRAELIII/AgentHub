@@ -747,15 +747,17 @@
   }
 
   function workspaceGroupLastActivity(group) {
-    return Math.max(0, ...(group?.tasks ?? []).map((task) => (
-      Date.parse(task?.lastActivity || 0) || 0
-    )));
+    let latest = 0;
+    for (const task of group?.tasks ?? []) latest = Math.max(latest, Date.parse(task?.lastActivity || 0) || 0);
+    return latest;
   }
 
-  function orderWorkspaceGroups(groups) {
-    return [...(groups ?? [])].sort((left, right) => (
+  function orderWorkspaceGroups(groups, activity) {
+    const ordered = [...(groups ?? [])];
+    const recency = activity ?? new Map(ordered.map(group => [group, workspaceGroupLastActivity(group)]));
+    return ordered.sort((left, right) => (
       Number(left?.kind === "system") - Number(right?.kind === "system")
-      || workspaceGroupLastActivity(right) - workspaceGroupLastActivity(left)
+      || recency.get(right) - recency.get(left)
       || String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
       || String(left?.id ?? "").localeCompare(String(right?.id ?? ""))
     ));
@@ -846,7 +848,7 @@
   }
 
   // Both navigation surfaces use the same grouping input and section owner.
-  function workspaceCatalogGroups(workspaces, tasks, { includeEmpty = true, filter = "" } = {}) {
+  function workspaceCatalogGroups(workspaces, tasks, { includeEmpty = true, includeEmptyFolderMembers = false, filter = "" } = {}) {
     const groups = new Map();
     for (const task of tasks ?? []) {
       const id = String(task?.workspaceId ?? "").trim();
@@ -856,8 +858,9 @@
         kind: task.workspaceKind ?? "user", folderName: task.workspaceSettings?.catalogFolder ?? "", tasks: [] });
       groups.get(id).tasks.push(task);
     }
-    if (includeEmpty) for (const workspace of workspaces ?? []) {
-      if (!groups.has(workspace.id) && (!filter || workspace.name.toLowerCase().includes(filter))) {
+    if (includeEmpty || includeEmptyFolderMembers) for (const workspace of workspaces ?? []) {
+      if (!groups.has(workspace.id) && (includeEmpty || workspaceFolderName(workspace))
+        && (!filter || workspace.name.toLowerCase().includes(filter))) {
         groups.set(workspace.id, { id: workspace.id, name: workspace.name,
           kind: workspace.kind ?? "user", folderName: workspace.settings?.catalogFolder ?? "", tasks: [] });
       }
@@ -870,13 +873,16 @@
     activeLimit = WORKSPACE_ACTIVE_LIMIT,
     activeWindowMs = WORKSPACE_ACTIVE_WINDOW_MS,
     folderNames = [],
+    folderOrder = [],
+    folderMembersByRelevance = false,
   } = {}) {
-    const ordered = orderWorkspaceGroups(groups);
+    const activity = new Map([...(groups ?? [])].map(group => [group, workspaceGroupLastActivity(group)]));
+    const ordered = orderWorkspaceGroups(activity.keys(), activity);
     const active = [];
     const rest = [];
     for (const group of ordered) {
       const running = (group?.tasks ?? []).some((task) => task?.running);
-      const fresh = nowMs - workspaceGroupLastActivity(group) <= activeWindowMs;
+      const fresh = nowMs - activity.get(group) <= activeWindowMs;
       /* Явная папка — пользовательская структура каталога. Не вынимаем её
          элементы в активную ленту: папка остаётся целой, а running/unread
          всё равно поднимают внимание на её заголовок. */
@@ -899,13 +905,15 @@
       }
     }
 
+    const folderPositions = new Map(folderOrder.map((name, index) => [name, index]));
     const catalog = [...manualFolders.entries()]
-      .sort(([left], [right]) => left.localeCompare(right, "ru"))
+      .sort(([left], [right]) => (folderPositions.get(left) ?? Infinity) - (folderPositions.get(right) ?? Infinity)
+        || left.localeCompare(right, "ru"))
       .map(([name, items]) => ({
         type: "folder",
         key: `folder:${name}`,
         name,
-        items: items.sort((left, right) => (
+        items: folderMembersByRelevance ? items : items.sort((left, right) => (
           String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
         )),
       }));

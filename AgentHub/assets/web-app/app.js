@@ -4233,19 +4233,20 @@ function modelTier(value) {
   return "light";
 }
 
-function renderTasks() {
-  return window.AgentHubCommandTrace.measure("ui-render", "task-list", renderTasksContent);
+function renderTasks(activity) {
+  return window.AgentHubCommandTrace.measure("ui-render", "task-list",
+    () => renderTasksContent(activity ?? projectActivityRail()));
 }
 
-function renderTasksContent() {
+function renderTasksContent(activity) {
   const folderRenderFocus = folderCatalogController?.beforeRender();
   const filter = (taskFilter.value ?? "").trim().toLowerCase();
-  const visible = state.tasks.filter((task) => {
-    if (!filter) return true;
-    const local = `${task.title ?? ""} ${task.threadTitle ?? ""} ${task.streamDisplayName ?? ""} ${task.project ?? ""} ${task.agentLabel ?? ""}`
+  const selectedWorkspaceId = workspaceKey(currentTask());
+  const visible = filter ? state.tasks.filter((task) => {
+    const local = `${task.title ?? ""} ${task.threadTitle ?? ""} ${task.streamDisplayName ?? ""} ${task.project ?? ""} ${task.agentLabel ?? ""} ${task.workspaceName ?? ""}`
       .toLowerCase().includes(filter);
     return local || state.searchResults.has(task.id);
-  });
+  }) : state.tasks;
   reusableWorkspaceCards = indexRenderedCards(taskList, ".task-workspace-item", "data-workspace-id");
   for (const row of [...taskList.children]) {
     if (row !== workspaceArchiveRow) row.remove();
@@ -4253,31 +4254,34 @@ function renderTasksContent() {
   const rows = document.createDocumentFragment();
   let visibleCount = visible.length;
   const { workspaceTasks, unassignedTasks } = window.AgentHubStreamTabs.taskListSections(visible);
-  const hasWorkspace = workspaceTasks.length > 0
+  const folderNames = workspaceFolderCatalogNames();
+  const hasWorkspace = workspaceTasks.length > 0 || folderNames.length > 0
     || (surface === "mobile" && !vscodeMode && state.workspaces.length > 0);
   if (hasWorkspace) {
-    const catalogGroups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, workspaceTasks, {
-      includeEmpty: Boolean(activeStreamTabDrag) || (surface === "mobile" && !vscodeMode), filter,
+    const groups = window.AgentHubStreamTabs.workspaceCatalogGroups(state.workspaces, workspaceTasks, {
+      includeEmpty: Boolean(activeStreamTabDrag) || (surface === "mobile" && !vscodeMode),
+      includeEmptyFolderMembers: true, filter,
     });
-    const groups = new Map(catalogGroups.map(group => [group.id, group]));
-    visibleCount = groups.size + unassignedTasks.length;
+    visibleCount = groups.length + unassignedTasks.length;
     /* Поиск ищет по всему списку сразу, поэтому при фильтре деление на ленту
        и каталог только мешает: показываем плоский результат. */
     if (filter) {
-      for (const group of window.AgentHubStreamTabs.orderWorkspaceGroups(groups.values())) {
-        rows.append(renderTaskWorkspaceItem(group));
+      for (const group of window.AgentHubStreamTabs.orderWorkspaceGroups(groups)) {
+        rows.append(renderTaskWorkspaceItem(group, selectedWorkspaceId));
       }
     } else {
-      const sections = window.AgentHubStreamTabs.workspaceSections(groups.values(), {
-        folderNames: workspaceFolderCatalogNames(),
+      const sections = window.AgentHubStreamTabs.workspaceSections(groups, {
+        folderNames,
+        folderOrder: folderCatalogController?.orderedNames(),
+        folderMembersByRelevance: true,
       });
-      for (const group of sections.active) rows.append(renderTaskWorkspaceItem(group));
+      for (const group of sections.active) rows.append(renderTaskWorkspaceItem(group, selectedWorkspaceId));
       for (const entry of sections.catalog) {
         if (entry.type === "workspace") {
-          rows.append(renderTaskWorkspaceItem(entry.group));
+          rows.append(renderTaskWorkspaceItem(entry.group, selectedWorkspaceId));
           continue;
         }
-        rows.append(renderTaskWorkspaceFolder(entry));
+        rows.append(renderTaskWorkspaceFolder(entry, selectedWorkspaceId, activity.recentWorkspaceIds));
       }
     }
     for (const task of unassignedTasks) rows.append(renderTaskItem(task));
@@ -4286,20 +4290,20 @@ function renderTasksContent() {
   }
   taskList.insertBefore(rows, workspaceArchiveRow);
 
-  const hasTasks = state.tasks.length > 0;
-  taskEmpty.hidden = hasTasks;
-  if (hasTasks && visible.length === 0) {
+  const hasCatalog = state.tasks.length > 0 || folderNames.length > 0 || visibleCount > 0;
+  taskEmpty.hidden = hasCatalog;
+  if (filter && visibleCount === 0) {
     taskEmpty.hidden = false;
     taskEmpty.textContent = "Ничего не найдено по запросу.";
   } else {
     taskEmpty.hidden = true;
     taskEmpty.textContent = "";
   }
-  taskCount.hidden = !hasTasks;
+  taskCount.hidden = !hasCatalog;
   taskCount.textContent = String(visibleCount);
   reusableWorkspaceCards = new Map();
   resumeAdoptedCardAnimations();
-  renderActivityRail();
+  renderActivityRail(activity);
   mobileDialogs?.sync();
   folderCatalogController?.decorate();
   folderCatalogController?.afterRender(folderRenderFocus);
@@ -4367,24 +4371,36 @@ function streamMaintenanceKind(task) {
   return String(task?.context?.compaction?.status ?? "") === "running" ? "compaction" : "";
 }
 
-function renderTaskWorkspaceFolder(folder) {
+function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceIds) {
   restoreCollapsedWorkspaceFolders();
   const folderKey = String(folder.key ?? folder.name ?? "").trim();
   const canonicalOpen = window.AgentHubStreamTabs.workspaceFolderOpen(
     folder,
     state.collapsedWorkspaceFolders,
-    workspaceKey(currentTask()),
+    selectedWorkspaceId,
   );
   const open = folderCatalogController?.keepClosed(folder.name) ? false : canonicalOpen;
   const items = folder.items ?? [];
+  const folderId = folderCatalogController?.folder(folder.name)?.id;
+  const recent = items.filter(item => recentWorkspaceIds.has(item.id));
+  let remaining = 3 - recent.length;
+  const compact = remaining > 0 ? items.filter(item => {
+    if (recentWorkspaceIds.has(item.id)) return true;
+    if (remaining <= 0) return false;
+    remaining -= 1;
+    return true;
+  }) : recent;
+  const expanded = Boolean(folderId && folderCatalogController.membersExpanded(folderId));
+  const visible = expanded || !folderId ? items : compact;
+  const listId = folderId ? `workspace-folder-members-${folderId}` : null;
   const running = items.some((item) => (item.tasks ?? []).some((task) => task?.running));
   const unread = items.some((item) => (item.tasks ?? []).some((task) => task?.unread));
-  const selected = items.some((item) => item.id === workspaceKey(currentTask()));
+  const selected = items.some((item) => item.id === selectedWorkspaceId);
   return el("li", {
     class: "task-workspace-folder",
     "data-workspace-folder": folderKey,
     "data-workspace-folder-name": folder.name,
-    "data-workspace-folder-id": folderCatalogController?.folder(folder.name)?.id ?? null,
+    "data-workspace-folder-id": folderId ?? null,
     "data-workspace-folder-kind": folder.type,
     "data-selected": selected ? "" : null,
     "data-running": running ? "" : null,
@@ -4398,24 +4414,31 @@ function renderTaskWorkspaceFolder(folder) {
       el("summary", {
         class: "task-workspace-folder-summary",
         title: "Свернуть или раскрыть папку Workspace",
+        draggable: folderId && (surface !== "mobile" || vscodeMode) ? "true" : null,
       }, [
         ...window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document),
         el("span", { class: "task-workspace-folder-name", text: folder.name }),
         el("span", { class: "task-workspace-folder-count", text: String(items.length) }),
       ]),
-      el("ul", { class: "task-workspace-folder-list" }, items.length
-        ? items.map((item) => renderTaskWorkspaceItem(item, { folderMember: true }))
+      el("ul", { class: "task-workspace-folder-list", id: listId }, visible.length
+        ? visible.map((item) => renderTaskWorkspaceItem(item, selectedWorkspaceId, { folderMember: true }))
         : [el("li", {
             class: "task-workspace-folder-empty",
             text: "Папка пуста",
             role: "presentation",
           })]),
+      folderId && compact.length < items.length ? el("button", {
+        class: "task-workspace-folder-members-toggle",
+        type: "button", "data-folder-members-toggle": folderId,
+        "aria-controls": listId, "aria-expanded": String(expanded),
+        text: expanded ? "Свернуть" : "Развернуть",
+      }) : null,
     ]),
   ]);
 }
 
-function renderTaskWorkspaceItem({ id, name, kind, tasks }, { folderMember = false } = {}) {
-  const selected = workspaceKey(currentTask()) === id;
+function renderTaskWorkspaceItem({ id, name, kind, tasks }, selectedWorkspaceId, { folderMember = false } = {}) {
+  const selected = selectedWorkspaceId === id;
   const lastActivity = workspaceLastActivity(tasks);
   const unread = tasks.some((task) => task.unread);
   const running = tasks.some((task) => task.running);
@@ -4474,12 +4497,11 @@ function streamActivityTime(task) {
   return activityTimestamp(task?.lastActivity);
 }
 
-function streamAttentionKind(task, now = Date.now()) {
+function streamAttentionKind(task, now = Date.now(), activityTime = streamActivityTime(task)) {
   if (task?.activityUnknown) return "unknown";
   if (task?.unread && !task?.running) return "completed";
   if (task?.running) return "running";
   if (task?.openQuestion || window.AgentHubStreamTabs.maintenanceStatusLabel(task)) return "running";
-  const activityTime = streamActivityTime(task);
   const recentWindow = activityRecentPeriodMinutes * 60_000;
   if (recentWindow > 0 && activityTime > 0 && Math.max(0, now - activityTime) <= recentWindow) {
     return "recent";
@@ -4490,25 +4512,25 @@ function streamAttentionKind(task, now = Date.now()) {
 function activityStreamEntries(tasks) {
   const now = Date.now();
   const groups = new Map();
+  const ranks = { completed: 0, running: 1, unknown: 1, recent: 2 };
+  const compare = (left, right) => left.rank - right.rank || right.time - left.time;
   for (const task of tasks) {
-    const kind = streamAttentionKind(task, now);
+    const time = streamActivityTime(task);
+    const kind = streamAttentionKind(task, now, time);
     if (!kind || !window.AgentHubStreamTabs.includeTaskInActivityRail(task, kind)) continue;
     const key = `${workspaceKey(task)}\u0000${streamKey(task)}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(task);
+    const candidate = { task, time, rank: ranks[kind] };
+    const current = groups.get(key);
+    if (!current || compare(candidate, current) < 0) groups.set(key, candidate);
   }
-  const attentionRank = (task) => ({ completed: 0, running: 1, unknown: 1, recent: 2 }[
-    streamAttentionKind(task, now)
-  ] ?? 3);
-  return [...groups.values()]
-    .map((group) => [...group].sort((left, right) => (
-      attentionRank(left) - attentionRank(right)
-      || streamActivityTime(right) - streamActivityTime(left)
-    ))[0])
-    .sort((left, right) => (
-      attentionRank(left) - attentionRank(right)
-      || streamActivityTime(right) - streamActivityTime(left)
-    ));
+  return [...groups.values()].sort(compare).map(entry => entry.task);
+}
+
+function projectActivityRail() {
+  return window.AgentHubCommandTrace.measure("ui-render", "activity-projection", () => {
+    const sections = window.AgentHubStreamTabs.activityStreamSections(activityStreamEntries(state.tasks));
+    return { ...sections, recentWorkspaceIds: new Set(sections.recent.map(workspaceKey)) };
+  });
 }
 
 function streamPresentation(task) {
@@ -4678,7 +4700,8 @@ function applyActivityRailState({ persist = false } = {}) {
   }
 }
 
-function renderActivityRail() {
+let lastRecentWorkspaceIds = new Set();
+function renderActivityRail(activity) {
   if (
     !activityStreamList
     || !activityRailCount
@@ -4686,14 +4709,22 @@ function renderActivityRail() {
     || !activityRecentList
     || !activityRecentEmpty
   ) return;
+  if (!activity) {
+    activity = projectActivityRail();
+    const next = activity.recentWorkspaceIds;
+    if (next.size !== lastRecentWorkspaceIds.size || [...next].some(id => !lastRecentWorkspaceIds.has(id))) {
+      renderTasks(activity);
+      return;
+    }
+  }
+  lastRecentWorkspaceIds = activity.recentWorkspaceIds;
   const selectedTask = currentTask();
   window.AgentHubTaskBoard?.setSelectedContext({
     workspaceId: String(selectedTask?.workspaceId ?? "").trim() || null,
     streamId: String(selectedTask?.streamId ?? "").trim() || null,
   });
-  const entries = activityStreamEntries(state.tasks);
   const reusableActivityCards = indexRenderedCards(activityRail, ".activity-stream-item", "data-activity-task-id");
-  const sections = window.AgentHubStreamTabs.activityStreamSections(entries);
+  const sections = activity;
   activityRailCount.textContent = "Активно";
   if (activityStreamHeading) {
     activityStreamHeading.textContent = window.AgentHubActivityRailLayout.countedActivityHeading(
@@ -5402,6 +5433,12 @@ function selectWorkspaceFromUi(workspaceId, event, preservePane) {
 
 let workspaceDblclickCandidate = null;
 taskList.addEventListener("click", (event) => {
+  const membersToggle = event.target.closest("[data-folder-members-toggle]");
+  if (membersToggle) {
+    folderCatalogController.toggleMembers(membersToggle.dataset.folderMembersToggle);
+    renderTasks();
+    return;
+  }
   const workspace = event.target.closest("[data-workspace-select]");
   if (!workspace) return;
   const workspaceId = String(workspace.dataset.workspaceSelect ?? "");
@@ -14954,6 +14991,10 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
   rail: taskList, getWorkspaces: () => state.workspaces,
   isMobile: () => surface === "mobile" && !vscodeMode,
   storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
+  onOrderChanged() {
+    renderTasks();
+    window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.orderedNames());
+  },
   toast: showToast,
   focusResult({ kind, origin, record, receipt }) {
     const visible = node => node?.isConnected && node.getClientRects?.().length;
@@ -14988,6 +15029,7 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
 const AgentHub = {
   workspaceFolders: folderCatalogController,
   workspaceFolderCatalogNames,
+  workspaceFolderDisplayOrder: () => folderCatalogController.orderedNames(),
   legacyWorkspaceFolderNames() { restoreWorkspaceFolders(); return [...state.workspaceFolderNames]; },
   acknowledgeWorkspaceFolderImport() { state.workspaceFolderNames.clear(); persistWorkspaceFolders(); },
   /** Подписка на действия пользователя. */
@@ -15173,7 +15215,7 @@ const AgentHub = {
     state.workspaceColumnOrder = nextColumnOrder;
     if (foldersChanged) {
       restoreCollapsedWorkspaceFolders();
-      const names = new Set(folderCatalogController.names());
+      const names = folderCatalogController.names();
       const folders = folderCatalogController.folders();
       const closed = folders.filter(folder => state.collapsedWorkspaceFolders.has(`folder-id:${folder.id}`)
         || state.collapsedWorkspaceFolders.has(`folder:${folder.name}`) || state.collapsedWorkspaceFolders.has(folder.name));
@@ -15183,7 +15225,7 @@ const AgentHub = {
         state.collapsedWorkspaceFolders.add(`folder:${folder.name}`);
       }
       persistCollapsedWorkspaceFolders();
-      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog?.([...names]);
+      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(names, folderCatalogController.orderedNames());
       renderTasks();
     }
     mobileDialogs?.sync();
