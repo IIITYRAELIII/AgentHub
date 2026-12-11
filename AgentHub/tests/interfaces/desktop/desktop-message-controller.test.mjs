@@ -1170,3 +1170,30 @@ test("deferred Desktop images remain persistent and visible in the queue", async
   assert.equal(result.queued, true);
   assert.equal(deferredOptions.persistentFiles, true);
 });
+
+
+test("whole-message reply retains canonical context and exact address through receipt reload without replay", async () => {
+  const { normalizedResponseAnnotationSource } = await import("../../../src/domain/response-annotation-source.mjs");
+  for (const sourceTransport of ["direct-http", "vscode-ipc", "mobile-web"]) {
+    const source = normalizedResponseAnnotationSource({ version: 3, workspaceId: "workspace-1", streamId: "stream-1",
+      provider: "codex", threadId: "original-thread", turnId: "original-turn", itemId: "original-item", role: "agent",
+      messageKey: "provider\u001fcodex\u001foriginal-thread\u001foriginal-turn\u001foriginal-item\u001fagent",
+      surfaceKind: "message-body", surfaceIndex: 0, contentHash: `sha256:${"a".repeat(64)}` });
+    const original = "  Exact **original** body\n" + "long ".repeat(3000);
+    const annotation = { bodyPrefix: original.slice(0, 4000), bodyLength: original.length, isTruncated: true, source };
+    const payload = { text: `Context\n<response-annotations>\n${JSON.stringify([annotation])}\n</response-annotations>\n\n## My request:\nAnswer`,
+      displayText: "Answer", responseAnnotations: [annotation], responseAnnotationRequest: "Answer", clientUserMessageId: `reply-${sourceTransport}` };
+    const receipts = new MessageReceiptRegistry(); let effects = 0;
+    const options = { receipts, runCoordinator: { submitClientInput: async () => { effects++; return { accepted: true, queued: true }; }, steer: async () => ({ accepted: true }) } };
+    await controller(options).sendMessage(payload, { source: sourceTransport });
+    assert.deepEqual(receipts.get({ clientUserMessageId: payload.clientUserMessageId }).result.responseAnnotations, [annotation]);
+    const restored = new MessageReceiptRegistry(); restored.restore([...receipts.receipts.values()]);
+    await controller({ ...options, receipts: restored }).sendMessage(payload, { source: sourceTransport });
+    assert.equal(effects, 1);
+    await assert.rejects(controller(options).sendMessage({ ...payload, clientUserMessageId: `${payload.clientUserMessageId}-foreign`,
+      responseAnnotations: [{ ...annotation, source: { ...source, streamId: "foreign" } }] }), /другому потоку/u);
+    await assert.rejects(controller(options).sendMessage({ ...payload, clientUserMessageId: `${payload.clientUserMessageId}-bad`,
+      responseAnnotations: [{ ...annotation, source: { ...source, contentHash: "bad" } }] }), /Invalid whole-message/u);
+    assert.equal(effects, 1);
+  }
+});

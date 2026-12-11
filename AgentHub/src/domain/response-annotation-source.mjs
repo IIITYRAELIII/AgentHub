@@ -36,7 +36,7 @@ export function responseAnnotationSourceMessageKey({
 
 export function normalizedResponseAnnotationSource(value) {
   const version = Number(value?.version);
-  if (version !== SOURCE_VERSION && version !== BODY_SOURCE_VERSION) return null;
+  if (version !== SOURCE_VERSION && version !== BODY_SOURCE_VERSION && version !== 3) return null;
   const provider = cleanIdentity(value.provider, 20).toLowerCase();
   const threadId = cleanIdentity(value.threadId);
   const turnId = cleanIdentity(value.turnId);
@@ -44,6 +44,18 @@ export function normalizedResponseAnnotationSource(value) {
   const role = String(value.role ?? "").trim().toLowerCase();
   const clientUserMessageId = cleanIdentity(value.clientUserMessageId);
   if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
+  if (version === 3) {
+    const workspaceId = cleanIdentity(value.workspaceId);
+    const streamId = cleanIdentity(value.streamId);
+    const contentHash = String(value.contentHash ?? "").trim().toLowerCase();
+    const messageKey = responseAnnotationSourceMessageKey({ provider, threadId, turnId, itemId, role, clientUserMessageId });
+    if (!provider || !threadId || (!clientUserMessageId && (!turnId || !itemId))
+      || !SOURCE_ROLES.has(role) || !workspaceId || !streamId
+      || value.messageKey !== messageKey || !SHA256.test(contentHash)
+      || value.surfaceKind !== "message-body" || value.surfaceIndex !== 0 || value.traceGroupId) return null;
+    return { version, workspaceId, streamId, provider, threadId, turnId, itemId, role, messageKey,
+      ...(clientUserMessageId ? { clientUserMessageId } : {}), surfaceKind: "message-body", surfaceIndex: 0, contentHash };
+  }
   const surfaceKind = String(value.surfaceKind ?? "").trim();
   const traceGroupId = cleanIdentity(value.traceGroupId);
   if (version === BODY_SOURCE_VERSION && (role !== "agent" || surfaceKind !== "message-body")) return null;
@@ -86,6 +98,16 @@ export function normalizedResponseAnnotations(values, {
   annotationLimit = 4_000,
 } = {}) {
   return (Array.isArray(values) ? values : []).slice(0, 20).flatMap((item) => {
+    if (Number(item?.source?.version) === 3) {
+      const source = normalizedResponseAnnotationSource(item.source);
+      const { bodyPrefix, bodyLength, isTruncated } = item;
+      if (!source || typeof bodyPrefix !== "string" || !Number.isSafeInteger(bodyLength)
+        || bodyLength < bodyPrefix.length || bodyPrefix.length > 4000 || typeof isTruncated !== "boolean"
+        || isTruncated !== (bodyPrefix.length < bodyLength) || (bodyPrefix && /[\uD800-\uDBFF]/u.test(bodyPrefix.at(-1)))) {
+        throw new Error("Invalid whole-message reply context");
+      }
+      return [{ bodyPrefix, bodyLength, isTruncated, source }];
+    }
     const text = String(item?.text ?? item?.quote ?? "").trim();
     const annotation = String(item?.annotation ?? item?.comment ?? "").trim().slice(0, annotationLimit);
     if (!text && !annotation) return [];

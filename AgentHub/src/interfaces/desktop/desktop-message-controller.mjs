@@ -104,6 +104,11 @@ export function createDesktopMessageController({
     const responseAnnotations = normalizedResponseAnnotations(params.responseAnnotations, {
       annotationLimit: 20_000,
     });
+    const replies = responseAnnotations.filter(item => item.source?.version === 3);
+    if (replies.length > 1 || replies.some(item => item.source.streamId !== target.streamId
+      || (target.workspaceId && item.source.workspaceId !== target.workspaceId))) {
+      throw new Error("Источник ответа относится к другому потоку");
+    }
     const responseAnnotationRequest = String(params.responseAnnotationRequest ?? "").trim();
     const messageOrigin = normalizeInterstreamOrigin(
       composerTransfer?.messageOrigin ?? target.messageOrigin,

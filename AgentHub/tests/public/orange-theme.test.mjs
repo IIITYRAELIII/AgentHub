@@ -71,7 +71,7 @@ test("orange theme text roles meet the AA contrast contract", async () => {
   const root = parseCssVariables(css, 'html[data-theme="orange"]');
   const dark = {
     ...root,
-    ...parseCssVariables(css, 'html[data-theme="orange"] .app-header,\nhtml[data-theme="orange"] .task-rail'),
+    ...parseCssVariables(css, 'html[data-theme="orange"] .task-rail'),
   };
 
   const rootTextRoles = [
@@ -146,6 +146,14 @@ test("orange theme text roles meet the AA contrast contract", async () => {
       });
     }
   }
+});
+
+test("orange desktop Workspace header uses the sidebar as its background", async () => {
+  const css = await readFile(new URL("../../assets/web-app/themes/orange/theme.css", import.meta.url), "utf8");
+  const header = parseCssVariables(css, 'html[data-theme="orange"][data-view="chat"]:not([data-surface="mobile"]) .task-rail > .task-rail-head');
+
+  assert.equal(header["--dialog-header-fill"], "transparent");
+  assert.doesNotMatch(css, /\.task-rail-head\s+\.task-rail-title\s*\{\s*color:\s*var\(--dialog-text\)/u);
 });
 
 test("orange draws one selected Stream border", async () => {
