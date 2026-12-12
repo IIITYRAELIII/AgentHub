@@ -10,6 +10,7 @@
   <link rel="icon" type="image/png" href="/agent-hub-mark.png">
   <link rel="stylesheet" href="/work-log.css">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/current-limits.css">
   <link rel="stylesheet" href="/workspace-folders.css">
   <link rel="stylesheet" href="/backgrounds.css">
   <link rel="stylesheet" href="/stream-status.css">
@@ -68,6 +69,7 @@
   <script src="/tooltip-position.js" defer></script>
   <!-- agent-hub-theme-catalog -->
   <script src="/rate-limit-series.js" defer></script>
+  <script src="/current-limits-controller.js" defer></script>
   <script src="/usage-burn-rate.js" defer></script>
   <script src="/bug-report-flow.js" defer></script>
   <script src="/web-diagnostics.js" defer></script>
@@ -220,6 +222,8 @@
       <div class="toolbar">
         <div class="connection-banner" data-restart-banner hidden role="status"
           aria-live="polite"></div>
+        <div class="header-current-limits" data-header-current-limits hidden
+          role="group" aria-label="Остаток лимитов"></div>
         <button class="refresh view-settings" type="button" data-panel-open="settings"
           title="Настройки Agent Hub" aria-label="Настройки Agent Hub">
           <svg data-phosphor-icon="sliders-horizontal" viewBox="0 0 256 256" aria-hidden="true">

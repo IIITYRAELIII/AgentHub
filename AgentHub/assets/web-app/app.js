@@ -16455,41 +16455,12 @@ function currentLimitSeries(payload) {
   return selectCurrentLimitSeries(payload);
 }
 
-function renderCurrentLimit({ provider, label, remaining, point, status = "" }) {
-  const hasRemaining = Number.isFinite(remaining);
-  const progress = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
-  const countdown = formatResetCountdown(point);
-  const ring = el("span", { class: "current-limit-ring" }, [
-    el("span", {
-      class: "current-limit-ring-value",
-      text: hasRemaining ? `${Math.round(remaining)}%` : "—",
-    }),
-  ]);
-  ring.style.setProperty("--current-limit-progress", `${progress}%`);
-  const bar = el("span", { class: "current-limit-bar" }, [
-    el("span", { class: "current-limit-bar-fill" }),
-  ]);
-  bar.style.setProperty("--current-limit-progress", `${progress}%`);
-  return el("span", { class: "current-limit", "data-current-limit-provider": provider }, [
-    ring,
-    el("span", { class: "current-limit-copy" }, [
-      el("span", { class: "current-limit-primary" }, [
-        el("span", { class: "current-limit-name", text: label }),
-        el("strong", { class: "current-limit-value", text: hasRemaining ? `${remaining.toFixed(1)}%` : "—" }),
-      ]),
-      bar,
-      status ? el("span", { class: "current-limit-status", text: status }) : null,
-      countdown ? el("span", { class: "current-limit-reset", text: countdown }) : null,
-    ]),
-  ]);
-}
-
 function openCodeCurrentLimit() {
   const hasLocalAccounts = openCodeAccountAvailable && Array.isArray(openCodeProviders);
   const account = hasLocalAccounts
     ? openCodeProviders.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider)) : null;
   const summary = hasLocalAccounts ? null : limitsState.payload?.openCodeLimit;
-  if (!account && !summary) return [];
+  if (!account && !summary) return null;
   const cycle = account?.budgetCycle;
   const percent = account ? cycle?.balance?.remainingPercent : summary.remainingPercent;
   const remaining = Number.isFinite(percent) ? Math.max(0, percent) : null;
@@ -16499,42 +16470,23 @@ function openCodeCurrentLimit() {
     else if (account ? !account.monthlyBudget : summary.status === "budget-not-set") status = "Ориентир не задан";
     else status = "Расход неизвестен";
   }
-  return [renderCurrentLimit({
+  return {
     provider: "opencode", label: "OpenCode → OpenAI", remaining,
     point: { resetsAt: account ? cycle?.to : summary.resetsAt }, status,
-  })];
+  };
 }
 
+const currentLimitsController = window.AgentHubCurrentLimits.createController({
+  root: document.documentElement,
+  header: document.querySelector("[data-header-current-limits]"),
+  slots: currentLimitsSlots, el, formatResetCountdown,
+  getState: () => ({ status: limitsState.status,
+    series: currentLimitSeries(limitsState.payload), apiLimit: openCodeCurrentLimit() }),
+});
+currentLimitsController.render();
+
 function renderCurrentLimits() {
-  if (!currentLimitsSlots.length) return;
-  const series = currentLimitSeries(limitsState.payload);
-  for (const slot of currentLimitsSlots) {
-    const apiLimit = openCodeCurrentLimit();
-    if (limitsState.status === "loading" || limitsState.status === "idle") {
-      slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }), ...apiLimit);
-      continue;
-    }
-    if (!series.length) {
-      slot.replaceChildren(el("span", {
-        class: "current-limits-empty",
-        text: limitsState.status === "error" ? "Лимиты недоступны" : "Нет данных",
-      }), ...apiLimit);
-      continue;
-    }
-    slot.replaceChildren(...series.map((item) => {
-      const id = String(item.id ?? "").toLowerCase();
-      const name = String(item.name ?? "").toLowerCase();
-      const provider = id.startsWith("claude:") || name === "claude"
-        ? "claude"
-        : name === "spark" ? "spark" : "codex";
-      return renderCurrentLimit({
-        provider,
-        label: item.windowLabel ? `${item.label} · ${item.windowLabel}` : item.label,
-        remaining: Number(item.point?.remainingPercent),
-        point: item.point,
-      });
-    }), ...apiLimit);
-  }
+  currentLimitsController.render();
 }
 
 function updateOpenCodeUsageScopes() {

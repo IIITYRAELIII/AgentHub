@@ -118,6 +118,11 @@ html[data-theme="orange"] {
   --current-limit-reset-color: #5f534f;
   --current-limit-ring-value-color: #2a2424;
   --current-limit-track: #d7caba;
+  /* Quota-only provider hues. The Hub's global provider palette stays intact. */
+  --header-limit-codex-accent: var(--dot-cache);
+  --header-limit-opencode-accent: oklch(0.74 0.11 150);
+  --settings-limit-codex-accent: color-mix(in srgb, var(--header-limit-codex-accent) 80%, var(--text));
+  --settings-limit-opencode-accent: color-mix(in srgb, var(--header-limit-opencode-accent) 50%, var(--text));
   --tooltip-background: #fffaf4;
 }
 
