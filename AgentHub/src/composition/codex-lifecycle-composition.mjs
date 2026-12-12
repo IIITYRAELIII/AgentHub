@@ -91,7 +91,9 @@ export function createCodexLifecycleComposition({
         if (!await runtime.applyPreparedUpdate() || runtimeDependencies.isStopping()) return;
         const { active } = executableUpdates.diagnostics();
         if (active && !sameCodexExecutableIdentity(previous, active)) {
-          void Promise.resolve().then(() => runtimeDependencies.refreshCodexModelsAfterUpdate?.())
+          const canRefresh = () => !runtimeDependencies.isStopping()
+            && sameCodexExecutableIdentity(active, executableUpdates.diagnostics().active);
+          void Promise.resolve().then(() => runtimeDependencies.refreshCodexModelsAfterUpdate?.(canRefresh))
             .catch(error => (runtimeDependencies.logger ?? console)
               .warn?.("Cannot refresh Codex models after an executable update:", error.message));
         }

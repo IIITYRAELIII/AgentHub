@@ -54,6 +54,45 @@ function service(stateFile, {
   });
 }
 
+test("background ticks share one activation while discovery and activation are pending", async context => {
+  const stateFile = await fixture(context);
+  const canary = Promise.withResolvers();
+  const canaryStarted = Promise.withResolvers();
+  const activation = Promise.withResolvers();
+  const activationStarted = Promise.withResolvers();
+  const updater = service(stateFile, {
+    candidates: [candidate("0.152.0")],
+    runCanary: async () => {
+      canaryStarted.resolve();
+      return canary.promise;
+    },
+  });
+  let tick;
+  let activations = 0;
+  const timer = context.mock.method(globalThis, "setInterval", callback => {
+    tick = callback;
+    return { unref() {} };
+  });
+  updater.startBackgroundChecks({ onPrepared: async () => {
+    activations++;
+    activationStarted.resolve();
+    await activation.promise;
+  } });
+  timer.mock.restore();
+  context.after(() => updater.stopBackgroundChecks());
+
+  const first = tick();
+  await canaryStarted.promise;
+  const overlappingDiscovery = tick();
+  canary.resolve({ ok: true });
+  await activationStarted.promise;
+  const overlappingActivation = tick();
+  activation.resolve();
+  await Promise.all([first, overlappingDiscovery, overlappingActivation]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(activations, 1);
+});
+
 test("a rejected update does not discard the exact last-known-good safe-tool proof", async context => {
   const stateFile = await fixture(context);
   const make = version => {

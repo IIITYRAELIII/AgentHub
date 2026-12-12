@@ -14,6 +14,7 @@ test("only a changed active executable schedules a background catalog refresh", 
   let active = prior;
   let stopping = false;
   let onPrepared;
+  let refreshAllowed;
   let finishCatalog;
   let refreshes = 0;
   const catalog = new Promise(resolve => { finishCatalog = resolve; });
@@ -23,7 +24,8 @@ test("only a changed active executable schedules a background catalog refresh", 
     hubMcpServer: {},
     runtimeDependencies: {
       isStopping: () => stopping,
-      refreshCodexModelsAfterUpdate: () => {
+      refreshCodexModelsAfterUpdate: (canRefresh) => {
+        refreshAllowed = canRefresh;
         refreshes++;
         return catalog;
       },
@@ -48,9 +50,14 @@ test("only a changed active executable schedules a background catalog refresh", 
   };
   await onPrepared();
   assert.equal(refreshes, 1);
+  assert.equal(refreshAllowed(), true);
+  active = prior;
+  assert.equal(refreshAllowed(), false);
+  active = next;
   finishCatalog();
 
   stopping = true;
+  assert.equal(refreshAllowed(), false);
   runtime.applyPreparedUpdate = async () => {
     active = prior;
     return true;

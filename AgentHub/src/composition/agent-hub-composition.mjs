@@ -525,9 +525,10 @@ async function composeAfterInfrastructure() {
     },
     api: {
       saveState,
-      refreshCodexModelsAfterUpdate: () => providerModelCatalog.refreshCodex(sendRpc, saveState, {
+      refreshCodexModelsAfterUpdate: (canRefresh) => providerModelCatalog.refreshCodex(sendRpc, saveState, {
         source: "executable-update",
         afterCurrent: true,
+        canRefresh,
       }),
       deferredHandleDesktopControl,
       deferredReconcileRemoteDesktopControl,
