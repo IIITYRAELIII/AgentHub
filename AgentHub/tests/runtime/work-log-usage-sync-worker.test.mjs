@@ -202,6 +202,49 @@ test("GPT-6.2 pricing refreshes durable journal rows and Statistics without touc
   }
 });
 
+test("GPT-6.3 Astra pricing version rebuilds saved turns without changing usage facts", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-gpt63-pricing-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "device-local" });
+  const completedAt = "2026-12-11T10:05:00.000Z";
+  const saved = {
+    provider: "codex", threadId: "astra63-saved", turnId: "astra63-saved", projectRoot: root,
+    startedAt: "2026-12-11T10:00:00.000Z", completedAt, model: "gpt-6.3-astra",
+    serviceTier: "default", status: "completed", usageReported: true,
+    usage: { inputTokens: 1_000_000, cachedInputTokens: 400_000,
+      outputTokens: 100_000, totalTokens: 1_100_000 },
+  };
+  const options = { projectRoots: [root], now: Date.parse("2026-12-11T12:00:00.000Z") };
+  try {
+    await journal.upsertRecords([saved]);
+    const factsBefore = await journal.loadLedger();
+    await worker.projectJournal(options);
+    const database = new DatabaseSync(databaseFile);
+    try {
+      database.prepare("UPDATE journal_store_meta SET value = ? WHERE key = 'pricing_projection_version'")
+        .run("2026.11.17.1+qu:preliminary-2026-09-29-gpt6sol-reference-v1");
+    } finally { database.close(); }
+
+    const rebuilt = await worker.projectJournal(options);
+    assert.equal(rebuilt.projected, true);
+    assert.deepEqual(await journal.loadLedger(), factsBefore);
+    assert.equal(await journal.pricingProjectionVersion(), WORK_LOG_ACCOUNTING_PROJECTION_VERSION);
+    const { turns: [indexed] } = await journal.turnPage({ threadId: saved.threadId });
+    assert.match(indexed.html, /data-work-log-turn-credits="224"/u);
+    const details = await journal.fragment("turn", indexed.turnRef);
+    assert.match(details, /Из кэша 400\s000/u);
+    const history = await worker.usageHistory({ now: options.now, range: "24h" });
+    assert.equal(history.totalCredits, 224);
+    assert.equal(history.unpricedCount, 0);
+    assert.equal((await worker.projectJournal(options)).reason, "unchanged");
+  } finally {
+    await worker.close();
+    journal.close();
+    await removeRoot(root);
+  }
+});
+
 test("usage input metrics persist on the existing original worker span and latest health result", async () => {
   const { createCommandTraceComposition } = await import("../../src/composition/command-trace-composition.mjs");
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-usage-input-trace-"));
