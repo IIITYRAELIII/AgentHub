@@ -15,6 +15,10 @@
     const countHome = workspaceCount?.parentNode;
     const countNext = workspaceCount?.nextSibling;
     const nav = doc.querySelector("[data-mobile-nav]");
+    const limitsSection = doc.querySelector("[data-current-limits-section]");
+    const limitsHome = limitsSection?.parentNode;
+    const limitsNext = limitsSection?.nextSibling;
+    let disposed = false;
     let workspaceId = "";
     let observedWorkspaceId = "";
     let workspaceInitialized = false;
@@ -151,7 +155,9 @@
     switcher.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopPropagation(); close(switcher); }
     });
-    const more = dialog("Ещё", "mobile-more-sheet", "data-mobile-more-sheet");
+    const more = dialog("Ещё", "mobile-more-sheet", "data-mobile-more-sheet", null,
+      () => active ? mobileNav.querySelector('[data-mobile-dialogs-tab="more"]')
+        : doc.querySelector('[data-panel-open="settings"]'));
     for (const [label, glyph, view] of [
       ["Оформление", "image-square", "background"],
       ["Сервер", "hard-drives", "server"],
@@ -475,13 +481,14 @@
       if (syncing) return;
       syncing = true;
       try {
-        const enabled = isMobile();
+        const enabled = !disposed && isMobile();
         if (active !== enabled) {
           active = enabled;
           root.toggleAttribute("data-mobile-dialogs-enabled", enabled);
           if (enabled) {
             // app.js keeps updating this same node while the drawer owns its placement.
             if (workspaceCount) drawerHeading.append(workspaceCount);
+            if (limitsSection) more.insertBefore(limitsSection, more.querySelector(".mobile-more-entry"));
             drawerBody.append(rail); chat.prepend(chatHeader);
             chatHeader.insertBefore(breadcrumb, meta);
             primaryActions.append(headerActions);
@@ -489,6 +496,7 @@
           }
           else {
             if (workspaceCount) countHome.insertBefore(workspaceCount, countNext);
+            if (limitsSection) limitsHome.insertBefore(limitsSection, limitsNext);
             ownDialogs.forEach(close); railHome.insertBefore(rail, railNext);
             headerHome.insertBefore(chatHeader, headerNext);
             breadcrumb.remove();
@@ -561,7 +569,8 @@
         enhanceRail(); syncViewport();
       } finally { syncing = false; }
     }
-    return { sync, showSelected, openStream, handleBack };
+    return { sync, showSelected, openStream, handleBack,
+      dispose() { disposed = true; sync(); } };
   }
   window.AgentHubMobileDialogs = Object.freeze({ create });
 })();

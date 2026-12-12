@@ -182,6 +182,27 @@ html[data-mobile-dialogs-enabled] .mobile-workspace-drawer .task-rail-actions { 
 .mobile-more-entry { display: flex; align-items: center; text-align: left; gap: 1rem; width: 100%;
   min-height: 64px; padding: 0.8rem; background: var(--bg); color: var(--text); border: 0;
   border-bottom: 1px solid var(--line); cursor: pointer; font: inherit; }
+
+/* The dialog is the single scrolling owner: heading, full quotas and commands
+   stay in document flow, including short screens and increased text sizes. */
+.mobile-more-sheet [data-current-limits-section] {
+  min-width: 0; margin: 0; padding: 0.65rem 0 1rem; border-bottom: 1px solid var(--line);
+}
+.mobile-more-sheet [data-current-limits-section] .settings-card {
+  background: transparent; border: 0; box-shadow: none; padding: 0;
+}
+.mobile-more-sheet .current-limits-settings {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 1rem 0.75rem; padding: 0; overflow: visible;
+}
+.mobile-more-sheet .current-limit { min-width: 0; }
+.mobile-more-sheet .current-limit-ring { flex-shrink: 0; }
+.mobile-more-sheet .current-limit-primary { height: auto; min-height: 17px; }
+.mobile-more-sheet .current-limit-name,
+.mobile-more-sheet .current-limit-reset,
+.mobile-more-sheet .current-limit-status {
+  overflow: visible; white-space: normal; overflow-wrap: anywhere; text-overflow: clip; height: auto;
+}
 /* The compact header owns its action row and two separate context/meta rows. It must not shrink into the
    transcript when the composer grows or the viewport becomes short. */
 html[data-view][data-surface][data-theme][data-mobile-dialogs-enabled] .stream-chat-header {

@@ -46,8 +46,7 @@
 
   function partitionCurrentLimits(items, shown) {
     const header = shown ? headerCandidates(items) : [];
-    const selected = new Set(header.map((item) => item.id));
-    return { header, settings: sortCurrentLimits(items).filter((item) => !selected.has(item.id)) };
+    return { header, settings: sortCurrentLimits(items) };
   }
 
   function headerFits({ theme, surface, viewportWidth, availableWidth, requiredWidth, sameRow = true }) {
@@ -60,7 +59,7 @@
     view = globalThis.window, measure = measureHeader }) {
     let items = [], message = "", headerKey = "", settingsKey = "", ready = false;
 
-    function renderLimit({ provider, label, headerLabel = label, remaining, point, status = "" }, compact = false) {
+    function renderLimit({ provider, label, headerLabel = label, remaining, point, status = "" }, compact = false, meter = false) {
       const hasRemaining = Number.isFinite(remaining);
       const progress = hasRemaining ? Math.max(0, Math.min(100, remaining)) : 0;
       const countdown = formatResetCountdown(point);
@@ -79,7 +78,12 @@
       }
       const bar = el("span", { class: "current-limit-bar" }, [el("span", { class: "current-limit-bar-fill" })]);
       bar.style.setProperty("--current-limit-progress", `${progress}%`);
-      return el("span", { class: "current-limit", "data-current-limit-provider": provider }, [
+      return el("span", { class: "current-limit", "data-current-limit-provider": provider,
+        role: meter ? (hasRemaining ? "meter" : "group") : null, "aria-label": meter ? headerLabel : null,
+        "aria-valuemin": meter && hasRemaining ? 0 : null, "aria-valuemax": meter && hasRemaining ? 100 : null,
+        "aria-valuenow": meter && hasRemaining ? remaining : null,
+        "aria-valuetext": meter && hasRemaining ? `Осталось ${Math.round(remaining)} процентов${countdown ? `; сброс: ${countdown}` : ""}` : null,
+      }, [
         ring, el("span", { class: "current-limit-copy" }, [
           el("span", { class: "current-limit-primary" }, [
             el("span", { class: "current-limit-name", text: label }),
@@ -92,8 +96,9 @@
     }
 
     function fill(slot, values, emptyMessage = message) {
-      slot.replaceChildren(...(emptyMessage ? [el("span", { class: "current-limits-empty", text: emptyMessage })] : []),
-        ...values.map((item) => renderLimit(item)));
+      const settings = slot.dataset.currentLimits === "settings";
+      slot.replaceChildren(...(emptyMessage ? [el("span", { class: "current-limits-empty", role: settings ? "status" : null, text: emptyMessage })] : []),
+        ...values.map((item) => renderLimit(item, false, settings)));
     }
 
     function syncLayout() {
@@ -117,8 +122,7 @@
       if (settingsKey !== nextSettingsKey) {
         for (const slot of slots) {
           if (slot.dataset.currentLimits !== "settings") continue;
-          fill(slot, partition.settings, !partition.settings.length && shown
-            ? "Все доступные лимиты показаны в шапке" : message);
+          fill(slot, partition.settings);
         }
         settingsKey = nextSettingsKey;
       }

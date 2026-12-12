@@ -29,13 +29,14 @@ test("unknown is distinct from zero, finite percentages are bounded", () => {
 });
 
 for (const count of [0, 1, 2, 3, 6]) {
-  test(`${count} sources partition once, with at most three distinct providers`, () => {
+  test(`${count} sources keep full Settings alongside at most three header providers`, () => {
     const items = normalizeCurrentLimits(six().slice(0, count));
     const { header, settings } = partitionCurrentLimits(items, true);
     assert.ok(header.length <= 3);
     assert.equal(new Set(header.map(item => item.provider)).size, header.length);
     assert.equal(new Set([...ids(header), ...ids(settings)]).size, count);
-    assert.deepEqual([...ids(header), ...ids(settings)].sort(), ids(items).sort());
+    assert.deepEqual(ids(settings).sort(), ids(items).sort());
+    assert.equal(settings.length, count);
     assert.equal(partitionCurrentLimits(items, false).settings.length, count);
   });
 }
@@ -46,7 +47,7 @@ test("representatives and remaining windows use raw ascending order with stable 
     series("claude:week", "Claude", 12.1), series("spark:primary", "Spark", 12.01),
   ], { provider: "opencode", label: "OpenCode → OpenAI", remaining: 12.1 });
   assert.deepEqual(ids(headerCandidates(items)), ["spark:primary", "codex:secondary", "claude:week"]);
-  assert.deepEqual(ids(partitionCurrentLimits(items, true).settings), ["opencode:openai", "codex:primary"]);
+  assert.deepEqual(ids(partitionCurrentLimits(items, true).settings), ["spark:primary", "codex:secondary", "claude:week", "opencode:openai", "codex:primary"]);
   assert.deepEqual(ids(sortCurrentLimits(items)), ["spark:primary", "codex:secondary", "claude:week", "opencode:openai", "codex:primary"]);
 });
 
@@ -63,7 +64,7 @@ test("canonical account/window selection still precedes the shared projection", 
   const items = normalizeCurrentLimits(selected);
   assert.deepEqual(plain(items.map(({ label, remaining }) => [label, remaining])), [["CODEX · 5 ч.", 90], ["CODEX · 7 д.", 0]]);
   assert.deepEqual(ids(partitionCurrentLimits(items, true).header), ["codex:secondary"]);
-  assert.deepEqual(ids(partitionCurrentLimits(items, true).settings), ["codex:primary"]);
+  assert.deepEqual(ids(partitionCurrentLimits(items, true).settings), ["codex:secondary", "codex:primary"]);
 });
 
 // Layout-free DOM double: executes production rendering/observers, but makes
@@ -73,6 +74,7 @@ class Node {
     this.tag = tag; this.attrs = {}; this.children = []; this.hidden = false;
     this.dataset = {}; this.style = { cssText: "", values: {}, setProperty(key, value) { this.values[key] = value; } };
     for (const [key, value] of Object.entries(attrs)) {
+      if (value == null || value === false) continue;
       if (key === "text") this.text = value;
       else if (key === "class") this.className = value;
       else this.setAttribute(key, value);
@@ -130,19 +132,22 @@ test("production DOM renders meter semantics and exact 0/100 progress", () => {
     assert.equal(node.getAttribute("aria-live"), null);
     assert.match(node.getAttribute("title"), /2 ч\./u);
   }
-  assert.deepEqual(texts(f.settings), ["Все доступные лимиты показаны в шапке"]);
+  assert.equal(limits(f.settings).length, 2);
+  assert.deepEqual(limits(f.settings).map(node => node.getAttribute("aria-valuenow")), ["0", "100"]);
+  assert.ok(limits(f.settings).every(node => node.getAttribute("role") === "meter"));
+  assert.ok(limits(f.statistics).every(node => node.getAttribute("role") === null));
   assert.equal(limits(f.statistics).length, 2);
 });
 
 test("payload update resorts both projections and preserves statistics order/reset", () => {
   const f = fixture({ apiLimit: { provider: "opencode", label: "OpenCode → OpenAI", remaining: 99 } });
   assert.deepEqual(limits(f.header).map(nameOf), ["CODEX · 7 д.", "Claude session", "Spark"]);
-  assert.deepEqual(limits(f.settings).map(nameOf), ["Claude", "CODEX · 5 ч.", "OpenCode → OpenAI", "Sonnet"]);
+  assert.deepEqual(limits(f.settings).map(nameOf), ["CODEX · 7 д.", "Claude session", "Claude", "Spark", "CODEX · 5 ч.", "OpenCode → OpenAI", "Sonnet"]);
   assert.deepEqual(limits(f.statistics).map(nameOf), ["CODEX · 5 ч.", "CODEX · 7 д.", "Spark", "Claude", "Claude session", "Sonnet", "OpenCode → OpenAI"]);
   f.model.apiLimit.remaining = 1.1;
   f.controller.render();
   assert.deepEqual(limits(f.header).map(nameOf), ["CODEX · 7 д.", "OpenCode → OpenAI", "Claude session"]);
-  assert.deepEqual(limits(f.settings).map(nameOf), ["Claude", "Spark", "CODEX · 5 ч.", "Sonnet"]);
+  assert.deepEqual(limits(f.settings).map(nameOf), ["CODEX · 7 д.", "OpenCode → OpenAI", "Claude session", "Claude", "Spark", "CODEX · 5 ч.", "Sonnet"]);
   assert.ok(texts(f.statistics).includes("2 ч."));
   assert.ok(texts(f.statistics).includes("1.1%"));
 });
@@ -155,6 +160,7 @@ test("unknown remains in Settings with its original status, never a zero ring", 
   assert.ok(texts(f.settings).includes("Ориентир не задан"));
   assert.ok(texts(f.settings).includes("—"));
   assert.ok(!texts(f.settings).includes("0%"));
+  assert.ok(limits(f.settings).every(node => node.getAttribute("aria-valuenow") === null));
 });
 
 test("a selected Claude model retains provider identity and its original Statistics label", () => {
@@ -163,10 +169,11 @@ test("a selected Claude model retains provider identity and its original Statist
   assert.equal(nameOf(limits(f.statistics)[0]), "Sonnet");
 });
 
-test("OpenCode-only header uses the neutral Settings row while Statistics retains its state", () => {
+test("OpenCode-only header retains its full Settings miniature and Statistics state", () => {
   const f = fixture({ entries: [], apiLimit: { provider: "opencode", label: "OpenCode → OpenAI", remaining: 75 } });
   assert.equal(f.header.hidden, false);
-  assert.deepEqual(texts(f.settings), ["Все доступные лимиты показаны в шапке"]);
+  assert.equal(limits(f.settings).length, 1);
+  assert.ok(texts(f.settings).includes("75%"));
   assert.ok(texts(f.statistics).includes("Нет данных"));
   assert.equal(limits(f.statistics).length, 1);
   f.root.clientWidth = 520; f.callbacks.resize();
