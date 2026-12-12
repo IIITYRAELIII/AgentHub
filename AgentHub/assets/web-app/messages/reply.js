@@ -11,8 +11,15 @@
   }
   function eligible(message, taskScope) {
     return Boolean(taskScope && !message?.traceOnly && message?.kind !== "subagent"
+      && (message?.role !== "user" || confirmedUser(message))
       && ["user", "agent"].includes(message?.role) && String(message?.text ?? "").trim()
       && disclosure().responseAnnotationSourceIdentity(message));
+  }
+  function confirmedUser(message) {
+    return !message.intakeRejected && !message.localOnly && !message.optimistic
+      && message.projectionAuthority !== "optimistic" && message.projectionState !== "optimistic"
+      && message.providerAccepted !== false
+      && !["preparing", "sending", "relaying", "unconfirmed", "rejected"].includes(message.deliveryState);
   }
   function prefixAt(text, length) {
     let end = Math.min(text.length, Math.max(0, length));
@@ -46,6 +53,45 @@
     const replies = items.filter(isReply);
     return replies.length <= 1 && replies.every(item => valid(item, taskScope));
   }
+  function bindingAvailable(item, taskScope, messages) {
+    if (!valid(item, taskScope)) return false;
+    const source = item.source;
+    // Search the alias without weakening the retained exact locator. A known
+    // conflicting/rejected copy is invalid, while an unloaded source can still
+    // be proved by the read-only history owner before submission.
+    const alias = { ...source, turnId: "", itemId: "" };
+    const matches = messages.filter(message =>
+      disclosure().responseAnnotationSourceIdentity(message, alias)?.messageKey === source.messageKey);
+    if (!matches.length) return true;
+    return matches.length === 1 && eligible(matches[0], taskScope)
+      && disclosure().responseAnnotationSourceIdentity(matches[0], source)?.messageKey === source.messageKey
+      && matches[0].text.length === item.bodyLength && matches[0].text.startsWith(item.bodyPrefix);
+  }
+  async function verifySource(source, message, taskScope) {
+    if (!validSource(source, taskScope) || !eligible(message, taskScope)
+      || (message.workspaceId && message.workspaceId !== taskScope.workspaceId)
+      || (message.streamId && message.streamId !== taskScope.streamId)
+      || disclosure().responseAnnotationSourceIdentity(message, source)?.messageKey !== source.messageKey) return false;
+    const content = disclosure().responseAnnotationSourceContent(message, source);
+    const digest = await disclosure().responseAnnotationSha256(content);
+    return digest === source.contentHash && eligible(message, taskScope)
+      && disclosure().responseAnnotationSourceContent(message, source) === content;
+  }
+  async function guardSend(items, taskScope, { resolve, current, available, readCurrent = () => null, commit = () => true }) {
+    if (!ready(items, taskScope) || !current() || !available()) return false;
+    try {
+      for (const item of items.filter(isReply)) {
+        const message = await resolve(item.source);
+        if (!current() || !available() || !await verifySource(item.source, message, taskScope)) return false;
+        const loaded = readCurrent(item.source);
+        if (loaded && (!eligible(loaded, taskScope) || disclosure().responseAnnotationSourceContent(loaded, item.source)
+          !== disclosure().responseAnnotationSourceContent(message, item.source))) return false;
+      }
+      // The effect owner is called in this same continuation, with no await
+      // between the final scope/source fence and its first mutation.
+      return current() && available() ? commit() : false;
+    } catch { return false; }
+  }
   function replace(items, reply) { return [...items.filter(item => !isReply(item)), reply]; }
   function cancel(items) { return items.filter(item => !isReply(item)); }
   function snippet(item) { return prefixAt(String(item?.bodyPrefix ?? item?.quote ?? item?.text ?? "").replace(/\s+/gu, " ").trim(), 240); }
@@ -59,9 +105,12 @@
   async function focusSource(source, { current, resolve, materialize, surfaceFor, reveal, retainCleanup, later }) {
     const projection = await resolve(source);
     if (!projection?.article?.isConnected || !current()) return false;
+    const taskScope = { workspaceId: source.workspaceId, streamId: source.streamId };
+    if (!eligible(projection.message, taskScope)
+      || disclosure().responseAnnotationSourceIdentity(projection.message, source)?.messageKey !== source.messageKey) return false;
     const content = disclosure().responseAnnotationSourceContent(projection.message, source);
     const digest = await disclosure().responseAnnotationSha256(content);
-    if (digest !== source.contentHash || !current() || !projection.article.isConnected
+    if (digest !== source.contentHash || !current() || !projection.article.isConnected || !eligible(projection.message, taskScope)
       || disclosure().responseAnnotationSourceContent(projection.message, source) !== content) return false;
     materialize(projection.article);
     const surface = surfaceFor(projection.article, source);
@@ -81,7 +130,8 @@
     retainCleanup(cleanup); later(cleanup, 1800);
     return surface;
   }
-  function createController({ readScope, read, write, captureOwner, currentOwner, focus, reveal, openSource, notify }) {
+  function createController({ readScope, read, write, captureOwner, currentOwner, focus, reveal, openSource, notify,
+    available = () => true }) {
     let sequence = 0;
     async function start(message, taskScope) {
       const owner = captureOwner();
@@ -90,8 +140,8 @@
       let reply;
       try { reply = await capture(message, taskScope); }
       catch { if (ticket === sequence && currentOwner(owner)) notify("Не удалось подготовить ответ. Попробуйте снова."); return false; }
-      if (!reply || ticket !== sequence || !currentOwner(owner)
-        || !valid(reply, readScope())) return false;
+      if (!reply || !eligible(message, taskScope) || ticket !== sequence || !currentOwner(owner)
+        || !valid(reply, readScope()) || !available(reply)) return false;
       const items = read();
       if (items.filter(item => !isReply(item)).length >= 20) {
         notify("Сначала уберите одну цитату, чтобы добавить ответ."); return false;
@@ -108,7 +158,7 @@
       const described = new Set((input.getAttribute("aria-describedby") ?? "").split(/\s+/u).filter(Boolean));
       described.delete("composer-reply-description");
       if (item) {
-        const active = valid(item, readScope());
+        const active = valid(item, readScope()) && available(item);
         const source = document.createElement("button");
         source.type = "button"; source.className = "composer-reply-source";
         source.setAttribute("aria-label", "Открыть исходное сообщение");
@@ -119,7 +169,7 @@
         const preview = document.createElement("span"); preview.className = "composer-reply-text";
         preview.textContent = snippet(item);
         source.append(label, preview); source.disabled = !active;
-        source.addEventListener("click", () => { if (valid(item, readScope())) openSource(item); });
+        source.addEventListener("click", () => { if (valid(item, readScope()) && available(item)) openSource(item); });
         const close = document.createElement("button"); close.type = "button";
         close.className = "composer-reply-remove"; close.textContent = "×";
         close.setAttribute("aria-label", "Отменить ответ"); close.title = "Отменить ответ";
@@ -132,5 +182,6 @@
     return Object.freeze({ start, remove, render });
   }
   window.AgentHubMessageReply = Object.freeze({ scope, eligible, capture, valid, validSource, ready, replace, cancel,
-    isReply, snippet, prefixAt, contextValid, hasSendContent, cancelOnEscape, focusSource, createController });
+    isReply, snippet, prefixAt, contextValid, hasSendContent, cancelOnEscape, focusSource, createController,
+    bindingAvailable, verifySource, guardSend });
 })();

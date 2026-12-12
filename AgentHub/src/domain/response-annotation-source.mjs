@@ -43,7 +43,8 @@ export function normalizedResponseAnnotationSource(value) {
   const itemId = cleanIdentity(value.itemId);
   const role = String(value.role ?? "").trim().toLowerCase();
   const clientUserMessageId = cleanIdentity(value.clientUserMessageId);
-  if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
+  if (value.clientUserMessageId && (!clientUserMessageId || role !== "user"
+    || Boolean(turnId) !== Boolean(itemId))) return null;
   if (version === 3) {
     const workspaceId = cleanIdentity(value.workspaceId);
     const streamId = cleanIdentity(value.streamId);

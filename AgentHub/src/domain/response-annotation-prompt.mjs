@@ -55,7 +55,8 @@ export function parseResponseAnnotationEnvelope(value) {
 export function responseAnnotationDetails(value) {
   // The outer Task container keeps its existing parser/owner; the annotation
   // codec itself never admits arbitrary prose before its opening frame.
-  const text = taskReferencePromptDetails(value)?.request ?? String(value ?? "");
+  const unwrapped = attachmentPromptRequest(value);
+  const text = taskReferencePromptDetails(unwrapped)?.request ?? unwrapped;
   const envelope = parseResponseAnnotationEnvelope(text);
   if (!envelope) {
     // Retain the old readable request-only projection of damaged legacy input;
@@ -93,6 +94,14 @@ export function responseAnnotationDetails(value) {
     .join("\n\n")
     .trim() || "Аннотация к предыдущему ответу";
   return { items, request, displayText };
+}
+
+// Desktop file input wraps the existing request, including its context. Only
+// admit the generated leading files frame; markers in ordinary prose stay data.
+function attachmentPromptRequest(value) {
+  const text = String(value ?? "");
+  const frame = /^\s*# Files mentioned by the user:\s*\r?\n((?:\s*## [^:\r\n]+: [^\r\n]+\r?\n)+)\s*## My request(?: for Codex)?:\s*\r?\n/iu.exec(text);
+  return frame ? text.slice(frame[0].length) : text;
 }
 
 // Callers bind the user message before projecting its own annotation container.

@@ -59,6 +59,26 @@ Shared source/controller and command routing cover Web, WebView and Mobile.
 
 ## Evidence boundary
 
+PR #23 follow-up preserves the existing client-namespace digest while retaining
+any complete known provider turn/item pair as an additional navigation fence.
+Legacy empty pairs remain readable; partial/conflicting pairs cannot acquire a
+new target. The existing exact-turn history owner supplies read-only user and
+agent source proof, scoped by the canonical Workspace/Stream binding. An alias-only
+legacy user source additionally requires its provider-accepted durable receipt.
+No text/time lookup, new persistence owner or new provider identity is introduced.
+
+The Desktop file wrapper is explicitly unwrapped before the existing annotations
+codec, preserving Reply and selected quotes through queue transfer and history.
+Ordinary prose/fenced or malformed file headers do not gain protocol authority.
+
+User Reply eligibility excludes optimistic/unconfirmed/rejected projections.
+The existing composer operation and draft revision fence asynchronous source proof
+before clearing the draft or emitting send. Known source invalidation keeps an
+explicitly cancellable invalid preview. A second proof immediately precedes the
+transport command after attachment preparation. Existing rejection recovery owns
+a refusal at that stage, while frozen uncertain retries retain their outcome.
+No additional request IDs, queues, upload owners, polling or UI rows are added.
+
 Focused Node/DOM and production command-owner tests cover semantics, not rendered
 geometry or native touch/AT. Two inherited queue tests incidentally ran isolated
 headless Edge during the first related run; they are disclosed separately and

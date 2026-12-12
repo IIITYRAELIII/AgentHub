@@ -1509,6 +1509,18 @@ prompt plus structured context together; literal envelope markers survive JSON
 and parser round trip. The pre-send budget never edits typed text or selected
 quotes and fails visibly if even the exact locator cannot fit.
 
+Optimistic, local-only, unconfirmed and intake-rejected user projections expose
+no Reply action. A captured source that becomes invalid retains the preview with
+its existing refusal label, disabled source control and active Cancel. It never
+silently drops context, selected quotes, text or attachments. Send captures the
+existing Task/draft generation, proves the durable source through read-only
+history and rechecks scope, source and generation before its first effect.
+The transport repeats source proof immediately before its command after asynchronous
+attachment preparation; pre-command refusal uses existing draft rejection recovery.
+An uncertain same-ID retry keeps its original uncertain outcome and frozen payload.
+Source navigation loads only the retained exact turn and verifies its full body
+and identity before materializing/focusing the requested projection.
+
 A standalone closing response-annotations marker, literal request heading or
 unframed prose/fenced example is ordinary user text. Protocol projection requires
 a leading legacy opening container or generated service heading before its paired

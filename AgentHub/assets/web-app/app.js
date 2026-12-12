@@ -63,6 +63,7 @@ const responseAnnotationBodyOwners = new WeakMap();
 let chatSelectionRender = null;
 const MessageReply = window.AgentHubMessageReply;
 const replyController = MessageReply.createController({
+  available: item => MessageReply.bindingAvailable(item, MessageReply.scope(currentTask()), selectedResponseAnnotationSourceMessages()),
   readScope: () => MessageReply.scope(currentTask()),
   read: () => currentAnnotations(),
   write: values => { setAnnotations(values); saveDraft({ userEdited: true }); },
@@ -8117,6 +8118,10 @@ function renderMessages(options = {}, commandId) {
     renderedChatHistory = chatHistoryRenderIdentity(task, limit);
   }
   syncReadyEnds();
+  if (currentAnnotations().some(MessageReply.isReply)) {
+    replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
+    updateSendState();
+  }
 }
 
 function renderMessagesContent({
@@ -11008,7 +11013,9 @@ function updateSendState() {
     attachments: currentAttachments(), taskReferences: currentTaskReferences(), annotations: currentAnnotations() });
   const preparing = currentAttachmentPreviews().length > 0;
   composerSend.disabled = !draftFilled || !state.selectedId || Boolean(currentPendingComposerRequest())
-    || preparing || Boolean(currentAnnotationPreview()) || !MessageReply.ready(currentAnnotations(), MessageReply.scope(currentTask()));
+    || preparing || Boolean(currentAnnotationPreview()) || !MessageReply.ready(currentAnnotations(), MessageReply.scope(currentTask()))
+    || currentAnnotations().filter(MessageReply.isReply).some(item =>
+      !MessageReply.bindingAvailable(item, MessageReply.scope(currentTask()), selectedResponseAnnotationSourceMessages()));
   if (composerVoice) {
     composerVoice.disabled = voiceRecording ? !voiceRecording.capture : !state.selectedId;
   }
@@ -11302,7 +11309,38 @@ composer.addEventListener("submit", (event) => {
   submitComposer();
 });
 
-function sendComposerRequest({
+const replySendPreparations = new Set();
+function sendComposerRequest(options = {}) {
+  if (!(options.annotations ?? []).some(MessageReply.isReply)) return commitComposerRequest(options);
+  const owner = captureComposerTaskOperation();
+  if (!owner || replySendPreparations.has(owner.taskId) || currentPendingComposerRequest()) return;
+  const taskScope = MessageReply.scope(currentTask());
+  const snapshot = JSON.stringify(options);
+  const current = () => state.selectedId === owner.taskId && composerTaskOperationCurrent(owner)
+    && JSON.stringify(options) === snapshot;
+  const available = () => (options.annotations ?? []).filter(MessageReply.isReply).every(item =>
+    MessageReply.bindingAvailable(item, taskScope, selectedResponseAnnotationSourceMessages()));
+  replySendPreparations.add(owner.taskId);
+  return MessageReply.guardSend(options.annotations, taskScope, {
+    current, available,
+    readCurrent: source => sourceMessageProjection(source)?.message,
+    commit: () => commitComposerRequest(options),
+    resolve: source => new Promise((resolve, reject) => emit("history:annotation-source", {
+      source, streamId: taskScope.streamId, resolve, reject,
+    })),
+  }).then(confirmed => {
+    if (!confirmed) {
+      if (state.selectedId === owner.taskId) {
+        showToast("Источник ответа недоступен. Отмените ответ или выберите сообщение заново.");
+        replyController.render(document, document.querySelector("[data-composer-reply]"), composerInput);
+      }
+      return false;
+    }
+    return confirmed;
+  }).finally(() => replySendPreparations.delete(owner.taskId));
+}
+
+function commitComposerRequest({
   rawText,
   attachments: requestAttachments = [],
   taskReferences: requestTaskReferences = [],

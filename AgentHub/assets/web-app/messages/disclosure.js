@@ -42,8 +42,8 @@
     const useClientIdentity = role === "user" && Boolean(source ? source.clientUserMessageId : message?.clientUserMessageId);
     const clientUserMessageId = useClientIdentity ? cleanSourceIdentity(message?.clientUserMessageId) : "";
     if (useClientIdentity && !clientUserMessageId) return null;
-    const turnId = useClientIdentity ? "" : cleanSourceIdentity(message?.turnId);
-    let itemId = useClientIdentity ? "" : cleanSourceIdentity(message?.itemId);
+    const turnId = cleanSourceIdentity(message?.turnId);
+    let itemId = cleanSourceIdentity(message?.itemId);
     if (role === "agent" && source?.traceGroupId) {
       const groups = (message?.activityGroups ?? []).filter((group) => group.id === source.traceGroupId);
       const nativeItemId = groups.length === 1 ? cleanSourceIdentity(groups[0].sourceItemId) : "";
@@ -51,6 +51,8 @@
       // parent-item locators retain their existing identity/hash interpretation.
       if (nativeItemId && (!source.itemId || source.itemId === nativeItemId)) itemId = nativeItemId;
     }
+    if (source && ((source.turnId && source.turnId !== turnId)
+      || (source.itemId && source.itemId !== itemId))) return null;
     const messageKey = responseAnnotationSourceMessageKey({ provider, threadId, turnId, itemId, role, clientUserMessageId });
     return messageKey ? {
       provider, threadId, turnId, itemId, role, messageKey,
@@ -59,8 +61,11 @@
   }
 
   function responseAnnotationSourceContent(message, source = null) {
-    const identity = responseAnnotationSourceIdentity(message, source);
+    let identity = responseAnnotationSourceIdentity(message, source);
     if (!identity) return "";
+    // The client key is the digest identity. Preserve its legacy digest across
+    // hydration; the optional exact provider locator is a navigation fence.
+    if (identity.clientUserMessageId) identity = { ...identity, turnId: "", itemId: "" };
     if (source?.version === 3) {
       return JSON.stringify({ version: 3, ...identity, text: String(message?.text ?? "") });
     }
@@ -95,7 +100,8 @@
     const itemId = cleanSourceIdentity(value.itemId);
     const role = String(value.role ?? "").trim().toLowerCase();
     const clientUserMessageId = cleanSourceIdentity(value.clientUserMessageId);
-    if (value.clientUserMessageId && (!clientUserMessageId || role !== "user" || turnId || itemId)) return null;
+    if (value.clientUserMessageId && (!clientUserMessageId || role !== "user"
+      || Boolean(turnId) !== Boolean(itemId))) return null;
     if (version === 3) {
       const workspaceId = cleanSourceIdentity(value.workspaceId);
       const streamId = cleanSourceIdentity(value.streamId);

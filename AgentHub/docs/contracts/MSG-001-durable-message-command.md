@@ -125,8 +125,9 @@ A new response annotation may carry one bounded source locator owned by the
 original client capture from a canonical user, final agent or active non-final
 agent item: exact `provider + threadId + turnId + itemId + role`,
 the derived provider-message key, or for a user command the exact
-`provider + threadId + clientUserMessageId + user` client-namespace key with
-empty turn/item fields. Version 1 accepts this additive identity variant;
+`provider + threadId + clientUserMessageId + user` client-namespace key. Its
+turn/item fields may be empty or retain the complete known provider locator;
+one missing member of that pair is invalid. Version 1 accepts this additive identity variant;
 provider-item locators keep their existing meaning. Neither variant permits
 text matching or synthesized provider identity. Both carry a versioned rendered-surface kind and index,
 a UTF-16 range, and SHA-256 boundaries for canonical source content, rendered
@@ -601,3 +602,18 @@ history own it. A new context owner or submission identity is not created.
 Malformed version-3 locators, multiple reply targets or a foreign Stream are
 refused before provider effects. Existing range locator versions and general
 transport bounds remain intact. See ADR-HUB-134.
+
+The optional user provider locator is navigation evidence, not a replacement
+client identity. Client-namespace digests retain empty turn/item fields, so an
+existing body proof survives hydration. A retained exact locator cannot match a
+different turn/item, role, provider, Thread, Workspace or Stream. Desktop's leading
+file envelope contains the same canonical annotations request; receipt, queue
+transfer and cold history parse that generated frame without admitting arbitrary
+prose before the annotations protocol.
+
+For a user Reply source, canonical body means the confirmed visible user body:
+exact receipt/stored display authority, service/file-wrapper projection and
+separate annotation cards precede hashing. Ordinary history and exact source
+proof share the same presentation owner. Raw retained input is not substituted
+for that body. A changed projected body still fails the original hash; neither
+normalization nor display metadata can supply or change source identity.

@@ -31,6 +31,43 @@ class Node {
   click() { if (!this.disabled) this.events.get("click")?.(); }
 }
 const document = { createElement: tag => new Node(tag) };
+test("source invalidation retains preview with disabled source and independent cancellation", async () => {
+  const rt = runtime(), R = rt.AgentHubMessageReply, original = message("user");
+  let loaded = original, annotations = [await R.capture(original, task), { quote: "keep", annotation: "selected" }];
+  const draft = { text: "typed", attachments: [{ id: "context.txt" }] }, saved = structuredClone(draft);
+  const controller = R.createController({ readScope: () => task, read: () => annotations, write: values => { annotations = values; },
+    available: item => R.bindingAvailable(item, task, [loaded]), captureOwner: () => 1, currentOwner: () => true,
+    focus() {}, reveal() {}, openSource() { assert.fail("rejected source cannot open"); }, notify() {} });
+  const box = new Node("div"), input = new Node("textarea");
+  loaded = { ...original, deliveryState: "rejected", intakeRejected: true };
+  controller.render(document, box, input);
+  assert.equal(box.hidden, false); assert.equal(box.children[0].disabled, true);
+  assert.match(box.children[0].children[0].textContent, /Источник ответа недоступен/u);
+  box.children[0].click(); assert.equal(annotations.length, 2);
+  box.children[1].click(); assert.deepEqual(plain(annotations), [{ quote: "keep", annotation: "selected" }]);
+  assert.deepEqual(draft, saved);
+});
+test("only confirmed outgoing user projections expose Reply", async () => {
+  const R = runtime().AgentHubMessageReply;
+  for (const patch of [{ projectionAuthority: "optimistic" }, { projectionState: "optimistic" },
+    { deliveryState: "sending" }, { deliveryState: "unconfirmed" }, { deliveryState: "rejected" },
+    { intakeRejected: true }, { providerAccepted: false }]) {
+    const source = { ...message("user"), clientUserMessageId: "pending", ...patch };
+    assert.equal(R.eligible(source, task), false, JSON.stringify(patch));
+    assert.equal(await R.capture(source, task), null);
+  }
+  assert.equal(R.eligible({ ...message("user"), projectionAuthority: "canonical", providerAccepted: true }, task), true);
+});
+test("historical user locator retains exact turn/item alongside its correlation alias", async () => {
+  const rt = runtime(), R = rt.AgentHubMessageReply, D = rt.AgentHubMessageDisclosure;
+  const original = { ...message("user"), clientUserMessageId: "confirmed-command" };
+  const reply = await R.capture(original, task);
+  assert.equal(reply.source.turnId, original.turnId);
+  assert.equal(reply.source.itemId, original.itemId);
+  assert.equal(reply.source.clientUserMessageId, original.clientUserMessageId);
+  assert.deepEqual(normalizedResponseAnnotationSource(plain(reply.source)), plain(reply.source));
+  assert.equal(D.responseAnnotationSourceProjection([{ ...original, turnId: "foreign" }], reply.source), null);
+});
 for (const surface of ["Web1280", "WV390", "WV520", "Mobile320", "Mobile390", "Mobile430"]) {
   for (const role of ["user", "agent"]) test(`${surface} ${role}: exact body reply keeps composer content and compact DOM`, async () => {
     const rt = runtime(); const R = rt.AgentHubMessageReply;

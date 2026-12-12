@@ -1,5 +1,42 @@
 # Message Reply QA
 
+## PR #23 review 6311481186 follow-up
+
+A second corrective regression captures the source through actual focused
+history plus the existing browser user-message normalization, then reads the
+same source through actual annotationSource and both production send fences.
+The source itself carries .txt, nested selected quote/Reply, or exact stored/
+receipt display metadata. All valid visible bodies pass; mutation of the actual
+winning body under unchanged IDs refuses with zero command effects. A foreign
+display identity cannot override source text. This is distinct from attaching
+a file to the new reply and closes the initial raw-retained-body proof gap.
+
+Checked against exact PR `385cfd7e0bea92e462b9a544070fa49bc71adfd7`.
+The ordinary Task merge preserves the prior result and exactly reproduces the
+PR tree before this correction. No rolling integration branch is imported.
+
+- Real Desktop `.txt` admission, receipt reload and same-ID retry, queue prepare,
+  release/rollback, second prepare and cold Codex history preserve Reply and
+  selected quotes separately and together, including the original attachment.
+  Frozen GitHub main `93983e8585a2faee8fc4555f1f26326b8310d11f` provides the
+  selected-quote positive control through the same real owner chain.
+- A historical user source retains its client alias and complete provider locator.
+  The actual exact-turn client handler and history projection verify user/agent
+  navigation, mismatch/ambiguity refusal, body proof and late-navigation fences.
+- The actual action-row and composer Send functions run under Node/VM. Pending
+  and rejected sources expose no Reply; stale captures have no send/upload/queue
+  intent or draft clear. Edits/cancel/scope generations fence asynchronous proof.
+  The transport command gate repeats source proof after preparation and preserves
+  frozen unknown retry semantics. These are executable owner tests, not literal
+  source assertions or rendered-browser tests.
+
+Supported surfaces: shared Web, VS Code/WebView and Mobile controllers and
+transport paths; logical Web1280, WV390/520 and Mobile320/390/430 labels denote
+layout-free owner models. No GUI/headless browser, painted geometry, installed
+host, native keyboard/touch or manual screen reader validation is claimed.
+Unrelated inherited failures are recorded separately against frozen exact PR.
+Artifacts live outside the checkout under `message-reply-pr23-v1` for this Task.
+
 Source base: native source projection 84105ee1a31bb8c8016d84701706cb474634f11e
 of published 2.5.1 def68d2a097fa5a9b02243727775a0f84519059c.
 Native rebase dialogs-message-reply-rebase-20261209-01 succeeded; dependencies
