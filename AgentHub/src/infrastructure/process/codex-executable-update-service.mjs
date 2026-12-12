@@ -92,6 +92,7 @@ export class CodexExecutableUpdateService {
   #savePromise = Promise.resolve();
   #refreshPromise = null;
   #backgroundTimer = null;
+  #backgroundCheckRunning = false;
   #backgroundGeneration = 0;
   #selectionCustody = null;
   #recoverUnavailable = false;
@@ -565,12 +566,19 @@ export class CodexExecutableUpdateService {
 
   startBackgroundChecks({ canCheck = () => true, onPrepared = async () => {}, intervalMs = 60_000 } = {}) {
     if (this.#backgroundTimer || this.requestedExecutable || this.platform !== "win32") return;
-    this.#backgroundTimer = setInterval(() => {
+    this.#backgroundTimer = setInterval(async () => {
+      if (this.#backgroundCheckRunning || !canCheck()) return;
+      this.#backgroundCheckRunning = true;
       const generation = this.#backgroundGeneration;
-      if (canCheck()) void this.refreshInBackground().then(() => {
+      try {
+        await this.refreshInBackground();
         if (generation !== this.#backgroundGeneration || !this.#backgroundTimer) return;
-        if (this.#state.prepared && !sameIdentity(this.#state.prepared, this.#state.active)) return onPrepared();
-      }).catch(() => {});
+        if (this.#state.prepared && !sameIdentity(this.#state.prepared, this.#state.active)) await onPrepared();
+      } catch {
+        // Discovery and activation retain their own diagnostics.
+      } finally {
+        this.#backgroundCheckRunning = false;
+      }
     }, intervalMs);
     this.#backgroundTimer.unref?.();
   }

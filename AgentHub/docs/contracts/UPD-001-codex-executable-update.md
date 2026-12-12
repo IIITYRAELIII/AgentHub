@@ -138,9 +138,16 @@ availability. See ADR-0138.
   pending RPC, queued RPC or stopping/restarting owner. A synchronous provider
   RPC fence retains new requests and their original identities through healthy
   initialize. This idle update does not attach or recover a saved user Thread;
-  an explicit new input owns any later context load (ADR-HUB-476). Background
-  failure never replaces the active/selected identity or degrades a working
-  provider. Shutdown disables scheduling and fences late background results.
+  an explicit new input owns any later context load (ADR-HUB-476). A completed
+  automatic activation schedules a fresh background `model/list` through the
+  existing catalog owner after the RPC fence opens. Overlapping ticks share one
+  discovery and activation. A catalog read already in flight finishes first.
+  The new read still requires the same active identity and a running Hub after
+  that wait and on each RPC reply, before publishing or saving the catalog.
+  Rollback and deferral do not schedule a refresh. Catalog retrieval does not
+  gate activation. Background failure preserves the active/selected identity
+  and the working provider. Shutdown disables scheduling and fences late
+  background results.
 - A healthy transport is never replaced while a Codex run is active or requires
   recovery. A definitively unavailable recorded bundle with no running provider
   child may be replaced through the same verified owner while saved run lanes

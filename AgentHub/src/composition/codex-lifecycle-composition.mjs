@@ -1,6 +1,8 @@
 import path from "node:path";
 
-import { CodexExecutableUpdateService } from "../infrastructure/process/codex-executable-update-service.mjs";
+import {
+  CodexExecutableUpdateService, sameCodexExecutableIdentity,
+} from "../infrastructure/process/codex-executable-update-service.mjs";
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
@@ -84,7 +86,18 @@ export function createCodexLifecycleComposition({
     executableUpdates.startBackgroundChecks({
       canCheck: () => Boolean(agentHubRuntimeHealth.snapshot().startup?.completedAtMs)
         && !runtimeDependencies.isStopping(),
-      onPrepared: () => runtime.applyPreparedUpdate(),
+      onPrepared: async () => {
+        const previous = executableUpdates.diagnostics().active;
+        if (!await runtime.applyPreparedUpdate() || runtimeDependencies.isStopping()) return;
+        const { active } = executableUpdates.diagnostics();
+        if (active && !sameCodexExecutableIdentity(previous, active)) {
+          const canRefresh = () => !runtimeDependencies.isStopping()
+            && sameCodexExecutableIdentity(active, executableUpdates.diagnostics().active);
+          void Promise.resolve().then(() => runtimeDependencies.refreshCodexModelsAfterUpdate?.(canRefresh))
+            .catch(error => (runtimeDependencies.logger ?? console)
+              .warn?.("Cannot refresh Codex models after an executable update:", error.message));
+        }
+      },
     });
     await runtime.start();
   }

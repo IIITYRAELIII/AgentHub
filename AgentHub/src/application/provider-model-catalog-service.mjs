@@ -66,9 +66,13 @@ export class ProviderModelCatalogService {
     this.codexRefresh = null;
   }
 
-  async refreshCodex(sendRpc, saveState = async () => {}, { source = "background" } = {}) {
+  async refreshCodex(sendRpc, saveState = async () => {}, {
+    source = "background", afterCurrent = false, canRefresh = () => true,
+  } = {}) {
+    if (afterCurrent && this.codexRefresh) await this.codexRefresh;
+    if (!canRefresh()) return false;
     if (this.codexRefresh) return this.codexRefresh;
-    const refresh = this.#refreshCodex(sendRpc, saveState, source);
+    const refresh = this.#refreshCodex(sendRpc, saveState, source, canRefresh);
     this.codexRefresh = refresh;
     try {
       return await refresh;
@@ -77,7 +81,7 @@ export class ProviderModelCatalogService {
     }
   }
 
-  async #refreshCodex(sendRpc, saveState, source) {
+  async #refreshCodex(sendRpc, saveState, source, canRefresh) {
     const data = [];
     const cursors = new Set();
     let cursor = null;
@@ -110,6 +114,10 @@ export class ProviderModelCatalogService {
           pageRpcAndQueueMs.push(Math.round(elapsedMs));
         }
         completedPages += 1;
+        if (!canRefresh()) {
+          outcome = "cancelled";
+          return false;
+        }
         if (!Array.isArray(response?.data)) throw new Error("invalid model/list response");
         data.push(...response.data);
         const next = String(response.nextCursor ?? "").trim();
@@ -133,13 +141,19 @@ export class ProviderModelCatalogService {
       for (const model of models) this.agentPreferences.codexModels.add(model.value);
       if (changed) this.revision += 1;
       const persistenceStarted = performance.now();
-      await Promise.resolve().then(saveState).catch((error) => {
+      try {
+        await saveState();
+      } catch (error) {
         this.logger.warn?.(`Cannot save Codex model catalog: ${error.message}`);
-      });
+      }
       persistenceMs = performance.now() - persistenceStarted;
       outcome = "complete";
       return true;
     } catch (error) {
+      if (!canRefresh()) {
+        outcome = "cancelled";
+        return false;
+      }
       failureKind = /timed? out|deadline|budget/iu.test(String(error?.message ?? ""))
         ? "timeout" : "invalid-or-unavailable";
       this.logger.warn?.(`Cannot refresh Codex models: ${error.message}`);

@@ -98,6 +98,84 @@ test("concurrent startup and on-demand catalog reads share one provider request"
   assert.deepEqual(await Promise.all([startup, manual]), [true, true]);
 });
 
+test("verified executable activation gets a fresh model list after an earlier catalog save", async () => {
+  const { service, codexModels } = fixture();
+  let finishSave;
+  let startSave;
+  const saving = new Promise((resolve) => { startSave = resolve; });
+  const save = new Promise((resolve) => { finishSave = resolve; });
+  const previous = service.refreshCodex(async () => ({
+    data: [{ model: "gpt-6-sol" }], nextCursor: null,
+  }), () => {
+    startSave();
+    return save;
+  });
+  await saving;
+  const calls = [];
+  const refreshed = service.refreshCodex(async (method) => {
+    calls.push(method);
+    return { data: [{ model: "gpt-6.2-sol" }], nextCursor: null };
+  }, async () => {}, { source: "executable-update", afterCurrent: true });
+  assert.deepEqual(calls, []);
+  finishSave();
+  assert.deepEqual(await Promise.all([previous, refreshed]), [true, true]);
+  assert.deepEqual(calls, ["model/list"]);
+  assert.deepEqual(codexModels.map(({ value }) => value), ["gpt-6.2-sol"]);
+});
+
+test("shutdown while an earlier catalog is saving suppresses the deferred executable refresh", async () => {
+  const { service, codexModels } = fixture();
+  const entered = Promise.withResolvers();
+  const save = Promise.withResolvers();
+  let stopping = false;
+  const previous = service.refreshCodex(async () => ({
+    data: [{ model: "gpt-6-sol" }], nextCursor: null,
+  }), () => {
+    entered.resolve();
+    return save.promise;
+  });
+  await entered.promise;
+  let freshCalls = 0;
+  let freshSaves = 0;
+  const fresh = service.refreshCodex(() => {
+    freshCalls++;
+    return { data: [{ model: "gpt-6.2-sol" }], nextCursor: null };
+  }, () => { freshSaves++; }, {
+    source: "executable-update", afterCurrent: true, canRefresh: () => !stopping,
+  });
+  stopping = true;
+  save.resolve();
+  assert.deepEqual(await Promise.all([previous, fresh]), [true, false]);
+  assert.equal(freshCalls, 0);
+  assert.equal(freshSaves, 0);
+  assert.deepEqual(codexModels.map(({ value }) => value), ["gpt-6-sol"]);
+});
+
+test("shutdown during the executable model RPC discards its reply and remaining pages", async () => {
+  for (const nextCursor of [null, "another-page"]) {
+    const { service, codexModels, agentPreferences } = fixture();
+    const response = Promise.withResolvers();
+    let calls = 0;
+    let saves = 0;
+    let stopping = false;
+    const fresh = service.refreshCodex(() => {
+      calls++;
+      return response.promise;
+    }, () => { saves++; }, {
+      source: "executable-update", afterCurrent: true, canRefresh: () => !stopping,
+    });
+    assert.equal(calls, 1);
+    stopping = true;
+    response.resolve({ data: [{ model: "gpt-6.2-sol" }], nextCursor });
+    assert.equal(await fresh, false);
+    assert.equal(calls, 1);
+    assert.equal(saves, 0);
+    assert.equal(service.revision, 0);
+    assert.equal(agentPreferences.codexCatalogInitialized, false);
+    assert.deepEqual(codexModels.map(({ value }) => value), ["gpt-6-sol"]);
+  }
+});
+
 test("catalog diagnostics report bounded content-free page and persistence durations", async () => {
   const events = [];
   const { service } = fixture({ logger: {

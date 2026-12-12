@@ -379,6 +379,7 @@ export async function createClientRuntimeComposition({
       setStage: (run, stage) => late.taskProgress().setStage(run, stage),
       startTyping: clients.startTyping,
       attachSelectedThread: api.attachCodexThread,
+      refreshCodexModelsAfterUpdate: api.refreshCodexModelsAfterUpdate,
     },
     controllerDependencies: {
       hasCommittedTerminal: identity => terminalCommits.hasCommittedTerminal(identity),
