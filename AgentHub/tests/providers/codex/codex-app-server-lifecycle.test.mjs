@@ -96,6 +96,17 @@ test("automatic prepared activation fences one original RPC without restoring an
   assert.deepEqual(events.filter(([name]) => ["start", "stop", "attach"].includes(name)).map(([name]) => name), ["stop", "start"]);
 });
 
+test("rolling back to the last-known-good executable is not a prepared activation", async () => {
+  let attempts = 0;
+  const { lifecycle } = fixture({ onStartupFailure: async () => true });
+  lifecycle.transport.initialize = async () => {
+    if (++attempts === 1) throw new Error("candidate unavailable");
+    return { newlyInitialized: true };
+  };
+  assert.equal(await lifecycle.applyPreparedUpdate(), false);
+  assert.equal(attempts, 2);
+});
+
 test("automatic activation refuses live work, pending RPC and stopping; lost transport alone keeps exact recovery ownership", async () => {
   const stopped = fixture({ isStopping: () => true });
   assert.equal(await stopped.lifecycle.applyPreparedUpdate(), false); assert.deepEqual(stopped.events, []);

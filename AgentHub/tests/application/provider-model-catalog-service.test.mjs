@@ -98,6 +98,31 @@ test("concurrent startup and on-demand catalog reads share one provider request"
   assert.deepEqual(await Promise.all([startup, manual]), [true, true]);
 });
 
+test("verified executable activation gets a fresh model list after an earlier catalog save", async () => {
+  const { service, codexModels } = fixture();
+  let finishSave;
+  let startSave;
+  const saving = new Promise((resolve) => { startSave = resolve; });
+  const save = new Promise((resolve) => { finishSave = resolve; });
+  const previous = service.refreshCodex(async () => ({
+    data: [{ model: "gpt-6-sol" }], nextCursor: null,
+  }), () => {
+    startSave();
+    return save;
+  });
+  await saving;
+  const calls = [];
+  const refreshed = service.refreshCodex(async (method) => {
+    calls.push(method);
+    return { data: [{ model: "gpt-6.2-sol" }], nextCursor: null };
+  }, async () => {}, { source: "executable-update", afterCurrent: true });
+  assert.deepEqual(calls, []);
+  finishSave();
+  assert.deepEqual(await Promise.all([previous, refreshed]), [true, true]);
+  assert.deepEqual(calls, ["model/list"]);
+  assert.deepEqual(codexModels.map(({ value }) => value), ["gpt-6.2-sol"]);
+});
+
 test("catalog diagnostics report bounded content-free page and persistence durations", async () => {
   const events = [];
   const { service } = fixture({ logger: {

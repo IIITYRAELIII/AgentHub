@@ -66,7 +66,8 @@ export class ProviderModelCatalogService {
     this.codexRefresh = null;
   }
 
-  async refreshCodex(sendRpc, saveState = async () => {}, { source = "background" } = {}) {
+  async refreshCodex(sendRpc, saveState = async () => {}, { source = "background", afterCurrent = false } = {}) {
+    if (afterCurrent && this.codexRefresh) await this.codexRefresh;
     if (this.codexRefresh) return this.codexRefresh;
     const refresh = this.#refreshCodex(sendRpc, saveState, source);
     this.codexRefresh = refresh;

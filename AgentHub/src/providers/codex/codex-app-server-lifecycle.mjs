@@ -250,9 +250,9 @@ export class CodexAppServerLifecycle {
         d.onInitializationPending?.();
         await this.transport.stop();
         await this.#start();
-        await this.#initialize({ attachSelectedThread: false,
+        const initialized = await this.#initialize({ attachSelectedThread: false,
           request: (method, params, options) => this.transport.request(method, params, options) });
-        return true;
+        return !initialized.rolledBack;
       } catch (error) {
         d.onInitializationFailure?.(error);
         throw error;
