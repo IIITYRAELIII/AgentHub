@@ -782,23 +782,27 @@ class AgentHubBridge {
       }
       if (url.pathname === "/api/journal") {
         const journalData = await this.journalData().catch(() => null);
+        const statistics = url.searchParams.get("view") === "statistics" && journalData?.publicStatisticsJournalPayload;
         const usageSync = await this.usageSyncStatus();
         const metadata = await this.journalMetadata();
         const metadataEtagValue = journalData?.journalPayloadEtag
           ? journalData.journalPayloadEtag(metadata, usageSync)
           : metadata.version;
-        const metadataEtag = `"${metadataEtagValue}"`;
+        const variant = statistics ? ":statistics" : "";
+        const metadataEtag = `"${metadataEtagValue}${variant}"`;
         if (String(headers["if-none-match"] ?? "") === metadataEtag) {
           return { status: 304, headers: { ETag: metadataEtag }, body: "" };
         }
-        const journal = await this.journal();
+        const journal = (statistics ? await this.withJournalStore(database => database.indexHtml?.()) : null)
+          ?? await this.journal();
         const etagValue = journalData?.journalPayloadEtag
           ? journalData.journalPayloadEtag(journal, usageSync)
           : journal.version;
-        const etag = `"${etagValue}"`;
+        const etag = `"${etagValue}${variant}"`;
         if (String(headers["if-none-match"] ?? "") === etag) {
           return { status: 304, headers: { ETag: etag }, body: "" };
         }
+        if (statistics) return jsonResponse(journalData.publicStatisticsJournalPayload(journal, usageSync), 200, { ETag: etag });
         const payload = journalData?.publicJournalPayload
           ? journalData.publicJournalPayload(journal, { usageSync })
           : {

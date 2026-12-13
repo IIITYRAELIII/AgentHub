@@ -24,6 +24,7 @@ import {
   extractRateLimitsHtml,
   journalPayloadEtag,
   publicJournalPayload,
+  publicStatisticsJournalPayload,
 } from "./mini-app-journal-data.mjs";
 import { JournalDatabase } from "../../infrastructure/persistence/journal-database.mjs";
 import { validLocalWebviewSession } from "./local-webview-session.mjs";
@@ -122,6 +123,8 @@ const MAX_WORKSPACE_FILE_BYTES = 512 * 1024 * 1024;
 const CONTROL_COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
 const TRACED_CONTROL_ACTIONS = new Set([
   "snapshot",
+  "rate-limit-history",
+  "usage-history",
   "runtime-health",
   "send-message",
   "open-turn",
@@ -1489,8 +1492,7 @@ export class MiniAppServer {
           receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
         const traceSelection = SELECTION_CONTROL_ACTIONS.has(action);
-        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action)
-          || (action === "usage-history" && params.includeComparisonLimits === true);
+        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action);
         if (traceControl) {
           const traceId = [
             action === "send-message" ? params.clientUserMessageId : undefined,
@@ -2164,11 +2166,19 @@ export class MiniAppServer {
     }
     if (url.pathname === "/api/journal") {
       if (!await this.#authorize(request, response)) return;
+      const statistics = url.searchParams.get("view") === "statistics";
+      const timing = statistics ? readTiming("statistics-account-panel", {
+        receivedAtMonotonicMs: transportReceivedAtMonotonicMs,
+      }) : null;
+      const measure = (phase, operation) => timing ? timing.measure(phase, operation) : operation();
       try {
-        const usageSync = await this.#usageSyncStatus();
-        const metadata = await this.#journalMetadata();
+        const [usageSync, metadata] = await Promise.all([
+          measure("statistics-sync-status", () => this.#usageSyncStatus()),
+          measure("statistics-account-version", () => this.#journalMetadata()),
+        ]);
         const requestedEtag = String(request.headers["if-none-match"] ?? "");
-        const metadataEtag = `"${journalPayloadEtag(metadata, usageSync)}"`;
+        const variantEtag = (payload) => `"${journalPayloadEtag(payload, usageSync)}${statistics ? ":statistics" : ""}"`;
+        const metadataEtag = variantEtag(metadata);
         if (requestedEtag === metadataEtag) {
           response.writeHead(304, {
             ...responseHeaders("application/json; charset=utf-8"),
@@ -2177,8 +2187,10 @@ export class MiniAppServer {
           response.end();
           return;
         }
-        const journal = await this.#journal();
-        const etag = `"${journalPayloadEtag(journal, usageSync)}"`;
+        const journal = await measure("statistics-account-html", async () => (
+          (statistics ? await this.#journalDatabase.indexHtml?.() : null) ?? await this.#journal()
+        ));
+        const etag = variantEtag(journal);
         if (requestedEtag === etag) {
           response.writeHead(304, {
             ...responseHeaders("application/json; charset=utf-8"),
@@ -2187,12 +2199,14 @@ export class MiniAppServer {
           response.end();
           return;
         }
-        json(response, 200, publicJournalPayload(journal, { usageSync }), method, {
+        const payload = statistics ? publicStatisticsJournalPayload(journal, usageSync) : publicJournalPayload(journal, { usageSync });
+        json(response, 200, payload, method, {
           acceptEncoding: request.headers["accept-encoding"],
           headers: { ETag: etag },
+          timing,
         });
       } catch (error) {
-        json(response, 503, { error: `Журнал недоступен: ${error.message}` }, method);
+        json(response, 503, { error: `Журнал недоступен: ${error.message}` }, method, { timing });
       }
       return;
     }

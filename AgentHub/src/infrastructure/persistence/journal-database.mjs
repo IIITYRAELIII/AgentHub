@@ -1600,6 +1600,12 @@ export class JournalDatabase {
     return publicIndex(row, revisionOf(database));
   }
 
+  async indexHtml() {
+    const database = await this.#open();
+    const row = database.prepare(`SELECT source_version, updated_at, html FROM journal_meta WHERE id = 1`).get();
+    return row ? { version: row.source_version, updatedAt: row.updated_at, html: row.html } : null;
+  }
+
   async metadata() {
     const database = await this.#open();
     const row = database.prepare(

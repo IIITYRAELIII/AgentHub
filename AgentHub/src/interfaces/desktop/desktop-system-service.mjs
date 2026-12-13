@@ -88,20 +88,20 @@ export class DesktopSystemService {
     return this.readRateLimitHistory({
       range: params.range,
       maxPointsPerSeries: params.maxPointsPerSeries,
+      ...(params.currentOnly === true ? { currentOnly: true } : {}),
     }, onTiming);
   }
 
   async usageHistory(params = {}, { commandId = "", onTiming } = {}) {
     const comparison = params.includeComparisonLimits === true;
-    const now = comparison ? Date.now() : undefined;
+    const now = Date.now();
     let limits;
     let limitTiming;
     let limitOutcome = "failed";
     const limitsAt = performance.now();
     try {
-      limits = await this.readRateLimitHistory({ range: params.range,
-        ...(comparison ? { nowMs: now } : {}),
-      }, onTiming && (timing => { limitTiming = timing; }));
+      limits = await this.readRateLimitHistory({ range: params.range, nowMs: now, activityOnly: !comparison },
+        onTiming && (timing => { limitTiming = timing; }));
       limitOutcome = "succeeded";
     } finally {
       try {
@@ -119,7 +119,7 @@ export class DesktopSystemService {
       accountKey: comparison && accountKey === "all" ? "" : accountKey,
       accountActivity: Array.isArray(limits?.accountActivity) ? limits.accountActivity : [],
       turnTimeMode: params.turnTimeMode,
-      ...(comparison ? { now } : {}),
+      now,
       ...(Array.isArray(params.activeIntervals) ? { activeIntervals: params.activeIntervals } : {}),
     }, commandId);
     if (!comparison) return readUsage();

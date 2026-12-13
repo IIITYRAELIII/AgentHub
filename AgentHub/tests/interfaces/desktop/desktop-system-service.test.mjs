@@ -85,7 +85,9 @@ test("Desktop usage history forwards provider and turn-time filters", async () =
   const result = await service.usageHistory({
     range: "30d", maxPoints: 600, provider: "codex", turnTimeMode: "middle",
   });
-  assert.deepEqual(rateLimitCalls, [{ range: "30d" }]);
+  const now = rateLimitCalls[0].nowMs;
+  assert.ok(Number.isFinite(now));
+  assert.deepEqual(rateLimitCalls, [{ range: "30d", nowMs: now, activityOnly: true }]);
   assert.deepEqual(result.params, {
     range: "30d",
     maxPoints: 600,
@@ -93,6 +95,7 @@ test("Desktop usage history forwards provider and turn-time filters", async () =
     accountKey: undefined,
     accountActivity: [{ accountKey: "chatgpt:active", intervals: [] }],
     turnTimeMode: "middle",
+    now,
   });
 });
 
