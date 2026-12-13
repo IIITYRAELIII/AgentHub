@@ -9144,6 +9144,7 @@ void runAction(async () => {
 void refreshCurrentRateLimits();
 rateLimitRefreshTimer = window.setInterval(() => {
   void refreshCurrentRateLimits();
+  agentHub.refreshVisibleLimits();
 }, 5 * 60_000);
 
 window.addEventListener("hashchange", () => void runAction(openRoute));

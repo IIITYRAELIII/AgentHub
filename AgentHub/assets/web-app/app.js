@@ -15698,15 +15698,19 @@ const AgentHub = {
   setRateLimitHistory(payload, clientTraceId) {
     applyRateLimitHistory(payload, clientTraceId);
   },
+  refreshVisibleLimits() {
+    if (root.dataset.view === "statistics" && activeStatisticsPage() === "limits") {
+      requestLimits(limitsState.range);
+    }
+  },
   setCurrentRateLimits(payload) {
-    const previous = currentRateLimits?.currentAccount?.key;
-    currentRateLimits = payload;
+    const previous = statisticsAccountState.currentAccountKey;
+    if (!payload?.error || !currentRateLimits) currentRateLimits = payload;
     renderCurrentLimits();
     const current = payload?.currentAccount?.key;
     if (previous && current && current !== previous && root.dataset.view === "statistics"
       && activeStatisticsPage() === "comparison" && statisticsAccountState.accountKey === previous) {
-      requestUsageComparison(comparisonState.range, { force: true,
-        accountSource: { ...statisticsAccountSource(), currentAccount: payload.currentAccount } });
+      requestUsageComparison(comparisonState.range, { force: true });
     }
   },
   /** Учётный расход завершённых ходов из ledger Agent Hub и синхронизации устройств. */
@@ -15991,6 +15995,10 @@ function statisticsAccounts(payload = limitsState.payload) {
     const key = String(account?.key ?? "");
     if (key) accounts.set(key, { ...account, key });
   }
+  const currentKey = String(payload?.currentAccount?.key ?? "");
+  if (currentKey && !accounts.has(currentKey)) {
+    accounts.set(currentKey, { ...payload.currentAccount, key: currentKey });
+  }
   for (const series of Array.isArray(payload?.series) ? payload.series : []) {
     for (const point of Array.isArray(series?.points) ? series.points : []) {
       const key = String(point?.accountKey ?? series?.accountKey ?? "");
@@ -16007,8 +16015,15 @@ function statisticsAccounts(payload = limitsState.payload) {
 }
 
 function statisticsAccountSource() {
-  return activeStatisticsPage() === "comparison"
+  const history = activeStatisticsPage() === "comparison"
     ? comparisonState.payload?.limits ?? limitsState.payload : limitsState.payload;
+  // A range or series change can start before the graph for the new account
+  // arrives. Use the current observation while the graph still has older data.
+  if (currentRateLimits?.currentAccount?.key
+    && !(Date.parse(history?.to) > Date.parse(currentRateLimits.to))) {
+    return { ...history, currentAccount: currentRateLimits.currentAccount };
+  }
+  return history;
 }
 
 function resolvedStatisticsAccountKey(payload = statisticsAccountSource()) {
@@ -19175,6 +19190,7 @@ const virtualTemporalScopes = new WeakMap();
 let journalRendered = false;
 let journalRequested = false;
 let statisticsJournalRequested = false;
+let statisticsJournalLoaded = false;
 let statisticsJournalEtag = "";
 let statisticsJournalVersion = "";
 let desiredOpenState = null;
@@ -21025,8 +21041,13 @@ function decorateAccountPanel(scope = journal) {
   applyAccountPanelState(panel);
 }
 
-function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]")) {
+function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]"), { statistics = false } = {}) {
   if (!statisticsAccountPanelHost) return;
+  // The Statistics ETag belongs to the panel delivered by its own request.
+  if (statisticsJournalLoaded && !statistics) {
+    panel?.remove();
+    return;
+  }
   if (panel) statisticsAccountPanelHost.replaceChildren(panel);
   else if (!statisticsAccountPanelHost.querySelector("[data-work-log-account-panel]")) {
     statisticsAccountPanelHost.replaceChildren();
@@ -22009,9 +22030,9 @@ async function requestJournal({ force = false, announce = false } = {}) {
       currentVersion = payload.version;
       journalHtml = payload.html ?? "";
       journalSummary = payload.summary ?? null;
-      const template = document.createElement("template");
-      template.innerHTML = journalHtml;
-      if (root.dataset.view !== "statistics" || !statisticsJournalEtag) {
+      if (!statisticsJournalLoaded) {
+        const template = document.createElement("template");
+        template.innerHTML = journalHtml;
         mountStatisticsAccountPanel([...template.content.children]
           .find((child) => child.hasAttribute("data-work-log-account-panel")) ?? null);
       }
@@ -22070,10 +22091,11 @@ const statisticsJournalRefresh = window.AgentHubJournalView.createQueuedJournalR
       const template = document.createElement("template");
       template.innerHTML = payload.html ?? "";
       const panel = [...template.content.children].find(child => child.hasAttribute("data-work-log-account-panel"));
-      if (panel) mountStatisticsAccountPanel(panel);
+      if (panel) mountStatisticsAccountPanel(panel, { statistics: true });
       else if (payload.view === "statistics") statisticsAccountPanelHost?.replaceChildren();
       return panel;
     }, clientTraceId);
+    statisticsJournalLoaded = true;
     statisticsJournalEtag = response.headers.get("etag") || "";
     statisticsJournalVersion = payload.version ?? "";
     const visible = () => root.dataset.view === "statistics" && rendered?.isConnected === true;
