@@ -5,6 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { withInterprocessLocks } from "../process/interprocess-lock.mjs";
+import { journalUsageHistoryRepairWriter } from "./journal-database.mjs";
 import {
   commitWorkLogAccountBackup,
   ensureWorkLogAccountBackupReceipts,
@@ -372,9 +373,11 @@ export async function applyWorkLogAccountBackfill({
         UPDATE journal_records SET record_json = ?
         WHERE provider = ? AND thread_id = ? AND turn_id = ? AND record_json = ?
       `);
+      const writeHistory = journalUsageHistoryRepairWriter(database);
       for (const item of updates) {
         const changed = update.run(item.json, item.provider, item.threadId, item.turnId, item.originalJson);
         if (changed.changes !== 1) throw new Error("Account backfill source changed during backup");
+        writeHistory(item.provider, item.threadId, item.turnId, item.json);
       }
       ensureJournalMeta(database);
       revision = advanceRevision(database);

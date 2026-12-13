@@ -526,6 +526,10 @@ export class WorkLogUsageStore {
     });
   }
 
+  prepareUsageHistoryColumns(traceCommandId = "") {
+    return this.#usageSyncStore?.prepareUsageHistoryColumns?.({ traceCommandId });
+  }
+
   usageHistory(options = {}, traceCommandId = "") {
     if (typeof this.#usageSyncStore?.usageHistory === "function") {
       return this.#repository.prepareIndependentRead().then(() => (

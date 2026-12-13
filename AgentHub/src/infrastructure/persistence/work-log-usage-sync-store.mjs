@@ -25,6 +25,15 @@ import { mergeUsageLimitSamples } from "../../domain/usage-facts.mjs";
 const SQLITE_BUSY_TIMEOUT_MS = 3_935;
 const UPSERT_CHUNK = 400;
 const PROJECTION_FACT_CACHE_BYTE_LIMIT = 32 * 1024 * 1024;
+
+function factSnapshotBytes(facts) {
+  let bytes = 2 + Math.max(0, facts.length - 1);
+  for (const fact of facts) {
+    bytes += Buffer.byteLength(JSON.stringify(fact));
+    if (bytes > PROJECTION_FACT_CACHE_BYTE_LIMIT) break;
+  }
+  return bytes;
+}
 const LEGACY_ACCOUNT_CLEANUP = `(lower(trim(account_attribution)) <> 'exact' OR trim(account_key) = '')
   AND (account_key <> '' OR account_label <> '' OR account_type <> ''
     OR account_plan <> '' OR account_attribution <> 'inferred')`;
@@ -321,6 +330,7 @@ export class WorkLogUsageSyncStore {
   #defaultRuntimeHomeIds;
   #database = null;
   #projectionFactsCache = null;
+  #historyFactsCache = null;
   #closed = false;
   #tail = Promise.resolve();
   #mutations = new AsyncSqliteMutationQueue();
@@ -408,15 +418,16 @@ export class WorkLogUsageSyncStore {
     }
   }
 
-  #readAll(database, excludedDeviceId = "") {
-    const rows = excludedDeviceId
-      ? database.prepare(`
-          SELECT * FROM usage_sync_events WHERE device_id < ? OR device_id > ?
-          ORDER BY completed_ms, device_id, event_id
-        `).iterate(excludedDeviceId, excludedDeviceId)
-      : database.prepare(`
-          SELECT * FROM usage_sync_events ORDER BY completed_ms, device_id, event_id
-        `).iterate();
+  #readAll(database, excludedDeviceId = "", excludeJournalCopies = false) {
+    const filters = [];
+    if (excludedDeviceId) filters.push("(device_id < ? OR device_id > ?)");
+    if (excludeJournalCopies) filters.push(`NOT EXISTS (
+      SELECT 1 FROM journal_usage_history WHERE event_id = usage_sync_events.event_id
+    )`);
+    const rows = database.prepare(`
+      SELECT * FROM usage_sync_events ${filters.length ? "WHERE " + filters.join(" AND ") : ""}
+      ORDER BY completed_ms, device_id, event_id
+    `).iterate(...(excludedDeviceId ? [excludedDeviceId, excludedDeviceId] : []));
     const facts = [];
     for (const row of rows) {
       const fact = rowToEvent(row);
@@ -776,10 +787,27 @@ export class WorkLogUsageSyncStore {
     return this.#enqueue(() => undefined, measurements);
   }
 
-  readHistoryFacts(database, localDeviceId) {
+  readHistoryFacts(database, localDeviceId, excludeJournalCopies = false, measurements = null) {
     // History attribution uses authentication observations. Limit observations
     // have their own reader, and turns from this device come from the ledger.
-    return this.#readAuthObservations(database, this.#readAll(database, String(localDeviceId ?? "").trim()));
+    const excluded = String(localDeviceId ?? "").trim();
+    // The journal readiness query has already pinned the WAL snapshot. The
+    // connection's data_version covers both facts and any duplicate owner
+    // change, including writes by an older Hub or direct journal repair.
+    const identity = excludeJournalCopies && measurements
+      ? database.prepare("SELECT data_version, total_changes() AS changes FROM pragma_data_version").get() : null;
+    const version = identity ? `${identity.data_version}:${identity.changes}` : null;
+    const cached = this.#historyFactsCache;
+    if (version !== null && cached?.database === database && cached.version === version
+      && cached.excluded === excluded) {
+      measurements.historyFactCacheHit = 1;
+      return cached.facts;
+    }
+    const facts = this.#readAuthObservations(database, this.#readAll(database, excluded, excludeJournalCopies));
+    this.#historyFactsCache = version !== null && factSnapshotBytes(facts) <= PROJECTION_FACT_CACHE_BYTE_LIMIT
+      ? { database, version, excluded, facts } : null;
+    if (measurements) measurements.historyFactCacheHit = 0;
+    return facts;
   }
 
   // Disposable read model for repeated journal projections. The revision is

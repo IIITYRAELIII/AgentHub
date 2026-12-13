@@ -115,7 +115,9 @@ test("worker usage history preserves accounting, filters and time buckets withou
     const measured = worker.diagnostics().lastUsageHistory;
     assert.ok(measured.workerThreadId > 0);
     assert.equal(measured.recordCount, 4, "bounded read excludes the previous day");
-    assert.equal(measured.invalidRecordCount, 1);
+    assert.equal(measured.historyColumnRows, 4);
+    assert.equal(measured.indexedHistory, 1);
+    assert.equal(measured.ledgerPayloadReads, 0);
     for (const key of ["queueWaitMs", "workerRequestTransitMs", "workerReplyTransitMs", "journalOpenMs",
       "ledgerReadMs", "normalizeMs", "factsReadMs", "aggregateMs", "totalMs"]) {
       assert.ok(Number.isFinite(measured[key]) && measured[key] >= 0, key);
@@ -215,7 +217,9 @@ test("bounded worker history retains cross-device dedupe, labels and recovered t
         const actual = await worker.usageHistory(options);
         assert.deepEqual(actual, expected, JSON.stringify(options));
         assert.ok(actual.otherDeviceCredits > 0);
-        if (range === "6h") assert.equal(worker.diagnostics().lastUsageHistory.duplicateRecordCount, 2);
+        // A valid local row suppresses its remote copy even outside the time
+        // slice. A quarantined local row does not suppress a valid remote turn.
+        assert.equal(worker.diagnostics().lastUsageHistory.factCount, 3);
       }
     }
   }
@@ -223,6 +227,7 @@ test("bounded worker history retains cross-device dedupe, labels and recovered t
   const first = await worker.usageHistory(options);
   assert.deepEqual(await worker.usageHistory(options), first);
   assert.equal(worker.diagnostics().lastUsageHistory.ledgerPayloadReads, 0);
+  assert.equal(worker.diagnostics().lastUsageHistory.historyFactCacheHit, 1);
   // The account repair path can change source JSON without a row revision.
   const repair = new DatabaseSync(databaseFile);
   try {
@@ -235,6 +240,9 @@ test("bounded worker history retains cross-device dedupe, labels and recovered t
   const after = await worker.usageHistory(options);
   assert.ok(after.totalCredits > first.totalCredits);
   assert.ok(worker.diagnostics().lastUsageHistory.ledgerPayloadReads > 0);
+  await worker.prepareUsageHistoryColumns();
+  assert.deepEqual(await worker.usageHistory(options), after);
+  assert.equal(worker.diagnostics().lastUsageHistory.ledgerPayloadReads, 0);
 });
 
 test("history holds a coherent WAL snapshot and a slow read permits saving a turn fact", async t => {
@@ -255,8 +263,10 @@ test("history holds a coherent WAL snapshot and a slow read permits saving a tur
   await facts.prepareHistoryRead();
   const writer = new DatabaseSync(databaseFile);
   try {
-    const snapshot = await journal.loadUsageHistory({ fromMs: 0, toMs: null, measurements: {}, readFacts(database) {
-      const result = facts.readHistoryFacts(database, "local");
+    const snapshot = await journal.loadUsageHistory({ fromMs: 0, toMs: null, columns: { toMs: null },
+      measurements: {}, readFacts(database, indexed) {
+      assert.equal(indexed, true);
+      const result = facts.readHistoryFacts(database, "local", indexed);
       writer.exec("DELETE FROM journal_records");
       return result;
     } });

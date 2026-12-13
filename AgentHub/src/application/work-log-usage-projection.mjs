@@ -3364,7 +3364,7 @@ export function usageHistoryWindow(range, now, turnTimeMode) {
     normalizedTimeMode: normalizedTurnTimeMode(turnTimeMode) };
 }
 
-function turnUsageTimeMs(record, mode) {
+export function turnUsageTimeMs(record, mode) {
   const completedMs = Date.parse(record?.completedAt ?? "");
   const startedMs = Date.parse(durationStartForRecord(record) ?? "");
   if (!Number.isFinite(completedMs)) return Number.NaN;
