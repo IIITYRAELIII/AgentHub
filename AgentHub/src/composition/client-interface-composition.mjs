@@ -23,6 +23,7 @@ import { BugReportRepository } from "../infrastructure/filesystem/bug-report-rep
 import { BugReportCaptureCursorStore } from "../infrastructure/persistence/bug-report-capture-cursor-store.mjs";
 import { publishFeedbackAttachments } from "../infrastructure/network/feedback-attachment-storage.mjs";
 import { QuickTunnelController } from "../infrastructure/network/quick-tunnel.mjs";
+import { claudeInvocationEnvironment } from "../providers/claude/claude-executable-updates.mjs";
 import { readClaudeAccount } from "../providers/claude/claude-account.mjs";
 import { ProviderLoginService } from "../application/provider-login-service.mjs";
 import { spawn } from "node:child_process";
@@ -258,7 +259,8 @@ export async function createClientInterfaceComposition({
     const invocation = resolveClaudeInvocation();
     const result = await spawnCapture(invocation.command, [
       ...invocation.prefixArgs, "auth", "status", "--json",
-    ], { timeoutMs, maxOutputBytes: 64 * 1024 });
+    ], { timeoutMs, maxOutputBytes: 64 * 1024,
+      ...(invocation.source === "managed" ? { env: claudeInvocationEnvironment(invocation, process.env) } : {}) });
     if (result.error) throw new Error("Claude account status unavailable");
     let status;
     try { status = JSON.parse(result.stdout); } catch { throw new Error("Claude account status unavailable"); }

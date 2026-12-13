@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { link, mkdir, readFile, realpath, stat, unlink } from "node:fs/promises";
+import { cp, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -16,6 +16,7 @@ import { OpenCodeBudgetSettings } from "../../infrastructure/filesystem/opencode
 import { OpenCodeAccountSpend } from "../../infrastructure/persistence/opencode-account-spend.mjs";
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 import { writeTextAtomic } from "../../infrastructure/persistence/state-store.mjs";
+import { stageManagedOpenCodeUpdate, verifyManagedOpenCodeUpdate } from "./opencode-installation.mjs";
 import {
   managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_V2_VERSION, usesManagedOpenCode,
 } from "./opencode-release.mjs";
@@ -60,8 +61,10 @@ export function openCodeSettings(value, configDirectory) {
   if (typeof value.executable !== "string" || !value.executable.trim()) {
     throw new Error("OpenCode requires an executable");
   }
+  const managed = usesManagedOpenCode(value);
   return {
-    executable: path.resolve(configDirectory, usesManagedOpenCode(value) ? managedOpenCodeExecutable() : value.executable),
+    ...(managed && { managedDirectory: configDirectory, autoUpdate: value.autoUpdate !== false }),
+    executable: path.resolve(configDirectory, managed ? managedOpenCodeExecutable() : value.executable),
     allowTools: value.allowTools === true,
   };
 }
@@ -109,7 +112,7 @@ function serverConfiguration(allowTools, baseURL, providerEndpoints, hubTools) {
   };
 }
 
-function waitForOrigin(child, version) {
+function waitForOrigin(child, v2) {
   return new Promise((resolve, reject) => {
     let pending = "";
     const finish = (error, value) => {
@@ -124,7 +127,7 @@ function waitForOrigin(child, version) {
     const onExit = () => finish(new Error("OpenCode stopped before the server was ready"));
     const onData = chunk => {
       pending = (pending + chunk).slice(-8192);
-      const match = (version === OPEN_CODE_V2_VERSION
+      const match = (v2
         ? /(?:^|\r?\n)server listening on (http:\/\/127\.0\.0\.1:[1-9]\d*)\r?\n/u
         : /(?:^|\r?\n)opencode server listening on (http:\/\/127\.0\.0\.1:[1-9]\d*)\r?\n/u).exec(pending);
       if (match) finish(null, match[1]);
@@ -235,9 +238,16 @@ export class OpenCodeServer {
   #pendingCatalog = null;
   #closing = false;
   #changingCredential = null;
+  #managedSelection;
+  #updateCandidate = null;
+  #updateCheckAt = 0;
+  #failedUpdate = null;
+  #updateStatus = "installed";
+  #unpublishedConnection = null;
 
   constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {},
-    modelsURL, hostIntegrations = async () => ({}) }) {
+    modelsURL, hostIntegrations = async () => ({}), stageUpdate = stageManagedOpenCodeUpdate,
+    verifyUpdate = verifyManagedOpenCodeUpdate }) {
     this.config = config;
     this.profileDirectory = profileDirectory;
     this.credential = credential;
@@ -245,6 +255,8 @@ export class OpenCodeServer {
     this.providerEndpoints = providerEndpoints;
     this.hostIntegrations = hostIntegrations;
     this.modelsURL = modelsURL;
+    this.stageUpdate = stageUpdate;
+    this.verifyUpdate = verifyUpdate;
     // The vendor uses SHA-1 only to name the cache for a nondefault source.
     const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
     this.catalogFile = path.join(profileDirectory, "cache", "opencode", cacheName);
@@ -264,14 +276,18 @@ export class OpenCodeServer {
   connect() {
     if (this.#closing) throw new Error("OpenCode is shutting down");
     if (this.#changingCredential) throw new Error("Обновляется подключение OpenCode");
-    return this.#reconnecting ?? this.#connect();
+    if (this.#reconnecting) return this.#reconnecting;
+    if (this.#connection && this.#connection === this.#unpublishedConnection) {
+      return this.reconnect(this.#connection);
+    }
+    return this.#connect();
   }
 
   get shuttingDown() { return this.#closing; }
 
   ownsConnection(connection) {
     return !this.#closing && !this.#changingCredential && !this.#reconnecting && !this.#stopping
-      && this.#connection === connection && !connection.lifetime.aborted;
+      && connection !== this.#unpublishedConnection && this.#connection === connection && !connection.lifetime.aborted;
   }
 
   cachedProviders() {
@@ -328,7 +344,116 @@ export class OpenCodeServer {
     return this.#reconnecting;
   }
 
-  async #start() {
+  get updateDiagnostics() {
+    return { status: this.#updateStatus, activeVersion: this.#connection?.version,
+      candidateVersion: this.#updateCandidate?.version };
+  }
+
+  get #updateStateFile() {
+    return path.join(this.profileDirectory, "managed-release.json");
+  }
+
+  async #readManagedSelection() {
+    if (!this.config.managedDirectory) return null;
+    const record = await readFile(this.#updateStateFile, "utf8").then(JSON.parse, error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (!record) return null;
+    if (!/^v2-update-[a-zA-Z0-9]+$/u.test(record.profile)) throw new Error("OpenCode update profile is invalid");
+    const directory = path.join(this.profileDirectory, record.profile);
+    if (!(await lstat(directory)).isDirectory()
+      || path.relative(await realpath(this.profileDirectory), await realpath(directory)).toLowerCase() !== record.profile.toLowerCase()) {
+      throw new Error("OpenCode update profile is unavailable");
+    }
+    return record;
+  }
+
+  async checkForUpdate({ canSwitch, signal }) {
+    if (!this.config.autoUpdate || !this.config.managedDirectory || this.#closing || signal.aborted) return;
+    try {
+      if (!this.#updateCandidate && Date.now() >= this.#updateCheckAt && this.#connection?.v2) {
+        this.#updateCheckAt = Date.now() + 6 * 60 * 60_000;
+        this.#updateCandidate = await this.stageUpdate(this.config.managedDirectory, this.#connection.version, { signal });
+      }
+      const release = this.#updateCandidate;
+      if (!release || release.version === this.#failedUpdate || signal.aborted || this.#closing) return;
+      if (!await this.#applyUpdate(release, canSwitch, signal)) {
+        this.#updateStatus = "deferred-active-runs";
+        return;
+      }
+      this.#updateCandidate = null;
+      this.#updateStatus = "current";
+    } catch {
+      if (signal.aborted || this.#closing) return;
+      this.#failedUpdate = this.#updateCandidate?.version ?? this.#failedUpdate;
+      this.#updateCandidate = null;
+      this.#updateCheckAt = Date.now() + 5 * 60_000;
+      this.#updateStatus = "update-failed";
+    }
+  }
+
+  async #applyUpdate(release, canSwitch, signal) {
+    const previous = this.#connection;
+    if (!previous?.v2 || !this.ownsConnection(previous) || this.#starting || !canSwitch()) return false;
+    const executable = await this.verifyUpdate(this.config.managedDirectory, release);
+    if (!executable) throw new Error("Prepared OpenCode executable changed");
+    if (signal.aborted || this.#starting || !this.ownsConnection(previous) || !canSwitch()) return false;
+
+    const oldSelection = this.#managedSelection;
+    let updateError;
+    this.#reconnecting = Promise.resolve().then(async () => {
+      let directory;
+      let published = false;
+      try {
+        signal.throwIfAborted();
+        await this.#stop();
+        signal.throwIfAborted();
+        const baseline = path.join(this.profileDirectory, oldSelection?.profile ?? "v2");
+        directory = await mkdtemp(path.join(this.profileDirectory, "v2-update-"));
+        await cp(baseline, directory, {
+          recursive: true,
+          filter: async source => {
+            signal.throwIfAborted();
+            if ((await lstat(source)).isSymbolicLink()) throw new Error("OpenCode profile contains a reparse point");
+            return source !== path.join(baseline, "cache");
+          },
+        });
+        const selection = { ...release, profile: path.basename(directory) };
+        const connection = await this.#start(selection, executable);
+        this.#unpublishedConnection = connection;
+        await connection.assertHubPlugin(this.profileDirectory);
+        signal.throwIfAborted();
+        if (this.#closing || this.#connection !== connection || connection.lifetime.aborted) {
+          throw new Error("OpenCode update server stopped before publication");
+        }
+        await writeTextAtomic(this.#updateStateFile, JSON.stringify(selection), {
+          renameImpl: (temporary, canonical) => {
+            signal.throwIfAborted();
+            if (this.#closing || connection.lifetime.aborted) throw new Error("OpenCode update server stopped before publication");
+            return rename(temporary, canonical);
+          },
+        });
+        published = true;
+        this.#managedSelection = selection;
+        this.#unpublishedConnection = null;
+        return connection;
+      } catch (error) {
+        if (directory) {
+          await this.#stop();
+          if (!published) await rm(directory, { recursive: true, force: true });
+        }
+        if (this.#closing || signal.aborted) throw error;
+        updateError = error;
+        return this.#connect();
+      }
+    }).finally(() => { this.#reconnecting = null; });
+    await this.#reconnecting;
+    if (updateError) throw updateError;
+    return true;
+  }
+
+  async #start(selectionOverride, executableOverride) {
     if (process.platform !== "win32" || process.arch !== "x64") throw new Error("OpenCode pilot requires Windows x64");
     const records = await this.vault.read();
     const credentials = await this.vault.credentials(records);
@@ -336,10 +461,15 @@ export class OpenCodeServer {
     await protectRuntimeDirectory(this.profileDirectory);
     const legacy = await this.#keepLegacyOpenAI(records);
     if (legacy) credentials.set("openai", legacy);
+    if (this.#managedSelection === undefined) this.#managedSelection = await this.#readManagedSelection();
+    const selection = selectionOverride ?? this.#managedSelection;
+    const executable = executableOverride ?? (selection
+      ? await this.verifyUpdate(this.config.managedDirectory, selection) : this.config.executable);
+    if (!executable) throw new Error("Recorded managed OpenCode executable is unavailable");
     const hash = createHash("sha256");
-    for await (const chunk of createReadStream(this.config.executable)) hash.update(chunk);
+    for await (const chunk of createReadStream(executable)) hash.update(chunk);
     const digest = hash.digest("hex");
-    const v2Release = openCodeV2ReleaseForDigest(digest);
+    const v2Release = selection && digest === selection.executableSha256 ? selection : openCodeV2ReleaseForDigest(digest);
     if (!v2Release && digest !== WINDOWS_X64_SHA256) {
       throw new Error(`Expected official OpenCode ${OPEN_CODE_V2_VERSION} or ${OPEN_CODE_VERSION} for Windows x64`);
     }
@@ -361,7 +491,7 @@ export class OpenCodeServer {
       OPENCODE_DISABLE_CLAUDE_CODE: "1",
     });
     for (const folder of ["data", "config", "state", "cache"]) {
-      const target = path.join(this.profileDirectory, ...(v2 ? ["v2"] : []), folder);
+      const target = path.join(this.profileDirectory, ...(v2 ? [selection?.profile ?? "v2"] : []), folder);
       await mkdir(target, { recursive: true, mode: 0o700 });
       env[`XDG_${folder.toUpperCase()}_HOME`] = target;
     }
@@ -417,7 +547,7 @@ export class OpenCodeServer {
       }
     }
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(configuration);
-    const child = spawn(this.config.executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
+    const child = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
       cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     });
     this.#child = child;
@@ -429,10 +559,11 @@ export class OpenCodeServer {
       if (this.#child === child) {
         this.#child = null;
         this.#connection = null;
+        this.#unpublishedConnection = null;
       }
     });
     try {
-      const origin = await waitForOrigin(child, version);
+      const origin = await waitForOrigin(child, v2);
       // Drain output without logging the provider's request data.
       child.stdout.resume();
       const request = async (endpoint, { method = "GET", body, signal, open = false, directory } = {}) => {
@@ -476,7 +607,7 @@ export class OpenCodeServer {
       const pendingCatalog = this.#pendingCatalog;
       this.#pendingCatalog = null;
       this.#connection = {
-        request, v2, lifetime: lifetime.signal, configured, credentialGenerations, catalogVersion,
+        request, version, v2, lifetime: lifetime.signal, configured, credentialGenerations, catalogVersion,
         ...(pendingCatalog && isDeepStrictEqual(pendingCatalog.configured, configured)
           && isDeepStrictEqual(pendingCatalog.credentialGenerations, credentialGenerations)
           ? { providerCatalog: pendingCatalog.providers } : {}),

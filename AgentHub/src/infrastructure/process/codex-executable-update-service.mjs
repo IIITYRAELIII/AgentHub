@@ -8,6 +8,7 @@ import { acquireCodexExecutableCustody } from "./codex-executable-custody.mjs";
 import {
   CODEX_CANDIDATE_MISSING,
   codexExecutableRejectionMessage,
+  compareCodexVersions,
   discoverOfficialCodexExecutables,
   isCodexExecutableSignatureRejectionMessage,
   summarizeCodexExecutableRejections,
@@ -94,6 +95,7 @@ export class CodexExecutableUpdateService {
   #backgroundTimer = null;
   #backgroundCheckRunning = false;
   #backgroundGeneration = 0;
+  #backgroundAbort = null;
   #selectionCustody = null;
   #recoverUnavailable = false;
   #rediscoverOnStart = false;
@@ -105,6 +107,7 @@ export class CodexExecutableUpdateService {
     autoUpdateEnabled = true,
     versionPin = "",
     discover = discoverOfficialCodexExecutables,
+    checkDirectPackage = null,
     verifyRecorded = verifyRecordedCodexExecutable,
     runCanary,
     activeRuns = () => [],
@@ -129,6 +132,7 @@ export class CodexExecutableUpdateService {
       autoUpdateEnabled: autoUpdateEnabled !== false,
       versionPin: String(versionPin ?? "").trim(),
       discover,
+      checkDirectPackage,
       verifyRecorded,
       runCanary,
       activeRuns,
@@ -211,7 +215,10 @@ export class CodexExecutableUpdateService {
     const allowed = candidates.filter(candidate => this.#matchesPin(candidate));
     const verifiedLkg = allowed.find(candidate => sameIdentity(candidate, state.lastKnownGood)) ?? null;
     const legacy = allowed.find(candidate => candidate.source.startsWith("vscode")) ?? null;
-    return { candidate: allowed[0] ?? null, verifiedLkg, legacy };
+    const active = state.lastKnownGood;
+    const direct = allowed.find(entry => entry.source === "standalone"
+      && (!active || compareCodexVersions(entry.version, active.version) >= 0));
+    return { candidate: direct ?? allowed[0] ?? null, verifiedLkg, legacy };
   }
 
   #usablePrepared(state) {
@@ -587,11 +594,17 @@ export class CodexExecutableUpdateService {
     clearInterval(this.#backgroundTimer);
     this.#backgroundTimer = null;
     this.#backgroundGeneration += 1;
+    this.#backgroundAbort?.abort();
   }
 
   refreshInBackground() {
     if (this.#refreshPromise) return this.#refreshPromise;
-    this.#refreshPromise = this.#refresh(this.#backgroundGeneration).finally(() => { this.#refreshPromise = null; });
+    const controller = new AbortController();
+    this.#backgroundAbort = controller;
+    this.#refreshPromise = this.#refresh(this.#backgroundGeneration, controller.signal).finally(() => {
+      this.#backgroundAbort = null;
+      this.#refreshPromise = null;
+    });
     return this.#refreshPromise;
   }
 
@@ -600,18 +613,26 @@ export class CodexExecutableUpdateService {
       ...(this.executableArgs.length ? { executableArgs: this.executableArgs } : {}) };
   }
 
-  async #refresh(generation) {
+  async #refresh(generation, signal) {
     if (this.requestedExecutable || this.platform !== "win32") return;
     await this.#load();
     this.#state.background = { status: "checking", startedAt: this.now().toISOString(), error: null };
     try {
+      if (this.autoUpdateEnabled && !this.versionPin && this.checkDirectPackage) {
+        try {
+          await this.checkDirectPackage({ minimumVersion: this.#state.lastKnownGood?.version, signal });
+        } catch {
+          if (!signal.aborted) this.logger.warn?.("Cannot stage Codex from the OpenAI release channel");
+        }
+      }
+      if (generation !== this.#backgroundGeneration) return;
       const discovery = await this.discover(this.#discoveryOptions());
       if (generation !== this.#backgroundGeneration) return;
       this.#state.trustedCandidates = (discovery.candidates ?? []).map(identity);
       this.#state.rejected = (discovery.rejected ?? []).map((entry) => ({
         path: entry.path, source: entry.source, error: codexExecutableRejectionMessage(entry.error),
       }));
-      const candidate = this.#state.trustedCandidates.find((entry) => !this.versionPin || entry.version === this.versionPin);
+      const { candidate } = this.#discoverySelection(this.#state.trustedCandidates);
       this.#state.candidate = candidate ?? null;
       if (!candidate) throw new Error("No trusted installed official Codex executable was found");
       if (!this.autoUpdateEnabled || sameIdentity(candidate, this.#state.lastKnownGood)

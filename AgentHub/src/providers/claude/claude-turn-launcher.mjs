@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
+import { claudeInvocationEnvironment } from "./claude-executable-updates.mjs";
 import { githubAgentEnvironment } from "../../infrastructure/filesystem/github-git-profile.mjs";
 
 import {
@@ -69,7 +70,7 @@ export class ClaudeTurnLauncher {
       command: invocation.command,
       args: [...invocation.prefixArgs, ...args],
       cwd: sessionCwd,
-      env: githubAgentEnvironment(process.env),
+      env: claudeInvocationEnvironment(invocation, githubAgentEnvironment(process.env)),
       input: prompt,
     });
   }

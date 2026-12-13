@@ -58,6 +58,7 @@ function runtimeSignature(invocation = {}) {
   return Buffer.from(JSON.stringify({
     command,
     prefixArgs,
+    alternatives: invocation.alternatives ?? [],
     authoritative: path.isAbsolute(command)
       || prefixArgs.length > 0
       || path.basename(command).toLowerCase() === "claude.exe",
@@ -202,13 +203,14 @@ export class ClaudeRuntimeOwner {
   constructor({
     agentHubPid = process.pid,
     invocation = { command: "claude", prefixArgs: [] },
+    resolveInvocation = () => invocation,
     platform = process.platform,
     now = Date.now,
     cacheMs = OWNER_PROBE_CACHE_MS,
     probe = readWindowsClaudeProcessSnapshot,
   } = {}) {
     this.agentHubPid = agentHubPid;
-    this.invocation = invocation;
+    this.resolveInvocation = resolveInvocation;
     this.platform = platform;
     this.now = now;
     this.cacheMs = cacheMs;
@@ -221,19 +223,23 @@ export class ClaudeRuntimeOwner {
   async snapshot({ forceFresh = false, notBeforeMs = 0 } = {}) {
     if (this.platform !== "win32") return null;
     const requestedAfterMs = Math.max(0, Number(notBeforeMs) || 0);
-    if (!forceFresh && this.cached && this.now() - this.cached.completedAtMs < this.cacheMs) {
+    let invocation = this.resolveInvocation();
+    let signature = runtimeSignature(invocation);
+    if (!forceFresh && this.cached?.signature === signature && this.now() - this.cached.completedAtMs < this.cacheMs) {
       return this.cached.value;
     }
     while (this.inFlight) {
-      if (!forceFresh) return this.inFlight.promise;
+      if (!forceFresh && this.inFlight.signature === signature) return this.inFlight.promise;
       await this.inFlight.promise.catch(() => null);
+      invocation = this.resolveInvocation();
+      signature = runtimeSignature(invocation);
     }
 
     const startedAtMs = this.now();
     const generation = ++this.generation;
     const pending = Promise.resolve(this.probe({
       agentHubPid: this.agentHubPid,
-      invocation: this.invocation,
+      invocation,
       generation,
     })).catch((error) => Object.freeze({
       complete: false,
@@ -244,10 +250,10 @@ export class ClaudeRuntimeOwner {
       errorCode: PROBE_ERROR_MESSAGES[error?.code] ? error.code : "CLAUDE_OWNER_PROBE_UNAVAILABLE",
     })).then((value) => {
       const boundValue = Object.freeze({ ...value, requestedAfterMs });
-      this.cached = { value: boundValue, startedAtMs, requestedAfterMs, completedAtMs: this.now() };
+      this.cached = { value: boundValue, signature, startedAtMs, requestedAfterMs, completedAtMs: this.now() };
       return boundValue;
     });
-    this.inFlight = { promise: pending, startedAtMs, generation };
+    this.inFlight = { promise: pending, signature, startedAtMs, generation };
     try {
       return await pending;
     } finally {

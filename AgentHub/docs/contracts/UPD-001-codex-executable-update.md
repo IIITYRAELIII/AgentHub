@@ -19,9 +19,14 @@ availability. See ADR-0138.
 
 ## Trust boundary
 
-- Automatic discovery is Windows-only and enumerates only the installed binary
-  layouts of the official OpenAI Codex desktop application and official OpenAI
-  VS Code extensions for the current user.
+- Automatic discovery is Windows-only. It enumerates the Hub-managed OpenAI
+  standalone package and the installed OpenAI Desktop and VS Code layouts for
+  the current user. For automated Windows x64 staging, Hub reads the stable
+  channel and exact release checksum from `releases.openai.com`. It validates
+  the official archive and main publisher before publishing the versioned
+  package. A direct installation with an equal or newer version supersedes the
+  previous source through the ordinary candidate proof. Existing usable
+  installations remain available for startup and rollback.
 - The main `codex.exe` of every automatic candidate must have a valid
   Authenticode signature whose signer subject is OpenAI, must remain inside its canonical allowed install
   root, must report a parseable Codex version through a bounded `--version`
@@ -126,12 +131,14 @@ availability. See ADR-0138.
   stdin so canonical paths and file names are independent of the console code page.
   Custody lasts until that exact owned App
   Server's process `close`, including initialize-to-first-tool. Release frees the
-  old bundle for the external updater. No files are copied into another bundle,
-  patched, mixed or registered separately. A pre-spawn disappearance uses the
+  old bundle for the relevant installer. The standalone layout holds
+  the entire vendor package, including files outside `bin`. Hub never mixes
+  files across packages or rewrites an active package. A pre-spawn disappearance uses the
   same single retry decision; no tool/turn/command effect is replayed.
 - A single-flight background check runs on a one-minute cadence after initial
   startup settles, even if provider startup failed. It discovers installed
-  versions, reuses trust for unchanged bytes and canaries a new identity only
+  versions, stages direct releases on a separate download cadence, reuses
+  trust for unchanged bytes and canaries a new identity only
   while no Codex run is active. A passed identity is persisted as `prepared`,
   distinct from the actually initialized active identity. The existing lifecycle
   can activate it automatically at an idle provider boundary: no live Codex run,
@@ -213,7 +220,7 @@ directory is still always removed.
 
 ## Readiness evidence
 
-Executable tests must cover official Desktop and VS Code discovery, semantic
+Executable tests must cover official standalone, Desktop and VS Code discovery, semantic
 version ordering, invalid signatures and spoofed versions, pin/disable policy,
 idempotent restart, active-run deferral, canary timeout/failure, successful
 activation, startup rollback, diagnostics, and secret-free state.

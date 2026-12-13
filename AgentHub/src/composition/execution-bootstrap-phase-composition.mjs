@@ -78,6 +78,7 @@ export function createExecutionBootstrapPhase({
       providerLogin: clients.providerLogin,
       usageSyncAuto: provider.usageSyncAuto,
       storageRetention: provider.storageRetention,
+      providerExecutableUpdates: provider.providerExecutableUpdates,
       taskSyncStore: provider.taskSyncStore,
       taskDiffs: provider.taskDiffs,
       messagePins: provider.messagePins,

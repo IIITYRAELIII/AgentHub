@@ -1123,6 +1123,9 @@ export function createOpenCodeProvider({ server, creationTarget, saveState, rein
     ...(compactions && { contextMaintenance: { compactions, measuresContextItself: true, startManual: startManualCompaction } }),
     discoverTasks: async () => [], projectTasks: () => [],
     createTask, launchTurn, cancelRun, currentOpenCodeLimit, supportsActiveClaim,
+    checkExecutableUpdate: ({ isIdle, signal }) => server.checkForUpdate({
+      canSwitch: () => canConfigureServer() && !hasAdmissionReservations() && isIdle(), signal,
+    }),
     async warmCatalog(commandId) {
       if (!server.cachedProviders()) await readCatalog(commandId, "startup-catalog");
     },

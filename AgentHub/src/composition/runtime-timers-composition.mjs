@@ -22,6 +22,7 @@ export function createRuntimeTimersComposition({
   rateLimitTelemetry,
   usageSyncAuto = null,
   storageRetention = null,
+  providerExecutableUpdates = null,
   providerLogin = null,
   githubAccount = null,
 }) {
@@ -32,6 +33,7 @@ export function createRuntimeTimersComposition({
     githubAccount?.pause?.();
     usageSyncAuto?.stop?.();
     storageRetention?.stop?.();
+    providerExecutableUpdates?.pause();
     turnEndDelivery?.stopProjectionRecovery?.();
     runtimeTimers.clearAll();
     deferredInputController.stop();
@@ -57,6 +59,7 @@ export function createRuntimeTimersComposition({
     rateLimitTelemetry.schedule(1_000);
     usageSyncAuto?.scheduleInitial?.();
     storageRetention?.scheduleInitial?.();
+    providerExecutableUpdates?.resume();
   }
 
   return {
