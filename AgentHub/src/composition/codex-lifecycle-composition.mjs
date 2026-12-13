@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   CodexExecutableUpdateService, sameCodexExecutableIdentity,
 } from "../infrastructure/process/codex-executable-update-service.mjs";
+import { createDirectCodexPackageCheck } from "../infrastructure/process/codex-executable-download.mjs";
 import { unavailableLocalMcpOverrides } from "../infrastructure/process/local-mcp-preflight.mjs";
 import { CodexAppServerLifecycle } from "../providers/codex/codex-app-server-lifecycle.mjs";
 import { CodexLifecycleController } from "../providers/codex/codex-lifecycle-controller.mjs";
@@ -30,6 +31,7 @@ export function createCodexLifecycleComposition({
     autoUpdateEnabled: config.codexExecutableAutoUpdate,
     versionPin: config.codexExecutableVersionPin,
     activeRuns: runtimeDependencies.activeRuns,
+    checkDirectPackage: createDirectCodexPackageCheck(),
     executableArgs: config.codexExecutableArgs,
     rpcTimeoutMs,
     canRecoverUnavailableSelection: () => !runtime.running,

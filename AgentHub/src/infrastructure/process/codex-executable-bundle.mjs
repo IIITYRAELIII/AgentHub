@@ -51,8 +51,11 @@ export async function inspectCodexExecutableBundle(candidate, {
   measure = (_phase, work) => work(),
   verifiedMainSha256,
 } = {}) {
-  const root = path.dirname(candidate.path), members = [], files = [];
-  const mainName = path.basename(candidate.path);
+  const executableDirectory = path.dirname(candidate.path);
+  const root = candidate.source === "standalone" ? path.dirname(executableDirectory) : executableDirectory;
+  const members = [], files = [];
+  const mainName = path.relative(root, candidate.path).split(path.sep).join("/");
+  const helperName = path.posix.join(path.posix.dirname(mainName), "codex-code-mode-host.exe");
   if (expectedBundle && !validCodexBundle(expectedBundle)) throw new Error("Recorded Codex bundle identity is invalid");
   const recordedFiles = expectedBundle && verifiedMainSha256 === undefined
     ? new Map(expectedBundle.files.map(file => [file.name, file.sha256])) : null;
@@ -108,7 +111,7 @@ export async function inspectCodexExecutableBundle(candidate, {
     const features = await measure("featureProbeMs", () => readFeatures(candidate.path, { executableArgs }));
     custody.assertAlive();
     const codeModeHost = features.codeModeHost === true;
-    if (codeModeHost && !files.some(file => file.name.toLowerCase() === "codex-code-mode-host.exe")) {
+    if (codeModeHost && !files.some(file => file.name.toLowerCase() === helperName)) {
       throw Object.assign(new Error("Required Codex code-mode host is missing from the selected bundle"), {
         code: "CODEX_BUNDLE_UNAVAILABLE", reason: CODEX_REQUIRED_HELPER_MISSING,
       });

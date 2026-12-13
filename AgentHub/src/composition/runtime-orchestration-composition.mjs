@@ -61,6 +61,7 @@ export function createRuntimeOrchestrationComposition({
     providerLogin,
     usageSyncAuto,
     storageRetention,
+    providerExecutableUpdates,
     taskSyncStore,
     taskDiffs,
     messagePins,
@@ -258,6 +259,7 @@ export function createRuntimeOrchestrationComposition({
     rateLimitTelemetry,
     usageSyncAuto,
     storageRetention,
+    providerExecutableUpdates,
     providerLogin,
     githubAccount,
   });

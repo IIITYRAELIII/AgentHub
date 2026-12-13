@@ -72,18 +72,18 @@ function Get-ClaudeOwnerSnapshot {
     )
     $owners = [Collections.Generic.List[object]]::new()
     $unreadable = 0
-    $runtimeCommand = [string]$Signature.command
-    $prefixArguments = @($Signature.prefixArgs | ForEach-Object { [string]$_ })
-    $runtimeName = [IO.Path]::GetFileNameWithoutExtension($runtimeCommand)
+    $runtimes = @($Signature) + @($Signature.alternatives | Where-Object { $_ -and $_.command })
     foreach ($process in $Processes) {
         $pidValue = [int]$process.ProcessId
         if ($pidValue -eq $ExcludedPid) { continue }
         $processName = [IO.Path]::GetFileNameWithoutExtension([string]$process.Name)
-        $runtimeHasPath = $runtimeCommand.Contains('\') -or $runtimeCommand.Contains('/')
-        $runtimePathMatches = -not $runtimeHasPath -or [string]::IsNullOrWhiteSpace([string]$process.ExecutablePath) -or
-            (Test-ExecutableIdentity ([string]$process.ExecutablePath) $runtimeCommand)
-        $potential = $processName -ieq $runtimeName -and $runtimePathMatches
-        if (-not $potential) { continue }
+        $potential = @($runtimes | Where-Object {
+            $runtimeCommand = [string]$_.command
+            $processName -ieq [IO.Path]::GetFileNameWithoutExtension($runtimeCommand) -and (
+                [string]::IsNullOrWhiteSpace([string]$process.ExecutablePath) -or
+                (Test-ExecutableIdentity ([string]$process.ExecutablePath) $runtimeCommand))
+        })
+        if ($potential.Count -eq 0) { continue }
         if ([string]::IsNullOrWhiteSpace([string]$process.CommandLine)) {
             $unreadable += 1
             continue
@@ -92,17 +92,20 @@ function Get-ClaudeOwnerSnapshot {
             $unreadable += 1
             continue
         }
-        $configuredRuntime = Test-ExecutableIdentity $arguments[0] $runtimeCommand
-        if (-not $configuredRuntime) { continue }
-        $prefixStart = 1
-        if ($configuredRuntime) {
+        $prefixStart = $null
+        foreach ($runtime in $potential) {
+            if (-not (Test-ExecutableIdentity $arguments[0] ([string]$runtime.command))) { continue }
+            $prefixArguments = @($runtime.prefixArgs | ForEach-Object { [string]$_ })
             $matchesPrefix = $arguments.Count -ge 1 + $prefixArguments.Count
             for ($prefixIndex = 0; $matchesPrefix -and $prefixIndex -lt $prefixArguments.Count; $prefixIndex += 1) {
                 $matchesPrefix = [string]$arguments[$prefixIndex + 1] -ieq $prefixArguments[$prefixIndex]
             }
-            if (-not $matchesPrefix) { continue }
-            $prefixStart = 1 + $prefixArguments.Count
+            if ($matchesPrefix) {
+                $prefixStart = 1 + $prefixArguments.Count
+                break
+            }
         }
+        if ($null -eq $prefixStart) { continue }
         foreach ($session in @(Get-ClaudeSessionArguments -Arguments $arguments -StartIndex $prefixStart)) {
             $startTime = $null
             if ($null -ne $process.CreationDate) {

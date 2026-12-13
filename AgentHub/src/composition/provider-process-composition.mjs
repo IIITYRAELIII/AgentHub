@@ -5,12 +5,23 @@ export function createProviderProcessComposition({
   config,
   getProjectRoot,
   stopProcessTree,
+  claudeUpdates,
 }) {
-  function resolveClaudeInvocation() {
+  function resolveInstalledClaude() {
     return resolveInstalledClaudeInvocation({
       requested: config.claudeExecutable || "claude",
       prefixArgs: config.claudeExecutableArgs,
     });
+  }
+
+  function resolveClaudeInvocation() {
+    return claudeUpdates?.invocation() ?? resolveInstalledClaude();
+  }
+
+  function resolveClaudeOwnerInvocation() {
+    const installed = resolveInstalledClaude();
+    const managed = claudeUpdates?.invocation();
+    return managed ? { ...managed, alternatives: [installed] } : installed;
   }
 
   function spawnCapture(command, args, options = {}) {
@@ -23,6 +34,7 @@ export function createProviderProcessComposition({
 
   return {
     resolveClaudeInvocation,
+    resolveClaudeOwnerInvocation,
     spawnCapture,
   };
 }

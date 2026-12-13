@@ -1055,6 +1055,7 @@
       "document": "UPD-001-codex-executable-update.md",
       "paths": [
         "src/infrastructure/process/codex-executable*",
+        "src/infrastructure/process/verified-cli-download.mjs",
         "src/composition/codex-app-server-canary.mjs",
         "src/providers/codex/codex-app-server-lifecycle.mjs",
         "src/composition/codex-lifecycle-composition.mjs",

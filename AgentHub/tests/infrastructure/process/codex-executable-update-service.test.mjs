@@ -29,6 +29,7 @@ async function fixture(context) {
 
 function service(stateFile, {
   candidates,
+  checkDirectPackage,
   discover = async () => ({ candidates, rejected: [] }),
   verifyRecorded = async (recorded) => ({ ...recorded }),
   runCanary = async () => ({ ok: true, evidence: { scenario: "passed" } }),
@@ -46,6 +47,7 @@ function service(stateFile, {
     activeRuns,
     platform: "win32",
     discover,
+    checkDirectPackage,
     verifyRecorded,
     runCanary,
     readFileImpl,
@@ -53,6 +55,62 @@ function service(stateFile, {
     mkdirImpl,
   });
 }
+
+test("equal signed standalone Codex replaces VS Code only at idle and remains the selected source", async context => {
+  const stateFile = await fixture(context);
+  const legacy = candidate("0.177.3", "vscode");
+  const direct = candidate("0.177.3", "standalone");
+  const newExtension = candidate("0.177.4", "vscode");
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: legacy, lastKnownGood: legacy }));
+  let busy = true;
+  let staged = 0;
+  let canary = 0;
+  const updater = service(stateFile, { candidates: [newExtension, legacy, direct],
+    checkDirectPackage: async options => {
+      assert.equal(options.minimumVersion, "0.177.3");
+      staged++;
+    },
+    activeRuns: () => busy ? [{ provider: "codex", status: "running" }] : [],
+    runCanary: async entry => {
+      assert.equal(entry.source, "standalone");
+      canary++;
+      return { ok: true };
+    },
+  });
+  await updater.refreshInBackground();
+  assert.equal(updater.diagnostics().active.source, "vscode");
+  assert.equal(canary, 0);
+  busy = false;
+  await updater.refreshInBackground();
+  assert.equal(await updater.selectForStart(), direct.path);
+  await updater.markStartupSuccess();
+  await updater.refreshInBackground();
+  assert.equal(updater.diagnostics().active.source, "standalone");
+  assert.equal(updater.diagnostics().candidate.source, "standalone");
+  assert.equal(canary, 1);
+  assert.equal(staged, 3);
+});
+
+test("a failed standalone candidate leaves the previous Codex update channel eligible", async context => {
+  const stateFile = await fixture(context);
+  const current = candidate("0.177.1", "vscode");
+  const direct = candidate("0.177.3", "standalone");
+  const alternative = candidate("0.177.4", "vscode");
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: current, lastKnownGood: current }));
+  const checked = [];
+  const ports = { candidates: [alternative, direct, current],
+    runCanary: async entry => {
+      checked.push(entry.path);
+      return { ok: false };
+    },
+  };
+  await service(stateFile, ports).refreshInBackground();
+  await service(stateFile, ports).refreshInBackground();
+  const afterRestart = service(stateFile, ports);
+  await afterRestart.refreshInBackground();
+  assert.deepEqual(checked, [direct.path, alternative.path]);
+  assert.equal(afterRestart.diagnostics().active.path, current.path);
+});
 
 test("background ticks share one activation while discovery and activation are pending", async context => {
   const stateFile = await fixture(context);

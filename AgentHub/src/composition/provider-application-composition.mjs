@@ -34,6 +34,8 @@ import { createProviderCatalogComposition } from "./provider-catalog-composition
 import { unlink } from "node:fs/promises";
 import { createProviderOperationComposition } from "./provider-operation-composition.mjs";
 import { createHubThreadNamingService } from "../application/hub-thread-naming-service.mjs";
+import { createClaudeExecutableUpdates } from "../providers/claude/claude-executable-updates.mjs";
+import { createProviderExecutableUpdateComposition } from "./provider-executable-update-composition.mjs";
 import { createProviderProcessComposition } from "./provider-process-composition.mjs";
 import { createProviderSnapshotComposition } from "./provider-snapshot-composition.mjs";
 import { createProviderStartupComposition } from "./provider-startup-composition.mjs";
@@ -68,7 +70,7 @@ export function createClaudeRunAdmissionBoundary({
   }
   const claudeRuntimeOwner = runtimeOwner ?? new ClaudeRuntimeOwner({
     agentHubPid,
-    invocation: resolveClaudeInvocation(),
+    resolveInvocation: resolveClaudeInvocation,
   });
   return {
     claudeRuntimeOwner,
@@ -166,13 +168,17 @@ export async function createProviderApplicationComposition({
     return config.telegramEnabled ? late.resolveNotificationChatId(config, null) : null;
   }
 
+  const claudeUpdates = createClaudeExecutableUpdates({ config });
+  await claudeUpdates?.restore();
+  if (claudeUpdates) agentHubRuntimeHealth.setDiagnosticSource("claudeExecutableUpdate", claudeUpdates.diagnostics);
   const providerProcess = createProviderProcessComposition({
     config,
+    claudeUpdates,
     getProjectRoot: selectedProjectRoot,
     stopProcessTree: late.stopProcessTree,
   });
   const { claudeRuntimeOwner, claudeRunAdmission } = createClaudeRunAdmissionBoundary({
-    resolveClaudeInvocation: providerProcess.resolveClaudeInvocation,
+    resolveClaudeInvocation: providerProcess.resolveClaudeOwnerInvocation ?? providerProcess.resolveClaudeInvocation,
   });
   const accounting = createRunAccountingComposition({
     runJournal,
@@ -752,8 +758,19 @@ export async function createProviderApplicationComposition({
   }));
 
   if (openCodeProvider) hubMcpService.setOpenCodeSupportsActiveClaim(openCodeProvider.supportsActiveClaim);
+  if (openCodeServer) agentHubRuntimeHealth.setDiagnosticSource("openCodeExecutableUpdate", () => openCodeServer.updateDiagnostics);
+  const providerExecutableUpdates = createProviderExecutableUpdateComposition({
+    timers: runtimeTimers,
+    isReady: () => agentHubRuntimeHealth.snapshot().ready,
+    isStopping: () => hostState.stopping,
+    activeRuns: () => runtimeData.taskRuns.values().filter(taskRunIsActive),
+    claudeUpdates,
+    installedClaudeVersion: () => providerProcess.resolveClaudeInvocation().version,
+    openCodeProvider,
+  });
 
   return {
+    providerExecutableUpdates,
     openCodeServer,
     warmOpenCodeCatalog: openCodeProvider?.warmCatalog,
     openCodeWorktreeRecovery,

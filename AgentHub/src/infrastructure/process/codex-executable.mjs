@@ -6,12 +6,16 @@ import process from "node:process";
 import { CODEX_REQUIRED_HELPER_MISSING, inspectCodexExecutableBundle,
   isCodexBundleSignatureRejectionMessage, sameCodexBundleIdentity, validCodexBundle } from "./codex-executable-bundle.mjs";
 
+import { trustedWindowsPowerShellPath } from "./system-boot-identity.mjs";
+
 const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const CODEX_VERSION_OUTPUT = /\bcodex-cli\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/i;
 const MAX_PROCESS_OUTPUT_BYTES = 64 * 1024;
 const CODEX_HASH_CHUNK_BYTES = 1024 * 1024;
 const CODEX_EXECUTABLE_SIGNATURE_REJECTED = "CODEX_EXECUTABLE_SIGNATURE_REJECTED";
 export const CODEX_CANDIDATE_MISSING = "CODEX_CANDIDATE_MISSING";
+const OFFICIAL_SOURCES = ["desktop", "vscode", "vscode-insiders", "standalone"];
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/u;
 const installPathMissing = error => ["ENOENT", "ENOTDIR"].includes(error?.code);
 
 function definitiveDiscoveryRejection(error) {
@@ -64,17 +68,21 @@ export function codexExecutableRejectionMessage(error) {
 
 export function summarizeCodexExecutableRejections(rejected = []) {
   const entries = rejected.slice(0, 4).map((entry) => {
-    const source = ["desktop", "vscode", "vscode-insiders"].includes(entry.source) ? entry.source : "candidate";
+    const source = OFFICIAL_SOURCES.includes(entry.source) ? entry.source : "candidate";
     return `${source}: ${codexExecutableRejectionMessage(entry.error)}`;
   });
   if (rejected.length > entries.length) entries.push(`${rejected.length - entries.length} more rejected`);
   return entries.length ? `; rejected: ${entries.join("; ")}` : "";
 }
 
-export function isOpenAiSignerSubject(subject) {
+export function authenticodeCommonName(subject) {
   const match = String(subject ?? "").match(/(?:^|,\s*)CN=(?:"([^"]+)"|((?:\\.|[^,])+))/i);
   const commonName = String(match?.[1] ?? match?.[2] ?? "").replaceAll("\\,", ",").trim();
-  return commonName.toLowerCase() === "openai opco, llc";
+  return commonName.toLowerCase();
+}
+
+export function isOpenAiSignerSubject(subject) {
+  return authenticodeCommonName(subject) === "openai opco, llc";
 }
 
 function pathInsideOrSame(candidate, root) {
@@ -177,7 +185,7 @@ async function sha256File(file, { measure = (_phase, work) => work() } = {}) {
   }
 }
 
-export async function verifyOpenAiAuthenticode(executable, options = {}) {
+export async function verifyWindowsAuthenticode(executable, isTrustedPublisher, options = {}) {
   const literalPath = String(executable).replaceAll("'", "''");
   const script = [
     "Import-Module (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop",
@@ -185,7 +193,7 @@ export async function verifyOpenAiAuthenticode(executable, options = {}) {
     "[pscustomobject]@{Status=$signature.Status.ToString();Subject=$signature.SignerCertificate.Subject}|ConvertTo-Json -Compress",
   ].join(";");
   const { stdout } = await runBounded(
-    options.powershellExecutable ?? "powershell.exe",
+    options.powershellExecutable ?? (process.platform === "win32" ? trustedWindowsPowerShellPath() : "powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
     options,
   );
@@ -197,10 +205,14 @@ export async function verifyOpenAiAuthenticode(executable, options = {}) {
   }
   const publisher = String(signature?.Subject ?? "").trim();
   return {
-    valid: signature?.Status === "Valid" && isOpenAiSignerSubject(publisher),
+    valid: signature?.Status === "Valid" && isTrustedPublisher(publisher),
     status: String(signature?.Status ?? "Unknown"),
     publisher,
   };
+}
+
+export function verifyOpenAiAuthenticode(executable, options = {}) {
+  return verifyWindowsAuthenticode(executable, isOpenAiSignerSubject, options);
 }
 
 export async function readCodexExecutableVersion(executable, options = {}) {
@@ -215,10 +227,17 @@ export async function readCodexExecutableFeatures(executable, { executableArgs =
   return { codeModeHost: /^code_mode_host\s+\S[^\r\n]*\s+true\s*$/mu.test(stdout) };
 }
 
+export function codexStandaloneRoot(environment) {
+  const localAppData = String(environment.LOCALAPPDATA ?? "").trim();
+  return path.isAbsolute(localAppData) ? path.join(localAppData, "AgentHub", "toolchains", "codex") : null;
+}
+
 export function officialCodexInstallRoots({ environment = process.env } = {}) {
   const profile = String(environment.USERPROFILE ?? "").trim();
   const localAppData = String(environment.LOCALAPPDATA ?? "").trim();
+  const standalone = codexStandaloneRoot(environment);
   return [
+    standalone && { source: "standalone", root: standalone },
     profile && { source: "vscode", root: path.join(profile, ".vscode", "extensions") },
     profile && { source: "vscode-insiders", root: path.join(profile, ".vscode-insiders", "extensions") },
     localAppData && { source: "desktop", root: path.join(localAppData, "OpenAI", "Codex", "bin") },
@@ -239,13 +258,15 @@ function validRecordedCodexIdentity(candidate) {
     && typeof candidate.version === "string" && parseCodexVersion(candidate.version)
     && typeof candidate.sha256 === "string" && /^[A-F0-9]{64}$/.test(candidate.sha256)
     && typeof candidate.publisher === "string" && isOpenAiSignerSubject(candidate.publisher)
-    && ["desktop", "vscode", "vscode-insiders"].includes(candidate.source)
+    && OFFICIAL_SOURCES.includes(candidate.source)
     && (candidate.signatureStatus === undefined || candidate.signatureStatus === "Valid"));
 }
 
 function matchesOfficialCodexLayout(canonicalPath, canonicalRoot, source) {
   if (!pathInsideOrSame(canonicalPath, canonicalRoot)) return false;
   const parts = path.relative(canonicalRoot, canonicalPath).toLowerCase().split(path.sep);
+  if (source === "standalone") return parts.length === 3 && STABLE_VERSION.test(parts[0])
+    && parts[1] === "bin" && parts[2] === "codex.exe";
   if (source === "desktop") return parts.length === 2 && parts[0] !== "" && parts[1] === "codex.exe";
   return parts.length === 4 && parts[0].startsWith("openai.chatgpt-")
     && parts[1] === "bin" && parts[2] === "windows-x86_64" && parts[3] === "codex.exe";
@@ -289,7 +310,8 @@ export async function verifyRecordedCodexExecutable(candidate, {
     throw new Error("Recorded Codex executable canonical path changed");
   }
   if (!pathInsideOrSame(canonicalPath, canonicalRoot)) throw new Error("Codex executable escapes its official install root");
-  if (!matchesOfficialCodexLayout(canonicalPath, canonicalRoot, candidate.source)) {
+  if (!matchesOfficialCodexLayout(canonicalPath, canonicalRoot, candidate.source)
+    || (candidate.source === "standalone" && path.basename(path.dirname(path.dirname(canonicalPath))) !== candidate.version)) {
     throw new Error("Recorded Codex executable does not match its official install layout");
   }
   const info = await statImpl(canonicalPath);
@@ -346,9 +368,12 @@ export async function enumerateOfficialCodexPaths({
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (layout.source.startsWith("vscode") && !entry.name.startsWith("openai.chatgpt-")) continue;
-      const executable = layout.source === "desktop"
-        ? path.join(layout.root, entry.name, "codex.exe")
-        : path.join(layout.root, entry.name, "bin", "windows-x86_64", "codex.exe");
+      const segments = {
+        desktop: ["codex.exe"],
+        standalone: ["bin", "codex.exe"],
+      }[layout.source] ?? ["bin", "windows-x86_64", "codex.exe"];
+      if (layout.source === "standalone" && !STABLE_VERSION.test(entry.name)) continue;
+      const executable = path.join(layout.root, entry.name, ...segments);
       candidates.push({ executable, source: layout.source, installRoot: layout.root });
     }
   }
@@ -379,6 +404,10 @@ export async function inspectOfficialCodexCandidate(candidate, {
   if (!pathInsideOrSame(canonicalPath, canonicalRoot)) throw new Error("Codex executable escapes its official install root");
   const info = await statImpl(canonicalPath);
   if (!info.isFile()) throw new Error("Codex executable candidate is not a file");
+  if (candidate.source === "standalone" && (!matchesOfficialCodexLayout(canonicalPath, canonicalRoot, candidate.source)
+    || !sameRelativePath(candidate.installRoot, candidate.executable, canonicalRoot, canonicalPath))) {
+    throw new Error("Recorded Codex executable does not match its official install layout");
+  }
   const hashBeforeSignature = await hashFile(canonicalPath);
   const trusted = trustedCandidates.find((entry) => validRecordedCodexIdentity(entry)
     && sameCanonicalPath(entry.path, canonicalPath)
@@ -399,7 +428,10 @@ export async function inspectOfficialCodexCandidate(candidate, {
   let version;
   const beforeFeatures = async () => {
     version = await measure("versionProbeMs", () => readVersion(canonicalPath));
-    if (!parseCodexVersion(version)) throw new Error("Codex executable returned an unsupported version");
+    if (!parseCodexVersion(version)
+      || (candidate.source === "standalone" && path.basename(path.dirname(path.dirname(canonicalPath))) !== version)) {
+      throw new Error("Codex executable returned an unsupported version");
+    }
     if (hashAfterSignature !== await hashFile(canonicalPath)) {
       throw new Error("Codex executable changed during version verification");
     }
@@ -465,7 +497,8 @@ export async function discoverOfficialCodexExecutables({
   }
   candidates.sort((left, right) => {
     const versionOrder = compareCodexVersions(right.version, left.version);
-    return versionOrder || left.path.localeCompare(right.path, "en", { sensitivity: "base" });
+    return versionOrder || Number(right.source === "standalone") - Number(left.source === "standalone")
+      || left.path.localeCompare(right.path, "en", { sensitivity: "base" });
   });
   return { candidates, rejected, inspectionComplete };
 }
