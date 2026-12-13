@@ -13,9 +13,11 @@ import {
 import { TASK_EXECUTION_OWNERS } from "../../src/domain/task-execution-owner.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
+import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
-import { mergeDurableTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
+import { createDesktopTaskHistoryFactory, mergeDurableTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { createCodexAssistantAttachmentImporter } from "../../src/providers/codex/codex-assistant-attachments.mjs";
 
 const task = {
   provider: "codex",
@@ -753,6 +755,88 @@ test("an explicit plain rollout final clears earlier citations through SQLite an
   } finally {
     store.close();
     await rm(path.dirname(filePath), { recursive: true, force: true });
+  }
+});
+
+test("cold Desktop history restores the exact terminal behind a retained rollout image row", async (t) => {
+  const filePath = await storeFile();
+  const dataDir = path.dirname(filePath);
+  let store = new LocalTaskSyncStore({ filePath });
+  t.after(async () => {
+    store.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const binding = { ...task, streamId: "stream-history-image" };
+  const turnId = "turn-history-image";
+  const otherTurnId = "turn-image-only";
+  const mismatchedTurnId = "turn-different-revision";
+  const finalAnswer = "Цитата 1\n\nFull final answer.";
+  const reference = { index: 1, position: { start: 0, end: 8 } };
+  const image = (id, ...attachments) => ({ role: "agent", itemId: `${id}:rollout-agent:image`,
+    text: "Изображение", attachments });
+  const inspection = { id: "codex-displayed-inspection.png", name: "Изображение", type: "image/png" };
+  const generated = { id: "codex-generated-final.png", name: "Изображение", type: "image/png" };
+  const generatedFile = path.join(dataDir, "retained.png");
+  const attachmentRoot = path.join(dataDir, "attachments");
+  await writeFile(generatedFile, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9o8CoAAAAASUVORK5CYII=", "base64"));
+  const importer = createCodexAssistantAttachmentImporter({ attachmentRoot, temporaryRoot: dataDir, generatedImageRoot: dataDir });
+  const [retainedImage] = await importer([{ type: "generated-path", value: generatedFile }]);
+  await access(path.join(attachmentRoot, retainedImage.id));
+  const completed = { completed: true, status: "completed", completedAtRevision: 1 };
+  await store.load();
+  await store.recordHistory(binding, [
+    { ...completed, id: turnId, prompt: "Check the result", answer: finalAnswer,
+      messages: [image(turnId, inspection, generated, retainedImage)] },
+    { ...completed, id: mismatchedTurnId, completedAtRevision: 2, prompt: "Different revision",
+      answer: "Retained answer", messages: [image(mismatchedTurnId, generated)] },
+    { ...completed, id: otherTurnId, prompt: "Draw an image", messages: [image(otherTurnId, generated)] },
+  ]);
+  store.close();
+
+  const terminal = new ProviderTurnTerminalStore({ dataDir });
+  await terminal.commit({ provider: task.provider, threadId: "wrong-thread", turnId, finalAnswer: "Foreign final" });
+  const identity = { provider: task.provider, threadId: task.threadId, turnId };
+  const responseItemId = "msg_native_history_final";
+  const completion = { ...identity, finalAnswer, status: "completed", completedAt: "2026-09-10T01:00:00Z" };
+  await terminal.commit({ ...completion, payload: { completion, history: { ...identity,
+    responseItemId, responseText: finalAnswer, responseAnnotationReferences: [reference], responseAttachments: [generated] } } });
+  await terminal.commit({ ...identity, turnId: otherTurnId, finalAnswer: "" });
+  await terminal.commit({ ...identity, turnId: mismatchedTurnId, finalAnswer: "Older revision" });
+
+  for (let read = 0; read < 2; read += 1) {
+    store = new LocalTaskSyncStore({ filePath });
+    await store.load();
+    const history = createDesktopTaskHistoryFactory({
+      selection: { activeProvider: () => task.provider, threadId: () => task.threadId, chatId: () => 42 },
+      catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+      runs: { forTask: () => null },
+      historyReader: {
+        readPage: (keys, options) => store.historyPage(keys, options),
+        readTurn: key => store.historyTurn(key),
+        read: () => assert.fail("this opens retained history"),
+        refresh: () => assert.fail("this opens without a provider refresh"),
+      },
+      responseBudget: { fit: payload => payload },
+    });
+    const page = await history({ ...binding, limit: 3, refreshSource: false });
+    const focused = await history({ ...binding, limit: 1, refreshSource: false, focusTurnId: turnId });
+    for (const turn of [page.items.find(item => item.id === turnId), focused.focusedItem]) {
+      const agents = turn.messages.filter(message => message.role === "agent");
+      assert.equal(agents.length, 1);
+      assert.equal(agents[0].itemId, responseItemId);
+      assert.equal(agents[0].text, finalAnswer);
+      assert.deepEqual(agents[0].responseAnnotationReferences, [reference]);
+      assert.deepEqual(agents[0].attachments, [generated, retainedImage]);
+      assert.equal(turn.terminalRevision, 1);
+    }
+    const [imageOnly] = focused.items;
+    assert.equal(imageOnly.id, otherTurnId);
+    assert.equal(imageOnly.messages.at(-1).itemId, `${otherTurnId}:rollout-agent:image`);
+    assert.deepEqual(imageOnly.messages.at(-1).attachments, [generated]);
+    const mismatched = page.items.find(item => item.id === mismatchedTurnId);
+    assert.equal(mismatched.terminalRevision, 2);
+    assert.equal(mismatched.messages.at(-1).itemId, `${mismatchedTurnId}:rollout-agent:image`);
+    store.close();
   }
 });
 

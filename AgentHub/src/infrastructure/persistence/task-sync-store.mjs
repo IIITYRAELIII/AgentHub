@@ -7,6 +7,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
+import { committedAnswerReferences } from "./ready-answer-index.mjs";
 import { TaskSyncHistoryWriter } from "./task-sync-history-writer.mjs";
 
 import { userTaskReferencePromptDetails } from "../../application/task-history.mjs";
@@ -18,6 +19,7 @@ import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mj
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
+import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import {
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
@@ -1755,14 +1757,16 @@ export class LocalTaskSyncStore {
       });
       messagesByTurn.set(key, turnMessages);
     }
+    const restoredFinals = this.#readRetainedImageFinals(turns, messagesByTurn);
     return turns.map((row) => {
       const promptOrigin = parseInterstreamOrigin(row.prompt_origin_json);
+      const key = `${row.provider}\0${row.thread_id}\0${Number(row.position)}`;
       return withDurableMessageMetadata({
         id: String(row.id ?? ""),
         prompt: String(row.prompt ?? ""),
         ...(row.prompt_author ? { promptAuthor: String(row.prompt_author) } : {}),
         ...(promptOrigin ? { promptOrigin } : {}),
-        answer: String(row.answer ?? ""),
+        answer: restoredFinals.get(key) ?? String(row.answer ?? ""),
         status: String(row.status ?? ""),
         active: Number(row.active) === 1,
         completed: Number(row.completed) === 1,
@@ -1786,9 +1790,63 @@ export class LocalTaskSyncStore {
         ...(parseJsonArray(row.activity_groups_json).length
           ? { activityGroups: parseJsonArray(row.activity_groups_json) }
           : {}),
-        messages: messagesByTurn.get(`${row.provider}\0${row.thread_id}\0${Number(row.position)}`) ?? [],
+        messages: messagesByTurn.get(key) ?? [],
       }, { provider: row.provider, threadId: row.thread_id });
     });
+  }
+
+  #readRetainedImageFinals(rows, messagesByTurn) {
+    const restored = new Map();
+    // Older refreshes could save a rollout image row over the committed final.
+    // Only that legacy shape needs a terminal read. Normal refresh replaces it.
+    const candidates = rows.flatMap(row => {
+      if (row.provider !== "codex" || !row.completed || row.active || !(row.completed_at_revision > 0)) return [];
+      const key = `${row.provider}\0${row.thread_id}\0${Number(row.position)}`;
+      const messages = messagesByTurn.get(key) ?? [];
+      const agents = messages.filter(message => message.role === "agent" && message.kind !== "subagent");
+      return agents.length === 1 && agents[0].itemId === `${row.id}:rollout-agent:image`
+        ? [{ row, key, messages, preview: agents[0] }] : [];
+    });
+    if (!candidates.length || !existsSync(this.#terminalDatabaseFile)) return restored;
+    let database;
+    try {
+      database = new DatabaseSync(this.#terminalDatabaseFile, { readOnly: true });
+      const columns = new Set(database.prepare("PRAGMA table_info(provider_turn_terminals)").all().map(row => row.name));
+      if (!["terminal_revision", "final_answer", "payload_json", "payload_bytes"].every(column => columns.has(column))) return restored;
+      const terminal = database.prepare(`SELECT final_answer, payload_json FROM provider_turn_terminals
+        WHERE provider = 'codex' AND thread_id = ? AND turn_id = ? AND terminal_revision = ?
+          AND final_answer <> '' AND payload_bytes BETWEEN 1 AND ?`);
+      for (const { row, key, messages, preview } of candidates) {
+        const record = terminal.get(row.thread_id, row.id, row.completed_at_revision, TERMINAL_IDENTITY_RECOVERY_PAYLOAD_MAX_BYTES);
+        if (!record) continue;
+        const { final_answer: text } = record;
+        let payload;
+        try { payload = JSON.parse(record.payload_json); } catch { continue; }
+        const history = payload?.history;
+        const responseItemId = typeof history?.responseText === "string" && history.responseText.trim() === text.trim()
+          ? history.responseItemId : null;
+        const responseAnnotationReferences = committedAnswerReferences({ text }, payload);
+        // History may already have imported generated images for this turn while
+        // the attachment recovery owner is still enriching the terminal.
+        const retainedImages = preview.attachments.filter(attachment => String(attachment?.id ?? "").startsWith("codex-generated-"));
+        const attachments = mergeTerminalResponseAttachments(
+          history?.responseAttachments ?? payload?.completion?.responseAttachments,
+          retainedImages,
+        );
+        messages[messages.indexOf(preview)] = {
+          ...preview,
+          itemId: responseItemId || `${row.id}:agent:final`,
+          phase: "final",
+          text,
+          attachments: cleanAttachments(attachments),
+          ...(responseAnnotationReferences ? { responseAnnotationReferences } : {}),
+        };
+        restored.set(key, text);
+      }
+    } catch (error) {
+      if (!sqliteContention(error)) throw error;
+    } finally { database?.close(); }
+    return restored;
   }
 
   #readTask(task, withHistory = false) {
