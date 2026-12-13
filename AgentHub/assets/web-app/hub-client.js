@@ -140,7 +140,6 @@ let selectedTaskId = readSelectedTaskId();
 let selectedFinalPaint = null;
 let refreshTimer = null;
 let rateLimitRefreshTimer = null;
-let rateLimitRefreshRange = window.AgentHubStatisticsControls.storedLimitsRange(window.localStorage);
 let rateLimitRefreshInFlight = false;
 let refreshFlight = null;
 let refreshRequested = false;
@@ -2730,6 +2729,8 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
     : ["save-provider-model-default", "provider-model-default-outcome"].includes(action) ? action
+    : action === "usage-history" && params.includeComparisonLimits === true ? "usage-comparison"
+    : ["usage-history", "rate-limit-history"].includes(action) ? action
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
@@ -6838,9 +6839,9 @@ function trimHistoryToFifteenDays(payload) {
   return result;
 }
 
-async function readHistoryWithRangeCompatibility(action, range, params = {}) {
+async function readHistoryWithRangeCompatibility(action, range, params = {}, firstPayload) {
   const requestedRange = String(range || "24h");
-  let payload = await control(action, { ...params, range: requestedRange });
+  let payload = firstPayload ?? await control(action, { ...params, range: requestedRange });
   if (requestedRange !== "15d" || payload?.range === "15d") return payload;
   // Runtime до поддержки 15d нормализует неизвестный диапазон в 24h.
   // Берём уже поддерживаемые 30d и оставляем 15 календарных дней включая сегодня.
@@ -6848,93 +6849,94 @@ async function readHistoryWithRangeCompatibility(action, range, params = {}) {
   return trimHistoryToFifteenDays(payload);
 }
 
-async function refreshRateLimitHistory(range = rateLimitRefreshRange, { reportError = false } = {}) {
-  const requestedRange = String(range || "24h");
-  rateLimitRefreshRange = requestedRange;
+async function refreshCurrentRateLimits() {
   if (rateLimitRefreshInFlight) return;
   rateLimitRefreshInFlight = true;
   try {
-    agentHub.setRateLimitHistory(await readHistoryWithRangeCompatibility(
-      "rate-limit-history",
-      requestedRange,
-      {
-      maxPointsPerSeries: 600,
-        includeOpenCodeLimit: true,
-      },
-    ));
+    agentHub.setCurrentRateLimits(await control("rate-limit-history", {
+      range: "24h", currentOnly: true, includeOpenCodeLimit: true,
+    }));
   } catch (error) {
-    agentHub.setRateLimitHistory({
-      range: requestedRange,
-      error: String(error?.message ?? error ?? "Не удалось загрузить историю лимитов"),
-    });
-    if (reportError) throw error;
+    agentHub.setCurrentRateLimits({ error: String(error?.message ?? error) });
   } finally {
     rateLimitRefreshInFlight = false;
-    if (rateLimitRefreshRange !== requestedRange) void refreshRateLimitHistory();
   }
 }
 
-agentHub.on("limits:open", ({ range }) =>
-  runAction(() => refreshRateLimitHistory(range, { reportError: true })));
-agentHub.on("usage:open", ({ range, turnTimeMode }) => runAction(async () => {
+agentHub.on("limits:open", ({ range, clientTraceId }) => runAction(async () => {
+  try {
+    agentHub.setRateLimitHistory(await readHistoryWithRangeCompatibility("rate-limit-history", range, {
+      maxPointsPerSeries: 600, clientTraceId,
+    }), clientTraceId);
+  } catch (error) {
+    agentHub.setRateLimitHistory({ range, error: String(error?.message ?? error) }, clientTraceId);
+  }
+}, null, clientTraceId));
+agentHub.on("usage:open", ({ range, turnTimeMode, clientTraceId }) => runAction(async () => {
   try {
     agentHub.setUsageHistory(await readHistoryWithRangeCompatibility("usage-history", range, {
       maxPoints: 600,
-      turnTimeMode,
-    }));
+      turnTimeMode, clientTraceId,
+    }), clientTraceId);
   } catch (error) {
     agentHub.setUsageHistory({
       range,
       accountKey: "",
       turnTimeMode,
       error: error?.message || "Не удалось загрузить учётный расход.",
-    });
+    }, clientTraceId);
   }
-}));
-agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode }) => runAction(async () => {
+}, null, clientTraceId));
+agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode, clientTraceId }) => runAction(async () => {
   const requestedRange = String(range || "24h");
   const requestedSeriesId = String(seriesId || "codex:primary");
   const requestedAccountKey = String(accountKey || "");
-  const provider = "codex";
+  const apply = result => agentHub.setUsageComparison({
+    ...result, range: requestedRange, seriesId: requestedSeriesId, turnTimeMode, clientTraceId,
+  });
+  const allAccounts = requestedAccountKey === "all";
+  const query = { maxPoints: 600, provider: "codex", accountKey: allAccounts ? "" : requestedAccountKey,
+    turnTimeMode, clientTraceId };
   let limits;
+  let firstUsage;
   try {
+    const result = await control("usage-history", {
+      ...query, range: requestedRange, includeComparisonLimits: true, comparisonAllAccounts: allAccounts,
+    });
+    if (result?.limits && result?.usage) {
+      apply(result);
+      return;
+    }
+    firstUsage = result;
+    // Older runtimes return the ordinary usage DTO. Keep the existing separate
+    // reads for that protocol, including the 15-day range compatibility path.
     limits = await readHistoryWithRangeCompatibility("rate-limit-history", requestedRange, {
-      maxPointsPerSeries: 600,
+      maxPointsPerSeries: 600, clientTraceId,
     });
   } catch (error) {
-    agentHub.setUsageComparison({
-      range: requestedRange,
-      seriesId: requestedSeriesId,
+    apply({
       accountKey: requestedAccountKey,
       limits: { range: requestedRange, error: String(error?.message ?? error) },
       usage: { range: requestedRange, error: "История лимитов недоступна." },
     });
     return;
   }
-  const allAccounts = requestedAccountKey === "all";
   const resolvedAccountKey = allAccounts
     ? "all"
     : requestedAccountKey || String(limits?.currentAccount?.key ?? "");
-  let usage;
-  try {
-    usage = await readHistoryWithRangeCompatibility("usage-history", requestedRange, {
-      maxPoints: 600,
-      provider,
-      accountKey: allAccounts ? "" : resolvedAccountKey,
-      turnTimeMode,
-    });
-  } catch (error) {
-    usage = { range: requestedRange, error: String(error?.message ?? error) };
+  const usageQuery = { ...query, accountKey: allAccounts ? "" : resolvedAccountKey };
+  let usage = firstUsage;
+  if (usage?.range !== requestedRange || usageQuery.accountKey !== query.accountKey) {
+    try { usage = await readHistoryWithRangeCompatibility("usage-history", requestedRange, usageQuery,
+      usageQuery.accountKey === query.accountKey ? firstUsage : undefined); }
+    catch (error) { usage = { range: requestedRange, error: String(error?.message ?? error) }; }
   }
-  agentHub.setUsageComparison({
-    range: requestedRange,
-    seriesId: requestedSeriesId,
+  apply({
     accountKey: resolvedAccountKey,
-    turnTimeMode,
     limits,
     usage,
   });
-}));
+}, null, clientTraceId));
 agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
   const names = {
     model: "model",
@@ -9141,9 +9143,10 @@ void runAction(async () => {
     void loadVisibleTaskHistories([...visibleStreamTaskIds]);
   }
 });
-void refreshRateLimitHistory();
+void refreshCurrentRateLimits();
 rateLimitRefreshTimer = window.setInterval(() => {
-  void refreshRateLimitHistory();
+  void refreshCurrentRateLimits();
+  agentHub.refreshVisibleLimits();
 }, 5 * 60_000);
 
 window.addEventListener("hashchange", () => void runAction(openRoute));

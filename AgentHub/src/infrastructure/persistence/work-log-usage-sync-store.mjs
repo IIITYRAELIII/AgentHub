@@ -25,8 +25,11 @@ import { mergeUsageLimitSamples } from "../../domain/usage-facts.mjs";
 const SQLITE_BUSY_TIMEOUT_MS = 3_935;
 const UPSERT_CHUNK = 400;
 const PROJECTION_FACT_CACHE_BYTE_LIMIT = 32 * 1024 * 1024;
+const LEGACY_ACCOUNT_CLEANUP = `(lower(trim(account_attribution)) <> 'exact' OR trim(account_key) = '')
+  AND (account_key <> '' OR account_label <> '' OR account_type <> ''
+    OR account_plan <> '' OR account_attribution <> 'inferred')`;
 
-function configureUsageSyncDatabase(database) {
+function configureUsageSyncDatabase(database, measurements) {
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
@@ -133,18 +136,26 @@ function configureUsageSyncDatabase(database) {
         END`);
     }
   }
-  database.exec(`
-    UPDATE usage_sync_events
+  // Keep the repair compatible with older writers. Once backfilled, the
+  // empty partial index avoids revisiting every synchronized turn on open.
+  const indexAt = measurements ? performance.now() : 0;
+  database.exec(`CREATE INDEX IF NOT EXISTS usage_sync_events_legacy_account_cleanup_idx
+    ON usage_sync_events(event_id) WHERE ${LEGACY_ACCOUNT_CLEANUP}`);
+  if (measurements) measurements.legacyAccountIndexMs = performance.now() - indexAt;
+  const updateAt = measurements ? performance.now() : 0;
+  const legacyUpdate = database.prepare(`
+    UPDATE usage_sync_events INDEXED BY usage_sync_events_legacy_account_cleanup_idx
     SET account_key = '',
         account_label = '',
         account_type = '',
         account_plan = '',
         account_attribution = 'inferred'
-    WHERE (lower(trim(account_attribution)) <> 'exact'
-       OR trim(account_key) = '')
-      AND (account_key <> '' OR account_label <> '' OR account_type <> ''
-        OR account_plan <> '' OR account_attribution <> 'inferred')
-  `);
+    WHERE ${LEGACY_ACCOUNT_CLEANUP}
+  `).run();
+  if (measurements) {
+    measurements.legacyAccountUpdateMs = performance.now() - updateAt;
+    measurements.legacyAccountRowsUpdated = Number(legacyUpdate.changes);
+  }
   const generation = database.prepare(`
     SELECT value FROM usage_sync_meta WHERE key = 'local_store_generation'
   `).get()?.value;
@@ -338,14 +349,14 @@ export class WorkLogUsageSyncStore {
     return this.#mutations.run(operation, { timeoutMs: SQLITE_BUSY_TIMEOUT_MS });
   }
 
-  async #open() {
+  async #open(measurements) {
     if (this.#closed) throw new Error("Usage sync store is closed");
     if (this.#database) return this.#database;
     await mkdir(path.dirname(this.#databaseFile), { recursive: true });
     const database = new DatabaseSync(this.#databaseFile);
     this.#database = database;
     try {
-      await this.#retryBusy(() => configureUsageSyncDatabase(database));
+      await this.#retryBusy(() => configureUsageSyncDatabase(database, measurements));
       await this.#importLegacyFile(database);
       return database;
     } catch (error) {
@@ -727,9 +738,9 @@ export class WorkLogUsageSyncStore {
     }
   }
 
-  #enqueue(operation) {
+  #enqueue(operation, measurements) {
     const next = this.#tail.catch(() => {}).then(async () => {
-      const database = await this.#open();
+      const database = await this.#open(measurements);
       return this.#retryBusy(() => operation(database));
     });
     this.#tail = next;
@@ -759,6 +770,16 @@ export class WorkLogUsageSyncStore {
 
   facts() {
     return this.#enqueue(database => this.#readFacts(database));
+  }
+
+  prepareHistoryRead(measurements) {
+    return this.#enqueue(() => undefined, measurements);
+  }
+
+  readHistoryFacts(database, localDeviceId) {
+    // History attribution uses authentication observations. Limit observations
+    // have their own reader, and turns from this device come from the ledger.
+    return this.#readAuthObservations(database, this.#readAll(database, String(localDeviceId ?? "").trim()));
   }
 
   // Disposable read model for repeated journal projections. The revision is

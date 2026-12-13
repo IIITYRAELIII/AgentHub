@@ -88,22 +88,45 @@ export class DesktopSystemService {
     return this.readRateLimitHistory({
       range: params.range,
       maxPointsPerSeries: params.maxPointsPerSeries,
+      ...(params.currentOnly === true ? { currentOnly: true } : {}),
     }, onTiming);
   }
 
-  async usageHistory(params = {}) {
-    const accountActivity = (await this.readRateLimitHistory({
-      range: params.range,
-    }))?.accountActivity;
-    return this.readUsageHistory({
+  async usageHistory(params = {}, { commandId = "", onTiming } = {}) {
+    const comparison = params.includeComparisonLimits === true;
+    const now = Date.now();
+    let limits;
+    let limitTiming;
+    let limitOutcome = "failed";
+    const limitsAt = performance.now();
+    try {
+      limits = await this.readRateLimitHistory({ range: params.range, nowMs: now, activityOnly: !comparison },
+        onTiming && (timing => { limitTiming = timing; }));
+      limitOutcome = "succeeded";
+    } finally {
+      try {
+        onTiming?.({ ...limitTiming, durationMs: performance.now() - limitsAt,
+          outcome: limitOutcome })?.catch?.(() => {});
+      } catch { /* Diagnostics do not change statistics results. */ }
+    }
+    const accountKey = comparison
+      ? String(params.comparisonAllAccounts === true ? "all" : params.accountKey || limits?.currentAccount?.key || "")
+      : params.accountKey;
+    const readUsage = () => this.readUsageHistory({
       range: params.range,
       maxPoints: params.maxPoints,
-      provider: params.provider,
-      accountKey: params.accountKey,
-      accountActivity: Array.isArray(accountActivity) ? accountActivity : [],
+      provider: comparison ? "codex" : params.provider,
+      accountKey: comparison && accountKey === "all" ? "" : accountKey,
+      accountActivity: Array.isArray(limits?.accountActivity) ? limits.accountActivity : [],
       turnTimeMode: params.turnTimeMode,
+      now,
       ...(Array.isArray(params.activeIntervals) ? { activeIntervals: params.activeIntervals } : {}),
-    });
+    }, commandId);
+    if (!comparison) return readUsage();
+    let usage;
+    try { usage = await readUsage(); }
+    catch (error) { usage = { range: limits?.range, error: String(error?.message ?? error) }; }
+    return { range: usage.range, accountKey, limits, usage };
   }
 
   async search(params = {}) {

@@ -325,6 +325,9 @@ test("all-time SQLite history samples before JSON parsing and preserves first an
     assert.equal(first, "event loop");
     const history = await read;
 
+    const activity = await store.read({ range: "all", nowMs: startedAt + 180 * 60_000, activityOnly: true });
+    assert.deepEqual(activity, { range: "all", accountActivity: history.accountActivity });
+
     const primary = history.series.find((series) => series.id === "codex:primary");
     assert.equal(primary.points.length, 50);
     assert.equal(primary.points[0].usedPercent, 0);
@@ -333,6 +336,9 @@ test("all-time SQLite history samples before JSON parsing and preserves first an
       availableCount: 1,
       nearestExpiresAt: new Date(startedAt + 180 * 3_600_000).toISOString(),
     });
+    const current = await store.read({ range: "all", nowMs: startedAt + 180 * 60_000,
+      maxPointsPerSeries: 50, currentOnly: true });
+    assert.deepEqual(current.series[0].points, [primary.points.at(-1)]);
   } finally {
     await store.close();
     await rm(directory, { recursive: true, force: true });

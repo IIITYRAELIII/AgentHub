@@ -223,7 +223,7 @@ export function createDesktopShellComposition({
       backgroundJobCount: () => backgroundJobs.size,
       readRateLimitHistory: (params, onTiming) => rateLimitTelemetry.history(params, onTiming),
       readProviderTurnTelemetry: (params) => providerTurnTelemetryStore?.recent?.(params) ?? [],
-      readUsageHistory: (params) => workLogUsageStore.usageHistory(params),
+      readUsageHistory: (params, commandId) => workLogUsageStore.usageHistory(params, commandId),
       refreshCatalog: refreshTaskCatalog,
       threadsForStream: visibleThreadsForStream,
       currentThread,
@@ -837,7 +837,14 @@ export function createDesktopShellComposition({
         const [result, openCodeLimit] = await Promise.all([history, openCode.catch(() => null)]);
         return { ...result, openCodeLimit };
       },
-      usageHistory: desktopReadSystem.desktopUsageHistory,
+      usageHistory: (params, _context, trace) => desktopReadSystem.desktopUsageHistory(params, {
+        commandId: trace?.commandId,
+        onTiming: trace?.commandId ? timing => commandTraceService?.recordBestEffort?.({
+          commandId: trace.commandId, transport: trace.transport, stage: "usage-history-limit-read",
+          outcome: timing.outcome, monotonicDurationMs: timing.durationMs,
+          sqliteBusyWaitMs: timing.sqliteBusyWaitMs, metadata: timing,
+        }) : undefined,
+      }),
       search: desktopReadSystem.desktopSearch,
       workspaceMessageSearch: desktopReadSystem.desktopWorkspaceMessageSearch,
       markTaskRead: desktopReadSystem.markDesktopTaskRead,

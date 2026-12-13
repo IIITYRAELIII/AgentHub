@@ -593,6 +593,50 @@ test("journal payload exposes usage sync status and varies its ETag", async () =
   }
 });
 
+test("statistics reads the committed account panel without materializing the journal summary", async () => {
+  const panel = '<!-- work-log-account-panel:start --><section data-work-log-account-panel>Totals</section><!-- work-log-account-panel:end -->';
+  const journalDatabase = memoryJournal(`${panel}${DAY_HTML}`);
+  const originalPayload = journalDatabase.payload;
+  let fullReads = 0;
+  let panelReads = 0;
+  const spans = [];
+  journalDatabase.payload = async () => {
+    fullReads++;
+    return originalPayload();
+  };
+  journalDatabase.indexHtml = async () => {
+    panelReads++;
+    return { ...(await journalDatabase.metadata()), html: `${panel}${DAY_HTML}` };
+  };
+  const server = new MiniAppServer({ host: "127.0.0.1", port: 0, journalDatabase, recordCommandTrace: span => spans.push(span) });
+  try {
+    const { url } = await server.start();
+    const accountUrl = new URL("api/journal?view=statistics&clientTraceId=test-statistics-panel", url);
+    const response = await fetch(accountUrl);
+    assert.equal(response.status, 200);
+    const etag = response.headers.get("etag");
+    const payload = await response.json();
+    assert.equal(payload.view, "statistics");
+    assert.equal(payload.html, panel);
+    assert.equal(payload.summary, undefined);
+    assert.equal(fullReads, 0);
+    assert.equal(panelReads, 1);
+    for (const stage of ["statistics-account-version", "statistics-account-html", "http-json-encode", "http-response-write"]) {
+      assert.ok(spans.some(span => span.stage === stage && span.outcome === "succeeded"
+        && span.commandId === "test-statistics-panel"), stage);
+    }
+    assert.equal((await fetch(accountUrl, { headers: { "If-None-Match": etag } })).status, 304);
+    assert.equal(panelReads, 1);
+    const journal = await fetch(new URL("api/journal", url), { headers: { "If-None-Match": etag } });
+    assert.equal(journal.status, 200);
+    assert.notEqual(journal.headers.get("etag"), etag);
+    assert.match((await journal.json()).html, /data-work-log-day-section/u);
+    assert.equal(fullReads, 1);
+  } finally {
+    await server.close();
+  }
+});
+
 test("journal usage sync endpoint runs manual sync and exposes refreshed status", async () => {
   const journal = memoryJournal(DAY_HTML);
   let usageSync = {

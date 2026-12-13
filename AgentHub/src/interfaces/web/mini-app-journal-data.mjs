@@ -4,6 +4,7 @@ export {
   extractWorkLogHtml,
 } from "../../application/journal-projection-data.mjs";
 import { resourceVirtualJournalSummary } from "../../domain/journal-virtual-projection.mjs";
+import { extractAccountPanelHtml } from "../../application/journal-projection-data.mjs";
 
 function cleanText(value, limit = 1024) {
   return String(value ?? "").trim().slice(0, limit);
@@ -73,6 +74,16 @@ export function publicJournalPayload(payload, { usageSync = null } = {}) {
     summary: resourceVirtualJournalSummary(payload?.summary),
     updatedAt: String(payload?.updatedAt ?? ""),
     version: String(payload?.version ?? ""),
+    usageSync: publicUsageSyncStatus(usageSync),
+  };
+}
+
+export function publicStatisticsJournalPayload(payload, usageSync) {
+  return {
+    view: "statistics",
+    html: extractAccountPanelHtml(payload?.html).html,
+    version: String(payload?.version ?? ""),
+    updatedAt: String(payload?.updatedAt ?? ""),
     usageSync: publicUsageSyncStatus(usageSync),
   };
 }

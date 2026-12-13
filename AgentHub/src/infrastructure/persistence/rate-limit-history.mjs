@@ -593,6 +593,8 @@ function configureRateLimitDatabase(database) {
   database.exec(`
     CREATE INDEX IF NOT EXISTS rate_limit_snapshots_observed_idx
       ON rate_limit_snapshots(observed_ms, provider, account_key);
+    CREATE INDEX IF NOT EXISTS rate_limit_snapshots_account_latest_idx
+      ON rate_limit_snapshots(provider, account_key, observed_ms DESC, id DESC);
   `);
 }
 
@@ -609,7 +611,7 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
   // provider independently in SQL, retaining the first and last sample
   // and at most `maximum` snapshots per provider/account. Read the full
   // payload only after the SQL windows have selected representative IDs.
-  const rows = database.prepare(`
+  const rows = options.activityOnly ? null : database.prepare(`
     WITH filtered AS (
       SELECT id, observed_ms, provider, account_key
       FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_observed_idx
@@ -621,28 +623,19 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
         ) AS sequence_number,
         COUNT(*) OVER (PARTITION BY provider, account_key) AS total_count
       FROM filtered
-    ), bucketed AS (
-      SELECT *, CASE
-        WHEN total_count <= ? THEN sequence_number - 1
-        ELSE CAST(((sequence_number - 1) * (? - 1)) / NULLIF(total_count - 1, 0) AS INTEGER)
-      END AS sample_bucket
-      FROM numbered
     ), representatives AS (
-      SELECT *,
-        ROW_NUMBER() OVER (
-          PARTITION BY provider, account_key, sample_bucket
-          ORDER BY observed_ms, id
-        ) AS bucket_sequence
-      FROM bucketed
+      SELECT id, observed_ms FROM numbered
+      WHERE total_count <= ? OR sequence_number = 1
+        OR CAST(((sequence_number - 1) * (? - 1)) / NULLIF(total_count - 1, 0) AS INTEGER)
+          > CAST(((sequence_number - 2) * (? - 1)) / NULLIF(total_count - 1, 0) AS INTEGER)
     )
     SELECT snapshot.id, snapshot.observed_at, snapshot.provider, snapshot.account_key,
       snapshot.account_label, snapshot.account_type, snapshot.account_plan, snapshot.response_json
     FROM representatives
     CROSS JOIN rate_limit_snapshots AS snapshot ON snapshot.id = representatives.id
-    WHERE representatives.bucket_sequence = 1
     ORDER BY representatives.observed_ms, representatives.id
-  `).all(...timeParameters, maximum, maximum);
-  const latestCodex = database.prepare(`
+  `).all(...timeParameters, maximum, maximum, maximum);
+  const latestCodex = options.activityOnly ? null : database.prepare(`
     SELECT id, observed_at, provider, account_key, account_label, account_type,
       account_plan, response_json FROM rate_limit_snapshots
     WHERE id = (
@@ -651,6 +644,28 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
       ORDER BY observed_ms DESC, id DESC LIMIT 1
     )
   `).get(nowMs);
+  let history;
+  if (rows) {
+    if (latestCodex && !rows.some((row) => row.id === latestCodex.id)) rows.unshift(latestCodex);
+    history = historyFromRecords(rows.map((row) => ({
+      observedAt: row.observed_at,
+      provider: row.provider,
+      account: row.account_key ? {
+        key: row.account_key,
+        label: row.account_label,
+        type: row.account_type,
+        planType: row.account_plan,
+      } : null,
+      response: JSON.parse(row.response_json),
+    })), { ...options, range: normalizedRange, nowMs });
+    if (options.currentOnly) {
+      return { ...history, series: history.series.map(series => ({
+        ...series,
+        points: [...new Map(series.points.map(point => [point.accountKey ?? "", point])).values()]
+          .sort((left, right) => left.at.localeCompare(right.at)),
+      })) };
+    }
+  }
   // For a bounded range, only the last event at/before its start can
   // influence the first transition. Keep the historical -1 cutoff for all.
   const cutoff = fromMs ?? -1;
@@ -702,8 +717,28 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
     WHERE previous_account_key IS NULL OR account_key <> previous_account_key
     ORDER BY observed_ms, event_priority, stable_order
   `).all({ cutoff, now: nowMs, boundaryKey: boundary?.account_key ?? null });
+  const accountActivity = accountActivityFromSnapshots((seed ? [seed, ...transitions] : transitions).map((row) => ({
+    observedMs: row.observed_ms,
+    account: row.account_key ? { key: row.account_key } : null,
+  })), { fromMs, toMs: nowMs }).activity;
+  if (options.activityOnly) return { range: normalizedRange, accountActivity };
   const knownAccounts = database.prepare(`
-    WITH timeline AS (${accountTimeline("observed_ms <= :now AND account_key <> ''")}),
+    WITH snapshot_accounts AS (
+      SELECT DISTINCT account_key FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+      WHERE provider = 'codex' AND account_key <> ''
+    ), latest_ids AS (
+      SELECT (
+        SELECT id FROM rate_limit_snapshots INDEXED BY rate_limit_snapshots_account_latest_idx
+        WHERE provider = 'codex' AND account_key = snapshot_accounts.account_key AND observed_ms <= :now
+        ORDER BY observed_ms DESC, id DESC LIMIT 1
+      ) AS id FROM snapshot_accounts
+    ), timeline AS (
+      SELECT snapshot.observed_ms, snapshot.account_key, 0 AS event_priority, snapshot.id AS stable_order
+      FROM latest_ids CROSS JOIN rate_limit_snapshots AS snapshot ON snapshot.id = latest_ids.id
+      UNION ALL
+      SELECT observed_ms, account_key, 1, observed_ms FROM rate_limit_account_events
+      WHERE observed_ms <= :now AND account_key <> ''
+    ),
     ranked AS (
       SELECT *,
         ROW_NUMBER() OVER (
@@ -724,22 +759,6 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
     WHERE ranked.account_sequence = 1
     ORDER BY account_label, ranked.account_key
   `).all({ now: nowMs });
-  if (latestCodex && !rows.some((row) => row.id === latestCodex.id)) rows.unshift(latestCodex);
-  const history = historyFromRecords(rows.map((row) => ({
-    observedAt: row.observed_at,
-    provider: row.provider,
-    account: row.account_key ? {
-      key: row.account_key,
-      label: row.account_label,
-      type: row.account_type,
-      planType: row.account_plan,
-    } : null,
-    response: JSON.parse(row.response_json),
-  })), { ...options, range: normalizedRange, nowMs });
-  const accountActivity = accountActivityFromSnapshots((seed ? [seed, ...transitions] : transitions).map((row) => ({
-    observedMs: row.observed_ms,
-    account: row.account_key ? { key: row.account_key } : null,
-  })), { fromMs, toMs: nowMs });
   return {
     ...history,
     accounts: knownAccounts.map((row) => ({
@@ -748,7 +767,7 @@ export function readRateLimitHistoryFromDatabase(database, options = {}) {
       type: row.account_type,
       planType: row.account_plan,
     })),
-    accountActivity: accountActivity.activity,
+    accountActivity,
   };
 }
 
@@ -1066,6 +1085,8 @@ export class RateLimitHistoryStore {
         range: normalizeRateLimitRange(options.range),
         nowMs: Number.isFinite(nowMs) ? nowMs : Date.now(),
         maxPointsPerSeries: Number(options.maxPointsPerSeries) || 600,
+        activityOnly: options.activityOnly === true,
+        currentOnly: options.currentOnly === true,
       };
       // Keep the existing store ordering while the read runs off the Hub event loop.
       return this.#retryBusy(

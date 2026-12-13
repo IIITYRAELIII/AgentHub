@@ -21,7 +21,7 @@ import { readTurnMetadataCandidates, synchronizeTurnMetadata } from "./work-log-
 import { projectUsageHistory } from "./usage-history-projection.mjs";
 
 const store = new WorkLogUsageSyncStore(workerData);
-const journal = new JournalDatabase(workerData.databaseFile);
+const journal = new JournalDatabase(workerData.databaseFile, { readOnly: workerData.historyReadOnly });
 const journalOperations = new AsyncSqliteMutationQueue();
 const workspaceRequests = new Map();
 const mutationRequests = new Map();
@@ -466,21 +466,39 @@ async function handle(message) {
   switch (message.type) {
     case "events": return store.events();
     case "facts": return store.facts();
+    case "prepare-usage-history": {
+      const startedAt = performance.now();
+      try {
+        await store.prepareHistoryRead(message.measurements);
+        message.measurements.factsPrepareMs = performance.now() - startedAt;
+        const journalAt = performance.now();
+        try { await journalOperations.run(() => journal.prepareUsageHistoryRead()); }
+        finally { message.measurements.journalOpenMs = performance.now() - journalAt; }
+      } finally {
+        message.measurements.durationMs = performance.now() - startedAt;
+        message.measurements.workerThreadId = threadId;
+      }
+      return null;
+    }
     case "usage-history": {
-      const result = await projectUsageHistory({
-        journal, store, payload: message.payload,
-        resolveWorkspaces: (references) => new Promise((resolve, reject) => {
-          workspaceRequests.set(message.id, { resolve, reject });
-          parentPort.postMessage({ id: message.id, type: "journal-workspaces", references });
-        }),
-      });
-      result.measurements.queueWaitMs = message.queueWaitMs;
-      return result;
+      const startedAt = performance.now();
+      message.measurements.workerThreadId = threadId;
+      try {
+        return await projectUsageHistory({
+          journal, store, payload: message.payload, measurements: message.measurements,
+          resolveWorkspaces: (references) => new Promise((resolve, reject) => {
+            workspaceRequests.set(message.id, { resolve, reject });
+            parentPort.postMessage({ id: message.id, type: "journal-workspaces", references });
+          }),
+        });
+      } finally {
+        message.measurements.durationMs = performance.now() - startedAt;
+      }
     }
     case "import-snapshot": return store.importSnapshot(message.payload.snapshot);
     case "ensure-turn-fact": {
       const startedAt = performance.now();
-      message.measurements = { queueWaitMs: message.queueWaitMs, workerThreadId: threadId };
+      message.measurements.workerThreadId = threadId;
       try {
         return await store.ensureTurnFact(message.payload.fact);
       } finally {
@@ -545,15 +563,21 @@ parentPort.on("message", (message) => {
     return;
   }
   const queuedAt = performance.now();
+  const measuresTransit = ["usage-history", "prepare-usage-history", "ensure-turn-fact"].includes(message.type);
   queue = queue.then(async () => {
     message.queueWaitMs = performance.now() - queuedAt;
+    if (measuresTransit) message.measurements = {
+      queueWaitMs: message.queueWaitMs,
+      ...(Number.isFinite(message.postedAt) ? { workerRequestTransitMs: Math.max(0, queuedAt - message.postedAt) } : {}),
+    };
     try {
       const value = await handle(message);
       parentPort.postMessage({ id: message.id, value,
-        ...(message.type === "ensure-turn-fact" ? { measurements: message.measurements } : {}) });
+        ...(measuresTransit ? { measurements: message.measurements, replyPostedAt: performance.now() } : {}) });
       if (message.type === "close") parentPort.close();
     } catch (error) {
-      parentPort.postMessage({ id: message.id, error: serializedError(error, message.measurements) });
+      parentPort.postMessage({ id: message.id, error: serializedError(error, message.measurements),
+        ...(measuresTransit ? { replyPostedAt: performance.now() } : {}) });
       if (message.type === "close") parentPort.close();
     }
   });

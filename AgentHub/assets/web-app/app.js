@@ -3898,16 +3898,50 @@ function requestOpenCodeAccounts() {
   if (openCodeAccountAvailable) emit("opencode:credentials");
 }
 
+function activeStatisticsPage() {
+  return statisticsView?.querySelector("[data-statistics-pager]")?.dataset.activePage
+    ?? window.AgentHubStatisticsControls.storedStatisticsPage(localStorage);
+}
+
+document.addEventListener("agenthub:statistics-page-change", () => {
+  if (root.dataset.view === "statistics") requestActiveStatisticsPage();
+});
+
+function requestActiveStatisticsPage({ force = false } = {}) {
+  switch (activeStatisticsPage()) {
+    case "limits":
+      requestLimits(limitsState.range);
+      break;
+    case "comparison":
+      requestUsageComparison(comparisonState.range, { force });
+      break;
+    default:
+      if (usageSource?.value === "opencode") requestOpenCodeUsage();
+      else requestUsageHistory(usageState.range, { force });
+  }
+}
+
+function beginStatisticsChartRequest(state, key) {
+  if (state.request?.pending && state.request.key === key) return null;
+  const trace = window.AgentHubCommandTrace;
+  return state.request = { id: trace.newId(), started: trace.now(), key, pending: true };
+}
+
+function observeStatisticsChartPaint(state, request, page, action) {
+  const visible = () => state.request === request && root.dataset.view === "statistics" && activeStatisticsPage() === page;
+  if (request && visible()) window.AgentHubCommandTrace.afterPaint("ui-render", action, request.started,
+    request.id, {}, () => ({ metadata: { result: state.status } }), visible);
+}
+
 function activateView(view) {
   if (view === "journal") {
     ensureJournalLoaded();
+    if (statisticsJournalVersion && statisticsJournalVersion !== currentVersion) void loadJournal();
     if (currentVersion && !journalRendered) void renderJournal();
   }
   if (view === "statistics") {
-    ensureJournalLoaded();
-    requestUsageHistory(usageState.range);
-    requestLimits(limitsState.range);
-    requestUsageComparison(comparisonState.range);
+    requestActiveStatisticsPage();
+    ensureStatisticsJournalLoaded();
     requestOpenCodeAccounts();
   }
   if (view === "server") {
@@ -13763,8 +13797,9 @@ function selectTurnTimeMode(value) {
   comparisonState.payload = null;
   renderTurnTimeModeOptions();
   if (root.dataset.view === "statistics") {
-    requestUsageHistory(usageState.range, { force: true });
-    requestUsageComparison(comparisonState.range, { force: true });
+    if (activeStatisticsPage() === "comparison" || (activeStatisticsPage() === "usage" && usageSource?.value !== "opencode")) {
+      requestActiveStatisticsPage({ force: true });
+    }
   }
 }
 
@@ -15726,12 +15761,27 @@ const AgentHub = {
    *  { range, from, to, series: [{ id, name, window, points:
    *  [{ at, usedPercent, remainingPercent }] }], resetCredits:
    *  { availableCount, nearestExpiresAt } }. null/`{ error }` — ошибка. */
-  setRateLimitHistory(payload) {
-    applyRateLimitHistory(payload);
+  setRateLimitHistory(payload, clientTraceId) {
+    applyRateLimitHistory(payload, clientTraceId);
+  },
+  refreshVisibleLimits() {
+    if (root.dataset.view === "statistics" && activeStatisticsPage() === "limits") {
+      requestLimits(limitsState.range);
+    }
+  },
+  setCurrentRateLimits(payload) {
+    const previous = statisticsAccountState.currentAccountKey;
+    if (!payload?.error || !currentRateLimits) currentRateLimits = payload;
+    renderCurrentLimits();
+    const current = payload?.currentAccount?.key;
+    if (previous && current && current !== previous && root.dataset.view === "statistics"
+      && activeStatisticsPage() === "comparison" && statisticsAccountState.accountKey === previous) {
+      requestUsageComparison(comparisonState.range, { force: true });
+    }
   },
   /** Учётный расход завершённых ходов из ledger Agent Hub и синхронизации устройств. */
-  setUsageHistory(payload) {
-    applyUsageHistory(payload);
+  setUsageHistory(payload, clientTraceId) {
+    applyUsageHistory(payload, clientTraceId);
   },
   /** Сопоставление учётного расхода с изменением лимитов API. */
   setUsageComparison(payload) {
@@ -15978,6 +16028,7 @@ const limitsState = {
   error: "",
   hidden: loadHiddenSeries(),
 };
+let currentRateLimits = null;
 
 function selectLimitsMode(mode) {
   const next = mode === "speed" ? "speed" : "usage";
@@ -16010,6 +16061,10 @@ function statisticsAccounts(payload = limitsState.payload) {
     const key = String(account?.key ?? "");
     if (key) accounts.set(key, { ...account, key });
   }
+  const currentKey = String(payload?.currentAccount?.key ?? "");
+  if (currentKey && !accounts.has(currentKey)) {
+    accounts.set(currentKey, { ...payload.currentAccount, key: currentKey });
+  }
   for (const series of Array.isArray(payload?.series) ? payload.series : []) {
     for (const point of Array.isArray(series?.points) ? series.points : []) {
       const key = String(point?.accountKey ?? series?.accountKey ?? "");
@@ -16025,7 +16080,19 @@ function statisticsAccounts(payload = limitsState.payload) {
   return [...accounts.values()];
 }
 
-function resolvedStatisticsAccountKey(payload = limitsState.payload) {
+function statisticsAccountSource() {
+  const history = activeStatisticsPage() === "comparison"
+    ? comparisonState.payload?.limits ?? limitsState.payload : limitsState.payload;
+  // A range or series change can start before the graph for the new account
+  // arrives. Use the current observation while the graph still has older data.
+  if (currentRateLimits?.currentAccount?.key
+    && !(Date.parse(history?.to) > Date.parse(currentRateLimits.to))) {
+    return { ...history, currentAccount: currentRateLimits.currentAccount };
+  }
+  return history;
+}
+
+function resolvedStatisticsAccountKey(payload = statisticsAccountSource()) {
   const accounts = statisticsAccounts(payload);
   const current = String(payload?.currentAccount?.key ?? "");
   const resolved = resolveStatisticsAccountSelection({
@@ -16036,7 +16103,7 @@ function resolvedStatisticsAccountKey(payload = limitsState.payload) {
     allAccountsKey: ALL_STATISTICS_ACCOUNTS,
   });
   statisticsAccountState.accountKey = resolved;
-  statisticsAccountState.currentAccountKey = current;
+  if (current) statisticsAccountState.currentAccountKey = current;
   try {
     if (resolved) {
       localStorage.setItem(STATISTICS_ACCOUNT_KEY, resolved);
@@ -16072,7 +16139,7 @@ document.addEventListener("agenthub:stream-view-settings-change", (event) => {
   }
 });
 
-function renderStatisticsAccountSelects(payload = limitsState.payload) {
+function renderStatisticsAccountSelects(payload = statisticsAccountSource()) {
   const accounts = statisticsAccounts(payload);
   const selected = resolvedStatisticsAccountKey(payload);
   for (const select of statisticsAccountSelects) {
@@ -16104,8 +16171,7 @@ function selectStatisticsAccount(accountKey) {
   }
   renderStatisticsAccountSelects();
   renderLimits();
-  requestUsageHistory(usageState.range, { force: true });
-  requestUsageComparison(comparisonState.range, { force: true });
+  if (activeStatisticsPage() === "comparison") requestUsageComparison(comparisonState.range, { force: true });
 }
 
 function statisticsSeriesPoints(series, accountKey = resolvedStatisticsAccountKey()) {
@@ -16214,23 +16280,21 @@ function statusFromPayload(payload) {
 
 /* Приём данных из backend. Хранит payload и, если диалог открыт, обновляет
  * график сразу. */
-function applyRateLimitHistory(payload) {
+function applyRateLimitHistory(payload, clientTraceId) {
   const data = payload && typeof payload === "object" ? payload : null;
+  const request = limitsState.request;
+  if (clientTraceId && request?.id !== clientTraceId) return;
+  if (request && clientTraceId) request.pending = false;
   if (!payloadMatchesSelectedRange(data, limitsState.range)) return;
-  const previousStatisticsAccount = statisticsAccountState.accountKey;
   limitsState.payload = data;
   limitsState.error = data?.error ? String(data.error) : "";
   limitsState.status = statusFromPayload(data);
-  renderStatisticsAccountSelects(data);
-  const statisticsAccountChanged = statisticsAccountState.accountKey !== previousStatisticsAccount;
   renderCurrentLimits();
-  if (root.dataset.view === "statistics") {
+  if (root.dataset.view === "statistics" && activeStatisticsPage() === "limits") {
+    renderStatisticsAccountSelects(data);
     renderLimitsRanges();
-    renderLimits();
-    if (statisticsAccountChanged) {
-      requestUsageHistory(usageState.range, { force: true });
-      requestUsageComparison(comparisonState.range, { force: true });
-    }
+    renderLimits(clientTraceId);
+    if (clientTraceId) observeStatisticsChartPaint(limitsState, request, "limits", "rate-limit-history-paint");
   }
 }
 
@@ -16491,7 +16555,7 @@ function openCodeCurrentLimit() {
   const hasLocalAccounts = openCodeAccountAvailable && Array.isArray(openCodeProviders);
   const account = hasLocalAccounts
     ? openCodeProviders.find(provider => provider.id === "openai" && openCodeHasSavedKey(provider)) : null;
-  const summary = hasLocalAccounts ? null : limitsState.payload?.openCodeLimit;
+  const summary = hasLocalAccounts ? null : (currentRateLimits ?? limitsState.payload)?.openCodeLimit;
   if (!account && !summary) return [];
   const cycle = account?.budgetCycle;
   const percent = account ? cycle?.balance?.remainingPercent : summary.remainingPercent;
@@ -16510,17 +16574,21 @@ function openCodeCurrentLimit() {
 
 function renderCurrentLimits() {
   if (!currentLimitsSlots.length) return;
-  const series = currentLimitSeries(limitsState.payload);
+  const history = limitsState.payload;
+  const payload = history && !history.error && (currentRateLimits?.error || !currentRateLimits
+    || Date.parse(history.to) > Date.parse(currentRateLimits.to)) ? history : currentRateLimits ?? history;
+  const status = payload ? statusFromPayload(payload) : "loading";
+  const series = currentLimitSeries(payload);
   for (const slot of currentLimitsSlots) {
     const apiLimit = openCodeCurrentLimit();
-    if (limitsState.status === "loading" || limitsState.status === "idle") {
+    if (status === "loading") {
       slot.replaceChildren(el("span", { class: "current-limits-empty", text: "Загрузка…" }), ...apiLimit);
       continue;
     }
     if (!series.length) {
       slot.replaceChildren(el("span", {
         class: "current-limits-empty",
-        text: limitsState.status === "error" ? "Лимиты недоступны" : "Нет данных",
+        text: status === "error" ? "Лимиты недоступны" : "Нет данных",
       }), ...apiLimit);
       continue;
     }
@@ -16570,6 +16638,8 @@ function selectUsageSource() {
   if (openCode) {
     updateOpenCodeUsageScopes();
     requestOpenCodeUsage();
+  } else if (root.dataset.view === "statistics" && activeStatisticsPage() === "usage") {
+    requestUsageHistory(usageState.range);
   }
 }
 
@@ -16592,6 +16662,8 @@ openCodeUsageFilters?.addEventListener("submit", event => {
  * период) и просим backend прислать историю. */
 function requestLimits(range, { force = false } = {}) {
   limitsState.range = persistLimitsRange(localStorage, range);
+  const request = beginStatisticsChartRequest(limitsState, limitsState.range);
+  if (!request) return;
   const cached = limitsState.payload
     && !limitsState.payload.error
     && normalizeRange(limitsState.payload.range) === limitsState.range;
@@ -16599,7 +16671,7 @@ function requestLimits(range, { force = false } = {}) {
   limitsState.error = "";
   renderLimitsRanges();
   renderLimits();
-  emit("limits:open", { range: limitsState.range });
+  emit("limits:open", { range: limitsState.range, clientTraceId: request.id }, request.id);
 }
 
 /* Шаг по последовательности периодов: −1 сужает (к 6 ч), +1 расширяет (к «всё»). */
@@ -16635,8 +16707,8 @@ function renderLimitsSubtitle() {
   limitsSubtitle.textContent = [mode, label, period].filter(Boolean).join(" · ");
 }
 
-function renderLimits() {
-  return window.AgentHubCommandTrace.measure("ui-render", "limits", renderLimitsContent);
+function renderLimits(commandId) {
+  return window.AgentHubCommandTrace.measure("ui-render", "limits", renderLimitsContent, commandId);
 }
 
 function renderLimitsContent() {
@@ -17458,8 +17530,12 @@ function statusFromUsagePayload(payload) {
   return Array.isArray(payload.points) && payload.points.length ? "ready" : "empty";
 }
 
-function applyUsageHistory(payload) {
+function applyUsageHistory(payload, clientTraceId) {
   const data = payload && typeof payload === "object" ? payload : null;
+  const request = usageState.request;
+  if (clientTraceId && request?.id !== clientTraceId) return;
+  if (request && clientTraceId) request.pending = false;
+  if (!payloadMatchesSelectedRange(data, usageState.range)) return;
   if (data?.turnTimeMode && normalizeTurnTimeMode(data.turnTimeMode) !== turnTimeMode) return;
   if (String(data?.accountKey ?? "")) return;
   usageState.payload = data;
@@ -17467,11 +17543,16 @@ function applyUsageHistory(payload) {
   if (data?.range) usageState.range = normalizeRange(data.range);
   usageState.status = statusFromUsagePayload(data);
   renderUsageRanges();
-  renderUsageHistory();
+  if (root.dataset.view === "statistics" && activeStatisticsPage() === "usage") {
+    renderUsageHistory(clientTraceId);
+    if (clientTraceId) observeStatisticsChartPaint(usageState, request, "usage", "usage-history-paint");
+  }
 }
 
 function requestUsageHistory(range, { force = false } = {}) {
   usageState.range = persistRange(localStorage, USAGE_RANGE_KEY, range);
+  const request = beginStatisticsChartRequest(usageState, `${usageState.range}:${turnTimeMode}`);
+  if (!request) return;
   const cached = usageState.payload
     && !usageState.payload.error
     && normalizeRange(usageState.payload.range) === usageState.range
@@ -17481,7 +17562,7 @@ function requestUsageHistory(range, { force = false } = {}) {
   usageState.error = "";
   renderUsageRanges();
   renderUsageHistory();
-  emit("usage:open", { range: usageState.range, turnTimeMode });
+  emit("usage:open", { range: usageState.range, turnTimeMode, clientTraceId: request.id }, request.id);
 }
 
 function renderUsageRanges() {
@@ -18010,8 +18091,8 @@ function buildUsageChart(payload) {
   usageChart.replaceChildren(svg);
 }
 
-function renderUsageHistory() {
-  return window.AgentHubCommandTrace.measure("ui-render", "usage-history", renderUsageHistoryContent);
+function renderUsageHistory(commandId) {
+  return window.AgentHubCommandTrace.measure("ui-render", "usage-history", renderUsageHistoryContent, commandId);
 }
 
 function renderUsageHistoryContent() {
@@ -18158,40 +18239,49 @@ function comparisonPayloadStatus(payload) {
 
 function applyUsageComparison(payload) {
   const data = payload && typeof payload === "object" ? payload : null;
-  if (data?.turnTimeMode && normalizeTurnTimeMode(data.turnTimeMode) !== turnTimeMode) return;
-  if (data?.seriesId && String(data.seriesId) !== comparisonState.seriesId) return;
-  if (data?.accountKey && String(data.accountKey) !== resolvedStatisticsAccountKey(data?.limits)) return;
+  const request = comparisonState.request;
+  if (!request || data?.clientTraceId !== request.id || data.range !== comparisonState.range) return;
+  request.pending = false;
+  if (normalizeTurnTimeMode(data.turnTimeMode) !== turnTimeMode) return;
+  if (!data.limits?.error && !data.error && String(data.accountKey ?? "") !== resolvedStatisticsAccountKey(data.limits)) {
+    if (root.dataset.view === "statistics" && activeStatisticsPage() === "comparison") {
+      requestUsageComparison(comparisonState.range, { force: true, accountSource: data.limits });
+    }
+    return;
+  }
   comparisonState.payload = data;
-  if (data?.range) comparisonState.range = normalizeRange(data.range);
   comparisonState.status = comparisonPayloadStatus(data);
   comparisonState.error = String(
     data?.error || data?.limits?.error || data?.usage?.error || "",
   );
   renderStatisticsAccountSelects(data?.limits);
   renderComparisonRanges();
-  renderUsageComparison();
+  renderUsageComparison(request.id);
+  const visible = () => comparisonState.request === request && comparisonState.payload === data
+    && root.dataset.view === "statistics" && activeStatisticsPage() === "comparison";
+  if (visible()) window.AgentHubCommandTrace.afterPaint("ui-render", "usage-comparison-paint", request.started,
+    request.id, {}, () => ({ metadata: { result: comparisonState.status } }), visible);
 }
 
-function requestUsageComparison(range, { force = false } = {}) {
+function requestUsageComparison(range, { force = false, accountSource } = {}) {
   comparisonState.range = persistRange(localStorage, COMPARISON_RANGE_KEY, range);
+  const accountKey = resolvedStatisticsAccountKey(accountSource);
+  const query = { range: comparisonState.range, seriesId: comparisonState.seriesId, accountKey, turnTimeMode };
+  const request = beginStatisticsChartRequest(comparisonState, JSON.stringify(query));
+  if (!request) return;
   const cached = comparisonState.payload
     && !comparisonState.payload.error
     && normalizeRange(comparisonState.payload.range) === comparisonState.range
     && String(comparisonState.payload.seriesId ?? "") === comparisonState.seriesId
-    && String(comparisonState.payload.accountKey ?? "") === resolvedStatisticsAccountKey()
+    && String(comparisonState.payload.accountKey ?? "") === accountKey
     && normalizeTurnTimeMode(comparisonState.payload.turnTimeMode) === turnTimeMode;
   comparisonState.status = cached && !force
     ? comparisonPayloadStatus(comparisonState.payload)
     : "loading";
   comparisonState.error = "";
   renderComparisonRanges();
-  renderUsageComparison();
-  emit("comparison:open", {
-    range: comparisonState.range,
-    seriesId: comparisonState.seriesId,
-    accountKey: resolvedStatisticsAccountKey(),
-    turnTimeMode,
-  });
+  renderUsageComparison(request.id);
+  emit("comparison:open", { ...query, clientTraceId: request.id }, request.id);
 }
 
 function selectComparisonSeries(id) {
@@ -19089,8 +19179,8 @@ function renderComparisonSummary(model) {
   );
 }
 
-function renderUsageComparison() {
-  return window.AgentHubCommandTrace.measure("ui-render", "usage-comparison", renderUsageComparisonContent);
+function renderUsageComparison(commandId) {
+  return window.AgentHubCommandTrace.measure("ui-render", "usage-comparison", renderUsageComparisonContent, commandId);
 }
 
 function renderUsageComparisonContent() {
@@ -19165,6 +19255,10 @@ const journalVisibleScopes = new Map();
 const virtualTemporalScopes = new WeakMap();
 let journalRendered = false;
 let journalRequested = false;
+let statisticsJournalRequested = false;
+let statisticsJournalLoaded = false;
+let statisticsJournalEtag = "";
+let statisticsJournalVersion = "";
 let desiredOpenState = null;
 
 function requestHeaders() {
@@ -21013,8 +21107,13 @@ function decorateAccountPanel(scope = journal) {
   applyAccountPanelState(panel);
 }
 
-function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]")) {
+function mountStatisticsAccountPanel(panel = journal.querySelector(":scope > [data-work-log-account-panel]"), { statistics = false } = {}) {
   if (!statisticsAccountPanelHost) return;
+  // The Statistics ETag belongs to the panel delivered by its own request.
+  if (statisticsJournalLoaded && !statistics) {
+    panel?.remove();
+    return;
+  }
   if (panel) statisticsAccountPanelHost.replaceChildren(panel);
   else if (!statisticsAccountPanelHost.querySelector("[data-work-log-account-panel]")) {
     statisticsAccountPanelHost.replaceChildren();
@@ -21034,13 +21133,22 @@ document.addEventListener("click", (event) => {
   if (!panel) return;
   const tab = event.target.closest("[data-work-log-account-period-tab]");
   if (tab) {
+    const trace = window.AgentHubCommandTrace;
+    const statistics = statisticsAccountPanelHost?.contains(panel) && root.dataset.view === "statistics";
+    const started = statistics ? trace.now() : 0;
+    const clientTraceId = statistics ? trace.newId() : "";
     const ranges = accountPanelRanges(panel);
     accountPanelRange = JournalAccountPanel.persistRange(
       localStorage,
       tab.dataset.accountRange,
       ranges,
     );
-    applyAccountPanelState(panel);
+    if (statistics) {
+      const range = accountPanelRange;
+      trace.measure("ui-render", "statistics-account-period", () => applyAccountPanelState(panel), clientTraceId);
+      trace.afterPaint("ui-render", "statistics-account-period-paint", started, clientTraceId, {}, null,
+        () => panel.isConnected && root.dataset.view === "statistics" && accountPanelRange === range);
+    } else applyAccountPanelState(panel);
     return;
   }
   const row = event.target.closest("[data-work-log-account-row]");
@@ -21988,10 +22096,12 @@ async function requestJournal({ force = false, announce = false } = {}) {
       currentVersion = payload.version;
       journalHtml = payload.html ?? "";
       journalSummary = payload.summary ?? null;
-      const template = document.createElement("template");
-      template.innerHTML = journalHtml;
-      mountStatisticsAccountPanel([...template.content.children]
-        .find((child) => child.hasAttribute("data-work-log-account-panel")) ?? null);
+      if (!statisticsJournalLoaded) {
+        const template = document.createElement("template");
+        template.innerHTML = journalHtml;
+        mountStatisticsAccountPanel([...template.content.children]
+          .find((child) => child.hasAttribute("data-work-log-account-panel")) ?? null);
+      }
       await renderJournal();
       persistOpenState();
     }
@@ -22024,18 +22134,68 @@ async function requestJournal({ force = false, announce = false } = {}) {
 }
 
 const journalRefresh = window.AgentHubJournalView.createQueuedJournalRefresh(requestJournal);
+const statisticsJournalRefresh = window.AgentHubJournalView.createQueuedJournalRefresh(async ({ force = false } = {}) => {
+  const trace = window.AgentHubCommandTrace;
+  const clientTraceId = trace.newId();
+  const started = trace.now();
+  try {
+    const headers = await trace.measure("ui-control", "statistics-account-session", async () => {
+      await localSessionReady;
+      return authenticatedRequestHeaders();
+    }, clientTraceId);
+    if (!force && statisticsJournalEtag) headers["If-None-Match"] = statisticsJournalEtag;
+    const response = await trace.http("statistics-account-headers", () => fetch(
+      `/api/journal?view=statistics&clientTraceId=${encodeURIComponent(clientTraceId)}`, { cache: "no-store", headers },
+    ), clientTraceId);
+    if (response.status === 304) return true;
+    const payload = await trace.measure("ui-control", "statistics-account-body", () => response.json(), clientTraceId);
+    if (!response.ok) return false;
+    const rendered = trace.measure("ui-render", "statistics-account-panel", () => {
+      updateJournalSyncStatus(payload.usageSync);
+      if (payload.version && payload.version === statisticsJournalVersion
+        && statisticsAccountPanelHost?.querySelector("[data-work-log-account-panel]")) return null;
+      const template = document.createElement("template");
+      template.innerHTML = payload.html ?? "";
+      const panel = [...template.content.children].find(child => child.hasAttribute("data-work-log-account-panel"));
+      if (panel) mountStatisticsAccountPanel(panel, { statistics: true });
+      else if (payload.view === "statistics") statisticsAccountPanelHost?.replaceChildren();
+      return panel;
+    }, clientTraceId);
+    statisticsJournalLoaded = true;
+    statisticsJournalEtag = response.headers.get("etag") || "";
+    statisticsJournalVersion = payload.version ?? "";
+    const visible = () => root.dataset.view === "statistics" && rendered?.isConnected === true;
+    if (visible()) trace.afterPaint("ui-render", "statistics-account-paint", started, clientTraceId, {}, null, visible);
+    return true;
+  } catch {
+    return false;
+  }
+});
 
 function loadJournal(options = {}) {
   return journalRefresh.refresh(options);
 }
 
-/* Journal payload грузится при первом открытии Журнала или Статистики: сама
- * таблица остаётся ленивой, но Статистике нужны account panel и Sync status. */
 function ensureJournalLoaded() {
   if (journalRequested) return;
   journalRequested = true;
   void loadJournal({ force: true });
   journalPolling?.start();
+}
+
+function ensureStatisticsJournalLoaded() {
+  statisticsJournalRequested = true;
+  void statisticsJournalRefresh.refresh();
+  journalPolling?.start();
+}
+
+function journalRefreshEnabled() {
+  return root.dataset.view === "statistics" ? statisticsJournalRequested : journalRequested;
+}
+
+function refreshVisibleJournal(options) {
+  if (!journalRefreshEnabled()) return;
+  return root.dataset.view === "statistics" ? statisticsJournalRefresh.refresh(options) : loadJournal(options);
 }
 
 refreshButton.addEventListener("click", () => {
@@ -22191,8 +22351,8 @@ journal.addEventListener("keydown", (event) => {
 const journalPolling = !telegramMode && !vscodeMode
   && (Boolean(window.AgentHubAndroid) || Boolean(window.AgentHubBrowserDevice))
   ? window.AgentHubJournalPolling.createBoundedPollingFallback({
-      request: () => loadJournal(),
-      isEnabled: () => journalRequested,
+      request: () => refreshVisibleJournal(),
+      isEnabled: journalRefreshEnabled,
       isOnline: () => navigator.onLine !== false,
       isVisible: () => document.visibilityState !== "hidden",
     })
@@ -22200,7 +22360,7 @@ const journalPolling = !telegramMode && !vscodeMode
 
 if (telegramMode) {
   const polling = setInterval(() => {
-    if (journalRequested) void loadJournal();
+    void refreshVisibleJournal();
   }, 5_000);
   window.addEventListener("pagehide", () => clearInterval(polling), { once: true });
 } else if (!vscodeMode && !window.AgentHubAndroid && !window.AgentHubBrowserDevice) {
@@ -22212,10 +22372,10 @@ if (telegramMode) {
     createSource: () => new EventSource("/events"),
     onReady: () => {
       AgentHub.setConnection("online");
-      if (journalRequested) void loadJournal();
+      void refreshVisibleJournal();
     },
     onChange: () => {
-      if (journalRequested) void loadJournal();
+      void refreshVisibleJournal();
     },
     onError: () => AgentHub.setConnection("connecting"),
   });
@@ -22227,7 +22387,7 @@ if (journalPolling) {
   window.addEventListener("online", () => journalPolling.reconcile());
   window.addEventListener("offline", () => journalPolling.reconcile());
   window.addEventListener("pageshow", () => {
-    if (journalRequested) journalPolling.start();
+    if (journalRefreshEnabled()) journalPolling.start();
   });
   window.addEventListener("pagehide", () => journalPolling.stop());
 }
@@ -22237,7 +22397,7 @@ if (vscodeMode) {
     if (event.origin === "null"
       || (event.source && event.source !== window && event.source !== window.parent && !nativeHost)) return;
     if (event.data?.type === "agenthub:journal-changed") {
-      if (journalRequested) void loadJournal({ force: event.data.force === true });
+      void refreshVisibleJournal({ force: event.data.force === true });
     }
     if (event.data?.type === "theme") applyTheme(event.data.theme);
   });

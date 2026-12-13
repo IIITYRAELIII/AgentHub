@@ -85,7 +85,9 @@ test("Desktop usage history forwards provider and turn-time filters", async () =
   const result = await service.usageHistory({
     range: "30d", maxPoints: 600, provider: "codex", turnTimeMode: "middle",
   });
-  assert.deepEqual(rateLimitCalls, [{ range: "30d" }]);
+  const now = rateLimitCalls[0].nowMs;
+  assert.ok(Number.isFinite(now));
+  assert.deepEqual(rateLimitCalls, [{ range: "30d", nowMs: now, activityOnly: true }]);
   assert.deepEqual(result.params, {
     range: "30d",
     maxPoints: 600,
@@ -93,7 +95,40 @@ test("Desktop usage history forwards provider and turn-time filters", async () =
     accountKey: undefined,
     accountActivity: [{ accountKey: "chatgpt:active", intervals: [] }],
     turnTimeMode: "middle",
+    now,
   });
+});
+
+test("Desktop comparison reads limits once and uses their activity and clock for usage", async () => {
+  const limits = { range: "7d", currentAccount: { key: "current" }, accountActivity: [{ accountKey: "current", intervals: [] }] };
+  const reads = [];
+  const { service } = fixture({
+    readRateLimitHistory: async (params, report) => {
+      reads.push({ limits: params });
+      report?.({ workerReadMs: 2 });
+      return limits;
+    },
+    readUsageHistory: async (params, traceId) => {
+      reads.push({ usage: params, traceId });
+      return { range: params.range, totalCredits: 1 };
+    },
+  });
+  for (const [filters, display, usageAccount] of [[{}, "current", "current"],
+    [{ accountKey: "selected" }, "selected", "selected"], [{ comparisonAllAccounts: true }, "all", ""]]) {
+    const timings = [];
+    const result = await service.usageHistory({
+      range: "7d", turnTimeMode: "middle", includeComparisonLimits: true, ...filters,
+    }, { commandId: "chart-intent", onTiming: value => timings.push(value) });
+    const [limitRead, usageRead] = reads.splice(0);
+    assert.deepEqual(result, { range: "7d", accountKey: display, limits, usage: { range: "7d", totalCredits: 1 } });
+    assert.equal(usageRead.usage.now, limitRead.limits.nowMs);
+    assert.equal(usageRead.usage.accountActivity, limits.accountActivity);
+    assert.equal(usageRead.usage.accountKey, usageAccount);
+    assert.equal(usageRead.usage.provider, "codex");
+    assert.equal(usageRead.traceId, "chart-intent");
+    assert.equal(timings[0].workerReadMs, 2);
+    assert.equal(timings[0].outcome, "succeeded");
+  }
 });
 
 test("Desktop usage history rejects forged activity and preserves an explicit account filter", async () => {
