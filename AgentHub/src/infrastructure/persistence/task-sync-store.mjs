@@ -19,6 +19,7 @@ import { CHAT_HISTORY_VISIBILITY } from "../../domain/history-page-visibility.mj
 import { isCodexAutoCompactionTurnId } from "../../domain/codex-internal-turn.mjs";
 import { rebaseActiveCodexUsers } from "../../domain/canonical-user-messages.mjs";
 import { withoutClaudeManagedTranscriptDuplicates } from "../../domain/claude-transcript.mjs";
+import { mergeTerminalResponseAttachments } from "../../domain/provider-run-terminal.mjs";
 import {
   interstreamOriginAuthor,
   normalizeInterstreamOrigin,
@@ -1825,12 +1826,19 @@ export class LocalTaskSyncStore {
         const responseItemId = typeof history?.responseText === "string" && history.responseText.trim() === text.trim()
           ? history.responseItemId : null;
         const responseAnnotationReferences = committedAnswerReferences({ text }, payload);
+        // History may already have imported generated images for this turn while
+        // the attachment recovery owner is still enriching the terminal.
+        const retainedImages = preview.attachments.filter(attachment => String(attachment?.id ?? "").startsWith("codex-generated-"));
+        const attachments = mergeTerminalResponseAttachments(
+          history?.responseAttachments ?? payload?.completion?.responseAttachments,
+          retainedImages,
+        );
         messages[messages.indexOf(preview)] = {
           ...preview,
           itemId: responseItemId || `${row.id}:agent:final`,
           phase: "final",
           text,
-          attachments: cleanAttachments(history?.responseAttachments ?? payload?.completion?.responseAttachments),
+          attachments: cleanAttachments(attachments),
           ...(responseAnnotationReferences ? { responseAnnotationReferences } : {}),
         };
         restored.set(key, text);

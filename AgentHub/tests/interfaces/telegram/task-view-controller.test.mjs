@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import {
   codexRolloutHistory,
   taskViewMessages,
@@ -1110,6 +1111,52 @@ test("rollout history keeps an image-only assistant result visible", () => {
   assert.equal(exchange.completed, true);
   assert.equal(exchange.messages.at(-1).text, "Изображение");
   assert.equal(exchange.messages.at(-1).attachmentSources.length, 1);
+});
+
+test("completed image-only output stays visible after cached Codex commentary", async () => {
+  const turnId = "019fdbb2-0304-7d32-a5bc-76fb3ff9c0d4";
+  const png = { id: `codex-generated-${"a".repeat(64)}.png`, type: "image/png" };
+  const commentary = { role: "agent", itemId: "msg_commentary", phase: "commentary", text: "Generating the image." };
+  const activityGroups = [{ id: "commentary", phase: "commentary", sourceItemId: commentary.itemId, reasoning: commentary.text }];
+  let retained = [{ id: turnId, answer: "", active: true, completed: false, status: "inProgress",
+    activityGroups, messages: [commentary] }];
+  let activity = {
+    terminalStatusesByTurnId: { [turnId]: "completed" },
+    generatedImageSources: { [turnId]: [{ type: "generated-path", value: "C:/generated/result.png" }] },
+  };
+  const view = controller({
+    findCodexRolloutPath: async () => "C:/rollout.jsonl",
+    readCodexRolloutActivity: async () => activity,
+    readCodexSnapshot: async () => null,
+    attachmentImporter: async () => [png],
+    taskSyncStore: {
+      history: () => structuredClone(retained),
+      recordHistory: (_task, history) => { retained = structuredClone(history); },
+      save: async () => {},
+    },
+  });
+  const browser = {};
+  const lifecycleCode = await readFile(new URL("../../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8");
+  runInNewContext(lifecycleCode, browser);
+  const binding = { provider: "codex", threadId: "thread-image", projectRoot: "C:/repo", chatId: 1 };
+  for (let read = 0; read < 2; read += 1) {
+    const { history: [turn] } = await view.readHistory(binding);
+    const visible = browser.AgentHubMessageLifecycle.historicalMessagesForDisplay({ ...turn, provider: "codex" });
+    assert.equal(turn.completed, true);
+    assert.deepEqual(turn.messages.find(message => message.itemId === commentary.itemId), commentary);
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].itemId, `${turnId}:rollout-agent:image`);
+    assert.equal(visible[0].attachments.length, 1);
+    assert.equal(visible[0].attachments[0].id, png.id);
+  }
+  const final = { id: "msg_final", phase: "final_answer", text: "Here is the image." };
+  retained[0].completedAtRevision = 1;
+  activity = { finalMessages: { [turnId]: final.text }, latestAgentMessages: { [turnId]: final } };
+  const { history: [turn] } = await view.readHistory(binding);
+  const [visible] = browser.AgentHubMessageLifecycle.historicalMessagesForDisplay({ ...turn, provider: "codex" });
+  assert.equal(visible.itemId, final.id);
+  assert.equal(visible.text, final.text);
+  assert.equal(visible.attachments[0].id, png.id);
 });
 
 test("rollout enriches an already completed cached turn with response annotations", async () => {

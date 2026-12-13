@@ -110,7 +110,8 @@ function finalAgentMessage(message) {
   return parentAgentMessage(message) && ["final", "final_answer", "finalAnswer"].includes(message.phase);
 }
 
-function mergeAttachmentSources(currentMessages, rolloutMessages) {
+function mergeAttachmentSources(current, rolloutMessages) {
+  const currentMessages = current.messages;
   const messages = Array.isArray(currentMessages)
     ? currentMessages.map((message) => structuredClone(message))
     : [];
@@ -121,7 +122,11 @@ function mergeAttachmentSources(currentMessages, rolloutMessages) {
       : []).filter((source) => ["generated-path", "display-path"].includes(source?.type));
     if (rolloutMessage?.role !== "agent" || !sources.length) continue;
     let targetIndex = messages.findLastIndex(finalAgentMessage);
-    if (targetIndex < 0) targetIndex = messages.findLastIndex(parentAgentMessage);
+    if (targetIndex < 0) {
+      targetIndex = messages.findLastIndex(message => parentAgentMessage(message) && !message.phase
+        && !current.activityGroups?.some(group => group.sourceItemId === message.itemId
+          && ["commentary", "partial_answer"].includes(group.phase)));
+    }
     if (targetIndex < 0) {
       messages.push(structuredClone(rolloutMessage));
       changed = true;
@@ -230,13 +235,15 @@ function mergeAuthoritativeRolloutTurn(current, rollout) {
     })
     : currentUsers.map((message) => structuredClone(message));
   const committedFinal = current.completed === true && current.completedAtRevision > 0
-    && currentAgents.some(message => finalAgentMessage(message) && message.text);
+    && currentAgents.some(message => finalAgentMessage(message) && message.text
+      && message.itemId !== `${current.id}:rollout-agent:image`);
   const preserveOutcome = committedFinal || (!rollout.answer && current.completed === true);
   const replaceAnswer = Boolean(rollout.answer) && !committedFinal;
+  const previousFinal = currentAgents.findLast(finalAgentMessage);
   const agents = replaceAnswer
     ? retainSubagentReports(currentAgents, rolloutAgents.map((message, index) => mergeMessageAttachments(
       message,
-      currentAgents[index] ?? currentAgents.at(-1),
+      (finalAgentMessage(message) ? previousFinal : null) ?? currentAgents[index] ?? currentAgents.at(-1),
     )))
     : retainSubagentReports(rolloutAgents, currentAgents);
   return {
@@ -422,6 +429,7 @@ export function codexRolloutHistory(activity = {}, { userAuthor = "" } = {}) {
         itemId: `${id}:rollout-agent:image`,
         role: "agent",
         text: "Изображение",
+        ...(completedImage ? { phase: "final_answer" } : {}),
         attachmentSources: generatedImages,
       });
     }
@@ -531,7 +539,7 @@ function mergeCodexHistory(cachedHistory, sourceHistory, rolloutHistory, interna
       current = mergeAuthoritativeRolloutTurn(current, item);
       merged[index] = current;
     }
-    const messagesWithImages = mergeAttachmentSources(current?.messages, item.messages);
+    const messagesWithImages = mergeAttachmentSources(current, item.messages);
     if (messagesWithImages !== current?.messages) {
       current = { ...current, messages: messagesWithImages };
       merged[index] = current;

@@ -17,6 +17,7 @@ import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopTaskHistoryFactory, mergeDurableTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { createCodexAssistantAttachmentImporter } from "../../src/providers/codex/codex-assistant-attachments.mjs";
 
 const task = {
   provider: "codex",
@@ -771,14 +772,21 @@ test("cold Desktop history restores the exact terminal behind a retained rollout
   const mismatchedTurnId = "turn-different-revision";
   const finalAnswer = "Цитата 1\n\nFull final answer.";
   const reference = { index: 1, position: { start: 0, end: 8 } };
-  const image = (id, attachment) => ({ role: "agent", itemId: `${id}:rollout-agent:image`,
-    text: "Изображение", attachments: [attachment] });
+  const image = (id, ...attachments) => ({ role: "agent", itemId: `${id}:rollout-agent:image`,
+    text: "Изображение", attachments });
   const inspection = { id: "codex-displayed-inspection.png", name: "Изображение", type: "image/png" };
   const generated = { id: "codex-generated-final.png", name: "Изображение", type: "image/png" };
+  const generatedFile = path.join(dataDir, "retained.png");
+  const attachmentRoot = path.join(dataDir, "attachments");
+  await writeFile(generatedFile, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9o8CoAAAAASUVORK5CYII=", "base64"));
+  const importer = createCodexAssistantAttachmentImporter({ attachmentRoot, temporaryRoot: dataDir, generatedImageRoot: dataDir });
+  const [retainedImage] = await importer([{ type: "generated-path", value: generatedFile }]);
+  await access(path.join(attachmentRoot, retainedImage.id));
   const completed = { completed: true, status: "completed", completedAtRevision: 1 };
   await store.load();
   await store.recordHistory(binding, [
-    { ...completed, id: turnId, prompt: "Check the result", answer: finalAnswer, messages: [image(turnId, inspection)] },
+    { ...completed, id: turnId, prompt: "Check the result", answer: finalAnswer,
+      messages: [image(turnId, inspection, generated, retainedImage)] },
     { ...completed, id: mismatchedTurnId, completedAtRevision: 2, prompt: "Different revision",
       answer: "Retained answer", messages: [image(mismatchedTurnId, generated)] },
     { ...completed, id: otherTurnId, prompt: "Draw an image", messages: [image(otherTurnId, generated)] },
@@ -818,7 +826,7 @@ test("cold Desktop history restores the exact terminal behind a retained rollout
       assert.equal(agents[0].itemId, responseItemId);
       assert.equal(agents[0].text, finalAnswer);
       assert.deepEqual(agents[0].responseAnnotationReferences, [reference]);
-      assert.deepEqual(agents[0].attachments, [generated]);
+      assert.deepEqual(agents[0].attachments, [generated, retainedImage]);
       assert.equal(turn.terminalRevision, 1);
     }
     const [imageOnly] = focused.items;
