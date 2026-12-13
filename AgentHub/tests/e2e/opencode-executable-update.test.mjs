@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -71,3 +73,58 @@ for (const rollback of [false, true]) {
     } finally { await server.close(); }
   });
 }
+
+test("OpenCode shutdown closes the second bridge before a held candidate can spawn", {
+  skip: !canRun, timeout: 45_000,
+}, async t => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "hub-opencode-shutdown-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const profileDirectory = path.join(directory, "profile");
+  const config = openCodeSettings({ enabled: true, executable: baselinePath }, directory);
+  await install(previous, path.join(directory, baselinePath));
+  const executableSha256 = await install(candidate, path.join(directory, candidatePath));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const abort = new AbortController();
+  const spawned = [];
+  const bridges = [];
+  const listen = net.Server.prototype.listen;
+  t.mock.method(net.Server.prototype, "listen", function (...args) {
+    bridges.push(this);
+    return listen.apply(this, args);
+  });
+  let checks = 0;
+  const server = new OpenCodeServer({ config, profileDirectory,
+    stageUpdate: async () => ({ version: "2.5.1", executableSha256 }),
+    async hostIntegrations() {
+      if (++checks === 2) {
+        entered.resolve();
+        await release.promise;
+      }
+      return {};
+    },
+    spawnServer(executable, args, options) {
+      spawned.push(executable);
+      return spawn(executable, args, options);
+    },
+  });
+  server.listHubTools = () => [];
+  server.callHubTool = async () => assert.fail("Compatibility check invoked a tool");
+  try {
+    await server.connect();
+    const update = server.checkForUpdate({ canSwitch: () => true, signal: abort.signal });
+    await entered.promise;
+    assert.equal(bridges.length, 2);
+    assert.equal(bridges[1].listening, true);
+    abort.abort();
+    const closing = server.close();
+    release.resolve();
+    await Promise.all([update, closing]);
+    assert.deepEqual(spawned, [config.executable]);
+    assert.ok(bridges.every(bridge => !bridge.listening));
+    await assert.rejects(readFile(path.join(profileDirectory, "managed-release.json")), { code: "ENOENT" });
+  } finally {
+    release.resolve();
+    await server.close();
+  }
+});

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, renameSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { authenticodeCommonName, compareCodexVersions, verifyWindowsAuthenticode } from "../../infrastructure/process/codex-executable.mjs";
@@ -75,7 +75,8 @@ async function probeClaude(command, version, directory, signal) {
 }
 
 export function createClaudeExecutableUpdates({ config, environment = process.env, platform = process.platform,
-  arch = process.arch, request = fetch, verifySignature = verifyPublisher, runProbe = probeClaude } = {}) {
+  arch = process.arch, request = fetch, verifySignature = verifyPublisher, runProbe = probeClaude,
+  writeState = writeTextAtomic } = {}) {
   if (platform !== "win32" || arch !== "x64" || (config.claudeExecutable || "claude") !== "claude"
       || config.claudeExecutableArgs?.length || !path.isAbsolute(environment.LOCALAPPDATA || "")) return null;
   const root = path.join(environment.LOCALAPPDATA, "AgentHub", "toolchains", "claude");
@@ -159,16 +160,22 @@ export function createClaudeExecutableUpdates({ config, environment = process.en
         status = "deferred-active-runs";
         return;
       }
-      if (!await matchesRelease(root, prepared, verifySignature)) throw new Error("Prepared Claude Code changed");
-      if (signal.aborted || !isIdle()) return;
-      await writeTextAtomic(stateFile, JSON.stringify(prepared), { renameImpl: (temporary, canonical) => {
+      const candidate = prepared;
+      if (!await matchesRelease(root, candidate, verifySignature)) throw new Error("Prepared Claude Code changed");
+      const deferred = new Error("Claude run entered before executable publication");
+      await writeState(stateFile, JSON.stringify(candidate), { renameImpl: (temporary, canonical) => {
         signal.throwIfAborted();
-        return rename(temporary, canonical);
-      } });
-      if (signal.aborted || !isIdle()) return;
-      active = prepared;
-      prepared = null;
-      status = "current";
+        if (!isIdle()) throw deferred;
+        // The atomic rename and selection share one event-loop step. New runs
+        // can enter during the asynchronous staging write, but not between these.
+        renameSync(temporary, canonical);
+        active = candidate;
+        prepared = null;
+        status = "current";
+      } }).catch(error => {
+        if (error !== deferred) throw error;
+        status = "deferred-active-runs";
+      });
     } catch {
       if (!signal.aborted) {
         failedVersion = prepared?.version ?? failedVersion;

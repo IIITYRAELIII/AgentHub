@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { writeTextAtomic } from "../../../src/infrastructure/persistence/state-store.mjs";
 import { createClaudeExecutableUpdates } from "../../../src/providers/claude/claude-executable-updates.mjs";
 
 test("Claude stages through the configured channel and keeps the selected version during active runs and a failed upgrade",
@@ -49,5 +50,28 @@ test("Claude stages through the configured channel and keeps the selected versio
     await restarted.tick(tick(true));
     assert.equal(restarted.invocation().version, "2.1.20");
     assert.equal(await readFile(stateFile, "utf8"), previous);
+
+    probePassed = true;
+    let activeRun = false;
+    let enterDuringWrite = true;
+    const racing = createClaudeExecutableUpdates({ ...options,
+      writeState: (file, body, { renameImpl }) => writeTextAtomic(file, body, {
+        renameImpl(temporary, canonical) {
+          if (enterDuringWrite) activeRun = true;
+          return renameImpl(temporary, canonical);
+        },
+      }),
+    });
+    await racing.restore();
+    const trySwitch = () => racing.tick({ installedVersion: "2.1.20", signal, isIdle: () => !activeRun });
+    await trySwitch();
+    assert.equal(racing.invocation().version, "2.1.20");
+    assert.equal(await readFile(stateFile, "utf8"), previous);
+    assert.equal(racing.diagnostics().status, "deferred-active-runs");
+    enterDuringWrite = false;
+    activeRun = false;
+    await trySwitch();
+    assert.equal(racing.invocation().version, version);
+    assert.equal(JSON.parse(await readFile(stateFile, "utf8")).version, version);
     assert.equal(createClaudeExecutableUpdates({ ...options, config: { ...config, claudeExecutable: "pinned.exe" } }), null);
   });

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -41,6 +41,18 @@ function sameIdentity(left, right) {
   return sameCoreIdentity(left, right) && sameCodexBundleIdentity(left.bundle, right.bundle);
 }
 
+function standaloneFailureKey(candidate) {
+  return createHash("sha256").update(JSON.stringify([
+    String(candidate.path).toLowerCase(), candidate.version, candidate.sha256, candidate.publisher,
+    candidate.bundle?.codeModeHost, candidate.bundle?.files.map(({ name, sha256 }) => [name, sha256]),
+  ])).digest("hex");
+}
+
+function isRejectedCandidate(candidate, state) {
+  return sameIdentity(candidate, state.failedIdentity)
+    || (candidate?.source === "standalone" && state.standaloneFailures.includes(standaloneFailureKey(candidate)));
+}
+
 function validIdentity(value) {
   return value && typeof value === "object"
     && typeof value.path === "string" && value.path
@@ -71,6 +83,7 @@ function initialState() {
     trustedCandidates: [],
     background: null,
     failedIdentity: null,
+    standaloneFailures: [],
     canary: null,
     lastKnownGoodCanary: null,
     status: "uninitialized",
@@ -167,6 +180,10 @@ export class CodexExecutableUpdateService {
       }
       if (parsed.trustedCandidates != null && (!Array.isArray(parsed.trustedCandidates)
         || parsed.trustedCandidates.some((entry) => !validIdentity(entry)))) throw new Error("invalid trusted identities");
+      if (parsed.standaloneFailures !== undefined && (!Array.isArray(parsed.standaloneFailures)
+        || parsed.standaloneFailures.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)))) {
+        throw new Error("invalid standalone failure identities");
+      }
       const state = { ...initialState(), ...parsed };
       state.lastKnownGoodCanary = safeToolProof(state.lastKnownGoodCanary, state.lastKnownGood)
         ?? safeToolProof(state.canary, state.lastKnownGood);
@@ -216,15 +233,24 @@ export class CodexExecutableUpdateService {
     const verifiedLkg = allowed.find(candidate => sameIdentity(candidate, state.lastKnownGood)) ?? null;
     const legacy = allowed.find(candidate => candidate.source.startsWith("vscode")) ?? null;
     const active = state.lastKnownGood;
-    const direct = allowed.find(entry => entry.source === "standalone"
+    const eligible = allowed.filter(entry => entry.source !== "standalone" || !isRejectedCandidate(entry, state));
+    const direct = eligible.find(entry => entry.source === "standalone"
       && (!active || compareCodexVersions(entry.version, active.version) >= 0));
-    return { candidate: direct ?? allowed[0] ?? null, verifiedLkg, legacy };
+    return { candidate: direct ?? eligible[0] ?? allowed[0] ?? null, verifiedLkg, legacy };
+  }
+
+  #recordFailedCandidate(candidate) {
+    this.#state.failedIdentity = identity(candidate);
+    if (candidate.source === "standalone") {
+      const key = standaloneFailureKey(candidate);
+      if (!this.#state.standaloneFailures.includes(key)) this.#state.standaloneFailures.push(key);
+    }
   }
 
   #usablePrepared(state) {
     const candidate = state.prepared;
     return this.autoUpdateEnabled && validIdentity(candidate) && this.#matchesPin(candidate)
-      && !sameIdentity(candidate, state.failedIdentity);
+      && !isRejectedCandidate(candidate, state);
   }
 
   // Installer observation only. A positive result still requires ordinary
@@ -252,7 +278,7 @@ export class CodexExecutableUpdateService {
     const { candidate, verifiedLkg, legacy } = this.#discoverySelection(discovery.candidates ?? [], state);
     const fallback = verifiedLkg ?? legacy;
     const compatiblePolicy = this.autoUpdateEnabled
-      ? !sameIdentity(candidate, state.failedIdentity) || sameIdentity(candidate, state.active)
+      ? !isRejectedCandidate(candidate, state) || sameIdentity(candidate, state.active)
         || sameIdentity(candidate, verifiedLkg) || Boolean(fallback && !sameIdentity(fallback, candidate))
       : Boolean(fallback);
     if (candidate && compatiblePolicy) return { status: "eligible", rejection };
@@ -481,7 +507,7 @@ export class CodexExecutableUpdateService {
     if (sameIdentity(candidate, verifiedLkg) || sameIdentity(candidate, this.#state.active)) {
       return select(candidate, this.versionPin ? "pinned" : "current");
     }
-    if (sameIdentity(candidate, this.#state.failedIdentity)) {
+    if (isRejectedCandidate(candidate, this.#state)) {
       const fallback = verifiedLkg ?? legacy;
       if (!fallback || sameIdentity(fallback, candidate)) {
         throw new Error(`Codex ${candidate.version} is blocked after a failed compatibility check`);
@@ -533,7 +559,7 @@ export class CodexExecutableUpdateService {
         completedAt: this.now().toISOString(),
         error: error.message,
       };
-      this.#state.failedIdentity = identity(candidate);
+      this.#recordFailedCandidate(candidate);
       this.#state.lastError = error.message;
       const fallback = verifiedLkg ?? legacy;
       if (!fallback || sameIdentity(fallback, candidate)) {
@@ -639,7 +665,7 @@ export class CodexExecutableUpdateService {
         || sameIdentity(candidate, this.#state.prepared)) {
         this.#state.background.status = this.autoUpdateEnabled && sameIdentity(candidate, this.#state.prepared)
           && !sameIdentity(candidate, this.#state.active) ? "prepared-for-next-start" : "current";
-      } else if (sameIdentity(candidate, this.#state.failedIdentity)) {
+      } else if (isRejectedCandidate(candidate, this.#state)) {
         this.#state.background.status = "candidate-blocked";
       } else {
         if (this.#hasActiveCodexRuns()) {
@@ -670,7 +696,7 @@ export class CodexExecutableUpdateService {
           this.#state.background.status = "prepared-for-next-start";
         } catch (error) {
           if (generation !== this.#backgroundGeneration) return;
-          this.#state.failedIdentity = identity(candidate);
+          this.#recordFailedCandidate(candidate);
           this.#state.canary = { identity: identity(candidate), status: "failed", startedAt,
             completedAt: this.now().toISOString(), error: "Background Codex compatibility check failed" };
           throw new Error("Background Codex compatibility check failed");
@@ -706,7 +732,7 @@ export class CodexExecutableUpdateService {
     if (!validIdentity(this.#selection)) return false;
     await this.#load();
     const lost = [error, error?.cause].some(unavailableRecordedIdentity);
-    if (!lost) this.#state.failedIdentity = identity(this.#selection);
+    if (!lost) this.#recordFailedCandidate(this.#selection);
     this.#state.lastError = String(error?.message ?? error);
     const verifiedLkg = this.#state.lastKnownGood;
     if (!verifiedLkg || sameCoreIdentity(verifiedLkg, this.#selection)) {

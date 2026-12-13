@@ -247,7 +247,7 @@ export class OpenCodeServer {
 
   constructor({ config, profileDirectory, credential = () => null, baseURL = OPENAI_ENDPOINT, providerEndpoints = {},
     modelsURL, hostIntegrations = async () => ({}), stageUpdate = stageManagedOpenCodeUpdate,
-    verifyUpdate = verifyManagedOpenCodeUpdate }) {
+    verifyUpdate = verifyManagedOpenCodeUpdate, spawnServer = spawn }) {
     this.config = config;
     this.profileDirectory = profileDirectory;
     this.credential = credential;
@@ -257,6 +257,7 @@ export class OpenCodeServer {
     this.modelsURL = modelsURL;
     this.stageUpdate = stageUpdate;
     this.verifyUpdate = verifyUpdate;
+    this.spawnServer = spawnServer;
     // The vendor uses SHA-1 only to name the cache for a nondefault source.
     const cacheName = modelsURL ? `models-${createHash("sha1").update(modelsURL).digest("hex")}.json` : "models.json";
     this.catalogFile = path.join(profileDirectory, "cache", "opencode", cacheName);
@@ -420,7 +421,7 @@ export class OpenCodeServer {
           },
         });
         const selection = { ...release, profile: path.basename(directory) };
-        const connection = await this.#start(selection, executable);
+        const connection = await this.#start(selection, executable, signal);
         this.#unpublishedConnection = connection;
         await connection.assertHubPlugin(this.profileDirectory);
         signal.throwIfAborted();
@@ -453,7 +454,7 @@ export class OpenCodeServer {
     return true;
   }
 
-  async #start(selectionOverride, executableOverride) {
+  async #start(selectionOverride, executableOverride, signal) {
     if (process.platform !== "win32" || process.arch !== "x64") throw new Error("OpenCode pilot requires Windows x64");
     const records = await this.vault.read();
     const credentials = await this.vault.credentials(records);
@@ -513,43 +514,49 @@ export class OpenCodeServer {
       this.listHubTools(), this.callHubTool, path.join(this.profileDirectory, "hub-tool-catalog.json"),
       v2 ? this.mayUseClaimedWorktree : undefined,
     );
-    if (this.#closing) {
+    let child;
+    try {
+      signal?.throwIfAborted();
+      if (this.#closing) throw new Error("OpenCode is shutting down");
+      const configuration = serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, v2 ? null : hubTools);
+      if (v2) {
+        const { skills, oneC } = await this.hostIntegrations();
+        configuration.agent[AUTO_APPROVE_AGENT] = {
+          mode: "primary",
+          permission: { edit: "allow", bash: "allow" },
+        };
+        if (skills) {
+          configuration.skills = { paths: [skills] };
+          configuration.permission.skill = "allow";
+        }
+        if (oneC) {
+          configuration.mcp = { "1c-mcp": oneC };
+          configuration.permission["1c-mcp_*"] = "allow";
+        }
+        configuration.plugins = [{
+          package: pathToFileURL(v2PluginDirectory).href,
+          options: hubTools?.options,
+        }];
+        if (hubTools) {
+          for (const name of hubTools.names) configuration.permission[name] = "allow";
+          if (hubTools.options.scopedWorktree) configuration.permission.external_directory = "ask";
+        }
+        for (const [provider, key] of credentials) {
+          const name = `AGENT_HUB_KEY_${Buffer.from(provider).toString("hex")}`;
+          env[name] = key;
+          configuration.provider[provider] = { ...configuration.provider[provider], env: [name] };
+        }
+      }
+      env.OPENCODE_CONFIG_CONTENT = JSON.stringify(configuration);
+      signal?.throwIfAborted();
+      if (this.#closing) throw new Error("OpenCode is shutting down");
+      child = this.spawnServer(executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
+        cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch (error) {
       hubTools?.close();
-      throw new Error("OpenCode is shutting down");
+      throw error;
     }
-    const configuration = serverConfiguration(this.config.allowTools, this.baseURL, this.providerEndpoints, v2 ? null : hubTools);
-    if (v2) {
-      const { skills, oneC } = await this.hostIntegrations();
-      configuration.agent[AUTO_APPROVE_AGENT] = {
-        mode: "primary",
-        permission: { edit: "allow", bash: "allow" },
-      };
-      if (skills) {
-        configuration.skills = { paths: [skills] };
-        configuration.permission.skill = "allow";
-      }
-      if (oneC) {
-        configuration.mcp = { "1c-mcp": oneC };
-        configuration.permission["1c-mcp_*"] = "allow";
-      }
-      configuration.plugins = [{
-        package: pathToFileURL(v2PluginDirectory).href,
-        options: hubTools?.options,
-      }];
-      if (hubTools) {
-        for (const name of hubTools.names) configuration.permission[name] = "allow";
-        if (hubTools.options.scopedWorktree) configuration.permission.external_directory = "ask";
-      }
-      for (const [provider, key] of credentials) {
-        const name = `AGENT_HUB_KEY_${Buffer.from(provider).toString("hex")}`;
-        env[name] = key;
-        configuration.provider[provider] = { ...configuration.provider[provider], env: [name] };
-      }
-    }
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(configuration);
-    const child = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
-      cwd: this.profileDirectory, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
-    });
     this.#child = child;
     const lifetime = new AbortController();
     lifetime.signal.addEventListener("abort", () => hubTools?.close(), { once: true });

@@ -91,6 +91,27 @@ test("equal signed standalone Codex replaces VS Code only at idle and remains th
   assert.equal(staged, 3);
 });
 
+test("a failed standalone candidate leaves the previous Codex update channel eligible", async context => {
+  const stateFile = await fixture(context);
+  const current = candidate("0.177.1", "vscode");
+  const direct = candidate("0.177.3", "standalone");
+  const alternative = candidate("0.177.4", "vscode");
+  await writeFile(stateFile, JSON.stringify({ schemaVersion: 1, active: current, lastKnownGood: current }));
+  const checked = [];
+  const ports = { candidates: [alternative, direct, current],
+    runCanary: async entry => {
+      checked.push(entry.path);
+      return { ok: false };
+    },
+  };
+  await service(stateFile, ports).refreshInBackground();
+  await service(stateFile, ports).refreshInBackground();
+  const afterRestart = service(stateFile, ports);
+  await afterRestart.refreshInBackground();
+  assert.deepEqual(checked, [direct.path, alternative.path]);
+  assert.equal(afterRestart.diagnostics().active.path, current.path);
+});
+
 test("background ticks share one activation while discovery and activation are pending", async context => {
   const stateFile = await fixture(context);
   const canary = Promise.withResolvers();
