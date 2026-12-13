@@ -23,6 +23,8 @@ import { projectUsageHistory } from "./usage-history-projection.mjs";
 const store = new WorkLogUsageSyncStore(workerData);
 const journal = new JournalDatabase(workerData.databaseFile, { readOnly: workerData.historyReadOnly });
 const journalOperations = new AsyncSqliteMutationQueue();
+let usageHistoryMigration = null;
+let closing = false;
 const workspaceRequests = new Map();
 const mutationRequests = new Map();
 // One bounded receipt of a verified rendering in this worker lifetime. It
@@ -539,6 +541,8 @@ async function handle(message) {
     case "usage-sync-snapshot": return usageSyncSnapshot(message.payload);
     case "usage-sync-state": return store.usageSyncState();
     case "close": {
+      closing = true;
+      await usageHistoryMigration;
       journal.close();
       return store.close();
     }
@@ -548,6 +552,42 @@ async function handle(message) {
 
 let queue = Promise.resolve();
 parentPort.on("message", (message) => {
+  if (message.type === "migrate-usage-history") {
+    const startedAt = performance.now();
+    const measurements = {
+      workerThreadId: threadId, ledgerPayloadReads: 0, historyMigrationBatches: 0,
+      sqlTransactionMs: 0, sqlMaxTransactionMs: 0, sqlRetries: 0, sqlQueueWaitMs: 0,
+      historyMigrationComplete: 0, historyMigrationReadMs: 0, historyMigrationConflicts: 0,
+      ...(Number.isFinite(message.postedAt) ? { workerRequestTransitMs: Math.max(0, startedAt - message.postedAt) } : {}),
+    };
+    usageHistoryMigration = (async () => {
+      try {
+        while (!closing) {
+          const batch = await journalOperations.run(() => closing ? null : journal.migrateUsageHistoryBatch(), {
+            onTiming: timing => {
+              measurements.sqlRetries += timing.attempts - 1;
+              measurements.sqlQueueWaitMs += timing.queueWaitMs + timing.contentionWaitMs;
+            },
+          });
+          if (!batch) break;
+          measurements.historyMigrationBatches += 1;
+          measurements.historyMigrationReadMs += batch.readMs;
+          measurements.historyMigrationConflicts += Number(Boolean(batch.conflict));
+          measurements.ledgerPayloadReads += batch.payloadReads;
+          measurements.sqlTransactionMs += batch.transactionMs;
+          measurements.sqlMaxTransactionMs = Math.max(measurements.sqlMaxTransactionMs, batch.transactionMs);
+          if (batch.complete) { measurements.historyMigrationComplete = 1; break; }
+          await yieldToWriters();
+        }
+        measurements.durationMs = performance.now() - startedAt;
+        parentPort.postMessage({ id: message.id, value: measurements, replyPostedAt: performance.now() });
+      } catch (error) {
+        measurements.durationMs = performance.now() - startedAt;
+        parentPort.postMessage({ id: message.id, error: serializedError(error, measurements), replyPostedAt: performance.now() });
+      }
+    })();
+    return;
+  }
   if (message.type === "journal-mutation-granted") {
     const request = mutationRequests.get(message.id);
     mutationRequests.delete(message.id);

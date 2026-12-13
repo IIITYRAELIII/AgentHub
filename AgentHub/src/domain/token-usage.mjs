@@ -1,4 +1,4 @@
-const TOKEN_USAGE_FIELDS = [
+export const TOKEN_USAGE_FIELDS = [
   "inputTokens",
   "cachedInputTokens",
   "outputTokens",
@@ -26,7 +26,7 @@ export function restoreMeasuredPricingUsage(record, exact) {
   return { ...record.usage, measuredTokenFields: TOKEN_USAGE_FIELDS.join(",") };
 }
 
-const PRICING_USAGE_FIELDS = [
+export const PRICING_USAGE_FIELDS = [
   "cacheWriteInputTokens",
   "longContextInputTokens",
   "longContextCachedInputTokens",

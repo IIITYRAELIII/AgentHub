@@ -13,6 +13,8 @@ const TRACE_MEASUREMENTS = [
   "sqlBeginRefused", "sqlRolledBack", "sqlCommitted", "sqlRollbackRefused",
   "queueWaitMs", "durationMs", "recordCount", "invalidRecordCount", "eventCount", "factCount",
   "workerRequestTransitMs", "workerReplyTransitMs", "journalOpenMs", "duplicateRecordCount", "ledgerPayloadReads",
+  "indexedHistory", "historyColumnRows", "historyMigrationBatches", "historyMigrationComplete",
+  "historyMigrationReadMs", "historyMigrationConflicts", "historyFactCacheHit",
   "legacyAccountIndexMs", "legacyAccountUpdateMs", "legacyAccountRowsUpdated",
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs", "fullTurnReadMs",
@@ -47,6 +49,7 @@ export class WorkLogUsageSyncWorkerStore {
   #lastUsageHistory = null;
   #historyWorkerOptions;
   #historyInitialization = null;
+  #historyMigration = null;
   #historyStore = null;
   #historyPending = 0;
   #traceService = null;
@@ -100,6 +103,12 @@ export class WorkLogUsageSyncWorkerStore {
   setTraceService(service) {
     this.#traceService = service;
     this.#historyStore?.setTraceService(service);
+  }
+
+  prepareUsageHistoryColumns({ traceCommandId = "" } = {}) {
+    this.#historyMigration ??= this.#request("migrate-usage-history", {}, { traceCommandId })
+      .finally(() => { this.#historyMigration = null; });
+    return this.#historyMigration;
   }
 
   #startTrace(type, id, traceCommandId = "") {
@@ -158,6 +167,9 @@ export class WorkLogUsageSyncWorkerStore {
       return this.#historyInitialization.then(async store => {
         const history = await store.usageHistory(payload, { workspaceResolver, traceCommandId });
         this.#lastUsageHistory = { ...store.#lastUsageHistory, totalMs: performance.now() - startedAt };
+        if (this.#lastUsageHistory.indexedHistory === 0) {
+          void this.prepareUsageHistoryColumns({ traceCommandId }).catch(() => {});
+        }
         return history;
       }).finally(() => { this.#historyPending -= 1; });
     }

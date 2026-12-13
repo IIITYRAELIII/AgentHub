@@ -14,13 +14,16 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   const health = { live: true, ready: true, degraded: true, process: { releaseId: "installed" },
     installerCutover: { admissionClosed: false } };
   const bootstrap = boundPort();
+  const usageMigration = Promise.withResolvers();
   const { createExecutionBootstrapPhase } = await importCompositionWithPorts(
     new URL("../../src/composition/execution-bootstrap-phase-composition.mjs", import.meta.url), {
+      "../application/installer-cutover.mjs": { settlePreApplyInstallerRecovery: async () => {} },
+      "../runtime/local-window-panel-upgrade.mjs": { upgradePanelAfterLocalLaunch: async () => {} },
       "./runtime-orchestration-composition.mjs": { createRuntimeOrchestrationComposition: (input) => {
         runtimeInput = input;
         return { runtimeResources: resources, runRecovery: {
           recoverAll: (...args) => events.push(["recover", ...args]),
-        }, stopRuntimeTimers() {}, startRuntimeTimers() {} };
+        }, stopRuntimeTimers() {}, startRuntimeTimers() { events.push(["timers"]); } };
       } },
       "./telegram-runtime-composition.mjs": { createTelegramRuntimeComposition: (input) => {
         telegramInput = input;
@@ -34,7 +37,12 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
     config: { dataDir: import.meta.dirname, components: { telegram: true } }, root: import.meta.dirname,
     runtimeCommandRoot: import.meta.dirname, settings: {},
     selection: { hostState: { stopping: false }, providerTitle: () => "Codex", selectedProjectRoot: () => "project" },
-    infrastructure: { hubMcpService: { async call(name, args) {
+    infrastructure: { startupTraceId: "startup-id", workLogUsageStore: {
+      prepareUsageHistoryColumns: (id) => {
+        events.push(["usage-migration", id]);
+        return usageMigration.promise;
+      },
+    }, hubMcpService: { async call(name, args) {
       sends.push({ name, args });
       return { delivery: { accepted: true } };
     } } },
@@ -96,4 +104,7 @@ test("execution phase shares recovery and Telegram with bootstrap and keeps opti
   } }]);
   await bootstrapInput.prepareStartupCommandAdmission({ startupTraceId: "startup" });
   assert.deepEqual(events.at(-1), ["admission", "startup"]);
+  await bootstrapInput.startRuntimeTimers();
+  assert.deepEqual(events.slice(-2), [["usage-migration", "startup-id"], ["timers"]]);
+  usageMigration.resolve();
 });

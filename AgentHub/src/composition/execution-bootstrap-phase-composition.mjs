@@ -424,6 +424,7 @@ export function createExecutionBootstrapPhase({
     retryNotifications: api.retryPendingTurnEndNotifications,
     restoreBackgroundJobs: () => provider.backgroundJobs.restore(),
     startRuntimeTimers: async () => {
+      void infrastructure.workLogUsageStore?.prepareUsageHistoryColumns?.(infrastructure.startupTraceId)?.catch(() => {});
       void openFirstChromiumApp();
       void upgradePanelAfterLocalLaunch({ runtimeRoot: runtimeCommandRoot }).catch(error => {
         console.error("Cannot upgrade the local management panel:", error.message);

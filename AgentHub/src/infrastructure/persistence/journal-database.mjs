@@ -14,6 +14,10 @@ import { applyLedgerDelta } from "./incremental-ledger.mjs";
 import { readJsonWithBackup } from "./state-store.mjs";
 import { configureTaskTurnProjection } from "./task-turn-projection.mjs";
 import { claimCustodyNamespaces, withClaimCustodySqlPermit } from "./claim-custody-fence.mjs";
+import {
+  configureJournalUsageHistory, journalUsageHistoryQuery, journalUsageHistoryReady,
+  journalUsageHistoryWriter, saveJournalUsageHistoryBatch, stageJournalUsageHistoryBatch, usageHistoryRecord,
+} from "./journal-usage-history-columns.mjs";
 
 const SCHEMA_VERSION = 3;
 const LEDGER_VERSION = 9;
@@ -178,6 +182,7 @@ function configure(database) {
       END;
     `);
     configureTaskTurnProjection(database);
+    configureJournalUsageHistory(database);
     database.exec("COMMIT");
   } catch (error) {
     try {
@@ -320,6 +325,14 @@ function ledgerVersion(database) {
   return Number(database.prepare(
     "SELECT value FROM journal_store_meta WHERE key = 'ledger_version'",
   ).get()?.value ?? LEDGER_VERSION) || LEDGER_VERSION;
+}
+
+export function journalUsageHistoryRepairWriter(database) {
+  if (!tableExists(database, "journal_usage_history")) return () => {};
+  const { save } = journalUsageHistoryWriter(database, ledgerVersion(database));
+  return (provider, threadId, turnId, json) => save(provider, threadId, turnId, parseLedgerRecord({
+    provider, thread_id: threadId, turn_id: turnId, record_json: json,
+  }));
 }
 
 function revisionOf(database) {
@@ -551,7 +564,7 @@ function writeProjection(database, payload, {
 }
 
 function insertRecordStatement(database) {
-  return journalRecordStatement(database, `
+  const insert = journalRecordStatement(database, `
     INSERT INTO journal_records
       (provider, thread_id, turn_id, project_root, task_thread_id, completed_at_ms, observed_at_ms,
        changed_revision, record_json)
@@ -564,20 +577,15 @@ function insertRecordStatement(database) {
       changed_revision = excluded.changed_revision,
       record_json = excluded.record_json
   `);
-}
-
-function insertRow(statement, row, changedRevision) {
-  statement.run(
-    row.provider,
-    row.threadId,
-    row.turnId,
-    row.projectRoot,
-    row.taskThreadId,
-    row.completedAtMs,
-    row.observedAtMs,
-    changedRevision,
-    row.json,
-  );
+  const { save: writeHistory } = journalUsageHistoryWriter(database, ledgerVersion(database));
+  return (row, changedRevision) => {
+    const result = insert.run(
+      row.provider, row.threadId, row.turnId, row.projectRoot, row.taskThreadId,
+      row.completedAtMs, row.observedAtMs, changedRevision, row.json,
+    );
+    writeHistory(row.provider, row.threadId, row.turnId, row.record);
+    return result;
+  };
 }
 
 async function readStableLegacyLedger(target) {
@@ -777,21 +785,85 @@ export class JournalDatabase {
     await this.#open();
   }
 
+  #usageHistoryMigrationConflict = false;
+
+  async migrateUsageHistoryBatch(batchSize = 12) {
+    const database = await this.#open();
+    const dataVersion = database.prepare("PRAGMA data_version");
+    const snapshot = dataVersion.get().data_version;
+    // Normally read and parse large bodies without a write lock. After a
+    // concurrent commit, advance a single row under the lock so continuous
+    // writes to the same database cannot starve migration.
+    const serializeOne = this.#usageHistoryMigrationConflict;
+    database.exec(serializeOne ? "BEGIN IMMEDIATE" : "BEGIN");
+    let lockedAt = serializeOne ? performance.now() : null;
+    try {
+      const readAt = performance.now();
+      const version = ledgerVersion(database);
+      const batch = stageJournalUsageHistoryBatch(database, version, parseLedgerRecord, serializeOne ? 1 : batchSize);
+      const readMs = performance.now() - readAt;
+      const payloadReads = batch?.payloadReads ?? 0;
+      if (batch && !serializeOne) {
+        database.exec("COMMIT");
+        database.exec("BEGIN IMMEDIATE");
+        lockedAt = performance.now();
+        if (dataVersion.get().data_version !== snapshot) {
+          database.exec("ROLLBACK");
+          this.#usageHistoryMigrationConflict = true;
+          return { complete: false, conflict: true, payloadReads, readMs, transactionMs: performance.now() - lockedAt };
+        }
+      }
+      const complete = !batch || saveJournalUsageHistoryBatch(database, version, batch);
+      database.exec("COMMIT");
+      this.#usageHistoryMigrationConflict = false;
+      return { complete, payloadReads, readMs, transactionMs: lockedAt === null ? 0 : performance.now() - lockedAt };
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   #usageHistoryAccounting = null;
 
-  async loadUsageHistory({ fromMs, toMs, readFacts, projectRecord, projectScope = "", measurements }) {
+  async loadUsageHistory({ fromMs, toMs, columns = null, readFacts, projectRecord, projectScope = "", measurements }) {
     const openingAt = performance.now();
     let database;
     try { database = await this.#open(); }
     finally { measurements.journalOpenMs = performance.now() - openingAt; }
     database.exec("BEGIN");
     try {
+      const useColumns = Boolean(columns && journalUsageHistoryReady(database));
+      measurements.indexedHistory = Number(useColumns);
       const factsAt = performance.now();
       let facts;
-      try { facts = readFacts(database); }
+      try { facts = readFacts(database, useColumns); }
       finally { measurements.factsReadMs = performance.now() - factsAt; }
       const ledgerAt = performance.now();
       try {
+        measurements.ledgerPayloadReads = 0;
+        measurements.duplicateRecordCount = 0;
+        measurements.normalizeMs = 0;
+        measurements.invalidRecordCount = 0;
+        if (useColumns) {
+          const { sql, args } = journalUsageHistoryQuery({ fromMs, ...columns });
+          const query = database.prepare(sql);
+          // Preserve SQLite integers outside the safe-number range until
+          // reconstruction converts them back to the original JS counters.
+          query.setReadBigInts(true);
+          const turns = {};
+          let rows = 0;
+          for (const row of query.iterate(...args)) {
+            const record = usageHistoryRecord(row);
+            turns[ledgerKey(record)] = record;
+            rows += 1;
+          }
+          measurements.historyColumnRows = rows;
+          database.exec("COMMIT");
+          this.#usageHistoryAccounting = null;
+          return { turns, duplicates: {}, facts };
+        }
+        // An upgrade can serve history while its checkpoint is incomplete.
+        // A snapshot with a complete scan and an empty dirty queue skips this path.
         // Start/middle accounting may use an earlier point than completion.
         // A missing indexed date is kept for the canonical parser and undated totals.
         const dated = toMs === null ? "completed_at_ms >= ?" : "completed_at_ms BETWEEN ? AND ?";
@@ -811,11 +883,12 @@ export class JournalDatabase {
         const version = ledgerVersion(database);
         const revision = revisionOf(database);
         const retain = keys && projectRecord;
+        const dataVersion = retain ? database.prepare("PRAGMA data_version").get().data_version : null;
         const previous = this.#usageHistoryAccounting;
         // Historical account repair advances the ledger revision even when it
         // leaves individual row revisions alone. Reuse only the exact snapshot.
         const reusable = retain && previous?.scope === projectScope && previous.version === version
-          && previous.revision === revision ? previous.records : null;
+          && previous.revision === revision && previous.dataVersion === dataVersion ? previous.records : null;
         const retained = new Map();
         const projectInto = (target, key, getRow) => {
           let entry = reusable?.get(key);
@@ -831,10 +904,6 @@ export class JournalDatabase {
           if (entry.record) target[ledgerKey(entry.record)] = entry.record;
           if (entry.invalid) measurements.invalidRecordCount += 1;
         };
-        measurements.ledgerPayloadReads = 0;
-        measurements.duplicateRecordCount = 0;
-        measurements.normalizeMs = 0;
-        measurements.invalidRecordCount = 0;
         const turns = {};
         const duplicates = {};
         // Sort covering-index keys before fetching bodies. Sorting the JSON
@@ -861,7 +930,7 @@ export class JournalDatabase {
           }
         }
         database.exec("COMMIT");
-        if (retain) this.#usageHistoryAccounting = { scope: projectScope, version, revision, records: retained };
+        if (retain) this.#usageHistoryAccounting = { scope: projectScope, version, revision, dataVersion, records: retained };
         return { turns, duplicates, facts };
       } finally {
         measurements.ledgerReadMs = Math.max(0, performance.now() - ledgerAt - (measurements.normalizeMs ?? 0));
@@ -1114,12 +1183,13 @@ export class JournalDatabase {
       }
       database.exec("DELETE FROM journal_records");
       const nextRevision = current + 1;
-      const insert = insertRecordStatement(database);
-      for (const row of rows) insertRow(insert, row, nextRevision);
       database.prepare(`
         INSERT INTO journal_store_meta (key, value) VALUES ('ledger_version', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
       `).run(String(Number(ledger?.version) || LEDGER_VERSION));
+      const insert = insertRecordStatement(database);
+      for (const row of rows) insert(row, nextRevision);
+      database.exec("UPDATE journal_usage_history_state SET complete = 1 WHERE id = 1 AND complete = 0");
       revision = advanceRevision(database);
       writeStoreMetadataValue(database, "journal_ingest_reset_revision", revision);
       database.exec("COMMIT");
@@ -1255,7 +1325,7 @@ export class JournalDatabase {
         }
         const nextRevision = currentRevision + 1;
         const insert = insertRecordStatement(database);
-        for (const row of rows) insertRow(insert, row, nextRevision);
+        for (const row of rows) insert(row, nextRevision);
         revision = advanceRevision(database);
         database.exec("COMMIT");
         timing.lockReleasedAtMs = Date.now();
@@ -1373,20 +1443,12 @@ export class JournalDatabase {
         if (nextKeys.has(ledgerKey(identity))) continue;
         deleted += Number(remove.run(identity.provider, identity.threadId, identity.turnId).changes) || 0;
       }
+      database.prepare(`
+        INSERT INTO journal_store_meta (key, value) VALUES ('ledger_version', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(String(Number(snapshot.delta.value?.version) || LEDGER_VERSION));
       const insert = insertRecordStatement(database);
-      for (const row of snapshot.rows) {
-        upserted += Number(insert.run(
-          row.provider,
-          row.threadId,
-          row.turnId,
-          row.projectRoot,
-          row.taskThreadId,
-          row.completedAtMs,
-          row.observedAtMs,
-          nextRevision,
-          row.json,
-        ).changes) || 0;
-      }
+      for (const row of snapshot.rows) upserted += Number(insert(row, nextRevision).changes) || 0;
       database.prepare("DELETE FROM journal_import_records WHERE import_key = ?")
         .run(LEGACY_IMPORT_KEY);
       const track = database.prepare(`
@@ -1397,10 +1459,6 @@ export class JournalDatabase {
       for (const row of snapshot.rows) {
         track.run(LEGACY_IMPORT_KEY, row.provider, row.threadId, row.turnId, sha256(row.json));
       }
-      database.prepare(`
-        INSERT INTO journal_store_meta (key, value) VALUES ('ledger_version', ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-      `).run(String(Number(snapshot.delta.value?.version) || LEDGER_VERSION));
       const importedAt = new Date().toISOString();
       database.prepare(`
         INSERT INTO journal_imports

@@ -6,13 +6,16 @@ import {
 import { accountingRecord } from "../application/incremental-journal-projection.mjs";
 import { usageTurnFactId } from "../domain/usage-facts.mjs";
 
-// Reads the canonical ledger; this is not a separately materialized usage cache.
+// Journal columns and sync facts are read from the same WAL snapshot.
 export async function projectUsageHistory({ journal, store, payload, resolveWorkspaces, measurements }) {
   const window = usageHistoryWindow(payload.range, payload.now, payload.turnTimeMode);
   const { turns, duplicates, facts } = await journal.loadUsageHistory({
     fromMs: window.fromMs,
     toMs: window.normalizedTimeMode === "end" ? window.toMs : null,
-    readFacts: database => store.readHistoryFacts(database, payload.localDeviceId),
+    columns: {
+      toMs: window.toMs, turnTimeMode: window.normalizedTimeMode, provider: payload.provider, accountKey: payload.accountKey,
+    },
+    readFacts: (database, indexed) => store.readHistoryFacts(database, payload.localDeviceId, indexed, measurements),
     projectScope: payload.defaultProjectRoot,
     projectRecord: (record, version) => accountingRecord(record, payload.defaultProjectRoot, version),
     measurements,
