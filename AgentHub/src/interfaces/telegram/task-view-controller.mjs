@@ -102,6 +102,14 @@ function mergeDurableHistory(cachedHistory, sourceHistory, {
   return chronological ? chronologicalTurns(merged) : merged;
 }
 
+function parentAgentMessage(message) {
+  return message?.role === "agent" && message.kind !== "subagent";
+}
+
+function finalAgentMessage(message) {
+  return parentAgentMessage(message) && ["final", "final_answer", "finalAnswer"].includes(message.phase);
+}
+
 function mergeAttachmentSources(currentMessages, rolloutMessages) {
   const messages = Array.isArray(currentMessages)
     ? currentMessages.map((message) => structuredClone(message))
@@ -112,11 +120,8 @@ function mergeAttachmentSources(currentMessages, rolloutMessages) {
       ? rolloutMessage.attachmentSources
       : []).filter((source) => ["generated-path", "display-path"].includes(source?.type));
     if (rolloutMessage?.role !== "agent" || !sources.length) continue;
-    let targetIndex = messages.findIndex((message) => (
-      message?.role === "agent"
-      && String(message?.text ?? "").trim() === String(rolloutMessage.text ?? "").trim()
-    ));
-    if (targetIndex < 0) targetIndex = messages.findLastIndex((message) => message?.role === "agent");
+    let targetIndex = messages.findLastIndex(finalAgentMessage);
+    if (targetIndex < 0) targetIndex = messages.findLastIndex(parentAgentMessage);
     if (targetIndex < 0) {
       messages.push(structuredClone(rolloutMessage));
       changed = true;
@@ -224,12 +229,16 @@ function mergeAuthoritativeRolloutTurn(current, rollout) {
       snapshotAuthority: userMessageSnapshotAuthority(rollout),
     })
     : currentUsers.map((message) => structuredClone(message));
-  const agents = rolloutAgents.length
-    ? rolloutAgents.map((message, index) => mergeMessageAttachments(
+  const committedFinal = current.completed === true && current.completedAtRevision > 0
+    && currentAgents.some(message => finalAgentMessage(message) && message.text);
+  const preserveOutcome = committedFinal || (!rollout.answer && current.completed === true);
+  const replaceAnswer = Boolean(rollout.answer) && !committedFinal;
+  const agents = replaceAnswer
+    ? retainSubagentReports(currentAgents, rolloutAgents.map((message, index) => mergeMessageAttachments(
       message,
       currentAgents[index] ?? currentAgents.at(-1),
-    ))
-    : currentAgents.map((message) => structuredClone(message));
+    )))
+    : retainSubagentReports(rolloutAgents, currentAgents);
   return {
     ...current,
     userMessageSnapshotAuthority: mergedUserMessageSnapshotAuthority(
@@ -240,11 +249,11 @@ function mergeAuthoritativeRolloutTurn(current, rollout) {
     ...(hasActualRolloutUser && rollout.prompt && !hasCanonicalUserMessages(currentUsers)
       ? { prompt: rollout.prompt }
       : {}),
-    ...(rollout.answer ? { answer: rollout.answer } : {}),
-    status: rollout.status || current?.status,
-    active: Boolean(rollout.active),
-    completed: Boolean(rollout.completed),
-    messages: [...users, ...retainSubagentReports(currentAgents, agents)],
+    ...(replaceAnswer ? { answer: rollout.answer } : {}),
+    status: preserveOutcome ? current.status : rollout.status || current.status,
+    active: preserveOutcome ? current.active : Boolean(rollout.active),
+    completed: preserveOutcome ? current.completed : Boolean(rollout.completed),
+    messages: [...users, ...agents],
     ...(rollout.activityGroups?.length
       ? {
         activityGroups: structuredClone(rollout.activityGroups),
@@ -271,24 +280,33 @@ async function materializeHistoryAttachments(history, importer) {
         ));
       if (!sources.length) return;
       const imported = await importer(sources);
+      const importedAttachments = Array.isArray(imported) ? imported : [];
+      const unavailableDisplays = new Set(importedAttachments.filter(attachment => attachment?.missing === true
+        && String(attachment.id ?? "").startsWith("codex-displayed-")).map(attachment => attachment.id));
       const attachments = (Array.isArray(message.attachments) ? message.attachments : [])
         .filter((attachment) => (
           message?.role !== "agent"
-          || !String(attachment?.id ?? "").startsWith("codex-viewed-")
+          || (!String(attachment?.id ?? "").startsWith("codex-viewed-") && !unavailableDisplays.has(attachment?.id))
         ))
         .map((attachment) => ({ ...attachment }));
       const known = new Set(attachments.map((attachment) => String(attachment?.id ?? "")));
-      for (const attachment of Array.isArray(imported) ? imported : []) {
+      for (const attachment of importedAttachments) {
         const id = String(attachment?.id ?? "");
-        if (id && !known.has(id)) {
+        if (id && !known.has(id) && (message.role !== "agent" || !unavailableDisplays.has(id))) {
           attachments.push({ ...attachment });
           known.add(id);
         }
       }
       if (attachments.length) message.attachments = attachments;
+      else if (message.role === "agent") delete message.attachments;
       delete message.attachmentSources;
     })
   )));
+  for (const turn of history) {
+    if (!Array.isArray(turn.messages)) continue;
+    turn.messages = turn.messages.filter(message => message.itemId !== `${turn.id}:rollout-agent:image`
+      || message.attachments?.length || message.attachmentSources?.length);
+  }
 }
 
 const CODEX_TURN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -379,19 +397,23 @@ export function codexRolloutHistory(activity = {}, { userAuthor = "" } = {}) {
       .map((item) => ({ ...item }));
     const trace = Array.isArray(activityGroups[id]) ? structuredClone(activityGroups[id]) : [];
     if (!projectedMessages.length && !answer && !generatedImages.length && !trace.length) return [];
-    const completed = Boolean(finalAnswer);
+    const completedImage = !answer && generatedImages.length > 0
+      && activity.terminalStatusesByTurnId?.[id] === "completed";
+    const completed = Boolean(finalAnswer || completedImage);
     const active = !completed && activeTurnIds.has(id);
     // A rollout with a visible answer can still omit the input. The command
     // or a later provider user observation owns that message.
     const prompt = users[0]?.text ?? "";
     const messages = [...projectedMessages];
     if (answer) {
-      const responseItem = !completed ? activity.latestAgentMessages?.[id] : null;
+      const latestItem = activity.latestAgentMessages?.[id];
+      const responseItem = !finalAnswer || (latestItem?.phase === "final_answer" && latestItem.text === finalAnswer)
+        ? latestItem : null;
       messages.push({
-        itemId: responseItem?.id || `${id}:rollout-agent:${completed ? "final" : "latest"}`,
+        itemId: responseItem?.id || `${id}:rollout-agent:${finalAnswer ? "final" : "latest"}`,
         role: "agent",
         text: answer,
-        ...(completed ? { phase: "final_answer" } : responseItem ? { phase: responseItem.phase } : {}),
+        ...(finalAnswer ? { phase: "final_answer" } : responseItem ? { phase: responseItem.phase } : {}),
         responseAnnotationReferences: structuredClone(responseAnnotationReferences),
         ...(generatedImages.length ? { attachmentSources: generatedImages } : {}),
       });
