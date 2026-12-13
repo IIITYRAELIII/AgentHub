@@ -152,7 +152,7 @@ function configure(database) {
     journalRecordStatement(database, `
       UPDATE journal_records
       SET observed_at_ms = completed_at_ms
-      WHERE observed_at_ms IS NULL
+      WHERE observed_at_ms IS NULL AND completed_at_ms IS NOT NULL
     `).run();
     database.exec(`
       CREATE INDEX IF NOT EXISTS journal_records_observed_idx
@@ -293,6 +293,33 @@ function recordRow(record, key = "", options = {}) {
     observedAtMs: Number.isFinite(observedAtMs) ? observedAtMs : null,
     json: JSON.stringify(normalized),
   };
+}
+
+const USAGE_RECORD_JSON = "CASE WHEN json_valid(record_json) THEN json_remove(record_json, '$.diff') ELSE record_json END";
+
+function readLedgerRecords(rows) {
+  const turns = {};
+  for (const row of rows) {
+    const record = parseLedgerRecord(row);
+    if (record) turns[ledgerKey(record)] = record;
+  }
+  return turns;
+}
+
+function parseLedgerRecord(row) {
+  try {
+    return normalizedRecord(JSON.parse(row.record_json),
+      ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id }));
+  } catch {
+    // SQLite keeps malformed source rows available for explicit repair.
+    return null;
+  }
+}
+
+function ledgerVersion(database) {
+  return Number(database.prepare(
+    "SELECT value FROM journal_store_meta WHERE key = 'ledger_version'",
+  ).get()?.value ?? LEDGER_VERSION) || LEDGER_VERSION;
 }
 
 function revisionOf(database) {
@@ -737,27 +764,112 @@ export class JournalDatabase {
     };
   }
 
-  async loadLedger({ usageHistory = false } = {}) {
+  async loadLedger() {
     const database = await this.#open();
-    const turns = {};
-    for (const row of database.prepare(`
-      SELECT provider, thread_id, turn_id,
-        ${usageHistory ? "CASE WHEN json_valid(record_json) THEN json_remove(record_json, '$.diff') ELSE record_json END" : "record_json"} AS record_json
+    const turns = readLedgerRecords(database.prepare(`
+      SELECT provider, thread_id, turn_id, record_json
       FROM journal_records ORDER BY provider, thread_id, turn_id
-    `).iterate()) {
+    `).iterate());
+    return { version: ledgerVersion(database), turns };
+  }
+
+  async prepareUsageHistoryRead() {
+    await this.#open();
+  }
+
+  #usageHistoryAccounting = null;
+
+  async loadUsageHistory({ fromMs, toMs, readFacts, projectRecord, projectScope = "", measurements }) {
+    const openingAt = performance.now();
+    let database;
+    try { database = await this.#open(); }
+    finally { measurements.journalOpenMs = performance.now() - openingAt; }
+    database.exec("BEGIN");
+    try {
+      const factsAt = performance.now();
+      let facts;
+      try { facts = readFacts(database); }
+      finally { measurements.factsReadMs = performance.now() - factsAt; }
+      const ledgerAt = performance.now();
       try {
-        const record = normalizedRecord(JSON.parse(row.record_json),
-          ledgerKey({ provider: row.provider, threadId: row.thread_id, turnId: row.turn_id }));
-        if (record) turns[ledgerKey(record)] = record;
-      } catch {
-        // Invalid rows cannot be returned as canonical records. SQLite keeps
-        // the original JSON available for a separate repair/audit.
+        // Start/middle accounting may use an earlier point than completion.
+        // A missing indexed date is kept for the canonical parser and undated totals.
+        const dated = toMs === null ? "completed_at_ms >= ?" : "completed_at_ms BETWEEN ? AND ?";
+        const bounds = fromMs === null ? [] : toMs === null ? [fromMs] : [fromMs, toMs];
+        const all = `
+          SELECT provider, thread_id, turn_id, ${USAGE_RECORD_JSON} AS record_json
+          FROM journal_records`;
+        const point = database.prepare(`${all} WHERE provider = ? AND thread_id = ? AND turn_id = ?`);
+        const keys = fromMs === null ? null : database.prepare(`
+          SELECT provider, thread_id, turn_id FROM journal_records INDEXED BY journal_records_completed_idx
+          WHERE ${dated}
+          UNION ALL
+          SELECT provider, thread_id, turn_id FROM journal_records INDEXED BY journal_records_completed_idx
+          WHERE completed_at_ms IS NULL
+          ORDER BY provider, thread_id, turn_id
+        `).iterate(...bounds);
+        const version = ledgerVersion(database);
+        const revision = revisionOf(database);
+        const retain = keys && projectRecord;
+        const previous = this.#usageHistoryAccounting;
+        // Historical account repair advances the ledger revision even when it
+        // leaves individual row revisions alone. Reuse only the exact snapshot.
+        const reusable = retain && previous?.scope === projectScope && previous.version === version
+          && previous.revision === revision ? previous.records : null;
+        const retained = new Map();
+        const projectInto = (target, key, getRow) => {
+          let entry = reusable?.get(key);
+          if (!entry) {
+            measurements.ledgerPayloadReads += 1;
+            const parsed = parseLedgerRecord(getRow());
+            const normalizeAt = performance.now();
+            const record = parsed && projectRecord ? projectRecord(parsed, version) : parsed;
+            measurements.normalizeMs += performance.now() - normalizeAt;
+            entry = { record, invalid: Boolean(parsed && !record) };
+          }
+          if (retain) retained.set(key, entry);
+          if (entry.record) target[ledgerKey(entry.record)] = entry.record;
+          if (entry.invalid) measurements.invalidRecordCount += 1;
+        };
+        measurements.ledgerPayloadReads = 0;
+        measurements.duplicateRecordCount = 0;
+        measurements.normalizeMs = 0;
+        measurements.invalidRecordCount = 0;
+        const turns = {};
+        const duplicates = {};
+        // Sort covering-index keys before fetching bodies. Sorting the JSON
+        // would materialize it in SQLite's sorter.
+        const selected = keys ?? database.prepare(`${all} ORDER BY provider, thread_id, turn_id`).iterate();
+        for (const row of selected) {
+          const identity = { provider: row.provider, threadId: row.thread_id, turnId: row.turn_id };
+          projectInto(turns, ledgerKey(identity), () => keys
+            ? point.get(identity.provider, identity.threadId, identity.turnId) : row);
+        }
+        const remoteIds = new Set(facts.flatMap(fact => fact.type === "turn" ? [fact.eventId] : []));
+        if (keys && remoteIds.size) {
+          // A copy on a different device can carry a different completion time.
+          // Read omitted keys from the covering index and open JSON only for matches.
+          const omitted = database.prepare(`
+            SELECT provider, thread_id, turn_id FROM journal_records
+            INDEXED BY journal_records_completed_idx WHERE NOT (${dated})
+          `);
+          for (const { provider, thread_id: threadId, turn_id: turnId } of omitted.iterate(...bounds)) {
+            const identity = { provider, threadId, turnId };
+            if (!remoteIds.has(usageTurnFactId(identity))) continue;
+            measurements.duplicateRecordCount += 1;
+            projectInto(duplicates, ledgerKey(identity), () => point.get(provider, threadId, turnId));
+          }
+        }
+        database.exec("COMMIT");
+        if (retain) this.#usageHistoryAccounting = { scope: projectScope, version, revision, records: retained };
+        return { turns, duplicates, facts };
+      } finally {
+        measurements.ledgerReadMs = Math.max(0, performance.now() - ledgerAt - (measurements.normalizeMs ?? 0));
       }
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
     }
-    const version = Number(database.prepare(
-      "SELECT value FROM journal_store_meta WHERE key = 'ledger_version'",
-    ).get()?.value ?? LEDGER_VERSION) || LEDGER_VERSION;
-    return { version, turns };
   }
 
   // Snapshot the dirty dates and scalar accounting input together. Retained

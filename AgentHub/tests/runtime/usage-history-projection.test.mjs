@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { WorkLogUsageSyncWorkerStore } from "../../src/runtime/work-log-usage-sync-worker-client.mjs";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { WorkLogUsageRepository } from "../../src/infrastructure/persistence/work-log-usage-repository.mjs";
+import { WorkLogUsageSyncStore } from "../../src/infrastructure/persistence/work-log-usage-sync-store.mjs";
 import { createWorkLogUsageStore } from "../../src/application/work-log-usage-store.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { buildWorkLogUsageHistory, normalizePersistedWorkLog } from "../../src/application/work-log-usage-projection.mjs";
@@ -103,7 +105,7 @@ test("worker usage history preserves accounting, filters and time buckets withou
       const expected = buildWorkLogUsageHistory(normalized.ledger.turns, {
         ...input, syncedUsageEvents: facts, workspaceResolver: () => binding,
       });
-      const actual = await store.usageHistory(input);
+      const actual = await store.usageHistory(input, "statistics-intent-001");
       assert.deepEqual(actual, expected, JSON.stringify(options));
       assert.equal(store.diagnostics().retainedRecords, 0);
     }
@@ -112,9 +114,10 @@ test("worker usage history preserves accounting, filters and time buckets withou
     assert.deepEqual(await journal.loadLedger(), ledger, "read projection never changes canonical usage or diff");
     const measured = worker.diagnostics().lastUsageHistory;
     assert.ok(measured.workerThreadId > 0);
-    assert.equal(measured.recordCount, 5);
+    assert.equal(measured.recordCount, 4, "bounded read excludes the previous day");
     assert.equal(measured.invalidRecordCount, 1);
-    for (const key of ["queueWaitMs", "ledgerReadMs", "normalizeMs", "factsReadMs", "aggregateMs", "totalMs"]) {
+    for (const key of ["queueWaitMs", "workerRequestTransitMs", "workerReplyTransitMs", "journalOpenMs",
+      "ledgerReadMs", "normalizeMs", "factsReadMs", "aggregateMs", "totalMs"]) {
       assert.ok(Number.isFinite(measured[key]) && measured[key] >= 0, key);
     }
     const historySpans = spans.filter((span) => span.metadata.action === "usage-history");
@@ -125,6 +128,7 @@ test("worker usage history preserves accounting, filters and time buckets withou
         && span.metadata.operationSpanId === terminal.metadata.operationSpanId));
       assert.ok(Number.isFinite(terminal.metadata.ledgerReadMs));
       assert.ok(Number.isFinite(terminal.metadata.queueWaitMs));
+      assert.equal(terminal.commandId, "statistics-intent-001");
       assert.equal(terminal.metadata.releaseId, "release");
     }
     assert.equal(JSON.stringify(spans).includes("Prompt"), false);
@@ -165,4 +169,133 @@ test("worker usage history preserves accounting, filters and time buckets withou
     journal.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("bounded worker history retains cross-device dedupe, labels and recovered times", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-usage-window-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "local" });
+  t.after(async () => { await worker.close(); journal.close(); await rm(root, { recursive: true, force: true }); });
+  const end = "2026-09-08T12:00:00.000Z";
+  const old = "2026-08-08T10:00:00.000Z";
+  const start = "2026-09-08T06:00:00.000Z";
+  const future = "2026-09-08T13:00:00.000Z";
+  const base = { provider: "codex", threadId: "thread", accountKey: "fixture-account",
+    usage: { inputTokens: 2000, outputTokens: 50 }, model: "gpt-5.6-sol" };
+  const recovered = { ...base, turnId: "recovered", runId: "recovered-run", startedAt: old, completedAt: future };
+  await journal.upsertRecords([
+    { ...base, turnId: "copied", startedAt: old, completedAt: old },
+    { ...base, turnId: "bad-copy", startedAt: old, completedAt: old, workLogId: "invalid" },
+    { ...base, turnId: "exact-start", startedAt: start, completedAt: end },
+    { ...base, turnId: "undated", startedAt: start, completedAt: "", estimatedCredits: 23 },
+    { ...recovered, durationRecovery: { version: 1, provider: base.provider, threadId: base.threadId,
+      turnId: recovered.turnId, runId: recovered.runId, state: "known", originalStartedAt: old,
+      originalCompletedAt: future, completedAt: future, startedAt: start, turnStartedAtMs: Date.parse(start) } },
+  ]);
+  const remote = { ...base, schemaVersion: 2, type: "turn", deviceId: "remote",
+    accountKey: undefined, runtimeHomeId: "remote-home", startedAt: start, completedAt: end, deviceLabel: "Previous label" };
+  await worker.importSnapshot({ events: [
+    { ...remote, turnId: "copied" },
+    { ...remote, turnId: "bad-copy" },
+    { ...remote, turnId: "label-only", startedAt: future, completedAt: future,
+      deviceLabel: "Preferred label", observedAt: future },
+    { schemaVersion: 2, type: "auth_observation", deviceId: "remote", runtimeHomeId: "remote-home",
+      installationInstanceId: "6592150d-e8de-4e88-8148-c12ebcbbf0d7", provider: "codex",
+      accountKey: base.accountKey, observedAt: old },
+  ] });
+  const ledger = normalizePersistedWorkLog(await journal.loadLedger()).ledger;
+  const events = await worker.facts();
+  assert.equal(events.length, 4);
+  for (const range of ["6h", "all"]) {
+    for (const turnTimeMode of ["start", "middle", "end"]) {
+      for (const accountKey of ["", base.accountKey]) {
+        const options = { range, turnTimeMode, accountKey, localDeviceId: "local", now: Date.parse(end) };
+        const expected = buildWorkLogUsageHistory(ledger.turns, { ...options, syncedUsageEvents: events });
+        const actual = await worker.usageHistory(options);
+        assert.deepEqual(actual, expected, JSON.stringify(options));
+        assert.ok(actual.otherDeviceCredits > 0);
+        if (range === "6h") assert.equal(worker.diagnostics().lastUsageHistory.duplicateRecordCount, 2);
+      }
+    }
+  }
+  const options = { range: "6h", localDeviceId: "local", now: Date.parse(end) };
+  const first = await worker.usageHistory(options);
+  assert.deepEqual(await worker.usageHistory(options), first);
+  assert.equal(worker.diagnostics().lastUsageHistory.ledgerPayloadReads, 0);
+  // The account repair path can change source JSON without a row revision.
+  const repair = new DatabaseSync(databaseFile);
+  try {
+    repair.exec(`BEGIN IMMEDIATE;
+      UPDATE journal_records SET record_json = json_set(record_json, '$.usage.inputTokens', 4000)
+        WHERE turn_id = 'exact-start';
+      UPDATE journal_store_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
+      COMMIT;`);
+  } finally { repair.close(); }
+  const after = await worker.usageHistory(options);
+  assert.ok(after.totalCredits > first.totalCredits);
+  assert.ok(worker.diagnostics().lastUsageHistory.ledgerPayloadReads > 0);
+});
+
+test("history holds a coherent WAL snapshot and a slow read permits saving a turn fact", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-usage-snapshot-"));
+  const databaseFile = path.join(root, "journal.sqlite");
+  const journal = new JournalDatabase(databaseFile);
+  const facts = new WorkLogUsageSyncStore({ databaseFile });
+  const worker = new WorkLogUsageSyncWorkerStore({ databaseFile, deviceId: "local" });
+  const release = Promise.withResolvers();
+  t.after(async () => {
+    release.resolve(); await worker.close(); await facts.close(); journal.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const record = { provider: "codex", threadId: "thread", turnId: "initial",
+    startedAt: "2026-09-08T10:00:00.000Z", completedAt: "2026-09-08T10:10:00.000Z",
+    usage: { inputTokens: 100 }, model: "gpt-5.6-sol" };
+  await journal.upsertRecords([record]);
+  await facts.prepareHistoryRead();
+  const writer = new DatabaseSync(databaseFile);
+  try {
+    const snapshot = await journal.loadUsageHistory({ fromMs: 0, toMs: null, measurements: {}, readFacts(database) {
+      const result = facts.readHistoryFacts(database, "local");
+      writer.exec("DELETE FROM journal_records");
+      return result;
+    } });
+    assert.equal(Object.keys(snapshot.turns).length, 1, "the ledger shares the snapshot opened by the facts reader");
+    assert.equal(Object.keys((await journal.loadLedger()).turns).length, 0);
+  } finally { writer.close(); }
+  await journal.upsertRecords([record]);
+
+  const entered = Promise.withResolvers();
+  const spans = [];
+  worker.setTraceService({ startBestEffortSpan({ commandId, metadata }) {
+    return { finish(result) { spans.push({ commandId, ...metadata, ...result.metadata }); } };
+  } });
+  const options = { range: "all", workspaceId: "workspace", localDeviceId: "local", now: Date.parse(record.completedAt) };
+  const read = worker.usageHistory(options, { traceCommandId: "test-chart", workspaceResolver: async () => {
+    entered.resolve();
+    await release.promise;
+    return { workspaceId: "workspace", streamId: "stream" };
+  } });
+  await entered.promise;
+  let deadline;
+  try {
+    const later = { ...record, turnId: "saved-during-history", usage: { inputTokens: 200 } };
+    const save = await Promise.race([
+      journal.upsertRecords([later]).then(() => worker.ensureTurnFact({
+        ...later, schemaVersion: 2, type: "turn", deviceId: "local", runtimeHomeId: "home",
+      }, { traceCommandId: "test-save" })),
+      new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("history blocked saving the fact")), 3000); }),
+    ]);
+    assert.equal(save.added, 1);
+  } finally {
+    clearTimeout(deadline);
+    release.resolve();
+    await read;
+  }
+  const historySpan = spans.find(span => span.commandId === "test-chart" && span.action === "usage-history");
+  const saveSpan = spans.find(span => span.commandId === "test-save");
+  assert.notEqual(historySpan.workerThreadId, saveSpan.workerThreadId);
+  assert.ok(Number.isFinite(saveSpan.workerRequestTransitMs));
+  const updated = await worker.usageHistory(options, { workspaceResolver: () => ({ workspaceId: "workspace", streamId: "stream" }) });
+  assert.ok(updated.totalCredits > (await read).totalCredits);
 });

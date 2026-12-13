@@ -3898,6 +3898,28 @@ function requestOpenCodeAccounts() {
   if (openCodeAccountAvailable) emit("opencode:credentials");
 }
 
+function activeStatisticsPage() {
+  return statisticsView?.querySelector("[data-statistics-pager]")?.dataset.activePage
+    ?? window.AgentHubStatisticsControls.storedStatisticsPage(localStorage);
+}
+
+document.addEventListener("agenthub:statistics-page-change", () => {
+  if (root.dataset.view === "statistics") requestActiveStatisticsPage();
+});
+
+function requestActiveStatisticsPage({ force = false } = {}) {
+  switch (activeStatisticsPage()) {
+    case "limits":
+      requestLimits(limitsState.range);
+      break;
+    case "comparison":
+      requestUsageComparison(comparisonState.range, { force });
+      break;
+    default:
+      requestUsageHistory(usageState.range, { force });
+  }
+}
+
 function activateView(view) {
   if (view === "journal") {
     ensureJournalLoaded();
@@ -3905,9 +3927,7 @@ function activateView(view) {
   }
   if (view === "statistics") {
     ensureJournalLoaded();
-    requestUsageHistory(usageState.range);
-    requestLimits(limitsState.range);
-    requestUsageComparison(comparisonState.range);
+    requestActiveStatisticsPage();
     requestOpenCodeAccounts();
   }
   if (view === "server") {
@@ -13702,8 +13722,7 @@ function selectTurnTimeMode(value) {
   comparisonState.payload = null;
   renderTurnTimeModeOptions();
   if (root.dataset.view === "statistics") {
-    requestUsageHistory(usageState.range, { force: true });
-    requestUsageComparison(comparisonState.range, { force: true });
+    if (activeStatisticsPage() !== "limits") requestActiveStatisticsPage({ force: true });
   }
 }
 
@@ -15959,7 +15978,12 @@ function statisticsAccounts(payload = limitsState.payload) {
   return [...accounts.values()];
 }
 
-function resolvedStatisticsAccountKey(payload = limitsState.payload) {
+function statisticsAccountSource() {
+  return activeStatisticsPage() === "comparison"
+    ? comparisonState.payload?.limits ?? limitsState.payload : limitsState.payload;
+}
+
+function resolvedStatisticsAccountKey(payload = statisticsAccountSource()) {
   const accounts = statisticsAccounts(payload);
   const current = String(payload?.currentAccount?.key ?? "");
   const resolved = resolveStatisticsAccountSelection({
@@ -15970,7 +15994,7 @@ function resolvedStatisticsAccountKey(payload = limitsState.payload) {
     allAccountsKey: ALL_STATISTICS_ACCOUNTS,
   });
   statisticsAccountState.accountKey = resolved;
-  statisticsAccountState.currentAccountKey = current;
+  if (current) statisticsAccountState.currentAccountKey = current;
   try {
     if (resolved) {
       localStorage.setItem(STATISTICS_ACCOUNT_KEY, resolved);
@@ -16006,7 +16030,7 @@ document.addEventListener("agenthub:stream-view-settings-change", (event) => {
   }
 });
 
-function renderStatisticsAccountSelects(payload = limitsState.payload) {
+function renderStatisticsAccountSelects(payload = statisticsAccountSource()) {
   const accounts = statisticsAccounts(payload);
   const selected = resolvedStatisticsAccountKey(payload);
   for (const select of statisticsAccountSelects) {
@@ -16038,8 +16062,7 @@ function selectStatisticsAccount(accountKey) {
   }
   renderStatisticsAccountSelects();
   renderLimits();
-  requestUsageHistory(usageState.range, { force: true });
-  requestUsageComparison(comparisonState.range, { force: true });
+  if (activeStatisticsPage() === "comparison") requestUsageComparison(comparisonState.range, { force: true });
 }
 
 function statisticsSeriesPoints(series, accountKey = resolvedStatisticsAccountKey()) {
@@ -16161,9 +16184,8 @@ function applyRateLimitHistory(payload) {
   if (root.dataset.view === "statistics") {
     renderLimitsRanges();
     renderLimits();
-    if (statisticsAccountChanged) {
-      requestUsageHistory(usageState.range, { force: true });
-      requestUsageComparison(comparisonState.range, { force: true });
+    if (statisticsAccountChanged && activeStatisticsPage() === "comparison") {
+      requestUsageComparison(comparisonState.range, { force: true, accountSource: data });
     }
   }
 }
@@ -18092,40 +18114,52 @@ function comparisonPayloadStatus(payload) {
 
 function applyUsageComparison(payload) {
   const data = payload && typeof payload === "object" ? payload : null;
-  if (data?.turnTimeMode && normalizeTurnTimeMode(data.turnTimeMode) !== turnTimeMode) return;
-  if (data?.seriesId && String(data.seriesId) !== comparisonState.seriesId) return;
-  if (data?.accountKey && String(data.accountKey) !== resolvedStatisticsAccountKey(data?.limits)) return;
+  const request = comparisonState.request;
+  if (!request || data?.clientTraceId !== request.id || data.range !== comparisonState.range) return;
+  request.pending = false;
+  if (normalizeTurnTimeMode(data.turnTimeMode) !== turnTimeMode) return;
+  if (!data.limits?.error && !data.error && String(data.accountKey ?? "") !== resolvedStatisticsAccountKey(data.limits)) {
+    if (root.dataset.view === "statistics" && activeStatisticsPage() === "comparison") {
+      requestUsageComparison(comparisonState.range, { force: true, accountSource: data.limits });
+    }
+    return;
+  }
   comparisonState.payload = data;
-  if (data?.range) comparisonState.range = normalizeRange(data.range);
   comparisonState.status = comparisonPayloadStatus(data);
   comparisonState.error = String(
     data?.error || data?.limits?.error || data?.usage?.error || "",
   );
   renderStatisticsAccountSelects(data?.limits);
   renderComparisonRanges();
-  renderUsageComparison();
+  renderUsageComparison(request.id);
+  const visible = () => comparisonState.request === request && comparisonState.payload === data
+    && root.dataset.view === "statistics" && activeStatisticsPage() === "comparison";
+  if (visible()) window.AgentHubCommandTrace.afterPaint("ui-render", "usage-comparison-paint", request.started,
+    request.id, {}, () => ({ metadata: { result: comparisonState.status } }), visible);
 }
 
-function requestUsageComparison(range, { force = false } = {}) {
+function requestUsageComparison(range, { force = false, accountSource } = {}) {
   comparisonState.range = persistRange(localStorage, COMPARISON_RANGE_KEY, range);
+  const trace = window.AgentHubCommandTrace;
+  const accountKey = resolvedStatisticsAccountKey(accountSource);
+  const query = { range: comparisonState.range, seriesId: comparisonState.seriesId, accountKey, turnTimeMode };
+  const key = JSON.stringify(query);
+  if (comparisonState.request?.pending && comparisonState.request.key === key) return;
+  const request = { id: trace.newId(), started: trace.now(), key, pending: true };
+  comparisonState.request = request;
   const cached = comparisonState.payload
     && !comparisonState.payload.error
     && normalizeRange(comparisonState.payload.range) === comparisonState.range
     && String(comparisonState.payload.seriesId ?? "") === comparisonState.seriesId
-    && String(comparisonState.payload.accountKey ?? "") === resolvedStatisticsAccountKey()
+    && String(comparisonState.payload.accountKey ?? "") === accountKey
     && normalizeTurnTimeMode(comparisonState.payload.turnTimeMode) === turnTimeMode;
   comparisonState.status = cached && !force
     ? comparisonPayloadStatus(comparisonState.payload)
     : "loading";
   comparisonState.error = "";
   renderComparisonRanges();
-  renderUsageComparison();
-  emit("comparison:open", {
-    range: comparisonState.range,
-    seriesId: comparisonState.seriesId,
-    accountKey: resolvedStatisticsAccountKey(),
-    turnTimeMode,
-  });
+  renderUsageComparison(request.id);
+  emit("comparison:open", { ...query, clientTraceId: request.id }, request.id);
 }
 
 function selectComparisonSeries(id) {
@@ -19023,8 +19057,8 @@ function renderComparisonSummary(model) {
   );
 }
 
-function renderUsageComparison() {
-  return window.AgentHubCommandTrace.measure("ui-render", "usage-comparison", renderUsageComparisonContent);
+function renderUsageComparison(commandId) {
+  return window.AgentHubCommandTrace.measure("ui-render", "usage-comparison", renderUsageComparisonContent, commandId);
 }
 
 function renderUsageComparisonContent() {

@@ -37,9 +37,9 @@ export function journalProjectionVersion(revision, payload) {
 
 // Only day fragments are incremental. The existing account owner still computes
 // its rolling windows from scalar inputs; no second pricing/attribution owner.
-export function accountingRecord(record, defaultProjectRoot) {
+export function accountingRecord(record, defaultProjectRoot, version = 9) {
   const key = `${record.provider}\0${record.threadId}\0${record.turnId}`;
-  const normalized = normalizedLedger({ version: 9, turns: { [key]: record } }, { defaultProjectRoot }).ledger.turns[key];
+  const normalized = normalizedLedger({ version, turns: { [key]: record } }, { defaultProjectRoot }).ledger.turns[key];
   if (!normalized) return null;
   // Normalize BEFORE dropping content: legacy empty compaction filtering and
   // image estimates inspect prompt/body/tool evidence. Never normalize this

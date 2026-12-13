@@ -2730,6 +2730,7 @@ async function httpControl(action, params = {}, signal, { previewAccess } = {}) 
     : action === "deferred-input" ? "deferred-input"
     : action === "send-message" ? "send-message"
     : ["save-provider-model-default", "provider-model-default-outcome"].includes(action) ? action
+    : action === "usage-history" && params.includeComparisonLimits === true ? "usage-comparison"
     : action === "opencode-credentials" ? "opencode-account" : "";
   const interactiveTraceId = interactiveTrigger ? params.clientTraceId : "";
   if (exactTracePage) {
@@ -6889,50 +6890,55 @@ agentHub.on("usage:open", ({ range, turnTimeMode }) => runAction(async () => {
     });
   }
 }));
-agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode }) => runAction(async () => {
+agentHub.on("comparison:open", ({ range, seriesId, accountKey, turnTimeMode, clientTraceId }) => runAction(async () => {
   const requestedRange = String(range || "24h");
   const requestedSeriesId = String(seriesId || "codex:primary");
   const requestedAccountKey = String(accountKey || "");
-  const provider = "codex";
+  const apply = result => agentHub.setUsageComparison({
+    ...result, range: requestedRange, seriesId: requestedSeriesId, turnTimeMode, clientTraceId,
+  });
+  const allAccounts = requestedAccountKey === "all";
+  const query = { maxPoints: 600, provider: "codex", accountKey: allAccounts ? "" : requestedAccountKey,
+    turnTimeMode, clientTraceId };
   let limits;
+  let firstUsage;
   try {
+    const result = await control("usage-history", {
+      ...query, range: requestedRange, includeComparisonLimits: true, comparisonAllAccounts: allAccounts,
+    });
+    if (result?.limits && result?.usage) {
+      apply(result);
+      return;
+    }
+    firstUsage = result;
+    // Older runtimes return the ordinary usage DTO. Keep the existing separate
+    // reads for that protocol, including the 15-day range compatibility path.
     limits = await readHistoryWithRangeCompatibility("rate-limit-history", requestedRange, {
-      maxPointsPerSeries: 600,
+      maxPointsPerSeries: 600, clientTraceId,
     });
   } catch (error) {
-    agentHub.setUsageComparison({
-      range: requestedRange,
-      seriesId: requestedSeriesId,
+    apply({
       accountKey: requestedAccountKey,
       limits: { range: requestedRange, error: String(error?.message ?? error) },
       usage: { range: requestedRange, error: "История лимитов недоступна." },
     });
     return;
   }
-  const allAccounts = requestedAccountKey === "all";
   const resolvedAccountKey = allAccounts
     ? "all"
     : requestedAccountKey || String(limits?.currentAccount?.key ?? "");
-  let usage;
-  try {
-    usage = await readHistoryWithRangeCompatibility("usage-history", requestedRange, {
-      maxPoints: 600,
-      provider,
-      accountKey: allAccounts ? "" : resolvedAccountKey,
-      turnTimeMode,
-    });
-  } catch (error) {
-    usage = { range: requestedRange, error: String(error?.message ?? error) };
+  const usageQuery = { ...query, accountKey: allAccounts ? "" : resolvedAccountKey };
+  let usage = firstUsage;
+  if (usage?.range !== requestedRange || usageQuery.accountKey !== query.accountKey) {
+    try { usage = await readHistoryWithRangeCompatibility("usage-history", requestedRange, usageQuery); }
+    catch (error) { usage = { range: requestedRange, error: String(error?.message ?? error) }; }
   }
-  agentHub.setUsageComparison({
-    range: requestedRange,
-    seriesId: requestedSeriesId,
+  apply({
     accountKey: resolvedAccountKey,
-    turnTimeMode,
     limits,
     usage,
   });
-}));
+}, null, clientTraceId));
 agentHub.on("selection:set", async ({ key, value, mutationId = "" }) => {
   const names = {
     model: "model",

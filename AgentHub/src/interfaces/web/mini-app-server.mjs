@@ -1489,7 +1489,8 @@ export class MiniAppServer {
           receivedAtMonotonicMs: transportReceivedAtMonotonicMs, requestMetrics: { ...requestMetrics, ...wireMetrics },
         }) : null;
         const traceSelection = SELECTION_CONTROL_ACTIONS.has(action);
-        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action);
+        const traceControl = traceSelection || TRACED_CONTROL_ACTIONS.has(action)
+          || (action === "usage-history" && params.includeComparisonLimits === true);
         if (traceControl) {
           const traceId = [
             action === "send-message" ? params.clientUserMessageId : undefined,

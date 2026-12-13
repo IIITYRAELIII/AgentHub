@@ -3352,6 +3352,18 @@ function normalizedTurnTimeMode(value) {
   return ["start", "middle", "end"].includes(String(value)) ? String(value) : "end";
 }
 
+export function usageHistoryWindow(range, now, turnTimeMode) {
+  const toMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const normalizedRange = range === "all" || Object.hasOwn(USAGE_HISTORY_RANGES, range)
+    ? range : "24h";
+  const configured = USAGE_HISTORY_RANGES[normalizedRange];
+  const calendarDays = Number(configured?.calendarDays) || 0;
+  const fromMs = calendarDays ? localDayStart(toMs, 1 - calendarDays)
+    : configured ? toMs - configured.spanMs : null;
+  return { normalizedRange, toMs, fromMs, configured, calendarDays,
+    normalizedTimeMode: normalizedTurnTimeMode(turnTimeMode) };
+}
+
 function turnUsageTimeMs(record, mode) {
   const completedMs = Date.parse(record?.completedAt ?? "");
   const startedMs = Date.parse(durationStartForRecord(record) ?? "");
@@ -3452,20 +3464,18 @@ export function buildWorkLogUsageHistory(turns = {}, {
   activeIntervals = null,
   turnTimeMode = "end",
   syncedUsageEvents = [],
+  duplicateLocalUsageEventIds = [],
   localDeviceId = "",
   localDeviceLabel = "",
   accountKey = "",
   accountActivity = null,
 } = {}) {
-  const normalizedRange = range === "all" || Object.hasOwn(USAGE_HISTORY_RANGES, range)
-    ? range
-    : "24h";
-  const toMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const { normalizedRange, toMs, fromMs: requestedFromMs, configured, calendarDays, normalizedTimeMode } =
+    usageHistoryWindow(range, now, turnTimeMode);
   const requestedWorkspaceId = String(workspaceId ?? "").trim();
   const requestedStreamId = String(streamId ?? "").trim();
   const requestedProvider = String(provider ?? "").trim().toLowerCase();
   const requestedAccountKey = String(accountKey ?? "").trim();
-  const normalizedTimeMode = normalizedTurnTimeMode(turnTimeMode);
   const filterSyncedByAccountActivity = Array.isArray(accountActivity);
   const accountActivityIntervals = new Map((Array.isArray(accountActivity) ? accountActivity : [])
     .map((entry) => [
@@ -3490,7 +3500,8 @@ export function buildWorkLogUsageHistory(turns = {}, {
     pointMs >= interval.from && pointMs < interval.to
   ));
   const localTurns = Object.values(turns ?? {});
-  const localUsageEventIds = new Set(localTurns.map(usageSyncEventIdentity).filter(Boolean));
+  const localUsageEventIds = new Set(duplicateLocalUsageEventIds);
+  for (const turn of localTurns) localUsageEventIds.add(usageSyncEventIdentity(turn));
   const normalizedLocalDeviceId = String(localDeviceId ?? "").trim();
   const normalizedLocalDeviceLabel = String(localDeviceLabel ?? "").trim();
   const allSyncedTurns = syncedUsageRecords(syncedUsageEvents)
@@ -3533,6 +3544,10 @@ export function buildWorkLogUsageHistory(turns = {}, {
       if (requestedWorkspaceId && workspace?.workspaceId !== requestedWorkspaceId) return null;
       if (requestedStreamId && workspace?.streamId !== requestedStreamId) return null;
       const pointMs = turnUsageTimeMs(record, normalizedTimeMode);
+      if (Number.isFinite(pointMs)
+        ? pointMs > toMs || (requestedFromMs !== null && pointMs < requestedFromMs) || !insideActiveInterval(pointMs)
+        : normalizedRange !== "all" || filterByActiveIntervals || source !== "local"
+          || record.provider !== "codex" || record.completedAt !== "") return null;
       const breakdown = recordCreditBreakdown(record);
       const quota = recordQuotaBreakdown(record);
       const priced = !(
@@ -3540,13 +3555,10 @@ export function buildWorkLogUsageHistory(turns = {}, {
         || (!breakdown.priced && breakdown.total <= 0)
       );
       if (!Number.isFinite(pointMs)) {
-        if (normalizedRange === "all" && !filterByActiveIntervals && source === "local"
-          && record.provider === "codex" && record.completedAt === "") {
-          undatedUsage.turnCount += 1;
-          undatedUsage.credits += Math.max(0, Number(breakdown.total) || 0);
-          undatedUsage.quotaUnits += quota.total;
-          if (!priced) undatedUsage.unpricedCount += 1;
-        }
+        undatedUsage.turnCount += 1;
+        undatedUsage.credits += Math.max(0, Number(breakdown.total) || 0);
+        undatedUsage.quotaUnits += quota.total;
+        if (!priced) undatedUsage.unpricedCount += 1;
         return null;
       }
       return {
@@ -3567,22 +3579,8 @@ export function buildWorkLogUsageHistory(turns = {}, {
           : `${preferredSyncDeviceLabel(record, syncDeviceLabels) || "Другое устройство"}`
             + ` · ${shortDeviceKey(record?.syncDeviceId)}`,
       };
-    }).filter((record) => (
-      record
-      && Number.isFinite(record.pointMs)
-      && record.pointMs <= toMs
-      && insideActiveInterval(record.pointMs)
-    ));
-  const earliest = records.length
-    ? Math.min(...records.map((record) => record.pointMs))
-    : toMs;
-  const configured = USAGE_HISTORY_RANGES[normalizedRange];
-  const calendarDays = Number(configured?.calendarDays) || 0;
-  const rawFromMs = calendarDays
-    ? localDayStart(toMs, 1 - calendarDays)
-    : configured
-      ? toMs - configured.spanMs
-      : earliest;
+    }).filter(Boolean);
+  const rawFromMs = requestedFromMs ?? records.reduce((earliest, record) => Math.min(earliest, record.pointMs), toMs);
   const pointLimit = Math.min(Math.max(Number(maxPoints) || 600, 10), 2_000);
   const spanMs = Math.max(1, toMs - rawFromMs);
   const bucketMs = configured?.bucketMs ?? allHistoryBucketMs(spanMs, pointLimit);
@@ -3625,7 +3623,6 @@ export function buildWorkLogUsageHistory(turns = {}, {
   let unknownDurationCount = 0;
   let unpricedCount = 0;
   for (const record of records) {
-    if (record.pointMs < rawFromMs) continue;
     if (record.durationSeconds === null) unknownDurationCount += 1;
     const bucket = dayBuckets
       ? localDayStart(record.pointMs)

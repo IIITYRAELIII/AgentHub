@@ -12,6 +12,8 @@ const TRACE_MEASUREMENTS = [
   "sqlQueueWaitMs", "sqlExecutionMs", "sqlRetries", "sqlExhausted",
   "sqlBeginRefused", "sqlRolledBack", "sqlCommitted", "sqlRollbackRefused",
   "queueWaitMs", "durationMs", "recordCount", "invalidRecordCount", "eventCount", "factCount",
+  "workerRequestTransitMs", "workerReplyTransitMs", "journalOpenMs", "duplicateRecordCount", "ledgerPayloadReads",
+  "legacyAccountIndexMs", "legacyAccountUpdateMs", "legacyAccountRowsUpdated",
   "workerThreadId", "accountingRecordsRead", "changedDayCount", "inspected", "candidateCount", "updated", "revisionReadMs", "projectionReadMs", "ledgerReadMs", "normalizeMs",
   "metadataReadMs", "recordReadMs", "fullTurnReadMs",
   "mutationOwnerWaitMs", "titleMetadataPointReads", "titleMetadataBatchReads", "titleMetadataDeltaReads", "titleMetadataRows",
@@ -43,6 +45,10 @@ export class WorkLogUsageSyncWorkerStore {
   #lastMetadataRead = null;
   #lastMetadataMutation = null;
   #lastUsageHistory = null;
+  #historyWorkerOptions;
+  #historyInitialization = null;
+  #historyStore = null;
+  #historyPending = 0;
   #traceService = null;
   #traceIdentity = randomUUID();
 
@@ -55,14 +61,18 @@ export class WorkLogUsageSyncWorkerStore {
     closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS,
     workerUrl = new URL("./work-log-usage-sync-worker.mjs", import.meta.url),
     WorkerImpl = Worker,
+    historyReadOnly = false,
   } = {}) {
     if (!databaseFile) throw new TypeError("WorkLogUsageSyncWorkerStore requires a databaseFile");
     this.databaseFile = databaseFile;
     this.file = databaseFile;
     this.maxPendingRequests = maxPendingRequests;
     this.closeTimeoutMs = closeTimeoutMs;
+    if (!historyReadOnly) this.#historyWorkerOptions = {
+      databaseFile, deviceId, maxPendingRequests, closeTimeoutMs, workerUrl, WorkerImpl, historyReadOnly: true,
+    };
     this.#worker = new WorkerImpl(workerUrl, {
-      workerData: { databaseFile, legacyFile, deviceId, defaultRuntimeHomeIds },
+      workerData: { databaseFile, legacyFile, deviceId, defaultRuntimeHomeIds, historyReadOnly },
     });
     observeRuntimeWorkerMemory("usageSync", this.#worker);
     this.#worker.unref?.();
@@ -89,6 +99,7 @@ export class WorkLogUsageSyncWorkerStore {
 
   setTraceService(service) {
     this.#traceService = service;
+    this.#historyStore?.setTraceService(service);
   }
 
   #startTrace(type, id, traceCommandId = "") {
@@ -121,13 +132,40 @@ export class WorkLogUsageSyncWorkerStore {
     } catch { /* Diagnostics never change a worker operation's result. */ }
   }
 
-  usageHistory(payload = {}, { workspaceResolver = null } = {}) {
+  usageHistory(payload = {}, { workspaceResolver = null, traceCommandId = "" } = {}) {
     const startedAt = performance.now();
+    if (this.#historyWorkerOptions) {
+      if (this.#closing || this.#closed) return Promise.reject(new Error("usage sync worker is unavailable"));
+      if (this.#historyPending >= this.maxPendingRequests) {
+        return Promise.reject(new Error("usage sync worker request queue is full"));
+      }
+      if (this.#historyStore?.#closed) {
+        this.#historyStore = null;
+        this.#historyInitialization = null;
+      }
+      this.#historyPending += 1;
+      // The writer initializes and migrates both tables once. Large history
+      // reads then use one read-only WAL snapshot on a separate event loop.
+      this.#historyInitialization ??= this.#request("prepare-usage-history", {}, { traceCommandId }).then(() => {
+        if (this.#closing || this.#closed) throw new Error("usage sync worker is unavailable");
+        this.#historyStore = new WorkLogUsageSyncWorkerStore(this.#historyWorkerOptions);
+        this.#historyStore.setTraceService(this.#traceService);
+        return this.#historyStore;
+      }).catch(error => {
+        this.#historyInitialization = null;
+        throw error;
+      });
+      return this.#historyInitialization.then(async store => {
+        const history = await store.usageHistory(payload, { workspaceResolver, traceCommandId });
+        this.#lastUsageHistory = { ...store.#lastUsageHistory, totalMs: performance.now() - startedAt };
+        return history;
+      }).finally(() => { this.#historyPending -= 1; });
+    }
     return this.#request("usage-history", {
       ...payload,
       resolveWorkspaces: Boolean(payload.workspaceId || payload.streamId)
         && typeof workspaceResolver === "function",
-    }, { workspaceResolver }).then(({ history, measurements }) => {
+    }, { workspaceResolver, traceCommandId }).then(({ history, measurements }) => {
       this.#lastUsageHistory = {
         ...measurements, totalMs: performance.now() - startedAt, completedAtMs: Date.now(),
       };
@@ -233,7 +271,7 @@ export class WorkLogUsageSyncWorkerStore {
 
   diagnostics() {
     return {
-      pendingRequests: this.#pending.size,
+      pendingRequests: this.#pending.size + this.#historyPending,
       closed: this.#closed,
       lastProjection: this.#lastProjection,
       lastSnapshot: this.#lastSnapshot,
@@ -245,6 +283,13 @@ export class WorkLogUsageSyncWorkerStore {
   }
 
   async close() {
+    const history = this.#historyStore?.close();
+    const [mainResult, historyResult] = await Promise.allSettled([this.#closeWorker(), history]);
+    if (mainResult.status === "rejected") throw mainResult.reason;
+    if (historyResult.status === "rejected") throw historyResult.reason;
+  }
+
+  async #closeWorker() {
     if (this.#closed || this.#closing) return;
     this.#closing = true;
     const worker = this.#worker;
@@ -289,7 +334,7 @@ export class WorkLogUsageSyncWorkerStore {
       };
       this.#pending.set(id, request);
       try {
-        this.#worker.postMessage({ id, type, payload });
+        this.#worker.postMessage({ id, type, payload, postedAt: performance.now() });
       } catch (error) {
         this.#pending.delete(id);
         this.#finishTrace(request, "failed");
@@ -342,6 +387,10 @@ export class WorkLogUsageSyncWorkerStore {
       return;
     }
     this.#pending.delete(message.id);
+    const measurements = message.value?.measurements ?? message.error?.measurements ?? message.measurements;
+    if (measurements && Number.isFinite(message.replyPostedAt)) {
+      measurements.workerReplyTransitMs = Math.max(0, performance.now() - message.replyPostedAt);
+    }
     const failed = message.error || message.value?.conflict === true
       || message.value?.projectionDeferred === true;
     this.#finishTrace(request, failed ? "failed" : "succeeded",

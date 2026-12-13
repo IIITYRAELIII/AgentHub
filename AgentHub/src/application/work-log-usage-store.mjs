@@ -526,14 +526,14 @@ export class WorkLogUsageStore {
     });
   }
 
-  usageHistory(options = {}) {
+  usageHistory(options = {}, traceCommandId = "") {
     if (typeof this.#usageSyncStore?.usageHistory === "function") {
       return this.#repository.prepareIndependentRead().then(() => (
         this.#usageSyncStore.usageHistory({
           includeClaudeUsage: this.#includeClaudeUsage, ...options,
           defaultProjectRoot: this.#defaultProjectRoot,
           localDeviceId: this.#usageSyncDeviceId, localDeviceLabel: this.#usageSyncDeviceLabel,
-        }, { workspaceResolver: this.#workspaceResolver() })
+        }, { workspaceResolver: this.#workspaceResolver(), traceCommandId })
       ));
     }
     return this.#enqueueRead(async () => {

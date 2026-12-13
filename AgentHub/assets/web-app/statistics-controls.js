@@ -49,12 +49,13 @@
     const selected = String(selectedAccountKey ?? "");
     const current = String(currentAccountKey ?? "");
     const previousCurrent = String(previousCurrentAccountKey ?? "");
+    if (selected === allAccountsKey) return selected;
     if (!available.length) return selected;
     const currentAvailable = current && available.includes(current);
     if (currentAvailable && (!previousCurrent || (
       current !== previousCurrent && selected === previousCurrent
     ))) return current;
-    if (selected === allAccountsKey || available.includes(selected)) return selected;
+    if (available.includes(selected)) return selected;
     return currentAvailable ? current : available[0];
   }
 
@@ -128,6 +129,8 @@
 
     function activate(value, persist = true) {
       const page = normalizeStatisticsPage(value);
+      const changed = pager.dataset.activePage !== page;
+      pager.dataset.activePage = page;
       for (const section of pages) {
         section.classList.toggle("is-active", section.dataset.statisticsPage === page);
       }
@@ -138,6 +141,9 @@
         );
       }
       if (persist) persistStatisticsPage(window.localStorage, page);
+      if (persist && changed) {
+        pager.dispatchEvent(new CustomEvent("agenthub:statistics-page-change", { bubbles: true, detail: page }));
+      }
     }
 
     for (const tab of tabs) {

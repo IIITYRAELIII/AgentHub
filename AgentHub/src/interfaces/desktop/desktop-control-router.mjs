@@ -237,7 +237,7 @@ export function createDesktopControlRouter({
       metadata: { action, receivedAtMs, handlerEnteredAtMs },
       recordStarted: true,
     });
-    const invokeHandler = () => ["deferred-input", "rate-limit-history"].includes(action)
+    const invokeHandler = () => ["deferred-input", "rate-limit-history", "usage-history"].includes(action)
       ? handler(resolvedParams, context, {
         commandId: traceCommandId, transport: traceTransport, wireRequestId: context?.traceWireId,
       })

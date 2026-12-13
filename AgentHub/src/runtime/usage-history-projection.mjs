@@ -1,27 +1,28 @@
-import { threadId } from "node:worker_threads";
 import {
   buildWorkLogUsageHistory,
-  normalizePersistedWorkLog,
   taskThreadId,
+  usageHistoryWindow,
 } from "../application/work-log-usage-projection.mjs";
+import { accountingRecord } from "../application/incremental-journal-projection.mjs";
+import { usageTurnFactId } from "../domain/usage-facts.mjs";
 
 // Reads the canonical ledger; this is not a separately materialized usage cache.
-export async function projectUsageHistory({ journal, store, payload, resolveWorkspaces }) {
-  const startedAt = performance.now();
-  const measurements = {};
-  let phaseAt = startedAt;
-  const persisted = await journal.loadLedger({ usageHistory: true });
-  measurements.ledgerReadMs = performance.now() - phaseAt;
-  phaseAt = performance.now();
-  const normalized = normalizePersistedWorkLog(persisted, {
-    defaultProjectRoot: payload.defaultProjectRoot,
+export async function projectUsageHistory({ journal, store, payload, resolveWorkspaces, measurements }) {
+  const window = usageHistoryWindow(payload.range, payload.now, payload.turnTimeMode);
+  const { turns, duplicates, facts } = await journal.loadUsageHistory({
+    fromMs: window.fromMs,
+    toMs: window.normalizedTimeMode === "end" ? window.toMs : null,
+    readFacts: database => store.readHistoryFacts(database, payload.localDeviceId),
+    projectScope: payload.defaultProjectRoot,
+    projectRecord: (record, version) => accountingRecord(record, payload.defaultProjectRoot, version),
+    measurements,
   });
-  measurements.normalizeMs = performance.now() - phaseAt;
-  phaseAt = performance.now();
+  let phaseAt = performance.now();
+  const duplicateLocalUsageEventIds = Object.values(duplicates).map(usageTurnFactId);
   const bindings = new Map();
   const key = (reference) => `${reference.provider}\0${reference.threadId}`;
   if (payload.resolveWorkspaces) {
-    const references = [...new Map(Object.values(normalized.ledger.turns).map((record) => {
+    const references = [...new Map(Object.values(turns).map((record) => {
       const reference = {
         provider: record.provider, threadId: taskThreadId(record), projectRoot: record.projectRoot,
       };
@@ -35,21 +36,15 @@ export async function projectUsageHistory({ journal, store, payload, resolveWork
   }
   measurements.workspaceReadMs = performance.now() - phaseAt;
   phaseAt = performance.now();
-  const facts = await store.facts();
-  measurements.factsReadMs = performance.now() - phaseAt;
-  phaseAt = performance.now();
-  const history = buildWorkLogUsageHistory(normalized.ledger.turns, {
+  const history = buildWorkLogUsageHistory(turns, {
     ...payload,
+    now: window.toMs,
     syncedUsageEvents: facts,
+    duplicateLocalUsageEventIds,
     workspaceResolver: payload.resolveWorkspaces ? (reference) => bindings.get(key(reference)) : null,
   });
   measurements.aggregateMs = performance.now() - phaseAt;
-  return {
-    history,
-    measurements: {
-      ...measurements, durationMs: performance.now() - startedAt, workerThreadId: threadId,
-      recordCount: Object.keys(normalized.ledger.turns).length,
-      invalidRecordCount: normalized.invalidRecords.length, factCount: facts.length,
-    },
-  };
+  measurements.recordCount = Object.keys(turns).length;
+  measurements.factCount = facts.length;
+  return { history, measurements };
 }
