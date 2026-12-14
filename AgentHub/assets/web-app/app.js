@@ -15055,11 +15055,11 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
   rail: taskList, getWorkspaces: () => state.workspaces,
   isMobile: () => surface === "mobile" && !vscodeMode,
   storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
-  toast: showToast,
   onOrderChanged() {
     renderTasks();
     window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.placements());
   },
+  toast: showToast,
   focusResult({ kind, origin, record, receipt }) {
     const visible = node => node?.isConnected && node.getClientRects?.().length;
     const workspaceRow = id => [...taskList.querySelectorAll("[data-workspace-select]")].find(node => node.dataset.workspaceSelect === id);
