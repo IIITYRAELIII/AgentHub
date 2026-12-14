@@ -27,6 +27,12 @@ collapsed; no hover timer or internal reorder is introduced. Mobile uses the
 same menu action without touch drag. Dashboard has no catalog editing; its
 separate Task-card drop action retains the board command owner.
 
+Dragging a top-level folder in Dialogs saves its slot through the checked
+server catalog. Dialogs and Dashboard update from the same existing snapshot.
+Updates to folder placements alone refresh the Dashboard catalog and preserve
+the board cards and their active gestures. Compact folder disclosure remains a
+local preference.
+
 Folder deletion uses the shared native confirmation shell, exact server member
 list, initial Cancel focus, body-only scroll and a visible footer. No mutation
 occurs before confirmation. Pending locks one command; stale content requires

@@ -40,6 +40,57 @@ function create(store, name) {
   return receipt.result.folder;
 }
 
+test("server folder slots survive restart, reject concurrent edits and replay the exact receipt", async t => {
+  const { store, open } = await fixture(t);
+  const alpha = create(store, "Alpha");
+  const beta = create(store, "Beta");
+  const observer = await open();
+  const before = observer.workspaceFolderCatalog();
+  assert.deepEqual(before.placements, []);
+  const placements = [{ id: beta.id, slot: 2 }, { id: alpha.id, slot: 2 }];
+  const first = command(store, "reorder", { expectedRevision: before.revision, placements });
+  assert.equal(first.receipt.status, "succeeded");
+  const saved = observer.workspaceFolderCatalog();
+  assert.notEqual(saved.revision, before.revision);
+  assert.deepEqual(saved.placements, placements);
+  const otherOrder = [...placements].reverse();
+  const stale = command(observer, "reorder", { expectedRevision: before.revision, placements: otherOrder });
+  assert.equal(stale.receipt.error.code, "FOLDER_ORDER_STALE");
+  assert.deepEqual(store.workspaceFolderCatalog(), saved);
+  const duplicate = command(observer, "reorder", { expectedRevision: saved.revision, placements: [placements[0], placements[0]] });
+  assert.equal(duplicate.receipt.error.code, "FOLDER_ORDER_INVALID");
+  assert.equal(command(observer, "reorder", { expectedRevision: saved.revision, placements: otherOrder }).receipt.status, "succeeded");
+  const restarted = await open();
+  assert.deepEqual(restarted.workspaceFolderCatalog().placements, otherOrder);
+  assert.deepEqual(restarted.workspaceFolderCommandResult(first.input), first.receipt);
+  assert.deepEqual(restarted.workspaceFolderCommand(first.input), first.receipt);
+  assert.deepEqual(restarted.workspaceFolderCatalog().placements, otherOrder);
+  assert.deepEqual(restarted.workspaceFolderCommand(stale.input), stale.receipt);
+
+  assert.equal(command(restarted, "rename", { folderId: alpha.id, expectedRevision: alpha.revision, name: "Renamed" }).receipt.status, "succeeded");
+  assert.deepEqual(restarted.workspaceFolderCatalog().placements, otherOrder);
+  const preview = restarted.previewWorkspaceFolderDeletion(alpha.id);
+  assert.equal(command(restarted, "remove", { folderId: alpha.id, previewToken: preview.token }).receipt.status, "succeeded");
+  const replacement = create(restarted, "Renamed");
+  assert.notEqual(replacement.id, alpha.id);
+  assert.deepEqual(restarted.workspaceFolderCatalog().placements, [placements[0]]);
+});
+
+test("failure to write the reorder receipt rolls back the server slots", async t => {
+  const { store, databaseFile } = await fixture(t);
+  const folder = create(store, "Atomic order");
+  const before = store.workspaceFolderCatalog();
+  const input = { requestId: "atomic-reorder", action: "reorder",
+    payload: { expectedRevision: before.revision, placements: [{ id: folder.id, slot: 3 }] } };
+  const db = new DatabaseSync(databaseFile);
+  try {
+    db.exec("CREATE TRIGGER reject_order_receipt BEFORE INSERT ON hub_workspace_folder_operations WHEN NEW.request_id='atomic-reorder' BEGIN SELECT RAISE(ABORT,'injected order receipt write failure'); END");
+    assert.throws(() => store.workspaceFolderCommand(input), /injected order receipt write failure/);
+    assert.deepEqual(store.workspaceFolderCatalog(), before);
+    assert.equal(store.workspaceFolderCommandResult(input).status, "unknown");
+  } finally { db.close(); }
+});
+
 test("folder removal moves every member to root, preserves data and replays after restart", async t => {
   const { store, open } = await fixture(t);
   const folder = create(store, "Клиенты");
@@ -287,6 +338,7 @@ test("schema16 folder records migrate with empty comments and retain identity/re
   const store=new WorkspaceCatalogStore({databaseFile});await store.load();
   t.after(async()=>{store.close();await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100});});
   assert.deepEqual(store.workspaceFolderCatalog().folders,[{id:"retained-id",name:"Existing",comment:"",revision:7}]);
+  assert.deepEqual(store.workspaceFolderCatalog().placements, []);
   assert.equal(store.meta("schema_version"),"17");
 });
 

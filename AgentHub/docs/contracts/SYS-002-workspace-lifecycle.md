@@ -138,6 +138,15 @@ comment changes advance the folder/catalog revision. Checked legacy rename
 preserves the comment and its original receipt identity. There is no second
 comment store, connection, transport route or mutation queue.
 
+The catalog snapshot carries the shared folder placements as an ordered array of
+folder IDs and nonnegative slots. A slot counts standalone Workspace rows, whose
+relative order continues to follow activity. Slot ties use array order. The
+existing folder command commits a reorder and its receipt together against the
+expected catalog revision. Stale commands require a fresh drop. Old databases
+have an empty placement list until the first explicit reorder. Browser-local
+positions from previous installations are ignored, including when the server
+order is empty. See [ADR-HUB-740](../decisions/ADR-HUB-740-server-folder-order.md).
+
 Folder deletion requires an exact server preview of the folder identity,
 revision and all member IDs/names, including archived Workspaces. Confirmation
 removes only the folder and moves every member to the root, «Без папки».

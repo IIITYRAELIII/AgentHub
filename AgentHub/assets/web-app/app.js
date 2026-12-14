@@ -4416,7 +4416,7 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
       el("summary", {
         class: "task-workspace-folder-summary",
         title: "Свернуть или раскрыть папку Workspace",
-        draggable: folderId && (surface !== "mobile" || vscodeMode) ? "true" : null,
+        draggable: folderId && folderCatalogController.canReorder && (surface !== "mobile" || vscodeMode) ? "true" : null,
       }, [
         ...window.AgentHubStreamTabs.workspaceFolderSummaryIcons(document),
         el("span", { class: "task-workspace-folder-name", text: folder.name }),
@@ -15003,10 +15003,6 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
   rail: taskList, getWorkspaces: () => state.workspaces,
   isMobile: () => surface === "mobile" && !vscodeMode,
   storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
-  onOrderChanged() {
-    renderTasks();
-    window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.placements());
-  },
   toast: showToast,
   focusResult({ kind, origin, record, receipt }) {
     const visible = node => node?.isConnected && node.getClientRects?.().length;
@@ -15217,17 +15213,16 @@ const AgentHub = {
     return release;
   },
   setWorkspaces(workspaces, columnOrder = [], catalog = null) {
-    const foldersChanged = folderCatalogController.setCatalog(catalog);
+    const folderChange = folderCatalogController.setCatalog(catalog);
     canonicalWorkspaceModels = Array.isArray(workspaces) ? workspaces.slice() : [];
     const nextWorkspaces = projectWorkspaceNames();
     const nextColumnOrder = Array.isArray(columnOrder) ? columnOrder.slice() : [];
-    if (!foldersChanged && sameData(state.workspaces, nextWorkspaces)
+    if (!folderChange && sameData(state.workspaces, nextWorkspaces)
       && sameData(state.workspaceColumnOrder, nextColumnOrder)) return;
     state.workspaces = nextWorkspaces;
     state.workspaceColumnOrder = nextColumnOrder;
-    if (foldersChanged) {
+    if (folderChange === "folders") {
       restoreCollapsedWorkspaceFolders();
-      const names = folderCatalogController.names();
       const folders = folderCatalogController.folders();
       const closed = folders.filter(folder => state.collapsedWorkspaceFolders.has(`folder-id:${folder.id}`)
         || state.collapsedWorkspaceFolders.has(`folder:${folder.name}`) || state.collapsedWorkspaceFolders.has(folder.name));
@@ -15237,7 +15232,9 @@ const AgentHub = {
         state.collapsedWorkspaceFolders.add(`folder:${folder.name}`);
       }
       persistCollapsedWorkspaceFolders();
-      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(names, folderCatalogController.placements());
+    }
+    if (folderChange) {
+      window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(folderCatalogController.names(), folderCatalogController.placements());
       renderTasks();
     }
     mobileDialogs?.sync();

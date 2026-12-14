@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bridgeCalls, launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
+import { launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
+import { catalogFixture as sqliteCatalogFixture } from "./workspace-folder.fixture.mjs";
 
 const folders = [
   { id: "folder-a", name: "Alpha", revision: 1 },
@@ -38,29 +39,51 @@ function catalogFixture() {
   return data;
 }
 
-test("Dialogs shares recent Streams with compact folders and restores independent folder preferences", async () => {
+function folderServer(data) {
+  return sqliteCatalogFixture({
+    baseSnapshot: data,
+    initialize(store) {
+      for (const { id, name } of data.workspaceFolders.folders) {
+        store.workspaceFolderCommand({ requestId: id, action: "create", payload: { name } });
+      }
+      for (const workspace of data.workspaces) {
+        const { id, name, settings } = workspace;
+        store.createWorkspace({ id, name, settings });
+        for (const stream of workspace.streams) store.createStream({ id: stream.id, name: stream.name, workspaceId: id });
+      }
+    },
+  });
+}
+
+test("Dialogs shares recent Streams with compact folders and restores independent folder preferences", async t => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const data = catalogFixture();
-    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    const server = await folderServer(data);
+    t.after(() => server.close());
+    await openFixture(page, { surface: "web", fixtureSnapshot: server.snapshot(), folderControlHandler: server.control });
+    const [alpha, beta] = server.raw.workspaceFolderCatalog().folders;
     const rail = page.locator("[data-task-list]");
-    const folder = id => rail.locator('[data-workspace-folder-id="folder-' + id + '"]');
+    const folder = id => rail.locator('[data-workspace-folder-id="' + (id === "a" ? alpha.id : beta.id) + '"]');
     const heading = id => folder(id).locator("summary");
-    const headingPoint = id => heading(id).evaluate(node => {
-      const { x, y } = node.getBoundingClientRect();
-      return { x, y };
-    });
+    const headingPoint = async id => {
+      const position = await page.waitForFunction(folderId => {
+        const bounds = document.querySelector('[data-workspace-folder-id="' + CSS.escape(folderId) + '"] summary')?.getBoundingClientRect();
+        return bounds?.width && bounds.height ? { x: bounds.x, y: bounds.y } : false;
+      }, id === "a" ? alpha.id : beta.id);
+      return position.jsonValue();
+    };
     const toggle = id => folder(id).locator("[data-folder-members-toggle]");
     const order = () => rail.locator(":scope > [data-workspace-folder-id]")
-      .evaluateAll(rows => rows.map(row => row.dataset.workspaceFolderId));
+      .evaluateAll(rows => rows.map(row => row.dataset.workspaceFolderName));
     const ids = id => folder(id).locator("[data-folder-member]")
       .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect.at(-1)));
     const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const publish = tasks => page.evaluate(tasks => { window.AgentHub.setTasks(tasks); }, tasks);
     const normalized = data.tasks.map(value => ({ ...value, id: value.id || value.streamId }));
     await publish(normalized);
-    assert.deepEqual(await order(), ["folder-a", "folder-b"]);
+    assert.deepEqual(await order(), ["Alpha", "Beta"]);
     assert.deepEqual(await ids("a"), ["0", "1", "4"]);
     assert.deepEqual(await ids("b"), ["0", "1", "4"]);
     const right = page.locator("[data-activity-recent-list]");
@@ -116,9 +139,9 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await heading("b").click();
     assert.equal(await folder("b").locator("details").evaluate(node => node.open), false);
     assert.equal(await toggle("b").isVisible(), false);
-    await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+    await page.waitForFunction(id => Object.keys(localStorage).some(key =>
       key.startsWith("agent-hub:workspace-collapsed-folders:") &&
-      JSON.parse(localStorage.getItem(key)).includes("folder-id:folder-b")));
+      JSON.parse(localStorage.getItem(key)).includes("folder-id:" + id)), beta.id);
     await publish(quiet.map(value => value.id === "folder-b-5-stream"
       ? { ...value, lastActivity: new Date(now).toISOString() } : value));
     assert.equal(await folder("b").locator("details").evaluate(node => node.open), false);
@@ -126,54 +149,42 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await heading("b").click();
     assert.ok((await ids("b")).includes("5"));
 
-    // Native drag uses only a local presentation preference. The checked
-    // membership owner is exercised separately by the catalog drag suite.
-    await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      window.folderOrderWrites = 0;
-      window.orderWritesDuringDrag = [];
-      Storage.prototype.setItem = function (key, value) {
-        if (key.startsWith("agent-hub:folder-operations:") && key.endsWith(":order")) window.folderOrderWrites += 1;
-        return original.call(this, key, value);
-      };
-      document.addEventListener("dragover", () => window.orderWritesDuringDrag.push(window.folderOrderWrites));
-    });
+    const reorderRequests = () => server.calls.filter(call => call.params?.action === "reorder");
+    await page.evaluate(() => document.addEventListener("dragstart", event => {
+      window.folderDragSource = event.target.closest("summary");
+    }, true));
     for (const cancel of [true, false]) {
+      await page.evaluate(() => { window.folderDragSource = null; });
       const from = await headingPoint("b");
       await page.mouse.move(from.x + 15, from.y + 9);
       await page.mouse.down();
       await page.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
-      const dragSource = heading("b").and(page.locator("[data-folder-order-source]"));
-      await dragSource.waitFor();
-      const source = await dragSource.elementHandle();
-      await page.evaluate(lastActivity => {
+      await page.waitForFunction(() => window.folderDragSource?.hasAttribute("data-folder-order-source"));
+      const sourceConnected = await page.evaluate(lastActivity => {
         window.AgentHub.patchTask("folder-b-0-stream", { lastActivity, unread: true });
+        return window.folderDragSource.isConnected;
       }, new Date(now + Number(cancel)).toISOString());
-      assert.equal(await source.evaluate(node => node.isConnected), false);
-      await source.dispose();
+      assert.equal(sourceConnected, false);
       const to = await headingPoint("a");
       await page.mouse.move(to.x + 15, to.y + 3, { steps: 8 });
       await page.mouse.move(to.x + 16, to.y + 3);
       assert.equal(await heading("a").getAttribute("data-folder-order-target"), "before");
+      assert.equal(reorderRequests().length, 0);
       if (cancel) await page.keyboard.press("Escape");
       await page.mouse.up();
       await paint();
       assert.equal(await rail.locator("[data-folder-order-target]").count(), 0);
       if (cancel) {
-        assert.deepEqual(await order(), ["folder-a", "folder-b"]);
-        assert.equal(await page.evaluate(() => window.folderOrderWrites), 0);
+        assert.deepEqual(await order(), ["Alpha", "Beta"]);
+        assert.equal(reorderRequests().length, 0);
       }
     }
-    await paint();
-    assert.deepEqual(await order(), ["folder-b", "folder-a"]);
-    assert.deepEqual(await page.evaluate(() => ({
-      writes: window.folderOrderWrites,
-      savedDuringDrag: window.orderWritesDuringDrag.some(Boolean),
-    })), { writes: 1, savedDuringDrag: false });
-    assert.equal((await bridgeCalls(page)).filter(call => call.action.includes("workspace-folder")).length, 0);
+    await page.waitForFunction(() => document.querySelector("[data-task-list] > [data-workspace-folder-id]")?.dataset.workspaceFolderName === "Beta");
+    assert.deepEqual(await order(), ["Beta", "Alpha"]);
+    assert.equal(reorderRequests().length, 1);
     await publish(normalized);
-    assert.deepEqual(await order(), ["folder-b", "folder-a"]);
-    assert.equal(await page.evaluate(() => window.folderOrderWrites), 1);
+    assert.deepEqual(await order(), ["Beta", "Alpha"]);
+    assert.equal(reorderRequests().length, 1);
 
     await page.locator('[data-view-button="dashboard"]').click();
     const board = page.locator("[data-task-board-scopes]");
@@ -191,19 +202,20 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await heading("a").waitFor();
     await page.waitForFunction(() => window.AgentHub.composerRecoveryDiagnostics().restored);
     await publish(normalized);
-    assert.deepEqual(await order(), ["folder-b", "folder-a"]);
+    assert.deepEqual(await order(), ["Beta", "Alpha"]);
     assert.deepEqual(await ids("a"), ["0", "1", "2", "3", "4", "5"]);
     assert.deepEqual(await ids("b"), ["0", "1", "4"]);
 
-    await page.evaluate(() => localStorage.setItem("agent-hub:folder-operations:v1:web:order",
-      JSON.stringify(["folder-b", "folder-a"])));
+    await page.evaluate(ids => localStorage.setItem("agent-hub:folder-operations:v1:web:order",
+      JSON.stringify(ids)), [alpha.id, beta.id]);
     await page.reload();
     await heading("a").waitFor();
-    assert.deepEqual(await order(), ["folder-b", "folder-a"]);
+    assert.deepEqual(await order(), ["Beta", "Alpha"]);
+    assert.equal(reorderRequests().length, 1);
   } finally { await browser.close(); }
 });
 
-test("A single folder can be dropped between standalone Workspaces and retains its slot", async () => {
+test("A single folder shares its slot across browsers with conflicting legacy settings", async t => {
   const browser = await launchBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
@@ -215,25 +227,36 @@ test("A single folder can be dropped between standalone Workspaces and retains i
       data.workspaces.push({ id, name, kind: "user", streams: [{ id: streamId, name: "Main", ordinal: 1, threads: [{ id: threadId }] }] });
       data.tasks.push({ ...task(streamId), workspaceId: id, workspaceName: name, workspaceKind: "user", threadId });
     }
-    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    const server = await folderServer(data);
+    t.after(() => server.close());
+    const savedBefore = server.snapshot();
+    const [fb] = savedBefore.workspaceFolders.folders;
+    const observer = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    for (const [client, slot] of [[page, 1], [observer, 3]]) {
+      await client.addInitScript(placement => localStorage.setItem("agent-hub:folder-operations:v1:web:order",
+        JSON.stringify([placement])), { id: fb.id, slot });
+    }
+    await openFixture(page, { surface: "web", fixtureSnapshot: savedBefore, folderControlHandler: server.control });
+    let heldObserverSnapshot;
+    await openFixture(observer, { surface: "web", fixtureSnapshot: savedBefore, folderControlHandler: message =>
+      heldObserverSnapshot && message.action === "snapshot" ? heldObserverSnapshot : server.control(message) });
     const rail = page.locator("[data-task-list]");
-    const folder = rail.locator('[data-workspace-folder-id="folder-fb"]');
+    const folder = rail.locator('[data-workspace-folder-name="FB"]');
     const heading = folder.locator("summary");
     const art = rail.locator(':scope > [data-workspace-select="art"]');
     const chat = rail.locator(':scope > [data-workspace-select="chat"]');
-    const order = () => rail.locator(":scope > [data-workspace-select], :scope > [data-workspace-folder-id]")
-      .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect ?? row.dataset.workspaceFolderId));
+    const readOrder = client => client.locator("[data-task-list] > [data-workspace-select], [data-task-list] > [data-workspace-folder-id]")
+      .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect ?? row.dataset.workspaceFolderName));
+    const order = () => readOrder(page);
+    const reorderRequests = () => server.calls.filter(call => call.params?.action === "reorder");
     const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await chat.waitFor();
-    assert.deepEqual(await order(), ["folder-fb", "art", "chat", "workspace-1"]);
-    await page.evaluate(() => {
-      const original = Storage.prototype.setItem;
-      window.folderOrderWrites = 0;
-      Storage.prototype.setItem = function (key, value) {
-        if (key.startsWith("agent-hub:folder-operations:") && key.endsWith(":order")) window.folderOrderWrites++;
-        return original.call(this, key, value);
-      };
-    });
+    const initial = ["FB", "art", "chat", "workspace-1"];
+    const placed = ["art", "FB", "chat", "workspace-1"];
+    assert.deepEqual(await order(), initial);
+    await observer.locator('[data-workspace-select="chat"]').waitFor();
+    assert.deepEqual(await readOrder(observer), initial);
+    assert.equal(reorderRequests().length, 0);
 
     for (const cancel of [true, false]) {
       const from = await heading.boundingBox();
@@ -250,31 +273,66 @@ test("A single folder can be dropped between standalone Workspaces and retains i
       const marker = await chat.locator(".task-drop-indicator:popover-open").boundingBox();
       assert.ok(marker.height >= 28);
       assert.ok(Math.abs(marker.y + marker.height / 2 - (artBox.y + artBox.height + to.y) / 2) <= 1);
-      assert.equal(await page.evaluate(() => window.folderOrderWrites), 0);
+      assert.equal(reorderRequests().length, 0);
       if (cancel) await page.keyboard.press("Escape");
       await page.mouse.up();
       await paint();
       assert.equal(await rail.locator("[data-folder-order-target]").count(), 0);
       assert.equal(await rail.locator(".task-drop-indicator:popover-open").count(), 0);
-      if (cancel) assert.deepEqual(await order(), ["folder-fb", "art", "chat", "workspace-1"]);
+      if (cancel) assert.deepEqual(await order(), initial);
     }
-    assert.deepEqual(await order(), ["art", "folder-fb", "chat", "workspace-1"]);
-    assert.equal(await page.evaluate(() => window.folderOrderWrites), 1);
-    assert.equal((await bridgeCalls(page)).filter(call => call.action.includes("workspace-folder")).length, 0);
+    const waitPlaced = client => client.locator('[data-task-list] > [data-workspace-select="art"] + [data-workspace-folder-id]').waitFor();
+    await waitPlaced(page);
+    assert.deepEqual(await order(), placed);
+    assert.equal(reorderRequests().length, 1);
+    await waitPlaced(observer);
+    assert.deepEqual(await readOrder(observer), placed);
 
     await page.evaluate(() => window.AgentHub.patchTask("chat-stream", { lastActivity: new Date().toISOString() }));
-    assert.deepEqual(await order(), ["chat", "folder-fb", "art", "workspace-1"]);
-    assert.equal(await page.evaluate(() => window.folderOrderWrites), 1);
+    assert.deepEqual(await order(), ["chat", "FB", "art", "workspace-1"]);
+    assert.equal(reorderRequests().length, 1);
     await page.reload();
-    await chat.waitFor();
-    assert.deepEqual(await order(), ["art", "folder-fb", "chat", "workspace-1"]);
+    await waitPlaced(page);
+    assert.deepEqual(await order(), placed);
 
     await page.locator('[data-view-button="dashboard"]').click();
     const board = page.locator(".task-board-workspace-catalog");
     await board.locator('[data-board-folder="folder:FB"]').waitFor();
     assert.deepEqual(await board.locator(":scope > li").evaluateAll(rows =>
-      rows.map(row => row.dataset.boardFolder ?? row.querySelector("[data-board-scope]").dataset.boardScope)),
+      rows.slice(0, 4).map(row => row.dataset.boardFolder ?? row.querySelector("[data-board-scope]").dataset.boardScope)),
     ["workspace:art", "folder:FB", "workspace:chat", "workspace:workspace-1"]);
+
+    const dropAfter = async (client, workspaceId) => {
+      const source = client.locator('[data-workspace-folder-name="FB"] summary');
+      const from = await source.boundingBox();
+      const to = await client.locator('[data-workspace-select="' + workspaceId + '"]').boundingBox();
+      await client.mouse.move(from.x + 15, from.y + 9);
+      await client.mouse.down();
+      await client.mouse.move(from.x + 32, from.y + 12, { steps: 3 });
+      await source.and(client.locator("[data-folder-order-source]")).waitFor();
+      await client.mouse.move(to.x + 15, to.y + to.height - 3, { steps: 8 });
+      await client.mouse.move(to.x + 16, to.y + to.height - 3);
+      await client.mouse.up();
+    };
+    heldObserverSnapshot = server.snapshot();
+    await page.locator('[data-view-button="chat"]').click();
+    await dropAfter(page, "chat");
+    const waitAfterChat = client => client.locator('[data-task-list] > [data-workspace-select="chat"] + [data-workspace-folder-id]').waitFor();
+    await waitAfterChat(page);
+
+    // Attempt a competing placement from the same revision used by the winning drop.
+    assert.deepEqual(await readOrder(observer), placed);
+    await dropAfter(observer, "workspace-1");
+    await observer.getByRole("alert").filter({ hasText: "Порядок или состав папок изменился" }).waitFor();
+    assert.equal(reorderRequests().length, 3);
+    assert.equal(reorderRequests()[1].params.payload.expectedRevision, reorderRequests()[2].params.payload.expectedRevision);
+    assert.deepEqual(server.raw.workspaceFolderCatalog().placements, [{ id: fb.id, slot: 2 }]);
+    heldObserverSnapshot = null;
+    await waitAfterChat(observer);
+    await observer.reload();
+    await waitAfterChat(observer);
+    assert.deepEqual(await readOrder(observer), ["art", "chat", "FB", "workspace-1"]);
+    assert.equal(reorderRequests().length, 3);
   } finally { await browser.close(); }
 });
 
