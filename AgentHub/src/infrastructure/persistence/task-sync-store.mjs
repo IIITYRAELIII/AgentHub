@@ -3458,7 +3458,7 @@ export class LocalTaskSyncStore {
     if (!repair) {
       repair = this.#recoverArchivedCodexInput(identity, turn, readAttachments)
         .then((changed) => {
-          if (!changed) this.#deferRetainedRolloutRetry(key);
+          this.#deferRetainedRolloutRetry(key);
           return changed;
         })
         .finally(() => this.#retainedRolloutRepairs.delete(key));
@@ -3468,8 +3468,9 @@ export class LocalTaskSyncStore {
   }
 
   async #recoverArchivedCodexInput({ provider, threadId, turnId, timing }, turn, readAttachments) {
+    // A retained file can be only part of the original input.
     const users = turn.messages.filter((message) => message.role === "user" && message.clientUserMessageId
-      && !message.attachments?.some((attachment) => attachment.kind !== "task"));
+      && (message.attachments ?? []).filter((attachment) => attachment.kind !== "task").length < MAX_MESSAGE_ATTACHMENTS);
     if (!users.length || !existsSync(this.#messageCommandDatabaseFile)) return false;
     const db = new DatabaseSync(this.#messageCommandDatabaseFile, { readOnly: true });
     let clientUserMessageIds;

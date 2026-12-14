@@ -161,7 +161,7 @@ test("startup preserves restored files on the exact failed command and respects 
   assert.deepEqual(receiptRows(), initialReceipts);
 });
 
-test("opening an exact archived Codex turn recovers the original input without rewriting the receipt", async (t) => {
+for (const retainedFileCount of [0, 1]) test(`opening an exact archived Codex turn restores input from ${retainedFileCount} retained files`, async (t) => {
   const binding = { ...task, streamId: "archive-stream" };
   const user = { role: "user", itemId: "original-item", clientUserMessageId: "archived-command", text: "A screenshot" };
   const protectedUser = { ...user, itemId: "protected-item", clientUserMessageId: "protected-command" };
@@ -174,14 +174,24 @@ test("opening an exact archived Codex turn recovers the original input without r
   const directory = path.dirname(f.options.filePath);
   const filename = createAttachmentStorageName("screenshot.png", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   const attachment = path.join(directory, filename);
-  await writeFile(attachment, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", "base64"));
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", "base64");
+  await writeFile(attachment, png);
+  const secondFilename = createAttachmentStorageName("second.png", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+  const secondAttachment = path.join(directory, secondFilename);
+  await writeFile(secondAttachment, png);
+  if (retainedFileCount) {
+    await f.store.recordHistory(binding, [{ ...turn, messages: [
+      { ...user, attachments: [{ id: filename, name: "screenshot.png", type: "image/png" }] },
+      protectedUser,
+    ] }, latest]);
+  }
   const archive = path.join(directory, "rollout.jsonl.zst");
   const event = (type, extra = {}) => ({ type: "event_msg", payload: { type, turn_id: turn.id, ...extra } });
   const entries = [
     { type: "session_meta", payload: { id: binding.threadId } }, event("task_started"),
     ...[user, protectedUser].map((message) => event("item_completed", { item: {
       type: "UserMessage", client_id: message.clientUserMessageId,
-      content: [{ type: "local_image", path: attachment }],
+      content: [attachment, secondAttachment].map((file) => ({ type: "local_image", path: file })),
     } })),
     event("turn_aborted"),
   ];
@@ -200,6 +210,7 @@ test("opening an exact archived Codex turn recovers the original input without r
     taskSyncStore: f.store,
     async readArchivedInputAttachments(identity) {
       archiveReads += 1;
+      assert.deepEqual(identity.clientUserMessageIds, [user.clientUserMessageId]);
       const users = await readArchivedCodexInputInWorker(archive, identity);
       return Promise.all(users.map(async (message) => ({ ...message, role: "user",
         attachments: await importAttachments(message.attachmentSources) })));
@@ -214,23 +225,28 @@ test("opening an exact archived Codex turn recovers the original input without r
   });
   const request = { ...binding, refreshSource: false, focusTurnId: turn.id };
   const before = f.store.historyTurn({ ...binding, turnId: turn.id });
-  assert.deepEqual(before.messages.map((message) => message.attachments), [[], []]);
+  const beforeIds = retainedFileCount ? [filename] : [];
+  const expectedIds = [filename, secondFilename];
+  const attachmentIds = (message) => message.attachments.map((file) => file.id);
+  assert.deepEqual(before.messages.map(attachmentIds), [beforeIds, []]);
   await factory({ ...request, focusTurnId: undefined, limit: 1 });
   assert.equal(archiveReads, 0);
   const after = await factory({ ...request, limit: 1 });
   assert.equal(after.focusedItem.id, turn.id);
-  assert.equal(after.focusedItem.messages[0].attachments[0].id, filename);
+  assert.deepEqual({
+    archiveReads,
+    ids: attachmentIds(after.focusedItem.messages[0]),
+  }, { archiveReads: 1, ids: expectedIds });
   assert.deepEqual(after.focusedItem.messages[1].attachments, []);
   const onPage = await factory({ ...request, limit: 3 });
-  assert.equal(onPage.items.find((item) => item.id === turn.id).messages[0].attachments[0].id, filename);
+  assert.deepEqual(onPage.items.find((item) => item.id === turn.id).messages.map(attachmentIds), [expectedIds, []]);
   assert.equal(archiveReads, 1);
   await f.reopen();
   const durable = f.store.historyTurn({ ...binding, turnId: turn.id });
   assert.equal(durable.status, "failed");
   assert.equal(durable.messages[0].itemId, user.itemId);
   assert.equal(durable.messages[0].clientUserMessageId, user.clientUserMessageId);
-  assert.deepEqual(durable.messages[0].attachments.map((file) => file.id), [filename]);
-  assert.deepEqual(durable.messages[1].attachments, []);
+  assert.deepEqual(durable.messages.map(attachmentIds), [expectedIds, []]);
   assert.deepEqual(readReceipts(), initialReceipts);
 });
 
