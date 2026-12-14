@@ -11,10 +11,20 @@ export function createWorkspaceActions(services) {
     workspaceFolderCatalog: () => services.workspaceCatalogService.workspaceFolderCatalog(),
     previewWorkspaceFolderDeletion: (params) => services.workspaceCatalogService.previewWorkspaceFolderDeletion(params),
     workspaceFolderCommandResult: (params) => services.workspaceCatalogService.workspaceFolderCommandResult(params),
-    workspaceFolderCommand: (params) => services.workspaceMutation(
-      () => services.workspaceCatalogService.workspaceFolderCommand(params),
-      { resultKey: "workspaceFolderOperation" },
-    ),
+    workspaceFolderCommand: (params) => {
+      const commandId = params?.action === "reorder" ? params.requestId : "";
+      const onTiming = commandId && services.commandTrace?.recordBestEffort
+        ? (timing) => services.commandTrace.recordBestEffort({
+          commandId, stage: "workspace-folder-order-sqlite", transport: "runtime",
+          outcome: timing.outcome === "ok" ? "succeeded" : "failed",
+          monotonicDurationMs: timing.queueWaitMs + timing.executionMs,
+          metadata: timing,
+        }) : undefined;
+      return services.workspaceMutation(
+        () => services.workspaceCatalogService.workspaceFolderCommand(params, onTiming),
+        { resultKey: "workspaceFolderOperation", commandId, stagePrefix: "workspace-folder-order" },
+      );
+    },
     renameWorkspace: (params) => services.workspaceMutation(
       () => services.workspaceCatalogService.renameWorkspace(params),
       { commandId: params?.clientTraceId, catalogReceipt: params?.catalogReceipt === true, stagePrefix: "workspace-rename", rename: true },

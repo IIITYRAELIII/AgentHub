@@ -9,7 +9,7 @@ import { createDesktopApplicationRouter } from "../../src/interfaces/desktop/des
 import { createWorkspaceActions } from "../../src/composition/desktop-command-wiring-composition.mjs";
 import { snapshot as initialSnapshot } from "./composer-production.fixture.mjs";
 
-export async function catalogFixture({ initialize, baseSnapshot = initialSnapshot() } = {}) {
+export async function catalogFixture({ initialize, baseSnapshot = initialSnapshot(), commandTrace } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(),"agent-hub-folder-dom-"));
   const raw = new WorkspaceCatalogStore({ databaseFile: path.join(root,"journal.sqlite") });
   await raw.load();
@@ -26,20 +26,22 @@ export async function catalogFixture({ initialize, baseSnapshot = initialSnapsho
   const base = baseSnapshot;
   const snapshot = () => {
     const workspaces = raw.hierarchy();
-    return { ...base, version: `folders-${raw.snapshotRevision}`, workspaces, workspaceFolders: raw.workspaceFolderCatalog(),
+    return { ...base, version: `folders-${raw.snapshotRevision}`, catalogRevision: raw.snapshotRevision,
+      workspaces, workspaceFolders: raw.workspaceFolderCatalog(),
       tasks: base.tasks.map(task => ({ ...task, workspaceSettings: raw.workspace(task.workspaceId)?.settings ?? {} })),
     };
   };
   const faults = { gate: null, lose: false, readFailure: false, previewGate: null, previewFailure: false };
   const jobs = new Set();
-  const actions = createWorkspaceActions({ workspaceCatalogService: service,
+  const actions = createWorkspaceActions({ workspaceCatalogService: service, commandTrace,
     workspaceMutation: async (operation,{ resultKey } = {}) => {
       if (faults.gate) await faults.gate.promise;
       const result = await operation(); return { ...snapshot(), ...(resultKey ? { [resultKey]: result } : {}) };
     },
   });
-  const commands = createApplicationCommandService({ handlers: new Proxy(actions,{ get: (target,key) => target[key] ?? (() => snapshot()) }) });
-  const router = createDesktopApplicationRouter({ commands,
+  const commands = createApplicationCommandService({ commandTrace,
+    handlers: new Proxy(actions,{ get: (target,key) => target[key] ?? (() => snapshot()) }) });
+  const router = createDesktopApplicationRouter({ commands, commandTrace,
     handlers: new Proxy({ snapshot },{ get: (target,key) => target[key] ?? (() => snapshot()) }),
     receiptFile: path.join(root,"control-receipts.json"),
   });

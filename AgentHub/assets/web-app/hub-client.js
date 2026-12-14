@@ -6132,7 +6132,19 @@ agentHub.on("task:rename", ({ id, title }) => runAction(async () => {
 agentHub.on("workspace:rename", ({ workspaceId, name }) => runAction(
   () => commitCatalogChange("rename-workspace", { workspaceId, name }),
 ));
-agentHub.workspaceFolders.configure({ control, applySnapshot, onImported: () => agentHub.acknowledgeWorkspaceFolderImport() });
+function applyWorkspaceOrderSnapshot(snapshot) {
+  applySnapshot(snapshot);
+  const revision = snapshot?.workspaceFolders?.revision;
+  if (!revision || !lastSnapshot?.workspaceFolders) return false;
+  if (revision === lastSnapshot.workspaceFolders.revision) return true;
+  const serverKey = snapshotServerKey(serverIdentity(snapshot));
+  return Boolean(serverKey && serverKey === snapshotServerKey(serverIdentity(lastSnapshot))
+    && snapshot.catalogRevision && lastSnapshot.catalogRevision
+    && catalogRevisionCovers(lastSnapshot.catalogRevision, snapshot.catalogRevision));
+}
+
+agentHub.workspaceFolders.configure({ control, applySnapshot, applyOrderSnapshot: applyWorkspaceOrderSnapshot,
+  onImported: () => agentHub.acknowledgeWorkspaceFolderImport() });
 let folderImportStarted = false;
 function maybeImportLegacyWorkspaceFolders(snapshot) {
   if (folderImportStarted || snapshot.workspaceFolders?.version !== 1 || agentHub.workspaceFolders.hasPendingAction("import")) return;

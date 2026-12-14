@@ -1568,3 +1568,8 @@ Older clients retain the full response. The current client correlates the
 control request, durable acknowledgement, snapshot readback and paint using
 the same interaction ID. Rename and Stream drop record the projected paint
 separately from the confirmed readback. A refused write clears its projection.
+
+Folder drop ties the projected paint, command queue, SQLite write (including
+queue and contention), transport acknowledgement and snapshot reconciliation
+to the original folder request ID. The client projects the slot before
+waiting for the command and uses its exact receipt for readback.

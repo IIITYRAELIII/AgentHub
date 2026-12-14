@@ -5,9 +5,9 @@
   const plural = n => n % 10 === 1 && n % 100 !== 11 ? "воркспейс" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "воркспейса" : "воркспейсов";
   const singular = n => n % 10 === 1 && n % 100 !== 11;
   const movement = n => `${n} ${plural(n)} ${singular(n) ? "будет перемещён" : "будут перемещены"} в «Без папки».`;
-  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey }) {
+  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey, onOrderChanged }) {
     let model = null, transport = null, modal = null, drag = null;
-    let orderDrag = null, orderTarget = null;
+    let orderDrag = null, orderTarget = null, pendingOrder = null;
     let foldersById = new Map(), foldersByName = new Map();
     const operations = new Map(), inFlight = new Set(), heldClosed = new Set();
     const readPreference = key => {
@@ -47,6 +47,22 @@
     }
     const byId = id => foldersById.get(id);
     const byName = name => foldersByName.get(name);
+    const trace = window.AgentHubCommandTrace;
+    const samePlacements = (left, right) => left.length === right.length
+      && left.every(({ name, slot }, index) => right[index].name === name && right[index].slot === slot);
+    function projectPlacements() {
+      const order = pendingOrder?.input.payload.placements ?? (Array.isArray(model?.placements) ? model.placements : []);
+      folderPlacements = order.flatMap(({ id, slot }) => {
+        const folder = byId(id);
+        return folder ? [{ name: folder.name, slot }] : [];
+      });
+    }
+    function showPendingOrder(record) {
+      const previous = folderPlacements;
+      pendingOrder = record;
+      projectPlacements();
+      if (!samePlacements(previous, folderPlacements)) onOrderChanged();
+    }
     const hasPendingAction = action => [...operations.values()].some(record => record.input.action === action);
     const workspace = id => getWorkspaces().find(item => item.id === id);
     function blocked({ folderId, workspaceId } = {}) {
@@ -192,17 +208,20 @@
       if (record.argumentsHash && record.argumentsHash !== receipt.argumentsHash) throw new Error("Ответ относится к другой операции каталога.");
       record.argumentsHash = receipt.argumentsHash;
       operations.delete(record.input.requestId);
+      if (pendingOrder === record) {
+        trace.measure("ui-render", "folder-order-reconcile", () => showPendingOrder(null), record.input.requestId,
+          undefined, { result: receipt.status });
+      }
       if (receipt.status === "succeeded" && record.meta.retainedRequestId) operations.delete(record.meta.retainedRequestId);
       persistAfterAdmission(); updateNotices();
       if (receipt.status === "succeeded") {
         if (record.input.action === "import") transport.onImported?.();
         if (modal?.record === record) { modal.busy = false; closeModal({ terminal: true }); }
-        if (record.input.action !== "import") {
+        if (!["import","reorder"].includes(record.input.action)) {
           const text = record.input.action === "remove"
             ? `Папка «${record.meta.folderName}» удалена.${receipt.result.members.length ? ` ${receipt.result.members.length} ${plural(receipt.result.members.length)} ${singular(receipt.result.members.length) ? "перемещён" : "перемещены"} в «Без папки».` : ""}`
             : record.input.action === "move" ? `Workspace „${record.meta.workspaceName}“ перемещён ${record.meta.targetName ? `в папку „${record.meta.targetName}“` : "в «Без папки»"}.`
             : record.input.action === "update" ? `Папка «${receipt.result.folder.name}» сохранена.`
-            : record.input.action === "reorder" ? "Порядок папок сохранён."
             : record.input.action === "rename" ? `Папка переименована в «${receipt.result.folder.name}».` : `Папка «${receipt.result.folder.name}» создана.`;
           toast(text);
         }
@@ -236,7 +255,27 @@
       }
       return receipt;
     }
-    async function submit(action, payload, meta = {}) {
+    async function settleOrder(record, receipt, snapshot) {
+      const { requestId } = record.input;
+      if (receipt?.requestId !== requestId || !["succeeded","rejected"].includes(receipt.status)
+        || !/^[a-f0-9]{64}$/u.test(receipt.argumentsHash ?? "")
+        || (record.argumentsHash && receipt.argumentsHash !== record.argumentsHash)) {
+        throw new Error("Foreign folder receipt");
+      }
+      record.argumentsHash = receipt.argumentsHash;
+      persistAfterAdmission();
+      try {
+        if (!snapshot || !transport.applyOrderSnapshot(snapshot)) {
+          const fresh = await read("snapshot", { clientTraceId: requestId });
+          if (!transport.applyOrderSnapshot(fresh)) throw new Error("Catalog readback is stale");
+        }
+      } catch (error) {
+        if (receipt.status === "succeeded") throw error;
+        // A refusal cancels the projection even if only the last known catalog is available.
+      }
+      return settle(record, receipt);
+    }
+    async function submit(action, payload, meta = {}, dropStarted) {
       if (blocked({ workspaceId: meta.workspaceId, folderId: meta.folderId })
         || action === "reorder" && hasPendingAction("reorder")
         || action === "move" && payload.target && blocked({ folderId: payload.target.id })) return null;
@@ -250,6 +289,12 @@
       operations.set(input.requestId,record);
       try { persist(); } catch (error) {
         operations.delete(input.requestId); errorInModal("Не удалось сохранить исходный запрос. Команда не отправлена."); return null;
+      }
+      if (action === "reorder") {
+        trace.measure("ui-render", "folder-order-project", () => showPendingOrder(record), input.requestId);
+        const projected = folderPlacements;
+        trace.afterPaint("ui-render", "folder-order-first-paint", dropStarted ?? trace.now(), input.requestId,
+          {}, null, () => rail.checkVisibility() && samePlacements(projected, folderPlacements));
       }
       if (modal && ["remove","move","rename","update"].includes(action)) {
         modal.record = record; modal.busy = true; modal.dialog.setAttribute("aria-busy","true");
@@ -267,19 +312,27 @@
       try {
         const alias = action === "move" ? "move-workspace-to-folder" : action === "rename" ? "rename-workspace-folder" : "mutate-workspace-folder";
         const params = alias === "mutate-workspace-folder" ? input : { requestId: input.requestId, ...payload };
-        const response = await read(alias,params);
+        const response = await read(alias, action === "reorder" ? { ...params, clientTraceId: input.requestId } : params);
+        if (action === "reorder") return await settleOrder(record, response.workspaceFolderOperation, response);
         try { transport.applySnapshot(response); }
         catch { errorNotice("Получен результат операции. Не удалось обновить каталог."); }
         return await settle(record,response.workspaceFolderOperation);
-      } catch { unknown(record); return { requestId: input.requestId, status: "unknown" }; }
+      } catch {
+        unknown(record);
+        if (action === "reorder") void check(record, false);
+        return { requestId: input.requestId, status: "unknown" };
+      }
     }
-    async function check(record) {
+    async function check(record, activated = true) {
       if (inFlight.has(record.input.requestId)) return;
-      record.readbackActivated = true; record.restoreDraftRequested = false; delete record.readError;
+      if (activated) record.readbackActivated = true;
+      const isOrder = record.input.action === "reorder";
+      record.restoreDraftRequested = false; delete record.readError;
       inFlight.add(record.input.requestId); record.state = "checking"; persistAfterAdmission(); updateNotices();
       if (modal?.record === record) { modal.confirm.setAttribute("aria-disabled","true"); modal.confirm.textContent = "Проверяем…"; }
       try {
         const receipt = await read("workspace-folder-result",{ ...record.input,
+          ...(isOrder ? { clientTraceId: record.input.requestId } : {}),
           ...(record.argumentsHash ? { expectedArgumentsHash: record.argumentsHash } : {}) });
         if (receipt.requestId !== record.input.requestId || !/^[a-f0-9]{64}$/u.test(receipt.argumentsHash ?? "")
           || record.argumentsHash && record.argumentsHash !== receipt.argumentsHash) throw new Error("Foreign folder receipt");
@@ -287,6 +340,8 @@
         if (receipt.status === "unknown") {
           unknown(record);
           if (!record.stillAnnounced) { record.stillAnnounced = true; announce("Результат всё ещё не подтверждён."); persistAfterAdmission(); }
+        } else if (isOrder) {
+          await settleOrder(record, receipt);
         } else {
           try { const snapshot = await read("snapshot",{}); transport.applySnapshot(snapshot); }
           catch { errorNotice("Результат подтверждён. Не удалось обновить каталог."); }
@@ -630,6 +685,7 @@
     });
     rail.addEventListener("drop",event => {
       if (orderDrag) {
+        const dropStarted = trace.now();
         const target = orderDestination(event), source = orderDrag.id;
         const matches = event.dataTransfer?.getData(FOLDER_ORDER_MIME) === source;
         clearOrderDrag();
@@ -647,7 +703,7 @@
           if (row.dataset.workspaceSelect) slot += 1;
           else placements.push({ id: row.dataset.workspaceFolderId, slot });
         }
-        void submit("reorder", { expectedRevision: model.revision, placements });
+        void submit("reorder", { expectedRevision: model.revision, placements }, {}, dropStarted);
         return;
       }
       const target = validTarget(event), source = drag;
@@ -704,6 +760,8 @@
         if (model?.revision === value.revision) return null;
         const foldersChanged = !model || value.folders.length !== foldersById.size
           || value.folders.some(folder => foldersById.get(folder.id)?.revision !== folder.revision);
+        const previous = folderPlacements;
+        const previouslyOrdered = Array.isArray(model?.placements);
         model = value;
         clearOrderDrag();
         if (foldersChanged) {
@@ -714,11 +772,10 @@
           foldersById = new Map(value.folders.map(folder => [folder.id, folder]));
           foldersByName = new Map(value.folders.map(folder => [folder.name, folder]));
         }
-        folderPlacements = Array.isArray(value.placements) ? value.placements.flatMap(({ id, slot }) => {
-          const folder = byId(id);
-          return folder ? [{ name: folder.name, slot }] : [];
-        }) : [];
-        return foldersChanged ? "folders" : "order";
+        projectPlacements();
+        if (foldersChanged) return "folders";
+        if (previouslyOrdered !== Array.isArray(value.placements) || !samePlacements(previous, folderPlacements)) return "order";
+        return null;
       },
       get ready() { return Boolean(model && transport); },
       get revision() { return model?.revision ?? null; },

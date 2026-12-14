@@ -89,8 +89,10 @@ function createMutationOwner(store, { scope, mutations, reads, managedEffects = 
         const value = Reflect.get(store, property, store);
         if (typeof value !== "function") return undefined;
         return (...args) => {
-          const onTiming = scope === "task" && property === "move" && typeof args[2] === "function" ? args[2] : null;
-          const inputs = onTiming ? args.slice(0, 2) : args;
+          const timingIndex = scope === "task" && property === "move" ? 2
+            : scope === "workspace" && property === "workspaceFolderCommand" ? 1 : -1;
+          const onTiming = typeof args[timingIndex] === "function" ? args[timingIndex] : null;
+          const inputs = onTiming ? args.slice(0, timingIndex) : args;
           return store.runMutation(
             () => { assertTaskOperationExecuting(); return value.apply(store, inputs); },
             { requestId: mutationIdentity(scope, property, inputs), method: property, args: inputs,
