@@ -66,7 +66,11 @@ html[data-view="chat"][data-surface][data-theme] {
 }
 
 &:not([data-surface="mobile"]) .task-rail > .task-search {
-  margin-block-start: 6px;
+  display: none;
+}
+
+&:not([data-surface="mobile"]) .task-rail > .task-list {
+  padding-block-start: 6px;
 }
 
 .chat,

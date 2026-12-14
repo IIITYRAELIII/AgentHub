@@ -4215,7 +4215,7 @@ html[data-view="dashboard"] .task-board-view {
   transform: translateY(-50%);
 }
 
-.board-task-card > .task-drop-indicator:popover-open {
+:is(.board-task-card, [data-folder-order-target]) > .task-drop-indicator:popover-open {
   height: max(28px, calc(2 * max(var(--drop-radius-before), var(--drop-radius-after)) + 10px));
 }
 
@@ -6193,6 +6193,7 @@ html[data-surface="mobile"]
 }
 
 .task-workspace-folder {
+  --workspace-folder-heading-background: color-mix(in srgb, var(--surface-1) 70%, transparent);
   list-style: none;
   margin: 0.58rem 0 0.34rem;
 }
@@ -6208,7 +6209,7 @@ html[data-surface="mobile"]
 
 .task-workspace-folder-summary {
   align-items: center;
-  background: color-mix(in srgb, var(--surface-1) 70%, transparent);
+  background: var(--workspace-folder-heading-background);
   color: var(--text-muted);
   cursor: pointer;
   display: grid;

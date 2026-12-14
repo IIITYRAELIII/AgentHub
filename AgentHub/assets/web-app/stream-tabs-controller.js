@@ -747,23 +747,23 @@
   }
 
   function workspaceGroupLastActivity(group) {
-    return Math.max(0, ...(group?.tasks ?? []).map((task) => (
-      Date.parse(task?.lastActivity || 0) || 0
-    )));
+    let latest = 0;
+    for (const task of group?.tasks ?? []) latest = Math.max(latest, Date.parse(task?.lastActivity || 0) || 0);
+    return latest;
   }
 
-  function orderWorkspaceGroups(groups) {
-    return [...(groups ?? [])].sort((left, right) => (
+  function orderWorkspaceGroups(groups, activity) {
+    const ordered = [...(groups ?? [])];
+    const recency = activity ?? new Map(ordered.map(group => [group, workspaceGroupLastActivity(group)]));
+    return ordered.sort((left, right) => (
       Number(left?.kind === "system") - Number(right?.kind === "system")
-      || workspaceGroupLastActivity(right) - workspaceGroupLastActivity(left)
+      || recency.get(right) - recency.get(left)
       || String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
       || String(left?.id ?? "").localeCompare(String(right?.id ?? ""))
     ));
   }
 
-  /* Активные Workspace остаются наверху, а остальной каталог — в стабильном
-     алфавитном порядке. Только явно выбранные пользователем папки группируют
-     Workspace; совпадающие префиксы имён не меняют структуру каталога. */
+  // Only an explicit folder groups Workspaces. Shared name prefixes do not.
   const WORKSPACE_ACTIVE_LIMIT = 6;
   const WORKSPACE_ACTIVE_WINDOW_MS = 3 * 60 * 60 * 1000;
   const WORKSPACE_FOLDER_MAX_LENGTH = 80;
@@ -846,7 +846,7 @@
   }
 
   // Both navigation surfaces use the same grouping input and section owner.
-  function workspaceCatalogGroups(workspaces, tasks, { includeEmpty = true, filter = "" } = {}) {
+  function workspaceCatalogGroups(workspaces, tasks, { includeEmpty = true, includeEmptyFolderMembers = false, filter = "" } = {}) {
     const groups = new Map();
     for (const task of tasks ?? []) {
       const id = String(task?.workspaceId ?? "").trim();
@@ -856,8 +856,9 @@
         kind: task.workspaceKind ?? "user", folderName: task.workspaceSettings?.catalogFolder ?? "", tasks: [] });
       groups.get(id).tasks.push(task);
     }
-    if (includeEmpty) for (const workspace of workspaces ?? []) {
-      if (!groups.has(workspace.id) && (!filter || workspace.name.toLowerCase().includes(filter))) {
+    if (includeEmpty || includeEmptyFolderMembers) for (const workspace of workspaces ?? []) {
+      if (!groups.has(workspace.id) && (includeEmpty || workspaceFolderName(workspace))
+        && (!filter || workspace.name.toLowerCase().includes(filter))) {
         groups.set(workspace.id, { id: workspace.id, name: workspace.name,
           kind: workspace.kind ?? "user", folderName: workspace.settings?.catalogFolder ?? "", tasks: [] });
       }
@@ -870,13 +871,16 @@
     activeLimit = WORKSPACE_ACTIVE_LIMIT,
     activeWindowMs = WORKSPACE_ACTIVE_WINDOW_MS,
     folderNames = [],
+    folderMembersByRelevance = false,
+    standaloneByRelevance = false,
   } = {}) {
-    const ordered = orderWorkspaceGroups(groups);
+    const activity = new Map([...(groups ?? [])].map(group => [group, workspaceGroupLastActivity(group)]));
+    const ordered = orderWorkspaceGroups(activity.keys(), activity);
     const active = [];
     const rest = [];
     for (const group of ordered) {
       const running = (group?.tasks ?? []).some((task) => task?.running);
-      const fresh = nowMs - workspaceGroupLastActivity(group) <= activeWindowMs;
+      const fresh = nowMs - activity.get(group) <= activeWindowMs;
       /* Явная папка — пользовательская структура каталога. Не вынимаем её
          элементы в активную ленту: папка остаётся целой, а running/unread
          всё равно поднимают внимание на её заголовок. */
@@ -905,16 +909,53 @@
         type: "folder",
         key: `folder:${name}`,
         name,
-        items: items.sort((left, right) => (
+        items: folderMembersByRelevance ? items : items.sort((left, right) => (
           String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
         )),
       }));
-    for (const group of [...unassigned].sort((left, right) => (
+    if (!standaloneByRelevance) unassigned.sort((left, right) => (
       String(left?.name ?? "").localeCompare(String(right?.name ?? ""), "ru")
-    ))) {
+    ));
+    for (const group of unassigned) {
       catalog.push({ type: "workspace", group });
     }
     return { active, catalog };
+  }
+
+  function workspaceCatalogRows({ active, catalog }, placements, activityWorkspaceOrder) {
+    const workspaces = active.map(group => ({ type: "workspace", group }));
+    if (!placements?.length && !activityWorkspaceOrder?.length) return workspaces.concat(catalog);
+
+    const folders = new Map();
+    for (const entry of catalog) {
+      if (entry.type === "folder") folders.set(entry.name, entry);
+      else workspaces.push(entry);
+    }
+    if (activityWorkspaceOrder?.length) {
+      const ranks = new Map(activityWorkspaceOrder.map((id, rank) => [id, rank]));
+      const rankOf = entry => ranks.get(entry.group.id) ?? ranks.size;
+      workspaces.sort((left, right) => rankOf(left) - rankOf(right));
+    }
+    const slots = new Map();
+    function place(folder, slot) {
+      let entries = slots.get(slot);
+      if (!entries) slots.set(slot, entries = []);
+      entries.push(folder);
+    }
+    // A slot counts the preceding standalone rows in the canonical Workspace order.
+    for (const { name, slot } of placements) {
+      if (!folders.has(name)) continue;
+      place(folders.get(name), Math.min(slot ?? active.length, workspaces.length));
+      folders.delete(name);
+    }
+    for (const folder of folders.values()) place(folder, active.length);
+    const rows = [];
+    for (const [index, entry] of workspaces.entries()) {
+      if (slots.has(index)) rows.push(...slots.get(index));
+      rows.push(entry);
+    }
+    if (slots.has(workspaces.length)) rows.push(...slots.get(workspaces.length));
+    return rows;
   }
 
   function workspaceFolderOpen(folder, collapsedNames = [], selectedWorkspaceId = "") {
@@ -1542,6 +1583,7 @@
     isExactActiveUserTurn,
     orderWorkspaceGroups,
     workspaceSections,
+    workspaceCatalogRows,
     workspaceCatalogGroups,
     workspaceFolderOpen,
     workspaceFolderNames,

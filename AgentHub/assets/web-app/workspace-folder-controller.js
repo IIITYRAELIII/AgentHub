@@ -1,12 +1,33 @@
 "use strict";
 (() => {
   const MIME = "application/x-agent-hub-workspace";
+  const FOLDER_ORDER_MIME = "application/x-agent-hub-folder-order";
   const plural = n => n % 10 === 1 && n % 100 !== 11 ? "воркспейс" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "воркспейса" : "воркспейсов";
   const singular = n => n % 10 === 1 && n % 100 !== 11;
   const movement = n => `${n} ${plural(n)} ${singular(n) ? "будет перемещён" : "будут перемещены"} в «Без папки».`;
-  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey }) {
+  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey, onOrderChanged }) {
     let model = null, transport = null, modal = null, drag = null;
+    let orderDrag = null, orderTarget = null;
+    let foldersById = new Map(), foldersByName = new Map();
     const operations = new Map(), inFlight = new Set(), heldClosed = new Set();
+    const readPreference = key => {
+      try {
+        const values = JSON.parse(localStorage.getItem(`${storageKey}:${key}`) || "[]");
+        return Array.isArray(values) ? values : [];
+      } catch { return []; }
+    };
+    const savePreference = (key, values) => {
+      try { localStorage.setItem(`${storageKey}:${key}`, JSON.stringify(values)); }
+      catch { /* Presentation remains available for the current page. */ }
+    };
+    let folderOrder = new Map();
+    for (const value of readPreference("order")) {
+      const id = typeof value === "string" ? value : value?.id;
+      if (typeof id !== "string" || !id || folderOrder.has(id)) continue;
+      const slot = value?.slot;
+      folderOrder.set(id, Number.isSafeInteger(slot) && slot >= 0 ? slot : null);
+    }
+    const expandedMembers = new Set(readPreference("expanded-members").filter(id => typeof id === "string" && id));
     let lastAnnouncement = "";
     const node = (tag, text, attrs = {}) => {
       const item = document.createElement(tag);
@@ -16,6 +37,7 @@
     };
     const live = node("div", "", { class: "folder-catalog-live", "aria-live": "polite", "aria-atomic": "true" });
     const notices = node("div", "", { class: "folder-catalog-notices", "data-folder-notices": "" });
+    const orderMarker = node("span", "", { class: "task-drop-indicator", "aria-hidden": "true", popover: "manual" });
     rail.before(live, notices);
     try {
       const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
@@ -29,8 +51,8 @@
       if (text === lastAnnouncement) return;
       lastAnnouncement = text; live.textContent = text;
     }
-    const byId = id => model?.folders.find(folder => folder.id === id);
-    const byName = name => model?.folders.find(folder => folder.name === name);
+    const byId = id => foldersById.get(id);
+    const byName = name => foldersByName.get(name);
     const workspace = id => getWorkspaces().find(item => item.id === id);
     function blocked({ folderId, workspaceId } = {}) {
       return [...operations.values()].some(item => item.state !== "draft" && (item.meta.workspaceId && item.meta.workspaceId === workspaceId
@@ -43,12 +65,16 @@
       });
     }
     function decorate() {
-      for (const item of rail.querySelectorAll(".task-workspace-item[data-workspace-select]")) {
+      const workspaceRows = rail.querySelectorAll(".task-workspace-item[data-workspace-select]");
+      const movable = model && !isMobile()
+        ? new Set(getWorkspaces().filter(item => item.kind === "user").map(item => item.id)) : null;
+      for (const item of workspaceRows) {
         const operation = [...operations.values()].find(record => record.meta.workspaceId === item.dataset.workspaceSelect);
         const unresolved = operation && operation.state !== "pending";
-        const allowed = !isMobile() && workspace(item.dataset.workspaceSelect)?.kind === "user" && !blocked({ workspaceId: item.dataset.workspaceSelect });
+        const busy = blocked({ workspaceId: item.dataset.workspaceSelect });
+        const allowed = movable?.has(item.dataset.workspaceSelect) && !busy;
         item.draggable = Boolean(model && allowed);
-        item.toggleAttribute("data-folder-move-busy",blocked({ workspaceId: item.dataset.workspaceSelect }));
+        item.toggleAttribute("data-folder-move-busy",busy);
         item.toggleAttribute("data-folder-move-unknown",Boolean(unresolved));
         item.setAttribute("aria-busy",String(Boolean(operation && ["pending","checking"].includes(operation.state))));
         if (unresolved) item.setAttribute("aria-description","Результат предыдущего перемещения пока не подтверждён.");
@@ -495,23 +521,136 @@
       if (!folder || folder.id === drag.sourceFolderId || blocked({ folderId: folder.id })) return null;
       return { row, folder };
     }
+    function positionOrderMarker() {
+      const { row, after } = orderTarget;
+      const direction = after ? "nextElementSibling" : "previousElementSibling";
+      let neighbor = row[direction];
+      while (neighbor && !isCatalogRow(neighbor)) neighbor = neighbor[direction];
+
+      const bounds = row.getBoundingClientRect();
+      const edge = after ? bounds.bottom : bounds.top;
+      const neighborBounds = neighbor?.getBoundingClientRect();
+      const opposite = neighborBounds ? (after ? neighborBounds.top : neighborBounds.bottom) : edge;
+      const center = (edge + opposite) / 2;
+      const space = Math.max(2.5, Math.abs(edge - opposite) / 2 + 1);
+      const railBounds = rail.getBoundingClientRect();
+      const frameStyle = item => getComputedStyle(item.querySelector(":scope > details") ?? item);
+      const above = frameStyle((after ? row : neighbor) ?? row);
+      const below = frameStyle((after ? neighbor : row) ?? row);
+      orderMarker.style.setProperty("--drop-corner-before", above.borderBottomLeftRadius);
+      orderMarker.style.setProperty("--drop-corner-after", below.borderTopLeftRadius);
+      orderMarker.style.setProperty("--drop-frame-space", space + "px");
+      orderMarker.style.visibility = center < railBounds.top || center > railBounds.bottom ? "hidden" : "";
+      orderMarker.style.top = center + "px";
+      orderMarker.style.left = (bounds.left - space) + "px";
+      orderMarker.style.width = (bounds.width + 2 * space) + "px";
+    }
+
+    function setOrderTarget(target) {
+      if (target?.marker === orderTarget?.marker && target?.after === orderTarget?.after) return;
+      if (orderTarget) {
+        orderTarget.marker.removeAttribute("data-folder-order-target");
+        orderMarker.remove();
+        window.removeEventListener("scroll", positionOrderMarker, true);
+      }
+      orderTarget = target;
+      if (!target) return;
+      target.marker.dataset.folderOrderTarget = target.after ? "after" : "before";
+      positionOrderMarker();
+      target.marker.append(orderMarker);
+      orderMarker.showPopover();
+      window.addEventListener("scroll", positionOrderMarker, true);
+    }
+    function clearOrderDrag() {
+      const source = orderDrag?.row;
+      source?.removeEventListener("dragend", clearOrderDrag);
+      source?.removeAttribute("data-folder-order-source");
+      orderDrag = null;
+      setOrderTarget(null);
+    }
+    const isCatalogRow = row => row.matches(".task-workspace-item[data-workspace-select]")
+      || byId(row.dataset.workspaceFolderId);
+    const catalogRows = () => [...rail.children].filter(isCatalogRow);
+
+    function orderDestination(event) {
+      if (!event.dataTransfer?.types.includes(FOLDER_ORDER_MIME)) return null;
+      const summary = event.target.closest("summary[draggable=true]");
+      const row = summary?.closest("[data-workspace-folder-id]")
+        ?? event.target.closest(".task-workspace-item[data-workspace-select]");
+      if (row?.parentElement === rail && isCatalogRow(row)) {
+        if (row.dataset.workspaceFolderId === orderDrag.id) return null;
+        const anchor = summary ?? row;
+        const rect = anchor.getBoundingClientRect();
+        const after = event.clientY >= rect.top + rect.height / 2;
+        return { row, marker: after ? row : anchor, after };
+      }
+      if (event.target !== rail) return null;
+      const rows = catalogRows();
+      const next = rows.find(item => event.clientY <= item.getBoundingClientRect().top);
+      const adjacent = next ?? rows.at(-1);
+      if (!adjacent || adjacent.dataset.workspaceFolderId === orderDrag.id) return null;
+      const marker = next ? adjacent.querySelector("summary[draggable=true]") ?? adjacent : adjacent;
+      return { row: adjacent, marker, after: !next };
+    }
     rail.addEventListener("dragstart",event => {
+      const summary = event.target.closest("summary[draggable=true]");
+      const id = summary?.closest("[data-workspace-folder-id]")?.dataset.workspaceFolderId;
+      if (summary && byId(id)) {
+        clearDrag();
+        clearOrderDrag();
+        orderDrag = { id, row: summary };
+        // An activity update can detach the source before its native dragend.
+        summary.addEventListener("dragend", clearOrderDrag);
+        event.dataTransfer.setData(FOLDER_ORDER_MIME, id);
+        event.dataTransfer.effectAllowed = "move";
+        summary.setAttribute("data-folder-order-source", "");
+        return;
+      }
       const row = event.target.closest(".task-workspace-item[data-workspace-select]");
       if (!row) return;
       if (!row.draggable || event.target.closest("button,input,select,[data-mobile-workspace-edit]")) { event.preventDefault(); return; }
       const source = workspace(row.dataset.workspaceSelect); if (!source) { event.preventDefault(); return; }
+      clearOrderDrag();
       clearDrag(); drag = { nonce: crypto.randomUUID(), workspaceId: source.id, workspaceName: source.name,
         sourceFolderId: byName(source.settings?.catalogFolder)?.id ?? null };
       event.dataTransfer.setData(MIME,drag.nonce); event.dataTransfer.effectAllowed = "move";
       row.setAttribute("data-folder-drag-source","");
     });
     rail.addEventListener("dragover",event => {
+      if (orderDrag) {
+        const target = orderDestination(event);
+        setOrderTarget(target);
+        if (target) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
+        return;
+      }
       rail.querySelectorAll("[data-folder-drop-target]").forEach(row => row.removeAttribute("data-folder-drop-target"));
       const target = validTarget(event);
       if (!target) { if (drag) event.dataTransfer.dropEffect = "none"; return; }
       event.preventDefault(); event.dataTransfer.dropEffect = "move"; target.row.setAttribute("data-folder-drop-target","");
     });
     rail.addEventListener("drop",event => {
+      if (orderDrag) {
+        const target = orderDestination(event), source = orderDrag.id;
+        const matches = event.dataTransfer?.getData(FOLDER_ORDER_MIME) === source;
+        clearOrderDrag();
+        if (!target || !matches) return;
+        event.preventDefault();
+        const rows = catalogRows();
+        const from = rows.findIndex(row => row.dataset.workspaceFolderId === source);
+        const boundary = rows.indexOf(target.row) + Number(target.after);
+        if (from < 0 || boundary === from || boundary === from + 1) return;
+        const [moved] = rows.splice(from, 1);
+        rows.splice(boundary - Number(boundary > from), 0, moved);
+        let slot = 0;
+        folderOrder = new Map();
+        for (const row of rows) {
+          if (row.dataset.workspaceSelect) slot += 1;
+          else folderOrder.set(row.dataset.workspaceFolderId, slot);
+        }
+        savePreference("order", [...folderOrder].map(([id, slot]) => ({ id, slot })));
+        onOrderChanged();
+        return;
+      }
       const target = validTarget(event), source = drag;
       if (!target || event.dataTransfer.getData(MIME) !== source?.nonce) { clearDrag(); return; }
       event.preventDefault();
@@ -527,6 +666,7 @@
     });
     rail.addEventListener("dragend",clearDrag);
     document.addEventListener("dragover",event => {
+      if (orderDrag && !rail.contains(event.target)) setOrderTarget(null);
       if (drag && !rail.contains(event.target)) rail.querySelectorAll("[data-folder-drop-target]")
         .forEach(row => row.removeAttribute("data-folder-drop-target"));
     });
@@ -541,10 +681,12 @@
         const active = document.activeElement;
         const row = active?.closest?.("[data-workspace-select], [data-workspace-folder-name]");
         return { active, workspaceId: row?.dataset.workspaceSelect, folderId: row?.dataset.workspaceFolderId,
+          memberToggle: active?.hasAttribute("data-folder-members-toggle"),
           inRail: rail.contains(active), scrollTop: rail.scrollTop, parentScrollTop: rail.parentElement.scrollTop };
       },
       afterRender(saved) {
         if (!saved) return;
+        if (orderTarget && !orderMarker.matches(":popover-open")) setOrderTarget(null);
         rail.scrollTop = saved.scrollTop; rail.parentElement.scrollTop = saved.parentScrollTop;
         if (!saved.inRail || document.activeElement === saved.active
           || document.activeElement !== document.body && document.activeElement?.isConnected) return;
@@ -553,6 +695,7 @@
         const row = rows.find(item => saved.workspaceId ? item.dataset.workspaceSelect === saved.workspaceId
           : item.dataset.workspaceFolderId === saved.folderId);
         const target = (saved.active?.isConnected ? saved.active : null)
+          || (saved.memberToggle ? row?.querySelector("[data-folder-members-toggle]") : null)
           || row?.querySelector(saved.workspaceId ? "[data-mobile-workspace-select]" : "summary") || row
           || rail.querySelector("summary,[tabindex],button");
         target?.focus({ preventScroll: true });
@@ -566,11 +709,26 @@
           for (const id of heldClosed) if (!ids.has(id)) heldClosed.delete(id);
           persistClosed();
         }
-        model = value; decorate(); return changed;
+        model = value;
+        if (changed) {
+          foldersById = new Map(value.folders.map(folder => [folder.id, folder]));
+          foldersByName = new Map(value.folders.map(folder => [folder.name, folder]));
+        }
+        return changed;
       },
       get ready() { return Boolean(model && transport); },
       get revision() { return model?.revision ?? null; },
       names: () => model?.folders.map(folder => folder.name) ?? null,
+      placements: () => [...folderOrder].flatMap(([id, slot]) => {
+        const folder = byId(id);
+        return folder ? [{ name: folder.name, slot }] : [];
+      }),
+      membersExpanded: id => expandedMembers.has(id),
+      toggleMembers(id) {
+        if (expandedMembers.has(id)) expandedMembers.delete(id);
+        else expandedMembers.add(id);
+        savePreference("expanded-members", [...expandedMembers]);
+      },
       folders: () => model?.folders ?? [],
       folder: byName, folderById: byId, blocked, decorate, openRemove, openMove, openFolderEditor,
       hasPendingAction: action => [...operations.values()].some(record => record.input.action === action),
