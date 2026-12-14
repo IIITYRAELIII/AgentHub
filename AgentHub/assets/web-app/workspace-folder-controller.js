@@ -398,11 +398,12 @@
         .map(([ruleId, input]) => ({ ruleId, enabled: input.checked }));
       return own || links.length ? { ...(own ? { own } : {}), ...(links.length ? { links } : {}) } : null;
     }
-    async function loadFolderRules(current, draft = null) {
+    async function loadFolderRules(current, { preserveDraft = false } = {}) {
       const state = current.rules;
       const request = state.request = Symbol();
       const result = await read("read-context-rules", { scopeType: "folder", scopeId: current.base.id, includeLibrary: true });
       if (modal !== current || state.request !== request || current.mode !== "edit" || current.busy) return;
+      const draft = preserveDraft ? folderRuleDraft(current) : null;
       if (result?.target?.id !== current.base.id || !Array.isArray(result.rules)) {
         if (draft) throw new Error("Правила папки недоступны.");
         return;
@@ -429,7 +430,6 @@
     }
     async function refreshEditor(current, rejection = null) {
       if (modal !== current || current.refreshing) return;
-      const rulesDraft = folderRuleDraft(current);
       current.refreshing = true; current.confirm.disabled = true;
       current.retry?.remove(); current.retry = null;
       try {
@@ -450,8 +450,8 @@
         const rulesStale = rejection?.code === "FOLDER_RULES_STALE";
         const stale = latest.revision !== current.base.revision || ["FOLDER_STALE","FOLDER_ABSENT"].includes(rejection?.code);
         current.base = { ...latest, comment: String(latest.comment ?? "") };
-        if (rulesDraft || rulesStale) await loadFolderRules(current, rulesDraft);
-        else if (!current.rules.base) await loadFolderRules(current).catch(() => {});
+        if (folderRuleDraft(current) || rulesStale) await loadFolderRules(current, { preserveDraft: true });
+        else if (!current.rules.base) await loadFolderRules(current, { preserveDraft: true }).catch(() => {});
         if (modal !== current) return;
         current.error.hidden = false;
         current.error.textContent = rulesStale ? "Правила папки изменились. Проверьте черновик и сохраните изменения ещё раз."
