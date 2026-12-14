@@ -25,10 +25,12 @@ const WORKSPACE_READS = new Set([
   "claimCustodyForOriginal", "claimCustodyForTask", "claimCustodyNamespaceForTask", "claimCustodyTaskSnapshot", "mcpOperation", "pendingMcpOperations", "mcpOperations", "interstreamOriginForClientMessage", "preparationIsolationAuthority",
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
   "developerRulesForStream", "thread", "activeThread", "threadsForStream", "resolveThread", "resolveThreads", "hierarchy",
-  "backgroundVisibility",
+  "backgroundVisibility", "confirmedCodexRotation",
   "taskOperationExecutions", "latestTaskRebaseOperation", "meta", "threadNaming", "openCodeWorktreeMove",
   "ownsOpenCodeWorktreeMoveReservation", "mutationDiagnostics", "close",
 ]);
+
+const WORKSPACE_MANAGED_EFFECTS = new Set(["reserveCodexRotationTarget"]);
 
 const TASK_MUTATIONS = new Set([
   "create", "attachToSourceMessage", "addAttachment", "appendSourceMessage",
@@ -122,7 +124,8 @@ function createMutationOwner(store, { scope, mutations, reads, managedEffects = 
 }
 
 export function createWorkspaceCatalogMutationOwner(store) {
-  return createMutationOwner(store, { scope: "workspace", mutations: WORKSPACE_MUTATIONS, reads: WORKSPACE_READS });
+  return createMutationOwner(store, { scope: "workspace", mutations: WORKSPACE_MUTATIONS,
+    reads: WORKSPACE_READS, managedEffects: WORKSPACE_MANAGED_EFFECTS });
 }
 
 export function createTaskBoardMutationOwner(store) {

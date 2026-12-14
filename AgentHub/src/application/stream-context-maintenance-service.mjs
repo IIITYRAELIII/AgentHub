@@ -100,6 +100,11 @@ export class StreamContextMaintenanceService {
     if (this.autoRotateEnabled() && completedTurnCompaction) {
       return Boolean(this.registry.begin(run, "automatic-post-turn-rotation"));
     }
+    const previous = this.provider.compactions.get(run.threadId);
+    if ((previous?.rotated === true || previous?.rotationStatus)
+      && normalized(previous.rotationTriggerTurnId ?? previous.turnId) === normalized(run.turnId)) {
+      return false;
+    }
     if (!this.autoCompactEnabled()) return false;
     const beforePercent = contextUsagePercent(
       this.latestContextUsage(run.threadId, run.provider),
@@ -217,12 +222,12 @@ export class StreamContextMaintenanceService {
         if (!this.registry.update(reservation, { reason: "automatic-rotation", phase: "starting" })) {
           return { compacted: true, cancelled: true };
         }
-        const rotated = await this.#traceStep(compaction.id, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
+        const { rotated, queueTarget: nextTarget } = await this.#rotateAndBind(run, this.provider, {
           compactionId: compaction.id,
           settlement: compaction,
           includeTurnId: run.turnId,
-        }));
-        queueTarget = await this.#bindRotation(run, rotated, compaction.id);
+        });
+        queueTarget = nextTarget;
         compactionId = null;
         return { compacted: true, rotated: true, deferredRotation: true, afterPercent, ...rotated };
       }
@@ -267,22 +272,28 @@ export class StreamContextMaintenanceService {
         return { compacted: true, cancelled: true };
       }
       this.#traceDecision(started.compactionId, run, afterPercent);
-      const rotated = await this.#traceStep(started.compactionId, "context-rotation-execute", () => this.provider.rotateCompacted(run, {
+      const { rotated, queueTarget: nextTarget } = await this.#rotateAndBind(run, this.provider, {
         compactionId: started.compactionId,
         settlement: settled,
-      }));
-      queueTarget = await this.#bindRotation(run, rotated, started.compactionId);
+      });
+      queueTarget = nextTarget;
       compactionId = null;
       return { compacted: true, rotated: true, beforePercent, afterPercent, ...rotated };
     } catch (error) {
       this.logger.error(`Automatic context maintenance failed for ${run?.threadId ?? "unknown"}:`, error.message);
-      const compacted = this.provider.compactions.get(run.threadId)?.status === "completed";
-      if (compactionId && this.registry.entry(reservation)?.reason === "automatic-rotation") {
+      const record = this.provider.compactions.get(run.threadId);
+      const compacted = record?.status === "completed";
+      const rotated = record?.id === compactionId && record?.rotated === true;
+      if (compactionId && !rotated && this.registry.entry(reservation)?.reason === "automatic-rotation") {
         this.provider.compactions.annotate?.(run.threadId, compactionId, {
-          rotationStatus: "failed", rotationMessage: error.message,
+          rotationStatus: error.deliveryOutcome === "unknown" ? "unknown" : "failed",
+          rotationTriggerTurnId: run.turnId,
+          rotationMessage: error.message,
         });
+        try { await this.saveState(); }
+        catch (saveError) { this.logger.warn?.("Cannot persist rotation outcome:", saveError.message); }
       }
-      return { compacted, rotated: false, error: error.message };
+      return { compacted, rotated, error: error.message };
     } finally {
       if (compactionId && this.registry.entry(reservation)) {
         this.provider.discardCompactionTransfer(run.threadId, compactionId);
@@ -357,13 +368,41 @@ export class StreamContextMaintenanceService {
       const intent = active && this.workspaceCatalog.threadNaming?.(active);
       const recovering = intent?.status === "pending" && active.provider === target.provider
         && (active.threadId === target.threadId || intent.rotationSourceThreadId === target.threadId);
-      const rotated = recovering ? { thread: { id: active.threadId }, recoveredNaming: true }
-        : await provider.rotate(target);
-      queueTarget = await this.#bindRotation(target, rotated, rotated?.compactionId);
-      return rotated;
+      if (recovering) {
+        const rotated = { thread: { id: active.threadId }, recoveredNaming: true };
+        queueTarget = await this.#bindRotation(target, rotated);
+        return rotated;
+      }
+      const result = await this.#rotateAndBind(target, provider);
+      queueTarget = result.queueTarget;
+      return result.rotated;
     } finally {
       this.registry.end(reservation);
       this.#wakeQueue(queueTarget);
+    }
+  }
+
+  async #rotateAndBind(source, provider, compaction = null) {
+    let targetReservation;
+    const reserveTarget = async () => {
+      if (compaction) {
+        provider.compactions.annotate?.(source.threadId, compaction.compactionId, {
+          rotationStatus: "starting", rotationTriggerTurnId: source.turnId,
+        });
+        await this.saveState();
+      }
+      targetReservation = this.workspaceCatalog.reserveCodexRotationTarget?.();
+      return targetReservation?.identify ?? (() => {});
+    };
+    try {
+      const rotated = compaction
+        ? await this.#traceStep(compaction.compactionId, "context-rotation-execute", () =>
+          provider.rotateCompacted(source, { ...compaction, reserveTarget }))
+        : await provider.rotate(source, { reserveTarget });
+      const queueTarget = await this.#bindRotation(source, rotated, compaction?.compactionId);
+      return { rotated, queueTarget };
+    } finally {
+      if (targetReservation?.release()) this.invalidateCatalog();
     }
   }
 
@@ -380,15 +419,22 @@ export class StreamContextMaintenanceService {
     const threadId = normalized(rotated?.thread?.id);
     if (!threadId) throw new Error("Codex App Server не создал новый Thread");
     const projectRoot = binding.projectRoot || source.projectRoot;
-    await this.workspaceCatalog.bindThread({
-      provider: "codex",
-      threadId,
-      streamId: stream.id,
-      projectRoot,
-      source: "rebirth",
-      rotationSourceThreadId: source.threadId === threadId ? null : source.threadId,
-    });
-    const title = this.workspaceCatalog.threadNaming({ provider: "codex", threadId }).title;
+    const identity = { provider: "codex", threadId };
+    const rotationSourceThreadId = source.threadId === threadId ? null : source.threadId;
+    const rotationCompactionId = normalized(compactionId) || null;
+    let recoveredBinding = false;
+    try {
+      await this.workspaceCatalog.bindThread({
+        ...identity, streamId: stream.id, projectRoot, source: "rebirth", rotationSourceThreadId,
+        ...(rotationSourceThreadId && rotationCompactionId && { rotationCompactionId }),
+      });
+    } catch (error) {
+      // The mutation may have committed even if its caller lost the reply.
+      const current = this.workspaceCatalog.confirmedCodexRotation?.(source.threadId, rotationCompactionId);
+      if (current?.streamId !== stream.id || current.threadId !== threadId) throw error;
+      recoveredBinding = true;
+    }
+    const title = this.workspaceCatalog.threadNaming(identity).title;
     let projectionError;
     try {
       if (normalized(compactionId)) {
@@ -424,7 +470,7 @@ export class StreamContextMaintenanceService {
       await this.#traceStep(compactionId, "context-rotation-save", () => this.saveState());
     } catch (error) { projectionError = error; }
     try {
-      await this.nameCreatedThread({ provider: "codex", threadId, recovering: rotated.recoveredNaming === true });
+      await this.nameCreatedThread({ ...identity, recovering: recoveredBinding || rotated.recoveredNaming === true });
     } catch (namingError) {
       if (projectionError) throw new AggregateError([projectionError, namingError], "Rotation projection and naming both failed");
       throw namingError;
@@ -471,7 +517,7 @@ export class StreamContextMaintenanceService {
       || compaction.rotated === true
       // Ротация этой свёртки уже закончилась неудачей: повтор снова создал бы
       // новый Thread на тот же перенос. Следующая свёртка — новая попытка.
-      || ["failed", "unknown"].includes(String(compaction.rotationStatus ?? ""))
+      || compaction.rotationStatus
       || normalized(compaction.turnId) !== normalized(run?.turnId)
     ) return null;
     return compaction;

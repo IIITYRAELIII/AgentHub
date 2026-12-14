@@ -655,6 +655,20 @@ function rememberSelectedTaskId(id) {
   return selectedTaskId;
 }
 
+function latestMaintenanceOperationMessages(events) {
+  const latest = latestMaintenanceMessages(events);
+  const [boundary] = latest;
+  if (!boundary?.operationId) return latest;
+  const sameOperation = message => message.operationId === boundary.operationId
+    && message.provider === boundary.provider && message.threadId === boundary.threadId;
+  const compaction = events.find(message => sameOperation(message)
+    && message.maintenanceType === "compaction" && message.maintenanceStatus === "completed");
+  const rotation = events.find(message => sameOperation(message)
+    && message.maintenanceType === "rotation" && ["failed", "unknown"].includes(message.maintenanceStatus));
+  return compaction && rotation && (boundary === compaction || boundary === rotation)
+    ? [compaction, rotation] : latest;
+}
+
 function readMaintenanceEvents() {
   const values = new Map();
   try {
@@ -683,7 +697,7 @@ function readMaintenanceEvents() {
         afterPercent: null,
         text: String(entry.message?.text ?? "").replace(/>0%$/u, ">?%"),
       } : entry.message);
-      values.set(task, latestMaintenanceMessages(events));
+      values.set(task, latestMaintenanceOperationMessages(events));
     }
     const normalized = [...values].flatMap(([taskIdValue, messages]) => (
       messages.map((message) => ({ taskId: taskIdValue, message }))
@@ -722,7 +736,7 @@ function rememberMaintenanceEvent(taskIdValue, message) {
   };
   if (index >= 0) events[index] = value;
   else events.push(value);
-  const normalized = latestMaintenanceMessages(events);
+  const normalized = latestMaintenanceOperationMessages(events);
   if (previous === JSON.stringify(normalized)) return false;
   maintenanceEventsByTask.set(stableTaskId, normalized);
   persistMaintenanceEvents();
@@ -3430,7 +3444,8 @@ function observeContextCompactions(tasks, { notify = true } = {}) {
     const previousStatus = previous.status;
     const status = String(compaction.status ?? "");
     const measurementStatus = String(compaction.measurementStatus ?? "");
-    const rotationFailed = status === "completed" && compaction.rotationStatus === "failed" && task.streamId;
+    const rotationIncomplete = status === "completed" && task.streamId
+      && ["failed", "unknown"].includes(compaction.rotationStatus);
     const beforePercent = contextPercent(compaction.beforePercent)
       ?? previous.beforePercent
       ?? contextPercent(existingEvent?.beforePercent)
@@ -3510,7 +3525,7 @@ function observeContextCompactions(tasks, { notify = true } = {}) {
           : beforePercent !== null
             ? `Свёртка завершена; до ${beforePercent}%, оценка после недоступна`
             : "Свёртка завершена; оценка контекста недоступна";
-      if (!rotationFailed && rememberMaintenanceEvent(stableTaskId, {
+      if (rememberMaintenanceEvent(stableTaskId, {
         id: eventId,
         operationId: compactionId,
         revision: compaction.revision ?? null,
@@ -3529,13 +3544,14 @@ function observeContextCompactions(tasks, { notify = true } = {}) {
         time: existingEvent?.time ?? compaction.completedAt ?? new Date().toISOString(),
       })) changed.add(stableTaskId);
     }
-    if (rotationFailed) {
+    if (rotationIncomplete) {
       const rotationId = `maintenance:rotation:${task.streamId}:${task.provider}:${task.threadId}:${compactionId}`;
       const detail = String(compaction.rotationMessage ?? "Новый Thread не подтвердил готовность");
       if (rememberMaintenanceEvent(stableTaskId, {
         id: rotationId, itemId: rotationId, provider: task.provider, threadId: task.threadId,
         streamId: task.streamId, sourceThreadId: task.threadId,
-        maintenanceType: "rotation", maintenanceStatus: "failed",
+        operationId: compactionId, placement: "after-source-turn",
+        maintenanceType: "rotation", maintenanceStatus: compaction.rotationStatus,
         maintenanceLabel: "Ротация не завершена", maintenanceDetail: detail,
         text: `Ротация не завершена. Исходный Thread сохранён. ${detail}`,
         time: compaction.completedAt ?? null,

@@ -66,6 +66,7 @@ for (const [model, expected] of [
         modelProvider: "openai",
         allowProviderModelFallback: true,
         ephemeral: false,
+        threadSource: "agent-hub-rotation",
         approvalPolicy: "on-request",
         sandbox: "workspace-write",
       },

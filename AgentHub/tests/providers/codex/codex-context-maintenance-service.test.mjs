@@ -332,6 +332,7 @@ test("rotation compacts into a clean Thread and injects only the raw compaction 
       modelProvider: "openai",
       allowProviderModelFallback: true,
       ephemeral: false,
+      threadSource: "agent-hub-rotation",
       sandbox: "danger-full-access",
     }],
     ["inject", "thread-2", [rawItem]],

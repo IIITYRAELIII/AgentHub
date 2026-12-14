@@ -242,6 +242,8 @@ export async function createProviderApplicationComposition({
     isHistoricalBackfillIdle: () => !runtimeData.taskRuns.values().some(taskRunIsActive)
       && runtimeData.deferredInputs.size === 0,
     operationStore: maintenanceOperations,
+    confirmedRotationBinding: (threadId, compactionId) =>
+      workspaceCatalogStore.confirmedCodexRotation(threadId, compactionId),
     streamIdForThread: (threadId) => workspaceCatalogStore.thread({
       provider: "codex",
       threadId,

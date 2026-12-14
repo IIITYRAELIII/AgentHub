@@ -148,11 +148,10 @@ test("complete client keeps compaction operation identity, unknown measurement a
       assert.doesNotMatch(missing.text, /(?:≈14%|успешно)/u);
       assert.ok(missing.maintenanceDetail);
     }
-    // The real owner retains only the latest maintenance event, whereas the
-    // retired fragment harness replaced that owner with an identity function.
     records = await observe({ ...complete, measurementKind: "estimated", rotationStatus: "failed", rotationMessage: "Целевой Thread недоступен" });
     const rotation = records.find(item => item.maintenanceType === "rotation");
-    assert.ok(rotation, "the later failed rotation remains visible instead of being replaced by its successful compaction");
+    assert.ok(rotation);
+    assert.equal(records.find(item => item.maintenanceType === "compaction").maintenanceStatus, "completed");
     assert.equal(rotation.maintenanceStatus, "failed");
     assert.match(rotation.text, /Исходный Thread сохранён/u);
     assert.match(rotation.maintenanceDetail, /Целевой Thread недоступен/u);
@@ -161,6 +160,31 @@ test("complete client keeps compaction operation identity, unknown measurement a
     assert.deepEqual(unchanged, records);
     assert.equal(await page.evaluate(() => window.__maintenanceWrites), writes, "unchanged polling does not alternate two persisted projections");
   });
+});
+
+test("an unconfirmed rotation and its successful compaction stay separate after reload", { timeout: 30_000 }, async () => {
+  const value = snapshot();
+  value.tasks[0].context = { compaction: { operationId: "rotation-unknown", origin: "automatic",
+    status: "completed", beforePercent: 86, afterPercent: 34, measurementKind: "estimated",
+    measurementStatus: "completed", completedAt: "2026-09-10T20:53:46.990Z",
+    rotationStatus: "unknown", rotationMessage: "Codex не подтвердил создание Thread" } };
+  await fixture(async page => {
+    let retained;
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      await page.waitForFunction(() => window.__clientProjectionFixture.messages["stream-a"]
+        ?.some(item => item.maintenanceType === "rotation"));
+      const records = (await messages(page)).filter(item => item.kind === "maintenance");
+      assert.deepEqual(records.map(item => [item.maintenanceType, item.maintenanceStatus]),
+        [["compaction", "completed"], ["rotation", "unknown"]]);
+      if (retained) assert.deepEqual(records, retained);
+      retained = records;
+      await page.locator(".msg-maintenance").filter({ hasText: "Свёртка контекста" }).waitFor({ state: "visible" });
+      const rotation = page.locator(".msg-maintenance").filter({ hasText: "Ротация не завершена" });
+      await rotation.waitFor({ state: "visible" });
+      assert.match(await rotation.textContent(), /Codex не подтвердил создание Thread/u);
+    }
+  }, value);
 });
 
 test("mobile maintenance preserves terminal revision across replay and reload and notifies actual starts once", { timeout: 45_000 }, async () => {

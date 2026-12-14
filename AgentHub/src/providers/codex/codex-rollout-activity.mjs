@@ -2585,6 +2585,7 @@ export function codexCatalogEntry(thread, project, {
   return {
     provider: "codex",
     threadId: String(thread.id),
+    ...(thread.threadSource ?? thread.thread_source ? { threadSource: thread.threadSource ?? thread.thread_source } : {}),
     projectRoot: project.path,
     projectName: project.name,
     title: title || "Без названия",

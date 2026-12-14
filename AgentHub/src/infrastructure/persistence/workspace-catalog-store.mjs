@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { archivedArtifactCapsule, cleanupConfirmationCapsule, cleanupConfirmationOriginal, taskCleanupIsConfirmed } from "../../domain/task-cleanup-confirmation.mjs";
 import { AsyncSqliteMutationQueue, sqliteContention } from "./async-sqlite-mutation-queue.mjs";
 import { McpAdmissionContentionError } from "../../domain/mcp-admission-contention.mjs";
+import { CODEX_ROTATION_THREAD_SOURCE } from "../../domain/maintenance-operation.mjs";
 import { claimCustodyHash, claimCustodyState, assertClaimCustodyOriginal, TaskClaimCustodyRejectedError, TaskClaimContinuationWithdrawnError } from "../../domain/claim-forward-custody.mjs";
 import { readClaimCustodyFence, readClaimCustodySuccessor, configureClaimCustodyBindingFences, configureClaimCustodyNamespaceFences,
   claimCustodyNamespaces, claimCustodyTaskSnapshot, assertNoPendingClaimCustodyWriters } from "./claim-custody-fence.mjs";
@@ -593,6 +594,7 @@ export class WorkspaceCatalogStore {
   #now;
   #idFactory;
   #mutations = new AsyncSqliteMutationQueue();
+  #rotationTargets = new Set();
 
   constructor({
     databaseFile,
@@ -2046,8 +2048,10 @@ export class WorkspaceCatalogStore {
     rows.forEach((row, index) => update.run(index + 1, nowMs, row.id));
   }
 
-  bindThread({ provider, threadId, streamId, projectRoot = "", source = "discovered", position = null, rotationSourceThreadId = null } = {}) {
-    return this.#transaction(() => this.#bindThread({ provider, threadId, streamId, projectRoot, source, position, rotationSourceThreadId }));
+  bindThread({ provider, threadId, streamId, projectRoot = "", source = "discovered", position = null,
+    rotationSourceThreadId = null, rotationCompactionId = null } = {}) {
+    return this.#transaction(() => this.#bindThread({ provider, threadId, streamId, projectRoot, source, position,
+      rotationSourceThreadId, rotationCompactionId }));
   }
 
   #threadHighWater(streamId) {
@@ -2097,6 +2101,17 @@ export class WorkspaceCatalogStore {
     return intent;
   }
 
+  confirmedCodexRotation(sourceThreadId, compactionId) {
+    if (!compactionId) return null;
+    const source = this.thread({ provider: "codex", threadId: sourceThreadId });
+    const target = source && this.activeThread(source.streamId);
+    if (target?.provider !== "codex" || target.source !== "rebirth") return null;
+    const intent = this.threadNaming(target);
+    return intent?.streamId === source.streamId && intent.position === target.position
+      && intent.rotationSourceThreadId === sourceThreadId && intent.rotationCompactionId === compactionId
+      ? target : null;
+  }
+
   completeThreadNaming(reference, title) {
     return this.#transaction(() => {
       const binding = this.thread(reference);
@@ -2113,7 +2128,8 @@ export class WorkspaceCatalogStore {
     });
   }
 
-  #bindThread({ provider, threadId, streamId, projectRoot = "", source = "discovered", position = null, rotationSourceThreadId = null }) {
+  #bindThread({ provider, threadId, streamId, projectRoot = "", source = "discovered", position = null,
+    rotationSourceThreadId = null, rotationCompactionId = null }) {
     const identity = normalizedThreadIdentity({ provider, threadId });
     const targetStreamId = safeIdentifier(streamId, "stream id");
     if (!this.stream(targetStreamId)) throw new Error(`stream not found: ${targetStreamId}`);
@@ -2123,6 +2139,12 @@ export class WorkspaceCatalogStore {
         throw new Error(`thread ${providerThreadKey(identity)} already belongs to another stream`);
       }
       return existing;
+    }
+    if (source === "rebirth" && rotationCompactionId) {
+      const active = this.activeThread(targetStreamId);
+      if (active?.provider !== identity.provider || active.threadId !== rotationSourceThreadId) {
+        throw new Error("Исходный Thread сменился до завершения ротации");
+      }
     }
     const nextPosition = this.#allocateThreadPosition(targetStreamId, position);
     const nowMs = this.#nowMs();
@@ -2149,7 +2171,7 @@ export class WorkspaceCatalogStore {
       this.setMeta(this.#threadNamingKey(identity), JSON.stringify({ version: 1,
         streamId: targetStreamId, position: nextPosition, title, status: "pending",
         providerRename: identity.provider === "codex" ? "pending" : "unsupported",
-        rotationSourceThreadId }));
+        rotationSourceThreadId, ...(rotationCompactionId && { rotationCompactionId }) }));
     }
     return this.thread(identity);
   }
@@ -2362,6 +2384,32 @@ export class WorkspaceCatalogStore {
     return resolved;
   }
 
+  reserveCodexRotationTarget() {
+    const reservation = { threadId: null };
+    this.#rotationTargets.add(reservation);
+    return {
+      identify: (threadId) => {
+        reservation.threadId = threadId;
+        const identity = { provider: "codex", threadId };
+        if (this.thread(identity)) {
+          throw new Error(`thread ${providerThreadKey(identity)} already belongs to a stream`);
+        }
+      },
+      release: () => this.#rotationTargets.delete(reservation),
+    };
+  }
+
+  #rotationOwnsDiscovery(identity, entry) {
+    if (identity.provider !== "codex") return false;
+    // Before the start reply no exact provider ID exists. Defer only new
+    // Codex bindings in that window; once known, protect only that ID.
+    if ((entry?.threadSource ?? entry?.thread_source) === CODEX_ROTATION_THREAD_SOURCE) return true;
+    for (const { threadId } of this.#rotationTargets) {
+      if (!threadId || threadId === identity.threadId) return true;
+    }
+    return false;
+  }
+
   assignUnknownThread(value, { source = "discovered", streamName = null } = {}) {
     const identity = normalizedThreadIdentity(value);
     const existing = this.resolveThread(identity);
@@ -2369,6 +2417,7 @@ export class WorkspaceCatalogStore {
     return this.#transaction(() => {
       const repeated = this.resolveThread(identity);
       if (repeated) return repeated;
+      if (source === "discovered" && this.#rotationOwnsDiscovery(identity, value)) return null;
       const experiments = this.ensureExperiments();
       const stream = this.createStream({ workspaceId: experiments.id, name: streamName });
       this.#bindThread({
@@ -2406,6 +2455,7 @@ export class WorkspaceCatalogStore {
             : null;
         }
         if (!resolved) {
+          if (source === "discovered" && this.#rotationOwnsDiscovery(identity, entry)) return null;
           const experiments = this.ensureExperiments();
           // Only an explicit Hub action may create or select a user Workspace.
           // Provider-discovered Threads have no trustworthy placement metadata.
