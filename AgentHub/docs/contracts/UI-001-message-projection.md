@@ -418,6 +418,17 @@ rebuild; partial rendering never supplies message, read or lifecycle authority.
 
 - Optimistic, queued, active and historical forms of one command are one entity
   keyed by `clientUserMessageId`, not separately appendable cards.
+- Native Codex completed `UserMessage` inputs retain their local image sources,
+  including image-only inputs. An ordinary bounded source refresh materializes
+  the files through the existing attachment importer and persists them on the
+  same exact command. Opening an exact retained Codex turn can recover a
+  missing file from a uniquely identified compressed rollout, using the saved
+  terminal command and the native session, turn and client message identities.
+  The bounded source read leaves ordinary pages local. Restart and history
+  replay preserve recovered files and
+  keep the terminal payload, identity and receipt unchanged. An explicit
+  receipt attachment list remains authoritative. Missing or ambiguous source
+  evidence leaves the saved message unchanged.
 - Exact provider acceptance with its original turn retires that command's local
   optimistic queue membership, including after a cached receipt, Thread rotation
   or a late intake response. A bounded snapshot may omit the old Thread: an

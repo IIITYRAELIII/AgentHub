@@ -415,7 +415,9 @@ async function visibleProviderHistory(provider, history, onLegacyProbe = async (
   return withoutCodexInspectionAttachments(visible);
 }
 
-export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery, readStateStore, warn = () => {} }) {
+export function createDesktopHistoryProjection({
+  taskSyncStore, turnEndDelivery, readStateStore, readArchivedInputAttachments, warn = () => {},
+}) {
   const recovering = new Map();
   const recoveringPages = new Map();
   const pageKey = references => JSON.stringify(references.map(({ provider, threadId }) => [provider, threadId]));
@@ -445,7 +447,19 @@ export function createDesktopHistoryProjection({ taskSyncStore, turnEndDelivery,
     },
     async readExactHistoryTurn(identity) {
       const retained = taskSyncStore.historyTurn(identity);
-      if (retained) return taskSyncStore.repairRetainedHistoryTurn?.(identity, retained) ?? retained;
+      if (retained) {
+        const turn = await (taskSyncStore.repairRetainedHistoryTurn?.(identity, retained) ?? retained);
+        if (identity.recoverInputAttachments && readArchivedInputAttachments) {
+          try {
+            return await (taskSyncStore.repairRetainedCodexInputAttachments?.(
+              identity, turn, readArchivedInputAttachments,
+            ) ?? turn);
+          } catch (error) {
+            warn("Cannot recover archived Codex input", error?.code ?? error?.name);
+          }
+        }
+        return turn;
+      }
       if (!identity.requireUnique) return retained;
       const recovered = await recover(identity);
       const current = taskSyncStore.historyTurn(identity);
@@ -1396,15 +1410,22 @@ export function createDesktopTaskHistoryFactory({
       && pageSources[index]?.threadId === selectedThreadId
     )) : -1;
     let focusOutsidePage = false;
-    if (focusSource && focusIndex < 0 && typeof historyReader.readTurn === "function") {
+    const recoverInputAttachments = provider === "codex";
+    if (focusSource && typeof historyReader.readTurn === "function"
+      && (focusIndex < 0 || (recoverInputAttachments && rawPage[focusIndex]?.userMessageAuthority === "terminal-ledger"))) {
       const turn = await measure("history-local-read", () => historyReader.readTurn({
         provider, threadId: selectedThreadId, turnId: focusTurnId, requireUnique: true,
+        ...(recoverInputAttachments ? { recoverInputAttachments: true } : {}),
       }));
       if (turn?.id === focusTurnId && (!completedOnly || completedHistoryTurn(turn))) {
-        focusIndex = rawPage.length;
-        focusOutsidePage = true;
-        rawPage = [...rawPage, turn];
-        pageSources.push(focusSource);
+        if (focusIndex < 0) {
+          focusIndex = rawPage.length;
+          focusOutsidePage = true;
+          rawPage = [...rawPage, turn];
+          pageSources.push(focusSource);
+        } else {
+          rawPage = rawPage.with(focusIndex, turn);
+        }
       }
     }
     // SQL already supplies these turns. The previous hydration can supply

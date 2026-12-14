@@ -373,7 +373,36 @@ function terminalHistoryTurns(history) {
   return terminals;
 }
 
-function preserveTerminalHistory(terminals, history) {
+function appendRecoveredUserFiles(attachments, observedAttachments) {
+  if (!observedAttachments?.length) return attachments;
+  const retained = cleanAttachments(attachments);
+  const files = retained.filter((attachment) => attachment.kind !== "task");
+  const fileIds = new Set(files.map((attachment) => attachment.id));
+  let fileCount = files.length;
+  const originalLength = retained.length;
+  for (const attachment of cleanAttachments(observedAttachments)) {
+    if (attachment.kind === "task" || fileIds.has(attachment.id)) continue;
+    if (fileCount >= MAX_MESSAGE_ATTACHMENTS) break;
+    retained.push(attachment);
+    fileIds.add(attachment.id);
+    fileCount += 1;
+  }
+  return retained.length === originalLength ? attachments : retained;
+}
+
+function uniqueObservedUser(message, observations) {
+  const id = String(message.clientUserMessageId ?? "").trim();
+  if (!id) return null;
+  const matches = observations.filter((candidate) => candidate?.role === "user"
+    && String(candidate.clientUserMessageId ?? "").trim() === id);
+  if (matches.length !== 1) return null;
+  const observed = matches[0];
+  if (message.sourceOccurrenceId && observed.sourceOccurrenceId
+    && message.sourceOccurrenceId !== observed.sourceOccurrenceId) return null;
+  return observed;
+}
+
+function preserveTerminalHistory(terminals, history, allowFileRecovery) {
   const reconciled = (Array.isArray(history) ? history : []).map((turn) => {
     const terminal = terminals.get(String(turn?.id ?? "").trim());
     const status = String(turn?.status ?? "").trim().toLowerCase();
@@ -393,7 +422,16 @@ function preserveTerminalHistory(terminals, history) {
         messages: [
           ...(Array.isArray(terminal.messages) ? terminal.messages : [])
             .filter((message) => message?.role === "user")
-            .map((message) => structuredClone(message)),
+            .map((message) => {
+              const retained = structuredClone(message);
+              if (!allowFileRecovery) return retained;
+              const observed = uniqueObservedUser(message, turn.messages ?? []);
+              const files = appendRecoveredUserFiles(message.attachments, observed?.attachments);
+              if (files !== message.attachments && allowFileRecovery(message.clientUserMessageId)) {
+                retained.attachments = files;
+              }
+              return retained;
+            }),
           ...(Array.isArray(turn?.messages) ? turn.messages : [])
             .filter((message) => message?.role !== "user")
             .map((message) => structuredClone(message)),
@@ -724,7 +762,17 @@ function applyTerminalRolloutUserBindings(messages, bindings) {
   });
 }
 
-function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, identity, rolloutUsers) {
+function allowsRecoveredUserFiles(receiptJson) {
+  if (!receiptJson) return true;
+  try {
+    const receipt = JSON.parse(receiptJson);
+    return Boolean(receipt && !Array.isArray(receipt.result?.attachments));
+  } catch {
+    return false;
+  }
+}
+
+function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, identity, { rolloutUsers, inputAttachmentUsers } = {}) {
   if (turn?.userMessageRecoveryVersion > TERMINAL_USER_RECOVERY_VERSION) return turn;
   const history = terminalPayload?.history ?? {};
   const provider = String(identity?.provider ?? "").trim().toLowerCase();
@@ -749,6 +797,20 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
 
   const currentMessages = Array.isArray(turn?.messages) ? turn.messages : [];
   const currentUsers = currentMessages.filter((message) => message.role === "user");
+  if (inputAttachmentUsers) {
+    let changed = false;
+    const messages = currentMessages.map((message) => {
+      const id = message.clientUserMessageId;
+      if (message.role !== "user" || !uniqueObservedUser(message, currentUsers)
+        || !ledgerRows.has(id) || !allowsRecoveredUserFiles(ledgerRows.get(id).receipt_json)) return message;
+      const observed = uniqueObservedUser(message, inputAttachmentUsers);
+      const attachments = appendRecoveredUserFiles(message.attachments, observed?.attachments);
+      if (attachments === message.attachments) return message;
+      changed = true;
+      return { ...message, attachments };
+    });
+    return changed ? { ...turn, messages } : turn;
+  }
   if (rolloutUsers) {
     // Both retained projections must identify the same command and the same
     // unkeyed occurrence. Recheck inside the writer and keep the Journal row's
@@ -774,8 +836,7 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
     if (!id) return structuredClone(message);
     const receipt = parseJsonObject(ledgerRows.get(id)?.receipt_json);
     const receiptResult = parseJsonObject(receipt.result);
-    const matches = currentMessages.filter((item) => item.role === "user"
-      && String(item.clientUserMessageId ?? "").trim() === id);
+    const matches = currentUsers.filter((item) => String(item.clientUserMessageId ?? "").trim() === id);
     const current = matches.length === 1 ? matches[0] : null;
     const isRoot = id === String(history.clientUserMessageId ?? "").trim();
     let attachments = receiptResult.attachments;
@@ -787,6 +848,10 @@ function recoverTerminalTurnMessages(turn, terminalPayload, ledgerStatement, ide
       attachments = projectUserMessageAttachments(
         undefined, sources.find((source) => source.length) ?? [], ...sources, prompt?.references ?? [],
       );
+      if (provider === "codex") {
+        const observed = uniqueObservedUser(message, currentUsers);
+        attachments = appendRecoveredUserFiles(attachments, observed?.attachments);
+      }
     }
     const display = receiptUserDisplay(receipt, { provider, threadId, clientUserMessageId: id }) ?? current?.userDisplay;
     const metadata = responseAnnotationFields({
@@ -2063,7 +2128,7 @@ export class LocalTaskSyncStore {
         ? references.flatMap((reference) => {
           const candidate = candidateByIdentity.get(reference.provider, reference.threadId, reference.turnId);
           return candidate ? [{ ...candidate, rolloutUsers: reference.rolloutUsers,
-            rolloutRevision: reference.rolloutRevision }] : [];
+            inputAttachmentUsers: reference.inputAttachmentUsers, rolloutRevision: reference.rolloutRevision }] : [];
         })
         : terminalDatabase.prepare(`
         SELECT provider, thread_id, turn_id,
@@ -2124,17 +2189,18 @@ export class LocalTaskSyncStore {
         // It must neither scan the Thread nor overwrite another page/position.
         if (pageTurnByIdentity) {
           const rows = pageTurnByIdentity.all(provider, threadId, turnId);
+          const sourceRepair = candidate.rolloutUsers || candidate.inputAttachmentUsers;
           if (rows.length !== 1 || Number(rows[0].completed) !== 1
             || Number(rows[0].active) === 1
-            || (candidate.rolloutUsers
+            || (sourceRepair
               && (rows[0].user_message_authority !== "terminal-ledger"
                 || Number(rows[0].user_message_recovery_version) > TERMINAL_USER_RECOVERY_VERSION
                 || Number(rows[0].completed_at_revision) !== candidate.rolloutRevision))
-            || (!candidate.rolloutUsers
+            || (!sourceRepair
               && Number(rows[0].user_message_recovery_version) >= TERMINAL_USER_RECOVERY_VERSION)) continue;
           const [turn] = this.#hydrateHistoryRows(rows);
           const nextTurn = recoverTerminalTurnMessages(
-            turn, terminalPayload, ledger, { provider, threadId, turnId }, candidate.rolloutUsers,
+            turn, terminalPayload, ledger, { provider, threadId, turnId }, candidate,
           );
           if (nextTurn === turn) continue;
           const task = { provider, threadId };
@@ -2997,12 +3063,36 @@ export class LocalTaskSyncStore {
     }
   }
 
+  #preserveTerminalHistory(task, terminals, history) {
+    if (task.provider !== "codex") return preserveTerminalHistory(terminals, history);
+    let database;
+    let receipt;
+    try {
+      return preserveTerminalHistory(terminals, history, (clientUserMessageId) => {
+        // Only a new exact file candidate needs a ledger read. An explicit
+        // receipt list still owns the command, including a recorded empty list.
+        try {
+          if (!receipt) {
+            if (!existsSync(this.#messageCommandDatabaseFile)) return true;
+            database ??= new DatabaseSync(this.#messageCommandDatabaseFile, { readOnly: true });
+            receipt = database.prepare("SELECT receipt_json FROM message_commands WHERE client_user_message_id = ?");
+          }
+          return allowsRecoveredUserFiles(receipt.get(clientUserMessageId)?.receipt_json);
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      database?.close();
+    }
+  }
+
   #recordHistory(task, history, snapshot, nowMs, timing) {
     const existing = this.#readTask(task, true) ?? {};
     const terminals = terminalHistoryTurns(existing.history);
     const rebasedHistory = task.provider === "codex" ? rebaseActiveCodexUsers(existing.history, history) : history;
     const journalHistory = this.#reconcileHistoryWithJournal(task, rebasedHistory);
-    const reconciledHistory = preserveTerminalHistory(terminals, journalHistory);
+    const reconciledHistory = this.#preserveTerminalHistory(task, terminals, journalHistory);
     const durableAttachments = preserveDurableAttachments(existing.history, reconciledHistory);
     const durableHistory = preserveDurableChronology(existing.history, durableAttachments);
     const enrichedHistory = this.#withJournalSubagentModels(task, durableHistory);
@@ -3414,6 +3504,51 @@ export class LocalTaskSyncStore {
   async repairRetainedHistoryTurn(identity, turn) {
     const repaired = await this.#repairRetainedRolloutUsers({ ...identity, turn }, identity.timing);
     return repaired ? this.historyTurn(identity) : turn;
+  }
+
+  async repairRetainedCodexInputAttachments(identity, turn, readAttachments) {
+    const { provider, threadId, turnId, timing } = identity;
+    if (provider !== "codex" || turn?.id !== turnId || !turn.completed || turn.active
+      || turn.userMessageAuthority !== "terminal-ledger") return turn;
+    const key = "input:" + this.#retainedRolloutKey({ provider, threadId, turn });
+    if ((this.#rolloutRetryAfter.get(key) ?? 0) > Date.now()) return turn;
+    let repair = this.#retainedRolloutRepairs.get(key);
+    if (!repair) {
+      repair = this.#recoverArchivedCodexInput(identity, turn, readAttachments)
+        .then((changed) => {
+          this.#deferRetainedRolloutRetry(key);
+          return changed;
+        })
+        .finally(() => this.#retainedRolloutRepairs.delete(key));
+      this.#retainedRolloutRepairs.set(key, repair);
+    }
+    return await repair ? this.historyTurn(identity) ?? turn : turn;
+  }
+
+  async #recoverArchivedCodexInput({ provider, threadId, turnId, timing }, turn, readAttachments) {
+    // A retained file can be only part of the original input.
+    const users = turn.messages.filter((message) => message.role === "user" && message.clientUserMessageId
+      && (message.attachments ?? []).filter((attachment) => attachment.kind !== "task").length < MAX_MESSAGE_ATTACHMENTS);
+    if (!users.length || !existsSync(this.#messageCommandDatabaseFile)) return false;
+    const db = new DatabaseSync(this.#messageCommandDatabaseFile, { readOnly: true });
+    let clientUserMessageIds;
+    try {
+      const receipt = db.prepare("SELECT state, receipt_json FROM message_commands WHERE client_user_message_id = ?");
+      clientUserMessageIds = users.flatMap((message) => {
+        const row = receipt.get(message.clientUserMessageId);
+        return TERMINAL_TURN_STATUSES.has(row?.state) && allowsRecoveredUserFiles(row.receipt_json)
+          ? [message.clientUserMessageId] : [];
+      });
+    } finally {
+      db.close();
+    }
+    if (!clientUserMessageIds.length) return false;
+    const read = () => readAttachments({ threadId, turnId, clientUserMessageIds });
+    const inputAttachmentUsers = await (timing ? timing.measure("history-archived-codex-input", read) : read());
+    if (!inputAttachmentUsers.length) return false;
+    return this.#repairHistoryIdentities([{
+      provider, threadId, turnId, inputAttachmentUsers, rolloutRevision: turn.completedAtRevision ?? 0,
+    }], timing, { retryContention: false });
   }
 
   async readHistoryPage(references, { deferRecovery = false, reportRecovery = false, ...options } = {}) {

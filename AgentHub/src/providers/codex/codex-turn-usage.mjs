@@ -1781,8 +1781,9 @@ export async function scanCodexTurnPricingMetadata(transcriptPath, turnIds, {
   return result;
 }
 
-async function buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique) {
+async function buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique, compressed) {
   const paths = new Map();
+  const plainThreadIds = new Set();
   const ambiguousThreadIds = new Set();
   let complete = true;
   const visit = async (directory, optionalRoot = false) => {
@@ -1800,16 +1801,20 @@ async function buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique)
         continue;
       }
       if (!entry.isFile()) continue;
-      const match = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/iu
+      const match = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(\.zst)?$/iu
         .exec(entry.name);
       if (!match) continue;
       const threadId = match[1].toLowerCase();
+      const archived = Boolean(match[2]);
+      if (compressed && !archived) plainThreadIds.add(threadId);
+      if (compressed !== archived) continue;
       if (requireUnique && paths.has(threadId)) ambiguousThreadIds.add(threadId);
       paths.set(threadId, candidate);
     }
   };
   await visit(path.join(codexHome, "sessions"), true);
   await visit(path.join(codexHome, "archived_sessions"), true);
+  for (const id of plainThreadIds) paths.delete(id);
   return { paths, ambiguousThreadIds, complete };
 }
 
@@ -1862,13 +1867,13 @@ export async function discoverCodexSubagentRollouts(options = {}) {
     .filter((session) => session.parentThreadId);
 }
 
-async function codexRolloutPathIndex(codexHome, readdirImpl, requireUnique) {
-  if (readdirImpl !== readdir) return buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
-  const key = path.resolve(codexHome).toLowerCase();
+async function codexRolloutPathIndex(codexHome, readdirImpl, requireUnique, compressed) {
+  if (readdirImpl !== readdir) return buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique, compressed);
+  const key = path.resolve(codexHome).toLowerCase() + (compressed ? "\0compressed" : "");
   // Share an active proof scan without reusing it for later reads or changing the ordinary index.
   const indexes = requireUnique ? pendingUniqueRolloutPathIndexes : rolloutPathIndexes;
   if (!indexes.has(key)) {
-    const scan = buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
+    const scan = buildCodexRolloutPathIndex(codexHome, readdirImpl, requireUnique, compressed);
     indexes.set(key, requireUnique ? scan.finally(() => indexes.delete(key)) : scan);
   }
   return indexes.get(key);
@@ -1878,12 +1883,13 @@ export async function findCodexRolloutPath(threadId, startedAt, {
   codexHome = process.env.CODEX_HOME || path.join(homedir(), ".codex"),
   readdirImpl = readdir,
   requireUnique = false,
+  compressed = false,
 } = {}) {
   const normalizedThreadId = String(threadId ?? "").trim();
   const timestamp = Date.parse(String(startedAt ?? ""));
   if (!normalizedThreadId) return "";
   const candidates = [];
-  if (!requireUnique && Number.isFinite(timestamp)) {
+  if (!compressed && !requireUnique && Number.isFinite(timestamp)) {
     for (const offsetDays of [0, -1, 1]) {
       const date = new Date(timestamp + offsetDays * 86_400_000);
       const directory = path.join(
@@ -1908,7 +1914,7 @@ export async function findCodexRolloutPath(threadId, startedAt, {
     }
   }
   if (candidates.length) return candidates.at(-1);
-  const { paths, ambiguousThreadIds, complete } = await codexRolloutPathIndex(codexHome, readdirImpl, requireUnique);
+  const { paths, ambiguousThreadIds, complete } = await codexRolloutPathIndex(codexHome, readdirImpl, requireUnique, compressed);
   const key = normalizedThreadId.toLowerCase();
   if (requireUnique && (!complete || ambiguousThreadIds.has(key))) return "";
   return paths.get(key) ?? "";

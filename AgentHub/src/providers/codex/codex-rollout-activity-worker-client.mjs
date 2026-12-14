@@ -189,6 +189,10 @@ export function readCodexAttachmentRecoveryInWorker(rolloutPath, options) {
   return requestAttachmentRecoveryWorker("read", { rolloutPath, options });
 }
 
+export function readArchivedCodexInputInWorker(rolloutPath, options) {
+  return requestAttachmentRecoveryWorker("archived-input", { rolloutPath, options });
+}
+
 export function pinCodexRolloutActivityCacheInWorker(rolloutPath) {
   return requestWorker("pin-cache", { rolloutPath });
 }

@@ -6,6 +6,10 @@ import test from "node:test";
 
 import { DesktopAttachmentService } from "../../src/interfaces/desktop/desktop-attachment-service.mjs";
 import { MiniAppPublisher } from "../../src/interfaces/web/mini-app-publisher.mjs";
+import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
+import { TaskViewController } from "../../src/interfaces/telegram/task-view-controller.mjs";
+import { readCodexRolloutActivity } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { createCodexAssistantAttachmentImporter } from "../../src/providers/codex/codex-assistant-attachments.mjs";
 import { clientPerformanceTraceSpans } from "../../src/application/client-performance-trace.mjs";
 import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { CommandTraceWorkerStore } from "../../src/infrastructure/persistence/command-trace-worker-store.mjs";
@@ -133,6 +137,111 @@ async function openProductionAssets(page, {
     await page.waitForFunction(() => document.querySelector("[data-connection-label]")?.textContent !== "");
   }
 }
+
+test("shipped user image DOM survives native source refresh, SQLite reopen and cold page recreation", async () => {
+  const { chromium } = await import("playwright");
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-native-input-dom-"));
+  const attachmentRoot = path.join(root, "attachments");
+  const id = "04dff530-14f8-4a48-b1df-16e8308af291--aW1hZ2UucG5n.png";
+  const source = path.join(attachmentRoot, id);
+  const threadId = "11111111-1111-7111-8111-111111111111";
+  const turnId = "22222222-2222-7222-8222-222222222222";
+  const clientId = "original-synthetic-image-command";
+  const task = { provider: "codex", threadId, projectRoot: root, taskTitle: "Synthetic", chatId: 1 };
+  const options = { filePath: path.join(root, "task-sync.json") };
+  let store;
+  let browser;
+  const service = new DesktopAttachmentService({ runtimeCommandRoot: root, projectRoot: root });
+  try {
+    await mkdir(attachmentRoot);
+    const inputImage = await readFile(new URL("../../assets/wallpapers/telegram-gothic-void-desktop-v2.png", import.meta.url));
+    await writeFile(source, inputImage);
+    const file = path.join(root, "rollout.jsonl");
+    await writeFile(file, [
+      { type: "session_meta", payload: { id: threadId, originator: "codex_vscode" } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      { type: "event_msg", payload: { type: "item_completed", turn_id: turnId, thread_id: threadId,
+        item: { type: "UserMessage", client_id: clientId, content: [{ type: "local_image", path: source }] } } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: turnId, last_agent_message: "Synthetic final" } },
+    ].map((row, ordinal) => JSON.stringify({ ...row, ordinal })).join("\n") + "\n");
+    store = new LocalTaskSyncStore(options);
+    await store.load();
+    const view = new TaskViewController({ taskSyncStore: store, findCodexRolloutPath: async () => file,
+      readCodexRolloutActivity,
+      attachmentImporter: createCodexAssistantAttachmentImporter({ attachmentRoot, temporaryRoot: root, generatedImageRoot: path.join(root, "generated") }),
+      ensureCodex: () => assert.fail("recovery must not send a provider request"),
+    });
+    await view.readHistory(task, { completedOnly: true });
+    await store.close();
+    store = new LocalTaskSyncStore(options);
+    await store.load();
+    const users = store.history(task).flatMap((turn) => turn.messages.filter((message) => message.role === "user")
+      .map((message) => ({ ...message, id: `${turn.id}:${message.clientUserMessageId}`, turnId: turn.id })));
+    assert.equal(users.length, 1);
+    assert.equal(users[0].clientUserMessageId, clientId);
+    assert.deepEqual(users[0].attachments.map((attachment) => attachment.id), [id]);
+    browser = await chromium.launch(process.platform === "win32" ? { channel: "msedge", headless: true } : { headless: true });
+    const errors = [];
+    let resourceUnavailable = false;
+    let opens = 0;
+    let previews = 0;
+    for (let cold = 0; cold < 2; cold += 1) {
+      const page = await browser.newPage();
+      page.on("pageerror", (error) => errors.push(error.message));
+      await openProductionAssets(page, { includeHubClient: true,
+        control: async ({ action, params }) => {
+          if (action !== "open-attachment") return TEST_SNAPSHOT;
+          if (params.preview === true) previews += 1;
+          else opens += 1;
+          assert.equal(params.id, id);
+          return service.open(params, { source: "desktop-control" });
+        },
+        resource: async (url, route) => {
+          if (!url.pathname.startsWith("/api/message-attachment/")) return false;
+          assert.equal(decodeURIComponent(url.pathname.split("/").at(-1)), id);
+          await route.fulfill(resourceUnavailable
+            ? { status: 404, body: "Not found" }
+            : { status: 200, contentType: "image/png", body: await readFile(await service.pathById(id)) });
+          return true;
+        },
+      });
+      await page.evaluate(({ users, taskId }) => {
+        window.AgentHub.setWorkspaces([{ id: "workspace-native", name: "Synthetic" }]);
+        window.AgentHub.setTasks([{ id: taskId, workspaceId: "workspace-native", streamId: "stream-native", streamName: "Images", title: "Images", provider: "codex", selected: true, status: "ready" }]);
+        window.AgentHub.setMessages(taskId, users);
+      }, { users, taskId: "task-native-input" });
+      const image = page.locator(`.msg-user[data-turn-id="${turnId}"] .attachment-image`);
+      assert.equal(await image.count(), 1);
+      resourceUnavailable = cold === 1;
+      await image.click();
+      if (cold === 1) {
+        await page.waitForFunction(() => document.querySelector("[data-attachment-viewer-loading]")?.classList.contains("is-error"));
+        await page.locator("[data-attachment-viewer-close]").click();
+        resourceUnavailable = false;
+        await image.click();
+      }
+      await page.waitForFunction(() => document.querySelector("[data-attachment-viewer-image]")?.naturalWidth > 0);
+      assert.equal(await page.locator("[data-attachment-viewer-image]").getAttribute("src"), `/api/message-attachment/${id}`);
+      if (cold === 1 && process.env.AGENT_HUB_INPUT_ATTACHMENT_SCREENSHOT) {
+        await page.screenshot({ path: process.env.AGENT_HUB_INPUT_ATTACHMENT_SCREENSHOT });
+      }
+      await page.locator("[data-attachment-viewer-close]").click();
+      if (cold === 1 && process.env.AGENT_HUB_INPUT_ATTACHMENT_SCREENSHOT) {
+        await page.screenshot({ path: process.env.AGENT_HUB_INPUT_ATTACHMENT_SCREENSHOT.replace(/\.png$/u, "-history.png") });
+      }
+      await page.close();
+    }
+    assert.equal(opens, 3);
+    assert.equal(previews, 2);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(await readFile(source), inputImage);
+  } finally {
+    await browser?.close();
+    await store?.close();
+    await service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("the actual ImageGen thumbnail paint reaches SQLite under its exact root command", async (t) => {
   const { chromium } = await import("playwright");
