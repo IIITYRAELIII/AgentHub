@@ -70,8 +70,8 @@ async function* compressedFrame(input, magic) {
   yield* input.take(checksumLength);
 }
 
-async function decodeCompleteArchive(archivePath, consume, signal) {
-  const stream = createReadStream(archivePath, { signal });
+export async function decodeCompleteArchive(archivePath, consume, signal, maximumBytes = Infinity) {
+  const stream = createReadStream(archivePath, { signal, end: maximumBytes });
   const input = compressedInput(stream);
   try {
     let magic;
@@ -89,7 +89,7 @@ async function decodeCompleteArchive(archivePath, consume, signal) {
   }
 }
 
-function fileGeneration(info) {
+export function archiveFileGeneration(info) {
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
@@ -133,7 +133,7 @@ export async function readCodexArchiveAdmission(rolloutPath, threadId, deadlineA
   const unavailable = (sourceIssue) => ({ sourceKind: "compressed", sourceUnavailable: true, sourceIssue });
   if (!info.isFile() || info.size === 0n) return unavailable("invalid");
   if (typeof zlib.createZstdDecompress !== "function") return unavailable("decoder-unavailable");
-  const generation = fileGeneration(info);
+  const generation = archiveFileGeneration(info);
   const key = `${archivePath}\0${threadId}`;
   const cached = validatedArchives.get(key);
   let issue = cached?.generation === generation ? cached.issue : null;
@@ -153,7 +153,7 @@ export async function readCodexArchiveAdmission(rolloutPath, threadId, deadlineA
       if (error.code === "ENOENT") return null;
       throw error;
     });
-    if (!after || fileGeneration(after) !== generation) return unavailable("changed");
+    if (!after || archiveFileGeneration(after) !== generation) return unavailable("changed");
     validatedArchives.set(key, { generation, issue });
     if (validatedArchives.size > 100) validatedArchives.delete(validatedArchives.keys().next().value);
   }

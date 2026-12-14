@@ -371,22 +371,30 @@ function codexResponseItemMessage(entry, role) {
     .join("\n\n");
 }
 
-function codexCompletedUserMessage(entry) {
+export function codexCompletedUserMessage(entry) {
   const item = entry?.type === "event_msg" && entry.payload?.type === "item_completed"
     ? entry.payload?.item
     : null;
   if (String(item?.type ?? "").toLowerCase() !== "usermessage") return null;
-  const text = (Array.isArray(item.content) ? item.content : [])
+  const contents = Array.isArray(item.content) ? item.content : [];
+  const text = contents
     .filter((content) => ["text", "input_text"].includes(
       String(content?.type ?? "").toLowerCase(),
     ))
     .map((content) => String(content?.text ?? "").trim())
     .filter(Boolean)
     .join("\n\n");
-  if (!text) return null;
+  const attachmentSources = uniqueCodexUserAttachmentSources(contents.flatMap((content) => (
+    ["local_image", "localimage"].includes(String(content?.type ?? "").toLowerCase())
+      && typeof content.path === "string"
+      ? [{ type: "path", value: content.path.trim() }]
+      : []
+  )));
+  if (!text && !attachmentSources.length) return null;
   return {
     clientUserMessageId: String(item.client_id ?? "").trim(),
     text,
+    attachmentSources,
   };
 }
 
@@ -526,7 +534,7 @@ function rememberCodexUserMessage(metadata, turnId, {
   const responseAnnotations = notification ? null : responseAnnotationDetails(text);
   const value = notification?.text
     ?? (interstream?.provider ? interstream.text : displayUserPrompt(text));
-  if (!turnId || !value) return null;
+  if (!turnId || (!value && !attachmentSources.length)) return null;
   const clientId = String(clientUserMessageId ?? "").trim()
     || (interstream?.provider && interstream.requestId ? `mcp:${interstream.requestId}` : "");
   const messages = metadata.userMessages.get(turnId) ?? [];
@@ -565,10 +573,15 @@ function rememberCodexUserMessage(metadata, turnId, {
   };
   if (duplicateIndex >= 0) {
     const duplicate = messages[duplicateIndex];
+    const sources = uniqueCodexUserAttachmentSources([
+      ...(duplicate.attachmentSources ?? []), ...attachmentSources,
+    ]);
     messages[duplicateIndex] = {
       ...duplicate,
       ...message,
       itemId: clientId ? message.itemId : duplicate.itemId,
+      ...(clientId && !value && duplicate.text ? { text: duplicate.text } : {}),
+      ...(sources.length ? { attachmentSources: sources } : {}),
       ...(clientId && duplicate.sourceOccurrenceId ? { sourceOccurrenceId: duplicate.sourceOccurrenceId } : {}),
     };
     metadata.userMessages.set(turnId, messages);
@@ -595,9 +608,14 @@ function codexUserMessageAttachmentSources(entry) {
         const source = String(value ?? "").trim();
         return { type: source.startsWith("data:image/") ? "data" : "path", value: source };
       }),
-  ].filter((item) => item.value);
+  ];
+  return uniqueCodexUserAttachmentSources(values);
+}
+
+function uniqueCodexUserAttachmentSources(values) {
   const known = new Set();
   return values.filter((item) => {
+    if (!item.value) return false;
     const key = `${item.type}\0${item.value.toLowerCase()}`;
     if (known.has(key)) return false;
     known.add(key);
@@ -1218,7 +1236,7 @@ function observeCodexEntry(
   }
   if (isUserMessage) {
     const attachmentSources = completedUserMessage
-      ? []
+      ? completedUserMessage.attachmentSources
       : codexUserMessageAttachmentSources(entry);
     const messageTurnId = turnId;
     if (messageTurnId) {

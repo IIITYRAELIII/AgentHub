@@ -6,10 +6,14 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { zstdCompressSync } from "node:zlib";
 import { JournalDatabase } from "../../src/infrastructure/persistence/journal-database.mjs";
 import { LocalTaskSyncStore } from "../../src/infrastructure/persistence/task-sync-store.mjs";
 import { createDesktopHistoryProjection, createDesktopTaskHistoryFactory, mergeCachedTaskHistory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { readCodexRolloutActivityOnCurrentThread } from "../../src/providers/codex/codex-rollout-activity.mjs";
+import { readArchivedCodexInputInWorker } from "../../src/providers/codex/codex-rollout-activity-worker-client.mjs";
+import { createCodexAssistantAttachmentImporter } from "../../src/providers/codex/codex-assistant-attachments.mjs";
+import { createAttachmentStorageName } from "../../src/domain/attachment-files.mjs";
 import { createHttpReadTiming } from "../../src/interfaces/web/http-read-timing.mjs";
 import { mergeActiveTaskHistory, mergeCompletedTaskHistory } from "../../src/application/task-history.mjs";
 import { CHAT_HISTORY_VISIBILITY } from "../../src/domain/history-page-visibility.mjs";
@@ -34,7 +38,7 @@ function legacyTurn(id, minute = "00") {
   };
 }
 
-async function fixture(t, histories, terminals, storeOptions = {}) {
+async function fixture(t, histories, terminals, { recent = false, ...storeOptions } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "hub-history-page-recovery-"));
   const options = {
     filePath: path.join(directory, "task-sync.json"),
@@ -71,7 +75,7 @@ async function fixture(t, histories, terminals, storeOptions = {}) {
       ) WITHOUT ROWID;
     `);
     const insertTerminal = terminalDb.prepare("INSERT INTO provider_turn_terminals VALUES (?, ?, ?, ?, ?, ?)");
-    const insertLedger = ledgerDb.prepare("INSERT INTO message_commands VALUES (?, 'completed', ?, ?, ?)");
+    const insertLedger = ledgerDb.prepare("INSERT INTO message_commands VALUES (?, ?, ?, ?, ?)");
     for (const terminal of terminals) {
       const { reference = task, turnId, users, invalid, padding = "" } = terminal;
       const runId = `run-${turnId}`;
@@ -94,13 +98,13 @@ async function fixture(t, histories, terminals, storeOptions = {}) {
         };
         const result = invalid === "conflict" ? { ...exact, runId: "another-run" } : exact;
         const attachments = terminal.attachmentsByCommand?.[user.clientUserMessageId];
-        insertLedger.run(user.clientUserMessageId, JSON.stringify(exact),
+        insertLedger.run(user.clientUserMessageId, terminal.commandState ?? "completed", JSON.stringify(exact),
           JSON.stringify({ ...exact, result: { ...result,
             ...(attachments ? { attachments } : {}) } }), JSON.stringify(result));
       }
     }
     // The requested turn is older than the bounded startup recovery window.
-    for (let index = 0; index < 201; index += 1) {
+    for (let index = 0; !recent && index < 201; index += 1) {
       insertTerminal.run("codex", "unrelated-new-thread", `new-${index}`, "{}", 2,
         "2026-09-09T00:00:00.000Z");
     }
@@ -121,6 +125,114 @@ async function fixture(t, histories, terminals, storeOptions = {}) {
     },
   };
 }
+
+test("startup preserves restored files on the exact failed command and respects an explicit receipt list", async (t) => {
+  const file = (id) => ({ id, name: id, type: "image/png" });
+  const user = { role: "user", itemId: "original-user", clientUserMessageId: "original-command", text: "Screenshot" };
+  const accepted = { ...user, itemId: "accepted-user", clientUserMessageId: "accepted-command" };
+  const failedTurn = { ...legacyTurn("retained-image"), status: "failed", messages: [user, { role: "agent", text: "Final" }] };
+  const acceptedTurn = { ...legacyTurn("receipt-image"), messages: [accepted, { role: "agent", text: "Final" }] };
+  const f = await fixture(t, [[task, [failedTurn, acceptedTurn]]], [
+    { turnId: failedTurn.id, users: [user], commandState: "failed" },
+    { turnId: acceptedTurn.id, users: [accepted], attachmentsByCommand: { [accepted.clientUserMessageId]: [] } },
+  ], { recent: true });
+  const receiptRows = () => {
+    const db = new DatabaseSync(f.options.messageCommandDatabaseFile, { readOnly: true });
+    try { return db.prepare("SELECT * FROM message_commands ORDER BY client_user_message_id").all(); }
+    finally { db.close(); }
+  };
+  const initialReceipts = receiptRows();
+  const retainedFile = file("original.png");
+  const observed = (turn) => ({ ...turn, messages: [{ ...turn.messages[0], attachments: [retainedFile] }, turn.messages[1]] });
+  await f.store.recordHistory(task, [observed(failedTurn), observed(acceptedTurn)]);
+  const verify = () => {
+    const turns = f.store.history(task);
+    const failed = turns.find((turn) => turn.id === failedTurn.id);
+    const retainedAccepted = turns.find((turn) => turn.id === acceptedTurn.id);
+    assert.equal(failed.userMessageAuthority, "terminal-ledger");
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.messages[0].itemId, user.itemId);
+    assert.deepEqual(failed.messages[0].attachments, [retainedFile]);
+    assert.deepEqual(retainedAccepted.messages[0].attachments, []);
+  };
+  verify();
+  await f.reopen();
+  verify();
+  assert.deepEqual(receiptRows(), initialReceipts);
+});
+
+test("opening an exact archived Codex turn recovers the original input without rewriting the receipt", async (t) => {
+  const binding = { ...task, streamId: "archive-stream" };
+  const user = { role: "user", itemId: "original-item", clientUserMessageId: "archived-command", text: "A screenshot" };
+  const protectedUser = { ...user, itemId: "protected-item", clientUserMessageId: "protected-command" };
+  const turn = { ...legacyTurn("archive-turn"), status: "failed", messages: [user, protectedUser] };
+  const latest = legacyTurn("latest", "01");
+  const f = await fixture(t, [[binding, [turn, latest]]], [
+    { reference: binding, turnId: turn.id, users: [user, protectedUser], commandState: "failed",
+      attachmentsByCommand: { [protectedUser.clientUserMessageId]: [] } },
+  ], { recent: true });
+  const directory = path.dirname(f.options.filePath);
+  const filename = createAttachmentStorageName("screenshot.png", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  const attachment = path.join(directory, filename);
+  await writeFile(attachment, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQ0AAAAASUVORK5CYII=", "base64"));
+  const archive = path.join(directory, "rollout.jsonl.zst");
+  const event = (type, extra = {}) => ({ type: "event_msg", payload: { type, turn_id: turn.id, ...extra } });
+  const entries = [
+    { type: "session_meta", payload: { id: binding.threadId } }, event("task_started"),
+    ...[user, protectedUser].map((message) => event("item_completed", { item: {
+      type: "UserMessage", client_id: message.clientUserMessageId,
+      content: [{ type: "local_image", path: attachment }],
+    } })),
+    event("turn_aborted"),
+  ];
+  const source = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  const bytes = Buffer.from(source);
+  await writeFile(archive, Buffer.concat([zstdCompressSync(bytes.subarray(0, 20)), zstdCompressSync(bytes.subarray(20))]));
+  const importAttachments = createCodexAssistantAttachmentImporter({ attachmentRoot: directory, temporaryRoot: directory, generatedImageRoot: directory });
+  const readReceipts = () => {
+    const db = new DatabaseSync(f.options.messageCommandDatabaseFile, { readOnly: true });
+    try { return db.prepare("SELECT * FROM message_commands ORDER BY client_user_message_id").all(); }
+    finally { db.close(); }
+  };
+  const initialReceipts = readReceipts();
+  let archiveReads = 0;
+  const reader = createDesktopHistoryProjection({
+    taskSyncStore: f.store,
+    async readArchivedInputAttachments(identity) {
+      archiveReads += 1;
+      const users = await readArchivedCodexInputInWorker(archive, identity);
+      return Promise.all(users.map(async (message) => ({ ...message, role: "user",
+        attachments: await importAttachments(message.attachmentSources) })));
+    },
+  });
+  const factory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => "codex", threadId: () => binding.threadId, chatId: () => 42 },
+    catalog: { entries: () => [binding], threadsForStream: () => [binding] },
+    runs: { forTask: () => null },
+    historyReader: { readPage: reader.readHistoryPage, readTurn: reader.readExactHistoryTurn },
+    responseBudget: { fit: (payload) => payload },
+  });
+  const request = { ...binding, refreshSource: false, focusTurnId: turn.id };
+  const before = f.store.historyTurn({ ...binding, turnId: turn.id });
+  assert.deepEqual(before.messages.map((message) => message.attachments), [[], []]);
+  await factory({ ...request, focusTurnId: undefined, limit: 1 });
+  assert.equal(archiveReads, 0);
+  const after = await factory({ ...request, limit: 1 });
+  assert.equal(after.focusedItem.id, turn.id);
+  assert.equal(after.focusedItem.messages[0].attachments[0].id, filename);
+  assert.deepEqual(after.focusedItem.messages[1].attachments, []);
+  const onPage = await factory({ ...request, limit: 3 });
+  assert.equal(onPage.items.find((item) => item.id === turn.id).messages[0].attachments[0].id, filename);
+  assert.equal(archiveReads, 1);
+  await f.reopen();
+  const durable = f.store.historyTurn({ ...binding, turnId: turn.id });
+  assert.equal(durable.status, "failed");
+  assert.equal(durable.messages[0].itemId, user.itemId);
+  assert.equal(durable.messages[0].clientUserMessageId, user.clientUserMessageId);
+  assert.deepEqual(durable.messages[0].attachments.map((file) => file.id), [filename]);
+  assert.deepEqual(durable.messages[1].attachments, []);
+  assert.deepEqual(readReceipts(), initialReceipts);
+});
 
 test("reopening a retained terminal retires only the Codex echo proven by the rollout", async (t) => {
   const turn = legacyTurn("retained-rollout");

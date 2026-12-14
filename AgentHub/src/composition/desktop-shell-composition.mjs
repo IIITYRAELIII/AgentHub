@@ -17,7 +17,7 @@ import { runApprovedInstallerStorageCleanup } from "./storage-retention-composit
 import { claimInstallerWaitCutover, installerAdmissionClosed, installerCutoverOperation,
   installerCutoverSnapshot, settlePreApplyInstallerRecovery, wakeRefusedInstallerWait } from "../application/installer-cutover.mjs";
 import { findCodexRolloutPath } from "../providers/codex/codex-turn-usage.mjs";
-import { readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
+import { readArchivedCodexInputInWorker, readCodexAnnotationSourceInWorker, readCodexVisualizationInWorker } from "../providers/codex/codex-rollout-activity-worker-client.mjs";
 import { validClaudeModel } from "../domain/agent-runtime-settings.mjs";
 
 export function createDesktopShellComposition({
@@ -336,6 +336,15 @@ export function createDesktopShellComposition({
       readHistoryAnnotationBatch: (identity) => taskSyncStore.historyAnnotationBatch(identity),
       ...createDesktopHistoryProjection({
         taskSyncStore, turnEndDelivery, readStateStore: taskReadStateStore, warn: (...args) => console.warn(...args),
+        readArchivedInputAttachments: async (identity) => {
+          const file = await findCodexRolloutPath(identity.threadId, "", { compressed: true, requireUnique: true });
+          if (!file) return [];
+          const users = await readArchivedCodexInputInWorker(file, identity);
+          return Promise.all(users.map(async ({ clientUserMessageId, attachmentSources }) => ({
+            role: "user", clientUserMessageId,
+            attachments: await importCodexDesktopAttachments(attachmentSources),
+          })));
+        },
       }),
       readVisualization: async (identity, startedAt, traceTiming) => {
         const lookupStarted = performance.now();
