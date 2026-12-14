@@ -282,12 +282,17 @@ today's publication. The owner binds that exact Task's existing release-service
 outcome, preserved source HEAD and published revision; it does not reconstruct
 or insert a publication. The archived card and completion time stay unchanged.
 
+An explicit Delete preview binds removal of the listed worktree contents to
+the cleanup token, including Git-ignored paths (ADR-HUB-741).
 For an already admitted failed/partial Delete, reconciliation
 accepts `cleanup_preview_request_id` and optional `cleanup_preserved_files`.
 The original successful preview must match the Task and reproduce
 the confirmed original's complete arguments hash. The existing Delete
 transition, prior/current Task revision, workflow, executor and results must
-match. Ignored artifacts must be retired first. Every remaining dirty or
+match. Older previews that lack worktree-contents authority still require
+ignored artifacts to be retired first. With that authority, the original may
+finish deleting the remaining pinned contents or unregister a pinned, absent
+checkout whose branch still has the expected HEAD. Every remaining dirty or
 untracked file needs an exact hash-verified existing retained copy outside the
 deleted sources. This includes index-vs-HEAD bytes and every distinct unpublished
 working version; multiple entries for one path must have distinct SHA-256 hashes.

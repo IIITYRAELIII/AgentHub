@@ -176,7 +176,7 @@ for (const surface of surfaces) test(`lifecycle actions preserve archive/delete 
       assert.equal(await cancel.evaluate(n => n === document.activeElement), true);
       assert.equal(await dialog.getAttribute("aria-describedby"), "task-delete-description");
       assert.match(await dialog.innerText(), /Удалить задачу безвозвратно\?/u);
-      assert.ok((await dialog.innerText()).includes(`Карточка «${title}»`));
+      assert.ok((await dialog.innerText()).includes(`Карточка "${title}" и вся рабочая папка задачи с локальными файлами`));
       assert.ok((await dialog.innerText()).includes("Закрыть в архив"));
       await cancel.press("Shift+Tab");
       assert.equal(await confirm.evaluate(n => n === document.activeElement), true);

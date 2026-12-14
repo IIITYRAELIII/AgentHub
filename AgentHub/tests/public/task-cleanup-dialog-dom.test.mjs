@@ -164,8 +164,10 @@ for (const surface of surfaces) test("canonical cleanup confirmation: " + surfac
       assert.equal(await details.getAttribute("open"), null);
       assert.ok((await dialog.innerText()).includes(action === "complete"
         ? "Задача будет закрыта и останется доступной в архиве."
-        : "Задача и её карточка будут удалены без возможности восстановления."));
-      assert.ok((await dialog.innerText()).includes("Будут удалены только Git-артефакты, перечисленные в предпросмотре."));
+        : "Карточка и вся рабочая папка задачи вместе с локальными файлами будут удалены без возможности восстановления."));
+      assert.ok((await dialog.innerText()).includes(action === "complete"
+        ? "Будут удалены только Git-артефакты, перечисленные в предпросмотре."
+        : "В список удаления входят и файлы, игнорируемые Git."));
       assert.equal((await dialog.innerText()).includes("Complete closes"), false);
       assert.equal((await dialog.textContent()).includes("EXACT-private-token"), false);
       metrics[prefix + "-normal"] = await measure(page); check(metrics[prefix + "-normal"]);

@@ -58,7 +58,12 @@ export class DesktopTaskBoardController {
       ? timing.sync("task-card-read", () => this.taskBoard.card(id)) : this.taskBoard.card(id);
     let task = null;
     try { if (id) task = readCard(); }
-    catch (error) { if (!operation?.taskOperation?.terminal) throw error; }
+    catch (error) {
+      const receipt = operation?.taskOperation;
+      // Delete commits the card removal before settling its outer receipt.
+      const deletedCard = receipt?.toolName === "hub_task_delete" && !this.taskBoard.task(id, { required: false });
+      if (!receipt?.terminal && !deletedCard) throw error;
+    }
     if (!operation && !task) task = readCard();
     const readOperations = () => id ? this.hubMcpService?.listTaskOperations?.(id) ?? [] : [];
     const taskOperations = timing ? timing.sync("task-card-operation-read", readOperations) : readOperations();

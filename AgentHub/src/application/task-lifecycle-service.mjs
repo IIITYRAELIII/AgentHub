@@ -112,6 +112,7 @@ function confirmation(task, action, preview) {
     ...(preview.publishedDelivery ? { publishedDelivery: preview.publishedDelivery,
       publishedCleanupReferences: preview.publishedCleanupReferences ?? [] } : {}),
     deleting: preview.deleting ?? [],
+    ...(preview.deleteWorktreeContents ? { deleteWorktreeContents: true } : {}),
     ...(preview.archive ? { archive: true, retainArtifacts: preview.retainArtifacts, remainingArtifacts: preview.remainingArtifacts } : {}),
     ...(preview.retainedWithoutCleanup ? { retainedWithoutCleanup: true } : {}),
   })).digest("hex");
@@ -122,7 +123,7 @@ function confirmation(task, action, preview) {
     warning: preview.retainedWithoutCleanup
       ? "Archive closes the card and preserves its Task Git artifacts and workflow status."
       : action === "delete"
-      ? "Delete permanently destroys the listed Task Git artifacts, including unpublished work."
+      ? "Delete permanently removes each listed Task worktree and all its local files, including Git-ignored files."
       : "Complete closes the Task and removes only exact results already contained in published main.",
     task,
     preview,
@@ -1871,6 +1872,7 @@ export class TaskLifecycleService {
       ? await this.taskGitWorkspaces.cleanupPreview(task.id, {
         gitReferences: task.gitReferences,
         squashAbsorbedBy: task.squashAbsorbedBy,
+        ...(action === "delete" ? { confirmedDelete: { taskNumber: task.taskNumber } } : {}),
       })
       : { taskId: task.id, workspaces: [], gitReferences: task.gitReferences ?? [], dirty: false, unpublished: [], deleting: [] };
     return confirmation(task, action, preview);
@@ -2635,6 +2637,7 @@ export class TaskLifecycleService {
       }), operationId);
       await this.taskGitWorkspaces.cleanupOwned(taskId, { lease, allowDirty: true, requirePublished: false,
         gitReferences: cleanup.gitReferences, squashAbsorbedBy: task.squashAbsorbedBy, expectedPreview: cleanup,
+        ...(cleanup.deleteWorktreeContents ? { confirmedDelete: { taskNumber: task.taskNumber, priorWorkspaces: priorPreview.preview.workspaces } } : {}),
         preservation: { workspaces: priorPreview.preview.workspaces, files: preservedFiles } });
       await this.#assertOwned(lease);
       const result = await this.#mutation(() => this.taskBoard.finalizeCleanupTransition(operationId, {
@@ -2663,6 +2666,7 @@ export class TaskLifecycleService {
         await this.taskGitWorkspaces?.cleanupOwned(task.id, {
           allowDirty: true, requirePublished: false, gitReferences: task.gitReferences,
           squashAbsorbedBy: task.squashAbsorbedBy,
+          confirmedDelete: { taskNumber: task.taskNumber },
           expectedPreview: preview.preview, lease,
         });
         await this.#assertOwned(lease);

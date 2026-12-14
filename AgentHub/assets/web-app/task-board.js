@@ -62,7 +62,9 @@
         `    Состояние: ${workspace.dirty === true ? "есть изменения" : "без изменений"}`,
         ...cleanupPaths("    Изменённые пути", workspace.changedPaths),
         ...cleanupPaths("    Неотслеживаемые пути", workspace.untrackedPaths),
-        ...cleanupPaths("    Игнорируемые данные (будут сохранены)", workspace.ignoredPaths),
+        ...cleanupPaths(preview.deleteWorktreeContents
+          ? "    Игнорируемые данные (будут удалены)"
+          : "    Игнорируемые данные (будут сохранены)", workspace.ignoredPaths),
       );
     }
     lines.push("", `Общее состояние Git: ${preview.dirty === true ? "есть изменения" : "без изменений"}`, "", "Результат и публикация:");
@@ -120,12 +122,13 @@
       const summary = document.createElement("p");
       summary.id = "task-cleanup-summary";
       summary.textContent = removing
-        ? "Задача и её карточка будут удалены без возможности восстановления."
+        ? "Карточка и вся рабочая папка задачи вместе с локальными файлами будут удалены без возможности восстановления."
         : "Задача будет закрыта и останется доступной в архиве.";
       const helper = document.createElement("p");
       helper.id = "task-cleanup-helper";
       helper.textContent = deletingCount > 0
-        ? "Будут удалены только Git-артефакты, перечисленные в предпросмотре."
+        ? (removing ? "В список удаления входят и файлы, игнорируемые Git."
+          : "Будут удалены только Git-артефакты, перечисленные в предпросмотре.")
         : "Git-артефакты не будут удалены.";
       const technical = document.createElement("details");
       technical.className = "task-cleanup-technical";
@@ -329,7 +332,7 @@
       pendingTaskId = taskId ?? null;
       if (pendingTaskId == null || !dialog) return;
       opener = returnFocus;
-      if (description) description.textContent = `Карточка «${title}» будет удалена без возможности восстановления. Чтобы сохранить её, отмените удаление и выберите «Закрыть в архив».`;
+      if (description) description.textContent = `Карточка "${title}" и вся рабочая папка задачи с локальными файлами будут удалены без возможности восстановления. Чтобы сохранить карточку, отмените удаление и выберите "Закрыть в архив".`;
       if (errorMessage) { errorMessage.textContent = ""; errorMessage.hidden = true; }
       setBusy(false);
       dialog.showModal?.();

@@ -34,7 +34,8 @@ test("Complete and Delete show exact cleanup confirmation inside the VS Code san
           confirmation: {
             task: { taskNumber: "FIXTURE-35" }, cleanupToken: `token-${id}`,
             warning: "Exact server cleanup preview <not markup>",
-            preview: { dirty: false, workspaces: [{ projectRoot: "fixture/worktree", branch: "FIXTURE-35",
+            preview: { dirty: false, deleteWorktreeContents: action === "board-task-remove",
+              workspaces: [{ projectRoot: "fixture/worktree", branch: "FIXTURE-35",
               headCommit: "a".repeat(40), dirty: false, changedPaths: [], untrackedPaths: [], ignoredPaths: ["WIP/evidence.txt"] }],
               deleting: [{ kind: "branch", name: "FIXTURE-35", repositoryRoot: "fixture/repo" }] },
           },
@@ -53,7 +54,9 @@ test("Complete and Delete show exact cleanup confirmation inside the VS Code san
       assert.match(await dialog.textContent(), /FIXTURE-35/u);
       assert.match(await dialog.textContent(), /Exact server cleanup preview <not markup>/u);
       assert.match(await dialog.textContent(), /Тип: branch\s+Имя: FIXTURE-35\s+Репозиторий: fixture\/repo/u);
-      assert.match(await dialog.textContent(), /Игнорируемые данные \(будут сохранены\):\s+- WIP\/evidence\.txt/u);
+      assert.match(await dialog.textContent(), action === "board-task-remove"
+        ? /Игнорируемые данные \(будут удалены\):\s+- WIP\/evidence\.txt/u
+        : /Игнорируемые данные \(будут сохранены\):\s+- WIP\/evidence\.txt/u);
       assert.match(await dialog.textContent(), /Состояние: без изменений/u);
       await frame.locator(".task-cleanup-technical > summary").click();
       const previewText = frame.locator(".task-cleanup-preview");

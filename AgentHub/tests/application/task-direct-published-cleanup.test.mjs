@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { HubMcpService } from "../../src/application/hub-mcp-service.mjs";
 import { TaskBoardService } from "../../src/application/task-board-service.mjs";
 import { TaskBoardLaunchService } from "../../src/application/task-board-launch-service.mjs";
@@ -28,7 +29,7 @@ async function commit(cwd, message) {
   await git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@local.invalid", "commit", "-m", message);
   return git(cwd, "rev-parse", "HEAD");
 }
-async function fixture(t, { operational = false, contained = false, ambiguous = false } = {}) {
+async function fixture(t, { operational = false, contained = false, ambiguous = false, legacyDelete = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-direct-clean-"));
   const primary = path.join(root, "repository"), runtimeRoot = path.join(root, "historical-runtime");
   await mkdir(primary); await mkdir(runtimeRoot);
@@ -41,7 +42,7 @@ async function fixture(t, { operational = false, contained = false, ambiguous = 
   const repeated = "pad1\npad2\npad3\noriginal\npad4\npad5\npad6\n";
   const originalText = ambiguous ? repeated + "separator\n" + repeated : "original\n";
   await writeFile(path.join(primary, "feature.txt"), originalText);
-  await writeFile(path.join(primary, ".gitignore"), "ignored/\n");
+  await writeFile(path.join(primary, ".gitignore"), "ignored/\nWIP/\n");
   const base = await commit(primary, "original");
   await git(primary, "update-ref", "refs/remotes/origin/main", base);
   const workspace = await catalog.runMutation(() => catalog.createWorkspace({ name: "Historical", settings: {
@@ -54,17 +55,30 @@ async function fixture(t, { operational = false, contained = false, ambiguous = 
   const task = store.create({ text: "Exact delivered source", bucket: "workspace", workspaceId: workspace.id });
   await board.assignWorkspaceTaskNumbers(workspace.id);
   await board.setWorkflowStatus({ id: task.id, status: "blocked" });
-  let fault = false, removals = 0;
+  let fault = false, unregisterFault = false, removals = 0, trackedCheckout;
   let durablePublication = null;
   const taskGit = new TaskGitWorkspaceService({ dataDir: path.join(root, "data"), readPublication: async () => durablePublication,
     prepareDependencies: async () => ({}), recordTiming: () => {}, runCommand: async (args, options) => {
-      if (args[0] === "worktree" && args[1] === "remove") removals++;
+      if (args[0] === "worktree" && args[1] === "remove" && args.at(-1) === trackedCheckout) {
+        if (unregisterFault) {
+          unregisterFault = false; throw Error("controlled worktree unregistration transport failure");
+        }
+        removals++;
+      }
       if (fault && args[0] === "update-ref" && args[1] === "-d" && args[2].startsWith("refs/heads/")) {
         fault = false; throw Error("controlled branch deletion transport failure");
       }
       return runTaskGitCommand(args, options);
     } });
+  if (legacyDelete) {
+    // Recreate an original admitted before the worktree-contents policy.
+    for (const method of ["cleanupPreview", "cleanupOwned"]) {
+      const run = taskGit[method].bind(taskGit);
+      taskGit[method] = (id, options) => run(id, { ...options, confirmedDelete: null });
+    }
+  }
   const managed = await taskGit.prepare({ taskId: task.id, taskNumber: board.task(task.id).taskNumber, projectRoot: primary });
+  trackedCheckout = managed.projectRoot;
   if (!operational) await writeFile(path.join(managed.projectRoot, "feature.txt"), originalText.replace("original\n", "delivered\n"));
   const sourceCommit = operational ? base : await commit(managed.projectRoot, "source result without a Test ref");
   // A separate published commit contains the exact port after unrelated history.
@@ -109,7 +123,7 @@ async function fixture(t, { operational = false, contained = false, ambiguous = 
     ...envelope, confirm_cleanup: true, expected_cleanup_token: p.cleanupToken });
   return { root, primary, runtimeRoot, store, board, catalog, task, managed, taskGit, hub, token, call, preview, confirm,
     run, runFile, artifact, input, base, revision, sourceCommit,
-    fault: () => { fault = true; }, get removals() { return removals; } };
+    fault: () => { fault = true; }, failUnregister: () => { unregisterFault = true; }, get removals() { return removals; } };
 }
 
 test("direct published cleanup closes Blocked and deletes only exact published managed artifacts without a Test ref", { timeout: 45_000 }, async t => {
@@ -260,8 +274,89 @@ test("direct delivery membership permits an entire source result actually contai
   assert.equal(f.removals, 1); assert.deepEqual(f.board.task(f.task.id).gitReferences, []);
 });
 
-test("original confirmed Delete resumes after artifact retirement with preserved dirty bytes and keeps its failed history", { timeout: 60_000 }, async t => {
+test("confirmed Delete removes ignored local files and leaves neighboring data and junction targets intact", { timeout: 45_000 }, async t => {
   const f = await fixture(t, { operational: true });
+  const taskRoot = f.managed.projectRoot;
+  await writeFile(path.join(taskRoot, ".gitignore"), "ignored/\nWIP/\nnode_modules/\n*.local\n");
+  for (const name of ["ignored", "WIP", "node_modules"]) {
+    await mkdir(path.join(taskRoot, name), { recursive: true });
+    await writeFile(path.join(taskRoot, name, "private.txt"), name);
+  }
+  await writeFile(path.join(taskRoot, "settings.local"), "local settings");
+  await git(f.primary, "merge", "--ff-only", f.revision);
+  const neighbor = f.store.create({ text: "Separate task", workspaceId: f.task.workspaceId, bucket: "workspace" });
+  const other = await f.taskGit.prepare({ taskId: neighbor.id, projectRoot: f.primary });
+  const outside = path.join(other.projectRoot, "keep.txt");
+  await writeFile(outside, "neighbor bytes");
+  await symlink(other.projectRoot, path.join(taskRoot, "ignored", "external"),
+    process.platform === "win32" ? "junction" : "dir");
+
+  const desktop = new DesktopTaskBoardController({ taskBoard: f.board, workspaceCatalog: f.catalog,
+    taskLauncher: {}, taskLifecycle: f.hub.taskLifecycle, hubMcpService: f.hub, snapshot: () => ({}) });
+  const id = f.task.id;
+  const read = ({ requestId, argumentsHash }) => desktop.read({ id, operationRequestId: requestId, argumentsHash });
+  const submit = async (operationId, params = {}) => {
+    const { taskOperation } = await desktop.remove({ id, operationId, ...params }, { taskOperationReceipt: true });
+    assert.equal(taskOperation.actorKind, "authenticated-user");
+    return taskOperation;
+  };
+  const outcome = async taskOperation => {
+    let original = read(taskOperation).operation;
+    while (original.taskOperation.active) {
+      await delay(10);
+      original = read(taskOperation).operation;
+    }
+    return original;
+  };
+  const previewReceipt = await outcome(await submit("local-files-preview"));
+  assert.equal(previewReceipt.taskOperation.status, "succeeded", previewReceipt.taskOperation.error);
+  const p = previewReceipt.result;
+  assert.deepEqual(new Set(p.preview.workspaces[0].ignoredPaths),
+    new Set(["ignored/", "WIP/", "node_modules/", "settings.local"]));
+  assert.equal(f.removals, 0);
+  const confirmation = { confirmCleanup: true, expectedCleanupToken: p.cleanupToken };
+  const taskContainer = path.dirname(taskRoot), originalContainer = path.join(f.root, "original-container");
+  await rename(taskContainer, originalContainer);
+  await symlink(path.dirname(other.projectRoot), taskContainer, process.platform === "win32" ? "junction" : "dir");
+  const refused = await outcome(await submit("redirected-container-delete", confirmation));
+  assert.match(refused.taskOperation.error, /not plain/);
+  assert.equal(await readFile(outside, "utf8"), "neighbor bytes");
+  await rm(taskContainer);
+  await rename(originalContainer, taskContainer);
+  const cardRemoved = Promise.withResolvers(), settleReceipt = Promise.withResolvers();
+  const completeMcpOperation = f.catalog.completeMcpOperation.bind(f.catalog);
+  f.catalog.completeMcpOperation = async (operationId, ...args) => {
+    if (operationId === "local-files-delete") {
+      cardRemoved.resolve();
+      await settleReceipt.promise;
+    }
+    return completeMcpOperation(operationId, ...args);
+  };
+  const original = await submit("local-files-delete", confirmation);
+  try {
+    await cardRemoved.promise;
+    const pending = read(original);
+    assert.equal(pending.task, null);
+    assert.equal(pending.operation.taskOperation.status, "pending");
+    assert.equal(pending.operation.taskOperation.active, true);
+  } finally {
+    settleReceipt.resolve();
+  }
+  const deleted = await outcome(original);
+  assert.equal(deleted.taskOperation.status, "succeeded", deleted.taskOperation.error);
+  assert.equal(deleted.result.deleted, true);
+  assert.equal(f.board.task(id, { required: false }), null);
+  await assert.rejects(access(path.dirname(taskRoot)), { code: "ENOENT" });
+  await assert.rejects(git(f.primary, "rev-parse", "--verify", `refs/heads/${f.managed.branch}`));
+  assert.equal(await readFile(outside, "utf8"), "neighbor bytes");
+  assert.equal(await git(other.projectRoot, "rev-parse", "HEAD"), f.revision);
+  assert.equal(f.board.task(neighbor.id).id, neighbor.id);
+  assert.deepEqual(read(original).operation, deleted);
+  assert.equal(f.removals, 1);
+});
+
+test("original confirmed Delete resumes after artifact retirement with preserved dirty bytes and keeps its failed history", { timeout: 60_000 }, async t => {
+  const f = await fixture(t, { operational: true, legacyDelete: true });
   const relativePath = "feature.txt", retainedPath = path.join(f.root, "retained-original.txt");
   const value = "original saved useful edit\n";
   await writeFile(path.join(f.managed.projectRoot, relativePath), value);
@@ -300,7 +395,7 @@ test("original confirmed Delete resumes after artifact retirement with preserved
 });
 
 test("original Delete continuation rejects Task drift and a different successful preview", { timeout: 45_000 }, async t => {
-  const f = await fixture(t, { operational: true });
+  const f = await fixture(t, { operational: true, legacyDelete: true });
   await mkdir(path.join(f.managed.projectRoot, "ignored"));
   await writeFile(path.join(f.managed.projectRoot, "ignored/temp.txt"), "owned artifact\n");
   const p = await f.call("hub_task_delete", { request_id: "preview-one", task_id: f.task.id });
@@ -318,18 +413,29 @@ test("original Delete continuation rejects Task drift and a different successful
   assert.equal(f.removals, 0); await access(f.managed.projectRoot);
 });
 
-test("confirmed Delete continuation completes the same original after its sole ignored artifact is retired", { timeout: 45_000 }, async t => {
+test("confirmed Delete continues its original after the files are removed and Git unregistration fails", { timeout: 45_000 }, async t => {
   const f = await fixture(t, { operational: true });
   await mkdir(path.join(f.managed.projectRoot, "ignored"));
   await writeFile(path.join(f.managed.projectRoot, "ignored/temporary.txt"), "reproducible fixture artifact\n");
-  const p = await f.call("hub_task_delete", { request_id: "legacy-preview", task_id: f.task.id });
-  await assert.rejects(f.call("hub_task_delete", { request_id: "legacy-delete", task_id: f.task.id,
-    confirm_cleanup: true, expected_cleanup_token: p.cleanupToken }), /ignored local data/);
-  await rm(path.join(f.managed.projectRoot, "ignored"), { recursive: true });
-  const result = await f.call("hub_task_operation_reconcile", { request_id: "legacy-original-reconcile", task_id: f.task.id,
-    operation_request_id: "legacy-delete", cleanup_preview_request_id: "legacy-preview", project_root: f.primary, confirm_reconcile: true });
+  const p = await f.call("hub_task_delete", { request_id: "partial-preview", task_id: f.task.id });
+  const original = { request_id: "partial-delete", task_id: f.task.id, confirm_cleanup: true, expected_cleanup_token: p.cleanupToken };
+  f.failUnregister();
+  await assert.rejects(f.call("hub_task_delete", original), /controlled worktree unregistration/);
+  await assert.rejects(access(f.managed.projectRoot), { code: "ENOENT" });
+  assert.equal(f.board.task(f.task.id).status, "open");
+  assert.match(await git(f.primary, "worktree", "list", "--porcelain"), new RegExp(f.managed.branch, "u"));
+  const result = await f.call("hub_task_operation_reconcile", { request_id: "partial-original-reconcile", task_id: f.task.id,
+    operation_request_id: original.request_id, cleanup_preview_request_id: "partial-preview", project_root: f.primary, confirm_reconcile: true });
   assert.equal(result.outcome, "COMPLETED"); assert.equal(result.result.deleted, true);
-  assert.equal(f.catalog.mcpOperation("legacy-delete").status, "succeeded"); assert.equal(f.removals, 1);
+  assert.match(await git(f.primary, "worktree", "list", "--porcelain"), /branch refs\/heads\/main/u);
+  assert.doesNotMatch(await git(f.primary, "worktree", "list", "--porcelain"), new RegExp(f.managed.branch, "u"));
+  const repeated = await f.call("hub_task_operation_get", { task_id: f.task.id, operation_request_id: original.request_id,
+    expected_arguments_hash: f.catalog.mcpOperation(original.request_id).argumentsHash });
+  assert.deepEqual(repeated.result, {
+    ...JSON.parse(JSON.stringify(result.result)),
+    operatorReconciliation: { kind: "confirmed-delete-forward-v1", lifecycleOperationId: original.request_id },
+  });
+  assert.equal(repeated.taskOperation.status, "succeeded"); assert.equal(f.removals, 1);
 });
 
 test("closed service cleanup reuses its canonical closure for a historical repository instead of today's publication", { timeout: 45_000 }, async t => {
@@ -712,7 +818,7 @@ test("direct cleanup refuses identical patch lines applied to a different repeat
 });
 
 for (const distinctWorking of [false, true]) test(`original Delete preserves every staged and working version (distinctWorking=${distinctWorking})`, { timeout: 45_000 }, async t => {
-  const f = await fixture(t, { operational: true });
+  const f = await fixture(t, { operational: true, legacyDelete: true });
   const staged = Buffer.from("unpublished staged bytes\n"), working = distinctWorking ? Buffer.from("different working bytes\n") : staged;
   const relativePath = "feature.txt", file = path.join(f.managed.projectRoot, relativePath);
   await writeFile(file, staged); await git(f.managed.projectRoot, "add", relativePath);
