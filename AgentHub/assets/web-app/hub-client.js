@@ -1424,7 +1424,11 @@ function reconciledMessages(taskIdValue) {
   }
   const boundaries = completionBoundariesByTask.get(taskIdValue);
   const hitKey = searchHit ? identityKey(searchHit) : "";
-  if (!hitKey || canonical.some((message) => identityKey(message) === hitKey)) {
+  if (!hitKey) return chronologicalMessages(canonical, boundaries);
+  const hitIndex = canonical.findIndex((message) => identityKey(message) === hitKey);
+  if (hitIndex >= 0) {
+    const exact = searchContext?.find((message) => identityKey(message) === hitKey);
+    canonical[hitIndex] = withFocusedUserAttachments(canonical[hitIndex], exact);
     return chronologicalMessages(canonical, boundaries);
   }
   // The exact hit may have been folded into the final answer. Its position in
@@ -4238,14 +4242,51 @@ function focusedHistoryMessages(focusedTurn) {
   }, focusedTurn);
 }
 
+function sameFocusedHistoryRevision(current, exact) {
+  return current.terminalRevision === exact.terminalRevision
+    && current.terminalRevisionMigrationGuard === exact.terminalRevisionMigrationGuard
+    && current.projectionState === exact.projectionState;
+}
+
+function withFocusedUserAttachments(current, exact) {
+  if (current.role !== "user" || exact?.role !== "user" || !sameFocusedHistoryRevision(current, exact)
+    || (current.clientUserMessageId && exact.clientUserMessageId
+      && current.clientUserMessageId !== exact.clientUserMessageId)) return current;
+  const attachments = current.attachments ?? [];
+  const ids = new Set(attachments.map(attachment => attachment.id));
+  const missing = [];
+  for (const attachment of exact.attachments ?? []) {
+    if (!attachment.id || ids.has(attachment.id)) continue;
+    ids.add(attachment.id);
+    missing.push(attachment);
+  }
+  return missing.length ? { ...current, attachments: [...attachments, ...missing] } : current;
+}
+
 function displayedHistory(id, base = historyWindowByTask.get(id) ?? []) {
   const focused = focusedHistoryWindowByTask.get(id);
-  const citationItem = focused?.citationItem;
-  if (focused?.turnTarget && base.some(message => message.threadId === focused.turnTarget.threadId
+  if (!focused || focused.searchHit) return base;
+  const citationItem = focused.citationItem;
+  const covered = focused.turnTarget && base.find(message => message.threadId === focused.turnTarget.threadId
     && message.provider === focused.turnTarget.provider && message.turnId === focused.turnId
     && (citationItem ? message.itemId === citationItem.itemId && message.role === citationItem.role : message.role === "agent")
-    && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision))) return base;
-  return focused && !focused.searchHit ? mergeNewestHistory(base, focused.messages) : base;
+    && (!focused.priorityFinal || Number(message.terminalRevision) === focused.priorityFinal.revision));
+  if (!covered) return mergeNewestHistory(base, focused.messages);
+  if (!focused.addressedCanonical || citationItem) return base;
+
+  // A page can already own the answer while its exact user item is still
+  // sparse. Keep the page's order and final, and share the addressed files.
+  const exactUsers = focused.messages.filter(message => message.role === "user" && message.attachments?.length
+    && sameFocusedHistoryRevision(covered, message));
+  if (!exactUsers.length) return base;
+  const currentById = new Map(base.map(message => [message.id, message]));
+  const users = exactUsers.flatMap(exact => {
+    const current = currentById.get(exact.id);
+    if (!current) return [exact];
+    const enriched = withFocusedUserAttachments(current, exact);
+    return enriched === current ? [] : [enriched];
+  });
+  return users.length ? mergeNewestHistory(base, users) : base;
 }
 
 function displayHistoryRanges(id, ranges) {
@@ -4257,7 +4298,8 @@ function displayHistoryRanges(id, ranges) {
     const canon = new Map(base.map(message => [message.id, message]));
     focused.messages = focused.messages.map(message => {
       const current = canon.get(message.id);
-      return current && current.terminalRevision >= message.terminalRevision ? current : message;
+      return current && current.terminalRevision >= message.terminalRevision
+        ? withFocusedUserAttachments(current, message) : message;
     });
   }
   historyWindowByTask.set(id, base);
@@ -4273,7 +4315,7 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     && focus.threadId === target.threadId;
   const exactCompletedTurn = exactTurn && focus.completed === true
     && focus.terminalRevision > 0 && (!revision || focus.terminalRevision === revision);
-  focusedHistoryWindowByTask.set(id, {
+  const window = {
     streamId: String(result.history?.streamId ?? exactNavigation.streamId ?? ""),
     pinId: String(exactNavigation.pinId ?? ""),
     messageKey: String(exactNavigation.messageKey ?? ""),
@@ -4286,7 +4328,15 @@ function setFocusedHistoryWindow(id, result, exactNavigation) {
     messages: exactCompletedTurn || (exactTurn && !revision)
       ? historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message)
       : focusedHistoryMessages(result.focusedTurn),
-  });
+  };
+  // The journal projects an old completed record without a revision as 1.
+  // A plain turn link may use the matching legacy history; an explicit revision still needs exact proof.
+  if (target && focus?.id === target.turnId && focus.provider === target.provider && focus.threadId === target.threadId
+    && focus.completed === true && !focus.terminalRevision && !target.revision && (!revision || revision === 1)) {
+    window.addressedCanonical = true;
+    window.messages = historyMessages({ items: [focus] }).map(({ historyOrder, ...message }) => message);
+  }
+  focusedHistoryWindowByTask.set(id, window);
 }
 
 function clearFocusedHistoryWindow(id) {

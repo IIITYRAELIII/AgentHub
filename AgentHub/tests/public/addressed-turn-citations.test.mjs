@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
 import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
@@ -235,4 +236,103 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
     olderPage.resolve();
     await browser.close();
   }
+}
+
+for (const projection of ["legacy-outside-page", "legacy-sparse-page", "versioned-agent-only"]) {
+  test(`addressed turn opens the original user image with ${projection}`, { timeout: 30_000 }, async () => {
+    const initial = snapshot();
+    const { provider, threadId, streamId } = initial.tasks[0];
+    const turnId = "old-restored-image";
+    const itemId = "user-command:restored-image";
+    const attachmentId = "04dff530-14f8-4a48-b1df-16e8308af291--aW1hZ2UucG5n.png";
+    const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    const attachment = { id: attachmentId, name: "image.png", type: "image/png", isImage: true };
+    const user = { role: "user", itemId, clientUserMessageId: "restored-client", turnUserSlot: "root",
+      text: projection === "versioned-agent-only" ? "" : "Original user request", attachments: [attachment] };
+    const final = { role: "agent", itemId: "original-answer", phase: "final", text: "Original answer" };
+    const target = { id: turnId, provider, threadId, status: "failed", completed: true,
+      terminalRevision: projection === "versioned-agent-only" ? 1 : null,
+      startedAt: "2026-10-22T19:30:00.000Z", completedAt: "2026-10-22T19:33:00.000Z", messages: [user, final] };
+    const neighbor = { ...target, id: "newer-turn", terminalRevision: 1,
+      messages: [{ ...final, itemId: "newer-answer", text: "Newer answer" }] };
+    const sparse = { ...target, messages: projection === "versioned-agent-only"
+      ? [final] : [{ ...user, attachments: [] }, final] };
+    const outside = projection === "legacy-outside-page";
+    const envelope = { provider, threadId, streamId, start: 1, end: 2, total: 2,
+      messageTotal: 3, nextBefore: 1, version: "recent" };
+    const firstHistory = { ...envelope, items: [outside ? neighbor : sparse] };
+    const older = Promise.withResolvers();
+    const openedRoutes = [];
+    const browser = await launchBrowser();
+    try {
+      for (const messageRoute of [false, true]) {
+        const page = await browser.newPage({ viewport: { width: 1320, height: 900 } });
+        page.setDefaultTimeout(5_000);
+        const hash = "#/chat/codex/" + threadId + "/turn/" + threadId + "/" + turnId
+          + (messageRoute ? "/message/user/" + encodeURIComponent(itemId) : "");
+        const errors = await openFixture(page, {
+          fixtureSnapshot: initial, fixtureHistory: firstHistory,
+          surface: "browser", localWeb: true, initialHash: hash,
+          ...(process.env.AGENT_HUB_TURN_TEST_ASSETS
+            ? { webAppRoot: pathToFileURL(process.env.AGENT_HUB_TURN_TEST_ASSETS + "/") } : {}),
+          beforeNavigation: async () => {
+            await page.route("**/api/message-attachment/" + attachmentId + "*", route =>
+              route.fulfill({ contentType: "image/png", body: image }));
+            await page.route("**/api/control", async route => {
+              const { action, params } = route.request().postDataJSON();
+              let result;
+              if (action === "open-turn") {
+                assert.equal(params.turnId, turnId);
+                openedRoutes.push(params.itemId || "");
+                const focusedTurn = { provider, taskThreadId: threadId, turnThreadId: threadId,
+                  turnId, terminalRevision: 1, status: "failed", startedAt: target.startedAt,
+                  completedAt: target.completedAt, prompt: user.text, answer: final.text,
+                  ...(messageRoute ? { messages: [user], focusItemId: itemId } : {}) };
+                const focusedMessage = { provider, threadId, turnThreadId: threadId, turnId,
+                  itemId, role: "user", attachmentNames: [attachment.name] };
+                result = { snapshot: initial, history: { ...firstHistory, focusedItem: target }, focusedTurn,
+                  ...(messageRoute ? { focusedMessage } : {}) };
+              } else if (action === "task-history" && params.before === 1) {
+                await older.promise;
+                result = { ...envelope, items: [outside ? target : { ...neighbor, id: "earlier-turn" }],
+                  start: 0, end: 1, nextBefore: null, version: "earlier" };
+              } else if (action === "task-history") {
+                result = firstHistory;
+              } else if (action === "open-attachment") {
+                assert.equal(params.id, attachmentId);
+                result = { ...attachment, url: "/api/message-attachment/" + attachmentId };
+              } else {
+                return route.fallback();
+              }
+              await route.fulfill({ json: { ok: true, result } });
+            });
+          },
+        });
+        await page.locator('[data-item-id="' + final.itemId + '"]').waitFor();
+        const card = page.locator('[data-chat-log] [data-item-id="' + itemId + '"][data-role="user"]');
+        const thumbnail = card.locator(".attachment-image");
+        await thumbnail.waitFor();
+        assert.equal(await card.count(), 1);
+        assert.equal(await thumbnail.count(), 1);
+        await thumbnail.click();
+        const viewer = page.locator("[data-attachment-viewer-image]");
+        await page.waitForFunction(() => document.querySelector("[data-attachment-viewer-image]")?.naturalWidth > 0);
+        assert.equal(await viewer.getAttribute("src"), "/api/message-attachment/" + attachmentId);
+        await page.locator("[data-attachment-viewer-close]").click();
+        if (!messageRoute) {
+          older.resolve();
+          await page.waitForFunction(() => document.querySelector("[data-history-loader]")?.hidden);
+          assert.deepEqual(await page.locator('[data-chat-log] [data-turn-id="' + turnId + '"]')
+            .evaluateAll(cards => cards.map(card => card.dataset.itemId)), [itemId, final.itemId]);
+          assert.equal(await thumbnail.count(), 1);
+        }
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+      assert.deepEqual(openedRoutes, ["", itemId]);
+    } finally {
+      older.resolve();
+      await browser.close();
+    }
+  });
 }
