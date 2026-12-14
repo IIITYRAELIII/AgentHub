@@ -16,6 +16,11 @@ import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-
 import { DeferredComposerTransferRegistry } from "../../src/application/deferred-composer-transfer-registry.mjs";
 import { createRuntimeStateRestorationComposition } from "../../src/composition/runtime-state-restoration-composition.mjs";
 import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
+import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
+import { DeferredInputController } from "../../src/application/deferred-input-controller.mjs";
+import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
 
 function restorationFixture() {
   const selectionStore = new TaskSelectionStore({
@@ -57,6 +62,119 @@ function restorationFixture() {
   };
   return { context, restored };
 }
+
+test("cold recovery between rotation bind and runtime save rekeys the original queue before dispatch", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-rotation-restart-"));
+  const databaseFile = path.join(dataDir, "journal.sqlite");
+  let rawCatalog = new WorkspaceCatalogStore({ databaseFile });
+  let runtime = new RuntimeStateStore({ dataDir });
+  t.after(async () => {
+    rawCatalog.close();
+    await runtime.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await rawCatalog.load();
+  let catalog = createWorkspaceCatalogMutationOwner(rawCatalog);
+  const workspace = await catalog.createWorkspace({ name: "Isolated workspace" });
+  const stream = await catalog.createStream({ workspaceId: workspace.id, name: "Rotating Stream" });
+  const otherStream = await catalog.createStream({ workspaceId: workspace.id, name: "Other Stream" });
+  const source = { provider: "codex", threadId: "source", streamId: stream.id, projectRoot: dataDir };
+  await catalog.bindThread({ ...source, source: "created" });
+  await catalog.bindThread({ ...source, streamId: otherStream.id, threadId: "other", source: "created" });
+  const now = Date.now();
+  const item = (id, queueOrder) => ({
+    ...source, id, queueOrder, createdAt: new Date(now - 5_000).toISOString(),
+    clientUserMessageId: `original-${id}`, input: "synthetic input", followUpMode: "queue", conflictKind: "message-intake",
+  });
+  const waiting = [item("first", 1), item("second", 2)];
+  const stopped = { ...item("paused", 3), paused: true, manualPaused: true };
+  const submitted = { ...item("dispatched", 4), deliveryTarget: source };
+  const other = { ...item("other", 5), streamId: otherStream.id, threadId: "other" };
+  const receipts = new MessageReceiptRegistry();
+  for (const input of [...waiting, stopped, submitted, other]) {
+    receipts.reserve(input, `fingerprint-${input.id}`, { id: input.id, accepted: true, queued: true, deferred: true });
+    await runtime.saveDeferredIntake({ item: input, destination: "queued", receipt: receipts.get(input) });
+  }
+  submitted.dispatchingAt = new Date(now).toISOString();
+  assert.equal(runtime.reserveDeferredDispatch(submitted, receipts.get(submitted)), true);
+  const legacy = { ...item("legacy", 6), clientUserMessageId: undefined };
+  const later = { ...item("explicit-history", 7), clientUserMessageId: undefined,
+    createdAt: new Date(now + 60_000).toISOString() };
+  await runtime.save({
+    contextCompactions: [["source", { id: "exact-compaction", streamId: stream.id,
+      status: "completed", origin: "automatic", rotationStatus: "starting", turnId: "compaction-turn" }]],
+    queuedInputs: [legacy, later],
+  });
+  const initial = runtime.messageCommand(waiting[0].clientUserMessageId);
+  const target = { ...source, threadId: "replacement" };
+  await catalog.bindThread({ ...target, source: "rebirth",
+    rotationSourceThreadId: source.threadId, rotationCompactionId: "exact-compaction" });
+  // The catalog commit survives. No live queue projection or runtime save
+  // follows it before both owners close and a fresh runtime starts.
+  rawCatalog.close();
+  await runtime.close();
+  rawCatalog = new WorkspaceCatalogStore({ databaseFile });
+  await rawCatalog.load();
+  catalog = createWorkspaceCatalogMutationOwner(rawCatalog);
+  runtime = new RuntimeStateStore({ dataDir });
+  const { context } = restorationFixture();
+  const tracker = new ContextCompactionTracker({ confirmedRotationBinding: catalog.confirmedCodexRotation });
+  t.after(() => tracker.dispose());
+  const restored = await createRuntimeStateRestorationComposition({
+    config: { dataDir, deferredInputTtlHours: 24 },
+    projects: [], maximumDeferredInputs: 10, canonicalizeProjectRoots: value => value,
+    runtimeStateStore: runtime, restoreContext: { ...context, contextCompactions: tracker,
+      deferredRotationTarget: catalog.codexRotationTarget },
+  });
+  assert.equal(restored.stateLoadFailed, false);
+  assert.equal(tracker.get(source.threadId).rotationThreadId, target.threadId);
+  for (const input of [...waiting, stopped, legacy]) {
+    const recovered = context.queuedInputs.get(input.id);
+    assert.equal(recovered.threadId, target.threadId);
+    assert.equal(recovered.clientUserMessageId, input.clientUserMessageId);
+    assert.equal(recovered.queueOrder, input.queueOrder);
+  }
+  assert.equal(context.queuedInputs.get(stopped.id).paused, true);
+  assert.equal(context.queuedInputs.get(submitted.id).threadId, source.threadId);
+  assert.deepEqual(context.queuedInputs.get(submitted.id).deliveryTarget, source);
+  assert.equal(context.queuedInputs.get(later.id).threadId, source.threadId);
+  assert.equal(context.queuedInputs.get(other.id).threadId, other.threadId);
+  const current = runtime.messageCommand(waiting[0].clientUserMessageId);
+  assert.equal(current.item.threadId, target.threadId);
+  assert.notEqual(current.occupancyKey, initial.occupancyKey);
+  assert.deepEqual(current.receipt, initial.receipt);
+  assert.equal(current.acceptedAtMs, initial.acceptedAtMs);
+  assert.equal(runtime.messageCommand(submitted.clientUserMessageId).state, "dispatching");
+  // A save captured before the rekey may finish later. It cannot move the
+  // durable queue back to the source or replace its receipt.
+  await runtime.save({ queuedInputs: waiting });
+  assert.deepEqual(runtime.messageCommand(current.clientUserMessageId), current);
+
+  const launches = [];
+  const noop = async () => {};
+  const coordinator = new RunCoordinator({
+    taskRuns: { forTask: () => null }, providers: { call: noop },
+    externalActivity: async () => ({ state: "inactive" }), repositoryConflict: noop, deferInput: noop,
+    beginRun: async (_input, binding) => ({ ...binding, id: `run-${binding.clientUserMessageId}` }),
+    rollbackAdmission: noop,
+    launchTurn: async run => launches.push([run.clientUserMessageId, run.threadId]),
+    rekeyDeferredOccupancy: binding => runtime.rekeyMessageCommandOccupancy(binding),
+  });
+  const controller = new DeferredInputController({
+    pendingInputs: context.pendingInputs, queuedInputs: new Map(waiting.map(input => [
+      input.id, context.queuedInputs.get(input.id),
+    ])),
+    start: input => coordinator.startDeferred(input),
+    persistDispatch: input => assert.equal(runtime.reserveDeferredDispatch(input, null), true),
+    isBlocked: async () => false, persist: noop, updateMessage: noop, notifyReturned: noop, pendingKeyboard: () => ({}),
+    // Drive the queue explicitly in this fixture, without starting its timers.
+    setTimeoutImpl: () => 1, clearTimeoutImpl: () => {},
+  });
+  await controller.process(waiting[1].id);
+  assert.deepEqual(launches, []);
+  for (const input of waiting) await controller.process(input.id);
+  assert.deepEqual(launches, waiting.map(input => [input.clientUserMessageId, target.threadId]));
+});
 
 test("cold boot retires expired and accepted composer grants before Desktop wiring", async t => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub626-cold-"));

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { rapidDeferredInputDuplicate } from "../domain/deferred-input.mjs";
 import { AGENT_PROVIDER_IDS } from "../domain/workspace-stream-identity.mjs";
+import { retargetDeferredInputAfterRotation } from "./deferred-input-store.mjs";
 
 const SLOW_SYNC_SAVE_MS = 100;
 const SLOW_SAVE_MS = 1_000;
@@ -109,7 +110,7 @@ export class HubRuntimeStateCoordinator {
         value: await this.restoreSnapshot(this.canonicalize(loaded.value)),
       };
     } catch (error) {
-      if (error?.code === "ERR_LOCAL_EXECUTION_RETIREMENT") throw error;
+      if (["ERR_LOCAL_EXECUTION_RETIREMENT", "ERR_ROTATION_QUEUE_RECOVERY"].includes(error?.code)) throw error;
       if (error?.code === "ENOENT") return { failed: false, value: null };
       this.log.error("Cannot read state:", error.message);
       return { failed: true, value: null, error };
@@ -192,6 +193,8 @@ export async function restoreHubRuntimeSnapshot(saved, context) {
     queuedInputs,
     composerTransfers,
     restoreDeferredInput,
+    deferredRotationTarget,
+    rekeyDeferredOccupancy,
     deferredInputOptions,
     isRetryableDeferredLaunchError,
     desktopMessageReceipts,
@@ -296,6 +299,26 @@ export async function restoreHubRuntimeSnapshot(saved, context) {
     else queuedInputs.set(restored.item.id, restored.item);
   }
   desktopMessageReceipts.restore(saved.desktopMessageReceipts);
+  if (deferredRotationTarget) {
+    const dispatchedCommands = new Set([
+      ...(Array.isArray(saved.activeRuns) ? saved.activeRuns : [saved.activeRun]).map(run => run?.clientUserMessageId),
+      ...(Array.isArray(saved.desktopMessageReceipts) ? saved.desktopMessageReceipts : [])
+        .filter(({ result }) => result?.providerAccepted || result?.steered || result?.dispatching || result?.turnId)
+        .map(receipt => receipt.clientUserMessageId),
+    ].filter(Boolean));
+    const interruptedActions = new Set((Array.isArray(saved.pendingInputs) ? saved.pendingInputs : [])
+      .filter(item => item?.manualAction).map(item => item.id));
+    for (const item of [...pendingInputs.values(), ...queuedInputs.values()]) {
+      if (dispatchedCommands.has(item.clientUserMessageId) || interruptedActions.has(item.id)) continue;
+      try {
+        const rotation = deferredRotationTarget(item);
+        if (rotation) await retargetDeferredInputAfterRotation(item, rotation, rekeyDeferredOccupancy);
+      } catch (error) {
+        throw Object.assign(new Error("Cannot recover the deferred queue after Thread rotation", { cause: error }),
+          { code: "ERR_ROTATION_QUEUE_RECOVERY" });
+      }
+    }
+  }
   await composerTransfers?.restore?.(saved.deferredComposerTransfers, {
     cleanup: (item) => removeFiles(item?.temporaryFiles ?? []),
   });

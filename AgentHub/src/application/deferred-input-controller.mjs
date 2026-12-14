@@ -152,6 +152,7 @@ export class DeferredInputController {
     isBlocked,
     occupancy = async () => ({ occupied: false, waitReason: null }),
     currentStreamTarget = (item) => item,
+    recoverRotatedQueueTarget,
     recoverStreamMessageMode = () => null,
     laneKey = taskRunKey,
     findStarted = async () => null,
@@ -186,6 +187,7 @@ export class DeferredInputController {
     this.isBlocked = isBlocked;
     this.occupancy = occupancy;
     this.currentStreamTarget = currentStreamTarget;
+    this.recoverRotatedQueueTarget = recoverRotatedQueueTarget;
     this.recoverStreamMessageMode = recoverStreamMessageMode;
     this.laneKey = laneKey;
     this.findStarted = findStarted;
@@ -315,6 +317,14 @@ export class DeferredInputController {
     if (!item || item.composerTransfer?.token || this.processing.has(id)) return;
     this.processing.add(id);
     try {
+      // A live rotation can commit before its queue projection is saved.
+      // Reconcile before touching dispatch markers or choosing a lane.
+      const recoveredTarget = queuedItem && !intentionallyPaused(item) && !item.dispatchingAt
+        && this.recoverRotatedQueueTarget?.(item);
+      if (recoveredTarget) {
+        await recoveredTarget;
+        if (this.queuedInputs.get(id) !== item || intentionallyPaused(item)) return;
+      }
       if (queuedItem && item.conflictKind === "message-intake" && item.streamId
         && item.clientSource === "mcp" && !item.followUpMode && !item.dispatchingAt
         && !item.dispatchingRunId && !item.lastErrorCode && !intentionallyPaused(item)) {

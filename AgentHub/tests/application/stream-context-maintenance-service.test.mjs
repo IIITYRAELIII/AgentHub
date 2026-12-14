@@ -14,6 +14,10 @@ import { StreamMaintenanceRegistry } from "../../src/application/stream-maintena
 import { ContextCompactionTracker } from "../../src/providers/codex/context-compaction-tracker.mjs";
 import { CodexContextMaintenanceService } from "../../src/providers/codex/codex-context-maintenance-service.mjs";
 import { codexCompactionEstimateFromJsonl } from "../../src/providers/codex/codex-compaction-rollout.mjs";
+import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+import { CodexProviderTaskService } from "../../src/providers/provider-task-service.mjs";
+import { codexCatalogEntry } from "../../src/providers/codex/codex-rollout-activity.mjs";
 
 async function waitFor(predicate, attempts = 200) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -226,7 +230,7 @@ test("manual cancellation during post-turn estimation fences the late rotation a
   try {
     await estimating.promise;
     const original = state.registry.entry(state.source);
-    assert.equal(original.phase, "preparing");
+    assert.equal(original.phase, "measuring");
     const cancelled = state.service.cancelPreparing(state.source, { reservationId: original.reservationId, wakeQueue: false });
     assert.equal(cancelled.accepted, true);
     successor = state.registry.begin(state.source, "new-owner");
@@ -706,10 +710,165 @@ test("rotation failure keeps old binding and remains visible on completed compac
   assert.match(state.tracker.get(state.source.threadId).rotationMessage, /readiness/);
 });
 
+async function rotationCatalogFixture(t, { foreign = false, loseStartReply = false, loseBindReply = false } = {}) {
+  const state = fixture({ observedCompaction: true, observedAfterPercent: 34, beforePercent: 10 });
+  t.after(() => state.tracker.dispose());
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-rotation-catalog-"));
+  const store = new WorkspaceCatalogStore({ databaseFile: path.join(directory, "catalog.sqlite") });
+  await store.load();
+  t.after(async () => {
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const catalog = createWorkspaceCatalogMutationOwner(store);
+  const workspace = await catalog.createWorkspace({ name: "Workspace" });
+  const stream = await catalog.createStream({ workspaceId: workspace.id, name: "Rotating Stream" });
+  state.source.streamId = stream.id;
+  await catalog.bindThread({ ...state.source, source: "created" });
+  const target = { provider: "codex", threadId: "thread-new" };
+  const foreignStream = foreign && await catalog.createStream({ workspaceId: workspace.id, name: "Existing owner" });
+  if (foreignStream) await catalog.bindThread({ ...target, streamId: foreignStream.id, source: "created" });
+  state.service.workspaceCatalog = new Proxy(catalog, {
+    get(object, property) {
+      if (loseBindReply && property === "bindThread") return async value => {
+        await catalog.bindThread(value);
+        throw new Error("catalog reply lost after commit");
+      };
+      return Reflect.get(object, property);
+    },
+  });
+  state.service.logger = { error() {} };
+
+  const queued = { id: "queued", provider: "codex", streamId: stream.id,
+    threadId: state.source.threadId, clientUserMessageId: "original-message" };
+  state.deferredInputs.put(queued, "queued");
+  const native = { id: "native-thread", cwd: state.source.projectRoot };
+  let candidate;
+  let beforeReply;
+  let duringTransfer;
+  let starts = 0;
+  let injections = 0;
+  let deletes = 0;
+  let startingSnapshot;
+  let savedSnapshot;
+  state.service.saveState = async () => { savedSnapshot = state.tracker.snapshot(); };
+  const noop = () => {};
+  const discovery = new CodexProviderTaskService({
+    transportRunning: () => true, startTransport: noop, initialize: noop,
+    sendRpc: async (method) => {
+      assert.equal(method, "thread/list");
+      return { data: [candidate, native] };
+    },
+    selection: { setThread: noop, setTitle: noop }, bindCreatedThread: noop,
+    activeProjectRoot: () => state.source.projectRoot, sandboxMode: noop, invalidateCatalog: noop,
+    restoreSettings: noop, updateSettings: noop, clearLatestDiff: noop, saveState: noop,
+  });
+  const refresh = async () => {
+    const threads = await discovery.discoverTasks();
+    return catalog.assignCatalogEntries(threads.map(thread =>
+      codexCatalogEntry(thread, { path: state.source.projectRoot, name: "Workspace" })));
+  };
+  state.tracker.waitForRawItem = async () => ({ type: "compaction", encrypted_content: "test" });
+  const provider = new CodexContextMaintenanceService({
+    compactions: state.tracker,
+    startThread: async (params) => {
+      starts++;
+      startingSnapshot = savedSnapshot;
+      candidate = { id: target.threadId, cwd: params.cwd };
+      // Model a provider that lists the candidate before acknowledging start
+      // and supplies no provenance. Both catalog writers must defer it.
+      beforeReply = await refresh();
+      await catalog.assignUnknownThread(target);
+      candidate.threadSource = params.threadSource;
+      if (loseStartReply) throw Object.assign(new Error("thread/start reply lost"), { deliveryOutcome: "unknown" });
+      return { thread: candidate };
+    },
+    injectItems: async () => {
+      injections++;
+      const { threadSource, ...unmarkedCandidate } = candidate;
+      candidate = unmarkedCandidate;
+      duringTransfer = await refresh();
+      candidate.threadSource = threadSource;
+      await catalog.assignUnknownThread(target);
+    },
+    deleteThread: async () => { deletes++; },
+    readThread: async (id) => ({ thread: { id, status: { type: "idle" } } }),
+    readTurnResponseItems: async () => [],
+  });
+  state.service.provider.rotateCompacted = provider.rotateCompacted.bind(provider);
+
+  assert.equal(state.service.reserveAfterTurn(state.source), true);
+  const result = await state.service.maintainAfterTurn(state.source);
+  const counts = () => ({ starts, injections, deletes });
+  return { ...state, catalog, stream, foreignStream, target, native, queued, result, counts,
+    beforeReply, duringTransfer, startingSnapshot, refresh };
+}
+
+test("catalog discovery during Codex transfer leaves the new Thread for rotation", async t => {
+  const { result, catalog, stream, target, native, beforeReply, duringTransfer, deferredInputs, queued } =
+    await rotationCatalogFixture(t);
+  assert.equal(result.rotated, true, result.error);
+  assert.deepEqual(beforeReply, []);
+  assert.deepEqual(duringTransfer.map(entry => entry.threadId), [native.id]);
+  assert.equal(catalog.activeThread(stream.id).threadId, target.threadId);
+  assert.equal(catalog.activeThread(stream.id).source, "rebirth");
+  assert.equal(deferredInputs.get(queued.id).threadId, target.threadId);
+});
+
+test("rotation leaves an already-owned Thread untouched, with the original queue and failure", async t => {
+  const { result, catalog, stream, foreignStream, target, source, tracker, queued, deferredInputs, counts } =
+    await rotationCatalogFixture(t, { foreign: true });
+  assert.equal(result.rotated, false);
+  assert.match(result.error, /already belongs to a stream/u);
+  assert.equal(catalog.thread(target).streamId, foreignStream.id);
+  assert.equal(catalog.activeThread(stream.id).threadId, source.threadId);
+  assert.equal(deferredInputs.get(queued.id).threadId, source.threadId);
+  assert.equal(tracker.get(source.threadId).rotationStatus, "failed");
+  assert.deepEqual(counts(), { starts: 1, injections: 0, deletes: 0 });
+});
+
+test("losing thread/start reply preserves the original attempt after repeated cleanup and restart", async t => {
+  const { result, catalog, stream, target, source, tracker, service, queued, deferredInputs, counts, refresh,
+    startingSnapshot, native } = await rotationCatalogFixture(t, { loseStartReply: true });
+  assert.equal(result.rotated, false);
+  assert.equal(tracker.get(source.threadId).rotationStatus, "unknown");
+  assert.equal(startingSnapshot[0][1].rotationStatus, "starting");
+  assert.equal(catalog.activeThread(stream.id).threadId, source.threadId);
+  assert.equal(deferredInputs.get(queued.id).threadId, source.threadId);
+  assert.deepEqual((await refresh()).map(entry => entry.threadId), [native.id]);
+  assert.equal(catalog.thread(target), null);
+  service.latestContextUsage = () => ({ usedTokens: 86, modelContextWindow: 100 });
+  assert.equal(service.reserveAfterTurn(source), false);
+  for (const snapshot of [tracker.snapshot(), startingSnapshot]) {
+    tracker.restore(snapshot);
+    assert.equal(tracker.get(source.threadId).rotationStatus, "unknown");
+    assert.equal(service.reserveAfterTurn(source), false);
+  }
+  assert.deepEqual(counts(), { starts: 1, injections: 0, deletes: 0 });
+});
+
+test("losing the catalog reply after commit resolves the exact existing binding and wakes its queue", async t => {
+  const { result, catalog, stream, target, source, tracker, service, queued, deferredInputs, counts, events,
+    startingSnapshot } = await rotationCatalogFixture(t, { loseBindReply: true });
+  assert.equal(result.rotated, true, result.error);
+  assert.equal(catalog.activeThread(stream.id).threadId, target.threadId);
+  assert.equal(deferredInputs.get(queued.id).threadId, target.threadId);
+  assert.ok(events.some(([event, value]) => event === "name" && value.recovering));
+  assert.equal(events.filter(([event]) => event === "wake").length, 1);
+
+  const restored = new ContextCompactionTracker({ confirmedRotationBinding: catalog.confirmedCodexRotation });
+  restored.restore(startingSnapshot);
+  assert.equal(restored.get(source.threadId).rotationThreadId, target.threadId);
+  service.latestContextUsage = () => ({ usedTokens: 86, modelContextWindow: 100 });
+  assert.equal(service.reserveAfterTurn(source), false);
+  assert.equal(tracker.get(source.threadId).rotationStatus, undefined);
+  assert.deepEqual(counts(), { starts: 1, injections: 1, deletes: 0 });
+});
+
 for (const mode of ["automatic", "manual"]) {
   test(`${mode} rotation retargets queue and clients without a measurement request on new Thread`, async () => {
     const state = fixture({ afterPercent: 34 });
-    state.deferredInputs.put({ id: "pending", streamId: "stream-1", threadId: "thread-old", prompt: "continue" }, "queued");
+    state.deferredInputs.put({ id: "pending", provider: "codex", streamId: "stream-1", threadId: "thread-old", prompt: "continue" }, "queued");
     if (mode === "automatic") {
       state.service.reserveAfterTurn(state.source);
       await state.service.maintainAfterTurn(state.source);

@@ -1,4 +1,19 @@
 import { taskOccupancyIdentity } from "../domain/task-runs.mjs";
+import { deferredInputCanFollowRotation } from "../domain/deferred-input.mjs";
+
+export async function retargetDeferredInputAfterRotation(item, rotation, rekey) {
+  if (!deferredInputCanFollowRotation(item, rotation)) return;
+  const { sourceThreadId, ...target } = rotation;
+  const result = item.clientUserMessageId && await rekey?.({
+    clientUserMessageId: item.clientUserMessageId,
+    expectedOccupancyKey: item.occupancyKey ?? taskOccupancyIdentity(item)?.key,
+    target: { ...item, ...target },
+    rotationSourceThreadId: sourceThreadId,
+  });
+  if (result?.conflict) return;
+  Object.assign(item, result?.record?.item ?? target);
+  delete item.deliveryTarget;
+}
 
 export function deferredInputTaskKey(value) {
   return taskOccupancyIdentity(value)?.key ?? "unbound";

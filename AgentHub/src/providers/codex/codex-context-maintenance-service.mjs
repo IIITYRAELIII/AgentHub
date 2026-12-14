@@ -6,6 +6,7 @@ import {
   readLatestCodexCompactionItem,
 } from "./codex-compaction-rollout.mjs";
 import { readCodexRolloutActivity } from "./codex-rollout-activity.mjs";
+import { CODEX_ROTATION_THREAD_SOURCE } from "../../domain/maintenance-operation.mjs";
 
 const DEFAULT_CLEANUP_RETRY_MS = 15_000;
 const MINIMUM_CLEANUP_RETRY_WINDOW_MS = 2 * 60_000;
@@ -244,7 +245,7 @@ export class CodexContextMaintenanceService {
     }
   }
 
-  async rotate(target) {
+  async rotate(target, options = {}) {
     const sourceThreadId = normalizedId(target?.threadId);
     await this.ensureTransport();
     const source = await this.readThread(sourceThreadId, { fresh: true, includeTurns: false });
@@ -261,6 +262,7 @@ export class CodexContextMaintenanceService {
         compactionId: started.compactionId,
         source,
         settlement: settled,
+        ...options,
       });
     } catch (error) {
       this.compactions.clearRawItem(sourceThreadId, started.compactionId);
@@ -273,6 +275,7 @@ export class CodexContextMaintenanceService {
     source = null,
     settlement = null,
     includeTurnId = null,
+    reserveTarget = async () => () => {},
   } = {}) {
     const sourceThreadId = normalizedId(target?.threadId);
     const expectedId = normalizedId(compactionId);
@@ -315,7 +318,9 @@ export class CodexContextMaintenanceService {
         allowProviderModelFallback: true,
         ephemeral: false,
         ...this.sandboxSettings(),
+        threadSource: CODEX_ROTATION_THREAD_SOURCE,
       };
+      const identifyTarget = await reserveTarget();
       const result = await this.startThread(Object.fromEntries(
         Object.entries(startParams).filter(([, value]) => value !== undefined),
       ));
@@ -323,6 +328,7 @@ export class CodexContextMaintenanceService {
       if (!threadId || threadId === sourceThreadId) {
         throw new Error("Codex App Server не создал новый Thread");
       }
+      identifyTarget(threadId);
       try {
         await this.injectItems(threadId, [compactionItem, ...turnItems]);
         const loaded = await this.readThread(threadId, { fresh: true, includeTurns: false });

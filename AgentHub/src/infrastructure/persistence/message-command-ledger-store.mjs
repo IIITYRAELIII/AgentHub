@@ -2,7 +2,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { taskOccupancyIdentity, taskRunKey } from "../../domain/task-runs.mjs";
 import { MESSAGE_COMMAND_LIFETIME_MS } from "../../domain/message-command-expiry.mjs";
-import { streamMessageDelivery } from "../../domain/deferred-input.mjs";
+import { deferredInputCanFollowRotation, streamMessageDelivery } from "../../domain/deferred-input.mjs";
 
 const BUSY_TIMEOUT_MS = 0;
 // node:sqlite versions including 24.15.0 truncate TEXT at NUL. The ledger
@@ -987,6 +987,9 @@ export class MessageCommandLedgerStore {
             inferredOccupancy?.binding !== "exact"
             || inferredOccupancy.key !== record.occupancyKey
           );
+        // A queued snapshot can have been captured before an addressed rekey.
+        // Its old lane cannot change the command's binding or dispatch state.
+        if (preserveExactBinding && (queuedItem || pendingItem) && !run && !TERMINAL_STATES.has(nextState)) continue;
         const inferredItem = run && inferredOccupancy?.binding === "exact"
           ? {
               ...evidenceItem,
@@ -1000,8 +1003,7 @@ export class MessageCommandLedgerStore {
           const { dispatchingRunId: _withdrawn, ...retained } = item;
           item = retained;
         }
-        const occupancy = record.occupancyBinding === "exact"
-          && inferredOccupancy?.binding !== "exact"
+        const occupancy = preserveExactBinding
           ? { key: record.occupancyKey, binding: record.occupancyBinding }
           : inferredOccupancy ?? (record.occupancyKey
             ? { key: record.occupancyKey, binding: record.occupancyBinding }
@@ -1416,7 +1418,7 @@ export class MessageCommandLedgerStore {
     return { scanned: candidates.length, expired: expired.length };
   }
 
-  rekeyOccupancy({ clientUserMessageId, expectedOccupancyKey = null, target }) {
+  rekeyOccupancy({ clientUserMessageId, expectedOccupancyKey = null, target, rotationSourceThreadId = null }) {
     const id = String(clientUserMessageId ?? "").trim();
     if (!id) throw new TypeError("clientUserMessageId is required for occupancy rekey");
     const next = taskOccupancyIdentity(target);
@@ -1426,26 +1428,34 @@ export class MessageCommandLedgerStore {
     const current = this.get(id);
     if (!current) return { changed: false, idempotent: false, conflict: false, record: null };
     const expected = String(expectedOccupancyKey ?? "").trim();
-    const retarget = current.occupancyBinding === "exact" && current.occupancyKey !== next.key;
-    if (retarget) {
+    const rotating = Boolean(rotationSourceThreadId);
+    const exact = current.occupancyBinding === "exact";
+    const retarget = exact && current.occupancyKey !== next.key;
+    if (rotating || retarget) {
       const item = current.item;
       const accepted = [current.result, current.receipt?.result].some((result) => (
         result?.providerAccepted === true || result?.steered === true
       ));
       const uncertain = /UNCONFIRMED/i.test(String(item?.lastErrorCode ?? ""))
         || /unconfirmed/.test(String(item?.waitReason ?? ""));
-      const allowed = streamMessageDelivery(item) && streamMessageDelivery(target)
+      const sameCommand = item?.streamId === target.streamId && item.id === target.id
+        && item.clientUserMessageId === id && target.clientUserMessageId === id;
+      const allowed = rotating
+        ? sameCommand && !accepted && !current.dispatchRun
+          && ["accepted", "queued", "attention-required"].includes(current.state)
+          && deferredInputCanFollowRotation(item, { ...target, sourceThreadId: rotationSourceThreadId })
+          && (!exact || expected === current.occupancyKey)
+        : streamMessageDelivery(item) && streamMessageDelivery(target)
         && ["queued", "attention-required", "dispatching"].includes(current.state)
         && !accepted && !uncertain && item.manualPaused !== true && target.manualPaused !== true
-        && item.streamId === target.streamId && item.id === target.id
-        && item.clientUserMessageId === id && target.clientUserMessageId === id
+        && sameCommand
         && expected === current.occupancyKey
         && taskOccupancyIdentity(item.deliveryTarget)?.key === next.key
         && (current.state !== "dispatching" || (item.dispatchingAt
           && item.dispatchingAt === target.dispatchingAt));
       if (!allowed) return { changed: false, idempotent: false, conflict: true, record: current };
     }
-    if (current.occupancyBinding === "exact" && !retarget) {
+    if (exact && !retarget && !rotating) {
       return {
         changed: false,
         idempotent: current.occupancyKey === next.key,
@@ -1468,13 +1478,14 @@ export class MessageCommandLedgerStore {
       occupancyBinding: next.binding,
       queueOrder: current.queueOrder ?? current.acceptedAtMs,
     };
+    if (rotating) delete nextItem.deliveryTarget;
     const now = this.#now();
     const update = this.#database.prepare(`
       UPDATE message_commands
       SET occupancy_key = ?, occupancy_binding = 'exact', item_json = ?,
           queue_order = ?, updated_at_ms = ?, revision = revision + 1
       WHERE client_user_message_id = ? AND revision = ?
-        AND state = ? AND ${retarget
+        AND state = ? AND ${exact
           ? "occupancy_binding = 'exact' AND occupancy_key = ?"
           : "(occupancy_binding IS NULL OR occupancy_binding = 'provisional')"}
     `).run(
@@ -1485,7 +1496,7 @@ export class MessageCommandLedgerStore {
       id,
       current.revision,
       current.state,
-      ...(retarget ? [current.occupancyKey] : []),
+      ...(exact ? [current.occupancyKey] : []),
     );
     if (update.changes === 0) {
       const record = this.get(id);

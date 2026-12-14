@@ -1,10 +1,12 @@
 import { unlink } from "node:fs/promises";
 import {
+  deferredInputCanFollowRotation,
   deferredInputMatchesRun,
   pendingInputKeyboard,
   streamMessageDelivery,
 } from "../domain/deferred-input.mjs";
 import { DeferredInputController } from "../application/deferred-input-controller.mjs";
+import { retargetDeferredInputAfterRotation } from "../application/deferred-input-store.mjs";
 import { activeTurnNotSteerable } from "../application/run-coordinator.mjs";
 import { prependStreamHandoff } from "../domain/stream-handoff.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
@@ -304,10 +306,20 @@ export function createRunAdmissionComposition({
       projectRoot: thread.projectRoot };
   }
 
+  function rotatedQueueTarget(item) {
+    const rotation = workspaceCatalogStore?.codexRotationTarget?.(item);
+    return rotation && deferredInputCanFollowRotation(item, rotation) ? rotation : null;
+  }
+
   const deferredInputController = new DeferredInputController({
     pendingInputs,
     queuedInputs,
     currentStreamTarget,
+    recoverRotatedQueueTarget: (item) => {
+      const rotation = rotatedQueueTarget(item);
+      if (rotation) return retargetDeferredInputAfterRotation(item, rotation,
+        binding => runtimeStateStore?.rekeyMessageCommandOccupancy(binding));
+    },
     recoverStreamMessageMode: (item) => {
       const requestId = String(item.messageOrigin?.requestId ?? "").trim();
       if (!requestId || item.clientUserMessageId !== `mcp:${requestId}`) return null;
@@ -421,11 +433,17 @@ export function createRunAdmissionComposition({
       return false;
     },
     occupancy: (item, trace) => runCoordinator.deferredOccupancy(deferredTarget(item), trace),
-    laneKey: (item) => runCoordinator.taskLane(
-      streamMessageDelivery(item) && !item.dispatchingAt
-        && item.lastErrorCode !== "ERR_PROVIDER_STEER_UNCONFIRMED"
-        ? currentStreamTarget(item) ?? deferredTarget(item) : deferredTarget(item),
-    ),
+    laneKey: (item) => {
+      // Compare every eligible entry on the committed destination even when
+      // SQLite has only rekeyed some of them. Dispatch still requires its rekey.
+      const rotation = rotatedQueueTarget(item);
+      if (rotation) return runCoordinator.taskLane(rotation);
+      return runCoordinator.taskLane(
+        streamMessageDelivery(item) && !item.dispatchingAt
+          && item.lastErrorCode !== "ERR_PROVIDER_STEER_UNCONFIRMED"
+          ? currentStreamTarget(item) ?? deferredTarget(item) : deferredTarget(item),
+      );
+    },
     // The queued item remains durable while RunCoordinator creates and persists
     // the exact managed run before invoking the provider launch operation.
     start: (item) => runCoordinator.startDeferred(item),

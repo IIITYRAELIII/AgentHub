@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 import {
@@ -6,6 +10,126 @@ import {
   createRunAdmissionComposition,
 } from "../../src/composition/run-admission-composition.mjs";
 import { claudeCompactionClientId } from "../../src/domain/claude-context-maintenance.mjs";
+import { DeferredInputStore } from "../../src/application/deferred-input-store.mjs";
+import { RunCoordinator } from "../../src/application/run-coordinator.mjs";
+import { createWorkspaceCatalogMutationOwner } from "../../src/application/sqlite-mutation-owner.mjs";
+import { StreamContextMaintenanceService } from "../../src/application/stream-context-maintenance-service.mjs";
+import { StreamMaintenanceRegistry } from "../../src/application/stream-maintenance-registry.mjs";
+import { messageCommandLedgerPath } from "../../src/infrastructure/persistence/message-command-ledger-store.mjs";
+import { MessageReceiptRegistry } from "../../src/infrastructure/persistence/message-receipts.mjs";
+import { RuntimeStateStore } from "../../src/infrastructure/persistence/runtime-state-store.mjs";
+import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
+
+test("a younger timer waits for the older queue entry whose rotation rekey hit SQLITE_BUSY", async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "hub-live-rotation-fifo-"));
+  const rawCatalog = new WorkspaceCatalogStore({ databaseFile: path.join(dataDir, "catalog.sqlite") });
+  const runtime = new RuntimeStateStore({ dataDir });
+  const writer = new DatabaseSync(messageCommandLedgerPath(dataDir));
+  t.after(async () => {
+    writer.close();
+    rawCatalog.close();
+    await runtime.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  await rawCatalog.load();
+  const catalog = createWorkspaceCatalogMutationOwner(rawCatalog);
+  const workspace = await catalog.createWorkspace({ name: "Isolated workspace" });
+  const stream = await catalog.createStream({ workspaceId: workspace.id, name: "Rotating Stream" });
+  const source = { provider: "codex", streamId: stream.id, threadId: "source", projectRoot: dataDir };
+  await catalog.bindThread({ ...source, source: "created" });
+  await catalog.completeThreadNaming(source, catalog.threadNaming(source).title);
+  const queue = new DeferredInputStore();
+  const receipts = new MessageReceiptRegistry();
+  const makeItem = (id, queueOrder, overrides = {}) => ({
+    ...source, id, queueOrder, createdAt: new Date(Date.now() - 1000).toISOString(),
+    clientUserMessageId: `original-${id}`, input: "synthetic input", conflictKind: "message-intake",
+    followUpMode: "queue", ...overrides,
+  });
+  const first = makeItem("first", 1);
+  const second = makeItem("second", 2);
+  const paused = makeItem("paused", 0, { manualPaused: true, paused: true });
+  const inFlight = makeItem("in-flight", 0, { waitReason: "provider-start-unconfirmed" });
+  const historical = makeItem("historical", 0, { threadId: "historical" });
+  for (const item of [first, second, paused, inFlight, historical]) {
+    receipts.reserve(item, `fingerprint-${item.id}`, { id: item.id, accepted: true, deferred: true, queued: true });
+    await runtime.saveDeferredIntake({ item, destination: "queued", receipt: receipts.get(item) });
+    queue.put(item, "queued");
+  }
+  inFlight.dispatchingAt = new Date().toISOString();
+  assert.equal(runtime.reserveDeferredDispatch(inFlight, receipts.get(inFlight)), true);
+
+  const registry = new StreamMaintenanceRegistry();
+  const noop = async () => {};
+  const taskRuns = { forTask: () => null, values: () => [] };
+  const agentProviders = { call: noop };
+  const rekey = binding => runtime.rekeyMessageCommandOccupancy(binding);
+  const launches = [];
+  const coordinator = new RunCoordinator({
+    taskRuns, providers: agentProviders, externalActivity: async () => ({ state: "inactive" }),
+    isMaintenanceActive: target => registry.isActive(target), repositoryConflict: noop, deferInput: noop,
+    beginRun: async (_input, binding) => ({ ...binding, id: `run-${binding.clientUserMessageId}` }),
+    rollbackAdmission: noop, launchTurn: async run => launches.push([run.clientUserMessageId, run.threadId]),
+    rekeyDeferredOccupancy: rekey,
+  });
+  const { deferredInputController: controller, scheduleQueuedInput } = createRunAdmissionComposition({
+    config: { deferredInputTtlHours: 24 }, agentProviders, taskRuns, runCoordinator: coordinator,
+    runConflictPolicy: { check: noop }, pendingInputs: queue.pending, queuedInputs: queue.queued,
+    deferredInputPresentation: { receipts, updateDesktopReceipt() {}, updateTelegramMessage: noop },
+    saveState: () => runtime.save(queueSnapshot()), stageLaunchAdmission: noop, abortLaunchAdmission: noop,
+    runtimeStateStore: runtime, workspaceCatalogStore: catalog,
+  });
+  function queueSnapshot() {
+    return { queuedInputs: [...queue.queued.values()] };
+  }
+  const timers = new Map();
+  let nextTimer = 0;
+  controller.setTimeoutImpl = tick => { const id = ++nextTimer; timers.set(id, tick); return id; };
+  controller.clearTimeoutImpl = id => timers.delete(id);
+  const tick = async (id) => {
+    const run = timers.get(id);
+    assert.ok(run, `expected timer ${id}`);
+    timers.delete(id);
+    await run();
+  };
+  const service = new StreamContextMaintenanceService({
+    registry, workspaceCatalog: catalog, deferredInputs: queue, rekeyDeferredOccupancy: rekey,
+    selectionStore: {}, invalidateCatalog() {}, saveState: noop, nameCreatedThread: noop,
+    scheduleDeferred: scheduleQueuedInput,
+    provider: { start: noop, rotateCompacted: noop, rotate: async (_source, { reserveTarget }) => {
+      const identify = await reserveTarget();
+      identify("replacement");
+      return { thread: { id: "replacement" } };
+    } },
+  });
+  scheduleQueuedInput(first, 500);
+  scheduleQueuedInput(second, 500);
+  const secondTimer = controller.timers.get(second.id);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    await assert.rejects(service.rotate(source), { errcode: 5 });
+    assert.equal(catalog.activeThread(stream.id).threadId, "replacement");
+    await tick(controller.timers.get(first.id));
+    assert.equal(first.threadId, source.threadId);
+    assert.equal(first.processRecoveryChecks, 1);
+    assert.deepEqual(launches, []);
+  } finally {
+    writer.exec("ROLLBACK");
+  }
+  await tick(secondTimer);
+  assert.deepEqual(launches, []);
+  assert.equal(first.threadId, source.threadId);
+  assert.equal(second.threadId, "replacement");
+  assert.equal(controller.taskKey(first), controller.taskKey(second));
+  assert.notEqual(controller.taskKey(inFlight), controller.taskKey(second));
+  await tick(controller.timers.get(first.id));
+  await tick(controller.timers.get(second.id));
+  assert.deepEqual(launches, [[first.clientUserMessageId, "replacement"], [second.clientUserMessageId, "replacement"]]);
+  assert.equal(queue.get(paused.id).paused, true);
+  assert.equal(queue.get(inFlight.id).threadId, "source");
+  assert.equal(runtime.messageCommand(inFlight.clientUserMessageId).item.threadId, "source");
+  assert.equal(runtime.messageCommand(inFlight.clientUserMessageId).state, "dispatching");
+  assert.equal(queue.get(historical.id).threadId, "historical");
+});
 
 function admissionFixture({ handoff = "PACKAGE", consume = null } = {}) {
   const launches = [];

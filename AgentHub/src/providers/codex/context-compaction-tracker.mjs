@@ -67,7 +67,9 @@ function persistedCompaction(record) {
   const rotationCompletedAt = normalizedTimestamp(record.rotationCompletedAt, null);
   if (rotationThreadId) value.rotationThreadId = rotationThreadId;
   if (rotationCompletedAt) value.rotationCompletedAt = rotationCompletedAt;
-  if (["failed", "unknown"].includes(String(record.rotationStatus))) {
+  const rotationTriggerTurnId = normalizedThreadId(record.rotationTriggerTurnId);
+  if (rotationTriggerTurnId) value.rotationTriggerTurnId = rotationTriggerTurnId;
+  if (["starting", "failed", "unknown"].includes(String(record.rotationStatus))) {
     value.rotationStatus = String(record.rotationStatus);
     if (record.rotationMessage) value.rotationMessage = String(record.rotationMessage);
   }
@@ -96,6 +98,7 @@ export class ContextCompactionTracker {
     onChanged = () => {},
     operationStore = null,
     streamIdForThread = () => null,
+    confirmedRotationBinding = () => null,
   } = {}) {
     this.clock = clock;
     this.idFactory = idFactory;
@@ -109,6 +112,7 @@ export class ContextCompactionTracker {
     this.onChanged = onChanged;
     this.operationStore = operationStore;
     this.streamIdForThread = streamIdForThread;
+    this.confirmedRotationBinding = confirmedRotationBinding;
     this.entries = new Map();
     this.timers = new Map();
     this.waiters = new Map();
@@ -164,9 +168,15 @@ export class ContextCompactionTracker {
     if (rotationThreadId) record.rotationThreadId = rotationThreadId;
     if (rotationCompletedAt) record.rotationCompletedAt = rotationCompletedAt;
     const rotationStatus = String(details.rotationStatus ?? "").trim();
-    if (["failed", "unknown"].includes(rotationStatus)) {
+    if (["starting", "failed", "unknown"].includes(rotationStatus)) {
       record.rotationStatus = rotationStatus;
       if (details.rotationMessage) record.rotationMessage = String(details.rotationMessage);
+    }
+    const rotationTriggerTurnId = normalizedThreadId(details.rotationTriggerTurnId);
+    if (rotationTriggerTurnId) record.rotationTriggerTurnId = rotationTriggerTurnId;
+    if (record.rotated === true) {
+      delete record.rotationStatus;
+      delete record.rotationMessage;
     }
     this.store(key, record);
     return record;
@@ -225,6 +235,18 @@ export class ContextCompactionTracker {
           stage: "reconciling",
           completedAt: restoredAt,
         };
+      }
+      if (record.rotationStatus === "starting") {
+        const bound = this.confirmedRotationBinding(threadId, record.id);
+        if (bound) {
+          record.rotated = true;
+          record.rotationThreadId = bound.threadId;
+          record.rotationCompletedAt = normalizedTimestamp(bound.linkedAtMs, restoredAt);
+          delete record.rotationStatus;
+        } else {
+          record.rotationStatus = "unknown";
+          record.rotationMessage = "Hub не получил подтверждение переключения Thread";
+        }
       }
       this.entries.set(threadId, record);
     }

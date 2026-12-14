@@ -1,3 +1,5 @@
+export const CODEX_ROTATION_THREAD_SOURCE = "agent-hub-rotation";
+
 export const MAINTENANCE_OPERATION_KINDS = Object.freeze({
   RESTART: "restart",
   CONTEXT_COMPACTION: "context-compaction",

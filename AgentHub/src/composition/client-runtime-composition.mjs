@@ -286,6 +286,7 @@ export async function createClientRuntimeComposition({
         cancelledManagedClaudeTasks,
         pendingInputs,
         queuedInputs,
+        deferredRotationTarget: (item) => workspaceCatalogStore.codexRotationTarget(item),
         composerTransfers,
         isLegacyDesktopAttachmentFile: clients.isLegacyDesktopAttachmentFile,
         desktopMessageReceipts,

@@ -13,6 +13,14 @@ export function streamMessageDelivery(item) {
     || (item?.conflictKind === "message-intake" && item.followUpMode === "steer"));
 }
 
+export function deferredInputCanFollowRotation(item, { streamId, provider, sourceThreadId, threadId }) {
+  return Boolean(streamId && sourceThreadId && threadId && sourceThreadId !== threadId
+    && item?.streamId === streamId && item.provider === provider && item.threadId === sourceThreadId
+    && !item.dispatchingAt && !item.dispatchingRunId && !item.manualAction && !item.composerTransfer
+    && !/unconfirmed/i.test(String(item.waitReason ?? ""))
+    && !/unconfirmed/i.test(String(item.lastErrorCode ?? "")));
+}
+
 export function contextMaintenanceActiveError() {
   return Object.assign(
     new Error("context maintenance is active"),

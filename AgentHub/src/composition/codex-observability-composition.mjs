@@ -78,6 +78,7 @@ export function createCodexObservabilityComposition({
   isHistoricalBackfillIdle,
   operationStore,
   streamIdForThread,
+  confirmedRotationBinding,
   importCodexAssistantAttachments,
   commandTrace,
 }) {
@@ -99,6 +100,7 @@ export function createCodexObservabilityComposition({
     },
     operationStore,
     streamIdForThread,
+    confirmedRotationBinding,
   });
   const usageTracker = new CodexUsageTracker({
     onContext: (context) => {

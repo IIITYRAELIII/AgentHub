@@ -248,6 +248,8 @@ export async function createProviderApplicationComposition({
     isHistoricalBackfillIdle: () => !runtimeData.taskRuns.values().some(taskRunIsActive)
       && runtimeData.deferredInputs.size === 0,
     operationStore: maintenanceOperations,
+    confirmedRotationBinding: (threadId, compactionId) =>
+      workspaceCatalogStore.confirmedCodexRotation(threadId, compactionId),
     streamIdForThread: (threadId) => workspaceCatalogStore.thread({
       provider: "codex",
       threadId,
@@ -423,6 +425,7 @@ export async function createProviderApplicationComposition({
     selectionStore,
     nameCreatedThread: hubThreadNaming.nameCreatedThread,
     deferredInputs: runtimeData.deferredInputs,
+    rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
     invalidateCatalog: invalidateTaskCatalog,
     retargetClientSelections: (binding) => retargetTelegramClientSelections(hostState, binding),
     saveState: api.saveState,
