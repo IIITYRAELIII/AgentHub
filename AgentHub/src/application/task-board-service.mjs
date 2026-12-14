@@ -572,6 +572,10 @@ export class TaskBoardService {
     });
   }
 
+  recordDeleteWorktree(operationId, payload) {
+    return this.store.recordDeleteWorktree(operationId, payload);
+  }
+
   resumeConfirmedDeleteTransition(operationId, payload) {
     requiredMethod(this.store, "resumeConfirmedDeleteTransition");
     return this.store.resumeConfirmedDeleteTransition(operationId, payload);

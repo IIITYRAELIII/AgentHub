@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -437,6 +439,77 @@ test("confirmed Delete continues its original after the files are removed and Gi
   });
   assert.equal(repeated.taskOperation.status, "succeeded"); assert.equal(f.removals, 1);
 });
+
+test("confirmed Delete retains a locked Git worktree and its local files", { timeout: 45_000 }, async t => {
+  const f = await fixture(t, { operational: true });
+  const root = f.managed.projectRoot;
+  await writeFile(path.join(root, "WIP", "fixture.txt"), "local data");
+  await git(f.primary, "worktree", "lock", "--reason", "fixture lock", root);
+  const p = await f.call("hub_task_delete", { request_id: "locked-preview", task_id: f.task.id });
+  await assert.rejects(f.call("hub_task_delete", { request_id: "locked-delete", task_id: f.task.id,
+    confirm_cleanup: true, expected_cleanup_token: p.cleanupToken }), /worktree is locked/);
+  assert.equal(f.board.task(f.task.id).status, "open");
+  assert.equal(await readFile(path.join(root, "WIP", "fixture.txt"), "utf8"), "local data");
+  assert.equal(await readFile(path.join(root, "feature.txt"), "utf8"), "original\n");
+  assert.equal(await git(root, "rev-parse", "HEAD"), f.base);
+  assert.equal(f.removals, 0);
+  assert.equal(f.board.lifecycleTransition("locked-delete").evidence.deleteWorktrees, undefined);
+});
+
+for (const heldPath of ["ignored/held.txt", ".git"]) test(
+  `original Delete removes the pinned remainder after Windows releases ${heldPath}`,
+  { timeout: 45_000, skip: process.platform !== "win32" }, async t => {
+    const f = await fixture(t, { operational: true });
+    const root = f.managed.projectRoot;
+    await mkdir(path.join(root, "ignored"));
+    await writeFile(path.join(root, "ignored", "held.txt"), "fixture local data");
+    const helper = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", [
+      "$file = [IO.File]::Open($env:HUB741_FIXTURE_HOLD, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
+      'try { [Console]::WriteLine("held"); [void][Console]::ReadLine() } finally { $file.Dispose() }',
+    ].join("\n")], { windowsHide: true, env: { ...process.env, HUB741_FIXTURE_HOLD: path.join(root, heldPath) } });
+    const exit = once(helper, "close");
+    const lines = createInterface({ input: helper.stdout });
+    const task_id = f.task.id;
+    try {
+      const [ready] = await once(lines, "line");
+      assert.equal(ready, "held");
+      const p = await f.call("hub_task_delete", { request_id: "sharing-preview", task_id });
+      await assert.rejects(f.call("hub_task_delete", { request_id: "sharing-delete", task_id,
+        confirm_cleanup: true, expected_cleanup_token: p.cleanupToken }), /EBUSY|EPERM/u);
+      const expected = heldPath === ".git" ? [".git"] : ["ignored"];
+      for (let attempts = 0; attempts < 20; attempts++) {
+        const entries = await readdir(root);
+        if (entries.length === 1 && entries[0] === expected[0]) break;
+        await delay(100);
+      }
+      assert.deepEqual(await readdir(root), expected);
+      assert.equal(f.board.task(task_id).status, "open");
+      assert.equal(f.board.lifecycleTransition("sharing-delete").evidence.deleteWorktrees.length, 1);
+    } finally {
+      helper.stdin.end("\n");
+      await exit;
+      lines.close();
+    }
+    const reconcile = request_id => f.call("hub_task_operation_reconcile", {
+      request_id, task_id, operation_request_id: "sharing-delete",
+      cleanup_preview_request_id: "sharing-preview", confirm_reconcile: true,
+    });
+    const remainder = path.join(f.root, "original-remainder");
+    await rename(root, remainder);
+    await mkdir(root);
+    await writeFile(path.join(root, "keep.txt"), "replacement");
+    await assert.rejects(reconcile("sharing-replacement"), /directory identity changed/u);
+    assert.equal(await readFile(path.join(root, "keep.txt"), "utf8"), "replacement");
+    assert.equal(f.catalog.mcpOperation("sharing-delete").status, "unknown");
+    await rm(root, { recursive: true });
+    await rename(remainder, root);
+    const result = await reconcile("sharing-reconcile");
+    assert.equal(result.result.deleted, true);
+    assert.equal(f.catalog.mcpOperation("sharing-delete").status, "succeeded");
+    await assert.rejects(access(root), { code: "ENOENT" });
+    assert.equal(f.removals, 1);
+  },
+);
 
 test("closed service cleanup reuses its canonical closure for a historical repository instead of today's publication", { timeout: 45_000 }, async t => {
   const f = await fixture(t, { operational: true });

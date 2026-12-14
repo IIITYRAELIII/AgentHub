@@ -4288,6 +4288,26 @@ export class TaskBoardStore {
     });
   }
 
+  recordDeleteWorktree(operationId, { taskId, expectedRevision, worktree }) {
+    return this.#withDatabase(database => {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const row = database.prepare(`SELECT evidence_json, expected_task_revision FROM hub_task_lifecycle_transitions
+          WHERE operation_id = ? AND task_id = ? AND kind = 'delete' AND phase = 'cleanup'`).get(operationId, taskId);
+        const current = this.#taskRow(database, taskId);
+        if (!row || Number(row.expected_task_revision) !== expectedRevision
+            || Number(current.row_revision) !== expectedRevision) throw Error("Original Delete transition/CAS changed");
+        const evidence = JSON.parse(row.evidence_json ?? "{}");
+        const worktrees = evidence.deleteWorktrees ?? [];
+        const saved = worktrees.find(item => item.projectRoot === worktree.projectRoot);
+        if (saved && JSON.stringify(saved) !== JSON.stringify(worktree)) throw Error("Original Delete worktree identity changed");
+        if (!saved) database.prepare("UPDATE hub_task_lifecycle_transitions SET evidence_json = ?, updated_at_ms = ? WHERE operation_id = ?")
+          .run(JSON.stringify({ ...evidence, deleteWorktrees: [...worktrees, worktree] }), this.now(), operationId);
+        database.exec("COMMIT");
+      } catch (error) { database.exec("ROLLBACK"); throw error; }
+    });
+  }
+
   resumeConfirmedDeleteTransition(operationId, { taskId, expectedRevision, originalRevision, evidence }) {
     return this.#withDatabase(database => {
       database.exec("BEGIN IMMEDIATE");
