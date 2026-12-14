@@ -16,6 +16,7 @@ async function readHubInstructionLayers({
   return {
     guide: shared.guide.content,
     global: shared.global.content,
+    folder: rules?.folder?.content,
     workspace: rules?.workspace?.content,
     stream: rules?.stream?.content,
   };
@@ -38,4 +39,16 @@ export async function resolveOpenCodeSystemInstructions(scope) {
     "Use only tools actually available in this OpenCode session. Codex-specific tool instructions apply only to Codex.",
     buildCodexDeveloperInstructions(layers),
   ].join("\n\n");
+}
+
+export async function previewHubDeveloperInstructions({ streamId, workspaceCatalogStore, preTurnInstructions }) {
+  const stream = workspaceCatalogStore.stream(streamId);
+  if (!stream) throw new Error("Поток не найден.");
+  const provider = workspaceCatalogStore.activeThread(streamId)?.provider ?? stream.settings?.provider ?? "codex";
+  const scope = { streamId, provider, workspaceCatalogStore, preTurnInstructions };
+  // MCP capabilities and per-turn metadata are created at dispatch.
+  const content = provider === "opencode"
+    ? await resolveOpenCodeSystemInstructions(scope)
+    : buildCodexDeveloperInstructions(await readHubInstructionLayers(scope));
+  return { streamId, provider, content };
 }

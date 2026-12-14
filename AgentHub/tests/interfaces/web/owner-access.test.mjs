@@ -176,6 +176,9 @@ test("protected local and paired domain owners share the server OpenCode vault",
     ["command-trace-timeline", "commandTraceTimeline"],
     ["command-trace-percentiles", "commandTracePercentiles"],
     ["command-trace-stats", "commandTraceStats"],
+    ["read-context-rules", "readContextRules"],
+    ["preview-context-rules", "previewContextRules"],
+    ["save-context-rules", "saveContextRules"],
   ]) {
     const initialCalls = operations.length;
     for (const [base, cookie] of [[url, localCookie], [remote, pairedOwner.cookie]]) {

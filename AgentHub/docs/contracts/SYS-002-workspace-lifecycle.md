@@ -179,6 +179,26 @@ it is never a parallel catalog after the canonical snapshot is present.
 
 See [ADR-HUB-121](../decisions/ADR-HUB-121-workspace-folder-catalog.md).
 
+## Hub instruction management
+
+The Workspace catalog owns Folder, Workspace and Stream rule associations.
+Folder rule identity follows the canonical folder ID through rename; moves
+change inheritance on the next resolve, and folder deletion removes only its
+own context data. The existing Workspace and Stream revision history and rule
+commands remain valid. Context Management edits those same records with an
+expected revision. Shared rules retain their identities across edits, and
+association changes affect one exact rule and scope.
+
+The provider instruction resolver and the owner preview use the same ordered
+text: Guide, Global, Folder, Workspace, Stream. Within a scope, generated
+workflow policy comes first, then authored text and associated shared rules
+in connection order. A shared rule connected at several levels is sent once
+at the most specific level. Existing provider envelopes and per-turn context
+remain owned by dispatch. The preview creates no MCP capability and makes no
+provider request. The existing Guide, Global and root AGENTS.md editors move
+with their current permissions and persistence. See
+[ADR-HUB-743](../decisions/ADR-HUB-743-context-management.md).
+
 ## Cards and menus
 
 - The new Stream form owns its draft until explicit save. The catalog commits

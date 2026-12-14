@@ -3949,6 +3949,7 @@ function activateView(view) {
     requestOpenCodeAccounts();
     emit("devices:refresh");
   }
+  if (view === "context") emit("context:shown");
 }
 
 function savedBackground(theme) {
@@ -4139,7 +4140,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
           ? "Null"
           : next === "server"
             ? "Server"
-            : "Диалоги";
+            : next === "context" ? "Управление контекстом" : "Диалоги";
   }
   syncMobileNav();
   window.AgentHubTaskBoard?.syncVisibleProjection?.();

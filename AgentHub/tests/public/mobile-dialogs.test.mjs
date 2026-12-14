@@ -302,7 +302,7 @@ test("user corrections keep themed drawers, direct Stream creation and five mobi
       assert.equal(await page.locator('[data-mobile-dialogs-tab="statistics"]').getAttribute("aria-pressed"), "true");
       assert.equal(await page.locator('[data-mobile-dialogs-tab="more"]').getAttribute("aria-pressed"), "false");
       await page.locator('[data-mobile-dialogs-tab="more"]').click();
-      assert.deepEqual(await page.locator(".mobile-more-entry span").allTextContents(), ["Оформление", "Сервер", "Настройки AgentHub"]);
+      assert.deepEqual(await page.locator(".mobile-more-entry span").allTextContents(), ["Оформление", "Сервер", "Управление контекстом", "Настройки AgentHub"]);
       if (width === 390) await save("more");
       await page.evaluate(() => history.back());
       await page.waitForFunction(() => !document.querySelector("[data-mobile-more-sheet]").open);
@@ -361,7 +361,7 @@ test("Mobile dialogs scope, modal navigation, Back, drafts and responsive parity
       await chooseStream(page, "s1");
       assert.equal(await page.locator("[data-composer-input]").inputValue(), "Черновик сохраняется");
       await page.locator('[data-mobile-dialogs-tab="more"]').click();
-      assert.deepEqual(await page.locator(".mobile-more-entry span").allTextContents(), ["Оформление", "Сервер", "Настройки AgentHub"]);
+      assert.deepEqual(await page.locator(".mobile-more-entry span").allTextContents(), ["Оформление", "Сервер", "Управление контекстом", "Настройки AgentHub"]);
       if (width === 390) await page.screenshot({ path: new URL("more-390.png", captures).pathname.replace(/^\/(?:([A-Z]:))/u, "$1") });
       await page.evaluate(() => history.back());
       await page.waitForFunction(() => !document.querySelector("[data-mobile-more-sheet]").open);

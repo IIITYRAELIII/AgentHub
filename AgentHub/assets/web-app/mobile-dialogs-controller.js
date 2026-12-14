@@ -151,6 +151,7 @@
     for (const [label, glyph, view] of [
       ["Оформление", "image-square", "background"],
       ["Сервер", "hard-drives", "server"],
+      ["Управление контекстом", "notebook", "context"],
       ["Настройки AgentHub", "sliders-horizontal", "settings"],
     ]) more.append(textButton(label, glyph, () => {
       close(more);
