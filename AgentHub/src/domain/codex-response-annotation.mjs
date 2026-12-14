@@ -105,7 +105,7 @@ export function responseAnnotationTargetForMessages(messages) {
   for (const user of users) {
     const locator = normalizedResponseAnnotationLocator(user);
     for (const [offset, annotation] of user.responseAnnotations.slice(0, candidates.length).entries()) {
-      if (String(annotation?.text ?? "").trim() || String(annotation?.annotation ?? "").trim()) {
+      if (annotation?.source?.version === 3 || String(annotation?.text ?? "").trim() || String(annotation?.annotation ?? "").trim()) {
         candidates[offset].push(locator);
       }
     }

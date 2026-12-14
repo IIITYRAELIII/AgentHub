@@ -1,0 +1,67 @@
+/* Passive summary; the controller hides it whenever its measured width does
+   not fit. The same decision restores the complete Settings projection. */
+.header-current-limits { display: none; }
+
+@media (min-width: 1440px) {
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limits:not([hidden]) {
+    --text: var(--shell-tab-active-color);
+    --text-soft: var(--shell-tab-active-color);
+    --current-limit-track: var(--shell-control-background);
+    --current-limit-ring-value-color: var(--text);
+    align-items: center;
+    display: flex;
+    flex: 0 0 auto;
+    gap: 14px;
+    margin-left: auto;
+    white-space: nowrap;
+  }
+
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limits[data-active] + .view-settings {
+    margin-left: 0;
+  }
+
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limit {
+    align-items: center;
+    background: none;
+    border: 0;
+    gap: 6px;
+    min-height: 0;
+    padding: 0;
+  }
+
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limits .current-limit-ring {
+    display: flex;
+    flex-basis: 36px;
+    height: 36px;
+    width: 36px;
+  }
+
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limits .current-limit-ring::after {
+    background: var(--shell-header-background);
+    inset: 3px;
+  }
+
+  html[data-theme="orange"][data-surface="desktop"] .header-current-limit-name {
+    color: var(--text-soft);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  /* Only this summary and its remaining Settings projection consume the
+     Orange quota tokens. Statistics and inactive fallback retain their palette. */
+  html[data-theme="orange"][data-surface="desktop"][data-header-current-limits-active] .header-current-limits .current-limit[data-current-limit-provider="codex"] {
+    --current-limit-accent: var(--header-limit-codex-accent);
+  }
+
+  html[data-theme="orange"][data-surface="desktop"][data-header-current-limits-active] .header-current-limits .current-limit[data-current-limit-provider="opencode"] {
+    --current-limit-accent: var(--header-limit-opencode-accent);
+  }
+
+  html[data-theme="orange"][data-surface="desktop"][data-header-current-limits-active] .current-limits-settings .current-limit[data-current-limit-provider="codex"] {
+    --current-limit-accent: var(--settings-limit-codex-accent);
+  }
+
+  html[data-theme="orange"][data-surface="desktop"][data-header-current-limits-active] .current-limits-settings .current-limit[data-current-limit-provider="opencode"] {
+    --current-limit-accent: var(--settings-limit-opencode-accent);
+  }
+}

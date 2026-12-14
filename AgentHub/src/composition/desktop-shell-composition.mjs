@@ -168,7 +168,7 @@ export function createDesktopShellComposition({
     const stream = workspaceCatalogStore.stream(streamId);
     const workspace = stream && workspaceCatalogStore.workspace(stream.workspaceId);
     if (!workspace || workspace.archivedAtMs != null || stream.archivedAtMs != null) return null;
-    return { workspaceName: workspace.name, streamName: stream.displayName || stream.name,
+    return { workspaceId: workspace.id, workspaceName: workspace.name, streamName: stream.displayName || stream.name,
       streamOrdinal: stream.ordinal };
   };
   const currentThread = (streamId) => workspaceCatalogStore.activeThread(streamId);

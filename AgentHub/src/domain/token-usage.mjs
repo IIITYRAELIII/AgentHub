@@ -8,7 +8,7 @@ const TOKEN_USAGE_FIELDS = [
 // A legacy zero may be padding. Only the exact provider turn can confirm it.
 export function needsMeasuredPricingUsage(record) {
   if (record?.provider !== "codex" || !record.usageReported
-    || !["gpt-6.2-sol", "gpt-6.2-astra"].includes(record.model)) return false;
+    || !isGpt62UsageModel(record.model)) return false;
   const usage = record.usage;
   if (!usage || !TOKEN_USAGE_FIELDS.every(field => Number.isSafeInteger(usage[field]) && usage[field] >= 0)) return false;
   const observed = new Set(typeof usage.measuredTokenFields === "string" ? usage.measuredTokenFields.split(",") : []);
@@ -38,7 +38,7 @@ const PRICING_USAGE_FIELDS = [
 export const MODEL_PRICE_CHANGE_EFFECTIVE_FROM = "2026-09-08T00:00:00.000Z";
 export const CREDITS_PER_USD = 25;
 // Advance when a shipped price changes the derived journal projection.
-export const WORK_LOG_PRICING_PROJECTION_VERSION = "2026.11.17.1";
+export const WORK_LOG_PRICING_PROJECTION_VERSION = "2026.12.12.1";
 
 function priceVersion(effectiveFrom, usdPerMillion) {
   return Object.freeze({
@@ -58,6 +58,11 @@ function priceHistory(...versions) {
 const MODEL_PRICE_REGISTRY = new Map([
   // Standard API short-context rates (USD per 1M), including 30-minute
   // cache writes. https://developers.openai.com/api/docs/pricing
+  ["gpt-6.3-astra", priceHistory(
+    priceVersion("2026-12-11T00:00:00.000Z", {
+      input: 8, cachedInput: 0.4, cacheWriteInput: 10, output: 40,
+    }),
+  )],
   ["gpt-6.2-astra", priceHistory(
     priceVersion("2026-11-17T00:00:00.000Z", {
       input: 8, cachedInput: 0.4, cacheWriteInput: 10, output: 40,
@@ -126,9 +131,11 @@ function normalizedModel(value) {
   return String(value ?? "").trim().toLowerCase();
 }
 
+// Kept under its shipped export name for compatibility; this predicate now
+// identifies every model whose pricing requires field-presence evidence.
 export function isGpt62UsageModel(model) {
   const id = normalizedModel(model);
-  return id === "gpt-6.2-sol" || id === "gpt-6.2-astra";
+  return ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(id);
 }
 
 function isReportedTokenCount(value) {
@@ -210,7 +217,7 @@ export function fastModeCreditMultiplier(model, serviceTier) {
   const id = normalizedModel(model);
   if (id.startsWith("gpt-5.5") || id.startsWith("gpt-5.6")) return 2.5;
   if (id.startsWith("gpt-5.4") && !id.startsWith("gpt-5.4-mini")) return 2;
-  if (["gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"].includes(id)) return 2;
+  if (["gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].includes(id)) return 2;
   return 1;
 }
 

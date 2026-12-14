@@ -16,6 +16,60 @@ import { DeferredComposerTransferRegistry } from "../../../src/application/defer
 import { messageWithTaskReferences } from "../../../src/domain/task-board-task.mjs";
 import { createInterstreamMessage } from "../../../src/domain/interstream-message.mjs";
 import { DesktopControlServer, callDesktopControl } from "../../../src/infrastructure/process/desktop-control.mjs";
+import { createDesktopMessageController } from "../../../src/interfaces/desktop/desktop-message-controller.mjs";
+import { codexThreadHistory } from "../../../src/application/task-history.mjs";
+
+test("Desktop txt retains Reply and quote through receipt retry, queue rollback and cold history", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "hub-reply-txt-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "context.txt"), bytes = Buffer.from("same attachment");
+  await writeFile(file, bytes);
+  const source = { version: 3, workspaceId: "workspace", streamId: "stream", provider: "codex", threadId: "thread",
+    turnId: "source-turn", itemId: "source-item", role: "agent", surfaceKind: "message-body", surfaceIndex: 0,
+    messageKey: "provider\u001fcodex\u001fthread\u001fsource-turn\u001fsource-item\u001fagent", contentHash: `sha256:${"a".repeat(64)}` };
+  const reply = { bodyPrefix: "original", bodyLength: 8, isTruncated: false, source };
+  const quote = { text: "selected fragment", annotation: "keep quote", source: {
+    version: 1, provider: "codex", threadId: "thread", turnId: "quote-turn", itemId: "quote-item", role: "agent",
+    messageKey: "provider\u001fcodex\u001fthread\u001fquote-turn\u001fquote-item\u001fagent", surfaceKind: "message-body", surfaceIndex: 0,
+    start: 0, end: 17, contentHash: `sha256:${"b".repeat(64)}`, surfaceHash: `sha256:${"c".repeat(64)}`, selectionHash: `sha256:${"d".repeat(64)}` } };
+  for (const annotations of [[reply], [quote], [reply, quote]]) {
+    const clientUserMessageId = `txt-${annotations.length}-${annotations[0] === reply}`;
+    const text = `# Response annotations:\n<response-annotations>\n${JSON.stringify(annotations)}\n</response-annotations>\n\n## My request:\nTyped request`;
+    let submitted, effects = 0;
+    const receipts = new MessageReceiptRegistry();
+    const descriptor = { id: "context.txt", name: "context.txt", type: "text/plain", isImage: false };
+    const options = { attachmentPaths: async () => [file], describeAttachments: () => [descriptor],
+      resolveTarget: async () => ({ provider: "codex", threadId: "thread", workspaceId: "workspace", streamId: "stream" }),
+      persistReceipts: async () => {}, runCoordinator: { submitClientInput: async command => {
+        effects++; submitted = command; return { accepted: true, queued: true, id: "queued-txt" };
+      }, steer: async () => ({ accepted: true }) } };
+    const params = { text, displayText: "Typed request", responseAnnotationRequest: "Typed request", responseAnnotations: annotations,
+      clientUserMessageId, attachments: [file] };
+    await createDesktopMessageController({ ...options, receipts }).sendMessage(params, { source: "vscode-ipc" });
+    const reloaded = new MessageReceiptRegistry(); reloaded.restore([...receipts.receipts.values()]);
+    await createDesktopMessageController({ ...options, receipts: reloaded }).sendMessage(params, { source: "direct-http" });
+    assert.equal(effects, 1);
+    assert.deepEqual(reloaded.get({ clientUserMessageId }).result.responseAnnotations, annotations);
+    const item = { id: "queued-txt", clientUserMessageId, provider: "codex", threadId: "thread", streamId: "stream",
+      input: submitted.input, persistentFiles: true, temporaryFiles: [file] };
+    const service = createService(item, { describeAttachments: () => [descriptor] });
+    const expected = { text: "Typed request", attachments: [descriptor], taskReferences: [],
+      annotations: annotations.map(a => a.source?.version === 3 ? a : { quote: a.text, annotation: a.annotation, source: a.source }), messageOrigin: null };
+    const prepared = await service.handle({ id: item.id, action: "composer-prepare" });
+    assert.deepEqual(prepared.draft, expected);
+    await service.handle({ id: item.id, action: "composer-release", token: prepared.token });
+    assert.deepEqual((await service.handle({ id: item.id, action: "composer-prepare" })).draft, expected);
+    const history = codexThreadHistory([{ id: "sent-turn", status: "completed", items: [{ id: "user-item", type: "userMessage",
+      clientUserMessageId, content: submitted.input }] }]);
+    const user = history[0].messages.find(m => m.role === "user");
+    assert.deepEqual(user.responseAnnotations, annotations);
+    const control = codexThreadHistory([{ id: "sent-turn", status: "completed", items: [{ id: "user-item", type: "userMessage",
+      clientUserMessageId, content: [{ type: "text", text }] }] }])[0].messages.find(m => m.role === "user");
+    assert.equal(user.text, control.text);
+    assert.ok(user.attachmentSources.some(a => a.value === file));
+    assert.deepEqual(await readFile(file), bytes);
+  }
+});
 
 test("public cancellation addresses the canonical queued original when its RAM projection is absent", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "hub422-cancel-point-"));
@@ -1385,4 +1439,16 @@ test("reopen releases only interrupted addressed reservations and restores manua
   assert.equal(byId.get("release").paused, undefined);
   assert.equal([...byId.values()].some(item => item.composerTransfer), false);
   assert.equal(byId.get("dispatch").dispatchingAt != null, true);
+});
+
+
+test("queued reply context returns its canonical prefix and full identity without inflation", async () => {
+  const source={version:3,workspaceId:"workspace",streamId:"stream",provider:"codex",threadId:"thread",turnId:"turn",itemId:"item",role:"agent",
+    messageKey:"provider\u001fcodex\u001fthread\u001fturn\u001fitem\u001fagent",surfaceKind:"message-body",surfaceIndex:0,contentHash:`sha256:${"a".repeat(64)}`};
+  const context={bodyPrefix:"source </response-annotations> prefix",bodyLength:100000,isTruncated:true,source};
+  const input=`# Response annotations:\n<response-annotations>\n${JSON.stringify([context]).replaceAll("<","\\u003c")}\n</response-annotations>\n\n## My request:\nA short reply`;
+  const item={id:"reply-queue",clientUserMessageId:"reply-original",provider:"codex",threadId:"thread",streamId:"stream",input,persistentFiles:true,temporaryFiles:[]};
+  const service=createService(item);
+  const prepared=await service.handle({id:item.id,action:"composer-prepare"});
+  assert.deepEqual(prepared.draft.annotations,[context]);assert.equal(prepared.draft.text,"A short reply");
 });

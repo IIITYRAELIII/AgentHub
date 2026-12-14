@@ -11,7 +11,7 @@ import {
   withoutMisclassifiedSubagentUsers,
 } from "../../application/task-history.mjs";
 import { MAX_HISTORY_REPLAY_PAYLOAD_BYTES } from "../../application/turn-end-delivery-service.mjs";
-import { responseAnnotationFields } from "../../domain/response-annotation-prompt.mjs";
+import { responseAnnotationFields, stripUserServiceMarkup } from "../../domain/response-annotation-prompt.mjs";
 import { retainPartialAnswerGroups, turnActivityPreview, turnActivitySeries } from "../../domain/run-activity.mjs";
 import { TaskHistoryResponseBudgetError, utf8ByteLength } from "../../domain/response-budget.mjs";
 import {
@@ -516,6 +516,37 @@ function historyTerminalRevision(turn) {
   return Number(turn?.terminalRevision ?? (completedHistoryTurn(turn) ? turn.completedAtRevision : undefined));
 }
 
+// One presentation owner for both the ordinary history frame and exact source
+// proof. Raw retained/provider text is transport data, never the visible body.
+function historyMessagePresentation(message, identity, receipt, { auditedOrigin = null, attachments = [] } = {}) {
+  const user = message.role === "user";
+  const sourceText = String(message.text ?? "");
+  const displayText = user ? receiptUserDisplay(receipt, identity)?.text
+    ?? userDisplayText(message.userDisplay, identity) ?? sourceText : sourceText;
+  const clientUserMessageId = normalizeInterstreamClientUserMessageId(message.clientUserMessageId) ?? "";
+  const durableOrigin = user ? normalizeInterstreamOrigin(message.origin ?? message.messageOrigin) : null;
+  const interstream = user ? trustedInterstreamMessageDetails(displayText, {
+    origin: durableOrigin ?? auditedOrigin, clientUserMessageId, audited: !durableOrigin && Boolean(auditedOrigin),
+  }) ?? (!durableOrigin && auditedOrigin ? trustedAuditedInterstreamBodyDetails(displayText, {
+    origin: auditedOrigin, clientUserMessageId,
+  }) : null) : null;
+  const origin = interstream?.origin ?? durableOrigin;
+  const text = user ? displayUserPrompt(interstream?.text ?? displayText) : sourceText;
+  const taskReferencesOnly = attachments.length > 0 && attachments.every(attachment => attachment?.kind === "task");
+  const visibleText = text || (taskReferencesOnly ? "" : attachments.some(attachment =>
+    String(attachment?.type ?? "").toLowerCase().startsWith("image/")) ? "Изображение" : "Вложение");
+  const annotationFields = user && (text || attachments.length)
+    ? responseAnnotationFields(message, interstream?.text ?? sourceText, receipt?.result) : {};
+  // The browser's existing normalizedUserMessage separates cards from body.
+  // Match that same request-only body without hashing annotation captions or
+  // the generated file/service wrapper. Retain the legacy wire display text.
+  const bodyText = user ? stripUserServiceMarkup(annotationFields.responseAnnotations?.length
+    ? annotationFields.responseAnnotationRequest ?? "" : visibleText) : visibleText;
+  return { sourceText, text, visibleText, bodyText, annotationFields, origin,
+    author: interstreamOriginAuthor(origin) || String(message.author ?? "").trim(),
+    messageKind: origin ? "interstream" : String(message.kind ?? "").trim() };
+}
+
 export function createDesktopTaskHistoryFactory({
   selection,
   catalog,
@@ -803,26 +834,40 @@ export function createDesktopTaskHistoryFactory({
     }
     if (params.annotationSource) {
       const source = normalizedResponseAnnotationSource(params.annotationSource);
-      if (!source || source.role !== "agent" || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0
+      if (!source || (source.role !== "agent" && !(source.version === 3 && source.role === "user"))
+        || source.surfaceKind !== "message-body" || source.surfaceIndex !== 0
         || source.provider !== provider || source.threadId !== selectedThreadId
+        || (source.version === 3 && (source.streamId !== selectedStreamId
+          || source.workspaceId !== (catalog.streamDetails?.(selectedStreamId)?.workspaceId ?? entry.workspaceId)))
         || !selectedStreamId || !threadBindings.some(thread =>
           thread.provider === provider && thread.threadId === selectedThreadId)) {
         throw new Error("Invalid annotation source identity");
       }
       const result = { provider, threadId: selectedThreadId, streamId: binding.streamId,
         messageKey: source.messageKey, annotationSource: null };
+      if (source.version === 3 && source.clientUserMessageId && !source.turnId) {
+        const receipt = receiptForUserMessage(provider, selectedThreadId, source);
+        const value = receipt?.result;
+        if (value?.providerAccepted !== true || value.intakeRejected || value.deliveryState === "rejected") return result;
+        const presentation = historyMessagePresentation({ ...source, text: "" }, source, receipt,
+          { attachments: value.attachments ?? [] });
+        return { ...result, annotationSource: { provider, threadId: selectedThreadId, turnId: "", itemId: "", role: "user",
+          clientUserMessageId: source.clientUserMessageId, text: presentation.bodyText, providerAccepted: true } };
+      }
       const turn = await historyReader.readTurn?.({
         provider, threadId: selectedThreadId, turnId: source.turnId, requireUnique: true,
       });
-      if (turn?.id !== source.turnId) return result;
+      if (turn?.id !== source.turnId || (turn.provider && turn.provider !== provider)
+        || (turn.threadId && turn.threadId !== selectedThreadId)) return result;
       const messages = Array.isArray(turn.messages) ? turn.messages : [];
-      const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId);
+      const matches = messages.filter(message => message.role === source.role && message.itemId === source.itemId
+        && (!source.clientUserMessageId || message.clientUserMessageId === source.clientUserMessageId));
       if (matches.length > 1) return result;
       let message = matches[0];
       // Restoring a missing turn can materialize its native final in place of
       // the rollout projection used when a quote was selected. In either
       // direction only the exact completion from this Thread proves the alias.
-      if (!message && provider === "codex" && turn.completed === true && !turn.active && turn.status === "completed") {
+      if (!message && source.role === "agent" && provider === "codex" && turn.completed === true && !turn.active && turn.status === "completed") {
         const rolloutFinal = `${source.turnId}:rollout-agent:final`;
         const finals = messages.filter(candidate => candidate.role === "agent" && candidate.kind !== "subagent"
           && ["final", "final_answer", "finalAnswer"].includes(candidate.phase));
@@ -839,6 +884,23 @@ export function createDesktopTaskHistoryFactory({
         message = final;
       }
       if (!message) return result;
+      if (source.version === 3 && (message.traceOnly || message.kind === "subagent")) return result;
+      if (source.role === "user" && (message.intakeRejected || message.providerAccepted === false
+        || message.projectionAuthority === "optimistic" || message.projectionState === "optimistic"
+        || ["preparing", "sending", "relaying", "unconfirmed", "rejected"].includes(message.deliveryState))) return result;
+      let presentation = null;
+      if (source.role === "user") {
+        const receipt = receiptForUserMessage(provider, selectedThreadId, message);
+        const sourceAttachments = projectUserMessageAttachments(receipt?.result?.attachments,
+          message.attachments ?? [], turn.attachments ?? [], userTaskReferencePromptDetails(message.text)?.references ?? []);
+        presentation = historyMessagePresentation(message,
+          { provider, threadId: selectedThreadId, clientUserMessageId: message.clientUserMessageId }, receipt, {
+            attachments: sourceAttachments,
+            auditedOrigin: normalizeInterstreamClientUserMessageId(message.clientUserMessageId)
+              ? interstreamOriginForClientMessage(message.clientUserMessageId) : null,
+          });
+        if (!presentation.text && !sourceAttachments.length) return result;
+      }
       const references = normalizedCodexResponseAnnotationReferences(message.responseAnnotationReferences);
       const precedingAnnotations = references.length
         ? messages.slice(0, messages.indexOf(message))
@@ -859,8 +921,9 @@ export function createDesktopTaskHistoryFactory({
         : [];
       const annotationSource = {
         provider, threadId: selectedThreadId, turnId: source.turnId, itemId: source.itemId, role: source.role,
+        ...(message.clientUserMessageId ? { clientUserMessageId: message.clientUserMessageId } : {}),
         ...(message.itemId !== source.itemId ? { retainedItemId: message.itemId } : {}),
-        text: String(message.text ?? ""),
+        text: presentation?.bodyText ?? String(message.text ?? ""),
         ...(source.version === BODY_SOURCE_VERSION ? {} : {
           reasoning: String(message.reasoning ?? ""),
           activityGroups: (turn.activityGroups ?? []).map(group => ({ id: group.id, reasoning: group.reasoning })),
@@ -1627,11 +1690,6 @@ export function createDesktopTaskHistoryFactory({
                 : [messageAttachments, receiptAttachments, itemAttachments]
                   .find((source) => Array.isArray(source) && source.length) ?? [];
               const sourceText = String(message?.text ?? "");
-              const displayIdentity = { provider: itemProvider, threadId: itemThreadId, clientUserMessageId };
-              const displayText = role === "user"
-                ? receiptUserDisplay(receipt, displayIdentity)?.text
-                  ?? userDisplayText(message.userDisplay, displayIdentity) ?? sourceText
-                : sourceText;
               const promptTaskReferences = role === "user" && !Array.isArray(acceptedAttachments)
                 ? userTaskReferencePromptDetails(sourceText)?.references ?? []
                 : [];
@@ -1640,39 +1698,12 @@ export function createDesktopTaskHistoryFactory({
                 primaryAttachments,
                 itemAttachments, promptTaskReferences,
               );
-              const durableOrigin = role === "user"
-                ? normalizeInterstreamOrigin(message?.origin ?? message?.messageOrigin)
-                : null;
               const auditedOrigin = role === "user" && identityClientUserMessageId
                 ? auditedOriginForClientMessage(identityClientUserMessageId)
                 : null;
-              const identityOrigin = role === "user" ? durableOrigin ?? auditedOrigin : null;
-              const interstream = role === "user" ? trustedInterstreamMessageDetails(displayText, {
-                origin: identityOrigin,
-                clientUserMessageId: identityClientUserMessageId,
-                audited: !durableOrigin && Boolean(auditedOrigin),
-              }) ?? (!durableOrigin && auditedOrigin
-                ? trustedAuditedInterstreamBodyDetails(displayText, {
-                  origin: auditedOrigin,
-                  clientUserMessageId: identityClientUserMessageId,
-                })
-                : null) : null;
-              const origin = interstream?.origin ?? durableOrigin;
-              const author = interstreamOriginAuthor(origin) || String(message?.author ?? "").trim();
-              const messageKind = origin
-                ? "interstream"
-                : String(message?.kind ?? "").trim();
-              const text = role === "user"
-                ? displayUserPrompt(interstream?.text ?? displayText)
-                : sourceText;
+              const { text, visibleText, annotationFields, origin, author, messageKind } = historyMessagePresentation(message,
+                { provider: itemProvider, threadId: itemThreadId, clientUserMessageId }, receipt, { attachments, auditedOrigin });
               if (!["user", "agent"].includes(role) || (!text && !attachments.length)) return [];
-              const taskReferencesOnly = attachments.length > 0
-                && attachments.every((attachment) => attachment?.kind === "task");
-              const visibleText = text || (taskReferencesOnly
-                ? ""
-                : attachments.some((attachment) => (
-                  String(attachment?.type ?? "").toLowerCase().startsWith("image/")
-                )) ? "Изображение" : "Вложение");
               const userSubmittedAt = role === "user"
                 ? message.submittedAt ?? receipt?.createdAt ?? message.time
                   ?? (messageIndex === rootUserIndex ? item.submittedAt ?? item.startedAt : null) ?? null
@@ -1705,8 +1736,7 @@ export function createDesktopTaskHistoryFactory({
                 ...(String(message?.model ?? "").trim()
                   ? { model: String(message.model).trim() }
                   : {}),
-                ...(role === "user"
-                  ? responseAnnotationFields(message, interstream?.text ?? sourceText, receipt?.result) : {}),
+                ...annotationFields,
                 ...(role === "agent" && Array.isArray(message.responseAnnotationReferences)
                   ? { responseAnnotationReferences: references } : {}),
                 ...(retainedBatches.length ? { responseAnnotationBatches: retainedBatches } : {}),

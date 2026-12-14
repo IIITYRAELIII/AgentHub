@@ -125,8 +125,9 @@ A new response annotation may carry one bounded source locator owned by the
 original client capture from a canonical user, final agent or active non-final
 agent item: exact `provider + threadId + turnId + itemId + role`,
 the derived provider-message key, or for a user command the exact
-`provider + threadId + clientUserMessageId + user` client-namespace key with
-empty turn/item fields. Version 1 accepts this additive identity variant;
+`provider + threadId + clientUserMessageId + user` client-namespace key. Its
+turn/item fields may be empty or retain the complete known provider locator;
+one missing member of that pair is invalid. Version 1 accepts this additive identity variant;
 provider-item locators keep their existing meaning. Neither variant permits
 text matching or synthesized provider identity. Both carry a versioned rendered-surface kind and index,
 a UTF-16 range, and SHA-256 boundaries for canonical source content, rendered
@@ -577,3 +578,42 @@ legacy full-body response, and a new runtime may accept a binary response from
 an old Worker that ignored `mode=manifest`. This migration guard is removed
 after all deployed Workers and runtimes advertise the chunk protocol; it is not
 an alternative source of attachment identity or state.
+
+
+## Whole-message reply context
+
+Version-3 response context identifies an entire original user or parent-agent
+body. It carries Workspace/Stream, the existing exact provider-item or user-client
+message key and SHA-256 of canonical version/identity/raw body; no range or
+rendered-surface hash is synthesized. The command context is explicitly bodyPrefix/bodyLength/isTruncated; bodyLength
+is measured from the one captured canonical string in UTF-16 code units. The
+exact locator/hash retains the original independently of its bounded prefix.
+The existing serialization owner budgets its final prompt to the unchanged
+100000 UTF-16 command limit, shrinking only the reply prefix at safe surrogate
+boundaries. Selected quotes, typed request and source identity remain intact.
+Identity-only overflow refuses before effects. Prompt and structured annotations
+are produced together; receipt/retry/queue restoration cannot inflate the prefix.
+JSON string contents escape < and the envelope parser consumes one complete
+JSON value before its exact closing delimiter. Literal marker text round trips;
+malformed/trailing/glued containers supply no source context. These changes do
+not mint a new submission identity or reinterpret selected range locators.
+The existing annotation normalization, draft fingerprint, queue, receipt and
+history own it. A new context owner or submission identity is not created.
+Malformed version-3 locators, multiple reply targets or a foreign Stream are
+refused before provider effects. Existing range locator versions and general
+transport bounds remain intact. See ADR-HUB-134.
+
+The optional user provider locator is navigation evidence, not a replacement
+client identity. Client-namespace digests retain empty turn/item fields, so an
+existing body proof survives hydration. A retained exact locator cannot match a
+different turn/item, role, provider, Thread, Workspace or Stream. Desktop's leading
+file envelope contains the same canonical annotations request; receipt, queue
+transfer and cold history parse that generated frame without admitting arbitrary
+prose before the annotations protocol.
+
+For a user Reply source, canonical body means the confirmed visible user body:
+exact receipt/stored display authority, service/file-wrapper projection and
+separate annotation cards precede hashing. Ordinary history and exact source
+proof share the same presentation owner. Raw retained input is not substituted
+for that body. A changed projected body still fails the original hash; neither
+normalization nor display metadata can supply or change source identity.

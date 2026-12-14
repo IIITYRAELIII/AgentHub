@@ -8800,9 +8800,12 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   align-self: flex-end;
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: .18rem;
   margin: 0.22rem 0.12rem 0 0;
 }
 
+.msg-action,
 .msg-copy {
   align-items: center;
   background: transparent;
@@ -8818,11 +8821,14 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   width: 1.75rem;
 }
 
+.msg-action svg,
 .msg-copy svg {
   height: 1rem;
   width: 1rem;
 }
 
+.msg-action:hover,
+.msg-action:focus-visible,
 .msg-copy:hover,
 .msg-copy:focus-visible {
   background: color-mix(in srgb, var(--accent-soft) 58%, transparent);
@@ -8830,10 +8836,29 @@ html[data-surface="mobile"] .chat-history-loader[data-armed] .chat-history-load 
   color: var(--text);
 }
 
+.msg-action:focus-visible,
 .msg-copy:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
   outline-offset: 1px;
 }
+
+.msg-action { width: auto; min-height: 1.75rem; height: auto; gap: .3rem; padding: .2rem .4rem; font: inherit; }
+.composer-reply { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  min-width: 0; padding: .25rem .4rem; border: 1px solid var(--line);
+  border-left: 3px solid var(--accent-line); border-radius: var(--radius-chip); background: var(--surface-2); }
+.composer-reply[hidden] { display: none; }
+.composer-reply-source { display: grid; gap: .15rem; text-align: left; min-width: 0; min-height: 44px;
+  padding: .25rem; background: transparent; border: 0; color: var(--text); cursor: pointer; font: inherit; }
+.composer-reply-label { font-size: .75rem; color: var(--text-muted); }
+.composer-reply-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; font-size: .85rem; }
+.composer-reply-remove { width: 44px; height: 44px; background: transparent; border: 0;
+  color: var(--text); cursor: pointer; font-size: 1.25rem; border-radius: var(--radius-chip); }
+.composer-reply button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (hover: none), (max-width: 959px) {
+  .msg-action { min-width: 44px; min-height: 44px; }
+}
+
 
 .msg-disclosure {
   align-self: flex-end;
@@ -12670,6 +12695,7 @@ html[data-view="background"] .background-view {
   outline-offset: 2px;
 }
 
+.msg-body.is-citation-target,
 .msg-annotation-content.is-citation-target {
   animation: response-citation-target 1.8s ease-out;
   outline: 2px solid color-mix(in srgb, var(--accent) 72%, transparent);
