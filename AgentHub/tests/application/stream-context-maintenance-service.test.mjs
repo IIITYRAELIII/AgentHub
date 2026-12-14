@@ -868,7 +868,7 @@ test("losing the catalog reply after commit resolves the exact existing binding 
 for (const mode of ["automatic", "manual"]) {
   test(`${mode} rotation retargets queue and clients without a measurement request on new Thread`, async () => {
     const state = fixture({ afterPercent: 34 });
-    state.deferredInputs.put({ id: "pending", streamId: "stream-1", threadId: "thread-old", prompt: "continue" }, "queued");
+    state.deferredInputs.put({ id: "pending", provider: "codex", streamId: "stream-1", threadId: "thread-old", prompt: "continue" }, "queued");
     if (mode === "automatic") {
       state.service.reserveAfterTurn(state.source);
       await state.service.maintainAfterTurn(state.source);

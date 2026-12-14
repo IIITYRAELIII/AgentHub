@@ -2103,13 +2103,27 @@ export class WorkspaceCatalogStore {
 
   confirmedCodexRotation(sourceThreadId, compactionId) {
     if (!compactionId) return null;
+    const rotation = this.#activeCodexRotation(sourceThreadId);
+    return rotation?.intent.rotationCompactionId === compactionId ? rotation.target : null;
+  }
+
+  codexRotationTarget({ provider, streamId, threadId: sourceThreadId, createdAt }) {
+    if (provider !== "codex" || !streamId || !sourceThreadId) return null;
+    const rotation = this.#activeCodexRotation(sourceThreadId);
+    if (rotation?.target.streamId !== streamId) return null;
+    if (Date.parse(createdAt) > rotation.target.linkedAtMs) return null;
+    const { threadId, projectRoot } = rotation.target;
+    return { provider, streamId, threadId, projectRoot, sourceThreadId, taskTitle: rotation.intent.title };
+  }
+
+  #activeCodexRotation(sourceThreadId) {
     const source = this.thread({ provider: "codex", threadId: sourceThreadId });
     const target = source && this.activeThread(source.streamId);
     if (target?.provider !== "codex" || target.source !== "rebirth") return null;
     const intent = this.threadNaming(target);
     return intent?.streamId === source.streamId && intent.position === target.position
-      && intent.rotationSourceThreadId === sourceThreadId && intent.rotationCompactionId === compactionId
-      ? target : null;
+      && intent.status !== "superseded" && intent.rotationSourceThreadId === sourceThreadId
+      ? { target, intent } : null;
   }
 
   completeThreadNaming(reference, title) {

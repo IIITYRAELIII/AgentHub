@@ -1,3 +1,5 @@
+import { retargetDeferredInputAfterRotation } from "./deferred-input-store.mjs";
+
 function normalized(value) {
   return String(value ?? "").trim();
 }
@@ -30,6 +32,7 @@ export class StreamContextMaintenanceService {
     nameCreatedThread,
     selectionStore,
     deferredInputs,
+    rekeyDeferredOccupancy,
     invalidateCatalog,
     retargetClientSelections = () => 0,
     saveState,
@@ -58,6 +61,7 @@ export class StreamContextMaintenanceService {
       nameCreatedThread,
       selectionStore,
       deferredInputs,
+      rekeyDeferredOccupancy,
       invalidateCatalog,
       retargetClientSelections,
       saveState,
@@ -452,11 +456,9 @@ export class StreamContextMaintenanceService {
         });
       }
       for (const item of this.deferredInputs.values()) {
-        if (normalized(item.streamId) !== stream.id) continue;
-        item.provider = "codex";
-        item.threadId = threadId;
-        item.projectRoot = projectRoot;
-        item.taskTitle = title;
+        await retargetDeferredInputAfterRotation(item, {
+          ...identity, streamId: stream.id, sourceThreadId: source.threadId, projectRoot, taskTitle: title,
+        }, this.rekeyDeferredOccupancy);
       }
       this.retargetClientSelections({
         provider: "codex",

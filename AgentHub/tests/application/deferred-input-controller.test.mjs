@@ -105,6 +105,31 @@ test("DeferredInputController starts a free queued item exactly once", async () 
   assert.match(state.updates[0][1], /отправлено/);
 });
 
+test("a failed rotation rekey leaves the input queued and retries before reserving dispatch", async () => {
+  const item = { id: "original", threadId: "source", clientUserMessageId: "original-message" };
+  const effects = [];
+  let attempts = 0;
+  const state = fixture({
+    recoverRotatedQueueTarget: async input => {
+      assert.equal(input.dispatchingAt, undefined);
+      if (++attempts === 1) throw new Error("rotation rekey temporarily unavailable");
+      input.threadId = "replacement";
+    },
+    persistDispatch: async input => effects.push(["reserve", input.threadId, input.clientUserMessageId]),
+    start: async input => effects.push(["start", input.threadId, input.clientUserMessageId]),
+  });
+  state.queuedInputs.set(item.id, item);
+  state.controller.schedule(item, 0);
+  await state.timers.shift().callback();
+  assert.deepEqual(effects, []);
+  assert.equal(state.queuedInputs.get(item.id), item);
+  await state.timers.shift().callback();
+  assert.deepEqual(effects, [
+    ["reserve", "replacement", "original-message"],
+    ["start", "replacement", "original-message"],
+  ]);
+});
+
 test("eligibility and pre-dispatch persistence traces preserve original identity and the durable launch barrier", async () => {
   let releaseEligibility, releasePersist;
   const eligibility = new Promise(resolve=>{releaseEligibility=resolve;});

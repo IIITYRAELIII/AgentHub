@@ -419,6 +419,7 @@ export async function createProviderApplicationComposition({
     selectionStore,
     nameCreatedThread: hubThreadNaming.nameCreatedThread,
     deferredInputs: runtimeData.deferredInputs,
+    rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
     invalidateCatalog: invalidateTaskCatalog,
     retargetClientSelections: (binding) => retargetTelegramClientSelections(hostState, binding),
     saveState: api.saveState,

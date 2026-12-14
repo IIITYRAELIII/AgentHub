@@ -99,6 +99,7 @@ export async function createRuntimeStateRestorationComposition({
     restoreSnapshot: (saved) => restoreHubRuntimeSnapshot(saved, {
       ...restoreContext,
       restoreDeferredInput,
+      rekeyDeferredOccupancy: (binding) => runtimeStateStore.rekeyMessageCommandOccupancy(binding),
       deferredInputOptions: {
         guardConcurrentRepositoryWrites: config.guardConcurrentRepositoryWrites,
         persistentFile: restoreContext.isLegacyDesktopAttachmentFile,

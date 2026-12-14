@@ -25,7 +25,7 @@ const WORKSPACE_READS = new Set([
   "claimCustodyForOriginal", "claimCustodyForTask", "claimCustodyNamespaceForTask", "claimCustodyTaskSnapshot", "mcpOperation", "pendingMcpOperations", "mcpOperations", "interstreamOriginForClientMessage", "preparationIsolationAuthority",
   "workspace", "workspaceBySystemKey", "stream", "streamDeveloperRules", "developerRulesForThread",
   "developerRulesForStream", "thread", "activeThread", "threadsForStream", "resolveThread", "resolveThreads", "hierarchy",
-  "backgroundVisibility", "confirmedCodexRotation",
+  "backgroundVisibility", "confirmedCodexRotation", "codexRotationTarget",
   "taskOperationExecutions", "latestTaskRebaseOperation", "meta", "threadNaming", "openCodeWorktreeMove",
   "ownsOpenCodeWorktreeMoveReservation", "mutationDiagnostics", "close",
 ]);

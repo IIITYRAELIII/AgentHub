@@ -5,6 +5,7 @@ import {
   streamMessageDelivery,
 } from "../domain/deferred-input.mjs";
 import { DeferredInputController } from "../application/deferred-input-controller.mjs";
+import { retargetDeferredInputAfterRotation } from "../application/deferred-input-store.mjs";
 import { activeTurnNotSteerable } from "../application/run-coordinator.mjs";
 import { prependStreamHandoff } from "../domain/stream-handoff.mjs";
 import { isClaudeCompactionRun } from "../domain/claude-context-maintenance.mjs";
@@ -308,6 +309,11 @@ export function createRunAdmissionComposition({
     pendingInputs,
     queuedInputs,
     currentStreamTarget,
+    recoverRotatedQueueTarget: (item) => {
+      const rotation = workspaceCatalogStore?.codexRotationTarget?.(item);
+      if (rotation) return retargetDeferredInputAfterRotation(item, rotation,
+        binding => runtimeStateStore?.rekeyMessageCommandOccupancy(binding));
+    },
     recoverStreamMessageMode: (item) => {
       const requestId = String(item.messageOrigin?.requestId ?? "").trim();
       if (!requestId || item.clientUserMessageId !== `mcp:${requestId}`) return null;
