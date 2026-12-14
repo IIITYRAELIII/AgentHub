@@ -28,10 +28,18 @@ same menu action without touch drag. Dashboard has no catalog editing; its
 separate Task-card drop action retains the board command owner.
 
 Dragging a top-level folder in Dialogs saves its slot through the checked
-server catalog. Dialogs and Dashboard update from the same existing snapshot.
+server catalog. The initiating client projects the drop immediately, then
+reconciles with the authoritative snapshot and the original receipt. Success
+is silent. Rejection restores the server order and displays the reason. A
+lost reply reads the original receipt and retains the pending projection.
+An earlier snapshot cannot replace that projection. Both views use the same
+order, and other clients receive confirmed positions in the existing snapshot.
 Updates to folder placements alone refresh the Dashboard catalog and preserve
 the board cards and their active gestures. Compact folder disclosure remains a
-local preference.
+local preference. The compact folder includes members with a running turn and
+every member in Recent, then fills to three members when needed. The visible
+members retain their relevance order and appear once. The set follows running
+turns and Recent across chat switches.
 
 Folder deletion uses the shared native confirmation shell, exact server member
 list, initial Cancel focus, body-only scroll and a visible footer. No mutation

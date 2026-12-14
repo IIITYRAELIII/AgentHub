@@ -54,7 +54,9 @@ export class WorkspaceCatalogService {
 
   workspaceFolderCatalog() { return this.#store.workspaceFolderCatalog(); }
   previewWorkspaceFolderDeletion({ folderId } = {}) { return this.#store.previewWorkspaceFolderDeletion(folderId); }
-  workspaceFolderCommand(input) { return this.#store.workspaceFolderCommand(input); }
+  workspaceFolderCommand(input, onTiming) {
+    return onTiming ? this.#store.workspaceFolderCommand(input, onTiming) : this.#store.workspaceFolderCommand(input);
+  }
   workspaceFolderCommandResult(input) { return this.#store.workspaceFolderCommandResult(input); }
 
   moveWorkspaceToFolder({ requestId, workspaceId, sourceFolderId, target, folderName } = {}) {

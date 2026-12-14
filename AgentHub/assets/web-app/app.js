@@ -4384,18 +4384,22 @@ function renderTaskWorkspaceFolder(folder, selectedWorkspaceId, recentWorkspaceI
   const open = folderCatalogController?.keepClosed(folder.name) ? false : canonicalOpen;
   const items = folder.items ?? [];
   const folderId = folderCatalogController?.folder(folder.name)?.id;
-  const recent = items.filter(item => recentWorkspaceIds.has(item.id));
-  let remaining = 3 - recent.length;
+  let running = false;
+  const requiredItems = items.filter(item => {
+    const hasRunningStream = (item.tasks ?? []).some(task => task.running);
+    running ||= hasRunningStream;
+    return hasRunningStream || recentWorkspaceIds.has(item.id);
+  });
+  let remaining = 3 - requiredItems.length;
   const compact = remaining > 0 ? items.filter(item => {
-    if (recentWorkspaceIds.has(item.id)) return true;
+    if (requiredItems.includes(item)) return true;
     if (remaining <= 0) return false;
     remaining -= 1;
     return true;
-  }) : recent;
+  }) : requiredItems;
   const expanded = Boolean(folderId && folderCatalogController.membersExpanded(folderId));
   const visible = expanded || !folderId ? items : compact;
   const listId = folderId ? `workspace-folder-members-${folderId}` : null;
-  const running = items.some((item) => (item.tasks ?? []).some((task) => task?.running));
   const unread = items.some((item) => (item.tasks ?? []).some((task) => task?.unread));
   const selected = items.some((item) => item.id === selectedWorkspaceId);
   return el("li", {
@@ -15004,6 +15008,10 @@ folderCatalogController = window.AgentHubWorkspaceFolders.create({
   isMobile: () => surface === "mobile" && !vscodeMode,
   storageKey: `agent-hub:folder-operations:v1:${draftStorageSurface()}`,
   toast: showToast,
+  onOrderChanged() {
+    renderTasks();
+    window.AgentHubTaskBoard?.setWorkspaceFolderCatalog(workspaceFolderCatalogNames(), folderCatalogController.placements());
+  },
   focusResult({ kind, origin, record, receipt }) {
     const visible = node => node?.isConnected && node.getClientRects?.().length;
     const workspaceRow = id => [...taskList.querySelectorAll("[data-workspace-select]")].find(node => node.dataset.workspaceSelect === id);

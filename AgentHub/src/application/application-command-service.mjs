@@ -120,6 +120,7 @@ export function createApplicationCommandService({ handlers, commandTrace = null 
     })
     .register("workspace.folder.command", {
       mutating: true, target: "none", lane: "global",
+      startQueueWait: (envelope) => envelope.payload.action === "reorder" ? startQueueWait(envelope) : null,
       handler: ({ payload }) => handlers.workspaceFolderCommand(payload),
     })
     .register("workspace.folder.rename", {

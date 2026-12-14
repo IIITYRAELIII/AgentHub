@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CommandTraceService } from "../../src/application/command-trace-service.mjs";
 import { launchBrowser, openFixture, snapshot, task } from "./composer-production.fixture.mjs";
 import { catalogFixture as sqliteCatalogFixture } from "./workspace-folder.fixture.mjs";
 
@@ -60,6 +61,9 @@ test("Dialogs shares recent Streams with compact folders and restores independen
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const data = catalogFixture();
+    // Exercise filling from Recent without requiring active unread members.
+    data.tasks = data.tasks.map(task => task.run
+      ? { ...task, running: false, unread: true, run: null } : task);
     const server = await folderServer(data);
     t.after(() => server.close());
     await openFixture(page, { surface: "web", fixtureSnapshot: server.snapshot(), folderControlHandler: server.control });
@@ -80,7 +84,10 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     const ids = id => folder(id).locator("[data-folder-member]")
       .evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect.at(-1)));
     const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const publish = tasks => page.evaluate(tasks => { window.AgentHub.setTasks(tasks); }, tasks);
+    const publish = tasks => {
+      data.tasks = tasks;
+      return page.evaluate(tasks => { window.AgentHub.setTasks(tasks); }, tasks);
+    };
     const normalized = data.tasks.map(value => ({ ...value, id: value.id || value.streamId }));
     await publish(normalized);
     assert.deepEqual(await order(), ["Alpha", "Beta"]);
@@ -106,16 +113,16 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await setFilter("");
     assert.deepEqual(await ids("a"), ["0", "1", "4"]);
 
-    await publish(normalized.map(value => value.id === "folder-a-1-stream" ? { ...value, running: false } : value));
+    await publish(normalized.map(value => value.id === "folder-a-1-stream" ? { ...value, unread: false } : value));
     assert.deepEqual(await ids("a"), ["0", "1", "4"]);
     const fourRecent = normalized.map(value => value.workspaceId?.startsWith("folder-a-") && Number(value.workspaceId.at(-1)) >= 2
-      ? { ...value, running: false } : value);
+      ? { ...value, unread: false } : value);
     await publish([...fourRecent, { ...fourRecent.find(value => value.id === "folder-a-4-stream"),
       id: "another-recent", streamId: "another-recent", threadId: "another-recent-thread" }]);
     assert.deepEqual(await ids("a"), ["2", "3", "4", "5"]);
 
-    await publish(normalized.map(value => value.id === "folder-a-4-stream" ? { ...value, running: true }
-      : value.id === "folder-a-5-stream" ? { ...value, running: false } : value));
+    await publish(normalized.map(value => value.id === "folder-a-4-stream" ? { ...value, unread: true }
+      : value.id === "folder-a-5-stream" ? { ...value, unread: false } : value));
     assert.deepEqual(await ids("a"), ["0", "1", "5"]);
     assert.equal(await right.locator('[data-activity-task-id="folder-a-5-stream"]').count(), 1);
     const tabGap = await toggle("a").evaluate(button => {
@@ -133,7 +140,7 @@ test("Dialogs shares recent Streams with compact folders and restores independen
     await toggle("a").click();
 
     const quiet = normalized.map(value => value.workspaceId?.startsWith("folder-b-")
-      ? { ...value, running: false, lastActivity: new Date(now - 3600_000 - Number(value.workspaceId.at(-1)) * 1000).toISOString() }
+      ? { ...value, unread: false, lastActivity: new Date(now - 3600_000 - Number(value.workspaceId.at(-1)) * 1000).toISOString() }
       : value);
     await publish(quiet);
     await heading("b").click();
@@ -179,7 +186,8 @@ test("Dialogs shares recent Streams with compact folders and restores independen
         assert.equal(reorderRequests().length, 0);
       }
     }
-    await page.waitForFunction(() => document.querySelector("[data-task-list] > [data-workspace-folder-id]")?.dataset.workspaceFolderName === "Beta");
+    await page.waitForFunction(() => document.querySelector("[data-task-list] > [data-workspace-folder-id]")?.dataset.workspaceFolderName === "Beta"
+      && !JSON.parse(localStorage.getItem("agent-hub:folder-operations:v1:web") ?? "[]").some(record => record.input.action === "reorder"));
     assert.deepEqual(await order(), ["Beta", "Alpha"]);
     assert.equal(reorderRequests().length, 1);
     await publish(normalized);
@@ -238,8 +246,12 @@ test("A single folder shares its slot across browsers with conflicting legacy se
     }
     await openFixture(page, { surface: "web", fixtureSnapshot: savedBefore, folderControlHandler: server.control });
     let heldObserverSnapshot;
-    await openFixture(observer, { surface: "web", fixtureSnapshot: savedBefore, folderControlHandler: message =>
-      heldObserverSnapshot && message.action === "snapshot" ? heldObserverSnapshot : server.control(message) });
+    let holdObserverWrite;
+    await openFixture(observer, { surface: "web", fixtureSnapshot: savedBefore, folderControlHandler: async message => {
+      if (heldObserverSnapshot && message.action === "snapshot") return heldObserverSnapshot;
+      if (message.params?.action === "reorder" && holdObserverWrite) await holdObserverWrite.promise;
+      return server.control(message);
+    } });
     const rail = page.locator("[data-task-list]");
     const folder = rail.locator('[data-workspace-folder-name="FB"]');
     const heading = folder.locator("summary");
@@ -291,6 +303,8 @@ test("A single folder shares its slot across browsers with conflicting legacy se
     await page.evaluate(() => window.AgentHub.patchTask("chat-stream", { lastActivity: new Date().toISOString() }));
     assert.deepEqual(await order(), ["chat", "FB", "art", "workspace-1"]);
     assert.equal(reorderRequests().length, 1);
+    await page.waitForFunction(() => !JSON.parse(localStorage.getItem("agent-hub:folder-operations:v1:web") ?? "[]")
+      .some(record => record.input.action === "reorder"));
     await page.reload();
     await waitPlaced(page);
     assert.deepEqual(await order(), placed);
@@ -322,7 +336,11 @@ test("A single folder shares its slot across browsers with conflicting legacy se
 
     // Attempt a competing placement from the same revision used by the winning drop.
     assert.deepEqual(await readOrder(observer), placed);
-    await dropAfter(observer, "workspace-1");
+    holdObserverWrite = Promise.withResolvers();
+    try {
+      await dropAfter(observer, "workspace-1");
+      assert.deepEqual(await readOrder(observer), ["art", "chat", "workspace-1", "FB"]);
+    } finally { holdObserverWrite.resolve(); }
     await observer.getByRole("alert").filter({ hasText: "Порядок или состав папок изменился" }).waitFor();
     assert.equal(reorderRequests().length, 3);
     assert.equal(reorderRequests()[1].params.payload.expectedRevision, reorderRequests()[2].params.payload.expectedRevision);
@@ -333,6 +351,173 @@ test("A single folder shares its slot across browsers with conflicting legacy se
     await waitAfterChat(observer);
     assert.deepEqual(await readOrder(observer), ["art", "chat", "FB", "workspace-1"]);
     assert.equal(reorderRequests().length, 3);
+  } finally { await browser.close(); }
+});
+
+test("Folder drop paints before its receipt and checks the same request after a lost response", async () => {
+  const serverSpans = [], clientSpans = [];
+  const commandTrace = new CommandTraceService({ store: { appendBestEffort: (span) => serverSpans.push(span) } });
+  const server = await sqliteCatalogFixture({ commandTrace });
+  const browser = await launchBrowser();
+  let releaseReply, releaseWriter;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    let lost = false, sent, committed, replyReleased;
+    const state = server.snapshot();
+    state.server.process = { instanceId: "drop-test", releaseId: "drop-test" };
+    const railOrder = () => [...document.querySelectorAll("[data-task-list] > :is([data-workspace-select], [data-workspace-folder-id])")]
+      .map(row => row.dataset.workspaceSelect ?? row.dataset.workspaceFolderName);
+    await openFixture(page, { surface: "web", fixtureSnapshot: state, folderControlHandler: async message => {
+      if (message.action !== "mutate-workspace-folder" || message.params?.action !== "reorder") return server.control(message);
+      sent.resolve(message.params);
+      const response = await server.control(message);
+      committed.resolve(response.workspaceFolderOperation);
+      await releaseReply.promise;
+      replyReleased = true;
+      if (lost) throw new Error("Synthetic lost response after commit");
+      return response;
+    } });
+    await page.route("**/api/command-trace/client-events", async route => {
+      clientSpans.push(...route.request().postDataJSON().events);
+      await route.fulfill({ status: 200, body: "{}" });
+    });
+    const folder = page.locator('[data-workspace-folder-name="Пустая"] summary');
+    const anchor = page.locator('[data-task-list] > [data-workspace-select="workspace-1"]');
+    await folder.waitFor();
+    const initial = ["Клиенты","Пустая","workspace-1"];
+    const placed = ["Клиенты","workspace-1","Пустая"];
+    assert.deepEqual(await page.evaluate(railOrder), initial);
+    for (lost of [false, true]) {
+      const expected = lost ? initial : placed;
+      const previous = lost ? placed : initial;
+      assert.deepEqual(await page.evaluate(railOrder), previous);
+      const oldSnapshot = server.snapshot();
+      sent = Promise.withResolvers(); committed = Promise.withResolvers();
+      releaseReply = Promise.withResolvers(); releaseWriter = Promise.withResolvers(); replyReleased = false;
+      const gate = releaseWriter;
+      const waitingWrite = server.raw.runMutation(() => gate.promise);
+      await page.evaluate(() => document.addEventListener("drop", () => {
+        const started = performance.now();
+        window.folderDropFrame = null;
+        requestAnimationFrame(() => {
+          const rows = [...document.querySelectorAll("[data-task-list] > :is([data-workspace-select], [data-workspace-folder-id])")];
+          window.folderDropFrame = { milliseconds: performance.now() - started,
+            order: rows.map(row => row.dataset.workspaceSelect ?? row.dataset.workspaceFolderName) };
+        });
+      }, { capture: true, once: true }));
+      const from = await folder.boundingBox(), to = await anchor.boundingBox();
+      const y = lost ? to.y + 3 : to.y + to.height - 3;
+      await page.mouse.move(from.x + 15, from.y + 9);
+      await page.mouse.down();
+      await page.mouse.move(from.x + 31, from.y + 12, { steps: 3 });
+      await folder.and(page.locator("[data-folder-order-source]")).waitFor();
+      await page.mouse.move(to.x + 15, y, { steps: 8 });
+      await page.mouse.move(to.x + 16, y);
+      await page.mouse.up();
+      const input = await sent.promise;
+      await page.waitForFunction(() => window.folderDropFrame);
+      const firstFrame = await page.evaluate(() => window.folderDropFrame);
+      assert.deepEqual(firstFrame.order, expected);
+      assert.equal(input.requestId, input.clientTraceId);
+      assert.deepEqual(server.raw.workspaceFolderCatalog(), oldSnapshot.workspaceFolders);
+
+      // The background response still carries the pre-drop catalog.
+      await page.evaluate(({workspaces,workspaceFolders}) =>
+        window.AgentHub.setWorkspaces(workspaces, [], workspaceFolders), oldSnapshot);
+      assert.deepEqual(await page.evaluate(railOrder), expected);
+      assert.equal(replyReleased, false);
+      for (let attempt = 0; attempt < 50 && server.raw.mutationDiagnostics().queued < 2; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(server.raw.mutationDiagnostics().queued, 2);
+      releaseWriter.resolve(); await waitingWrite;
+      assert.equal((await committed.promise).status, "succeeded");
+      assert.equal(replyReleased, false);
+      assert.deepEqual(await page.evaluate(railOrder), expected);
+      releaseReply.resolve();
+      await page.waitForFunction((id) => !JSON.parse(localStorage.getItem("agent-hub:folder-operations:v1:web") ?? "[]")
+        .some(operation => operation.input.requestId === id), input.requestId, { timeout: 7000 }).catch(async error => {
+        const pending = await page.evaluate(() => JSON.parse(localStorage.getItem("agent-hub:folder-operations:v1:web") ?? "[]"));
+        throw new Error(`Folder receipt did not settle: ${JSON.stringify({pending, calls:server.calls.slice(-10)})}`, { cause: error });
+      });
+      assert.deepEqual(await page.evaluate(railOrder), expected);
+      const calls = server.calls.filter(call => call.params?.requestId === input.requestId);
+      assert.deepEqual(calls.map(call => call.action), lost
+        ? ["mutate-workspace-folder","workspace-folder-result"] : ["mutate-workspace-folder"]);
+      assert.ok(calls.every(call => call.params.clientTraceId === input.requestId));
+      assert.equal(await page.getByText("Порядок папок сохранён.", { exact: true }).count(), 0);
+      const serverTrace = serverSpans.filter(span => span.commandId === input.requestId);
+      assert.ok(serverTrace.some(span => span.stage === "catalog-command-queue" && span.outcome === "succeeded"));
+      const sqlite = serverTrace.find(span => span.stage === "workspace-folder-order-sqlite");
+      assert.ok(sqlite?.metadata.queueDepth >= 1 && sqlite.metadata.queueWaitMs > 0 && sqlite.metadata.persistenceMs >= 0);
+      // The collector batches the paint and transport acknowledgement.
+      const sameId = () => clientSpans.filter(span => span.commandId === input.requestId);
+      for (let attempt = 0; attempt < 50 && !sameId().some(span => span.metadata?.action === "folder-order-reconcile"); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.ok(sameId().some(span => span.metadata?.action === "folder-order-first-paint" && span.outcome === "succeeded"));
+      assert.ok(sameId().some(span => span.metadata?.action === "folder-order-reconcile" && span.outcome === "succeeded"));
+      assert.ok(sameId().some(span => span.stage === "client-ack" && span.outcome === (lost ? "failed" : "succeeded")));
+      console.log(JSON.stringify({ requestId: input.requestId, lost, dropToFirstFrameMs: firstFrame.milliseconds,
+        commandQueueMs: serverTrace.find(span => span.stage === "catalog-command-queue" && span.outcome === "succeeded")?.monotonicDurationMs,
+        sqlite: sqlite.metadata, client: sameId().filter(span => span.outcome !== "started").map(span =>
+          [span.stage,span.metadata?.action,span.outcome,span.monotonicDurationMs ?? span.timing?.clientAckMonotonicMs - span.timing?.controlStartedMonotonicMs]) }));
+    }
+  } finally {
+    releaseWriter?.resolve(); releaseReply?.resolve();
+    await browser.close(); await server.close();
+  }
+});
+
+test("A compact folder retains running Workspaces with three Recent members regardless of the open chat", async () => {
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const data = catalogFixture();
+    const runningWorkspace = "folder-a-1";
+    const recentIds = ["folder-a-0","folder-a-2","folder-a-3"];
+    const withRunning = ["folder-a-0",runningWorkspace,"folder-a-2","folder-a-3"];
+    const original = data.tasks;
+    const project = (selectedId, running, completedRecent = false) => original.map(value => {
+      const isRunningWorkspace = value.workspaceId === runningWorkspace;
+      const runs = isRunningWorkspace && running;
+      const relevant = recentIds.includes(value.workspaceId) || isRunningWorkspace && (runs || completedRecent);
+      return { ...value, id: value.id ?? value.streamId, selected: (value.id ?? value.streamId) === selectedId, running: runs, unread: false,
+        run: runs ? value.run : null,
+        ...(relevant ? {} : { lastActivity: new Date(now - 3600_000).toISOString() }) };
+    });
+    data.tasks = project("stream-a", true);
+    await openFixture(page, { surface: "web", fixtureSnapshot: data });
+    await page.evaluate(() => window.AgentHub.setSelection({ activityRecentMinutes: 15 }));
+    const folder = page.locator('[data-workspace-folder-name="Alpha"]');
+    const ids = () => folder.locator("[data-folder-member]").evaluateAll(rows => rows.map(row => row.dataset.workspaceSelect));
+    const recent = page.locator("[data-activity-recent-list]");
+    const active = page.locator("[data-activity-stream-list]");
+    const toggle = folder.locator("[data-folder-members-toggle]");
+    const publish = (selectedId, running, completedRecent) => page.evaluate(next => {
+      const target = next.find(task => task.selected);
+      Object.assign(window.__agentHubFixture.snapshot, { tasks: next,
+        selected: { streamId: target.streamId, threadId: target.threadId, provider: target.provider } });
+      window.AgentHub.setTasks(next);
+    }, project(selectedId, running, completedRecent));
+    await publish("stream-a", true);
+    assert.deepEqual(await ids(), withRunning);
+    assert.equal(await folder.locator('[data-workspace-select="folder-a-1"]').getAttribute("aria-pressed"), "false");
+    assert.equal(await active.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 1);
+    assert.equal(await recent.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 0);
+    await toggle.click();
+    assert.equal((await ids()).length, 6);
+    await toggle.click();
+    assert.deepEqual(await ids(), withRunning);
+    await publish("folder-a-4-stream", true);
+    assert.deepEqual(await ids(), withRunning);
+    await publish("folder-a-1-stream", false, true);
+    assert.equal(await active.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 0);
+    assert.equal(await recent.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 1);
+    assert.deepEqual(await ids(), withRunning);
+    await publish("folder-a-1-stream", false);
+    assert.equal(await recent.locator('[data-activity-task-id="folder-a-1-stream"]').count(), 0);
+    assert.deepEqual(await ids(), recentIds);
   } finally { await browser.close(); }
 });
 
