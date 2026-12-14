@@ -8445,6 +8445,10 @@ agentHub.on("server:config-update", ({ key, value, changes }) => runAction(async
   // leaving the switch visually changed after the error toast.
   if (result == null) agentHub.setServerStatus(lastSnapshot?.server ?? null);
 }));
+const contextRulesView = document.querySelector("[data-context-rules-view]");
+const contextRules = contextRulesView && window.AgentHubContextRules.create(contextRulesView, control, hubErrorMessage);
+agentHub.on("context:shown", () => void contextRules?.activate());
+
 document.addEventListener("agenthub:root-agents-read", () => void (async () => {
   const editor = window.AgentHubRootAgentsEditor;
   try {
@@ -8470,6 +8474,7 @@ document.addEventListener("agenthub:global-pre-turn-update", (event) => void (as
       content: String(event.detail?.content ?? ""),
     });
     editor?.setGlobalDocument(result?.document ?? {});
+    contextRules?.refreshPreview();
     agentHub.toast(result?.message ?? "Global pre-turn instructions сохранены");
   } catch (error) {
     editor?.setError(hubErrorMessage(error));

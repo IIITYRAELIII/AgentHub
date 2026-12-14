@@ -14933,9 +14933,6 @@ html[data-view="server"] .server-view {
 
   .server-health-card { order: 1; }
   .server-card[aria-labelledby="server-config-title"] { order: 2; }
-  .root-agents-editor[data-agent-hub-guide] { order: 3; }
-  .root-agents-editor[data-global-pre-turn-editor] { order: 4; }
-  .root-agents-editor[data-root-agents-editor] { order: 5; }
   .server-card[aria-labelledby="server-components-title"] { order: 6; }
   .trusted-devices-panel { order: 7; }
 }

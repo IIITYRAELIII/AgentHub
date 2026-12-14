@@ -1,5 +1,7 @@
 import { assertNoPendingTaskInterruption } from "./task-operation-interruption-fence.mjs";
 import { configureWorkspaceFolders, WorkspaceFolderCatalog, workspaceFolderName } from "./workspace-folder-catalog.mjs";
+import { configureWorkspaceContextRules, DEVELOPER_RULES_MAX_BYTES, developerRuleContent,
+  requireRuleRevision, WorkspaceContextRules } from "./workspace-context-rules.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -39,7 +41,7 @@ import {
 import { workspaceSettingsWithTaskPrefix } from "../../domain/task-number.mjs";
 
 const SCHEMA_VERSION = 17;
-export const DEVELOPER_RULES_MAX_BYTES = 32 * 1024;
+export { DEVELOPER_RULES_MAX_BYTES };
 const SOURCES = new Set(["created", "discovered", "migration", "rebirth"]);
 const DEVELOPER_RULE_SCOPES = new Set(["workspace", "stream"]);
 const INTERSTREAM_MESSAGE_TOOLS = new Set([
@@ -214,6 +216,7 @@ function configureSchema(database) {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value;
   `);
   configureWorkspaceFolders(database);
+  configureWorkspaceContextRules(database);
   const workspaceColumns = database.prepare("PRAGMA table_info(hub_workspaces)").all();
   if (!workspaceColumns.some((column) => column.name === "comment")) {
     database.exec("ALTER TABLE hub_workspaces ADD COLUMN comment TEXT NOT NULL DEFAULT ''");
@@ -475,14 +478,6 @@ function developerRuleScope(value) {
   const scope = String(value ?? "").trim().toLowerCase();
   if (!DEVELOPER_RULE_SCOPES.has(scope)) throw new Error(`invalid developer rule scope: ${value}`);
   return scope;
-}
-
-function developerRuleContent(value, maximumBytes = DEVELOPER_RULES_MAX_BYTES) {
-  const content = String(value ?? "");
-  if (Buffer.byteLength(content, "utf8") > maximumBytes) {
-    throw new Error(`developer rules exceed ${DEVELOPER_RULES_MAX_BYTES} UTF-8 bytes`);
-  }
-  return content;
 }
 
 function developerRuleFromRow(row) {
@@ -1864,43 +1859,142 @@ export class WorkspaceCatalogStore {
     return this.#updateDeveloperRules("stream", id, content);
   }
 
+  #contextRules() {
+    return new WorkspaceContextRules(this.#database);
+  }
+
+  #readContextRules(read) {
+    if (this.#database.isTransaction) return read();
+    this.#database.exec("BEGIN");
+    try {
+      return read();
+    } finally {
+      this.#database.exec("ROLLBACK");
+    }
+  }
+
+  #workspaceFolder(workspace) {
+    const name = workspace?.settings?.catalogFolder;
+    return name ? this.#folders().named(name) : null;
+  }
+
+  contextRulesCatalog() {
+    return this.#readContextRules(() => {
+      const { folders } = this.workspaceFolderCatalog();
+      const folderIds = new Map(folders.map(folder => [folder.name, folder.id]));
+      const workspaces = this.#database.prepare("SELECT * FROM hub_workspaces ORDER BY name, id").all()
+        .map(workspaceFromRow).map(({ id, name, settings, archivedAtMs }) => ({
+          id, name, archived: archivedAtMs != null, folderId: folderIds.get(settings?.catalogFolder) ?? null,
+        }));
+      const streams = this.#database.prepare(`
+        SELECT s.*, COUNT(*) FILTER (WHERE archived_at_ms IS NULL) OVER (PARTITION BY workspace_id) AS live_count
+        FROM hub_streams AS s ORDER BY workspace_id, ordinal, id
+      `).all().map(row => streamFromRow(row, row.live_count))
+        .map(({ id, workspaceId, displayName, archivedAtMs }) => ({
+          id, workspaceId, name: displayName, archived: archivedAtMs != null,
+        }));
+      return { folders: folders.map(({ id, name }) => ({ id, name })), workspaces, streams,
+        rules: this.#contextRules().sharedRules() };
+    });
+  }
+
+  #contextRuleScopes(scopeType, scopeId) {
+    const id = safeIdentifier(scopeId, "context rules scope id");
+    const stream = scopeType === "stream" ? this.stream(id) : null;
+    const workspace = scopeType === "workspace" || stream ? this.workspace(stream?.workspaceId ?? id) : null;
+    const folder = scopeType === "folder" ? this.#folders().row(id) : this.#workspaceFolder(workspace);
+    const scopes = [
+      folder && { scopeType: "folder", id: folder.id, name: folder.name },
+      workspace && { scopeType: "workspace", id: workspace.id, name: workspace.name },
+      stream && { scopeType: "stream", id: stream.id, name: stream.displayName },
+    ].filter(Boolean);
+    if (scopes.at(-1)?.scopeType !== scopeType || scopes.at(-1)?.id !== id) throw new Error("Объект правил не найден.");
+    return scopes;
+  }
+
+  #ownContextRules(scopeType, id) {
+    return scopeType === "folder" ? this.#contextRules().folderRules(id) : this.#developerRules(scopeType, id);
+  }
+
+  contextRuleTarget({ scopeType, scopeId } = {}) {
+    return this.#readContextRules(() => {
+      const scopes = this.#contextRuleScopes(scopeType, scopeId).map(scope => ({
+        ...scope,
+        own: this.#ownContextRules(scope.scopeType, scope.id),
+        links: this.#contextRules().linkedRules(scope.scopeType, scope.id, { includeContent: false }),
+      }));
+      return { target: scopes.at(-1), inherited: scopes.slice(0, -1) };
+    });
+  }
+
+  contextSharedRule(ruleId) {
+    const rule = this.#contextRules().sharedRule(safeIdentifier(ruleId, "shared rule id"));
+    if (!rule) throw new Error("Правило не найдено.");
+    return rule;
+  }
+
+  updateContextOwnRules({ scopeType, scopeId, expectedRevision, content } = {}) {
+    return this.#transaction(() => {
+      const { id } = this.#contextRuleScopes(scopeType, scopeId).at(-1);
+      const current = this.#ownContextRules(scopeType, id);
+      requireRuleRevision(current, expectedRevision);
+      const revision = scopeType === "folder"
+        ? this.#contextRules().updateFolderRules(id, current, developerRuleContent(content))
+        : this.#updateDeveloperRules(scopeType, id, content).revision;
+      return { revision };
+    });
+  }
+
+  saveContextSharedRule({ ruleId, ...rule } = {}) {
+    return this.#transaction(() => this.#contextRules().saveSharedRule(safeIdentifier(ruleId, "shared rule id"), rule));
+  }
+
+  setContextRuleLink({ scopeType, scopeId, ruleId, enabled } = {}) {
+    return this.#transaction(() => {
+      const { id } = this.#contextRuleScopes(scopeType, scopeId).at(-1);
+      return this.#contextRules().setLink(scopeType, id, safeIdentifier(ruleId, "shared rule id"), enabled);
+    });
+  }
+
   developerRulesForThread(value) {
-    const resolved = this.resolveThread(value);
-    if (!resolved) return { workspace: null, stream: null };
-    return this.developerRulesForStream(resolved.streamId);
+    return this.#readContextRules(() => {
+      const resolved = this.resolveThread(value);
+      return resolved ? this.developerRulesForStream(resolved.streamId) : { workspace: null, stream: null };
+    });
   }
 
   developerRulesForStream(streamId) {
     const id = safeIdentifier(streamId, "stream id");
-    const stream = this.stream(id);
-    if (!stream) return { workspace: null, stream: null };
-    const rawStreamRules = this.#developerRules("stream", stream.id);
-    const workspace = this.workspace(stream.workspaceId);
-    const streamContent = effectiveStreamDeveloperRules(rawStreamRules?.content ?? "", stream.settings);
-    return {
-      workspace: this.#effectiveWorkspaceDeveloperRules(stream.workspaceId),
-      stream: streamContent ? {
-        scopeType: "stream",
-        scopeId: stream.id,
-        revision: rawStreamRules?.revision ?? 0,
-        content: streamContent,
-        createdAtMs: rawStreamRules?.createdAtMs ?? 0,
-      } : rawStreamRules,
-    };
+    return this.#readContextRules(() => this.#effectiveContextRules(id));
   }
 
-  #effectiveWorkspaceDeveloperRules(workspaceId) {
-    const stored = this.#developerRules("workspace", workspaceId);
-    const settings = this.workspace(workspaceId)?.settings;
-    const content = effectiveWorkspaceDeveloperRules(stored?.content ?? "", settings);
-    if (!content) return stored;
-    return {
-      scopeType: "workspace",
-      scopeId: workspaceId,
-      revision: stored?.revision ?? 0,
-      content,
-      createdAtMs: stored?.createdAtMs ?? 0,
+  #effectiveContextRules(id) {
+    const stream = this.stream(id);
+    if (!stream) return { workspace: null, stream: null };
+    const workspace = this.workspace(stream.workspaceId);
+    const folder = this.#workspaceFolder(workspace);
+    const rules = this.#contextRules();
+    const seen = new Set();
+    // A rule attached at several layers appears in the most specific layer.
+    const contentFor = (scopeType, scopeId, stored, base = stored?.content ?? "") => {
+      const linked = [];
+      for (const rule of rules.linkedRules(scopeType, scopeId)) {
+        if (seen.has(rule.id)) continue;
+        seen.add(rule.id);
+        linked.push(rule.content);
+      }
+      const content = [base, ...linked].filter(part => part !== "").join("\n\n");
+      return content === (stored?.content ?? "") ? stored : {
+        scopeType, scopeId, revision: stored?.revision ?? 0, createdAtMs: stored?.createdAtMs ?? 0, content,
+      };
     };
+    const rawStream = this.#developerRules("stream", id);
+    const rawWorkspace = this.#developerRules("workspace", workspace.id);
+    const streamRules = contentFor("stream", id, rawStream, effectiveStreamDeveloperRules(rawStream?.content, stream.settings));
+    const workspaceRules = contentFor("workspace", workspace.id, rawWorkspace,
+      effectiveWorkspaceDeveloperRules(rawWorkspace?.content, workspace.settings));
+    const folderRules = folder ? contentFor("folder", folder.id, rules.folderRules(folder.id)) : null;
+    return { workspace: workspaceRules, stream: streamRules, ...(folderRules ? { folder: folderRules } : {}) };
   }
 
   #developerRules(scopeType, scopeId) {
@@ -1938,10 +2032,10 @@ export class WorkspaceCatalogStore {
     return this.#updateDeveloperRules("workspace", workspaceId, content);
   }
 
-  #updateDeveloperRules(scopeType, scopeId, content, maximumBytes = DEVELOPER_RULES_MAX_BYTES) {
+  #updateDeveloperRules(scopeType, scopeId, content) {
     const scope = developerRuleScope(scopeType);
     const id = safeIdentifier(scopeId, `${scope} id`);
-    const value = developerRuleContent(content, maximumBytes);
+    const value = developerRuleContent(content);
     const current = this.#developerRules(scope, id);
     if (current?.content === value) return current;
     const revision = (current?.revision ?? 0) + 1;

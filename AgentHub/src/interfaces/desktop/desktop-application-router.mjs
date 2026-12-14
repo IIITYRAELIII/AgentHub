@@ -9,6 +9,7 @@ const MUTATION_ACTIONS = Object.freeze([
   "save-provider-model-default",
   "resolve-approval", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "set-autostart",
   "update-server-configuration", "update-root-agents", "update-global-pre-turn-instructions", "compact-context", "create-device-pairing",
+  "save-context-rules",
   "revoke-device", "submit-bug-report",
   "rename-workspace", "update-workspace-settings", "move-workspace-to-folder", "rename-workspace-folder", "update-workspace-rules", "create-workspace", "archive-workspace", "restore-workspace", "delete-archived-workspace", "create-workspace-from-stream", "merge-workspaces", "rename-stream",
   "archive-stream", "update-stream-settings", "update-stream-rules", "move-stream",
@@ -25,11 +26,13 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
   "send-message", "cancel-run", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "board-task-operation-cancel",
   "refresh-model-catalog", "submit-bug-report",
   "save-provider-model-default",
+  "save-context-rules",
   "usage-sync-now", "usage-sync-invite", "usage-sync-enroll", "usage-sync-device-label",
   "reconcile-terminal-commands",
 ]);
 
 const OWNER_ACTIONS = Object.freeze([
+  "read-context-rules", "preview-context-rules", "save-context-rules",
   "restart-package",
   "resume-package",
   "update-server-configuration",
@@ -191,6 +194,9 @@ export function createDesktopApplicationRouter({
         return handlers.cancelProviderLogin(params);
       },
       "read-pre-turn-instructions": handlers.readPreTurnInstructions,
+      "read-context-rules": handlers.readContextRules,
+      "preview-context-rules": handlers.previewContextRules,
+      "save-context-rules": handlers.saveContextRules,
       "update-global-pre-turn-instructions": handlers.updateGlobalPreTurnInstructions,
       "read-root-agents": handlers.readRootAgents,
       "update-root-agents": handlers.updateRootAgents,
