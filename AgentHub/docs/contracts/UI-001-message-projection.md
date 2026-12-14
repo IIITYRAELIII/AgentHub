@@ -5,10 +5,12 @@
 Folder editing uses the existing Workspace editor shell/classes, wrapped name
 and optional comment fields and native dialog focus behavior. Desktop menu and
 Mobile pencil/menu open the same editor; the bespoke text/rename layer is gone.
-One Save submits both fields through the checked folder owner. Cancel/no-change
-submits nothing. Snapshots cannot replace an open draft or steal its focus.
-A known stale rejection safely rereads the same folder identity, retains both
-inputs and binds the latest revision; only a second explicit Save may submit a
+The editor also shows the owner's folder rules and shared-rule connections.
+One Save submits changed rules with the name and comment through the checked
+folder owner. Cancel/no-change submits nothing. Snapshots cannot replace an
+open draft or steal its focus.
+A known stale rejection safely rereads the same folder identity, retains the
+draft and binds the latest revision; only a second explicit Save may submit a
 new identity. Deleted identities cannot be replaced by matching names. UNKNOWN
 locks the original fields/command and exposes only its exact receipt readback;
 closing/reload retains the notice, without reopening or resubmitting. Explicit

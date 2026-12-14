@@ -180,6 +180,11 @@ commands remain valid. Context Management edits those same records with an
 expected revision. Shared rules retain their identities across edits, and
 association changes affect one exact rule and scope.
 
+The folder editor can submit its rule draft with the normal checked folder
+update. The owner commits metadata, changed text, exact connection changes and
+the original receipt in one catalog transaction. A stale text revision rolls
+back the whole edit. Local and paired domain owners share this path.
+
 The provider instruction resolver and the owner preview use the same ordered
 text: Guide, Global, Folder, Workspace, Stream. Within a scope, generated
 workflow policy comes first, then authored text and associated shared rules

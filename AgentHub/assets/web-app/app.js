@@ -4106,7 +4106,7 @@ function setViewContent(view, { persist = true, activate = true } = {}) {
           ? "Null"
           : next === "server"
             ? "Server"
-            : next === "context" ? "Управление контекстом" : "Диалоги";
+            : next === "context" ? "Контекст" : "Диалоги";
   }
   syncMobileNav();
   window.AgentHubTaskBoard?.syncVisibleProjection?.();

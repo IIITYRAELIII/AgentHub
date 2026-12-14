@@ -40,7 +40,8 @@ export async function catalogFixture({ initialize, baseSnapshot = initialSnapsho
   });
   const commands = createApplicationCommandService({ handlers: new Proxy(actions,{ get: (target,key) => target[key] ?? (() => snapshot()) }) });
   const router = createDesktopApplicationRouter({ commands,
-    handlers: new Proxy({ snapshot },{ get: (target,key) => target[key] ?? (() => snapshot()) }),
+    handlers: new Proxy({ snapshot, readContextRules: params => raw.contextRuleTarget(params) },
+      { get: (target,key) => target[key] ?? (() => snapshot()) }),
     receiptFile: path.join(root,"control-receipts.json"),
   });
   const calls = [];

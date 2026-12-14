@@ -120,8 +120,13 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   assert.doesNotMatch(await output.textContent(), /Файл AGENTS после переноса/u);
 
   const mobile = await open(true);
-  await mobile.page.locator('[data-mobile-dialogs-tab="more"]').click();
-  await mobile.page.locator("[data-mobile-more-sheet]").getByRole("button", { name: "Управление контекстом" }).click();
+  for (const [page, attribute] of [[desktop.page, "data-view-button"], [mobile.page, "data-mobile-dialogs-tab"]]) {
+    const context = page.locator(`[${attribute}="context"]`);
+    assert.equal(await context.innerText(), "Контекст");
+    assert.equal(await context.locator("svg").getAttribute("data-phosphor-icon"), "stack-simple");
+    assert.equal(await context.evaluate((button, key) => button.previousElementSibling.getAttribute(key), attribute), "journal");
+  }
+  await mobile.page.locator('[data-mobile-dialogs-tab="context"]').click();
   await mobile.view.getByRole("button", { name: "Предпросмотр", exact: true }).click();
   await mobile.view.getByRole("button", { name: "Поток", exact: true }).click();
   await mobile.page.getByRole("option", { name: "Клиенты / Внедрение / Проверка" }).click();

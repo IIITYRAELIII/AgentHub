@@ -171,6 +171,44 @@ async function refreshCatalog(page,server) {
 }
 const deferred = () => { let release; return { promise: new Promise(resolve=>{ release=resolve; }),release:()=>release() }; };
 
+for (const mobile of [false, true]) {
+  test(`folder editor saves and reopens its rules on ${mobile ? "mobile" : "desktop"}`, { timeout: 20_000 }, async t => {
+    const server = await catalogFixture(), browser = await launchBrowser();
+    t.after(async () => { await browser.close(); await server.close(); });
+    const config = { surface: "web", width: mobile ? 390 : 1280, height: 844, theme: "nebula", mobile };
+    const page = await browser.newPage({ viewport: { width: config.width, height: config.height }, isMobile: mobile, hasTouch: mobile });
+    server.raw.saveContextSharedRule({ ruleId: "format", name: "Формат", content: "Общие инструкции", expectedRevision: 0 });
+    const errors = await prepare(page, config, server);
+    const openEditor = async () => {
+      await openFolderMenu(page, config, "Клиенты");
+      await page.getByRole("menuitem", { name: "Редактировать папку…" }).click();
+    };
+    await openEditor();
+    const dialog = page.getByRole("dialog", { name: "Редактирование папки" });
+    await dialog.getByLabel("Собственные правила").fill("Правило папки");
+    await dialog.getByRole("checkbox", { name: "Формат" }).check();
+    await dialog.getByLabel("Комментарий").fill("Комментарий");
+    const save = dialog.getByRole("button", { name: "Сохранить", exact: true });
+    assert.ok(await dialog.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      const footer = element.querySelector("footer").getBoundingClientRect();
+      return bounds.width <= innerWidth && footer.bottom <= innerHeight;
+    }));
+    await save.click();
+    await dialog.waitFor({ state: "detached" });
+    assert.match(server.raw.developerRulesForStream("stream-member").folder.content, /Правило папки\n\nОбщие инструкции/u);
+    assert.equal(server.raw.workspaceFolderCatalog().folders.find(folder => folder.name === "Клиенты").comment, "Комментарий");
+    assert.equal(server.calls.filter(call => call.action === "mutate-workspace-folder" && call.params.action === "update").length, 1);
+    await openEditor();
+    await dialog.getByRole("checkbox", { name: "Формат", checked: true }).waitFor();
+    assert.equal(await dialog.getByLabel("Собственные правила").inputValue(), "Правило папки");
+    await dialog.getByRole("checkbox", { name: "Формат" }).uncheck();
+    await save.click();
+    await dialog.waitFor({ state: "detached" });
+    assert.equal(server.raw.developerRulesForStream("stream-member").folder.content, "Правило папки");
+    assert.deepEqual(errors, []);
+  });
+}
 
 for (const config of [
   { surface: "web", width: 1280, height: 850 },

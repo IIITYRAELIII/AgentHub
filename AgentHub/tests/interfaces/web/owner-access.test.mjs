@@ -44,6 +44,7 @@ test("protected local and paired domain owners share the server OpenCode vault",
   await mkdir(path.join(root, "example"));
   const accountCalls = [];
   const operations = [];
+  const folderDispatches = [];
   let serverChanges = 0;
   const handlers = new Proxy({
     snapshot: async () => ({ settings: { openCodeEnabled: true } }),
@@ -65,7 +66,11 @@ test("protected local and paired domain owners share the server OpenCode vault",
   }) });
   const control = createDesktopApplicationRouter({
     handlers,
-    commands: { dispatch: async () => assert.fail("Credentials must not enter durable commands"), settingTarget: () => ({}) },
+    commands: { dispatch: async (name, payload) => {
+      assert.equal(name, "workspace.folder.command");
+      folderDispatches.push(payload);
+      return { dispatched: true };
+    }, settingTarget: () => ({}) },
   });
   const service = new MiniAppServer({
     port: 0, health, localAccessSecret: secret, deviceStore: devices, allowedUserIds: [42, 43],
@@ -192,6 +197,15 @@ test("protected local and paired domain owners share the server OpenCode vault",
   for (const action of ["installer-wait-cutover", "runtime-maintenance-checkpoint", "attachment-upload"]) {
     assert.equal((await command(remote, pairedOwner.cookie, action, {})).status, 400, action);
   }
+  const folderUpdate = { requestId: "access-folder-rules", action: "update", payload: {
+    folderId: "folder", expectedRevision: 1, name: "Folder", comment: "",
+    rules: { own: { expectedRevision: 0, content: "Owner rule" } },
+  } };
+  for (const [base, cookie] of [[url, localCookie], [remote, pairedOwner.cookie]]) {
+    assert.equal((await command(base, cookie, "mutate-workspace-folder", folderUpdate)).status, 200);
+  }
+  assert.equal((await command(remote, pairedOther.cookie, "mutate-workspace-folder", folderUpdate)).status, 400);
+  assert.equal(folderDispatches.length, 2);
   assert.equal((await credentials(remote, "", "save", "invalid")).status, 401);
   assert.equal((await credentials(remote, localCookie, "save", "invalid")).status, 401);
   assert.equal((await credentials(remote, pairedOther.cookie, "save", "invalid")).status, 400);
