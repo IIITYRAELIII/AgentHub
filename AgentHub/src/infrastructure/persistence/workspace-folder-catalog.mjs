@@ -11,6 +11,7 @@ const settingsOf = row => {
 };
 const folderOf = row => row ? { id: row.id, name: row.name, comment: String(row.comment ?? ""), revision: row.revision } : null;
 const FOLDER_SQL = "json_extract(CASE WHEN json_valid(settings_json) THEN settings_json ELSE '{}' END,'$.catalogFolder')";
+const ORDER_KEY = "workspace_folder_order_v1";
 
 export class WorkspaceFolderConflict extends Error {
   constructor(code, message, details = {}) { super(message); this.code = code; this.details = details; }
@@ -81,10 +82,43 @@ export class WorkspaceFolderCatalog {
   constructor({ database, transaction, now }) { this.db = database; this.transaction = transaction; this.now = now; }
   row(id) { return this.db.prepare("SELECT * FROM hub_workspace_folders WHERE id=? AND deleted_at_ms IS NULL").get(id); }
   named(name) { return this.db.prepare("SELECT * FROM hub_workspace_folders WHERE name_key=? AND deleted_at_ms IS NULL").get(keyOf(name)); }
-  catalog() {
-    const folders = this.db.prepare("SELECT * FROM hub_workspace_folders WHERE deleted_at_ms IS NULL").all()
-      .map(folderOf).sort((a,b) => a.name.localeCompare(b.name,"ru") || a.id.localeCompare(b.id));
-    return { version: 1, revision: commandFingerprint(folders), folders };
+  catalogState() {
+    const rows = this.db.prepare(`
+      SELECT folders.*, ordering.value AS order_json
+      FROM (SELECT (SELECT value FROM hub_workspace_catalog_meta WHERE key=?) AS value) AS ordering
+      LEFT JOIN hub_workspace_folders AS folders ON folders.deleted_at_ms IS NULL
+    `).all(ORDER_KEY);
+    const folders = rows.filter(row => row.id !== null).map(folderOf)
+      .sort((a,b) => a.name.localeCompare(b.name,"ru") || a.id.localeCompare(b.id));
+    const order = rows[0].order_json === null ? { generation: 0, placements: [] } : JSON.parse(rows[0].order_json);
+    const liveIds = new Set(folders.map(folder => folder.id));
+    const placements = order.placements.filter(({ id }) => liveIds.has(id));
+    const catalog = { version: 1, revision: commandFingerprint({ folders, generation: order.generation }), folders, placements };
+    return { catalog, generation: order.generation, liveIds };
+  }
+  catalog() { return this.catalogState().catalog; }
+  reorder({ expectedRevision, placements }) {
+    const { catalog, generation, liveIds } = this.catalogState();
+    if (expectedRevision !== catalog.revision) {
+      refuse("FOLDER_ORDER_STALE", "Порядок или состав папок изменился. Перетащите папку ещё раз.");
+    }
+    if (!Array.isArray(placements) || placements.length !== liveIds.size) {
+      refuse("FOLDER_ORDER_INVALID", "Некорректный порядок папок.");
+    }
+    const next = [];
+    for (const entry of placements) {
+      const { id, slot } = entry ?? {};
+      if (!liveIds.delete(id) || !Number.isSafeInteger(slot) || slot < 0) {
+        refuse("FOLDER_ORDER_INVALID", "Некорректная позиция папки.");
+      }
+      next.push({ id, slot });
+    }
+    if (JSON.stringify(next) !== JSON.stringify(catalog.placements)) {
+      this.db.prepare(`INSERT INTO hub_workspace_catalog_meta(key,value) VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+        .run(ORDER_KEY, JSON.stringify({ generation: generation + 1, placements: next }));
+    }
+    return { placements: next };
   }
   members(name) {
     return this.db.prepare(`SELECT id,name FROM hub_workspaces WHERE ${FOLDER_SQL}=?`).all(name)
@@ -160,6 +194,7 @@ export class WorkspaceFolderCatalog {
   rename(folder, name) { return this.update(folder, name, String(folder.comment ?? "")); }
   apply(action, payload) {
     if (action === "create") return { folder: this.create(payload.name) };
+    if (action === "reorder") return this.reorder(payload);
     if (action === "import") {
       if (!Array.isArray(payload.names) || payload.names.length > 100 || payload.names.some(x => typeof x !== "string")) {
         refuse("FOLDER_IMPORT_INVALID", "Некорректный список папок.");

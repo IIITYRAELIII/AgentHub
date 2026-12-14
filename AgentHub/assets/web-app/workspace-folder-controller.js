@@ -5,7 +5,7 @@
   const plural = n => n % 10 === 1 && n % 100 !== 11 ? "воркспейс" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? "воркспейса" : "воркспейсов";
   const singular = n => n % 10 === 1 && n % 100 !== 11;
   const movement = n => `${n} ${plural(n)} ${singular(n) ? "будет перемещён" : "будут перемещены"} в «Без папки».`;
-  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey, onOrderChanged }) {
+  function create({ rail, getWorkspaces, isMobile, toast, focusResult, storageKey }) {
     let model = null, transport = null, modal = null, drag = null;
     let orderDrag = null, orderTarget = null;
     let foldersById = new Map(), foldersByName = new Map();
@@ -20,13 +20,7 @@
       try { localStorage.setItem(`${storageKey}:${key}`, JSON.stringify(values)); }
       catch { /* Presentation remains available for the current page. */ }
     };
-    let folderOrder = new Map();
-    for (const value of readPreference("order")) {
-      const id = typeof value === "string" ? value : value?.id;
-      if (typeof id !== "string" || !id || folderOrder.has(id)) continue;
-      const slot = value?.slot;
-      folderOrder.set(id, Number.isSafeInteger(slot) && slot >= 0 ? slot : null);
-    }
+    let folderPlacements = [];
     const expandedMembers = new Set(readPreference("expanded-members").filter(id => typeof id === "string" && id));
     let lastAnnouncement = "";
     const node = (tag, text, attrs = {}) => {
@@ -53,6 +47,7 @@
     }
     const byId = id => foldersById.get(id);
     const byName = name => foldersByName.get(name);
+    const hasPendingAction = action => [...operations.values()].some(record => record.input.action === action);
     const workspace = id => getWorkspaces().find(item => item.id === id);
     function blocked({ folderId, workspaceId } = {}) {
       return [...operations.values()].some(item => item.state !== "draft" && (item.meta.workspaceId && item.meta.workspaceId === workspaceId
@@ -207,6 +202,7 @@
             ? `Папка «${record.meta.folderName}» удалена.${receipt.result.members.length ? ` ${receipt.result.members.length} ${plural(receipt.result.members.length)} ${singular(receipt.result.members.length) ? "перемещён" : "перемещены"} в «Без папки».` : ""}`
             : record.input.action === "move" ? `Workspace „${record.meta.workspaceName}“ перемещён ${record.meta.targetName ? `в папку „${record.meta.targetName}“` : "в «Без папки»"}.`
             : record.input.action === "update" ? `Папка «${receipt.result.folder.name}» сохранена.`
+            : record.input.action === "reorder" ? "Порядок папок сохранён."
             : record.input.action === "rename" ? `Папка переименована в «${receipt.result.folder.name}».` : `Папка «${receipt.result.folder.name}» создана.`;
           toast(text);
         }
@@ -242,6 +238,7 @@
     }
     async function submit(action, payload, meta = {}) {
       if (blocked({ workspaceId: meta.workspaceId, folderId: meta.folderId })
+        || action === "reorder" && hasPendingAction("reorder")
         || action === "move" && payload.target && blocked({ folderId: payload.target.id })) return null;
       if (action === "move" && payload.target) {
         const targetName = byId(payload.target.id)?.name;
@@ -596,6 +593,9 @@
       const summary = event.target.closest("summary[draggable=true]");
       const id = summary?.closest("[data-workspace-folder-id]")?.dataset.workspaceFolderId;
       if (summary && byId(id)) {
+        if (!transport || !Array.isArray(model?.placements) || hasPendingAction("reorder")) {
+          event.preventDefault(); return;
+        }
         clearDrag();
         clearOrderDrag();
         orderDrag = { id, row: summary };
@@ -642,13 +642,12 @@
         const [moved] = rows.splice(from, 1);
         rows.splice(boundary - Number(boundary > from), 0, moved);
         let slot = 0;
-        folderOrder = new Map();
+        const placements = [];
         for (const row of rows) {
           if (row.dataset.workspaceSelect) slot += 1;
-          else folderOrder.set(row.dataset.workspaceFolderId, slot);
+          else placements.push({ id: row.dataset.workspaceFolderId, slot });
         }
-        savePreference("order", [...folderOrder].map(([id, slot]) => ({ id, slot })));
-        onOrderChanged();
+        void submit("reorder", { expectedRevision: model.revision, placements });
         return;
       }
       const target = validTarget(event), source = drag;
@@ -701,28 +700,31 @@
         target?.focus({ preventScroll: true });
       },
       setCatalog(value) {
-        if (!value || value.version !== 1 || !Array.isArray(value.folders)) return false;
-        const changed = model?.revision !== value.revision;
-        if (changed) {
+        if (!value || value.version !== 1 || !Array.isArray(value.folders)) return null;
+        if (model?.revision === value.revision) return null;
+        const foldersChanged = !model || value.folders.length !== foldersById.size
+          || value.folders.some(folder => foldersById.get(folder.id)?.revision !== folder.revision);
+        model = value;
+        clearOrderDrag();
+        if (foldersChanged) {
           clearDrag();
           const ids = new Set(value.folders.map(folder=>folder.id));
           for (const id of heldClosed) if (!ids.has(id)) heldClosed.delete(id);
           persistClosed();
-        }
-        model = value;
-        if (changed) {
           foldersById = new Map(value.folders.map(folder => [folder.id, folder]));
           foldersByName = new Map(value.folders.map(folder => [folder.name, folder]));
         }
-        return changed;
+        folderPlacements = Array.isArray(value.placements) ? value.placements.flatMap(({ id, slot }) => {
+          const folder = byId(id);
+          return folder ? [{ name: folder.name, slot }] : [];
+        }) : [];
+        return foldersChanged ? "folders" : "order";
       },
       get ready() { return Boolean(model && transport); },
       get revision() { return model?.revision ?? null; },
       names: () => model?.folders.map(folder => folder.name) ?? null,
-      placements: () => [...folderOrder].flatMap(([id, slot]) => {
-        const folder = byId(id);
-        return folder ? [{ name: folder.name, slot }] : [];
-      }),
+      get canReorder() { return Array.isArray(model?.placements); },
+      placements: () => folderPlacements,
       membersExpanded: id => expandedMembers.has(id),
       toggleMembers(id) {
         if (expandedMembers.has(id)) expandedMembers.delete(id);
@@ -731,7 +733,7 @@
       },
       folders: () => model?.folders ?? [],
       folder: byName, folderById: byId, blocked, decorate, openRemove, openMove, openFolderEditor,
-      hasPendingAction: action => [...operations.values()].some(record => record.input.action === action),
+      hasPendingAction,
       keepClosed: name => heldClosed.has(byName(name)?.id),
       async createFolder(name) { return submit("create",{ name },{ folderName: name }); },
       async renameFolder(folder,name,origin) { return submit("rename",{ folderId: folder.id, expectedRevision: folder.revision, name },{ folderId: folder.id, folderName: folder.name, origin, keyboard: true }); },

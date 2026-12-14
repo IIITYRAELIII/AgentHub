@@ -3662,10 +3662,15 @@
     },
     setWorkspaceFolderCatalog(folderNames, folderPlacements = state.folderPlacements) {
       const next = window.AgentHubStreamTabs.workspaceFolderNames([], folderNames);
-      if (sameSnapshotValue(state.folderNames, next) && sameSnapshotValue(state.folderPlacements, folderPlacements)) return;
+      const namesChanged = !sameSnapshotValue(state.folderNames, next);
+      if (!namesChanged && sameSnapshotValue(state.folderPlacements, folderPlacements)) return;
       state.folderNames = next;
       state.folderPlacements = folderPlacements;
-      renderBoard();
+      if (namesChanged) renderBoard();
+      else {
+        boardScopeStripDirty = true;
+        syncVisibleProjection();
+      }
     },
     setSnapshot(payload = {}) {
       const changes = taskBoardSnapshotChanges(state, payload, {
