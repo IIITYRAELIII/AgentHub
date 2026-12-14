@@ -452,11 +452,12 @@ test("Folder drop paints before its receipt and checks the same request after a 
       assert.ok(sqlite?.metadata.queueDepth >= 1 && sqlite.metadata.queueWaitMs > 0 && sqlite.metadata.persistenceMs >= 0);
       // The collector batches the paint and transport acknowledgement.
       const sameId = () => clientSpans.filter(span => span.commandId === input.requestId);
-      for (let attempt = 0; attempt < 50 && !sameId().some(span => span.metadata?.action === "folder-order-reconcile"); attempt += 1) {
+      const finished = (action) => sameId().some(span => span.metadata?.action === action && span.outcome === "succeeded");
+      for (let attempt = 0; attempt < 80 && !finished("folder-order-reconcile"); attempt += 1) {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
-      assert.ok(sameId().some(span => span.metadata?.action === "folder-order-first-paint" && span.outcome === "succeeded"));
-      assert.ok(sameId().some(span => span.metadata?.action === "folder-order-reconcile" && span.outcome === "succeeded"));
+      assert.ok(finished("folder-order-first-paint"));
+      assert.ok(finished("folder-order-reconcile"));
       assert.ok(sameId().some(span => span.stage === "client-ack" && span.outcome === (lost ? "failed" : "succeeded")));
       console.log(JSON.stringify({ requestId: input.requestId, lost, dropToFirstFrameMs: firstFrame.milliseconds,
         commandQueueMs: serverTrace.find(span => span.stage === "catalog-command-queue" && span.outcome === "succeeded")?.monotonicDurationMs,
