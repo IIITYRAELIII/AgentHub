@@ -561,12 +561,19 @@ function exactRequestId(value) {
 function parseWorktrees(value) {
   const records = [];
   let current = null;
-  for (const line of String(value ?? "").split(/\r?\n/u)) {
+  const output = String(value ?? "");
+  for (const line of output.split(output.includes("\0") ? "\0" : /\r?\n/u)) {
     if (line.startsWith("worktree ")) {
       current = { path: line.slice(9), branchRef: null };
       records.push(current);
     } else if (current && line.startsWith("branch ")) {
       current.branchRef = line.slice(7);
+    } else if (current && line.startsWith("HEAD ")) {
+      current.headCommit = line.slice(5);
+    } else if (current && (line === "locked" || line.startsWith("locked "))) {
+      current.locked = true;
+    } else if (!line) {
+      current = null;
     }
   }
   return records;
@@ -708,8 +715,50 @@ async function commitPatchEvidence(repositoryRootValue, parentCommit, commit) {
 
 async function worktreeForBranch(repositoryRootValue, branch) {
   const branchRef = `refs/heads/${branch}`;
-  return parseWorktrees(await runGit(["worktree", "list", "--porcelain"], { cwd: repositoryRootValue }))
+  return parseWorktrees(await runGit(["worktree", "list", "--porcelain", "-z"], { cwd: repositoryRootValue }))
     .find((item) => item.branchRef === branchRef)?.path ?? null;
+}
+
+async function assertMissingDeleteWorktree(directory) {
+  await assertPlainIsolationPath(path.dirname(directory));
+  const present = await lstat(directory).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (present) throw new Error("Task Delete worktree path still exists");
+}
+
+async function deleteDirectoryIdentity(directory) {
+  await assertPlainIsolationPath(directory);
+  const info = await lstat(directory, { bigint: true }).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info) return null;
+  if (!info.isDirectory() || info.isSymbolicLink() || info.ino === 0n
+      || !samePath(await realpath(directory), directory)) throw Error("Task Delete directory identity changed");
+  return nativePhysicalIdentity(info);
+}
+
+async function assertDeleteRegistration(workspace) {
+  const registrations = parseWorktrees(await runGit(["worktree", "list", "--porcelain", "-z"], { cwd: workspace.repositoryRoot }));
+  const registered = registrations.find(item => samePath(item.path, workspace.projectRoot));
+  if (!registered || registered.branchRef !== `refs/heads/${workspace.branch}` || registered.headCommit !== workspace.headCommit) {
+    throw Error("Task Delete worktree registration changed");
+  }
+  if (registered.locked) throw Error("Task Delete worktree is locked");
+}
+
+async function assertDeleteAdmin(pin) {
+  const adminIdentity = await deleteDirectoryIdentity(pin.adminPath);
+  if (!adminIdentity || JSON.stringify(adminIdentity) !== JSON.stringify(pin.adminIdentity)) {
+    throw Error("Task Delete Git administration directory changed");
+  }
+  const backPointer = path.join(pin.adminPath, "gitdir");
+  if (!(await lstat(backPointer)).isFile()
+      || !samePath(path.resolve(pin.adminPath, (await readFile(backPointer, "utf8")).trim()), path.join(pin.projectRoot, ".git"))) {
+    throw Error("Task Delete Git registration back-pointer changed");
+  }
 }
 
 async function commitDirtyWorktree(worktreeRoot, message, { lease = null } = {}) {
@@ -7549,7 +7598,7 @@ export class TaskGitWorkspaceService {
     };
   }
 
-  async describe(taskId) {
+  async describe(taskId, { omitWorktrees = [] } = {}) {
     const id = normalizedTaskId(taskId);
     const custody = this.#claimNamespace(id);
     if (custody) {
@@ -7569,6 +7618,7 @@ export class TaskGitWorkspaceService {
     const workspaces = [];
     for (const entry of entries.filter(item => item.isDirectory() && /^[a-f0-9]{12}$/u.test(item.name))) {
       const projectRoot = path.join(root, entry.name);
+      if (omitWorktrees.some(item => samePath(item.projectRoot, projectRoot))) continue;
       const branch = await gitMaybe(["branch", "--show-current"], { cwd: projectRoot });
       if (!branch) continue;
       const status = await runGit(["status", "--porcelain=v1", "--untracked-files=all"], { cwd: projectRoot });
@@ -8523,12 +8573,13 @@ export class TaskGitWorkspaceService {
   }
 
   async cleanupPreview(taskId, { gitReferences = [], squashAbsorbedBy = null, publishedDelivery = null, manualCleanup = null,
-    archiveTaskNumber = null } = {}) {
+    archiveTaskNumber = null, confirmedDelete = null } = {}) {
     const id = normalizedTaskId(taskId);
     if (this.#claimNamespace(id)) {
       throw new Error("Task cleanup blocked: independent custody history/WIP requires its artifact owner's verified retirement");
     }
-    const workspaces = await this.describe(id);
+    if (confirmedDelete) await assertPlainIsolationPath(path.join(this.taskWorktreesRoot, id));
+    const workspaces = await this.describe(id, { omitWorktrees: confirmedDelete?.startedWorktrees });
     if (archiveTaskNumber !== null) {
       for (const reference of gitReferences) {
         if (reference.branch !== taskBranchName(id, reference.projectRoot)
@@ -8683,8 +8734,9 @@ export class TaskGitWorkspaceService {
       ...(manual ? { publishedCleanupReferences: references.filter(r => r.artifactOnly), manualCleanup,
         manualDelivery: manualCleanup.source.manualDelivery, staleWorktrees: manual.staleWorktrees } : {}),
       dirty: workspaces.some((item) => item.dirty),
-      retainedIgnored: workspaces.filter(item => item.ignoredPaths.length)
+      retainedIgnored: confirmedDelete ? [] : workspaces.filter(item => item.ignoredPaths.length)
         .map(item => ({ projectRoot: item.projectRoot, paths: item.ignoredPaths })),
+      ...(confirmedDelete ? { deleteWorktreeContents: true } : {}),
       unpublished: [...references.filter((item) => !item.published || !item.branchPublished), ...unpublishedWorktrees],
       deleting: uniqueDeleting,
       ...(squashTransfer ? { squashTransfer } : {}),
@@ -8692,17 +8744,33 @@ export class TaskGitWorkspaceService {
   }
 
   async confirmedDeleteResumePreviewOwned(params = {}) {
-    const { task, prior, preservedFiles, lease } = params;
+    const { task, prior, preservedFiles, startedWorktrees = [], lease } = params;
     await requiredGuardLease(lease).assertOwned();
     const cleanupReferences = [...task.gitReferences];
     for (const w of prior.workspaces) if (!cleanupReferences.some(r => samePath(r.projectRoot, w.repositoryRoot) && r.branch === w.branch)) {
       cleanupReferences.push({ projectRoot: w.repositoryRoot, branch: w.branch, resultCommit: w.headCommit, cleanupOnly: true });
     }
-    const cleanup = await this.cleanupPreview(task.id, { gitReferences: cleanupReferences, squashAbsorbedBy: task.squashAbsorbedBy });
+    const confirmedDelete = prior.deleteWorktreeContents ? { taskNumber: task.taskNumber, startedWorktrees } : null;
+    for (const pin of startedWorktrees) {
+      if (!confirmedDelete || !prior.workspaces.some(w => samePath(w.projectRoot, pin.projectRoot)
+          && samePath(w.repositoryRoot, pin.repositoryRoot) && w.branch === pin.branch && w.headCommit === pin.headCommit)) {
+        throw Error("Original Delete worktree is outside the confirmed plan");
+      }
+      const remaining = await deleteDirectoryIdentity(pin.projectRoot);
+      if (remaining) {
+        if (JSON.stringify(remaining) !== JSON.stringify(pin.directoryIdentity)) throw Error("Task Delete directory identity changed");
+        await assertDeleteRegistration(pin);
+        await assertDeleteAdmin(pin);
+      }
+    }
+    const cleanup = await this.cleanupPreview(task.id, {
+      gitReferences: cleanupReferences, squashAbsorbedBy: task.squashAbsorbedBy, confirmedDelete,
+    });
     const withoutIgnored = value => { const { ignoredPaths, ...rest } = value; return rest; };
     const refPin = r => JSON.stringify([r.projectRoot, r.branch, r.resultCommit]);
     if (cleanup.retainedIgnored.length || cleanup.workspaces.some(w => !prior.workspaces.some(p =>
-      JSON.stringify(withoutIgnored(w)) === JSON.stringify(withoutIgnored(p))))
+      JSON.stringify(withoutIgnored(w)) === JSON.stringify(withoutIgnored(p))
+      && (!confirmedDelete || w.ignoredPaths.every(item => p.ignoredPaths.includes(item)))))
         || cleanup.deleting.some(d => !prior.deleting.some(p => JSON.stringify(d) === JSON.stringify(p)))
         || cleanup.gitReferences.some(r => ![...prior.gitReferences, ...prior.workspaces.map(w => ({
           projectRoot: w.repositoryRoot, branch: w.branch, resultCommit: w.headCommit, branchHeadCommit: w.headCommit,
@@ -8716,6 +8784,19 @@ export class TaskGitWorkspaceService {
 
   async cleanup(taskId, options = {}) {
     return this.withTaskLock(taskId, (lease) => this.cleanupOwned(taskId, { ...options, lease }));
+  }
+
+  async #removeConfirmedDeleteWorktree(pin, lease) {
+    await assertDeleteRegistration(pin);
+    await assertDeleteAdmin(pin);
+    const remaining = await deleteDirectoryIdentity(pin.projectRoot);
+    if (remaining) {
+      if (JSON.stringify(remaining) !== JSON.stringify(pin.directoryIdentity)) throw Error("Task Delete directory identity changed");
+      await lease.assertOwned();
+      // Git for Windows follows directory junctions during recursive removal.
+      await rm(pin.projectRoot, { recursive: true });
+    }
+    await assertMissingDeleteWorktree(pin.projectRoot);
   }
 
   async #legacyCloseIntegrateCaptures(id, repositories) {
@@ -8926,7 +9007,7 @@ export class TaskGitWorkspaceService {
   async cleanupOwned(taskId, {
     allowDirty = false, requirePublished = false, gitReferences = [], squashAbsorbedBy = null,
     expectedPreview = null, lease = null, publishedDelivery = null, preservation = null, manualCleanup = null,
-    archiveTaskNumber = null,
+    archiveTaskNumber = null, confirmedDelete = null,
   } = {}) {
     await requiredGuardLease(lease).assertOwned();
     const id = normalizedTaskId(taskId);
@@ -8943,7 +9024,8 @@ export class TaskGitWorkspaceService {
       if (!state) throw Error("Missing manual cleanup owner");
       state.allowMissing = true; // Only after the caller persisted the original cleanup intent.
     }
-    const preview = await this.cleanupPreview(id, { gitReferences, squashAbsorbedBy, publishedDelivery, manualCleanup, archiveTaskNumber });
+    const previewOptions = { gitReferences, squashAbsorbedBy, publishedDelivery, manualCleanup, archiveTaskNumber, confirmedDelete };
+    const preview = await this.cleanupPreview(id, previewOptions);
     if (expectedPreview) {
       const expectedPublication = JSON.stringify((expectedPreview.gitReferences ?? []).map((item) => ({
         projectRoot: item.projectRoot,
@@ -8962,7 +9044,9 @@ export class TaskGitWorkspaceService {
       }
     }
     const workspaces = preview.workspaces;
-    if (preview.retainedIgnored.length) throw new Error("Task cleanup blocked: ignored local data requires its artifact owner's verified retirement");
+    if (preview.retainedIgnored.length) {
+      throw new Error("Task cleanup blocked: ignored local data requires its artifact owner's verified retirement");
+    }
     if (!allowDirty && preview.dirty) throw new Error("Task cleanup blocked: managed worktree is dirty");
     if (requirePublished && preview.unpublished.length) {
       throw new Error("Task cleanup blocked: exact result or current branch/worktree head is not contained in published main");
@@ -8974,7 +9058,7 @@ export class TaskGitWorkspaceService {
       ...(manualCleanup ? { staleWorktrees: value.staleWorktrees.filter(item => samePath(item.repositoryRoot, repoRoot)) } : {}),
     });
     const assertCurrentRepository = async (repoRoot) => {
-      const current = await this.cleanupPreview(id, { gitReferences, squashAbsorbedBy, publishedDelivery, manualCleanup, archiveTaskNumber });
+      const current = await this.cleanupPreview(id, previewOptions);
       if (JSON.stringify(repositoryEvidence(current, repoRoot)) !== JSON.stringify(repositoryEvidence(preview, repoRoot))) {
         throw new Error("Task cleanup blocked: branch or worktree changed after confirmation");
       }
@@ -8984,6 +9068,9 @@ export class TaskGitWorkspaceService {
     if (expectedPreview && JSON.stringify(expectedPreview) !== JSON.stringify(preview)) {
       throw new Error("Task cleanup blocked: branch or worktree changed after confirmation");
     }
+    if (confirmedDelete) {
+      for (const workspace of workspaces) await assertDeleteRegistration(workspace);
+    }
     const cleanedRepositories = new Set();
     for (const workspace of workspaces) {
       await lease.assertOwned();
@@ -8992,7 +9079,30 @@ export class TaskGitWorkspaceService {
       const repoKey = taskRepositoryKey(repoRoot);
       await this.#withClearDevLock(repoRoot, lease, async (ownedLease) => {
         await assertCurrentRepository(repoRoot);
-        await this.#runOwned(["worktree", "remove", ...(allowDirty ? ["--force"] : []), workspace.projectRoot], {
+        if (confirmedDelete) {
+          await assertPlainIsolationPath(workspace.projectRoot);
+          const repository = await this.managedRepositoryRoot(workspace.projectRoot, { taskId: id, taskNumber: confirmedDelete.taskNumber });
+          if (!repository || !samePath(repository, repoRoot)) {
+            throw new Error("Task Delete worktree ownership changed");
+          }
+          await assertDeleteRegistration(workspace);
+          const [adminPath, commonPath] = await Promise.all([
+            runGit(["rev-parse", "--absolute-git-dir"], { cwd: workspace.projectRoot }),
+            runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: workspace.projectRoot }),
+          ]);
+          if (!samePath(path.dirname(adminPath), path.join(commonPath, "worktrees"))) throw Error("Task Delete Git administration directory changed");
+          const pin = {
+            projectRoot: workspace.projectRoot, repositoryRoot: repoRoot, branch: workspace.branch, headCommit: workspace.headCommit,
+            directoryIdentity: await deleteDirectoryIdentity(workspace.projectRoot), adminPath,
+            adminIdentity: await deleteDirectoryIdentity(adminPath),
+          };
+          if (!pin.directoryIdentity) throw Error("Task Delete directory identity changed");
+          await assertDeleteAdmin(pin);
+          await ownedLease.assertOwned();
+          await confirmedDelete.recordWorktree(pin);
+          await this.#removeConfirmedDeleteWorktree(pin, ownedLease);
+        }
+        await this.#runOwned(["worktree", "remove", ...(allowDirty && !confirmedDelete ? ["--force"] : []), workspace.projectRoot], {
           cwd: repoRoot, timeoutMs: 120_000, lease: ownedLease,
         });
         await ownedLease.assertOwned();
@@ -9027,9 +9137,24 @@ export class TaskGitWorkspaceService {
         const stale = preview.staleWorktrees?.find(item => samePath(item.repositoryRoot, repoRoot) && item.branch === branch);
         if (stale) await this.#runOwned(["worktree", "remove", stale.projectRoot], { cwd: repoRoot, lease: ownedLease });
         if (branch && await branchExists(repoRoot, branch)) {
-          if (await worktreeForBranch(repoRoot, branch)) throw new Error("Task cleanup blocked: branch is still checked out");
           const expectedHead = [...preview.gitReferences, ...(preview.publishedCleanupReferences ?? [])].find((item) => samePath(item.projectRoot, repoRoot) && item.branch === branch)?.branchHeadCommit;
           if (!expectedHead) throw new Error("Task cleanup blocked: branch appeared after confirmation");
+          const registered = await worktreeForBranch(repoRoot, branch);
+          const started = confirmedDelete?.startedWorktrees?.find(w => samePath(w.repositoryRoot, repoRoot) && w.branch === branch);
+          if (!registered && started) await assertMissingDeleteWorktree(started.projectRoot);
+          if (registered) {
+            const prior = confirmedDelete?.priorWorkspaces?.find(w => samePath(w.repositoryRoot, repoRoot)
+              && w.branch === branch && w.headCommit === expectedHead && samePath(w.projectRoot, registered));
+            if (!prior || !pathInside(root, prior.projectRoot)) throw new Error("Task cleanup blocked: branch is still checked out");
+            if (started) await this.#removeConfirmedDeleteWorktree(started, ownedLease);
+            else {
+              await assertMissingDeleteWorktree(prior.projectRoot);
+              await assertDeleteRegistration(prior);
+            }
+            await this.#runOwned(["worktree", "remove", prior.projectRoot], {
+              cwd: repoRoot, timeoutMs: 120_000, lease: ownedLease,
+            });
+          }
           await this.#runOwned(["update-ref", "-d", `refs/heads/${branch}`, expectedHead], { cwd: repoRoot, lease: ownedLease });
         }
         await this.#runOwned(["update-ref", "-d", this.#custodyBaseRef(id, repoKey)], {

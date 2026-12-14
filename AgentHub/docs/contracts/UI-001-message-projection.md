@@ -252,9 +252,11 @@ An ambiguous creation retains its original artifact/request/TTL envelope.
 
 Task cleanup confirmation projects ignored local paths directly from the owning
 server preview, separately from Git clean/dirty state. The existing scrollable
-preview exposes those preserved paths without deriving deletion authority in
-the browser; cancellation sends no mutation and confirmation retains the exact
-server cleanup token (ADR-0126).
+preview identifies those paths as preserved for preserving cleanup and as removed
+for a Delete preview with worktree-contents authority. Delete confirmation names
+the whole working folder and its local files. The browser sends no mutation on
+cancel and submits the exact server cleanup token on confirmation
+(ADR-0126, ADR-HUB-741).
 
 Durable command state and terminal revision override the original intake receipt
 on live refresh, SSE reconnect and reload. Historical provider acceptance does
@@ -1425,6 +1427,9 @@ and final snapshot follow canonical success only. Preview/confirmation keep
 their existing token and separate explicit command identities. A transport ACK
 is recorded once even if later work fails. A lost worker observation does not
 become fabricated failure, NO_EFFECT or permission to replay.
+When Delete has removed the card and the original receipt is still settling,
+the exact read returns that pending receipt with an absent card. The client
+continues following the original ID through its terminal outcome (ADR-HUB-741).
 
 ## Workspace file download authority
 

@@ -136,6 +136,17 @@ selection, identity, replay boundaries and the other content proofs remain intac
 
 ## Task working folder and archive (ADR-HUB-466, ADR-HUB-613)
 
+Confirmed Delete removes the card after removing its listed managed worktrees
+with all of their contents, including Git-ignored files. The Git cleanup owner
+checks the exact Task, repository, branch and worktree path before deletion.
+An existing Git worktree lock refuses before removing files. The original
+Delete records the directory and registration identities before removing a
+worktree, so a partial removal can continue only on the same directory.
+It removes the checkout without following directory links and unregisters the
+absent path. The containing directory is removed when empty. External link
+targets, neighboring checkouts and separate artifact owners keep their data.
+See ADR-HUB-741.
+
 Ordinary Close archives the card and removes its managed working directories and
 local Task branches immediately, including dirty or unpublished work. It
 preserves the Task record and workflow history. Desktop, Web and a bare

@@ -39,7 +39,7 @@ const TASK_MUTATIONS = new Set([
   "completePreparedStartCancellation", "recoverRejectedStart", "markStarted", "complete",
   "commitRetainedArchive", "reassignCard", "setWorkflowStatus", "claim",
   "requestWorkflowStatus", "beginLifecycleTransition", "admitInterruptedAwaitPromotion", "recordWorkflowAdmissionRefusal", "recordUnadmittedAwaitRefusal", "failLifecycleTransition", "resumeConfirmedDeleteTransition",
-  "commitWorkflowTransition", "commitManualWorkflowStatus", "commitSquashTransferTransition", "rollbackWorkflowOutcome", "recordArchivePreview", "finalizeCleanupTransition", "recordTaskTurn",
+  "commitWorkflowTransition", "commitManualWorkflowStatus", "commitSquashTransferTransition", "rollbackWorkflowOutcome", "recordArchivePreview", "recordDeleteWorktree", "finalizeCleanupTransition", "recordTaskTurn",
   "recordTaskGitReference", "adoptLegacyGitReference", "remove", "setCaptureEnabled",
   "updateChecklist", "applyChecklistLinkedTaskAction", "clearAwaitRebuildPending",
 ]);
