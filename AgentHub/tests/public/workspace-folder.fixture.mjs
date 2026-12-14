@@ -40,13 +40,13 @@ export async function catalogFixture({ initialize, baseSnapshot = initialSnapsho
   });
   const commands = createApplicationCommandService({ handlers: new Proxy(actions,{ get: (target,key) => target[key] ?? (() => snapshot()) }) });
   const router = createDesktopApplicationRouter({ commands,
-    handlers: new Proxy({ snapshot, readContextRules: params => raw.contextRuleTarget(params) },
-      { get: (target,key) => target[key] ?? (() => snapshot()) }),
+    handlers: new Proxy({ snapshot },{ get: (target,key) => target[key] ?? (() => snapshot()) }),
     receiptFile: path.join(root,"control-receipts.json"),
   });
   const calls = [];
   const control = async message => {
     calls.push(structuredClone(message));
+    if (message.action === "read-context-rules") return raw.contextRuleTarget(message.params);
     if (message.action === "workspace-folder-preview" && faults.previewFailure) { faults.previewFailure = false; throw new Error("fixture preview unavailable"); }
     if (message.action === "workspace-folder-preview" && faults.previewGate) await faults.previewGate.promise;
     if (message.action === "workspace-folder-result" && faults.readFailure) { faults.readFailure = false; throw new Error("fixture readback unavailable"); }
