@@ -83,14 +83,17 @@ export class WorkspaceFolderCatalog {
   row(id) { return this.db.prepare("SELECT * FROM hub_workspace_folders WHERE id=? AND deleted_at_ms IS NULL").get(id); }
   named(name) { return this.db.prepare("SELECT * FROM hub_workspace_folders WHERE name_key=? AND deleted_at_ms IS NULL").get(keyOf(name)); }
   catalogState() {
+    // Keep both reads in one SQLite snapshot and return the order payload once.
     const rows = this.db.prepare(`
-      SELECT folders.*, ordering.value AS order_json
-      FROM (SELECT (SELECT value FROM hub_workspace_catalog_meta WHERE key=?) AS value) AS ordering
-      LEFT JOIN hub_workspace_folders AS folders ON folders.deleted_at_ms IS NULL
+      SELECT id, name, comment, revision, NULL AS order_json
+      FROM hub_workspace_folders WHERE deleted_at_ms IS NULL
+      UNION ALL
+      SELECT NULL, NULL, NULL, NULL, value FROM hub_workspace_catalog_meta WHERE key=?
     `).all(ORDER_KEY);
     const folders = rows.filter(row => row.id !== null).map(folderOf)
       .sort((a,b) => a.name.localeCompare(b.name,"ru") || a.id.localeCompare(b.id));
-    const order = rows[0].order_json === null ? { generation: 0, placements: [] } : JSON.parse(rows[0].order_json);
+    const orderJson = rows.find(row => row.id === null)?.order_json;
+    const order = orderJson === undefined ? { generation: 0, placements: [] } : JSON.parse(orderJson);
     const liveIds = new Set(folders.map(folder => folder.id));
     const placements = order.placements.filter(({ id }) => liveIds.has(id));
     const catalog = { version: 1, revision: commandFingerprint({ folders, generation: order.generation }), folders, placements };
