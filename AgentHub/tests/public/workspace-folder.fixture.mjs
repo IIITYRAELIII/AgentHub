@@ -48,6 +48,7 @@ export async function catalogFixture({ initialize, baseSnapshot = initialSnapsho
   const calls = [];
   const control = async message => {
     calls.push(structuredClone(message));
+    if (message.action === "read-context-rules") return raw.contextRuleTarget(message.params);
     if (message.action === "workspace-folder-preview" && faults.previewFailure) { faults.previewFailure = false; throw new Error("fixture preview unavailable"); }
     if (message.action === "workspace-folder-preview" && faults.previewGate) await faults.previewGate.promise;
     if (message.action === "workspace-folder-result" && faults.readFailure) { faults.readFailure = false; throw new Error("fixture readback unavailable"); }

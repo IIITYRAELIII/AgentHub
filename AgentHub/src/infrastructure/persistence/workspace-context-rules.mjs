@@ -1,5 +1,12 @@
 export const DEVELOPER_RULES_MAX_BYTES = 32 * 1024;
 
+export class FolderRulesConflict extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
 export function developerRuleContent(value) {
   const content = String(value ?? "");
   if (Buffer.byteLength(content, "utf8") > DEVELOPER_RULES_MAX_BYTES) {
@@ -69,6 +76,33 @@ export class WorkspaceContextRules {
       ON CONFLICT(folder_id) DO UPDATE SET revision=excluded.revision, content=excluded.content
     `).run(id, revision, content);
     return revision;
+  }
+
+  applyFolderDraft(id, draft) {
+    const invalid = () => new FolderRulesConflict("FOLDER_RULES_INVALID", "Проверьте правила папки.");
+    if (!draft || typeof draft !== "object" || Array.isArray(draft)) throw invalid();
+    if (Object.hasOwn(draft, "own")) {
+      const current = this.folderRules(id);
+      const own = draft.own;
+      if (typeof own?.content !== "string" || !Number.isSafeInteger(own.expectedRevision)) throw invalid();
+      if ((current?.revision ?? 0) !== own.expectedRevision) {
+        throw new FolderRulesConflict("FOLDER_RULES_STALE", "Правила папки изменились в другом окне.");
+      }
+      if (Buffer.byteLength(own.content, "utf8") > DEVELOPER_RULES_MAX_BYTES) {
+        throw new FolderRulesConflict("FOLDER_RULES_INVALID", "Текст правил должен занимать не больше 32 КиБ.");
+      }
+      this.updateFolderRules(id, current, own.content);
+    }
+    if (Object.hasOwn(draft, "links")) {
+      if (!Array.isArray(draft.links)) throw invalid();
+      for (const link of draft.links) {
+        if (typeof link?.enabled !== "boolean" || typeof link.ruleId !== "string" || !link.ruleId) throw invalid();
+        if (link.enabled && !this.sharedRule(link.ruleId)) {
+          throw new FolderRulesConflict("FOLDER_RULES_STALE", "Общее правило больше недоступно.");
+        }
+        this.setLink("folder", id, link.ruleId, link.enabled);
+      }
+    }
   }
 
   sharedRules() {

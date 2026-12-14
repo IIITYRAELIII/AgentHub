@@ -1918,14 +1918,15 @@ export class WorkspaceCatalogStore {
     return scopeType === "folder" ? this.#contextRules().folderRules(id) : this.#developerRules(scopeType, id);
   }
 
-  contextRuleTarget({ scopeType, scopeId } = {}) {
+  contextRuleTarget({ scopeType, scopeId, includeLibrary = false } = {}) {
     return this.#readContextRules(() => {
       const scopes = this.#contextRuleScopes(scopeType, scopeId).map(scope => ({
         ...scope,
         own: this.#ownContextRules(scope.scopeType, scope.id),
         links: this.#contextRules().linkedRules(scope.scopeType, scope.id, { includeContent: false }),
       }));
-      return { target: scopes.at(-1), inherited: scopes.slice(0, -1) };
+      return { target: scopes.at(-1), inherited: scopes.slice(0, -1),
+        ...(includeLibrary ? { rules: this.#contextRules().sharedRules() } : {}) };
     });
   }
 

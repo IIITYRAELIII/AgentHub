@@ -377,6 +377,7 @@ async function openFixture(page, {
           "snapshot", "workspace-folder-catalog", "workspace-folder-preview", "workspace-folder-result",
           "mutate-workspace-folder", "move-workspace-to-folder", "rename-workspace-folder",
           "create-workspace", "update-workspace-settings", "rename-workspace", "update-workspace-rules",
+          "read-context-rules",
           "board-column-move", "board-column-comment",
         ].includes(message.action)) {
           void window.__fixtureFolderControl(message).then(result => {

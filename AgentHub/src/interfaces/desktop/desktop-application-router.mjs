@@ -226,7 +226,12 @@ export function createDesktopApplicationRouter({
       "workspace-folder-catalog": (params, context) => dispatch("workspace.folder.catalog", params, context),
       "workspace-folder-preview": (params, context) => dispatch("workspace.folder.preview", params, context),
       "workspace-folder-result": (params, context) => dispatch("workspace.folder.result", params, context),
-      "mutate-workspace-folder": (params, context) => dispatch("workspace.folder.command", params, context),
+      "mutate-workspace-folder": (params, context) => {
+        if (Object.hasOwn(params.payload ?? {}, "rules") && !hasHubOwnerAccess(context)) {
+          throw new Error("Команда доступна владельцу Agent Hub");
+        }
+        return dispatch("workspace.folder.command", params, context);
+      },
       "rename-workspace-folder": (params, context) => dispatch("workspace.folder.rename", params, context),
       "update-workspace-rules": (params, context) => dispatch("workspace.developer-rules.update", params, context),
       "create-workspace": (params, context) => dispatch("workspace.create", params, context),
