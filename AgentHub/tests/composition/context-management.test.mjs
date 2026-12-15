@@ -55,7 +55,7 @@ test("retained rules upgrade in place and folder context follows stable catalog 
     DROP TABLE hub_context_folder_rules;
   `);
   legacy.close();
-  await writeFile(guideFile, "Guide");
+  await writeFile(guideFile, "# Guide\n\nHub overview\n\n## Tools\n\nTool instructions\n");
   await writeFile(globalFile, "Общие\r\nправила");
   const preTurnInstructions = new PreTurnInstructionStore({ guideFile, globalFile });
   await preTurnInstructions.loadGuide();
@@ -108,6 +108,25 @@ test("retained rules upgrade in place and folder context follows stable catalog 
   assert.equal(claude.provider, "claude");
   assert.equal(await dispatch("claude", other.id, null), `${claude.content}\n\n${turnContext}`);
   assert.doesNotMatch(claude.content, /workspace_folder_instructions|Общий текст/u);
+
+  await preTurnInstructions.setGuideSection({ id: "tools", enabled: false });
+  for (const item of [stream, neighbor, other]) {
+    const { provider, content } = await preview(item.id);
+    assert.match(content, /Hub overview/u);
+    assert.doesNotMatch(content, /Tool instructions/u);
+    assert.equal(provider === "opencode"
+      ? await resolveOpenCodeSystemInstructions({ ...scope, streamId: item.id })
+      : await dispatch(provider, item.id, null),
+    provider === "opencode" ? content : `${content}\n\n${turnContext}`);
+  }
+  await preTurnInstructions.setGuideSection({ id: "intro", enabled: false });
+  const noGuide = await preview(stream.id);
+  assert.doesNotMatch(noGuide.content, /agent_hub_guide/u);
+  assert.match(noGuide.content, /global_pre_turn_instructions/u);
+  assert.equal(await dispatch("codex", stream.id, "first-thread"), `${noGuide.content}\n\n${turnContext}`);
+  await preTurnInstructions.setGuideSection({ id: "intro", enabled: true });
+  await preTurnInstructions.setGuideSection({ id: "tools", enabled: true });
+  assert.equal((await preview(stream.id)).content, codex.content);
 
   await catalog.saveContextSharedRule({ ...shared, content: "Обновлённый общий текст", expectedRevision: 1 });
   await assert.rejects(catalog.saveContextSharedRule({ ...shared, expectedRevision: 1 }), /изменились/u);

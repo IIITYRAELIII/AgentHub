@@ -3,10 +3,9 @@
   display: none;
   flex: 1 1 auto;
   margin-inline: auto;
-  max-width: 88rem;
   min-width: 0;
-  padding: clamp(0.85rem, 2vw, 1.75rem) clamp(0.65rem, 2vw, 1.75rem) 3rem;
-  width: 100%;
+  padding-block: clamp(0.85rem, 2vw, 1.75rem) 3rem;
+  width: 80%;
 }
 
 html[data-view="context"] .context-rules-view { display: block; }
@@ -19,7 +18,9 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
 .context-rules-view h1 { font-size: clamp(1.35rem, 2.5vw, 1.85rem); margin: 0 0 1rem; }
 .context-rules-view h2 { font-size: 1.15rem; margin: 0; overflow-wrap: anywhere; }
 .context-rules-view h3 { font-size: 0.95rem; margin: 1.25rem 0 0.5rem; }
-.context-rules-global { display: grid; gap: 0.45rem; }
+.context-rules-edit, .context-rules-global { display: grid; gap: 0.65rem; }
+.context-rules-disclosure > summary { cursor: pointer; font-weight: 600; }
+.context-rules-disclosure[open] > summary { margin-bottom: 0.8rem; }
 .context-rules-sections, .context-rules-head, .context-rules-inline {
   align-items: baseline;
   display: flex;
@@ -27,7 +28,6 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   gap: 0.5rem;
 }
 .context-rules-head { justify-content: space-between; }
-.context-rules-sections { margin-top: 1.25rem; }
 .context-rules-sections button[aria-pressed="true"] {
   background: var(--accent-soft);
   border-color: var(--accent-line);
@@ -60,14 +60,20 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.context-rules-view .root-agents-input { min-height: 10rem; }
+.context-rules-view .root-agents-input {
+  box-sizing: border-box;
+  field-sizing: content;
+  min-height: 6rem;
+  resize: none;
+}
 .context-rules-tree {
   display: grid;
   gap: 0.12rem;
   margin-top: 0.55rem;
-  max-height: min(54vh, 38rem);
-  overflow: auto;
 }
+.context-rules-tree ul { list-style: none; margin: 0; padding: 0; }
+.context-rules-tree li > ul { border-inline-start: 1px solid var(--line); margin-inline-start: 0.8rem; padding-inline-start: 0.55rem; }
+.context-rules-tree-row { display: flex; align-items: flex-start; min-width: 0; }
 .context-rules-tree button {
   background: transparent;
   border: 1px solid transparent;
@@ -82,6 +88,8 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   text-align: start;
 }
 .context-rules-tree button small { color: var(--text-muted); }
+.context-rules-tree .context-rules-tree-select { flex: 1 1 auto; min-width: 0; }
+.context-rules-tree .context-rules-tree-toggle { flex: 0 0 1.7rem; padding-inline: 0.3rem; color: var(--text-soft); }
 .context-rules-tree button:hover { background: var(--surface-2); }
 .context-rules-tree button[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent-line); }
 .context-rules-list { list-style: none; margin: 0 0 0.55rem; padding: 0; }
@@ -111,8 +119,33 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   padding: 0.75rem;
   white-space: pre-wrap;
 }
+.context-guide-sections { display: grid; gap: 0.4rem; }
+.context-guide-section { position: relative; border-top: 1px solid var(--line); }
+.context-guide-section summary { cursor: pointer; padding: 0.75rem 3rem 0.75rem 0; }
+.context-rules-view .context-guide-section input[type="checkbox"] {
+  position: absolute;
+  inset: 0.7rem 0.5rem auto auto;
+  appearance: none;
+  width: 2.25rem;
+  min-height: 0;
+  height: 1.25rem;
+  margin: 0;
+  padding: 0;
+  border-radius: 1rem;
+  background: radial-gradient(circle at 0.55rem center, var(--text-muted) 0.33rem, transparent 0.36rem), var(--surface-2);
+  cursor: pointer;
+}
+.context-rules-view .context-guide-section input:checked {
+  background: radial-gradient(circle at calc(100% - 0.55rem) center, var(--accent) 0.33rem, transparent 0.36rem), var(--accent-soft);
+  border-color: var(--accent-line);
+}
+.context-rules-view .context-guide-section input:disabled { cursor: default; }
+.context-guide-section[data-section-disabled] summary { color: var(--text-muted); }
+.context-rules-preview .context-rules-inline { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; }
 
 @media (max-width: 47rem) {
+  .context-rules-view { padding-inline: clamp(0.65rem, 2vw, 1.75rem); width: 100%; }
   .context-rules-columns { grid-template-columns: minmax(0, 1fr); }
-  .context-rules-tree { max-height: min(31vh, 20rem); }
+  .context-rules-preview .context-rules-inline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .context-rules-preview .context-rules-inline button { justify-self: start; }
 }

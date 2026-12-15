@@ -668,16 +668,25 @@ test("generic annotation canonical Guide reaches the read-only rendered editor a
     const store=new PreTurnInstructionStore({guideFile:fileURLToPath(new URL('../../AGENT_HUB_GUIDE.md',import.meta.url)),globalFile:path.join(temp,'global.md')});
     await store.loadGuide(); const snapshot=await store.snapshot();
     await openWebApp(page);
-    const observed=await page.evaluate(snapshot=>{
-      window.AgentHubPreTurnInstructionsEditor.setSnapshot(snapshot);
-      const input=document.querySelector('[data-agent-hub-guide-input]');
+    await page.evaluate(snapshot=>{
+      document.addEventListener('agenthub:pre-turn-instructions-read', event => {
+        window.AgentHubPreTurnInstructionsEditor.finishGuideRead(event.detail.guideVisit, { snapshot });
+      }, { once: true });
+      document.querySelector('[data-agent-hub-guide]').open = true;
+    },snapshot);
+    await page.locator('[data-agent-hub-guide] input[role="switch"]').first().waitFor({ state: 'attached' });
+    const observed=await page.evaluate(()=>{
+      const sections=[...document.querySelectorAll('[data-agent-hub-guide] [data-guide-section]')].map(row=>({
+        content:row.querySelector('pre').textContent,
+        readOnly:row.querySelector('input').disabled,
+      }));
       const api=window.AgentHubMessageLifecycle;
       const prompt=api.responseAnnotationPrompt('Check',[{text:'Exact quote',annotation:'Exact comment'}]);
-      return {guide:input.value,readOnly:input.readOnly,prompt,
+      return {sections,prompt,
         modern:api.embeddedResponseAnnotations(prompt),legacy:api.embeddedResponseAnnotations(prompt.replace('## My request:','## My request for Codex:'))};
-    },snapshot);
-    assert.equal(observed.guide,snapshot.guide.content); assert.equal(observed.readOnly,true);
-    assert.equal(observed.guide.split('Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.').length,2);
+    });
+    assert.deepEqual(observed.sections,snapshot.guideSections.map(({content})=>({content,readOnly:true})));
+    assert.equal(observed.sections.map(({content})=>content).join('\n').split('Reuse installed dependencies when the lockfile, runtime and platform requirements match; do not create a copy per Task. After successful transfer and verification, remove temporary Git bundles and copies through their owning cleanup mechanism; preserve unique work and required evidence.').length,2);
     assert.ok(observed.prompt.includes('earlier assistant response')); assert.ok(observed.prompt.includes('## My request:\nCheck'));
     assert.deepEqual(observed.modern,observed.legacy); assert.equal(observed.modern.request,'Check');
     assert.deepEqual(observed.modern.annotations,[{text:'Exact quote',annotation:'Exact comment'}]);

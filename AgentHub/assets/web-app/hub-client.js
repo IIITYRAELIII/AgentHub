@@ -8540,13 +8540,30 @@ document.addEventListener("agenthub:root-agents-read", () => void (async () => {
     agentHub.toast(hubErrorMessage(error));
   }
 })());
-document.addEventListener("agenthub:pre-turn-instructions-read", () => void (async () => {
+document.addEventListener("agenthub:pre-turn-instructions-read", (event) => void (async () => {
+  const editor = window.AgentHubPreTurnInstructionsEditor;
+  const { guideVisit } = event.detail;
+  try {
+    const snapshot = await control("read-pre-turn-instructions");
+    if (guideVisit) editor?.finishGuideRead(guideVisit, { snapshot });
+    else editor?.setGlobalDocument(snapshot.global);
+  } catch (error) {
+    const message = hubErrorMessage(error);
+    if (guideVisit) editor?.finishGuideRead(guideVisit, { error: message });
+    else {
+      editor?.setError(message);
+      agentHub.toast(message);
+    }
+  }
+})());
+document.addEventListener("agenthub:hub-guide-section-update", (event) => void (async () => {
   const editor = window.AgentHubPreTurnInstructionsEditor;
   try {
-    editor?.setSnapshot(await control("read-pre-turn-instructions"));
+    const result = await control("set-hub-guide-section", event.detail);
+    editor?.finishGuideSave({ sections: result.sections });
+    contextRules?.refreshPreview();
   } catch (error) {
-    editor?.setError(hubErrorMessage(error));
-    agentHub.toast(hubErrorMessage(error));
+    editor?.finishGuideSave({ error: hubErrorMessage(error) });
   }
 })());
 document.addEventListener("agenthub:global-pre-turn-update", (event) => void (async () => {

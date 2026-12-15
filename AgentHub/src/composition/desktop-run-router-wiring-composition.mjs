@@ -305,6 +305,7 @@ export function createDesktopRunRouterWiring({
       submitProviderLoginCode: services.submitProviderLoginCode,
       cancelProviderLogin: services.cancelProviderLogin,
       readPreTurnInstructions: services.readPreTurnInstructions,
+      setHubGuideSection: services.setHubGuideSection,
       readContextRules: services.readContextRules,
       previewContextRules: services.previewContextRules,
       saveContextRules: services.saveContextRules,

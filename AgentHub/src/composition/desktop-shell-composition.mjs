@@ -749,6 +749,7 @@ export function createDesktopShellComposition({
       submitProviderLoginCode: (params) => serverControlController.submitProviderLoginCode(params),
       cancelProviderLogin: (params) => serverControlController.cancelProviderLogin(params),
       readPreTurnInstructions: () => serverControlController.readPreTurnInstructions(),
+      setHubGuideSection: (params) => serverControlController.setHubGuideSection(params),
       readContextRules: (params) => {
         if (params.ruleId != null) return workspaceCatalogStore.contextSharedRule(params.ruleId);
         if (params.scopeType != null) return workspaceCatalogStore.contextRuleTarget(params);
