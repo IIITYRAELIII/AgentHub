@@ -23,7 +23,7 @@
   }
 
   const guide = document.querySelector("[data-agent-hub-guide]");
-  const guideInput = guide?.querySelector("[data-agent-hub-guide-input]");
+  const guideSections = guide?.querySelector("[data-agent-hub-guide-sections]");
   const guideStatus = guide?.querySelector("[data-agent-hub-guide-status]");
   const globalEditor = document.querySelector("[data-global-pre-turn-editor]");
   const globalInput = globalEditor?.querySelector("[data-global-pre-turn-input]");
@@ -34,6 +34,61 @@
   let maximumBytes = DEFAULT_MAXIMUM_BYTES;
   let loaded = false;
   let loading = false;
+  let guideEditable = false;
+  let guideSectionsLoaded = false;
+  let savingGuideSection = false;
+
+  function setGuideSections(sections, { editable = guideEditable } = {}) {
+    guideEditable = editable;
+    savingGuideSection = false;
+    if (!guideSections) return;
+    const existing = new Map([...guideSections.children].map(row => [row.dataset.guideSection, row]));
+    const rows = sections.map(section => {
+      let row = existing.get(section.id);
+      if (!row) {
+        row = document.createElement("div");
+        row.className = "context-guide-section";
+        row.dataset.guideSection = section.id;
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = section.title;
+        const content = document.createElement("pre");
+        content.className = "context-rules-output";
+        content.textContent = section.content;
+        details.append(summary, content);
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.setAttribute("role", "switch");
+        toggle.setAttribute("aria-label", section.title);
+        toggle.dataset.guideSectionToggle = section.id;
+        row.append(details, toggle);
+      }
+      const toggle = row.querySelector("input");
+      toggle.defaultChecked = section.enabled;
+      toggle.checked = section.enabled;
+      toggle.disabled = !guideEditable;
+      row.toggleAttribute("data-section-disabled", !section.enabled);
+      return row;
+    });
+    if (rows.length !== existing.size || rows.some((row, index) => guideSections.children[index] !== row)) {
+      guideSections.replaceChildren(...rows);
+    }
+    guideSectionsLoaded = true;
+    guideStatus.textContent = "";
+    guideStatus.removeAttribute("data-error");
+  }
+
+  function setGuideError(message) {
+    savingGuideSection = false;
+    for (const toggle of guideSections?.querySelectorAll("input") ?? []) {
+      toggle.checked = toggle.defaultChecked;
+      toggle.disabled = !guideEditable;
+    }
+    if (guideStatus) {
+      guideStatus.textContent = message;
+      guideStatus.setAttribute("data-error", "");
+    }
+  }
 
   function renderGlobal() {
     if (!globalInput || !globalSave || !globalDiscard || !globalStatus) return;
@@ -49,10 +104,9 @@
   function setLoading(value) {
     loading = Boolean(value);
     const isLoading = loading;
-    if (guideInput) guideInput.disabled = isLoading || !loaded;
     if (globalInput) globalInput.disabled = isLoading || !loaded;
     if (isLoading) {
-      if (guideStatus) guideStatus.textContent = "Загрузка…";
+      if (guideStatus && !guideSectionsLoaded) guideStatus.textContent = "Загрузка…";
       if (globalStatus) globalStatus.textContent = "Загрузка…";
     } else {
       renderGlobal();
@@ -60,19 +114,15 @@
   }
 
   function setSnapshot(snapshot = {}) {
+    setGuideSections(snapshot.guideSections ?? [], { editable: snapshot.canEditGuide === true });
+    setGlobalDocument(snapshot.global);
+  }
+
+  function setGlobalDocument(documentValue = {}) {
     loading = false;
-    if (guideInput) {
-      guideInput.value = String(snapshot.guide?.content ?? "");
-      guideInput.disabled = false;
-      guideInput.readOnly = true;
-    }
-    if (guideStatus) {
-      guideStatus.textContent = `Только чтение · ${Number(snapshot.guide?.bytes) || 0} байт`;
-      guideStatus.removeAttribute("data-error");
-    }
     if (globalInput) {
-      savedContent = String(snapshot.global?.content ?? "");
-      maximumBytes = Math.max(1, Number(snapshot.global?.maximumBytes) || DEFAULT_MAXIMUM_BYTES);
+      savedContent = String(documentValue.content ?? "");
+      maximumBytes = Math.max(1, Number(documentValue.maximumBytes) || DEFAULT_MAXIMUM_BYTES);
       globalInput.value = savedContent;
       globalInput.disabled = false;
     }
@@ -80,17 +130,10 @@
     renderGlobal();
   }
 
-  function setGlobalDocument(documentValue = {}) {
-    setSnapshot({
-      guide: { content: guideInput?.value ?? "", bytes: utf8Bytes(guideInput?.value ?? "") },
-      global: documentValue,
-    });
-  }
-
   function setError(message) {
     loading = false;
     const text = String(message ?? "Не удалось загрузить инструкции");
-    if (guideStatus) {
+    if (guideStatus && !guideSectionsLoaded) {
       guideStatus.textContent = text;
       guideStatus.setAttribute("data-error", "");
     }
@@ -98,7 +141,6 @@
       globalStatus.textContent = text;
       globalStatus.setAttribute("data-error", "");
     }
-    if (guideInput) guideInput.disabled = !loaded;
     if (globalInput) globalInput.disabled = !loaded;
   }
 
@@ -109,6 +151,14 @@
   }
 
   guide?.addEventListener("toggle", () => { if (guide.open) requestSnapshot(); });
+  guideSections?.addEventListener("change", event => {
+    const toggle = event.target;
+    if (!toggle.dataset.guideSectionToggle || savingGuideSection || !guideEditable) return;
+    savingGuideSection = true;
+    for (const input of guideSections.querySelectorAll("input")) input.disabled = true;
+    guideStatus.textContent = "Сохранение…";
+    dispatch("agenthub:hub-guide-section-update", { id: toggle.dataset.guideSectionToggle, enabled: toggle.checked });
+  });
   globalEditor?.addEventListener("toggle", () => { if (globalEditor.open) requestSnapshot(); });
   globalInput?.addEventListener("input", renderGlobal);
   globalDiscard?.addEventListener("click", () => {
@@ -126,6 +176,8 @@
     DEFAULT_MAXIMUM_BYTES,
     editorState,
     setError,
+    setGuideError,
+    setGuideSections,
     setGlobalDocument,
     setLoading,
     setSnapshot,

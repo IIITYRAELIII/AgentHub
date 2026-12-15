@@ -21,16 +21,20 @@
     const library = get("[data-context-library]");
     const sharedCard = get("[data-context-shared-card]");
     const sharedForm = get("[data-context-shared]");
+    const librarySection = get("[data-context-library-section]");
+    const previewWorkspace = get("[data-context-preview-workspace]");
     const previewStream = get("[data-context-preview-stream]");
     const previewNote = get("[data-context-preview-note]");
     const previewOutput = get("[data-context-preview-output]");
     const sections = [...view.querySelectorAll("[data-context-section]")];
     const panels = [...view.querySelectorAll("[data-context-panel]")];
+    const editorContents = [...view.querySelectorAll("[data-context-editor-content]")];
     const ownDrafts = new Map();
     const sharedDrafts = new Map();
+    const expandedBranches = new Map();
     let catalog = null;
-    let scopes = [];
-    let section = "scopes";
+    let scopeRoots = [];
+    let section = "edit";
     let target = null;
     let shared = null;
     let saving = false;
@@ -55,12 +59,12 @@
 
     function showSection(next) {
       section = next;
-      for (const panel of panels) panel.hidden = !catalog || panel.dataset.contextPanel !== next;
+      for (const panel of panels) panel.hidden = panel.dataset.contextPanel !== next;
+      for (const content of editorContents) content.hidden = !catalog;
       for (const tab of sections) {
         const selected = tab.dataset.contextSection === next;
         tab.setAttribute("aria-pressed", String(selected));
         tab.classList.toggle("ghost", !selected);
-        tab.disabled = !catalog;
       }
     }
 
@@ -72,16 +76,40 @@
 
     function renderTargets() {
       const query = search.value.trim().toLocaleLowerCase("ru");
-      const list = scopes.filter(scope => `${scope.path} ${scopeLabels[scope.scopeType]}`
-        .toLocaleLowerCase("ru").includes(query));
-      targets.replaceChildren(...list.map(scope => {
-        const item = button(scope.name, () => void openTarget(scope));
-        item.append(node("small", [scopeLabels[scope.scopeType], scope.parentPath, scope.archived ? "архив" : ""]
-          .filter(Boolean).join(" · ")));
-        if (target?.scopeType === scope.scopeType && target.id === scope.id) item.setAttribute("aria-current", "true");
-        return item;
-      }));
-      if (catalog && !list.length) targets.append(node("p", "Объекты не найдены."));
+      function branch(scope) {
+        const children = (scope.children ?? []).map(branch).filter(Boolean);
+        const matches = `${scope.path} ${scopeLabels[scope.scopeType]}`.toLocaleLowerCase("ru").includes(query);
+        if (!matches && !children.length) return null;
+        const entry = node("li");
+        const row = node("div");
+        row.className = "context-rules-tree-row";
+        const select = button(scope.name, () => void openTarget(scope), "context-rules-tree-select");
+        select.append(node("small", [scopeLabels[scope.scopeType], scope.archived ? "архив" : ""].filter(Boolean).join(" · ")));
+        const key = scopeKey(scope);
+        if (target && scopeKey(target) === key) select.setAttribute("aria-current", "true");
+        if (children.length) {
+          const nested = node("ul");
+          nested.append(...children);
+          const toggle = button("", () => {
+            setExpanded(nested.hidden);
+            expandedBranches.set(key, !nested.hidden);
+          }, "context-rules-tree-toggle");
+          function setExpanded(expanded) {
+            nested.hidden = !expanded;
+            toggle.setAttribute("aria-expanded", String(expanded));
+            toggle.setAttribute("aria-label", `${expanded ? "Свернуть" : "Развернуть"} ${scope.name}`);
+            toggle.textContent = expanded ? "▾" : "▸";
+          }
+          setExpanded(Boolean(query) || (expandedBranches.get(key) ?? scope.scopeType === "folder"));
+          row.append(toggle);
+          entry.append(row, nested);
+        } else entry.append(row);
+        row.append(select);
+        return entry;
+      }
+      const list = node("ul");
+      list.append(...scopeRoots.map(branch).filter(Boolean));
+      targets.replaceChildren(list.childElementCount ? list : node("p", "Объекты не найдены."));
     }
 
     function renderLibrary() {
@@ -112,27 +140,37 @@
       const unfiled = [];
       for (const workspace of data.workspaces) {
         const folder = roots.get(workspace.folderId);
-        const child = { ...workspace, scopeType: "workspace", parentPath: folder?.path,
+        const child = { ...workspace, scopeType: "workspace",
           path: [folder?.path, workspace.name].filter(Boolean).join(" / "), children: [] };
         workspaces.set(child.id, child);
         (folder?.children ?? unfiled).push(child);
       }
       for (const stream of data.streams) {
         const parent = workspaces.get(stream.workspaceId);
-        parent.children.push({ ...stream, scopeType: "stream", parentPath: parent.path,
+        parent.children.push({ ...stream, scopeType: "stream",
           path: `${parent.path} / ${stream.name}`, archived: stream.archived || parent.archived });
       }
-      const withStreams = entries => entries.flatMap(entry => [entry, ...entry.children]);
-      scopes = [...Array.from(roots.values()).flatMap(folder => [folder, ...withStreams(folder.children)]), ...withStreams(unfiled)];
+      scopeRoots = [...roots.values(), ...unfiled];
       renderTargets();
       renderLibrary();
-      const previous = previewStream.value;
-      previewStream.replaceChildren(option("", "Выбери поток"), ...scopes
-        .filter(scope => scope.scopeType === "stream")
-        .map(scope => option(scope.id, scope.archived ? `${scope.path} (архив)` : scope.path)));
-      if (scopes.some(scope => scope.scopeType === "stream" && scope.id === previous)) previewStream.value = previous;
-      previewStream.disabled = previewStream.options.length === 1;
+      const previousWorkspace = previewWorkspace.value;
+      const previousStream = previewStream.value;
+      previewWorkspace.replaceChildren(option("", "Выбери воркспейс"), ...Array.from(workspaces.values(), workspace =>
+        option(workspace.id, workspace.archived ? `${workspace.path} (архив)` : workspace.path)));
+      if (workspaces.has(previousWorkspace)) previewWorkspace.value = previousWorkspace;
+      previewWorkspace.disabled = !workspaces.size;
+      renderPreviewStreams(previousStream);
       return true;
+    }
+
+    function renderPreviewStreams(previous = "") {
+      const workspaceId = previewWorkspace.value;
+      const streams = catalog?.streams.filter(stream => stream.workspaceId === workspaceId) ?? [];
+      const workspaceArchived = catalog?.workspaces.find(workspace => workspace.id === workspaceId)?.archived;
+      previewStream.replaceChildren(option("", workspaceId ? "Выбери поток" : "Сначала выбери воркспейс"),
+        ...streams.map(stream => option(stream.id, stream.archived || workspaceArchived ? `${stream.name} (архив)` : stream.name)));
+      if (streams.some(stream => stream.id === previous)) previewStream.value = previous;
+      previewStream.disabled = previewStream.options.length === 1;
     }
 
     function syncButtons() {
@@ -216,7 +254,10 @@
 
     async function openShared(id, { discard = false } = {}) {
       const visit = ++sharedVisit;
-      selectSection("library");
+      if (!librarySection.open) {
+        librarySection.open = true;
+        librarySection.scrollIntoView({ block: "nearest" });
+      }
       if (discard) sharedDrafts.delete(id);
       shared = null;
       sharedCard.hidden = true;
@@ -350,13 +391,20 @@
         if (target) await openTarget(target, { preserveStatus: true });
       });
     });
+    previewWorkspace.addEventListener("change", () => {
+      renderPreviewStreams();
+      if (section === "preview") void refreshPreview();
+    });
     previewStream.addEventListener("change", () => {
       if (section === "preview") void refreshPreview();
     });
     get("[data-context-reload-preview]").addEventListener("click", () => void refreshPreview());
     previewTarget.addEventListener("click", () => {
-      previewStream.value = target.id;
-      previewStream.dispatchEvent(new Event("change", { bubbles: true }));
+      const stream = catalog?.streams.find(item => item.id === target.id);
+      if (!stream) return;
+      previewWorkspace.value = stream.workspaceId;
+      previewWorkspace.dispatchEvent(new Event("change", { bubbles: true }));
+      renderPreviewStreams(stream.id);
       selectSection("preview");
     });
 
@@ -367,7 +415,7 @@
           if (!await loadCatalog()) return;
           showSection(section);
           if (section === "preview") await refreshPreview();
-          else if (target && section === "scopes") await openTarget(target);
+          else if (target && section === "edit") await openTarget(target);
           else status.textContent = "";
         } catch (error) {
           catalog = null;

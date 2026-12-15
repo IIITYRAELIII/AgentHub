@@ -10,6 +10,7 @@ const MUTATION_ACTIONS = Object.freeze([
   "resolve-approval", "deferred-input", "restart-server", "restart-package", "resume-package", "retry-startup", "set-autostart",
   "update-server-configuration", "update-root-agents", "update-global-pre-turn-instructions", "compact-context", "create-device-pairing",
   "save-context-rules",
+  "set-hub-guide-section",
   "revoke-device", "submit-bug-report",
   "rename-workspace", "update-workspace-settings", "move-workspace-to-folder", "rename-workspace-folder", "update-workspace-rules", "create-workspace", "archive-workspace", "restore-workspace", "delete-archived-workspace", "create-workspace-from-stream", "merge-workspaces", "rename-stream",
   "archive-stream", "update-stream-settings", "update-stream-rules", "move-stream",
@@ -33,6 +34,7 @@ const CONCURRENT_MUTATION_ACTIONS = Object.freeze([
 
 const OWNER_ACTIONS = Object.freeze([
   "read-context-rules", "preview-context-rules", "save-context-rules",
+  "set-hub-guide-section",
   "restart-package",
   "resume-package",
   "update-server-configuration",
@@ -193,7 +195,11 @@ export function createDesktopApplicationRouter({
         if (!handlers.cancelProviderLogin) throw new Error("Вход в аккаунт недоступен в этой версии");
         return handlers.cancelProviderLogin(params);
       },
-      "read-pre-turn-instructions": handlers.readPreTurnInstructions,
+      "read-pre-turn-instructions": async (params, context) => ({
+        ...await handlers.readPreTurnInstructions(params),
+        canEditGuide: hasHubOwnerAccess(context),
+      }),
+      "set-hub-guide-section": handlers.setHubGuideSection,
       "read-context-rules": handlers.readContextRules,
       "preview-context-rules": handlers.previewContextRules,
       "save-context-rules": handlers.saveContextRules,

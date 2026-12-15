@@ -8467,6 +8467,16 @@ document.addEventListener("agenthub:pre-turn-instructions-read", () => void (asy
     agentHub.toast(hubErrorMessage(error));
   }
 })());
+document.addEventListener("agenthub:hub-guide-section-update", (event) => void (async () => {
+  const editor = window.AgentHubPreTurnInstructionsEditor;
+  try {
+    const result = await control("set-hub-guide-section", event.detail);
+    editor?.setGuideSections(result.sections);
+    contextRules?.refreshPreview();
+  } catch (error) {
+    editor?.setGuideError(hubErrorMessage(error));
+  }
+})());
 document.addEventListener("agenthub:global-pre-turn-update", (event) => void (async () => {
   const editor = window.AgentHubPreTurnInstructionsEditor;
   try {

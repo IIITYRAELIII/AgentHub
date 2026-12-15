@@ -38,10 +38,10 @@ export function resolveCodexThreadSettings(payload, current = {}) {
 }
 
 export function buildCodexDeveloperInstructions({
-  guide = "", global = "", folder = "", workspace = "", stream = "", context = "",
+  guide = "", guideDisabled = false, global = "", folder = "", workspace = "", stream = "", context = "",
 } = {}) {
   const guideContent = String(guide ?? "");
-  if (!guideContent.trim()) throw new Error("Agent Hub Guide is required");
+  if (!guideDisabled && !guideContent.trim()) throw new Error("Agent Hub Guide is required");
   const folderContent = String(folder ?? "");
   const hasFolderRules = Boolean(folderContent.trim());
   const sections = [
@@ -57,8 +57,8 @@ export function buildCodexDeveloperInstructions({
       "Use the User Prompt as the task-specific intent unless it conflicts with system, safety, or developer requirements.",
       "</agent_hub_instruction_precedence>",
     ].join("\n"),
-    `<agent_hub_guide>\n${guideContent}\n</agent_hub_guide>`,
   ];
+  if (!guideDisabled) sections.push(`<agent_hub_guide>\n${guideContent}\n</agent_hub_guide>`);
   const globalContent = String(global ?? "");
   const workspaceContent = String(workspace ?? "");
   const streamContent = String(stream ?? "");

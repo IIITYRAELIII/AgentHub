@@ -1981,113 +1981,121 @@
 
   <main class="context-rules-view" data-context-rules-view aria-labelledby="context-rules-title">
     <h1 id="context-rules-title">Управление контекстом</h1>
-    <div class="context-rules-global">
-      <details class="server-card root-agents-editor" data-agent-hub-guide>
-        <summary class="root-agents-summary">Hub Agent Guide</summary>
-        <div class="root-agents-body">
-          <p class="root-agents-note">Обязательные инструкции текущей версии Agent Hub. Обновляются вместе с релизом.</p>
-          <p class="root-agents-note"><a href="https://github.com/IIITYRAELIII/AgentHub/blob/main/AgentHub/docs/recurring-errors.md"
-            target="_blank" rel="noopener noreferrer">Реестр повторяющихся ошибок разработки Agent Hub</a></p>
-          <textarea class="root-agents-input" data-agent-hub-guide-input spellcheck="false"
-            aria-label="Hub Agent Guide" readonly disabled></textarea>
-          <div class="root-agents-actions">
-            <span class="root-agents-status" data-agent-hub-guide-status>Раскройте блок для загрузки.</span>
-          </div>
-        </div>
-      </details>
-
-      <details class="server-card root-agents-editor" data-global-pre-turn-editor>
-        <summary class="root-agents-summary">Global user instructions</summary>
-        <div class="root-agents-body">
-          <p class="root-agents-note">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
-          <p class="root-agents-note"><strong>Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
-          <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
-            aria-label="Global user instructions" disabled></textarea>
-          <div class="root-agents-actions">
-            <button type="button" class="chip-button" data-global-pre-turn-save disabled>Сохранить</button>
-            <button type="button" class="chip-button ghost" data-global-pre-turn-discard disabled>Отменить</button>
-            <span class="root-agents-status" data-global-pre-turn-status>Раскройте редактор для загрузки.</span>
-          </div>
-        </div>
-      </details>
-
-      <details class="server-card root-agents-editor" data-root-agents-editor>
-        <summary class="root-agents-summary">AGENTS.md</summary>
-        <div class="root-agents-body">
-          <p class="root-agents-note">Корневые инструкции рабочего пространства для агентов.</p>
-          <textarea class="root-agents-input" data-root-agents-input spellcheck="false"
-            aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
-          <div class="root-agents-actions">
-            <button type="button" class="chip-button" data-root-agents-save disabled>Сохранить</button>
-            <button type="button" class="chip-button ghost" data-root-agents-discard disabled>Отменить</button>
-            <span class="root-agents-status" data-root-agents-status>Раскройте редактор для загрузки.</span>
-          </div>
-        </div>
-      </details>
-    </div>
-
-    <div class="context-rules-sections" role="group" aria-label="Управление контекстом">
-      <button type="button" class="chip-button" data-context-section="scopes" aria-pressed="true" disabled>Папки, воркспейсы и потоки</button>
-      <button type="button" class="chip-button ghost" data-context-section="library" aria-pressed="false" disabled>Правила</button>
-      <button type="button" class="chip-button ghost" data-context-section="preview" aria-pressed="false" disabled>Предпросмотр</button>
+    <div class="context-rules-sections" role="group" aria-label="Страницы контекста">
+      <button type="button" class="chip-button" data-context-section="edit" aria-pressed="true">Редактирование</button>
+      <button type="button" class="chip-button ghost" data-context-section="preview" aria-pressed="false">Предпросмотр</button>
     </div>
     <p class="root-agents-status" data-context-status role="status"></p>
 
-    <div class="context-rules-columns" data-context-panel="scopes" hidden>
-      <section class="server-card context-rules-sidebar" aria-label="Папки, воркспейсы и потоки">
-        <label>Найти объект
-          <input type="search" data-context-search placeholder="Папка, воркспейс или поток">
-        </label>
-        <div class="context-rules-tree" data-context-targets></div>
-      </section>
-      <section class="server-card" data-context-target-card aria-labelledby="context-target-title" hidden>
-        <header class="context-rules-head">
-          <h2 id="context-target-title" data-context-target-title></h2>
-          <button type="button" class="chip-button ghost" data-context-preview-target hidden>Предпросмотр</button>
-        </header>
-        <form data-context-own>
-          <label>Собственные правила
-            <textarea class="root-agents-input" name="content" spellcheck="false"></textarea>
-          </label>
-          <button class="chip-button" type="submit" disabled>Сохранить</button>
-          <button class="chip-button ghost" type="button" data-context-discard>Перечитать</button>
-        </form>
-        <h3>Подключённые правила</h3>
-        <ul class="context-rules-list" data-context-links></ul>
-        <form class="context-rules-inline" data-context-link>
-          <label>Правило для подключения
-            <select name="ruleId" aria-label="Правило для подключения"></select>
-          </label>
-          <button class="chip-button" type="submit">Подключить</button>
-        </form>
-        <div data-context-inherited></div>
-      </section>
-    </div>
+    <div class="context-rules-edit" data-context-panel="edit">
+      <div class="context-rules-global">
+        <details class="server-card root-agents-editor" data-agent-hub-guide>
+          <summary class="root-agents-summary">Hub Agent Guide</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note"><a href="https://github.com/IIITYRAELIII/AgentHub/blob/main/AgentHub/docs/recurring-errors.md"
+              target="_blank" rel="noopener noreferrer">Реестр повторяющихся ошибок разработки Agent Hub</a></p>
+            <div class="context-guide-sections" data-agent-hub-guide-sections></div>
+            <div class="root-agents-actions">
+              <span class="root-agents-status" data-agent-hub-guide-status role="status">Раскройте блок для загрузки.</span>
+            </div>
+          </div>
+        </details>
 
-    <div class="context-rules-columns" data-context-panel="library" hidden>
-      <section class="server-card context-rules-sidebar" aria-label="Список правил">
-        <button type="button" class="chip-button" data-context-new-rule>Создать правило</button>
-        <div class="context-rules-tree" data-context-library></div>
-      </section>
-      <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
-        <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
-        <form data-context-shared>
-          <label>Название
-            <input name="name" required maxlength="160">
-          </label>
-          <label>Текст правила
-            <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
-          </label>
-          <button type="submit" class="chip-button">Сохранить</button>
-          <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
-        </form>
-      </section>
+        <details class="server-card root-agents-editor" data-global-pre-turn-editor>
+          <summary class="root-agents-summary">Global user instructions</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note">Глобальные инструкции Agent Hub, применяемые перед каждым новым ходом.</p>
+            <p class="root-agents-note"><strong>Порядок developer-слоёв Agent Hub:</strong> Guide &lt; Global &lt; Папка &lt; Workspace &lt; Stream. User Prompt задаёт конкретную задачу, но не переопределяет конфликтующие developer-инструкции.</p>
+            <textarea class="root-agents-input" data-global-pre-turn-input spellcheck="false"
+              aria-label="Global user instructions" disabled></textarea>
+            <div class="root-agents-actions">
+              <button type="button" class="chip-button" data-global-pre-turn-save disabled>Сохранить</button>
+              <button type="button" class="chip-button ghost" data-global-pre-turn-discard disabled>Отменить</button>
+              <span class="root-agents-status" data-global-pre-turn-status>Раскройте редактор для загрузки.</span>
+            </div>
+          </div>
+        </details>
+
+        <details class="server-card root-agents-editor" data-root-agents-editor>
+          <summary class="root-agents-summary">AGENTS.md</summary>
+          <div class="root-agents-body">
+            <p class="root-agents-note">Корневые инструкции рабочего пространства для агентов.</p>
+            <textarea class="root-agents-input" data-root-agents-input spellcheck="false"
+              aria-label="Содержимое корневого AGENTS.md" disabled></textarea>
+            <div class="root-agents-actions">
+              <button type="button" class="chip-button" data-root-agents-save disabled>Сохранить</button>
+              <button type="button" class="chip-button ghost" data-root-agents-discard disabled>Отменить</button>
+              <span class="root-agents-status" data-root-agents-status>Раскройте редактор для загрузки.</span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <details class="server-card context-rules-disclosure" data-context-catalog open>
+        <summary>Папки, воркспейсы и потоки</summary>
+        <div class="context-rules-columns" data-context-editor-content hidden>
+          <section class="server-card context-rules-sidebar" aria-label="Папки, воркспейсы и потоки">
+            <label>Найти объект
+              <input type="search" data-context-search placeholder="Папка, воркспейс или поток">
+            </label>
+            <div class="context-rules-tree" data-context-targets></div>
+          </section>
+          <section class="server-card" data-context-target-card aria-labelledby="context-target-title" hidden>
+            <header class="context-rules-head">
+              <h2 id="context-target-title" data-context-target-title></h2>
+              <button type="button" class="chip-button ghost" data-context-preview-target hidden>Предпросмотр</button>
+            </header>
+            <form data-context-own>
+              <label>Собственные правила
+                <textarea class="root-agents-input" name="content" spellcheck="false"></textarea>
+              </label>
+              <button class="chip-button" type="submit" disabled>Сохранить</button>
+              <button class="chip-button ghost" type="button" data-context-discard>Перечитать</button>
+            </form>
+            <h3>Подключённые правила</h3>
+            <ul class="context-rules-list" data-context-links></ul>
+            <form class="context-rules-inline" data-context-link>
+              <label>Правило для подключения
+                <select name="ruleId" aria-label="Правило для подключения"></select>
+              </label>
+              <button class="chip-button" type="submit">Подключить</button>
+            </form>
+            <div data-context-inherited></div>
+          </section>
+        </div>
+      </details>
+
+      <details class="server-card context-rules-disclosure" data-context-library-section>
+        <summary>Правила</summary>
+        <div class="context-rules-columns" data-context-editor-content hidden>
+          <section class="server-card context-rules-sidebar" aria-label="Список правил">
+            <button type="button" class="chip-button" data-context-new-rule>Создать правило</button>
+            <div class="context-rules-tree" data-context-library></div>
+          </section>
+          <section class="server-card" data-context-shared-card aria-labelledby="context-shared-title" hidden>
+            <h2 id="context-shared-title" data-context-shared-title>Правило</h2>
+            <form data-context-shared>
+              <label>Название
+                <input name="name" required maxlength="160">
+              </label>
+              <label>Текст правила
+                <textarea class="root-agents-input" name="content" required spellcheck="false"></textarea>
+              </label>
+              <button type="submit" class="chip-button">Сохранить</button>
+              <button type="button" class="chip-button ghost" data-context-discard>Перечитать</button>
+            </form>
+          </section>
+        </div>
+      </details>
     </div>
 
     <section class="server-card context-rules-preview" data-context-panel="preview" hidden aria-label="Предпросмотр">
       <div class="context-rules-inline">
+        <label>Воркспейс
+          <select data-context-preview-workspace aria-label="Воркспейс" disabled></select>
+        </label>
         <label>Поток
-          <select data-context-preview-stream aria-label="Поток"></select>
+          <select data-context-preview-stream aria-label="Поток" disabled></select>
         </label>
         <button type="button" class="chip-button ghost" data-context-reload-preview>Обновить</button>
       </div>
