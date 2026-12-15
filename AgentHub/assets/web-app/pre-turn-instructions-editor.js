@@ -35,12 +35,13 @@
   let loaded = false;
   let loading = false;
   let guideEditable = false;
-  let guideSectionsLoaded = false;
+  let guideVisit = 0;
+  let readingGuide = false;
   let savingGuideSection = false;
+  let refreshGuideAfterSave = false;
 
   function setGuideSections(sections, { editable = guideEditable } = {}) {
     guideEditable = editable;
-    savingGuideSection = false;
     if (!guideSections) return;
     const existing = new Map([...guideSections.children].map(row => [row.dataset.guideSection, row]));
     const rows = sections.map(section => {
@@ -73,13 +74,11 @@
     if (rows.length !== existing.size || rows.some((row, index) => guideSections.children[index] !== row)) {
       guideSections.replaceChildren(...rows);
     }
-    guideSectionsLoaded = true;
     guideStatus.textContent = "";
     guideStatus.removeAttribute("data-error");
   }
 
   function setGuideError(message) {
-    savingGuideSection = false;
     for (const toggle of guideSections?.querySelectorAll("input") ?? []) {
       toggle.checked = toggle.defaultChecked;
       toggle.disabled = !guideEditable;
@@ -88,6 +87,38 @@
       guideStatus.textContent = message;
       guideStatus.setAttribute("data-error", "");
     }
+  }
+
+  function beginGuideRead() {
+    if (savingGuideSection) {
+      refreshGuideAfterSave = true;
+      return;
+    }
+    readingGuide = true;
+    for (const toggle of guideSections.querySelectorAll("input")) toggle.disabled = true;
+    guideStatus.textContent = "Загрузка…";
+    guideStatus.removeAttribute("data-error");
+    dispatch("agenthub:pre-turn-instructions-read", { guideVisit: ++guideVisit });
+  }
+
+  function finishGuideRead(visit, { snapshot, error }) {
+    if (visit !== guideVisit) return;
+    readingGuide = false;
+    if (snapshot) {
+      setGuideSections(snapshot.guideSections ?? [], { editable: snapshot.canEditGuide === true });
+    } else {
+      guideEditable = false;
+      setGuideError(error);
+    }
+  }
+
+  function finishGuideSave({ sections, error }) {
+    savingGuideSection = false;
+    if (sections) setGuideSections(sections);
+    else setGuideError(error);
+    const refresh = refreshGuideAfterSave;
+    refreshGuideAfterSave = false;
+    if (refresh && guide.open) beginGuideRead();
   }
 
   function renderGlobal() {
@@ -106,16 +137,10 @@
     const isLoading = loading;
     if (globalInput) globalInput.disabled = isLoading || !loaded;
     if (isLoading) {
-      if (guideStatus && !guideSectionsLoaded) guideStatus.textContent = "Загрузка…";
       if (globalStatus) globalStatus.textContent = "Загрузка…";
     } else {
       renderGlobal();
     }
-  }
-
-  function setSnapshot(snapshot = {}) {
-    setGuideSections(snapshot.guideSections ?? [], { editable: snapshot.canEditGuide === true });
-    setGlobalDocument(snapshot.global);
   }
 
   function setGlobalDocument(documentValue = {}) {
@@ -133,10 +158,6 @@
   function setError(message) {
     loading = false;
     const text = String(message ?? "Не удалось загрузить инструкции");
-    if (guideStatus && !guideSectionsLoaded) {
-      guideStatus.textContent = text;
-      guideStatus.setAttribute("data-error", "");
-    }
     if (globalStatus) {
       globalStatus.textContent = text;
       globalStatus.setAttribute("data-error", "");
@@ -150,10 +171,10 @@
     dispatch("agenthub:pre-turn-instructions-read");
   }
 
-  guide?.addEventListener("toggle", () => { if (guide.open) requestSnapshot(); });
+  guide?.addEventListener("toggle", () => { if (guide.open) beginGuideRead(); });
   guideSections?.addEventListener("change", event => {
     const toggle = event.target;
-    if (!toggle.dataset.guideSectionToggle || savingGuideSection || !guideEditable) return;
+    if (!toggle.dataset.guideSectionToggle || readingGuide || savingGuideSection || !guideEditable) return;
     savingGuideSection = true;
     for (const input of guideSections.querySelectorAll("input")) input.disabled = true;
     guideStatus.textContent = "Сохранение…";
@@ -175,12 +196,10 @@
   window.AgentHubPreTurnInstructionsEditor = {
     DEFAULT_MAXIMUM_BYTES,
     editorState,
+    finishGuideRead,
+    finishGuideSave,
     setError,
-    setGuideError,
-    setGuideSections,
     setGlobalDocument,
-    setLoading,
-    setSnapshot,
     utf8Bytes,
   };
 })();

@@ -10,7 +10,7 @@ import { PreTurnInstructionStore } from "../../src/infrastructure/persistence/pr
 import { WorkspaceCatalogStore } from "../../src/infrastructure/persistence/workspace-catalog-store.mjs";
 import { launchBrowser, openFixture } from "./composer-production.fixture.mjs";
 
-test("context tab moves the editors and saves shared, inherited and direct rules in desktop and mobile Web", { timeout: 35_000 }, async t => {
+async function contextFixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-context-ui-"));
   const store = new WorkspaceCatalogStore({ databaseFile: path.join(root, "journal.sqlite") });
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
@@ -47,7 +47,7 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   };
   const browser = await launchBrowser();
   t.after(() => browser.close());
-  const open = async mobile => {
+  const open = async (mobile, beforeReply) => {
     const page = await browser.newPage({
       viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 850 },
       isMobile: mobile, hasTouch: mobile,
@@ -59,7 +59,9 @@ test("context tab moves the editors and saves shared, inherited and direct rules
         const handler = handlers[action];
         if (!handler) return route.fallback();
         try {
-          await route.fulfill({ json: { ok: true, result: await handler(params) } });
+          const result = await handler(params);
+          await beforeReply?.(action, result);
+          await route.fulfill({ json: { ok: true, result } });
         } catch (error) {
           await route.fulfill({ status: 400, json: { ok: false, error: error.message } });
         }
@@ -67,6 +69,11 @@ test("context tab moves the editors and saves shared, inherited and direct rules
     ) });
     return { page, errors, view: page.locator("[data-context-rules-view]") };
   };
+  return { open, store, preTurnInstructions, handlers, folder, stream, second, readAgents: () => agents };
+}
+
+test("context tab moves the editors and saves shared, inherited and direct rules in desktop and mobile Web", { timeout: 35_000 }, async t => {
+  const { open, store, preTurnInstructions, handlers, folder, stream, second, readAgents } = await contextFixture(t);
   const desktop = await open(false);
   async function screenshot(page, name) {
     const directory = process.env.AGENT_HUB_TEST_CONTEXT_SCREENSHOTS;
@@ -123,7 +130,7 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   await agentsEditor.getByRole("textbox").fill("Файл AGENTS после переноса");
   await agentsEditor.getByRole("button", { name: "Сохранить" }).click();
   await desktop.page.waitForFunction(() => document.querySelector("[data-root-agents-save]").disabled);
-  assert.equal(agents.content, "Файл AGENTS после переноса");
+  assert.equal(readAgents().content, "Файл AGENTS после переноса");
   assert.equal((await preTurnInstructions.global()).content, "Обновлённое общее указание");
   for (const name of ["Hub Agent Guide", "Global user instructions", "AGENTS.md"]) {
     await view.getByText(name, { exact: true }).click();
@@ -203,4 +210,99 @@ test("context tab moves the editors and saves shared, inherited and direct rules
   assert.deepEqual([...desktop.errors, ...mobile.errors], []);
   await screenshot(desktop.page, "preview");
   await screenshot(mobile.page, "mobile-preview");
+});
+
+test("reopening Guide refreshes the switches across windows and keeps a Global draft", { timeout: 30_000 }, async t => {
+  const lateRead = Promise.withResolvers();
+  const save = Promise.withResolvers();
+  t.after(() => { lateRead.resolve(); save.resolve(); });
+  const { open, preTurnInstructions } = await contextFixture(t);
+  const first = await open(false);
+  const readCaptured = Promise.withResolvers();
+  const saveCaptured = Promise.withResolvers();
+  let holdNextRead = false;
+  const second = await open(false, async (action, result) => {
+    if (holdNextRead && action === "read-pre-turn-instructions") {
+      holdNextRead = false;
+      readCaptured.resolve(result);
+      await lateRead.promise;
+    }
+    if (action === "set-hub-guide-section") {
+      saveCaptured.resolve(result);
+      await save.promise;
+    }
+  });
+  for (const window of [first, second]) {
+    await window.page.locator('[data-view-button="context"]').click();
+    await window.view.getByText("Hub Agent Guide", { exact: true }).click();
+    await window.page.waitForFunction(() => {
+      const toggle = document.querySelector('[data-guide-section-toggle="agent-browser"]');
+      return toggle?.checked && !toggle.disabled;
+    });
+  }
+  const guide = second.view.getByText("Hub Agent Guide", { exact: true });
+  const global = second.view.locator("[data-global-pre-turn-editor]");
+  await global.locator("summary").click();
+  await global.getByRole("textbox").fill("Несохранённый черновик Global");
+  await first.view.getByRole("switch", { name: "Agent browser" }).uncheck();
+  await first.page.waitForFunction(() => {
+    const toggle = document.querySelector('[data-guide-section-toggle="agent-browser"]');
+    return !toggle.checked && !toggle.disabled;
+  });
+  await second.view.getByRole("group", { name: "Страницы контекста" }).getByRole("button", { name: "Предпросмотр" }).click();
+  await second.view.getByRole("button", { name: "Воркспейс", exact: true }).click();
+  await second.page.getByRole("option", { name: "Клиенты / Внедрение", exact: true }).click();
+  await second.view.getByRole("button", { name: "Поток", exact: true }).click();
+  await second.page.getByRole("option", { name: "Обсуждение", exact: true }).click();
+  const preview = second.view.locator("[data-context-preview-output]");
+  await preview.waitFor();
+  assert.doesNotMatch(await preview.textContent(), /## Agent browser/u);
+  await second.view.getByRole("button", { name: "Редактирование", exact: true }).click();
+  const toggle = second.view.getByRole("switch", { name: "Agent browser" });
+  const reopenGuide = async () => {
+    await guide.click();
+    await toggle.waitFor({ state: "hidden" });
+    await guide.click();
+  };
+  const waitUntilSaved = checked => second.page.waitForFunction(expected => {
+    const input = document.querySelector('[data-guide-section-toggle="agent-browser"]');
+    return input.checked === expected && !input.disabled;
+  }, checked);
+  await reopenGuide();
+  await waitUntilSaved(false);
+  assert.equal(await global.getByRole("textbox").inputValue(), "Несохранённый черновик Global");
+  assert.equal((await preTurnInstructions.global()).content, "Общее указание");
+
+  await second.page.evaluate(() => {
+    const editor = window.AgentHubPreTurnInstructionsEditor;
+    const finish = editor.finishGuideRead;
+    let replies = 0;
+    editor.finishGuideRead = (...args) => {
+      finish(...args);
+      document.body.dataset.guideReadReplies = String(++replies);
+    };
+  });
+  holdNextRead = true;
+  await reopenGuide();
+  const stale = await readCaptured.promise;
+  assert.equal(stale.guideSections.find(section => section.id === "agent-browser").enabled, false);
+  assert.equal(await toggle.isDisabled(), true);
+  await reopenGuide();
+  await waitUntilSaved(false);
+  await toggle.check();
+  const saved = await saveCaptured.promise;
+  assert.equal(saved.sections.find(section => section.id === "agent-browser").enabled, true);
+  lateRead.resolve();
+  await second.page.waitForFunction(() => document.body.dataset.guideReadReplies === "2");
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await toggle.isDisabled(), true);
+  await reopenGuide();
+  save.resolve();
+  await waitUntilSaved(true);
+  await second.page.waitForFunction(() => document.body.dataset.guideReadReplies === "3");
+  assert.equal(await global.getByRole("textbox").inputValue(), "Несохранённый черновик Global");
+  await second.view.getByRole("group", { name: "Страницы контекста" }).getByRole("button", { name: "Предпросмотр" }).click();
+  await preview.waitFor();
+  assert.match(await preview.textContent(), /## Agent browser/u);
+  assert.deepEqual([...first.errors, ...second.errors], []);
 });
