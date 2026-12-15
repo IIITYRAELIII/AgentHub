@@ -17,9 +17,91 @@ async function messageViewApi() {
   const context = vm.createContext({});
   context.window = context;
   vm.runInContext(disclosureSource, context);
+  vm.runInContext(await readFile(new URL("../../assets/web-app/messages/lifecycle.js", import.meta.url), "utf8"), context);
   vm.runInContext(source, context);
   return context.AgentHubMessageView;
 }
+
+function replyCitationFixture(truncated = false) {
+  const scope = { provider: "codex", threadId: "fixture-thread", turnId: "fixture-answer-turn" };
+  const source = { version: 3, workspaceId: "fixture-workspace", streamId: "fixture-stream", provider: "codex",
+    threadId: "fixture-thread", turnId: "fixture-source-turn", itemId: "fixture-agent", role: "agent",
+    messageKey: "provider\u001fcodex\u001ffixture-thread\u001ffixture-source-turn\u001ffixture-agent\u001fagent",
+    surfaceKind: "message-body", surfaceIndex: 0, contentHash: `sha256:${"a".repeat(64)}` };
+  const annotation = { bodyPrefix: "Synthetic saved prefix", bodyLength: truncated ? 100000 : 22, isTruncated: truncated, source };
+  const batch = { ...scope, role: "user", clientUserMessageId: "fixture-batch", text: "New request, not the source",
+    responseAnnotations: [annotation] };
+  const answer = { ...scope, role: "agent", text: "Answer\nЦитата 1", responseAnnotationReferences: [{ index: 1,
+    target: { clientUserMessageId: "fixture-batch", batchScoped: true, explicitBatch: true } }] };
+  return { batch, answer, annotation };
+}
+for (const truncated of [false, true]) test(`v3 reply citation uses saved prefix and exact context, truncated=${truncated}`, async () => {
+  const api = await messageViewApi(), { batch, answer, annotation } = replyCitationFixture(truncated);
+  for (const values of [[batch, answer], [{ role: "user", provider: "claude", text: "unrelated" }, batch, answer],
+    JSON.parse(JSON.stringify([batch, { ...answer, phase: "final" }]))]) {
+    const citation = api.responseCitationPresentations(values, values.length - 1)[0];
+    assert.equal(citation.unavailable, undefined); assert.equal(citation.interactive, true);
+    assert.equal(citation.quote, annotation.bodyPrefix);
+    assert.deepEqual(JSON.parse(JSON.stringify(citation.source)), annotation.source);
+    assert.equal(citation.bodyLength, annotation.bodyLength); assert.equal(citation.isTruncated, truncated);
+    assert.equal(api.responseCitationControl(citation).quote, annotation.bodyPrefix);
+    assert.equal(api.responseCitationControl(citation).isTruncated, truncated);
+    assert.equal(api.responseAnnotationCardControl(annotation).source.contentHash, annotation.source.contentHash);
+  }
+  const signature = api.messageContentSignature(batch);
+  assert.notEqual(signature, api.messageContentSignature({ ...batch, responseAnnotations: [] }));
+  assert.notEqual(signature, api.messageContentSignature({ ...batch, responseAnnotations: [{ ...annotation, bodyPrefix: "Other saved prefix", bodyLength: 100000, isTruncated: true }] }));
+  assert.notEqual(signature, api.messageContentSignature({ ...batch, responseAnnotations: [{ ...annotation,
+    source: { ...annotation.source, contentHash: `sha256:${"b".repeat(64)}` } }] }));
+  assert.notEqual(signature, api.messageContentSignature({ ...batch, responseAnnotations: [{ ...annotation,
+    bodyLength: truncated ? 22 : 100000, isTruncated: !truncated }] }));
+});
+test("mixed v3 and legacy annotation cards retain indices, comments and numbering", async () => {
+  const api = await messageViewApi(), { batch, answer } = replyCitationFixture();
+  batch.responseAnnotations.push({ text: "Legacy selection", annotation: "Legacy comment" });
+  answer.responseAnnotationReferences.push({ index: 2, target: answer.responseAnnotationReferences[0].target });
+  const citations = api.responseCitationPresentations([batch, answer], 1);
+  assert.deepEqual(Array.from(citations, item => item.label), ["Цитата 1", "Цитата 2"]);
+  assert.equal(citations[1].quote, "Legacy comment");
+  assert.equal(citations[1].annotation, "Legacy comment");
+  assert.equal(citations[1].bodyLength, undefined);
+});
+test("v3 citation refuses invalid context and true batch ambiguity without legacy fallback", async () => {
+  const api = await messageViewApi(), { batch, answer, annotation } = replyCitationFixture(true);
+  const citation = values => api.responseCitationPresentations(values, values.length - 1)[0];
+  for (const patch of [{ source: { ...annotation.source, contentHash: "bad" } }, { bodyLength: 1 },
+    { isTruncated: false }, { bodyPrefix: "x".repeat(4001), bodyLength: 5000 },
+    { bodyPrefix: "broken\ud800" }, { source: { ...annotation.source, streamId: "" } }]) {
+    const invalid = { ...annotation, ...patch, text: "must not admit v3 as a legacy quote" };
+    assert.equal(citation([{ ...batch, responseAnnotations: [invalid] }, answer]).interactive, false);
+  }
+  for (const values of [[batch, { ...batch }, answer], [answer],
+    [{ ...batch, threadId: "foreign" }, answer], [batch, { ...answer, turnId: "foreign" }],
+    [batch, { ...answer, responseAnnotationReferences: [{ index: 2, target: answer.responseAnnotationReferences[0].target }] }]]) {
+    assert.equal(citation(values).interactive, false);
+  }
+  const other = { ...batch, clientUserMessageId: "other-batch" };
+  assert.equal(citation([batch, other, { ...answer, responseAnnotationReferences: [{ index: 1 }] }]).interactive, false);
+  assert.equal(citation([batch, other, answer]).targetMessageKey, "client\u001ffixture-batch");
+});
+test("retained v3 citation preserves prefix extent without inventing full body or batch ownership", async () => {
+  const api = await messageViewApi(), { batch, answer, annotation } = replyCitationFixture(true);
+  for (const bodyPrefix of ["", "  saved prefix\n"]) {
+    const item = { ...annotation, bodyPrefix };
+    const retained = { index: 1, clientUserMessageId: batch.clientUserMessageId, provider: batch.provider,
+      threadId: batch.threadId, turnId: "earlier-batch-turn", itemId: "retained-user", annotation: item };
+    const message = { ...answer, responseAnnotationBatches: [retained] };
+    const [citation] = api.responseCitationPresentations([message], 0);
+    assert.equal(citation.interactive, true);
+    const control = api.responseCitationControl(citation);
+    assert.equal(control.quote, bodyPrefix); assert.equal(control.bodyPrefix, bodyPrefix);
+    assert.equal(control.bodyLength, 100000); assert.equal(control.isTruncated, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(citation.retainedAnnotation)), retained);
+    for (const bad of [[retained, retained], [{ ...retained, ambiguous: true }], [{ ...retained, threadId: "foreign" }]]) {
+      assert.equal(api.responseCitationPresentations([{ ...message, responseAnnotationBatches: bad }], 0)[0].interactive, false);
+    }
+  }
+});
 
 test("citation segments use exact coordinates and keep legacy or invalid positions explicit",async()=>{
   const api=await messageViewApi();
