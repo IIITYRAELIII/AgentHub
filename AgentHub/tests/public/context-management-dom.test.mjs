@@ -109,6 +109,19 @@ test("context tab moves the editors and saves shared, inherited and direct rules
     await view.getByText(name, { exact: true }).click();
   }
   const guide = view.locator("[data-agent-hub-guide]");
+  const about = guide.locator('[data-guide-section="intro"]');
+  await about.getByText("Об Agent Hub", { exact: true }).click();
+  const aboutContent = await about.locator("pre").textContent();
+  assert.match(aboutContent, /### Final responses[\s\S]*### File links/u);
+  assert.match(aboutContent, /in the Journal\. For a link to one message/u);
+  await screenshot(desktop.page, "guide-about");
+  await about.getByText("Об Agent Hub", { exact: true }).click();
+  const tasks = guide.locator('[data-guide-section="hub-tasks"]');
+  await tasks.getByText("Hub tasks", { exact: true }).click();
+  assert.match(await tasks.locator("pre").textContent(),
+    /### Task workflow statuses[\s\S]*### Closed Tasks are an archive[\s\S]*### Task references in messages/u);
+  await screenshot(desktop.page, "guide-tasks");
+  await tasks.getByText("Hub tasks", { exact: true }).click();
   await guide.getByText("Agent browser", { exact: true }).click();
   const guideContent = guide.locator('[data-guide-section="agent-browser"] pre');
   await guideContent.waitFor();
