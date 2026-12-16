@@ -3157,6 +3157,11 @@ function modelTask(task, snapshot, effectiveSelectedId, serverSelectedId) {
     providerStart: task.run?.providerStart ?? null,
     providerTurnTelemetry: task.providerTurnTelemetry ?? null,
     latestFinal: task.latestFinal ?? null,
+    resultHistoryVersion: JSON.stringify([
+      snapshotServerKey(serverIdentity(snapshot)), readMarker.finalIdentity(task.latestFinal), task.lastAnswerAt,
+      task.projectRoot, task.sessionCwd,
+      (catalogStream?.threads ?? []).map(thread => [thread.provider, thread.id, thread.detachedAtMs]),
+    ]),
     readyFinal: readyFinal(task, queue) ?? null,
     readyAnswers: queue,
     streamSettings: { ...(catalogStream?.settings ?? {}) },

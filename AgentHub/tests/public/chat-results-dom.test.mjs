@@ -75,6 +75,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const allowOlder = Promise.withResolvers();
   const headStarted = Promise.withResolvers();
   const allowHead = Promise.withResolvers();
+  const refreshedHeadStarted = Promise.withResolvers();
+  const allowRefreshedHead = Promise.withResolvers();
   let holdOlder = false;
   let holdHead = false;
   let clipPage = false;
@@ -90,9 +92,10 @@ test("chat results page through the Stream, reuse file preview and focus the exa
         olderStarted.resolve();
         await allowOlder.promise;
       }
-      if (holdHead && binding === head) {
-        headStarted.resolve();
-        await allowHead.promise;
+      if (holdHead && binding === head && params.before == null) {
+        const refreshed = head.latestFinal?.revision === 2;
+        (refreshed ? refreshedHeadStarted : headStarted).resolve();
+        await (refreshed ? allowRefreshedHead : allowHead).promise;
       }
     }
     const focusedItem = params.focusTurnId ? items.find(turn => turn.id === params.focusTurnId) : null;
@@ -157,6 +160,7 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   t.after(() => {
     allowOlder.resolve();
     allowHead.resolve();
+    allowRefreshedHead.resolve();
     return server.close();
   });
   const browser = await launchBrowser();
@@ -199,10 +203,38 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   const count = (page, expected) => page.waitForFunction(expected => (
     document.querySelectorAll("[data-chat-result]").length === expected
   ), expected);
+  const reopenResults = async (page, expected) => {
+    const priorCalls = pageCalls.length;
+    const retained = await page.getByRole("button", { name: "Результаты", exact: true }).evaluate(async toggle => {
+      const started = performance.now();
+      toggle.click();
+      const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+      const firstFrame = {
+        links: [...panel.querySelectorAll("[data-hub-result]")].map(link => link.textContent),
+        loading: panel.querySelector("[data-chat-results-status]").textContent.includes("Загрузка"),
+      };
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { ...firstFrame, elapsedMs: performance.now() - started };
+    });
+    assert.deepEqual(retained.links, expected);
+    assert.equal(retained.loading, false);
+    assert.equal(pageCalls.length, priorCalls);
+    t.diagnostic(`Cached results visible on click with 0 requests, observed after ${retained.elapsedMs.toFixed(1)} ms`);
+  };
+  const checkResultToggleTint = async page => {
+    const alpha = await page.locator("[data-chat-results-toggle]").evaluate(toggle => {
+      const context = document.createElement("canvas").getContext("2d");
+      context.fillStyle = getComputedStyle(toggle, "::before").backgroundColor;
+      context.fillRect(0, 0, 1, 1);
+      return context.getImageData(0, 0, 1, 1).data[3];
+    });
+    assert.ok(alpha > 0 && alpha < 255);
+  };
 
   await t.test("wide chat, file parity, pagination and exact retained focus", async () => {
     const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
     try {
+      await checkResultToggleTint(page);
       const source = page.locator('[data-chat-log] [data-item-id="answer-16"]');
       const inChat = source.getByRole("link", { name: fileLabel });
       const scroll = page.locator("[data-chat-scroll]");
@@ -275,6 +307,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const neighboringResults = results(page).locator("[data-chat-result-source]");
       assert.equal(await neighboringResults.nth(5).getAttribute("href"), await neighboringResults.nth(6).getAttribute("href"));
       assert.deepEqual(pageCalls.map(call => call.before), [undefined, 20, 16, 12, 8, 4]);
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      await reopenResults(page, names(0, 17));
       const old = results(page).locator("[data-chat-result]").nth(3).locator("[data-chat-result-source]");
       assert.equal(await old.locator("time").getAttribute("datetime"), turns[3].time);
       await old.click();
@@ -293,6 +327,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
 
   await t.test("narrow chat, collapse, and changing Stream", async () => {
     const { page, context, errors } = await openChat({ width: 390, height: 844 }, "graphite");
+    const source = turns[16].messages[1];
+    const savedText = source.text;
+    const savedCatalogVersion = catalog.version;
     try {
       clipPage = true;
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
@@ -311,17 +348,51 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       }
       await page.getByRole("button", { name: "Свернуть", exact: true }).click();
       assert.equal(await results(page).isVisible(), false);
+      await checkResultToggleTint(page);
+      if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow-collapsed.png") });
+      }
       holdHead = true;
-      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await reopenResults(page, names(10, 17));
+
+      const finalIdentity = { provider: head.provider, threadId: head.threadId,
+        turnId: turns[16].id, completedAt: turns[16].completedAt };
+      head.latestFinal = { ...finalIdentity, revision: 1 };
+      catalog.version = "fixture-final-1";
+      await page.locator("[data-provider-connection-retry]").evaluate(button => button.click());
       await headStarted.promise;
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      const loadingCalls = pageCalls.length;
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await results(page).getByText("Загрузка результатов…").waitFor();
+      assert.equal(pageCalls.length, loadingCalls);
+      allowHead.resolve();
+      await count(page, 7);
+
+      source.text = "This revision has no result.";
+      head.latestFinal = { ...finalIdentity, revision: 2 };
+      catalog.version = "fixture-final-2";
+      await page.locator("[data-provider-connection-retry]").evaluate(button => button.click());
+      await refreshedHeadStarted.promise;
+      assert.equal(await links(page).count(), 0);
       await page.evaluate(() => window.AgentHub.selectTask("stream-b"));
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
       await results(page).getByText("Результатов пока нет.").waitFor();
-      allowHead.resolve();
+      allowRefreshedHead.resolve();
       assert.equal(await links(page).count(), 0);
       assert.equal(pageCalls.at(-1).streamId, "stream-b");
+      await page.getByRole("button", { name: "Свернуть", exact: true }).click();
+      await reopenResults(page, []);
+      holdHead = false;
+      await page.evaluate(() => window.AgentHub.selectTask("stream-a"));
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(9, 16));
       assert.deepEqual(errors, []);
     } finally {
+      source.text = savedText;
+      delete head.latestFinal;
+      catalog.version = savedCatalogVersion;
       await context.close();
     }
   });

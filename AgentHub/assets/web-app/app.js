@@ -6947,7 +6947,13 @@ function renderChatContent({ preserveStreamTabs = false } = {}) {
   const task = currentTask();
   const historyBinding = chatBinding(task);
   if (chatResultsControl) chatResultsControl.hidden = !task?.threadId;
-  if (chatResults && chatResults.binding !== historyBinding) closeChatResults();
+  if (chatResults && chatResults.binding !== historyBinding) {
+    discardChatResults();
+    setChatResultsOpen(false);
+  } else if (chatResults && chatResults.version !== task.resultHistoryVersion) {
+    discardChatResults();
+    if (!chatResultsPanel.hidden) openChatResults(task);
+  }
   chatScrollControllers.get(chatScroll)?.setWorking(task?.running === true);
   renderAnswerQueue(document.querySelector("[data-chat-answer-list]"), task);
   const hasTask = Boolean(task);
@@ -8422,14 +8428,17 @@ function currentFileLinkContext(task = currentTask()) {
   };
 }
 
-function closeChatResults() {
+function discardChatResults() {
   chatResults?.controller.abort();
   chatResults = null;
-  chatPane.removeAttribute("data-chat-results-open");
-  chatResultsPanel.hidden = true;
-  chatResultsToggle.setAttribute("aria-expanded", "false");
-  chatResultsToggle.textContent = "Результаты";
   chatResultsList.replaceChildren();
+}
+
+function setChatResultsOpen(open) {
+  chatPane.toggleAttribute("data-chat-results-open", open);
+  chatResultsPanel.hidden = !open;
+  chatResultsToggle.setAttribute("aria-expanded", String(open));
+  chatResultsToggle.textContent = open ? "Свернуть" : "Результаты";
 }
 
 const chatResultDateFormat = new Intl.DateTimeFormat("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
@@ -8499,7 +8508,7 @@ async function loadChatResults(results, count, interaction) {
   results.requestedCount = count;
   renderChatResults(results);
   const task = currentTask();
-  const current = () => chatResults === results && chatBinding(currentTask()) === results.binding;
+  const current = () => chatResults === results;
   const trace = window.AgentHubCommandTrace;
   const commandId = interaction?.commandId ?? trace.newId();
   const started = interaction?.started ?? trace.now();
@@ -8524,7 +8533,8 @@ async function loadChatResults(results, count, interaction) {
       renderChatResults(results);
       trace.afterPaint("ui-render", "chat-results-painted", started, commandId, {},
         () => ({ outcome: results.error ? "failed" : "succeeded",
-          metadata: { count: Math.min(results.count, results.rows.length) } }), current);
+          metadata: { count: Math.min(results.count, results.rows.length) } }),
+        () => current() && !chatResultsPanel.hidden);
     } else {
       trace.record("ui-render", "chat-results-painted", trace.now() - started, commandId,
         { failureKind: "superseded" }, Date.now(), "cancelled");
@@ -8532,21 +8542,34 @@ async function loadChatResults(results, count, interaction) {
   }
 }
 
+function openChatResults(task, interaction) {
+  setChatResultsOpen(true);
+  if (!chatResults) {
+    chatResults = {
+      binding: chatBinding(task), version: task.resultHistoryVersion, controller: new AbortController(),
+      rows: [], seenMessages: new Set(), count: 0,
+    };
+    void loadChatResults(chatResults, CHAT_RESULT_PAGE_SIZE, interaction);
+    return;
+  }
+  if (chatResults.loading) return;
+  const results = chatResults;
+  const trace = window.AgentHubCommandTrace;
+  trace.afterPaint("ui-render", "chat-results-painted", interaction?.started ?? trace.now(),
+    interaction?.commandId ?? trace.newId(), { trigger: "results-cache" },
+    () => ({ outcome: results.error ? "failed" : "succeeded",
+      metadata: { count: Math.min(results.count, results.rows.length) } }),
+    () => chatResults === results && !chatResultsPanel.hidden);
+}
+
 chatResultsToggle?.addEventListener("click", (event) => {
-  if (chatResults) {
-    closeChatResults();
+  if (!chatResultsPanel.hidden) {
+    setChatResultsOpen(false);
     return;
   }
   const task = currentTask();
   if (!task?.threadId) return;
-  chatResults = {
-    binding: chatBinding(task), controller: new AbortController(), rows: [], seenMessages: new Set(), count: 0,
-  };
-  chatPane.setAttribute("data-chat-results-open", "");
-  chatResultsPanel.hidden = false;
-  chatResultsToggle.setAttribute("aria-expanded", "true");
-  chatResultsToggle.textContent = "Свернуть";
-  void loadChatResults(chatResults, CHAT_RESULT_PAGE_SIZE, window.AgentHubCommandTrace.interactionFor(event));
+  openChatResults(task, window.AgentHubCommandTrace.interactionFor(event));
 });
 
 chatResultsMore?.addEventListener("click", (event) => {
@@ -9978,7 +10001,7 @@ document.addEventListener("click", (event) => {
     if (turn) {
       event.preventDefault();
       if (link.closest("[data-attachment-viewer-document]")) closeAttachmentViewer();
-      if (link.hasAttribute("data-chat-result-source")) closeChatResults();
+      if (link.hasAttribute("data-chat-result-source")) setChatResultsOpen(false);
       emit("turn:open", turn);
       return;
     }
