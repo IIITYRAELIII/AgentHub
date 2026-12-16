@@ -383,11 +383,11 @@ export class DesktopTaskService {
     const targetProvider = String(params.provider ?? entry.provider).trim();
     const matchesTaskThread = thread => thread?.provider === targetProvider && thread.threadId === taskThread;
     const entryMatches = matchesTaskThread(entry);
-    const historicalBinding = entry.streamId && !entryMatches
+    const taskBinding = entry.streamId
       ? this.threadsForStream(entry.streamId).find(matchesTaskThread)
       : null;
-    const taskBelongsToStream = entryMatches || Boolean(historicalBinding);
-    if (entry.streamId && !taskBelongsToStream) {
+    if (entry.streamId && ((!entryMatches && !taskBinding) || taskBinding?.detachedAtMs != null
+      || (entryMatches && entry.detachedAtMs != null))) {
       throw new Error("Ход не относится к выбранному Stream");
     }
     const indexedMessage = itemId ? await measure("open-turn-message-index", () => this.searchMessage({
@@ -400,7 +400,7 @@ export class DesktopTaskService {
     const requestedRole = String(params.role ?? "").trim();
     if (indexedMessage && (
       (requestedRole && indexedMessage.role !== requestedRole)
-      || (indexedMessage.turnThreadId && indexedMessage.turnThreadId !== turnThread)
+      || (indexedMessage.turnThreadId || indexedMessage.threadId) !== turnThread
     )) {
       throw new Error("Сообщение не соответствует указанной identity");
     }
@@ -414,12 +414,25 @@ export class DesktopTaskService {
       : await measure("open-turn-journal", () => this.readTurn(identity));
     if (!record && !indexedMessage) throw new Error("Ход не найден в журнале");
     const recordedTaskThread = String(record?.taskThreadId ?? record?.threadId ?? "").trim();
-    const owningProjectRoot = String(historicalBinding?.projectRoot ?? entry.projectRoot ?? "").trim();
-    if (record && recordedTaskThread !== taskThread) throw new Error("Ход не относится к выбранному потоку");
+    if (record && (recordedTaskThread !== taskThread
+      || (record.provider && record.provider !== targetProvider)
+      || (record.threadId && record.threadId !== turnThread)
+      || (record.turnId && record.turnId !== turnId))) {
+      throw new Error("Ход не относится к выбранному потоку");
+    }
+    const owningProjectRoot = String((entryMatches ? entry : taskBinding)?.projectRoot ?? "").trim();
     if (record?.projectRoot && owningProjectRoot && !this.samePath(record.projectRoot, owningProjectRoot)) {
+      // RunJournalService groups managed worktrees under the registered
+      // accounting project. The exact, attached Thread binding owns the route.
+      const managed = !queuedAnswer && targetProvider === "codex" && taskBinding
+        && this.retainedManagedThread({ provider: targetProvider, threadId: taskThread, streamId: entry.streamId });
+      const matchesManagedJournal = matchesTaskThread(managed) && managed.streamId === entry.streamId
+        && managed.detachedAtMs == null && this.samePath(managed.projectRoot, owningProjectRoot);
       // A current catalog entry may show the workspace root while its terminal uses the bound project.
       const current = queuedAnswer && entryMatches && entry.streamId ? this.currentThread(entry.streamId) : null;
-      if (!matchesTaskThread(current) || !current.projectRoot || !this.samePath(record.projectRoot, current.projectRoot)) {
+      const matchesCurrentTerminal = matchesTaskThread(current) && current.projectRoot
+        && this.samePath(record.projectRoot, current.projectRoot);
+      if (!matchesManagedJournal && !matchesCurrentTerminal) {
         throw new Error("Ход не относится к выбранному потоку");
       }
     }

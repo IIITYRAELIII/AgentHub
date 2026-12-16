@@ -654,6 +654,62 @@ test("Desktop turn open verifies task ownership before returning the body", asyn
   assert.equal(calls.some(([name]) => name === "dispatch"), true);
 });
 
+test("managed Thread opens a journal turn, indexed source and unread final under its accounting root", async () => {
+  const { service, calls } = fixture();
+  const base = service.catalog()[0];
+  const binding = { ...base, projectRoot: "C:/hub/data/task-worktrees/task/repo" };
+  service.catalog = () => [base];
+  service.currentThread = () => binding;
+  service.threadsForStream = (streamId) => streamId === binding.streamId ? [binding] : [];
+  service.retainedManagedThread = ({ provider, threadId, streamId }) =>
+    provider === binding.provider && threadId === binding.threadId
+      && (!streamId || streamId === binding.streamId) ? binding : null;
+  const answer = "Проверки\n\n[CHECKS.log](/C:/hub/data/task-artifacts/task/CHECKS.log)";
+  const identity = { provider: binding.provider, threadId: binding.threadId, turnId: "turn-1" };
+  const row = { ...identity, taskThreadId: binding.threadId, projectRoot: "C:/workspace",
+    body: answer, completedAt: "2026-12-16T07:35:51.444Z", terminalRevision: 1 };
+  service.readTurn = async (key) => Object.entries(identity).every(([field, value]) => key[field] === value) ? row : null;
+  service.searchMessage = (key) => Object.entries(identity).every(([field, value]) => key[field] === value)
+    && key.itemId === "final-item" ? { ...identity, turnThreadId: binding.threadId, itemId: "final-item",
+    role: "agent", text: answer, attachmentNames: [] } : null;
+
+  const direct = { provider: binding.provider, taskThreadId: binding.threadId,
+    turnThreadId: binding.threadId, turnId: identity.turnId };
+  for (const request of [
+    direct,
+    { ...direct, itemId: "final-item", role: "agent", preferFastFocus: true },
+    { ...direct, streamId: binding.streamId, itemId: "final-item", role: "agent", preferFastFocus: true },
+    { ...direct, streamId: binding.streamId, answerRevision: 1 },
+  ]) {
+    const result = await service.openTurn(request);
+    assert.equal(result.focusedTurn.turnId, identity.turnId);
+    assert.equal(result.focusedTurn.answer, answer);
+    assert.equal(result.focusedTurn.terminalRevision, 1);
+    assert.equal(result.focusedMessage?.itemId, request.itemId);
+  }
+  assert.ok(calls.filter(([name]) => name === "dispatch")
+    .every(([, , params, , { target }]) => params.threadId === binding.threadId
+      && target.projectRoot === binding.projectRoot));
+
+  calls.length = 0;
+  for (const request of [
+    { ...direct, streamId: "foreign-stream" },
+    { ...direct, turnThreadId: "foreign-turn-thread" },
+    { ...direct, turnId: "unknown-turn" },
+    { ...direct, itemId: "unknown-item" },
+    { ...direct, itemId: "final-item", role: "user" },
+  ]) await assert.rejects(service.openTurn(request), /не найден|не соответствует/u);
+  row.taskThreadId = "foreign-task-thread";
+  await assert.rejects(service.openTurn(direct), /Ход не относится/u);
+  row.taskThreadId = binding.threadId;
+  row.turnId = "wrong-record";
+  await assert.rejects(service.openTurn(direct), /Ход не относится/u);
+  row.turnId = identity.turnId;
+  binding.detachedAtMs = 1;
+  await assert.rejects(service.openTurn({ ...direct, itemId: "final-item" }), /Ход не относится/u);
+  assert.ok(!calls.some(([name]) => name === "dispatch" || name === "history"));
+});
+
 test("addressed first paint reads one page while activating the exact binding without a snapshot", { timeout: 3000 }, async () => {
   const { service } = fixture();
   let releaseActivation;

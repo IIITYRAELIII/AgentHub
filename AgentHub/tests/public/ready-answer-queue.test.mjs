@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DesktopReadModelService } from "../../src/interfaces/desktop/desktop-read-model-service.mjs";
+import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { TaskReadStateStore, taskHasUnreadAnswer } from "../../src/infrastructure/persistence/task-read-state-store.mjs";
 import { launchBrowser, openFixture, snapshot, applyFixtureSnapshot, bridgeCalls } from "./composer-production.fixture.mjs";
@@ -201,7 +202,8 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
   await store.initialize();
   const browser = await launchBrowser();
   t.after(async () => { await browser.close(); await store.close(); await rm(dataDir, { recursive: true, force: true }); });
-  const entry = { ...snapshot().tasks[1], running, run: running ? { operationKind: "user-turn", turnId: "working",
+  const entry = { ...snapshot().tasks[1], projectRoot: "C:/hub/data/task-worktrees/task/repo",
+    running, run: running ? { operationKind: "user-turn", turnId: "working",
     prompt: "in progress", startedAt: "2026-11-24T08:05:00Z", projectionState: "active" } : null };
   const turnIds = ["mine", "mine-next", "sub-one", "sub-two"];
   let last;
@@ -226,7 +228,27 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
     ["mine", false], ["mine-next", false], ["sub-one", true], ["sub-two", true]]);
   const history = { provider: entry.provider, threadId: entry.threadId, streamId: entry.streamId, start: 0,
     end: items.length, total: items.length, version: "queued", items };
+  const navigation = new DesktopTaskService({
+    catalog: () => first.tasks, refreshCatalog: async () => first.tasks,
+    currentThread: streamId => first.tasks.find(task => task.streamId === streamId),
+    threadsForStream: streamId => first.tasks.filter(task => task.streamId === streamId),
+    retainedManagedThread: key => key.provider === entry.provider && key.threadId === entry.threadId
+      && (!key.streamId || key.streamId === entry.streamId) ? entry : null,
+    taskHistory: async () => history,
+    activateBinding: async () => ({ changed: true }), snapshot: async () => first,
+    commandTaskTarget: value => value, samePath: (left, right) => left === right, chatId: () => null,
+    // The oldest ready answer is retained in the journal under its accounting project.
+    committedAnswer: key => key.turnId === "mine" ? null : store.committedAnswer(key),
+    readTurn: key => {
+      if (key.provider !== entry.provider || key.threadId !== entry.threadId) return null;
+      const item = items.find(turn => turn.id === key.turnId);
+      return item ? { ...key, taskThreadId: entry.threadId, projectRoot: "C:/workspace",
+        body: item.answer, status: item.status, completedAt: item.completedAt, terminalRevision: item.terminalRevision } : null;
+    },
+    dispatchCommand: (_name, params) => navigation.select(params),
+  });
   const page = await browser.newPage();
+  await page.exposeFunction("__queueOpen", params => navigation.openTurn(params));
   if (mode !== "auto") await page.addInitScript(() => localStorage.setItem("agent-hub.ready-read-mode", "manual"));
   const reads = [];
   let holdRead;
@@ -249,10 +271,9 @@ for (const mode of ["manual-idle", "manual-running", "auto"]) test(`ready answer
         return;
       }
       if (m.action === "open-turn") {
-        const item = history.items.find(x => x.id === m.params.turnId);
-        queueMicrotask(() => respond({history, snapshot: null, snapshotDeferred: true,
-          focusedTurn: {turnId: item.id, provider: history.provider, taskThreadId: history.threadId,
-            turnThreadId: history.threadId, answer: item.answer, status: item.status, terminalRevision: 1, completedAt: item.completedAt} }));
+        void window.__queueOpen(m.params).then(respond, error => window.dispatchEvent(new MessageEvent("message", {
+          data: { type: "agenthub:control-result", id: m.id, ok: false, error: error.message },
+        })));
         return;
       }
       if (m.params?.streamId === history.streamId) window.__agentHubFixture.history = history;

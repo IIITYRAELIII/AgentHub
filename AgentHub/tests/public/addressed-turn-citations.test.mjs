@@ -112,6 +112,8 @@ test("a cold addressed turn keeps its exact focus until the first catalog arrive
 async function checkAddressedCitationAfterPagination(pagedPhase) {
   const initial = snapshot();
   const binding = initial.tasks[0];
+  binding.projectRoot = "C:/hub/data/task-worktrees/task/repo";
+  const artifact = "/C:/hub/data/task-artifacts/task/CHECKS.log";
   const { provider, threadId } = binding;
   const turnId = "older-cited-turn";
   const user = {
@@ -121,7 +123,8 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
   };
   const label = "Цитата 1";
   const final = {
-    role: "agent", itemId: turnId + ":rollout-agent:final", phase: "final_answer", text: label,
+    role: "agent", itemId: turnId + "-native-final", phase: "final_answer",
+    text: label + "\n\n[CHECKS.log](" + artifact + ")",
     responseAnnotationReferences: [{
       index: 1, position: { start: 0, end: label.length },
       target: { clientUserMessageId: user.clientUserMessageId, explicitBatch: true, batchScoped: true },
@@ -173,12 +176,17 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
   const service = new DesktopTaskService({
     catalog: () => initial.tasks, refreshCatalog: async () => initial.tasks,
     currentThread: () => binding, threadsForStream: () => [binding],
+    retainedManagedThread: (key) => key.provider === provider && key.threadId === threadId
+      && (!key.streamId || key.streamId === binding.streamId) ? binding : null,
     activateBinding: async () => ({ changed: true }), snapshot: async () => initial, taskHistory,
     commandTaskTarget: value => value, samePath: (left, right) => left === right, chatId: () => null,
-    readTurn: async () => ({
-      taskThreadId: threadId, body: final.text, prompt: user.text, status: "completed",
+    readTurn: async (key) => key.provider === provider && key.threadId === threadId && key.turnId === turnId ? ({
+      ...key, taskThreadId: threadId, projectRoot: "C:/workspace", body: final.text, prompt: user.text, status: "completed",
       startedAt: target.startedAt, completedAt: target.completedAt, terminalRevision: 1,
-    }),
+    }) : null,
+    searchMessage: (key) => key.provider === provider && key.threadId === threadId && key.turnId === turnId
+      && key.itemId === final.itemId ? { ...key, turnThreadId: threadId, role: final.role,
+      text: final.text, attachmentNames: [] } : null,
     dispatchCommand: (_name, params) => service.select(params),
   });
   const browser = await launchBrowser();
@@ -200,7 +208,8 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
       }
       await route.fulfill({ json: { ok: true, result } });
     });
-    const hash = "#/chat/codex/thread-a/turn/thread-a/" + turnId;
+    const turnHash = "#/chat/codex/thread-a/turn/thread-a/" + turnId;
+    const hash = pagedPhase === "commentary" ? turnHash + "/message/agent/" + final.itemId : turnHash;
     await page.evaluate(hash => { location.hash = hash; }, hash);
     const agent = page.locator('[data-chat-log] [data-turn-id="' + turnId + '"][data-role="agent"]');
     const citation = agent.locator("button[data-response-citation-target]");
@@ -208,6 +217,8 @@ async function checkAddressedCitationAfterPagination(pagedPhase) {
     const check = async () => {
       await agent.waitFor();
       assert.equal(await agent.getAttribute("data-item-id"), final.itemId);
+      assert.equal(await agent.getByRole("link", { name: "CHECKS.log" }).getAttribute("href"),
+        "vscode://file" + artifact);
       await citation.click();
       await quote.getByText(user.responseAnnotations[0].text, { exact: true }).waitFor();
       assert.equal(await agent.count(), 1);
