@@ -131,7 +131,7 @@ function confirmation(task, action, preview) {
 
 export class TaskLifecycleService {
 
-  constructor({ taskBoard, workspaceCatalog, taskGitWorkspaces = null, releasePreflight = null } = {}) {
+  constructor({ taskBoard, workspaceCatalog, taskGitWorkspaces = null, releasePreflight = null, integrationVariableAdvisory = null } = {}) {
     for (const name of [
       "task", "beginLifecycleTransition", "commitWorkflowTransition", "failLifecycleTransition",
       "rollbackWorkflowOutcome", "finalizeCleanupTransition",
@@ -150,6 +150,28 @@ export class TaskLifecycleService {
     this.workspaceCatalog = workspaceCatalog;
     this.taskGitWorkspaces = taskGitWorkspaces;
     this.releasePreflight = releasePreflight;
+    if (integrationVariableAdvisory != null && typeof integrationVariableAdvisory !== "function") {
+      throw new TypeError("integration variable advisory must be a function");
+    }
+    this.integrationVariableAdvisory = integrationVariableAdvisory;
+  }
+
+  async #integrationAdvisory(task, operationId, stage, compositions, lease) {
+    if (!this.integrationVariableAdvisory) return {};
+    const context = { version: 1, advisoryOnly: true, taskId: task.id, operationId, stage,
+      advice: "Исполнитель: изучите исходную Task и согласуйте удаление/переименование с её владельцем. Это предупреждение; ACK и автоматическое восстановление не требуются." };
+    try {
+      const diagnostic = await this.integrationVariableAdvisory({ compositions, signal: lease?.signal });
+      if (!diagnostic || !Array.isArray(diagnostic.compositions)) throw new Error("diagnostic response unavailable");
+      // Preserve a bounded canonical response, not an unbounded private log.
+      const serialized = JSON.stringify(diagnostic);
+      if (typeof serialized !== "string" || new TextEncoder().encode(serialized).byteLength > 24000) {
+        throw new Error("diagnostic result limit");
+      }
+      return { integrationAdvisory: { ...context, diagnostic } };
+    } catch {
+      return { integrationAdvisory: { ...context, status: "unavailable", code: "JS_DIAGNOSTIC_UNAVAILABLE" } };
+    }
   }
 
   #task(taskId) {
@@ -1224,6 +1246,11 @@ export class TaskLifecycleService {
                 if (prepared.task.resultCommit !== acceptedReference.resultCommit) {
                   throw new Error("Task prospective result changed before Accept");
                 }
+                const advisory = await this.#integrationAdvisory(task, operationId, "PreRelease/Await",
+                  (prepared.releaseCandidates ?? []).map(candidate => ({
+                    repositoryRoot: candidate.releaseRoot, commit: candidate.preReleaseHead,
+                    expectedTree: candidate.tree, baselineCommit: candidate.baseCommit,
+                  })), repositoryLease);
                 await this.#assertOwned(repositoryLease);
                 let current;
                 try {
@@ -1243,7 +1270,7 @@ export class TaskLifecycleService {
                       resultCommit: acceptedReference.resultCommit,
                       releaseIntegration: prepared.task,
                       ...(prepared.nativeAwaitProof ? { nativeAwaitProof: prepared.nativeAwaitProof } : {}),
-                      response: { releaseCandidate: {
+                      response: { ...advisory, releaseCandidate: {
                         status: "prepared", reason: "LiveIntegration includes the accepted result",
                         planRevision: prepared.planRevision,
                       } },
@@ -1274,6 +1301,7 @@ export class TaskLifecycleService {
                 } catch {}
                 return {
                   task: current,
+                  ...advisory,
                   releaseIntegration: prepared.task,
                   releaseCandidate: {
                     status: "prepared", reason: "LiveIntegration includes the accepted result",
@@ -1347,6 +1375,10 @@ export class TaskLifecycleService {
             }
             throw new Error(integration.error || "Task result was not integrated into dev");
           }
+          const advisory = await this.#integrationAdvisory(task, operationId, "dev/Test", [{
+            repositoryRoot: integration.dev?.projectRoot ?? snapshot.repositoryRoot,
+            commit: integration.dev?.headCommit, baselineCommit: snapshot.baseCommit,
+          }], lease);
           await this.#assertOwned(lease);
           const gitWorkspaceResult = {
             branch: snapshot.branch,
@@ -1378,6 +1410,7 @@ export class TaskLifecycleService {
               devHeadCommit: integration.dev?.headCommit ?? null,
               ...(nativeDescriptor ? { selectedCompositionRequired: true, selectedComposition: nativeDescriptor } : {}),
               response: {
+                ...advisory,
                 gitWorkspace: gitWorkspaceResult, gitIntegration: gitIntegrationResult,
                 ...(affectsAwait ? { releaseCandidate: {
                   status: "pending", reason: "Accept result changed; candidate preparation requires readback or retry",
@@ -1392,6 +1425,7 @@ export class TaskLifecycleService {
             : await terminal();
           return {
             task: current,
+            ...advisory,
             gitWorkspace: gitWorkspaceResult,
             gitIntegration: gitIntegrationResult,
             ...(affectsAwait ? {

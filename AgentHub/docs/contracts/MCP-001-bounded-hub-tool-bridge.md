@@ -1,5 +1,16 @@
 # MCP-001 — Bounded Agent Hub tool bridge
 
+## Integration advisories (HUB-354)
+
+Successful ordinary Test/Await responses may include `integrationAdvisory` with
+`advisoryOnly=true`, Task/original operation/stage, bounded undeclared-variable
+locations and exact final composition commit/tree. The existing lifecycle
+`evidence.response` and original MCP receipt preserve that object on readback;
+no extra status, acknowledgment or writer is introduced. Diagnostic unavailable,
+partial or warning results do not change integration success. Primary errors
+retain their owner. Source snippets, values and raw parser/Git exceptions are
+excluded. See REL-001 and ADR-0354 for bounds and static-analysis limitations.
+
 Explicit user instructions may call `hub_task_status_update` with `status_mode: "manual"`
 and any supported workflow status. Omit release, cutover and integration inputs
 in this mode. Optional expected revision and status compare against the visible
