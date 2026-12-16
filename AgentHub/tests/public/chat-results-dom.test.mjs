@@ -319,8 +319,23 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     assert.equal(ordinarySource.resultText, undefined);
     const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
     try {
+      await page.evaluate(() => {
+        const create = document.createElement.bind(document);
+        const performanceSample = { paragraphs: 0, start: performance.now() };
+        document.createElement = (tag, ...options) => {
+          if (tag === "p") performanceSample.paragraphs++;
+          return create(tag, ...options);
+        };
+        window.readResultSample = () => {
+          document.createElement = create;
+          return { paragraphs: performanceSample.paragraphs, elapsedMs: performance.now() - performanceSample.start };
+        };
+      });
       await page.getByRole("button", { name: "Результаты", exact: true }).click();
       await count(page, 7);
+      const sample = await page.evaluate(() => window.readResultSample());
+      t.diagnostic(`Long results rendered in ${sample.elapsedMs.toFixed(0)} ms, with ${sample.paragraphs} paragraph elements created`);
+      assert.ok(sample.paragraphs < 1_000, "A results read must not build the body of each long message");
       assert.deepEqual(await links(page).allTextContents(), names(10, 17));
       const sourceLinks = results(page).locator("[data-chat-result-source]");
       assert.match(await sourceLinks.nth(5).getAttribute("href"), /\/turn-15\/message\/agent\/turn-15%3Aanswer$/u);

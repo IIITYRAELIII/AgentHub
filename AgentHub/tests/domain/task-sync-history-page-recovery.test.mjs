@@ -17,6 +17,63 @@ import { messageWithTaskReferences } from "../../src/domain/task-board-task.mjs"
 
 const task = { provider: "codex", threadId: "old-page-thread", title: "Old history" };
 
+test("result history pages hydrate only marked answer candidates across retained Threads", async t => {
+  const current = { ...task, threadId: "current-result-thread", streamId: "result-stream" };
+  const outside = { ...task, threadId: "other-result-stream" };
+  const marker = '[Отчёт](/D:/report.txt "hub-result")';
+  const older = legacyTurn("old-result", "01");
+  older.messages[2].text = "x".repeat(210_000) + "\n" + marker;
+  const fallback = legacyTurn("answer-result", "04");
+  fallback.messages.pop();
+  fallback.answer = marker;
+  const newest = legacyTurn("new-result", "05");
+  newest.messages[2].text = marker;
+  const userOnly = legacyTurn("user-marker", "06");
+  userOnly.messages[0].text = marker;
+  const unrelated = legacyTurn("other-stream-result", "07");
+  unrelated.messages[2].text = marker;
+  const noise = Array.from({ length: 180 }, (_, index) => legacyTurn(`ordinary-${index}`, "08"));
+  const f = await fixture(t, [[task, [older]], [current, [fallback, newest, userOnly, ...noise]], [outside, [unrelated]]], [],
+    { historyLimit: 240 });
+  const readTimes = [];
+  const timing = { sync(stage, run) {
+    const started = performance.now();
+    const value = run();
+    readTimes.push([stage, performance.now() - started]);
+    return value;
+  } };
+  const service = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => current.provider, threadId: () => current.threadId, chatId: () => null },
+    catalog: { entries: () => [current, task], threadsForStream: () => [task, current] },
+    historyReader: {
+      readPage: (references, options) => f.store.readHistoryPage(references, options),
+      indexedResultSource: identity => f.store.searchMessage(identity)?.text,
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: payload => payload },
+  });
+  const request = { provider: current.provider, threadId: current.threadId, streamId: "result-stream", limit: 2,
+    resultSources: true, includeActive: false };
+  const context = { historyTiming: { sync: timing.sync, async measure(stage, run) { return timing.sync(stage, run); } } };
+  const indexed = f.store.historyPage([task, current], { ...CHAT_HISTORY_VISIBILITY, resultCandidates: true, limit: 2 });
+  assert.equal(indexed.total, 3, JSON.stringify(f.store.historyPage([task, current], { limit: 2 }).items.map(value => value.turn.id)));
+  const latest = await service(request, context);
+  assert.equal(latest.total, 3);
+  assert.deepEqual(latest.items.map(item => item.id), ["answer-result", "new-result"]);
+  const previous = await service({ ...request, before: latest.nextBefore }, context);
+  assert.deepEqual(previous.items.map(item => item.id), ["old-result"]);
+  assert.equal(previous.items[0].messages.find(message => message.role === "agent").resultText.length, older.messages[2].text.length);
+  assert.equal(previous.nextBefore, null);
+  const source = previous.items[0].messages.find(message => message.role === "agent");
+  const chunk = await service({ ...request, threadId: task.threadId, resultSource: {
+    turnId: older.id, itemId: source.itemId, sha256: source.resultText.sha256, offset: 209_998,
+  } }, context);
+  assert.equal(chunk.text, older.messages[2].text.slice(209_998));
+  t.diagnostic(readTimes.filter(([stage]) => ["history-fallback-query", "history-hydrate-rows"].includes(stage))
+    .map(([stage, ms]) => `${stage} ${ms.toFixed(2)} ms`).join(", "));
+});
+
 function legacyTurn(id, minute = "00") {
   return {
     id,

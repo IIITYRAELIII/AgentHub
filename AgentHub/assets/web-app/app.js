@@ -8448,8 +8448,10 @@ function chatResultRows(messages, task, seenMessages) {
     const href = navigationTabs.chatTurnRoute(source);
     if (seenMessages.has(href)) continue;
     seenMessages.add(href);
-    const body = el("div");
-    renderMessageBody(body, message, task, { visualizations: false });
+    const body = document.createDocumentFragment();
+    renderMarkdown(body, message.text, {
+      ...currentFileLinkContext(task), attachments: message.attachments, resultLinksOnly: true,
+    });
     const time = message.time ? new Date(message.time) : null;
     const timestamp = time && Number.isFinite(time.getTime()) ? time.toISOString() : null;
     const day = timestamp ? chatResultDateFormat.format(time) : "Дата неизвестна";
@@ -8475,6 +8477,8 @@ function renderChatResults(results) {
       : results.rows.length ? "" : "Результатов пока нет.";
   chatResultsStatus.textContent = status;
   chatResultsStatus.hidden = !status;
+  if (results.renderedCount === results.count) return;
+  results.renderedCount = results.count;
   const groupedRows = [];
   let previousDay;
   for (const row of results.rows.slice(0, results.count).reverse()) {
@@ -8488,7 +8492,7 @@ function renderChatResults(results) {
   chatResultsList.replaceChildren(...groupedRows);
 }
 
-async function loadChatResults(results, count) {
+async function loadChatResults(results, count, interaction) {
   if (results.loading) return;
   results.loading = true;
   results.error = false;
@@ -8496,14 +8500,19 @@ async function loadChatResults(results, count) {
   renderChatResults(results);
   const task = currentTask();
   const current = () => chatResults === results && chatBinding(currentTask()) === results.binding;
+  const trace = window.AgentHubCommandTrace;
+  const commandId = interaction?.commandId ?? trace.newId();
+  const started = interaction?.started ?? trace.now();
   try {
     while (results.rows.length <= count && results.before !== null && current()) {
       const page = await new Promise((resolve, reject) => emit("history:results-page", {
         identity: { provider: task.provider, threadId: task.threadId, streamId: task.streamId },
-        before: results.before, signal: results.controller.signal, resolve, reject,
-      }));
+        before: results.before, signal: results.controller.signal, resolve, reject, resultsTraceId: commandId,
+      }, commandId));
       if (!current()) return;
-      results.rows.push(...chatResultRows(page.messages, task, results.seenMessages).reverse());
+      const rows = trace.measure("ui-render", "chat-result-links",
+        () => chatResultRows(page.messages, task, results.seenMessages), commandId);
+      results.rows.push(...rows.reverse());
       results.before = page.nextBefore;
     }
     results.count = count;
@@ -8511,11 +8520,19 @@ async function loadChatResults(results, count) {
     results.error = true;
   } finally {
     results.loading = false;
-    if (current()) renderChatResults(results);
+    if (current()) {
+      renderChatResults(results);
+      trace.afterPaint("ui-render", "chat-results-painted", started, commandId, {},
+        () => ({ outcome: results.error ? "failed" : "succeeded",
+          metadata: { count: Math.min(results.count, results.rows.length) } }), current);
+    } else {
+      trace.record("ui-render", "chat-results-painted", trace.now() - started, commandId,
+        { failureKind: "superseded" }, Date.now(), "cancelled");
+    }
   }
 }
 
-chatResultsToggle?.addEventListener("click", () => {
+chatResultsToggle?.addEventListener("click", (event) => {
   if (chatResults) {
     closeChatResults();
     return;
@@ -8529,13 +8546,13 @@ chatResultsToggle?.addEventListener("click", () => {
   chatResultsPanel.hidden = false;
   chatResultsToggle.setAttribute("aria-expanded", "true");
   chatResultsToggle.textContent = "Свернуть";
-  void loadChatResults(chatResults, CHAT_RESULT_PAGE_SIZE);
+  void loadChatResults(chatResults, CHAT_RESULT_PAGE_SIZE, window.AgentHubCommandTrace.interactionFor(event));
 });
 
-chatResultsMore?.addEventListener("click", () => {
+chatResultsMore?.addEventListener("click", (event) => {
   if (!chatResults) return;
   const count = chatResults.error ? chatResults.requestedCount : chatResults.count + CHAT_RESULT_PAGE_SIZE;
-  void loadChatResults(chatResults, count);
+  void loadChatResults(chatResults, count, window.AgentHubCommandTrace.interactionFor(event));
 });
 
 function desktopFileLink(raw, fileContext = currentFileLinkContext(), options) {
@@ -8623,7 +8640,7 @@ function codexFileCitation(raw) {
   return { path, label: location ? `${name} · ${location}` : name };
 }
 
-function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true, literal = false } = {}) {
+function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions = true, literal = false, resultsOnly = false } = {}) {
   const parts = token.match(/^\[([^\]\n]+)\]\(([^\n]+)\)$/u);
   const destination = parts?.[2] ?? "";
   const title = destination.endsWith('"')
@@ -8631,10 +8648,11 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
     : null;
   const linkTitle = title?.[2].replace(/\\(["\\])/gu, "$1") || null;
   const result = linkTitle === "hub-result";
+  if (resultsOnly && (!result || literal)) return;
   const linkDestination = title ? destination.slice(0, title.index + title[1].length) : destination;
   const targetLink = parts && !(result && literal) && resolveLink(linkDestination);
   if (!targetLink) {
-    target.append(document.createTextNode(token));
+    if (!resultsOnly) target.append(document.createTextNode(token));
     return;
   }
   const sameTab = targetLink.taskId || targetLink.streamLink;
@@ -8658,10 +8676,13 @@ function appendMarkdownLinkToken(target, token, resolveLink, { showLocalActions 
 
 function appendInlineMarkdown(target, source, fileContext = currentFileLinkContext()) {
   const text = String(source ?? "");
+  const resultsOnly = fileContext.resultLinksOnly;
+  if (resultsOnly && !text.includes('"hub-result"')) return;
   let cursor = 0;
   for (const match of MessageView.inlineMarkdownTokens(text)) {
-    target.append(document.createTextNode(text.slice(cursor, match.index)));
     const token = match.token;
+    if (resultsOnly && (!token.includes('"hub-result"') || !/^[*\[]/u.test(token))) continue;
+    if (!resultsOnly) target.append(document.createTextNode(text.slice(cursor, match.index)));
     if (token.startsWith(":codex-file-citation{")) {
       const citation = codexFileCitation(token);
       const targetLink = markdownLink(citation?.path, fileContext);
@@ -8704,23 +8725,25 @@ function appendInlineMarkdown(target, source, fileContext = currentFileLinkConte
         target.append(code);
       }
     } else if (token.startsWith("**")) {
-      const strong = el("strong");
+      const strong = resultsOnly ? target : el("strong");
       appendInlineMarkdown(strong, token.slice(2, -2), fileContext);
-      target.append(strong);
+      if (!resultsOnly) target.append(strong);
     } else if (token.startsWith("*")) {
-      const emphasis = el("em");
+      const emphasis = resultsOnly ? target : el("em");
       appendInlineMarkdown(emphasis, token.slice(1, -1), fileContext);
-      target.append(emphasis);
+      if (!resultsOnly) target.append(emphasis);
     } else {
       const prefix = token.includes('"hub-result"') ? text.slice(0, match.index) : "";
       const escaped = (prefix.match(/\\+$/u)?.[0].length ?? 0) % 2 === 1;
       appendMarkdownLinkToken(target, token, value => markdownLink(value, fileContext), {
         literal: escaped || prefix.endsWith("!"),
+        resultsOnly,
+        showLocalActions: !resultsOnly,
       });
     }
     cursor = match.index + token.length;
   }
-  target.append(document.createTextNode(text.slice(cursor)));
+  if (!resultsOnly) target.append(document.createTextNode(text.slice(cursor)));
 }
 
 function appendReportPreviewLine(target, line, end, resolveLink) {
@@ -8870,6 +8893,8 @@ const liveMarkdownPrefixes = new WeakMap();
 
 function renderMarkdown(target, source, fileContext = currentFileLinkContext(), messageRole = "agent", detailsDepth = 0, liveScope = "") {
   const text = String(source ?? "").replace(/\r\n?/gu, "\n");
+  const resultsOnly = fileContext.resultLinksOnly;
+  if (resultsOnly && !text.includes('"hub-result"')) return;
   // A later closing tag can turn earlier literal text into a disclosure.
   const trackPrefix = liveScope && !/<details\b/iu.test(text);
   const previous = trackPrefix ? liveMarkdownPrefixes.get(target) : null;
@@ -8884,10 +8909,10 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     }
   }
   const reusePrefix = Boolean(anchor);
-  const disclosureState = reusePrefix ? null : MessageView.captureMarkdownDetailsState(target);
+  const disclosureState = resultsOnly || reusePrefix ? null : MessageView.captureMarkdownDetailsState(target);
   if (reusePrefix) {
     while (target.lastChild !== anchor) target.lastChild.remove();
-  } else target.replaceChildren();
+  } else if (!resultsOnly) target.replaceChildren();
   if (!trackPrefix && liveScope) liveMarkdownPrefixes.delete(target);
   const lines = text.slice(offset).split("\n");
   const visualization = window.AgentHubVisualization;
@@ -8916,11 +8941,14 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     canEndAtBlank = true;
     const fence = MessageView.markdownFenceStart(line);
     if (fence) {
-      const code = [];
+      const code = resultsOnly ? null : [];
       index += 1;
-      while (index < lines.length && !MessageView.markdownFenceEnd(lines[index], fence)) code.push(lines[index++]);
+      while (index < lines.length && !MessageView.markdownFenceEnd(lines[index], fence)) {
+        if (code) code.push(lines[index]);
+        index += 1;
+      }
       if (index < lines.length) index += 1;
-      target.append(renderMarkdownCodeBlock(code, fence.language));
+      if (code) target.append(renderMarkdownCodeBlock(code, fence.language));
       continue;
     }
     if (isVisualizationLine(line)) {
@@ -8944,6 +8972,12 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     }
     const disclosure = detailsDepth < 32 ? MessageView.markdownDetailsAt(lines, index) : null;
     if (disclosure) {
+      if (resultsOnly) {
+        appendInlineMarkdown(target, disclosure.summary, fileContext);
+        renderMarkdown(target, disclosure.body, fileContext, messageRole, detailsDepth + 1);
+        index = disclosure.nextIndex;
+        continue;
+      }
       const summary = el("summary");
       appendInlineMarkdown(summary, disclosure.summary || "Подробнее", fileContext);
       const body = el("div", { class: "markdown-details-body" });
@@ -8957,7 +8991,7 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     }
     const standaloneCode = MessageView.standaloneInlineCode(line);
     if (standaloneCode !== null) {
-      target.append(renderMarkdownCodeBlock([standaloneCode]));
+      if (!resultsOnly) target.append(renderMarkdownCodeBlock([standaloneCode]));
       index += 1;
       continue;
     }
@@ -8970,20 +9004,24 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
         rows.push(row);
         index += 1;
       }
-      target.append(renderTechnicalRows(rows));
+      if (!resultsOnly) target.append(renderTechnicalRows(rows));
       continue;
     }
     const heading = line.match(headingPattern);
     if (heading) {
-      const node = document.createElement(`h${heading[1].length}`);
+      const node = resultsOnly ? target : document.createElement(`h${heading[1].length}`);
       appendInlineMarkdown(node, heading[2], fileContext);
-      target.append(node);
+      if (!resultsOnly) target.append(node);
       index += 1;
       continue;
     }
     const table = markdownTableAt(lines, index);
     if (table) {
-      target.append(renderMarkdownTable(table, fileContext));
+      if (resultsOnly) {
+        for (const cells of [table.headers, ...table.rows]) {
+          for (const cell of cells) appendInlineMarkdown(target, cell, fileContext);
+        }
+      } else target.append(renderMarkdownTable(table, fileContext));
       index = table.nextIndex;
       continue;
     }
@@ -8991,34 +9029,35 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
     if (list) {
       canEndAtBlank = false;
       const ordered = Boolean(list[2]);
-      const node = document.createElement(ordered ? "ol" : "ul");
-      if (ordered && Number(list[2]) !== 1) node.start = Number(list[2]);
+      const node = resultsOnly ? target : document.createElement(ordered ? "ol" : "ul");
+      if (!resultsOnly && ordered && Number(list[2]) !== 1) node.start = Number(list[2]);
       while (index < lines.length) {
         const item = lines[index].match(listItemPattern);
         if (!item || Boolean(item[2]) !== ordered) break;
-        const entry = el("li");
+        const entry = resultsOnly ? target : el("li");
         appendInlineMarkdown(entry, item[3], fileContext);
-        node.append(entry);
+        if (!resultsOnly) node.append(entry);
         index += 1;
         let nextIndex = index;
         while (nextIndex < lines.length && !lines[nextIndex].trim()) nextIndex += 1;
         const nextItem = lines[nextIndex]?.match(listItemPattern);
         if (nextItem && Boolean(nextItem[2]) === ordered) index = nextIndex;
       }
-      target.append(node);
+      if (!resultsOnly) target.append(node);
       continue;
     }
     if (/^\s*>\s?/u.test(line)) {
-      const quote = el("blockquote");
+      const quote = resultsOnly ? target : el("blockquote");
       while (index < lines.length && /^\s*>\s?/u.test(lines[index])) {
         const quoteLine = lines[index].replace(/^\s*>\s?/u, "");
         const quoteCode = MessageView.standaloneInlineCode(quoteLine);
-        if (quote.childNodes.length) quote.append(document.createElement("br"));
-        if (quoteCode !== null) quote.append(renderMarkdownCodeBlock([quoteCode]));
-        else appendInlineMarkdown(quote, quoteLine, fileContext);
+        if (!resultsOnly && quote.childNodes.length) quote.append(document.createElement("br"));
+        if (quoteCode !== null) {
+          if (!resultsOnly) quote.append(renderMarkdownCodeBlock([quoteCode]));
+        } else appendInlineMarkdown(quote, quoteLine, fileContext);
         index += 1;
       }
-      target.append(quote);
+      if (!resultsOnly) target.append(quote);
       continue;
     }
     // An unrecognized block marker is literal text. Consume the first line
@@ -9035,7 +9074,12 @@ function renderMarkdown(target, source, fileContext = currentFileLinkContext(), 
       && !markdownTableAt(lines, index)) {
       paragraph.push(lines[index++]);
     }
+    if (resultsOnly && !paragraph.some(part => part.includes('"hub-result"'))) continue;
     const extracted = MessageView.messageTechnicalContent(messageRole, paragraph.join("\n"));
+    if (resultsOnly) {
+      for (const part of extracted.text.split("\n")) appendInlineMarkdown(target, part, fileContext);
+      continue;
+    }
     if (extracted.text) {
       const node = el("p");
       extracted.text.split("\n").forEach((part, lineIndex) => {
@@ -9984,10 +10028,10 @@ document.addEventListener("click", (event) => {
   }));
 });
 
-function renderMessageBody(target, message, task, { role = message.role, visualizations = true } = {}) {
+function renderMessageBody(target, message, task, { role = message.role } = {}) {
   target.replaceChildren();
   if (renderResponseAnnotations(target, message)) return;
-  if (visualizations && role === "agent" && (message.provider || task?.provider) === "codex"
+  if (role === "agent" && (message.provider || task?.provider) === "codex"
     && (!message.phase || MessageView.isFinalResponsePhase(message.phase))) {
     visualizationResponseOwners.set(target, {
       ...message, provider: message.provider || task?.provider, streamId: message.streamId || task?.streamId,

@@ -3401,6 +3401,7 @@ export class LocalTaskSyncStore {
     before,
     limit = 10,
     timing,
+    resultCandidates = false,
     ...visibility
   } = {}) {
     const measure = (stage, operation) => timing ? timing.sync(stage, operation) : operation();
@@ -3412,7 +3413,7 @@ export class LocalTaskSyncStore {
     const safeLimit = Math.max(1, Math.min(Math.floor(Number(limit) || 10), 30));
     const requestedEnd = Number(before);
     const beforePosition = Number.isSafeInteger(requestedEnd) ? Math.max(0, requestedEnd) : null;
-    if (visibility.hiddenTurnIdPrefixes?.length === 1
+    if (!resultCandidates && visibility.hiddenTurnIdPrefixes?.length === 1
       && visibility.hiddenTurnIdPrefixes[0] === CHAT_HISTORY_VISIBILITY.hiddenTurnIdPrefixes[0]
       && visibility.hiddenProvider === CHAT_HISTORY_VISIBILITY.hiddenProvider
       && visibility.emptyCompletionText === CHAT_HISTORY_VISIBILITY.emptyCompletionText
@@ -3430,14 +3431,34 @@ export class LocalTaskSyncStore {
       }
     }
     const query = historyPageQuery(normalizedReferences, visibility);
+    const resultTurns = resultCandidates ? `, indexed_result_turns AS MATERIALIZED (
+      SELECT DISTINCT documents.provider, documents.thread_id, documents.turn_id
+      FROM task_message_search_fts
+      JOIN task_message_search_documents documents ON documents.id = task_message_search_fts.rowid
+      JOIN selected_threads USING (provider, thread_id)
+      WHERE task_message_search_fts MATCH 'message_text : "hub-result"'
+        AND documents.role = 'agent' AND instr(documents.message_text, '"hub-result"') > 0
+    ), result_turns AS MATERIALIZED (
+      SELECT visible.* FROM visible_turns visible
+      JOIN task_read_model_turns turns USING (provider, thread_id, position)
+      LEFT JOIN indexed_result_turns sources
+        ON sources.provider = visible.provider AND sources.thread_id = visible.thread_id AND sources.turn_id = turns.id
+      WHERE sources.turn_id IS NOT NULL OR instr(turns.answer, '"hub-result"') > 0 OR EXISTS (
+        SELECT 1 FROM task_read_model_messages message
+        WHERE message.provider = visible.provider AND message.thread_id = visible.thread_id
+          AND message.turn_position = visible.position AND message.role = 'agent'
+          AND instr(message.text, '"hub-result"') > 0
+      )
+    )` : "";
     // Share the narrow per-turn counts and chronology between totals and page selection.
-    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}, totals AS (
-      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total FROM base_turns
+    const rows = measure("history-fallback-query", () => this.#database.prepare(`${query.cte}${resultTurns}, totals AS (
+      SELECT COUNT(*) AS total, COALESCE(SUM(message_count), 0) AS message_total
+      FROM ${resultCandidates ? "result_turns" : "base_turns"}
     ), bounds AS (
       SELECT total, message_total, MIN(COALESCE(?, total), total) AS page_end FROM totals
     ), selected_page AS (
       SELECT provider, thread_id, position, chronology_anchor, source_order
-      FROM visible_turns
+      FROM ${resultCandidates ? "result_turns" : "visible_turns"}
       ORDER BY chronology_anchor, source_order, position
       LIMIT (SELECT MIN(page_end, ?) FROM bounds)
       OFFSET (SELECT MAX(0, page_end - ?) FROM bounds)
@@ -3452,7 +3473,32 @@ export class LocalTaskSyncStore {
     const { total, message_total: messageTotal, page_end: end } = rows[0];
     const start = Math.max(0, end - safeLimit);
     if (start === end) return { total, messageTotal, start, end, items: [] };
-    return { total, messageTotal, start, end, items: pageItems(rows) };
+    const items = pageItems(rows);
+    if (resultCandidates) measure("history-result-text", () => this.#restoreIndexedResultText(items));
+    return { total, messageTotal, start, end, items };
+  }
+
+  #restoreIndexedResultText(items) {
+    const read = this.#database.prepare(`
+      SELECT item_id, message_text FROM task_message_search_documents
+      WHERE provider = ? AND thread_id = ? AND turn_id = ? AND role = 'agent'
+        AND instr(message_text, '"hub-result"') > 0
+      ORDER BY source = 'history' DESC
+    `);
+    for (const { provider, threadId, turn } of items) {
+      const sources = new Map();
+      for (const row of read.all(provider, threadId, turn.id)) {
+        if (!sources.has(row.item_id)) sources.set(row.item_id, row.message_text);
+      }
+      const completeText = (prefix, itemId) => {
+        const text = sources.get(itemId);
+        return prefix && text?.startsWith(prefix) ? text : prefix;
+      };
+      turn.answer = completeText(turn.answer, `${turn.id}:answer`);
+      for (const message of turn.messages) {
+        if (message.role === "agent") message.text = completeText(message.text, message.itemId);
+      }
+    }
   }
 
   #pageItems(rows) {
