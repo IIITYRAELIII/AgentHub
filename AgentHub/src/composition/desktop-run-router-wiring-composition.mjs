@@ -294,6 +294,8 @@ export function createDesktopRunRouterWiring({
       setAutostart: services.setAutostart,
       updateServerConfiguration: services.updateServerConfiguration,
       startProviderLogin: services.startProviderLogin,
+      providerCliUpdateStatus: desktop.providerCliUpdateStatus,
+      providerCliUpdate: desktop.providerCliUpdate,
       connectGitHub: services.connectGitHub,
       pollGitHubLogin: services.pollGitHubLogin,
       cancelGitHubLogin: services.cancelGitHubLogin,

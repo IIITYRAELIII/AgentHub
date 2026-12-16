@@ -20,5 +20,10 @@ same activation boundary as installation.
 
 Legacy automatic settings are ignored. The installer disables the old
 Hub-created VS Code updater only when its scheduled action belongs to the
-runtime being installed. Application installation no longer downloads a new
-OpenCode pin for an existing installation.
+runtime being installed. The installed Hub also completes this migration before
+provider startup if an older management window applied the package without it.
+Both entry points use the same installation-scoped receipt and write it after
+the migration succeeds. The startup compatibility path can be removed once
+the supported installed management windows all perform the migration on apply.
+Application installation no longer downloads a new OpenCode pin for an
+existing installation.

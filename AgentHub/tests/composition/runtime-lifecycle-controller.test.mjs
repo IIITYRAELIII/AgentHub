@@ -49,6 +49,8 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   const bootstrap = createAgentHubBootstrapComposition({
     config: { telegramEnabled: true },
     runtimeCommandRoot: "test-runtime",
+    installedRuntimeRoot: "test-runtime",
+    retireLegacyUpdater: async root => events.push(["legacy-updater:retired", root]),
     handleDesktopControl: noOp,
     runtimeCommandServer: {
       start: async () => events.push("runtime-command:start"),
@@ -101,6 +103,8 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(await bootstrap.startAgentHub(), "polling");
   assert.equal(events.filter((item) => item === "desktop:start").length, 1);
+  assert.equal(events.filter((item) => item[0] === "legacy-updater:retired").length, 1);
+  assert.deepEqual(events[0], ["legacy-updater:retired", "test-runtime"]);
   assert.equal(events.filter((item) => item === "runtime-command:start").length, 1);
   assert.equal(events.filter((item) => item === "mcp:start").length, 1);
   await setImmediate();
@@ -112,6 +116,52 @@ test("Agent Hub bootstrap starts and stops every boundary without a real process
   assert.equal(await bootstrap.shutdownAgentHub("test"), false);
   assert.equal(events.includes("resources:finalize"), true);
   assert.equal(events.some((item) => Array.isArray(item) && item[0] === "provider:stop"), true);
+});
+
+test("shutdown aborts an in-flight legacy updater migration and prevents later startup", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const events = [];
+  const noop = async () => {};
+  let stopping = false;
+  let migrationSignal;
+  const bootstrap = createAgentHubBootstrapComposition({
+    config: { telegramEnabled: true },
+    runtimeCommandRoot: "test-runtime",
+    installedRuntimeRoot: "test-runtime",
+    retireLegacyUpdater: async (_root, { signal } = {}) => {
+      migrationSignal = signal;
+      entered.resolve();
+      await release.promise;
+    },
+    beginStopping: () => {
+      if (stopping) return false;
+      stopping = true;
+      return true;
+    },
+    createDesktopControlServer: () => ({ start: () => events.push("desktop") }),
+    runtimeCommandServer: { start: () => events.push("runtime-command") },
+    hubMcpServer: { start: () => events.push("mcp") },
+    stopRuntimeTimers: noop, taskRuns: new Map(), agentProviders: {},
+    mediaController: { stop: noop },
+    runtimeResources: {
+      register: noop, quiesce: noop, drain: noop, close: () => events.push("close"),
+      releaseLock: () => events.push("release-lock"), finalize: noop,
+    },
+    miniAppLifecycle: { startLocal: async () => events.push("web"), startTransports: noop },
+    sanitizeRollouts: noop, initializeProvider: async () => events.push("provider"),
+    providerIsRunning: () => false, prepareStartupCommandAdmission: noop, retryTerminalProjections: noop,
+    retryNotifications: noop, restoreBackgroundJobs: noop, startRuntimeTimers: noop,
+    registerTelegramCommands: noop, hasPendingRestart: () => false,
+    markReady: () => events.push("ready"), readyMessage: () => "ready", pollTelegram: noop,
+  });
+  const startup = bootstrap.startAgentHub();
+  await entered.promise;
+  assert.equal(await bootstrap.shutdownAgentHub("SIGTERM"), true);
+  release.resolve();
+  await startup;
+  assert.deepEqual(events, ["close", "release-lock"]);
+  assert.equal(migrationSignal?.aborted, true);
 });
 
 test("Agent Hub bootstrap retries terminal projections when Telegram is disabled", async () => {

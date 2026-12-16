@@ -2,6 +2,7 @@ import process from "node:process";
 import { DesktopControlServer } from "../../desktop-control.mjs";
 import { createRuntimeLifecycleComposition } from "./runtime-lifecycle-composition.mjs";
 import { sentryDiagnostics } from "../infrastructure/diagnostics/sentry-diagnostics.mjs";
+import { retireLegacyCodexUpdater } from "../runtime/legacy-codex-updater-migration.mjs";
 
 export function createAgentHubBootstrapComposition({
   config,
@@ -39,11 +40,18 @@ export function createAgentHubBootstrapComposition({
   commandTrace = null,
   startupTraceId,
   createDesktopControlServer = (options) => new DesktopControlServer(options),
+  installedRuntimeRoot = process.env.AGENT_HUB_RELEASE_ID ? process.env.AGENT_HUB_RUNTIME_ROOT : undefined,
+  retireLegacyUpdater = retireLegacyCodexUpdater,
 }) {
   let desktopControlServer = null;
+  const migrationLifetime = new AbortController();
   const lifecycle = createRuntimeLifecycleComposition({
     telegramEnabled: config.telegramEnabled,
-    beginStopping,
+    beginStopping: () => {
+      const began = beginStopping();
+      migrationLifetime.abort();
+      return began;
+    },
     stopRuntimeTimers,
     stopManagedRuns: () => {
       for (const run of taskRuns.values()) {
@@ -93,8 +101,25 @@ export function createAgentHubBootstrapComposition({
     startupTraceId,
   });
 
+  let installedStartup;
   return {
     ...lifecycle,
+    startAgentHub() {
+      if (!installedRuntimeRoot) return lifecycle.startAgentHub();
+      // An older local management window may have applied these files with its
+      // own runtime-manager. Complete the same migration before starting providers.
+      installedStartup ??= (async () => {
+        const { signal } = migrationLifetime;
+        if (signal.aborted) return;
+        try {
+          await retireLegacyUpdater(installedRuntimeRoot, { signal });
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+        if (!signal.aborted) return lifecycle.startAgentHub();
+      })();
+      return installedStartup;
+    },
     desktopControlServer: () => desktopControlServer,
   };
 }
