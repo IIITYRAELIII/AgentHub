@@ -179,3 +179,14 @@ html[data-surface="mobile"][data-view="context"] .context-rules-view {
   .context-rules-preview .context-rules-inline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .context-rules-preview .context-rules-inline button { justify-self: start; }
 }
+
+.settings-inherited-rules:not([hidden]) {
+  display: grid;
+  gap: 0.5rem;
+}
+.settings-inherited-rules h3, .settings-inherited-rules p {
+  color: var(--text-soft);
+  font-size: 0.82rem;
+  margin: 0;
+}
+.settings-inherited-rules .switch-text { overflow-wrap: anywhere; }

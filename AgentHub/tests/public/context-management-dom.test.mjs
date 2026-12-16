@@ -392,3 +392,53 @@ test("predefined switches inherit and narrowing a rule confirms direct disconnec
   assert.equal(store.contextRuleTarget({ scopeType: "folder", scopeId: folder.id }).target.links[0].id, ruleId);
   assert.deepEqual(errors, []);
 });
+
+test("Workspace and Stream editors show effective inherited links as read-only switches", { timeout: 30_000 }, async t => {
+  const { open, store, folder, stream } = await contextFixture(t);
+  const ruleId = "one-c-work";
+  const workspaceId = stream.workspaceId;
+  const folderLink = { scopeType: "folder", scopeId: folder.id, ruleId };
+  const workspaceLink = { scopeType: "workspace", scopeId: workspaceId, ruleId };
+  store.saveContextSharedRule({ ruleId, expectedRevision: 0, name: "1C work", content: "Правило 1С", scope: "workspace" });
+  store.setContextRuleLink({ ...folderLink, enabled: true });
+  store.setContextRuleLink({ ...workspaceLink, enabled: true });
+  const { page, errors } = await open(false);
+  const workspaces = store.contextRulesCatalog().workspaces;
+  await page.evaluate(({ workspaces, stream }) => {
+    window.AgentHub.setWorkspaces(workspaces);
+    window.AgentHub.setTasks([{ id: "inherited-card-task", workspaceId: stream.workspaceId,
+      streamId: stream.id, streamName: stream.name, provider: "codex",
+      selected: true, status: "ready", streamSettings: {}, messages: [] }]);
+    window.AgentHub.openStream(stream.workspaceId, stream.id);
+    window.AgentHub.showSelectedTask();
+  }, { workspaces, stream });
+
+  const workspace = page.locator(`[data-workspace-select="${workspaceId}"]`);
+  const workspaceCard = page.locator("[data-workspace-card-modal]");
+  await workspace.dblclick();
+  const workspaceRule = workspaceCard.getByRole("switch", { name: "1C work", checked: true });
+  await workspaceRule.waitFor();
+  assert.equal(await workspaceRule.isDisabled(), true);
+  await workspaceCard.getByRole("button", { name: "Отмена", exact: true }).click();
+
+  const streamToggle = page.locator("[data-dialog-settings-toggle]");
+  await streamToggle.click();
+  const streamCard = page.locator("[data-dialog-settings]");
+  const streamRule = streamCard.getByRole("switch", { name: "1C work", checked: true });
+  await streamRule.waitFor();
+  assert.equal(await streamRule.count(), 1);
+  assert.equal(await streamRule.isDisabled(), true);
+  await streamCard.getByRole("button", { name: "Отмена", exact: true }).click();
+  store.setContextRuleLink({ ...folderLink, enabled: false });
+  await streamToggle.click();
+  await streamRule.waitFor();
+  await streamCard.getByRole("button", { name: "Отмена", exact: true }).click();
+
+  const reread = page.waitForResponse(response => response.request().method() === "POST"
+    && response.request().url().includes("/api/control")
+    && response.request().postDataJSON().action === "read-context-rules");
+  await workspace.dblclick();
+  await reread;
+  assert.equal(await workspaceCard.getByRole("switch", { name: "1C work" }).count(), 0);
+  assert.deepEqual(errors, []);
+});

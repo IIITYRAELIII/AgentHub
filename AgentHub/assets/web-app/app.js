@@ -291,7 +291,6 @@ const dialogStreamTaskAcceptance = document.querySelector("[data-dialog-stream-t
 const dialogStreamTeamLead = document.querySelector("[data-dialog-stream-team-lead]");
 const dialogReleaseWorkflow = document.querySelector("[data-dialog-release-workflow]");
 const dialogAutoReview = document.querySelector("[data-dialog-auto-review]");
-const dialogStreamTeamLeadTooltip = document.querySelector("[data-stream-team-lead-tooltip]");
 const dialogStreamQuickMessagesEntry = document.querySelector("[data-dialog-stream-quick-messages-entry]");
 const dialogStreamQuickMessagesCount = document.querySelector("[data-dialog-stream-quick-messages-count]");
 const streamCardPin = document.querySelector("[data-stream-card-pin]");
@@ -331,7 +330,6 @@ const annotationsBox = document.querySelector("[data-annotations]");
 const attachmentsBox = document.querySelector("[data-attachments]");
 const TaskReferences = window.AgentHubTaskReferences;
 const streamRoleSettings = window.AgentHubStreamRoleSettings;
-streamRoleSettings?.renderTeamLeadTooltip(dialogStreamTeamLeadTooltip);
 const annotationContextMenu = document.querySelector("[data-annotation-context-menu]");
 const resourceContextMenu = document.querySelector("[data-resource-context-menu]");
 // Theme panels may clip their children (for example Lake uses overflow:hidden
@@ -5942,6 +5940,7 @@ function openWorkspaceCard(workspaceId) {
   workspaceCardDraft = { initial: readWorkspaceCard() };
   workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
+  emitIntent("context-card:open", { scopeType: "workspace", scopeId: workspaceCardId });
   (workspaceCardName.disabled ? workspaceCardComment : workspaceCardName).focus();
 }
 
@@ -5968,6 +5967,7 @@ function openNewWorkspaceCard() {
   workspaceCardDraft = { initial: readWorkspaceCard() };
   workspaceCardModal.querySelector("[data-settings-save-error]").hidden = true;
   workspaceCardModal.showModal();
+  emitIntent("context-card:open", { scopeType: "workspace" });
   workspaceCardName.focus();
 }
 
@@ -12976,7 +12976,10 @@ function setDialogSettingsOpen(open) {
       emit("opencode:models", { settingsStreamId: task.streamId, clientTraceId, started: trace.now() }, clientTraceId);
     }
     dialogSettings.hidden = false;
-    if (!dialogSettings.open) dialogSettings.showModal();
+    if (!dialogSettings.open) {
+      dialogSettings.showModal();
+      emitIntent("context-card:open", { scopeType: "stream", scopeId: streamCardDraft?.streamId });
+    }
     dialogStreamName?.focus();
     dialogStreamName?.select();
     return;
@@ -13865,8 +13868,8 @@ function renderDialogSettings() {
   dialogAutoReview.closest("[data-dialog-auto-review-field]").hidden = !autoInherited && !autoInScope;
   contextSwitchName(dialogReleaseWorkflow, policyRules?.releaseWorkflowEnabled?.name, "Релизный процесс");
   contextSwitchName(dialogAutoReview, policyRules?.autoReviewEnabled?.name, "Авто-ревью");
-  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Релиз-менеджер");
-  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Тим-лид");
+  contextSwitchName(dialogStreamTaskAcceptance, policyRules?.releaseManager?.name, "Роль: Релиз-менеджер");
+  contextSwitchName(dialogStreamTeamLead, policyRules?.teamLead?.name, "Роль: Тим-лид");
   const pinned = window.AgentHubStreamTabs.streamIsPinned(state.selection, workspaceId, streamId);
   if (streamCardPin) {
     streamCardPin.textContent = window.AgentHubStreamTabs.pinnedStreamActionLabel(pinned);

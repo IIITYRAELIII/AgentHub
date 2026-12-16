@@ -196,7 +196,7 @@
       parent.replaceChildren(...rules.map(rule => {
         const item = node("li");
         item.append(ruleName(rule));
-        const toggle = ruleSwitch(rule.name, true, !detachable, input => {
+        const toggle = ruleSwitch(doc, rule.name, true, !detachable, input => {
           void saveLink(rule.id, input.checked).finally(() => { input.checked = true; });
         }, false);
         if (detachable) toggle.querySelector("input").setAttribute("data-context-detach", "");
@@ -207,33 +207,9 @@
       if (!rules.length) parent.append(node("li", "Подключённых правил нет."));
     }
 
-    function ruleSwitch(name, enabled, locked, change, showName = true) {
-      const label = node("label");
-      label.className = "setting-switch";
-      const toggle = node("input");
-      toggle.type = "checkbox";
-      toggle.setAttribute("role", "switch");
-      toggle.setAttribute("aria-label", name);
-      toggle.checked = enabled;
-      toggle.disabled = locked;
-      toggle.dataset.locked = String(locked);
-      toggle.addEventListener("change", () => change(toggle));
-      label.append(toggle);
-      if (showName) {
-        const text = node("span", name);
-        text.className = "switch-text";
-        label.append(text);
-      }
-      const track = node("span");
-      track.className = "switch-track";
-      track.setAttribute("aria-hidden", "true");
-      label.append(track);
-      return label;
-    }
-
     function renderPolicies(target) {
       policies.replaceChildren(...(target.policies ?? []).map(rule => {
-        const label = ruleSwitch(rule.name, rule.enabled, rule.locked,
+        const label = ruleSwitch(doc, rule.name, rule.enabled, rule.locked,
           toggle => void saveLink(rule.id, toggle.checked));
         if (rule.inherited) label.title = "Унаследовано";
         return label;
@@ -515,5 +491,68 @@
     };
   }
 
-  window.AgentHubContextRules = { create };
+  function ruleSwitch(doc, name, enabled, locked, change, showName = true) {
+    const label = doc.createElement("label");
+    label.className = "setting-switch";
+    const toggle = doc.createElement("input");
+    toggle.type = "checkbox";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", name);
+    toggle.checked = enabled;
+    toggle.disabled = locked;
+    toggle.dataset.locked = String(locked);
+    if (change) toggle.addEventListener("change", () => change(toggle));
+    label.append(toggle);
+    if (showName) {
+      const text = doc.createElement("span");
+      text.textContent = name;
+      text.className = "switch-text";
+      label.append(text);
+    }
+    const track = doc.createElement("span");
+    track.className = "switch-track";
+    track.setAttribute("aria-hidden", "true");
+    label.append(track);
+    return label;
+  }
+
+  function createInheritedRuleList(host, request, errorMessage) {
+    const doc = host.ownerDocument;
+    const dialog = host.closest("dialog");
+    let visit = 0;
+    return async ({ scopeType, scopeId }) => {
+      const current = ++visit;
+      host.replaceChildren();
+      host.hidden = true;
+      if (!scopeId) return;
+      try {
+        const result = await request("read-context-rules", { scopeType, scopeId });
+        if (current !== visit || !dialog.open) return;
+        const rules = new Map();
+        for (const source of result.inherited) {
+          for (const rule of source.links) rules.set(rule.id, { rule, source });
+        }
+        if (!rules.size) return;
+        const title = doc.createElement("h3");
+        title.textContent = "Унаследованные правила";
+        host.append(title);
+        for (const { rule, source } of rules.values()) {
+          const entry = ruleSwitch(doc, rule.name, true, true);
+          entry.title = source.name;
+          entry.querySelector("input").setAttribute("aria-description", source.name);
+          host.append(entry);
+        }
+        host.hidden = false;
+      } catch (error) {
+        if (current !== visit || !dialog.open) return;
+        const status = doc.createElement("p");
+        status.setAttribute("role", "status");
+        status.textContent = "Не удалось загрузить унаследованные правила. " + errorMessage(error);
+        host.replaceChildren(status);
+        host.hidden = false;
+      }
+    };
+  }
+
+  window.AgentHubContextRules = { create, createInheritedRuleList };
 })();

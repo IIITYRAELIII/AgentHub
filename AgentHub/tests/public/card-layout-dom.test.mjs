@@ -166,7 +166,7 @@ test("чип агента занимает ту же колонку, что се
   }
 });
 
-for (const width of [1440, 390]) test(`переключатель роли остаётся кликабельным, а знак вопроса его не трогает ${width}px`, async () => {
+for (const width of [1440, 390]) test(`переключатели ролей работают без знаков вопроса ${width}px`, async () => {
   const { chromium } = await import("playwright");
   const browser = await launchEdge(chromium);
   try {
@@ -178,7 +178,7 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     assert.equal(page.url(), "http://agent-hub.test/");
     assert.equal(await page.title(), "Agent Hub");
     const releaseManager = page.locator("[data-dialog-stream-task-acceptance]");
-    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Релиз-менеджер");
+    assert.equal(await page.locator(".stream-task-acceptance-setting .switch-text").textContent(), "Роль: Релиз-менеджер");
     assert.equal(await releaseManager.isChecked(), false);
 
     assert.equal(await page.locator(".stream-task-acceptance-setting .switch-track").isVisible(), true,
@@ -198,35 +198,14 @@ for (const width of [1440, 390]) test(`переключатель роли ос�
     await page.locator(".stream-task-acceptance-setting .switch-text").click();
     assert.equal(await releaseManager.isChecked(), false, "клик по подписи не переключил роль");
 
-    await page.locator(".stream-task-acceptance-setting .stream-role-help").click();
-    assert.equal(await releaseManager.isChecked(), false, "знак вопроса переключил роль");
-    assert.equal(await page.locator("#stream-task-acceptance-note").isVisible(), true,
-      "знак вопроса не открыл пояснение роли");
-    const instructions = await page.locator("#stream-task-acceptance-note").textContent();
-    assert.match(instructions, /установи именно из него/u);
-    assert.match(instructions, /правь прямо в PreRelease|пакетом прямо в PreRelease/u);
-    assert.match(instructions, /GitHub Release/u);
-    assert.match(instructions, /только если этого требуют правила Workspace/u);
-    assert.match(instructions, /после уже опубликованного выпуска относятся к следующему/u);
-    assert.match(instructions, /При необходимости объедини их в рабочей ветке задачи\. Покажи пользователю входящие изменения и общий результат\. Получи его согласие до Integrate, принятия, внесения в PreRelease или публикации\./u);
-    assert.match(instructions, /обычным Close\. При этом Hub удаляет рабочую папку целиком и ветку задачи/u);
-    assert.match(instructions, /Ручной Close доступен в любое время[^.]+предварительного просмотра очистки и чистой рабочей папки/u);
-    assert.doesNotMatch(instructions, /после подтверждения preview/u);
-    assert.doesNotMatch(instructions, /hub_release_|останови работу исполнителей|заморозь включённые|релизный конвейер/iu);
-    assert.doesNotMatch(instructions, /архитектор|Architect/iu);
-    await page.keyboard.press("Escape");
+    for (const name of ["Релиз-менеджер", "Тим-лид"]) {
+      assert.equal(await page.getByRole("button", { name: "Инструкция роли " + name, exact: true }).count(), 0);
+    }
     const teamLead = page.locator("[data-dialog-stream-team-lead]");
     assert.equal(await teamLead.isChecked(), false);
     await page.locator(".stream-team-lead-setting .switch-track").click();
     assert.equal(await teamLead.isChecked(), true);
     assert.equal(await releaseManager.isChecked(), false);
-    await page.locator(".stream-team-lead-setting .stream-role-help").click();
-    const teamLeadHelp = page.locator("#stream-team-lead-note");
-    assert.equal(await teamLeadHelp.isVisible(), true);
-    assert.match(await teamLeadHelp.innerText(), /сам только по прямому поручению пользователя/u);
-    assert.match(await teamLeadHelp.innerText(), /недоступен[^\n]+замену[^\n]+открытые замечания/u);
-    assert.equal(await teamLead.isChecked(), true);
-    await page.keyboard.press("Escape");
     await page.locator(".stream-team-lead-setting .switch-track").click();
     assert.equal(await teamLead.isChecked(), false);
     assert.deepEqual(errors, []);
