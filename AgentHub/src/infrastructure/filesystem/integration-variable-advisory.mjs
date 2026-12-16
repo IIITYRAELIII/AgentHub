@@ -5,8 +5,9 @@ const OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 const MAX_FILES = 4096, MAX_BYTES = 32 * 1024 * 1024, MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_WARNINGS = 32, MAX_ISSUES = 16;
 const GIT_COMMAND_MS = 5_000, PARSER_MS = 30_000;
-// Up to five bounded Git reads precede each parser worker.
-const COMPOSITION_MS = 60_000;
+// Up to six bounded Git reads precede each parser worker.
+const COMPOSITION_MS = 65_000;
+const JS_PATHS = ["*.js", "*.mjs", "*.cjs"];
 const FAILURE_CODES = new Set(["JS_GIT_UNAVAILABLE", "JS_ANALYSIS_LIMIT", "JS_ANALYSIS_INTERRUPTED",
   "JS_ANALYSIS_UNAVAILABLE", "JS_COMPOSITION_IDENTITY_UNAVAILABLE"]);
 
@@ -59,7 +60,7 @@ function regularJavaScript(mode, file) {
 
 async function changedSources(root, baselineTree, tree, signal) {
   const output = await git(root, ["diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv",
-    "--find-renames=50%", "-l4096", "--diff-filter=AMRT", "-z", baselineTree, tree, "--"], { signal });
+    "--find-renames=50%", "-l4096", "--diff-filter=AMRT", "-z", baselineTree, tree, "--", ...JS_PATHS], { signal });
   const fields = new TextDecoder("utf-8", { fatal: true }).decode(output).split("\0");
   if (fields.pop() !== "") throw new Error("JS_GIT_UNAVAILABLE");
   const changed = [];
@@ -79,6 +80,37 @@ async function changedSources(root, baselineTree, tree, signal) {
 
 function blobIds(items) {
   return [...new Set(items.flatMap(({ blob, before }) => before ? [before.blob, blob] : [blob]))];
+}
+
+function blobPair({ before, blob }) {
+  return before.blob + ".." + blob;
+}
+
+async function comparisonHunks(root, baselineTree, tree, selected, signal) {
+  const pairs = new Set(selected.filter(item => item.before).map(blobPair));
+  const hunks = new Map();
+  if (!pairs.size) return hunks;
+  // Full blob IDs identify the pair without parsing possibly quoted pathnames.
+  const output = await git(root, ["diff", "--patch", "--full-index", "--text", "--no-ext-diff", "--no-textconv",
+    "--no-color", "--no-indent-heuristic", "--diff-algorithm=myers", "--unified=0", "--inter-hunk-context=0",
+    "--find-renames=50%", "-l4096", "--diff-filter=MR", baselineTree, tree, "--", ...JS_PATHS], { signal });
+  let current = null;
+  for (const line of output.toString("utf8").split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      current = null;
+    } else if (line.startsWith("index ")) {
+      const pair = line.split(" ")[1];
+      if (pairs.has(pair) && !hunks.has(pair)) hunks.set(pair, current = []);
+    } else if (current && line.startsWith("@@ ")) {
+      const range = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(line);
+      if (!range) throw new Error("JS_GIT_UNAVAILABLE");
+      const oldCount = Number(range[2] ?? 1), newCount = Number(range[4] ?? 1);
+      const oldStart = Number(range[1]) + Number(oldCount === 0);
+      const newStart = Number(range[3]) + Number(newCount === 0);
+      current.push({ newStart, newEnd: newStart + newCount, offset: oldStart + oldCount - newStart - newCount });
+    }
+  }
+  return hunks;
 }
 
 async function readBlobSizes(root, ids, signal) {
@@ -149,7 +181,9 @@ async function scanComposition({ repositoryRoot, commit, expectedTree, baselineC
     return true;
   });
   const sources = await readBlobSources(repositoryRoot, blobIds(selected), sizes, signal);
-  const files = selected.flatMap(({ file, blob, before }) => {
+  const hunks = await comparisonHunks(repositoryRoot, baselineTree, tree, selected, signal);
+  const files = selected.flatMap(item => {
+    const { file, blob, before } = item;
     if (before && sources.get(before.blob) === null) {
       omit(before.file, "JS_UTF8_UNAVAILABLE", "before");
       return [];
@@ -159,7 +193,12 @@ async function scanComposition({ repositoryRoot, commit, expectedTree, baselineC
       omit(file, "JS_UTF8_UNAVAILABLE", "after");
       return [];
     }
-    return [{ file, source, ...(before ? { before: { file: before.file, source: sources.get(before.blob) } } : {}) }];
+    const lineChanges = before ? hunks.get(blobPair(item)) : null;
+    if (before && !lineChanges?.length) {
+      omit(file, "JS_LINE_COMPARISON_UNAVAILABLE");
+      return [];
+    }
+    return [{ file, source, ...(before ? { before: { file: before.file, source: sources.get(before.blob), lineChanges } } : {}) }];
   });
   const result = files.length ? await parseInWorker(files, {
     ...limits, issueLimit: Math.max(0, limits.issueLimit - omissions.length),

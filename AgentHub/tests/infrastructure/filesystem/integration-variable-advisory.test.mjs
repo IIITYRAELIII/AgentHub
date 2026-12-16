@@ -163,6 +163,25 @@ test("delta ignores shifted and renamed warnings and retains new occurrences at 
   assert.equal(result.issueCount, 0);
 });
 
+test("identical lines in different functions retain their own binding across deletions", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-identical-lines-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await git(root, "init", "--initial-branch=main");
+  const file = path.join(root, "usage.mjs");
+  await writeFile(file, "export function keep() {\n  const service = 1;\n  console.log(service);\n  return 42;\n}\n"
+    + "\nexport function remove() {\n  console.log(service);\n}\n");
+  const baselineCommit = await commit(root);
+  await writeFile(file, "export function keep() {\n  console.log(service);\n  return 42;\n}\n");
+  const head = await commit(root);
+  const [result] = (await integrationVariableAdvisory({
+    compositions: [{ repositoryRoot: root, commit: head, baselineCommit }],
+  })).compositions;
+  assert.equal(result.status, "warnings");
+  assert.equal(result.checkedFiles, 1);
+  assert.equal(result.warningCount, 1);
+  assert.deepEqual(result.warnings.map(({ file, name, line }) => [file, name, line]), [["usage.mjs", "service", 2]]);
+});
+
 test("a failure on either side suppresses warnings for that file and leaves proved pairs visible", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "hub-variable-partial-"));
   t.after(() => rm(root, { recursive: true, force: true }));

@@ -27,9 +27,11 @@ blob changed. New files have an empty baseline. Removed files, identical blobs
 and mode-only changes cannot introduce an unresolved use. Git's rename detection
 supplies the before path for renamed files. The adapter parses each selected blob
 in full so deleting a declaration can expose a reference on an untouched line.
-It pairs old occurrences by name and unchanged line position first. An unchanged
-use that previously resolved still warns if its binding was lost. The remaining
-occurrences of the same name within that file are subtracted conservatively.
+Git hunk coordinates identify unchanged lines before text-based matching. An
+unchanged use that previously resolved still warns if its binding was lost, even
+if a deleted line in a different scope had the same text. For unaligned lines,
+matching uses text and position before subtracting remaining occurrences of the
+same name conservatively.
 Equally many removed and added references of the same name on edited lines may
 be indistinguishable. A file with either side incomplete contributes no warning.
 Espree 10.4.0 and ESLint Scope 8.4.0 analyze lexical references in
@@ -53,8 +55,8 @@ diagnostic failures preserve the integration result and all acceptance fences.
 
 Per composition: at most 4096 changed files, 32 MiB total across both sides and
 2 MiB per blob. Each raw Git command has a 5-second diagnostic bound. Parsing
-and comparison have 30 seconds in a 256-MiB worker. The 60-second budget per
-composition also covers up to five Git reads. At most eight
+and comparison have 30 seconds in a 256-MiB worker. The 65-second budget per
+composition also covers up to six Git reads. At most eight
 compositions, 32 references and 16 diagnostic issue
 entries are returned, with truthful totals/omissions. Unsupported, oversize or
 unreadable data yields partial/unavailable coverage, never a clean bill of health.

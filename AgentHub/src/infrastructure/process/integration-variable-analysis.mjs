@@ -74,9 +74,54 @@ function fileReferences({ file, source }, issue, includeResolved = false) {
   return { unresolved, resolved };
 }
 
-function subtractPreviousOccurrences(previous, beforeSource, current, afterSource) {
+function previousLine(line, changes) {
+  let start = 0, end = changes.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    if (changes[middle].newStart <= line) start = middle + 1;
+    else end = middle;
+  }
+  if (!start) return line;
+  const change = changes[start - 1];
+  return line < change.newEnd ? null : line + change.offset;
+}
+
+function referenceLocation(id, line = id.loc.start.line) {
+  return id.name + ":" + line + ":" + id.loc.start.column;
+}
+
+function matchUnchangedOccurrences(previous, before, current, afterSource) {
+  // Git counts LF-delimited lines. Use context matching for other JS line breaks.
+  const nonGitLineBreak = /[\u2028\u2029]|\r(?!\n)/u;
+  if (!before.lineChanges || nonGitLineBreak.test(before.source) || nonGitLineBreak.test(afterSource)) {
+    return { unmatched: current, consumed: new Map(), formerlyResolved: new Set() };
+  }
+  const prior = new Map();
+  for (const id of previous.unresolved) {
+    const key = referenceLocation(id);
+    prior.set(key, (prior.get(key) ?? 0) + 1);
+  }
+  const resolved = new Set(previous.resolved.map(id => referenceLocation(id)));
+  const formerlyResolved = new Set(), consumed = new Map();
+  const unmatched = current.filter(id => {
+    const line = previousLine(id.loc.start.line, before.lineChanges);
+    if (line === null) return true;
+    const key = referenceLocation(id, line), count = prior.get(key) ?? 0;
+    if (!count) {
+      if (resolved.has(key)) formerlyResolved.add(id);
+      return true;
+    }
+    prior.set(key, count - 1);
+    consumed.set(key, (consumed.get(key) ?? 0) + 1);
+    return false;
+  });
+  return { unmatched, consumed, formerlyResolved };
+}
+
+function subtractPreviousOccurrences(previous, before, current, afterSource) {
   if (!previous.unresolved.length || !current.length) return current;
-  const beforeLines = beforeSource.split(/\r\n|[\n\r\u2028\u2029]/u);
+  const aligned = matchUnchangedOccurrences(previous, before, current, afterSource);
+  const beforeLines = before.source.split(/\r\n|[\n\r\u2028\u2029]/u);
   const afterLines = afterSource.split(/\r\n|[\n\r\u2028\u2029]/u);
   const lineKey = (lines, id) => {
     const line = lines[id.loc.start.line - 1], trimmedStart = line.trimStart();
@@ -84,13 +129,19 @@ function subtractPreviousOccurrences(previous, beforeSource, current, afterSourc
   };
   const remaining = new Map(), anchored = new Map();
   for (const id of previous.unresolved) {
+    const location = referenceLocation(id), consumed = aligned.consumed.get(location) ?? 0;
+    if (consumed) {
+      aligned.consumed.set(location, consumed - 1);
+      continue;
+    }
     remaining.set(id.name, (remaining.get(id.name) ?? 0) + 1);
     if (!anchored.has(id.name)) anchored.set(id.name, new Map());
     const lines = anchored.get(id.name), key = lineKey(beforeLines, id);
     lines.set(key, (lines.get(key) ?? 0) + 1);
   }
   // Pair unchanged uses first, so a moved line does not consume a new location.
-  const unmatched = current.filter(id => {
+  const unmatched = aligned.unmatched.filter(id => {
+    if (aligned.formerlyResolved.has(id)) return true;
     const lines = anchored.get(id.name), key = lineKey(afterLines, id);
     const count = lines?.get(key) ?? 0;
     if (!count) return true;
@@ -106,6 +157,7 @@ function subtractPreviousOccurrences(previous, beforeSource, current, afterSourc
   }
   // For edited lines, conservatively carry forward unmatched uses of that name.
   return unmatched.filter(id => {
+    if (aligned.formerlyResolved.has(id)) return true;
     const count = remaining.get(id.name) ?? 0;
     if (!count) return true;
     const key = lineKey(afterLines, id), resolvedCount = formerlyResolved.get(key) ?? 0;
@@ -136,7 +188,7 @@ export function analyzeVariableSources(files, { warningLimit = 32, issueLimit = 
       const current = fileReferences(input, (code, line) => issue(file, code, line, "after"));
       if (!current) continue;
       checkedFiles += 1;
-      const added = before ? subtractPreviousOccurrences(previous, before.source, current.unresolved, source) : current.unresolved;
+      const added = before ? subtractPreviousOccurrences(previous, before, current.unresolved, source) : current.unresolved;
       for (const identifier of added) {
         if (identifier.name.length > 160) {
           issue(file, "JS_IDENTIFIER_LIMIT", identifier.loc.start.line);
