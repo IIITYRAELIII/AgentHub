@@ -280,6 +280,7 @@ export async function verifyRecordedCodexExecutable(candidate, {
   hashFile = sha256File,
   inspectBundle = inspectCodexExecutableBundle,
   readFeatures = readCodexExecutableFeatures,
+  backupDirectory = null,
   acquireInspectionCustody,
   executableArgs = [],
   retainCustody,
@@ -294,9 +295,14 @@ export async function verifyRecordedCodexExecutable(candidate, {
     if (!installPathMissing(error)) throw error;
     throw Object.assign(new Error(codexExecutableRejectionMessage(error)), { code: CODEX_CANDIDATE_MISSING });
   }
-  const layout = officialCodexInstallRoots({ environment }).find((entry) => entry.source === candidate.source);
+  const parts = backupDirectory && path.relative(backupDirectory, candidate.path).split(path.sep);
+  const backupRoot = parts && /^[a-f0-9]{64}$/u.test(parts[0]) && parts[1] === candidate.source
+    ? path.join(backupDirectory, parts[0], parts[1]) : null;
+  const layout = backupRoot ? { root: backupRoot }
+    : officialCodexInstallRoots({ environment }).find((entry) => entry.source === candidate.source);
   if (!layout) throw new Error("Recorded Codex executable does not match its official install layout");
   const canonicalRoot = await realpathImpl(layout.root);
+  if (backupRoot && !sameCanonicalPath(layout.root, canonicalRoot)) throw new Error("Codex backup directory changed");
   const suppliedRoot = pathInsideOrSame(candidate.path, layout.root)
     ? layout.root
     : (pathInsideOrSame(candidate.path, canonicalRoot) ? canonicalRoot : null);

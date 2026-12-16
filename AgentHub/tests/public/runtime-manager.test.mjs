@@ -28,7 +28,7 @@ import { relativeModuleSpecifiers } from "../../src/infrastructure/filesystem/mo
 import { ProviderTurnTerminalStore } from "../../src/infrastructure/persistence/provider-turn-terminal-store.mjs";
 import { rewriteTerminalOutboxPayloadPage } from "../../src/infrastructure/persistence/terminal-outbox-payload-maintenance.mjs";
 import { openCodeSettings } from "../../src/providers/opencode/opencode-server.mjs";
-import { managedOpenCodeExecutable, OPEN_CODE_MANAGED_RELEASE } from "../../src/providers/opencode/opencode-release.mjs";
+import { managedOpenCodeExecutable } from "../../src/providers/opencode/opencode-release.mjs";
 import { zipFixture } from "../fixtures/document-fixtures.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
@@ -203,7 +203,7 @@ test("Windows app shortcuts are added once and removed on recovery to a pre-app 
   assert.equal(await readFile(desktopProof, "ascii"), `${newDesktopDigest}\npublishing:${attemptId}\n`);
 });
 
-test("runtime updates prepare the incoming managed OpenCode pin before switching and preserve rollback", {
+test("runtime updates preserve the existing managed OpenCode version and never download an incoming pin", {
   skip: process.platform !== "win32" || process.arch !== "x64",
 }, async t => {
   const runtimeRoot = await mkdtemp(path.join(os.tmpdir(), "hub-opencode-pin-"));
@@ -244,40 +244,31 @@ test("runtime updates prepare the incoming managed OpenCode pin before switching
   const configuration = JSON.stringify({ openCode: { enabled: true, allowTools: false,
     executable: managedOpenCodeExecutable(old.release) }, another: "keep" });
   await writeFile(configPath, configuration);
-  let available = old;
+  const previousBinary = path.join(runtimeRoot, managedOpenCodeExecutable(old.release));
+  await mkdir(path.dirname(previousBinary), { recursive: true });
+  await writeFile(previousBinary, oldExe);
   const requests = [];
   t.mock.method(globalThis, "fetch", url => {
     requests.push(String(url));
-    return available ? new Response(available.archive) : new Response(null, { status: 503 });
+    return new Response(null, { status: 503 });
   });
   await installPreparedRuntime({ runtimeRoot, releaseId: "old" });
   const priorConfiguration = await readFile(configPath, "utf8");
   const priorPointer = await readFile(pointer, "utf8");
-  const priorHost = await readFile(path.join(runtimeRoot, "AgentHub.RuntimeHost.exe"));
-  const previousBinary = path.join(runtimeRoot, managedOpenCodeExecutable(old.release));
   const newBinary = path.join(runtimeRoot, managedOpenCodeExecutable(next.release));
 
-  available = null;
-  await assert.rejects(installPreparedRuntime({ runtimeRoot, releaseId: "next" }), /OpenCode download failed/u);
-  assert.equal(await readFile(pointer, "utf8"), priorPointer);
-  assert.deepEqual(await readFile(path.join(runtimeRoot, "AgentHub.RuntimeHost.exe")), priorHost);
-  assert.deepEqual(await readFile(previousBinary), oldExe);
-  assert.equal(await readFile(configPath, "utf8"), priorConfiguration);
-
-  available = next;
   await installPreparedRuntime({ runtimeRoot, releaseId: "next", beforePointerCommit: async () => {
-    assert.deepEqual(await readFile(newBinary), newExe);
+    await assert.rejects(readFile(newBinary), { code: "ENOENT" });
+    assert.deepEqual(await readFile(previousBinary), oldExe);
     assert.equal(await readFile(pointer, "utf8"), priorPointer);
   } });
   await installPreparedRuntime({ runtimeRoot, releaseId: "next" });
   assert.deepEqual(await rollbackRuntime({ runtimeRoot }), { current: "old", previous: "next" });
   assert.deepEqual(await readFile(previousBinary), oldExe);
   assert.equal(await readFile(configPath, "utf8"), priorConfiguration);
-  assert.deepEqual(requests.map(url => /\/v([\d.]+)\//u.exec(url)?.[1]), ["2.4.4", "2.5.0", "2.5.0"]);
+  assert.deepEqual(requests, []);
 
   const explicit = path.join(runtimeRoot, "custom", "opencode.exe");
-  await unlink(newBinary);
-  available = null;
   for (const openCode of [undefined, {
     enabled: false, executable: managedOpenCodeExecutable(old.release),
   }, {
@@ -286,10 +277,10 @@ test("runtime updates prepare the incoming managed OpenCode pin before switching
     await writeFile(configPath, JSON.stringify({ usageSyncServerUrl: "", openCode }));
     await installPreparedRuntime({ runtimeRoot, releaseId: "next" });
   }
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 0);
   assert.equal(openCodeSettings({ enabled: true, executable: explicit }, runtimeRoot).executable, explicit);
   assert.equal(openCodeSettings(JSON.parse(configuration).openCode, runtimeRoot).executable,
-    path.join(runtimeRoot, managedOpenCodeExecutable(OPEN_CODE_MANAGED_RELEASE)));
+    previousBinary);
 });
 
 test("rollback leaves the pointer unchanged while an older runtime cannot read terminal references", async t => {

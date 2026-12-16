@@ -14588,6 +14588,11 @@ function renderServerStatus(payload = {}) {
     component.note ? el("small", { text: component.note }) : null,
   ].filter(Boolean))) : [el("span", { class: "setting-empty", text: "Компоненты не определены" })]));
   renderServerAccounts(payload.accounts);
+  const openCodeCli = openCodeAccount?.querySelector("[data-opencode-cli-updates]");
+  if (openCodeAccountAvailable && openCodeCli && !openCodeCli.firstChild) {
+    const panel = window.AgentHubProviderCliUpdates?.("opencode");
+    if (panel) openCodeCli.append(panel);
+  }
   window.AgentHubGitHubAccountPanel?.render(githubAccountPanel, payload.githubAccount, emit);
   /* Одно название вроде «Очередь входящих» ничего не объясняет, поэтому у
      плитки есть пояснение под значением и та же строка в подсказке. */
@@ -14675,6 +14680,7 @@ function renderServerAccounts(accounts) {
       view.error ? el("small", { text: view.error }) : null,
       view.userCode ? el("small", { text: "Код для страницы входа: " + view.userCode }) : null,
       el("div", { class: "server-account-actions" }, [start, open, cancel].filter(Boolean)),
+      window.AgentHubProviderCliUpdates?.(view.provider),
       codeRow,
     ].filter(Boolean));
   }) : [el("span", { class: "setting-empty", text: "Вход недоступен в этой версии Hub" })]));
@@ -15993,6 +15999,11 @@ const AgentHub = {
       openCodeSummary.hidden = !available;
       openCodeSummaryStatus.hidden = !available;
       renderOpenCodeInstallation(lastServerPayload?.openCodeInstallation);
+      if (available && root.dataset.view === "server") {
+        const container = openCodeAccount.querySelector("[data-opencode-cli-updates]");
+        const panel = !container?.firstChild && window.AgentHubProviderCliUpdates?.("opencode");
+        if (panel) container.append(panel);
+      }
     }
     if (usageSourceField) usageSourceField.hidden = !available;
     if (!available && usageSource?.value === "opencode") {

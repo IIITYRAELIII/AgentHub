@@ -1,0 +1,24 @@
+# ADR-HUB-691 — Manual provider CLI updates
+
+Status: Accepted
+
+The owner starts the metadata check and the installation separately in Accounts.
+Checks use the existing official release sources and pin the exact asset metadata
+until an installation is requested. A current result expires after 15 seconds.
+Only the explicitly requested installation may stage and switch a provider.
+One in-flight operation per provider waits for its existing idle boundary.
+Shutdown aborts the operation and prevents late publication.
+
+Every provider retains its existing signature, checksum and compatibility
+checks. Codex preserves its App Server fence, rollback and post-switch model
+refresh. Claude publishes the chosen executable in the same atomic step that
+rechecks run admission. OpenCode checks the candidate on a copy of the current
+profile and publishes the executable and profile together. Each receipt keeps
+the two most recent previous executable versions. Failed candidates preserve
+the active selection and previous backup records. Restoring a backup uses the
+same activation boundary as installation.
+
+Legacy automatic settings are ignored. The installer disables the old
+Hub-created VS Code updater only when its scheduled action belongs to the
+runtime being installed. Application installation no longer downloads a new
+OpenCode pin for an existing installation.

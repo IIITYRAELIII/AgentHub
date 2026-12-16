@@ -2688,7 +2688,7 @@ if(action==='codex-preflight') {
     const {CodexExecutableUpdateService}=await load('src/infrastructure/process/codex-executable-update-service.mjs');
     const config=await loadConfig();
     const selector=new CodexExecutableUpdateService({stateFile:path.join(config.dataDir,'codex-executable-state.json'),
-      requestedExecutable:config.codexExecutable, autoUpdateEnabled:config.codexExecutableAutoUpdate,
+      requestedExecutable:config.codexExecutable, manualUpdates:true,
       versionPin:config.codexExecutableVersionPin, executableArgs:config.codexExecutableArgs,
       runCanary:()=>{throw Error('Pre-stop inspection cannot launch a compatibility canary');}});
     console.log(JSON.stringify(await selector.inspectUpgradeReadiness()));

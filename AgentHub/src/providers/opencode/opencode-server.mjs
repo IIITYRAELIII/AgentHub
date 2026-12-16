@@ -16,9 +16,9 @@ import { OpenCodeBudgetSettings } from "../../infrastructure/filesystem/opencode
 import { OpenCodeAccountSpend } from "../../infrastructure/persistence/opencode-account-spend.mjs";
 import { atomicAccountFile } from "../../infrastructure/filesystem/github-account-vault.mjs";
 import { writeTextAtomic } from "../../infrastructure/persistence/state-store.mjs";
-import { stageManagedOpenCodeUpdate, verifyManagedOpenCodeUpdate } from "./opencode-installation.mjs";
+import { readManagedOpenCodeRelease, stageManagedOpenCodeUpdate, verifyManagedOpenCodeUpdate } from "./opencode-installation.mjs";
 import {
-  managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_V2_VERSION, usesManagedOpenCode,
+  managedOpenCodeExecutable, openCodeV2ReleaseForDigest, OPEN_CODE_MANAGED_RELEASE, OPEN_CODE_V2_VERSION, usesManagedOpenCode,
 } from "./opencode-release.mjs";
 
 export const OPEN_CODE_VERSION = "1.17.13";
@@ -63,8 +63,8 @@ export function openCodeSettings(value, configDirectory) {
   }
   const managed = usesManagedOpenCode(value);
   return {
-    ...(managed && { managedDirectory: configDirectory, autoUpdate: value.autoUpdate !== false }),
-    executable: path.resolve(configDirectory, managed ? managedOpenCodeExecutable() : value.executable),
+    ...(managed && { managedDirectory: configDirectory }),
+    executable: path.resolve(configDirectory, value.executable),
     allowTools: value.allowTools === true,
   };
 }
@@ -239,9 +239,6 @@ export class OpenCodeServer {
   #closing = false;
   #changingCredential = null;
   #managedSelection;
-  #updateCandidate = null;
-  #updateCheckAt = 0;
-  #failedUpdate = null;
   #updateStatus = "installed";
   #unpublishedConnection = null;
 
@@ -347,7 +344,7 @@ export class OpenCodeServer {
 
   get updateDiagnostics() {
     return { status: this.#updateStatus, activeVersion: this.#connection?.version,
-      candidateVersion: this.#updateCandidate?.version };
+      previousVersion: this.#managedSelection?.backups?.[0]?.version };
   }
 
   get #updateStateFile() {
@@ -370,27 +367,49 @@ export class OpenCodeServer {
     return record;
   }
 
-  async checkForUpdate({ canSwitch, signal }) {
-    if (!this.config.autoUpdate || !this.config.managedDirectory || this.#closing || signal.aborted) return;
+  get supportsManualUpdates() {
+    return Boolean(this.config.managedDirectory);
+  }
+
+  async manualUpdateStatus() {
+    const selection = this.#managedSelection ?? await this.#readManagedSelection();
+    const activeVersion = selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version;
+    for (const backup of selection?.backups ?? []) {
+      if (!/^2\.\d+\.\d+$/u.test(backup?.version)) continue;
+      const file = path.resolve(this.config.managedDirectory, managedOpenCodeExecutable(backup));
+      if ((await lstat(file).catch(() => null))?.isFile()) return { activeVersion, previousVersion: backup.version };
+    }
+    return { activeVersion };
+  }
+
+  async checkManualUpdate(signal) {
+    const selection = this.#managedSelection ?? await this.#readManagedSelection();
+    return readManagedOpenCodeRelease(selection?.version ?? OPEN_CODE_MANAGED_RELEASE.version, { signal });
+  }
+
+  async prepareManualUpdate(release, { previous, signal }) {
+    if (!this.supportsManualUpdates) throw new Error("Нужна установка OpenCode, управляемая Hub");
+    if (previous) {
+      const selection = this.#managedSelection ?? await this.#readManagedSelection();
+      for (const backup of selection?.backups ?? []) {
+        if (await this.verifyUpdate(this.config.managedDirectory, backup)) return backup;
+      }
+      throw new Error("Резервная копия OpenCode недоступна");
+    }
+    return this.stageUpdate(this.config.managedDirectory, null, { release, signal });
+  }
+
+  async applyManualUpdate(release, { canSwitch, signal }) {
+    if (!canSwitch() || this.#closing || signal.aborted) return false;
+    if (!this.#connection) await this.connect();
+    if (!this.#connection?.v2) throw new Error("Для переключения нужна совместимая установка OpenCode v2");
     try {
-      if (!this.#updateCandidate && Date.now() >= this.#updateCheckAt && this.#connection?.v2) {
-        this.#updateCheckAt = Date.now() + 6 * 60 * 60_000;
-        this.#updateCandidate = await this.stageUpdate(this.config.managedDirectory, this.#connection.version, { signal });
-      }
-      const release = this.#updateCandidate;
-      if (!release || release.version === this.#failedUpdate || signal.aborted || this.#closing) return;
-      if (!await this.#applyUpdate(release, canSwitch, signal)) {
-        this.#updateStatus = "deferred-active-runs";
-        return;
-      }
-      this.#updateCandidate = null;
-      this.#updateStatus = "current";
-    } catch {
-      if (signal.aborted || this.#closing) return;
-      this.#failedUpdate = this.#updateCandidate?.version ?? this.#failedUpdate;
-      this.#updateCandidate = null;
-      this.#updateCheckAt = Date.now() + 5 * 60_000;
-      this.#updateStatus = "update-failed";
+      const switched = await this.#applyUpdate(release, canSwitch, signal);
+      this.#updateStatus = switched ? "current" : "deferred-active-runs";
+      return switched;
+    } catch (error) {
+      if (!signal.aborted) this.#updateStatus = "update-failed";
+      throw error;
     }
   }
 
@@ -420,7 +439,13 @@ export class OpenCodeServer {
             return source !== path.join(baseline, "cache");
           },
         });
-        const selection = { ...release, profile: path.basename(directory) };
+        const current = oldSelection ?? OPEN_CODE_MANAGED_RELEASE;
+        const backups = [current, ...(oldSelection?.backups ?? [])]
+          .filter((entry, index, values) => entry.version !== release.version
+            && values.findIndex(item => item.version === entry.version) === index)
+          .slice(0, 2)
+          .map(({ version, executableSha256 }) => ({ version, executableSha256 }));
+        const selection = { ...release, profile: path.basename(directory), backups };
         const connection = await this.#start(selection, executable, signal);
         this.#unpublishedConnection = connection;
         await connection.assertHubPlugin(this.profileDirectory);
@@ -438,6 +463,14 @@ export class OpenCodeServer {
         published = true;
         this.#managedSelection = selection;
         this.#unpublishedConnection = null;
+        for (const entry of oldSelection?.backups ?? []) {
+          if (entry.version === release.version || backups.some(backup => backup.version === entry.version)) continue;
+          const file = await this.verifyUpdate(this.config.managedDirectory, entry).catch(() => null);
+          const expected = path.resolve(this.config.managedDirectory, managedOpenCodeExecutable(entry));
+          if (file === expected && path.relative(this.config.executable, file) !== "") {
+            await unlink(file).catch(() => {});
+          }
+        }
         return connection;
       } catch (error) {
         if (directory) {

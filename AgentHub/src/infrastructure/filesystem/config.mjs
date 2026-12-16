@@ -780,11 +780,6 @@ export async function loadConfig({ configFile } = {}) {
       "telegramApiBaseUrl",
     ),
     codexExecutable: String(process.env.CODEX_EXECUTABLE ?? raw.codexExecutable ?? "").trim(),
-    codexExecutableAutoUpdate: booleanSetting(
-      process.env.CODEX_EXECUTABLE_AUTO_UPDATE ?? raw.codexExecutableAutoUpdate,
-      true,
-      "codexExecutableAutoUpdate",
-    ),
     codexExecutableVersionPin: codexExecutableVersionPin(
       process.env.CODEX_EXECUTABLE_VERSION_PIN ?? raw.codexExecutableVersionPin,
     ),

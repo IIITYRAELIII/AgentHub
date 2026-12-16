@@ -75,7 +75,7 @@ test("Agent Hub root remains independent from the config module location", () =>
   assert.equal(AGENT_HUB_ROOT, path.resolve(import.meta.dirname, "..", "..", ".."));
 });
 
-test("Codex executable update policy validates disable and exact version pin", async () => {
+test("Codex config ignores the legacy automatic setting and still validates the exact version pin", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "agent-hub-codex-update-config-"));
   const configFile = path.join(root, "config.json");
   const previous = Object.fromEntries([
@@ -94,13 +94,13 @@ test("Codex executable update policy validates disable and exact version pin", a
     delete process.env.CODEX_EXECUTABLE_AUTO_UPDATE;
     delete process.env.CODEX_EXECUTABLE_VERSION_PIN;
     const config = await loadConfig();
-    assert.equal(config.codexExecutableAutoUpdate, false);
+    assert.equal(Object.hasOwn(config, "codexExecutableAutoUpdate"), false);
     assert.equal(config.codexExecutableVersionPin, "0.152.1");
 
     process.env.CODEX_EXECUTABLE_AUTO_UPDATE = "true";
     process.env.CODEX_EXECUTABLE_VERSION_PIN = "0.151.0-alpha.7.2";
     const overridden = await loadConfig();
-    assert.equal(overridden.codexExecutableAutoUpdate, true);
+    assert.equal(Object.hasOwn(overridden, "codexExecutableAutoUpdate"), false);
     assert.equal(overridden.codexExecutableVersionPin, "0.151.0-alpha.7.2");
 
     process.env.CODEX_EXECUTABLE_VERSION_PIN = "latest";

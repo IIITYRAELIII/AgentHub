@@ -259,8 +259,7 @@ export async function createClientInterfaceComposition({
     const invocation = resolveClaudeInvocation();
     const result = await spawnCapture(invocation.command, [
       ...invocation.prefixArgs, "auth", "status", "--json",
-    ], { timeoutMs, maxOutputBytes: 64 * 1024,
-      ...(invocation.source === "managed" ? { env: claudeInvocationEnvironment(invocation, process.env) } : {}) });
+    ], { timeoutMs, maxOutputBytes: 64 * 1024, env: claudeInvocationEnvironment(invocation, process.env) });
     if (result.error) throw new Error("Claude account status unavailable");
     let status;
     try { status = JSON.parse(result.stdout); } catch { throw new Error("Claude account status unavailable"); }
@@ -273,7 +272,9 @@ export async function createClientInterfaceComposition({
   const providerLogin = new ProviderLoginService({
     sendRpc,
     resolveClaudeInvocation,
-    spawnProcess: spawn,
+    spawnProcess: (command, args, options) => spawn(command, args, {
+      ...options, env: claudeInvocationEnvironment(null, process.env),
+    }),
     stopProcessTree,
     readClaudeLoggedIn: async () => (await readClaudeAuthStatus(15_000)).loggedIn,
     readAccount: (provider) => provider === "codex"
