@@ -61,6 +61,12 @@ The exact retained Codex Thread and its history remain selectable after Close.
 A retained binding keeps its original path and identity even when that checkout
 has been removed. Selection does not create, resume or replace a Thread.
 See [ADR-HUB-723](../decisions/ADR-HUB-723-codex-cwd-after-close.md).
+After explicit Delete, the terminal Delete outcome can prove ownership of the
+absent checkout for a retained Codex Thread in the recorded Stream and
+Workspace. A continued Delete can use its original confirmed cleanup plan.
+Opening the history leaves deferred input pending. An explicit retry uses the
+original deferred command and Thread under the normal admission rules.
+See [ADR-HUB-745](../decisions/ADR-HUB-745-codex-cwd-after-delete.md).
 When cleanup leaves paths or branches, the confirmation asks
 "Всё равно закрыть?" and lists the remaining items. A second confirmation is
 required if unexpected leftovers first appear after cleanup, and the user can

@@ -22,17 +22,24 @@ export function createCodexLaunchDirectoryResolver({
     if (binding && (run.streamId && binding.streamId !== run.streamId || binding.detachedAtMs != null)) {
       throw directoryUnavailable();
     }
-    const stream = binding && workspaceCatalog.stream(binding.streamId);
-    const workspace = stream && workspaceCatalog.workspace(stream.workspaceId);
-    const configured = String(stream?.settings?.workingDirectory ?? "").trim();
     const boundRoot = binding?.projectRoot || run.projectRoot;
     const managed = taskGitWorkspaces.worktreeTaskScope(boundRoot);
     const managedThread = managed && await resolveSelectionProjectRoot.managedThread({ ...binding, ...run, projectRoot: boundRoot });
-    if (managed && !managedThread && (!configured || !binding?.projectRoot)) throw directoryUnavailable();
+    const stream = binding && workspaceCatalog.stream(binding.streamId);
+    const workspace = stream && workspaceCatalog.workspace(stream.workspaceId);
+    const configured = taskProjectRoot({ workspace, stream });
+    if (managed && !managedThread) {
+      // An assigned Task's checkout can be temporarily unavailable. Its configured
+      // cwd still permits independent work while Task edits remain unavailable.
+      const task = configured && binding?.projectRoot && managed.taskId
+        && taskBoard.task(managed.taskId, { required: false });
+      if (!task || task.status === "done" || task.workspaceId !== workspace?.id
+        || (task.streamId !== stream?.id && task.startDestinationStreamId !== stream?.id)) throw directoryUnavailable();
+    }
     const managedDirectoryUnavailable = managed && (!managedThread || managedThread.closed);
 
-    const cwd = configured || (managedThread?.closed ? taskProjectRoot({ workspace }) : null)
-      || (managedThread ? boundRoot : null);
+    const cwd = configured || (managedThread && !managedThread.closed ? boundRoot : null);
+    if (managedThread?.closed && !cwd) throw directoryUnavailable();
     if (cwd) {
       const managedCwd = taskGitWorkspaces.worktreeTaskScope(cwd);
       if (!path.isAbsolute(cwd)

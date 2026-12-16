@@ -260,8 +260,10 @@ async function composeAfterInfrastructure() {
   const resolveSelectionProjectRoot = createTaskSelectionProjectResolver({
     findProject: agentHubDeferred.api.findProject,
     findThread: identity => workspaceCatalogStore.thread(identity),
+    findStream: streamId => workspaceCatalogStore.stream(streamId),
     findTask: taskId => taskBoard.task(taskId, { required: false }),
     closedWorktreeEvidence: scope => taskBoard.closedWorktreeEvidence(scope),
+    hasDeletedWorktreeEvidence: scope => taskBoard.hasDeletedWorktreeEvidence(scope),
     taskGitWorkspaces,
     samePath,
   });

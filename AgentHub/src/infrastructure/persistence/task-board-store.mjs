@@ -3674,6 +3674,35 @@ export class TaskBoardStore {
     });
   }
 
+  hasDeletedWorktreeEvidence({ taskId, streamId, workspaceId, checkout, repositoryKey, linkedAtMs }) {
+    if (!workspaceId || !Number.isFinite(linkedAtMs) || linkedAtMs <= 0) return false;
+    return this.#withDatabase(database => {
+      const row = database.prepare(`
+        SELECT COALESCE(
+          json_extract(o.result_json, '$.evidence.cleanupForward.authority.preview'),
+          json_extract(o.result_json, '$.evidence.cleanup')
+        ) AS preview
+        FROM hub_task_lifecycle_outcomes AS o
+        WHERE o.task_id = ? AND o.kind = 'delete' AND o.completed_at_ms >= ?
+          AND NOT EXISTS (SELECT 1 FROM hub_board_tasks WHERE id = o.task_id)
+          AND json_extract(o.result_json, '$.result.deleted') = 1
+          AND json_extract(o.result_json, '$.result.task.id') = o.task_id
+          AND json_extract(o.result_json, '$.result.task.streamId') = ?
+          AND json_extract(o.result_json, '$.result.task.workspaceId') = ?
+        ORDER BY o.completed_at_ms DESC, o.operation_id DESC LIMIT 1
+      `).get(taskId, linkedAtMs, streamId, workspaceId);
+      const preview = JSON.parse(row?.preview ?? "null");
+      // A continued Delete can have no remaining worktrees in its final cleanup.
+      // Its terminal outcome retains the original confirmed plan in cleanupForward.
+      return preview?.taskId === taskId
+        && Array.isArray(preview.workspaces) && preview.workspaces.some(worktree =>
+          worktree?.taskId === taskId && worktree.repositoryKey === repositoryKey
+          && typeof worktree.projectRoot === "string" && sameResolvedPath(worktree.projectRoot, checkout))
+        && Array.isArray(preview.deleting) && preview.deleting.some(entry => entry?.kind === "worktree"
+          && typeof entry.path === "string" && sameResolvedPath(entry.path, checkout));
+    });
+  }
+
   committedNativeTestsForResult({ taskId, projectRoot, resultCommit, operationId = null }) {
     return this.#withDatabase(database => {
       const rows = database.prepare(`SELECT operation_id, result_json

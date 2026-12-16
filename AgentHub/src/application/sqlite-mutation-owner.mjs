@@ -57,6 +57,7 @@ const TASK_READS = new Set([
   "returnedNativeTestPriorResult",
   "assertSelectedAbsorptionState",
   "checklistRequestResult", "manualDeliveryReleaseReference", "awaitRebuildPending", "releaseFinalizationOutcome", "closedWorktreeEvidence",
+  "hasDeletedWorktreeEvidence",
 ]);
 
 const READ_PROPERTIES = new Set(["revision", "snapshotRevision"]);

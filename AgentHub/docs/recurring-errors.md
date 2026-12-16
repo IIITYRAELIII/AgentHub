@@ -545,6 +545,13 @@ same Thread and effective cwd in both start and resume, while Task edits and
 Git operations use the managed checkout. Reject a foreign or fabricated
 binding and check that a live managed checkout still resolves.
 
+Explicit Task Delete removes the Task row. Open the original Codex Thread
+after a direct Delete and after a partial Delete continued under its original
+confirmation. The resumed cleanup may list no worktree. Verify that selection
+leaves pending input untouched and that explicit Retry delivers the original
+command once. Exercise Workspace cwd inheritance with a live checkout and
+after removal, including with full Codex access enabled.
+
 ### R36. Extraction breaks startup wiring
 Place dependencies in the existing composition root according to when callers
 need them. Test the real startup entry point to Ready, including the changed

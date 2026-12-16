@@ -198,6 +198,7 @@
       "document": "SYS-002-workspace-lifecycle.md",
       "paths": [
         "docs/decisions/ADR-HUB-723-codex-cwd-after-close.md",
+        "docs/decisions/ADR-HUB-745-codex-cwd-after-delete.md",
         "src/domain/task-project-root.mjs",
         "src/application/codex-launch-directory.mjs",
         "docs/decisions/ADR-HUB-447-local-file-location.md",
@@ -583,6 +584,7 @@
       "document": "REL-001-task-backed-release.md",
       "paths": [
         "docs/decisions/ADR-HUB-723-codex-cwd-after-close.md",
+        "docs/decisions/ADR-HUB-745-codex-cwd-after-delete.md",
         "src/application/codex-launch-directory.mjs",
         "docs/decisions/ADR-HUB-616-settings-and-github-feedback.md",
         "src/application/github-issue-feedback.mjs",

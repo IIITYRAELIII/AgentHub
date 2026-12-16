@@ -147,6 +147,11 @@ test("ordinary Close retains the exact Codex selection after removing its Git ch
   await assert.rejects(lstat(projectRoot), { code: "ENOENT" });
   assert.deepEqual(f.catalog.thread(binding), retained);
   assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null, workspaceWriteRoot: f.primary });
+  await f.catalog.updateStreamSettings(stream.id, { workingDirectory: "" });
+  assert.deepEqual(await launch(binding), { cwd: f.primary, taskEditDirectory: null, workspaceWriteRoot: f.primary });
+  await f.catalog.updateStreamSettings(stream.id, { workingDirectory: external });
+  assert.deepEqual(await launch(binding), { cwd: external, taskEditDirectory: null, workspaceWriteRoot: external });
+  await f.catalog.updateStreamSettings(stream.id, { workingDirectory: "" });
   await assert.rejects(launch({ ...binding, rawPrompt }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
   await assert.rejects(launch({ ...binding, streamId: "foreign-stream" }), { code: "ERR_CODEX_WORKING_DIRECTORY_UNAVAILABLE" });
   assert.equal(await resolve(binding), projectRoot);

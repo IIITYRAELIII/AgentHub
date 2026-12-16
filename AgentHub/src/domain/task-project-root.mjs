@@ -15,7 +15,8 @@ export function projectRootForTaskSelection(binding, findProject) {
 }
 
 export function createTaskSelectionProjectResolver({
-  findProject, findThread, findTask, closedWorktreeEvidence, taskGitWorkspaces, samePath,
+  findProject, findThread, findStream, findTask, closedWorktreeEvidence, hasDeletedWorktreeEvidence,
+  taskGitWorkspaces, samePath,
 }) {
   async function resolveManagedThread(binding) {
     const managed = binding?.provider === "codex" && taskGitWorkspaces.worktreeTaskScope(binding.projectRoot);
@@ -28,15 +29,17 @@ export function createTaskSelectionProjectResolver({
     if (!thread?.streamId || (streamId && streamId !== thread.streamId)
       || !thread.projectRoot || !samePath(projectRoot, thread.projectRoot)) return null;
 
-    const ownedTask = () => {
-      const task = findTask(taskId);
-      return task && (task.streamId === thread.streamId || task.startDestinationStreamId === thread.streamId)
-        ? task : null;
-    };
-    const task = ownedTask();
-    if (!task) return null;
+    const task = findTask(taskId);
+    const ownsTask = task => task.streamId === thread.streamId || task.startDestinationStreamId === thread.streamId;
+    if (task && !ownsTask(task)) return null;
     let closed = false;
-    if (task.status === "done" && await taskGitWorkspaces.taskWorktreeIsAbsent(checkout)) {
+    if (!task) {
+      if (!await taskGitWorkspaces.taskWorktreeIsAbsent(checkout)) return null;
+      const workspaceId = findStream?.(thread.streamId)?.workspaceId;
+      if (!hasDeletedWorktreeEvidence?.({ ...managed, workspaceId, streamId: thread.streamId,
+        linkedAtMs: thread.linkedAtMs })) return null;
+      closed = true;
+    } else if (task.status === "done" && await taskGitWorkspaces.taskWorktreeIsAbsent(checkout)) {
       const evidence = closedWorktreeEvidence?.({ taskId, streamId: thread.streamId, workspaceId: task.workspaceId });
       const removed = evidence?.completedAtMs >= thread.linkedAtMs
         && evidence.removedWorktrees?.some(directory => samePath(directory, checkout));
@@ -54,9 +57,11 @@ export function createTaskSelectionProjectResolver({
       if (!sourceDirectory || !findProject(sourceDirectory)) return null;
     }
 
-    const currentTask = ownedTask();
-    if (!currentTask || currentTask.taskNumber !== task.taskNumber
-      || currentTask.status !== task.status || currentTask.completedAt !== task.completedAt) return null;
+    if (task) {
+      const currentTask = findTask(taskId);
+      if (!currentTask || !ownsTask(currentTask) || currentTask.taskNumber !== task.taskNumber
+        || currentTask.status !== task.status || currentTask.completedAt !== task.completedAt) return null;
+    }
     const current = findThread(identity);
     if (current?.streamId !== thread.streamId || current.detachedAtMs !== thread.detachedAtMs
       || current.linkedAtMs !== thread.linkedAtMs
