@@ -44,9 +44,14 @@ export function createAgentHubBootstrapComposition({
   retireLegacyUpdater = retireLegacyCodexUpdater,
 }) {
   let desktopControlServer = null;
+  const migrationLifetime = new AbortController();
   const lifecycle = createRuntimeLifecycleComposition({
     telegramEnabled: config.telegramEnabled,
-    beginStopping,
+    beginStopping: () => {
+      const began = beginStopping();
+      migrationLifetime.abort();
+      return began;
+    },
     stopRuntimeTimers,
     stopManagedRuns: () => {
       for (const run of taskRuns.values()) {
@@ -103,7 +108,16 @@ export function createAgentHubBootstrapComposition({
       if (!installedRuntimeRoot) return lifecycle.startAgentHub();
       // An older local management window may have applied these files with its
       // own runtime-manager. Complete the same migration before starting providers.
-      installedStartup ??= retireLegacyUpdater(installedRuntimeRoot).then(() => lifecycle.startAgentHub());
+      installedStartup ??= (async () => {
+        const { signal } = migrationLifetime;
+        if (signal.aborted) return;
+        try {
+          await retireLegacyUpdater(installedRuntimeRoot, { signal });
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        }
+        if (!signal.aborted) return lifecycle.startAgentHub();
+      })();
       return installedStartup;
     },
     desktopControlServer: () => desktopControlServer,

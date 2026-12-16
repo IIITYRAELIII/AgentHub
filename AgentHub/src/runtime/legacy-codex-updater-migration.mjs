@@ -25,18 +25,20 @@ do {
 throw 'The previous Agent Hub Codex updater is still running'
 `;
 
-export async function retireLegacyCodexUpdater(runtimeRoot, { run = execute, platform = process.platform } = {}) {
+export async function retireLegacyCodexUpdater(runtimeRoot, { run = execute, platform = process.platform, signal } = {}) {
   if (platform !== "win32") return;
   const receipt = path.join(runtimeRoot, "legacy-codex-updater-retired");
   const retired = await lstat(receipt).catch(error => {
     if (error.code === "ENOENT") return null;
     throw error;
   });
+  signal?.throwIfAborted();
   if (retired?.isFile()) return;
   await run(trustedWindowsPowerShellPath(), ["-NoProfile", "-NonInteractive", "-Command", migration], {
     env: { ...process.env, AGENT_HUB_LEGACY_CODEX_SCRIPT: path.join(runtimeRoot, "tools", "agenthub-codex-vscode-update.vbs") },
-    windowsHide: true, timeout: 75_000, maxBuffer: 64 * 1024,
+    windowsHide: true, timeout: 75_000, maxBuffer: 64 * 1024, signal,
   });
+  signal?.throwIfAborted();
   await writeFile(receipt, "", { flag: "wx", mode: 0o600 }).catch(error => {
     if (error.code !== "EEXIST") throw error;
   });
