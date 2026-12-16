@@ -924,7 +924,7 @@ html[data-view="chat"][data-surface][data-theme] {
 
 .chat-pane[data-chat-results-open] {
   grid-template-rows: auto auto auto minmax(0, 1fr);
-  --chat-results-width: min(42cqi, 25rem);
+  --chat-results-width: min(32cqi, 18rem);
 }
 
 .chat-pane[data-chat-results-open] > :is(.chat-scroll, .chat-results) {

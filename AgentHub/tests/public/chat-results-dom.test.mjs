@@ -3,6 +3,8 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fitTaskHistoryPayload } from "../../src/domain/response-budget.mjs";
+import { createDesktopTaskHistoryFactory } from "../../src/interfaces/desktop/desktop-task-history.mjs";
 import { DesktopTaskService } from "../../src/interfaces/desktop/desktop-task-service.mjs";
 import { MiniAppServer } from "../../src/interfaces/web/mini-app-server.mjs";
 import { launchBrowser, snapshot } from "./composer-production.fixture.mjs";
@@ -49,6 +51,23 @@ test("chat results page through the Stream, reuse file preview and focus the exa
   catalog.tasks.push(retained);
   catalog.workspaces[0].streams[0].threads.unshift({ id: retained.threadId, provider: retained.provider });
   const turns = Array.from({ length: 24 }, (_, index) => fixtureTurn(index));
+  const durableTurns = structuredClone(turns);
+  const longPrefix = "Retained paragraph.\n\n".repeat(10_020);
+  durableTurns[16].messages[1].text = longPrefix + durableTurns[16].messages[1].text;
+  durableTurns[15].answer = longPrefix + durableTurns[15].messages.pop().text;
+  const durableHistory = createDesktopTaskHistoryFactory({
+    selection: { activeProvider: () => head.provider, threadId: () => head.threadId, chatId: () => null },
+    catalog: { entries: () => [head, retained], threadsForStream: () => [retained, head] },
+    historyReader: {
+      read: async binding => ({ history: structuredClone(durableTurns.filter(turn => turn.threadId === binding.threadId)) }),
+      readTurn: async ({ threadId, turnId }) => durableTurns.find(turn => turn.threadId === threadId && turn.id === turnId),
+    },
+    runs: { forTask: () => null },
+    historyMerger: { mergeActive() {}, mergeCompleted() {} },
+    responseBudget: { fit: fitTaskHistoryPayload },
+  });
+  const sourceReads = [];
+  let useDurableHistory = false;
   const pageCalls = [];
   const openCalls = [];
   const olderStarted = Promise.withResolvers();
@@ -114,7 +133,16 @@ test("chat results page through the Stream, reuse file preview and focus the exa
     controlHandler: async ({ action, params }) => {
       if (action === "snapshot") return catalog;
       if (action === "runtime-health") return { ok: true, ready: true };
-      if (action === "task-history") return taskHistory(params);
+      if (action === "task-history") {
+        if (useDurableHistory && params.streamId === head.streamId) {
+          if (params.resultSource) {
+            sourceReads.push(params.resultSource);
+            return durableHistory({ ...params, maxResponseBytes: 64 * 1024 });
+          }
+          return durableHistory(params);
+        }
+        return taskHistory(params);
+      }
       if (action === "open-task") return service.openTask(params);
       if (action === "select-task") return service.select(params);
       if (action === "open-turn") {
@@ -179,6 +207,9 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const opened = await scroll.boundingBox();
       const panel = await results(page).boundingBox();
       assert.ok(panel.x >= opened.x + opened.width && closed.width > opened.width);
+      assert.ok(panel.width <= 18 * 16);
+      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
+      assert.ok(collapseBounds.y >= panel.y + panel.height);
       const listed = results(page).getByRole("link", { name: fileLabel, exact: true });
       const geometry = await listed.evaluate(link => ({
         truncated: link.scrollWidth > link.clientWidth && getComputedStyle(link).textOverflow === "ellipsis",
@@ -246,6 +277,8 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       const panel = await results(page).boundingBox();
       const scroll = await page.locator("[data-chat-scroll]").boundingBox();
       assert.ok(panel.y + panel.height <= scroll.y && panel.x + panel.width <= 390);
+      const collapseBounds = await page.getByRole("button", { name: "Свернуть", exact: true }).boundingBox();
+      assert.ok(collapseBounds.y >= panel.y + panel.height && collapseBounds.y + collapseBounds.height <= scroll.y);
       if (process.env.AGENT_HUB_QA_SCREENSHOT_DIR) {
         await page.screenshot({ path: path.join(process.env.AGENT_HUB_QA_SCREENSHOT_DIR, "narrow.png") });
       }
@@ -260,6 +293,36 @@ test("chat results page through the Stream, reuse file preview and focus the exa
       allowHead.resolve();
       assert.equal(await links(page).count(), 0);
       assert.equal(pageCalls.at(-1).streamId, "stream-b");
+      assert.deepEqual(errors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  await t.test("results after the history text limit keep their order and original message IDs", async () => {
+    useDurableHistory = true;
+    const ordinary = await durableHistory({ ...head, limit: 10 });
+    const ordinarySource = ordinary.items.find(turn => turn.id === "turn-16").messages.find(item => item.itemId === "answer-16");
+    assert.equal(ordinarySource.text.length, 200_000);
+    assert.equal(ordinarySource.text.includes(marker), false);
+    assert.equal(ordinarySource.resultText, undefined);
+    const { page, context, errors } = await openChat({ width: 1440, height: 900 }, "nexus-sky");
+    try {
+      await page.getByRole("button", { name: "Результаты", exact: true }).click();
+      await count(page, 7);
+      assert.deepEqual(await links(page).allTextContents(), names(10, 17));
+      const sourceLinks = results(page).locator("[data-chat-result-source]");
+      assert.match(await sourceLinks.nth(5).getAttribute("href"), /\/turn-15\/message\/agent\/turn-15%3Aanswer$/u);
+      assert.match(await sourceLinks.nth(6).getAttribute("href"), /\/turn-16\/message\/agent\/answer-16$/u);
+      for (const itemId of ["answer-16", "turn-15:answer"]) {
+        const reads = sourceReads.filter(read => read.itemId === itemId);
+        assert.equal(reads[0].offset, 0);
+        assert.ok(reads.at(-1).offset > 0);
+        assert.equal(new Set(reads.map(read => read.sha256)).size, 1);
+      }
+      await results(page).getByRole("button", { name: "Ещё...", exact: true }).click();
+      await count(page, 14);
+      assert.deepEqual(await links(page).allTextContents(), names(3, 17));
       assert.deepEqual(errors, []);
     } finally {
       await context.close();

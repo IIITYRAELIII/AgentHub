@@ -56,6 +56,20 @@ function historyResponseBytes(value) {
   return Math.min(Math.max(Number(value) || 3_500_000, MIN_HISTORY_BYTES), 3_500_000);
 }
 
+function resultTextIdentity(text) {
+  return { length: text.length, sha256: createHash("sha256").update(text, "utf16le").digest("hex") };
+}
+
+function fitResultTextChunk(text, offset, result, budget) {
+  let end = Math.min(text.length, offset + budget);
+  while (end > offset) {
+    const chunk = { ...result, text: text.slice(offset, end), nextOffset: end < text.length ? end : null };
+    if (Buffer.byteLength(JSON.stringify(chunk)) <= budget) return chunk;
+    end = offset + Math.floor((end - offset) / 2);
+  }
+  throw new TaskHistoryResponseBudgetError(budget);
+}
+
 function fitActivityPage(identity, request, activities, maxBytes) {
   const { offset = 0 } = request;
   const generation = createHash("sha256").update(JSON.stringify(activities.map(activity => activity.id))).digest("base64url");
@@ -749,7 +763,7 @@ export function createDesktopTaskHistoryFactory({
     const entries = typeof catalog.entries === "function"
       ? catalog.entries()
       : params.annotationSource ? [] : await catalog.refresh();
-    if (!params.visualization && !params.annotationSource && !params.activityPage
+    if (!params.visualization && !params.annotationSource && !params.activityPage && !params.resultSource
       && !context?.addressedFirstPaint && !params.waitForHistoryRecovery) scheduleCatalogRefresh();
     const hasStreamLineage = selectedStreamId && typeof catalog.threadsForStream === "function";
     const selectedStreamThreads = hasStreamLineage
@@ -800,6 +814,27 @@ export function createDesktopTaskHistoryFactory({
       const wait = () => historyReader.waitForRecovery?.(threadBindings);
       return { provider: binding.provider, threadId: binding.threadId, streamId: binding.streamId,
         recoveryPending: current && await measure("history-recovery-wait", wait) === true };
+    }
+    if (params.resultSource) {
+      const { turnId, itemId, offset, sha256 } = params.resultSource;
+      if (!threadBindings.some(thread => thread.provider === provider && thread.threadId === selectedThreadId)
+        || typeof turnId !== "string" || !turnId.trim() || typeof itemId !== "string" || !itemId.trim()
+        || !Number.isSafeInteger(offset) || offset < 0 || !/^[0-9a-f]{64}$/u.test(sha256 ?? "")) {
+        throw new Error("Некорректный источник результата.");
+      }
+      const turn = await measure("history-local-read", () => historyReader.readTurn?.({
+        provider, threadId: selectedThreadId, turnId, requireUnique: true,
+      }));
+      const matches = turn?.messages?.filter(message => message.role === "agent" && message.itemId === itemId) ?? [];
+      const text = turn?.id === turnId && (matches.length === 1 ? matches[0].text
+        : matches.length === 0 && itemId === `${turnId}:answer` ? turn.answer : null);
+      if (typeof text !== "string" || offset >= text.length || !text.includes('"hub-result"')
+        || resultTextIdentity(text).sha256 !== sha256) {
+        throw new Error("Исходный ответ изменился. Обнови результаты.");
+      }
+      return fitResultTextChunk(text, offset, {
+        streamId: binding.streamId, provider, threadId: selectedThreadId, turnId, itemId, sha256, offset,
+      }, historyResponseBytes(params.maxResponseBytes));
     }
     if (params.annotationSource) {
       const source = normalizedResponseAnnotationSource(params.annotationSource);
@@ -1517,6 +1552,7 @@ export function createDesktopTaskHistoryFactory({
         const promptAuthor = interstreamOriginAuthor(promptOrigin)
           || String(item.promptAuthor ?? "").trim();
         const terminalRevision = historyTerminalRevision(item);
+        const answer = String(item.answer ?? "");
         const projectedTurn = {
           id: String(item.id ?? ""),
           // Stream history is an aggregate of sequential provider Threads.
@@ -1529,7 +1565,9 @@ export function createDesktopTaskHistoryFactory({
           ...(promptOrigin ? { promptOrigin } : {}),
           promptAnnotations: normalizedResponseAnnotations(item.promptAnnotations),
           promptRequest: String(item.promptRequest ?? ""),
-          answer: String(item.answer ?? "").slice(0, maxAnswerChars),
+          answer: answer.slice(0, maxAnswerChars),
+          ...(params.resultSources === true && answer.includes('"hub-result"')
+            ? { resultAnswerText: resultTextIdentity(answer) } : {}),
           status: String(item.status ?? ""),
           active: item.active === true,
           completed: item.completed === true,
@@ -1696,6 +1734,8 @@ export function createDesktopTaskHistoryFactory({
                   : {}),
                 role,
                 text: role === "agent" ? visibleText.slice(0, maxAnswerChars) : visibleText,
+                ...(params.resultSources === true && role === "agent" && visibleText.includes('"hub-result"')
+                  ? { resultText: resultTextIdentity(visibleText) } : {}),
                 ...(author ? { author } : {}),
                 ...(messageKind ? { kind: messageKind } : {}),
                 ...(origin ? { origin } : {}),
