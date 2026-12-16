@@ -14,6 +14,10 @@ Start every final response with a descriptive plain-text title of no more than 7
 
 Prefer concise final responses and use clickable links to relevant local files.
 
+When linking to a result the user requested, such as an artifact or document, always use `hub-result` as the Markdown link title so the user can clearly identify the deliverable.
+
+    [WebsiteIntegration.cfe](</D:/1C Project/Output/WebsiteIntegration.cfe> "hub-result")
+
 ### File links
 
 For a link to a Hub turn, copy the address of "Открыть ход" in the Journal. For a link to one message, open the exact result in Workspace message search and copy the current Hub address. Both links open the addressed chat in the current tab when clicked in a Hub message.
