@@ -46,9 +46,11 @@ export function createCodexLifecycleComposition({
   const runtime = new CodexAppServerLifecycle({
     resolveExecutable: candidate => executableUpdates.selectForStart(candidate),
     verifyExecutableForLaunch: (command) => executableUpdates.verifySelectedForLaunch(command),
-    onStartupSuccess: async () => {
+    onStartupSuccess: async ({ checkCommit } = {}) => {
       const { selected } = executableUpdates.diagnostics();
-      await executableUpdates.markStartupSuccess(sameCodexExecutableIdentity(selected, switching?.candidate) ? switching.current : null);
+      await executableUpdates.markStartupSuccess(
+        sameCodexExecutableIdentity(selected, switching?.candidate) ? switching.current : null, { checkCommit });
+      if (runtimeDependencies.isStopping()) return;
       warmCodexAdmissionWorker();
       observeAgentHubProviderInitialized();
     },

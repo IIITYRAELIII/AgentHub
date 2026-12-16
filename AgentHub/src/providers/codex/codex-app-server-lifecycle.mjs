@@ -13,7 +13,7 @@ export class CodexAppServerLifecycle {
   #startupTimings = {};
   #updateFlight = null;
   #updateCompletion = null;
-  #manualCandidate = null;
+  #manualSelection = null;
 
   constructor(dependencies) {
     this.#d = dependencies;
@@ -36,9 +36,9 @@ export class CodexAppServerLifecycle {
     const d = this.#d;
     this.#startupTimings = {};
     let phaseStartedAt = performance.now();
-    const candidate = this.#manualCandidate;
-    this.#manualCandidate = null;
-    const selectedCommand = await d.resolveExecutable(candidate);
+    const selection = this.#manualSelection;
+    this.#manualSelection = null;
+    const selectedCommand = await d.resolveExecutable(selection?.candidate);
     this.#startupTimings.selectionMs = Math.round(performance.now() - phaseStartedAt);
     phaseStartedAt = performance.now();
     const mcp = await d.unavailableMcpOverrides();
@@ -55,6 +55,7 @@ export class CodexAppServerLifecycle {
       : selectedCommand;
     this.#startupTimings.verificationMs = Math.round(performance.now() - phaseStartedAt);
     phaseStartedAt = performance.now();
+    if (this.#updateFlight) this.#checkUpdateLifetime(selection?.signal);
     d.logger.error(`Starting Codex: ${command}`);
     const environment = githubAgentEnvironment();
     const child = (d.spawnProcess ?? spawn)(command, [...d.executableArgs, ...githubCodexEnvironmentArguments(environment), ...mcp.args, ...args], {
@@ -151,11 +152,17 @@ export class CodexAppServerLifecycle {
     return this.#start();
   }
 
+  #checkUpdateLifetime(signal) {
+    signal?.throwIfAborted();
+    if (this.#d.isStopping()) throw new DOMException("Hub is stopping", "AbortError");
+  }
+
   async #start() {
     try {
       await this.transport.start();
       this.#startedWithRollback = false;
     } catch (error) {
+      if (this.#updateFlight && this.#d.isStopping()) throw error;
       const rollback = await this.#d.onStartupFailure?.(error);
       if (!rollback) throw error;
       this.#d.logger.error(`Codex process start failed; retrying once with last-known-good: ${error.message}`);
@@ -193,8 +200,10 @@ export class CodexAppServerLifecycle {
     return this.#initialize({ attachSelectedThread });
   }
 
-  async #initialize({ attachSelectedThread = true, request = null } = {}) {
-    const initializeOnce = async () => {
+  async #initialize({ attachSelectedThread = true, request = null, signal, switching = false } = {}) {
+    const checkCommit = switching ? () => this.#checkUpdateLifetime(signal) : undefined;
+    const checkRollback = switching ? () => this.#checkUpdateLifetime() : undefined;
+    const initializeOnce = async (checkLifetime) => {
       const phaseStartedAt = performance.now();
       const initialized = await this.transport.initialize({
         clientInfo: {
@@ -204,29 +213,41 @@ export class CodexAppServerLifecycle {
         },
         capabilities: { experimentalApi: true },
       });
+      checkLifetime?.();
       if (initialized.newlyInitialized) this.#startupTimings.initializeMs = Math.round(performance.now() - phaseStartedAt);
       if (initialized.newlyInitialized) this.notify("initialized");
       if (attachSelectedThread) await this.#d.attachSelectedThread(request ? { sendRpc: request } : undefined);
       return initialized;
     };
     try {
-      const initialized = await initializeOnce();
-      await this.#d.onStartupSuccess?.();
+      const initialized = await initializeOnce(this.#startedWithRollback ? checkRollback : checkCommit);
       const rolledBack = this.#startedWithRollback;
+      await this.#d.onStartupSuccess?.({ checkCommit: rolledBack ? checkRollback : checkCommit });
       this.#startedWithRollback = false;
       return rolledBack ? { ...initialized, rolledBack: true } : initialized;
     } catch (error) {
+      // A manual candidate already owns a child at initialize. Retire it even
+      // when reporting the failure or reading the rollback state later fails.
+      if (switching) {
+        await this.transport.stop();
+        if (this.#d.isStopping()) throw error;
+      }
       const rollback = await this.#d.onStartupFailure?.(error);
       if (!rollback) throw error;
       this.#d.logger.error(`Codex startup failed; retrying once with last-known-good: ${error.message}`);
-      await this.transport.stop();
-      await this.transport.start();
+      if (!switching) await this.transport.stop();
+      checkRollback?.();
       try {
-        const initialized = await initializeOnce();
-        await this.#d.onStartupSuccess?.();
+        await this.transport.start();
+        const initialized = await initializeOnce(checkRollback);
+        await this.#d.onStartupSuccess?.({ checkCommit: checkRollback });
         this.#startedWithRollback = false;
         return { ...initialized, rolledBack: true };
       } catch (rollbackError) {
+        if (switching) {
+          await this.transport.stop();
+          if (this.#d.isStopping()) throw rollbackError;
+        }
         await this.#d.onStartupFailure?.(rollbackError);
         throw new AggregateError(
           [error, rollbackError],
@@ -253,16 +274,20 @@ export class CodexAppServerLifecycle {
       try {
         d.onInitializationPending?.();
         await this.transport.stop();
-        if (!signal?.aborted && !d.isStopping()) this.#manualCandidate = candidate ?? null;
         if (d.isStopping()) return false;
+        const switchingCandidate = !signal?.aborted && candidate;
+        if (switchingCandidate) this.#manualSelection = { candidate, signal };
         await this.#start();
-        const initialized = await this.#initialize({ attachSelectedThread: false,
-          request: (method, params, options) => this.transport.request(method, params, options) });
-        return !initialized.rolledBack;
+        const initialized = await this.#initialize({ attachSelectedThread: false, signal: switchingCandidate ? signal : undefined,
+          switching: true, request: (method, params, options) => this.transport.request(method, params, options) });
+        return (!candidate || Boolean(switchingCandidate)) && !initialized.rolledBack;
       } catch (error) {
         d.onInitializationFailure?.(error);
         throw error;
-      } finally { this.#restarting = false; }
+      } finally {
+        this.#manualSelection = null;
+        this.#restarting = false;
+      }
     }).finally(() => { this.#updateFlight = null; });
     this.#updateCompletion = this.#updateFlight.finally(() => { this.#updateCompletion = null; });
     return this.#updateCompletion;

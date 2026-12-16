@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -104,6 +105,7 @@ export class CodexExecutableUpdateService {
   #startupSelection = null;
   #verifiedCandidates = [];
   #rollbackIdentity = null;
+  #rollbackFromDurableVersion = false;
   #savePromise = Promise.resolve();
   #refreshPromise = null;
   #backgroundTimer = null;
@@ -211,15 +213,15 @@ export class CodexExecutableUpdateService {
     }
   }
 
-  async #save() {
-    this.#state.updatedAt = this.now().toISOString();
-    const serialized = `${JSON.stringify(this.#state, null, 2)}\n`;
-    const save = this.#savePromise.then(() => this.#writeState(serialized));
+  async #save({ state = this.#state, checkCommit } = {}) {
+    state.updatedAt = this.now().toISOString();
+    const serialized = `${JSON.stringify(state, null, 2)}\n`;
+    const save = this.#savePromise.then(() => this.#writeState(serialized, checkCommit));
     this.#savePromise = save.catch(() => {});
     return save;
   }
 
-  async #writeState(serialized) {
+  async #writeState(serialized, checkCommit) {
     const directory = path.dirname(this.stateFile);
     const temporary = path.join(directory, `.${path.basename(this.stateFile)}.${randomUUID()}.tmp`);
     await this.mkdirImpl(directory, { recursive: true });
@@ -227,9 +229,13 @@ export class CodexExecutableUpdateService {
       // Persist the bytes before publishing their name; rename alone does not
       // flush cached data when Windows loses power.
       await this.writeFileImpl(temporary, serialized, { encoding: "utf8", flag: "wx", flush: true });
-      await this.renameImpl(temporary, this.stateFile);
-    } finally {
+      // Keep the last lifetime check and receipt publication in the same turn.
+      checkCommit?.();
+      if (checkCommit && this.renameImpl === rename) renameSync(temporary, this.stateFile);
+      else await this.renameImpl(temporary, this.stateFile);
+    } catch (error) {
       await this.unlinkImpl(temporary).catch(() => null);
+      throw error;
     }
   }
 
@@ -309,6 +315,7 @@ export class CodexExecutableUpdateService {
     const previous = this.#selectionCustody;
     let lease = retainedCustody;
     let proof;
+    this.#rollbackFromDurableVersion = false;
     try {
       this.#selection = identity(candidate);
       if (candidate.bundle && !lease) {
@@ -331,7 +338,12 @@ export class CodexExecutableUpdateService {
       this.#state.status = status;
       this.#state.reason = reason;
       this.#state.lastError = null;
-      await measure("stateWriteMs", () => this.#save());
+      try { await measure("stateWriteMs", () => this.#save()); }
+      catch (error) {
+        if (status !== "rollback-starting" || !await this.#isDurableLastKnownGood(candidate)) throw error;
+        this.#rollbackFromDurableVersion = true;
+        this.logger.warn?.("Codex restored from durable last-known-good while state writes were unavailable");
+      }
     } catch (error) {
       await lease?.release();
       throw error;
@@ -604,7 +616,8 @@ export class CodexExecutableUpdateService {
     await this.#load();
     if (!validIdentity(selected)) throw new Error("Codex executable launch identity is incomplete");
     const durable = await this.#readPersistedState({ allowMissing: false });
-    if (!sameIdentity(selected, durable.selected)) {
+    if (!sameIdentity(selected, durable.selected)
+      && !(this.#rollbackFromDurableVersion && sameIdentity(selected, durable.lastKnownGood))) {
       throw new Error("Durable selected Codex executable identity changed before process spawn");
     }
 
@@ -818,29 +831,40 @@ export class CodexExecutableUpdateService {
     return { candidate: identity(candidate), current: identity(current) };
   }
 
-  async markStartupSuccess(manualBackup = null) {
+  async #isDurableLastKnownGood(candidate) {
+    const durable = await this.#readPersistedState({ allowMissing: false }).catch(() => null);
+    return sameIdentity(candidate, durable?.lastKnownGood);
+  }
+
+  async markStartupSuccess(manualBackup = null, { checkCommit } = {}) {
     if (!validIdentity(this.#selection)) return;
     await this.#load();
-    const previousState = structuredClone(this.#state);
+    checkCommit?.();
+    const previousState = this.#state;
+    const next = { ...previousState };
+    const rolledBack = previousState.status === "rollback-starting";
     if (manualBackup) {
-      const backups = [manualBackup, ...this.#state.backups].filter(entry => entry.version !== this.#selection.version);
-      this.#state.backups = backups.filter((entry, index) =>
+      const backups = [manualBackup, ...previousState.backups].filter(entry => entry.version !== this.#selection.version);
+      next.backups = backups.filter((entry, index) =>
         backups.findIndex(other => other.version === entry.version) === index).slice(0, 2);
     }
-    this.#state.active = identity(this.#selection);
-    this.#state.selected = identity(this.#selection);
-    this.#state.lastKnownGood = identity(this.#selection);
-    this.#state.lastKnownGoodCanary = this.#selectionCanary;
-    if (sameIdentity(this.#state.prepared, this.#selection)) this.#state.prepared = null;
-    this.#state.status = this.#state.status === "rollback-starting" ? "rolled-back" : "ready";
-    this.#state.reason = null;
-    this.#state.lastError = null;
-    this.#recoverUnavailable = false;
-    try { await this.#save(); }
+    next.active = identity(this.#selection);
+    next.selected = identity(this.#selection);
+    next.lastKnownGood = identity(this.#selection);
+    next.lastKnownGoodCanary = this.#selectionCanary;
+    if (sameIdentity(next.prepared, this.#selection)) next.prepared = null;
+    next.status = rolledBack ? "rolled-back" : "ready";
+    next.reason = null;
+    next.lastError = null;
+    try { await this.#save({ state: next, checkCommit }); }
     catch (error) {
-      this.#state = previousState;
-      throw error;
+      checkCommit?.();
+      if (!rolledBack || !await this.#isDurableLastKnownGood(this.#selection)) throw error;
+      checkCommit?.();
+      next.lastError = "Codex rollback diagnostics could not be persisted";
     }
+    this.#state = next;
+    this.#recoverUnavailable = false;
     if (manualBackup) {
       const slot = entry => path.relative(this.backupDirectory, entry.path).split(path.sep)[0];
       const retained = new Set([this.#state.active, ...this.#state.backups].map(slot));
@@ -859,7 +883,9 @@ export class CodexExecutableUpdateService {
     if (!validIdentity(this.#selection)) return false;
     await this.#load();
     const lost = [error, error?.cause].some(unavailableRecordedIdentity);
-    if (!lost) this.#recordFailedCandidate(this.#selection);
+    if (!lost && ![error, error?.cause].some(cause => cause?.name === "AbortError")) {
+      this.#recordFailedCandidate(this.#selection);
+    }
     this.#state.lastError = String(error?.message ?? error);
     const verifiedLkg = this.#state.lastKnownGood;
     if (!verifiedLkg || sameCoreIdentity(verifiedLkg, this.#selection)) {
@@ -878,7 +904,12 @@ export class CodexExecutableUpdateService {
     this.#rollbackIdentity = identity(manualBackup ?? verifiedLkg);
     this.#state.status = "startup-failed-rollback-pending";
     this.#state.reason = `failed-${this.#selection.version}`;
-    await this.#save();
+    try { await this.#save(); }
+    catch (writeError) {
+      if (!await this.#isDurableLastKnownGood(verifiedLkg)) throw writeError;
+      this.#rollbackIdentity = identity(verifiedLkg);
+      this.logger.warn?.("Codex update diagnostics could not be saved; restoring durable last-known-good");
+    }
     return true;
   }
 
